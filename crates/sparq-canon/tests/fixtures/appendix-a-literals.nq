@@ -1,0 +1,3 @@
+<urn:s> <urn:p> "\uFFFE"^^<urn:datatype> <urn:graph> .
+<urn:s> <urn:p> "\uFFFF"@en .
+<urn:s> <urn:p> "a" .

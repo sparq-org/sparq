@@ -66,6 +66,26 @@ pub enum OpeningProfile {
     Solid,
     LongObjects,
     Extended,
+    EcdsaRdfc2019(EcdsaBounds),
+}
+
+/// Exact byte capacities per credential, including the final line feeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EcdsaBounds {
+    pub document_bytes: u32,
+    pub config_bytes: u32,
+}
+
+impl EcdsaBounds {
+    pub(crate) fn check(self, document: usize, config: usize) -> Result<(), Error> {
+        if !(1..=16384).contains(&self.document_bytes) || document > self.document_bytes as usize {
+            return Err(Error::Capacity("ecdsa-rdfc-2019 document bytes".into()));
+        }
+        if !(1..=1024).contains(&self.config_bytes) || config > self.config_bytes as usize {
+            return Err(Error::Capacity("ecdsa-rdfc-2019 config bytes".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Lexical backing limits for one opening profile.
@@ -81,11 +101,18 @@ pub struct OpeningLimits {
 }
 
 impl OpeningProfile {
+    pub const fn ecdsa_bounds(self) -> Option<EcdsaBounds> {
+        match self {
+            Self::EcdsaRdfc2019(bounds) => Some(bounds),
+            _ => None,
+        }
+    }
     pub const fn name(self) -> &'static str {
         match self {
             Self::Solid => "solid",
             Self::LongObjects => "long-objects",
             Self::Extended => "extended",
+            Self::EcdsaRdfc2019(_) => "ecdsa-rdfc-2019",
         }
     }
     pub const fn limits(self) -> OpeningLimits {
@@ -93,13 +120,22 @@ impl OpeningProfile {
             Self::Solid => (64, 65, 32),
             Self::LongObjects => (64, 137, 32),
             Self::Extended => (128, 160, 128),
+            Self::EcdsaRdfc2019(_) => (64, 65, 128),
         };
         OpeningLimits {
             resource,
             object,
             scalar: 32,
-            datatype: 41,
-            language: 1,
+            datatype: if matches!(self, Self::EcdsaRdfc2019(_)) {
+                53
+            } else {
+                41
+            },
+            language: if matches!(self, Self::EcdsaRdfc2019(_)) {
+                16
+            } else {
+                1
+            },
             created: 32,
             method,
         }
@@ -133,6 +169,10 @@ fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
         .ok_or_else(|| Error::Capacity(name.into()))
 }
 
+pub(crate) fn row_bucket(rows: u32) -> Result<u32, Error> {
+    bucket(rows, &[2, 4, 8, 16, 32], "rows per table")
+}
+
 impl Bounds {
     /// Choose the smallest bucket admitting each public request bound.
     pub fn capacity(self) -> Result<Capacity, Error> {
@@ -143,11 +183,7 @@ impl Bounds {
                 &[4, 8, 16, 64],
                 "quads per credential",
             )?,
-            rows_per_table: bucket(
-                self.rows_per_table,
-                &[2, 4, 8, 16, 32],
-                "rows per table",
-            )?,
+            rows_per_table: row_bucket(self.rows_per_table)?,
         })
     }
 

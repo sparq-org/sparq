@@ -1231,6 +1231,11 @@ fn equal_bounds_valid_at_that_instant() {
     );
 }
 
+#[test(should_fail_with = "credentialSubject absent on credential root")]
+fn signed_subject_on_another_node_is_insufficient() {
+    let _ = open(fixtures::misplaced_subject::<16>());
+}
+
 #[test(should_fail_with = "credential named graph")]
 fn input_named_graph_refused() {
     let _ = open(fixtures::named::<16>());
@@ -1673,9 +1678,9 @@ fn two_issuer_fact_pins_and_swapped_pins() {
         key(2),
         Membership { index: if first { 1 } else { 0 }, siblings: [la, 0] },
     );
-    let d = merge_datasets::<2, 9, 32>([
-        credential_dataset::<16, 9, 6>(a, va, av),
-        credential_dataset::<16, 9, 6>(b, vb, bv),
+    let d = merge_datasets::<2, 11, 32>([
+        credential_dataset::<16, 11, 6>(a, va, av),
+        credential_dataset::<16, 11, 6>(b, vb, bv),
     ]);
     let f1 = ir("urn:fact:1".as_bytes());
     let f2 = ir("urn:fact:2".as_bytes());
@@ -1687,7 +1692,7 @@ fn two_issuer_fact_pins_and_swapped_pins() {
 
 #[test(should_fail_with = "dataset issuer binding")]
 fn dataset_swapped_issuer_refused() {
-    let _ = converted_dataset::<16, 9, 6>(
+    let _ = converted_dataset::<16, 11, 6>(
         fixtures::base::<16>(),
         ir("urn:issuer:2".as_bytes()),
         digest(),
@@ -1703,12 +1708,12 @@ fn dataset_capacity_refused() {
 #[test]
 fn dataset_graph_names_are_presentation_local() {
     let c = base();
-    let d = dataset::<9>(fixtures::base::<16>(), 0);
+    let d = dataset::<11>(fixtures::base::<16>(), 0);
     let mut other = digest();
     other[0] = 8;
-    let e = converted_dataset::<16, 9, 6>(fixtures::base::<16>(), issuer(c), other, 0);
+    let e = converted_dataset::<16, 11, 6>(fixtures::base::<16>(), issuer(c), other, 0);
     let mut different = false;
-    for i in 0..9 {
+    for i in 0..11 {
         different = different | !envelope_core::table::same_row(d.rows[i], e.rows[i]);
     }
     assert(different);
@@ -1721,9 +1726,9 @@ fn graph_scope_public_digest_changes_graph_names() {
         0,
     );
     let expected = from_suite_cell(a);
-    let ds = dataset::<9>(fixtures::base::<16>(), 0);
+    let ds = dataset::<11>(fixtures::base::<16>(), 0);
     let mut found = false;
-    for i in 0..9 {
+    for i in 0..11 {
         found = found | ((i < ds.len) & equal_cell(ds.rows[i][0], expected));
     }
     assert(found);
@@ -1734,18 +1739,18 @@ fn other_public_graph_scope_refused() {
     let opened_base = base();
     let mut other = digest();
     other[31] = 8;
-    let a = converted_dataset::<16, 9, 6>(fixtures::base::<16>(), issuer(opened_base), digest(), 0);
-    let b = converted_dataset::<16, 9, 6>(fixtures::base::<16>(), issuer(opened_base), other, 0);
-    for i in 0..9 {
+    let a = converted_dataset::<16, 11, 6>(fixtures::base::<16>(), issuer(opened_base), digest(), 0);
+    let b = converted_dataset::<16, 11, 6>(fixtures::base::<16>(), issuer(opened_base), other, 0);
+    for i in 0..11 {
         assert(envelope_core::table::same_row(a.rows[i], b.rows[i]), "public graph scope");
     }
 }
 
 #[test]
 fn same_triple_has_one_default_copy_and_each_named_copy() {
-    let d = merge_datasets::<2, 9, 20>([
-        dataset::<9>(fixtures::base::<16>(), 0),
-        dataset::<9>(fixtures::base::<16>(), 1),
+    let d = merge_datasets::<2, 11, 20>([
+        dataset::<11>(fixtures::base::<16>(), 0),
+        dataset::<11>(fixtures::base::<16>(), 1),
     ]);
     assert(
         copies(
@@ -1756,7 +1761,7 @@ fn same_triple_has_one_default_copy_and_each_named_copy() {
         )
             == 3,
     );
-    assert(d.len == 14);
+    assert(d.len == 17);
 }
 
 #[test]

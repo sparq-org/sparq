@@ -7,11 +7,13 @@ use sparq_zk_query::request::SignatureMode;
 use std::cell::Cell;
 
 fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Circuit<'_>>) {
-    let dev = ZkVm::development();
-    let vm = ZkVm::new(IMAGE, "/no-such-answers-helper");
+    let dev = VM_SUITES.map(|suite| ZkVm::development().with_suite(suite));
+    let vm = VM_SUITES
+        .map(|suite| ZkVm::new(example_image(), "/no-such-answers-helper").with_suite(suite));
     let mut methods = DISCLOSURE_METHODS.to_vec();
-    methods.push(&dev);
-    methods.push(&vm);
+    for method in dev.iter().chain(&vm) {
+        methods.push(method);
+    }
     if let Some(c) = circuit {
         methods.push(c);
     }
@@ -22,7 +24,7 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
         match method.declaration().profile {
             QueryProfile::PositiveDisclosed if query == Q1 => {
                 let reason = if method.declaration().iri == sparq_zkrdf::iri() {
-                    Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)
+                    Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)
                 } else {
                     Rejection::RequiresCompleteDataset
                 };
@@ -39,6 +41,25 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
         assert_eq!(p.request_digest, req.digest().unwrap());
         let store = Store::default();
         let verifier = verifier(&store);
+        // Exercise the same carrier boundary for disclosure, VM and the
+        // native circuit before the clock or challenge store is touched.
+        for stale in [false, true] {
+            let mut graph = p.clone();
+            if stale {
+                graph.request_digest[0] ^= 1;
+            }
+            let mut kind = graph.clone();
+            kind.result_kind = ResultKind::AuthenticatedMatches;
+            graph.result = Answer::Construct {
+                nquads: String::new(),
+            };
+            for bad in [kind, graph] {
+                assert_eq!(
+                    verify(method, &req, &bad.encode(), &verifier),
+                    Err(Rejection::Malformed)
+                );
+            }
+        }
         let mut tampered = p.clone();
         tampered.result = Answer::Ask(query != POSITIVE);
         assert!(verify(method, &req, &tampered.encode(), &verifier).is_err());
@@ -63,6 +84,23 @@ fn lender_and_positive_query() {
     );
     for q in [Q1, POSITIVE] {
         compare(q, &wallet, &keys, None);
+    }
+}
+
+#[test]
+fn circuit_refuses_graph_answers_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let query = "CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }";
+    for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+        assert!(matches!(
+            Circuit::prepare(&compiler, query, BOUNDS, mode),
+            Err(Rejection::UnsupportedQuery)
+        ));
+        assert!(matches!(
+            Circuit::prepare_ecdsa(&compiler, query, BOUNDS, mode, BYTES),
+            Err(Rejection::UnsupportedQuery)
+        ));
     }
 }
 
@@ -255,7 +293,7 @@ const SELECT: &str =
     "SELECT ?s WHERE { ?s <https://bank.example/vocab#amount> ?amount FILTER(?amount > 1300) }";
 
 #[test]
-fn zkrdf_hidden_date_join_binds_the_view_and_exact_select_bag() {
+fn zkrdf_hidden_date_join_binds_the_view_and_contained_ask() {
     let (mut wallet, mut keys) = bank();
     let calendar = sparq_zkrdf::bbs::SecretKey::generate();
     keys.push(IssuerKey {
@@ -264,6 +302,8 @@ fn zkrdf_hidden_date_join_binds_the_view_and_exact_select_bag() {
         key: Key::Bbs(calendar.public_key()),
     });
     let dates = r#"
+        <urn:event> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+        <urn:event> <https://www.w3.org/2018/credentials#issuer> <urn:calendar> .
         <urn:payment:2026-07> <urn:on> "2026-07-05"^^<http://www.w3.org/2001/XMLSchema#date> .
         <urn:payment:2026-07> <urn:on> "2026-07-06"^^<http://www.w3.org/2001/XMLSchema#date> .
     "#;
@@ -271,20 +311,14 @@ fn zkrdf_hidden_date_join_binds_the_view_and_exact_select_bag() {
         .zkrdf
         .push(sparq_zkrdf::issue(&calendar, dates).unwrap());
     let query = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-        SELECT ?amount WHERE {
+        ASK WHERE {
             ?p <https://bank.example/vocab#amount> ?amount ; <urn:on> ?day .
             FILTER (?day >= "2026-07-05"^^xsd:date && ?day < "2026-07-07"^^xsd:date)
         }"#;
     let mut req = request(query, &keys, &[&ZkRdf]);
     let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
-    let amount = r#""1310"^^<http://www.w3.org/2001/XMLSchema#integer>"#;
-    assert_eq!(
-        p.result,
-        Answer::Select {
-            variables: vec!["amount".into()],
-            rows: vec![vec![Some(amount.into())]; 2],
-        }
-    );
+    assert_eq!(p.result, Answer::Ask(true));
+    assert_eq!(p.result_kind, ResultKind::Contained);
     let proof = String::from_utf8(proof_bytes(&p)).unwrap();
     assert!(!proof.contains("urn:payment:2026-07"));
     assert!(!proof.contains("2026-07-05"));
@@ -301,11 +335,8 @@ fn zkrdf_hidden_date_join_binds_the_view_and_exact_select_bag() {
     bad.audience.push('!');
     check(&bad, Rejection::Audience);
     let mut bad = p.clone();
-    let Answer::Select { rows, .. } = &mut bad.result else {
-        panic!()
-    };
-    rows.pop();
-    check(&bad, Rejection::ResultMismatch);
+    bad.result = Answer::Ask(false);
+    check(&bad, Rejection::RequiresCompleteDataset);
     let mut bad = p.clone();
     edit_proof(&mut bad, |proof| {
         let sig = &mut proof["signatures"][0];
@@ -318,11 +349,6 @@ fn zkrdf_hidden_date_join_binds_the_view_and_exact_select_bag() {
     });
     check(&bad, Rejection::InvalidProof);
     assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p));
-    req.max_result_size = 1;
-    assert_eq!(
-        prove(&ZkRdf, &req, &wallet, &options()),
-        Err(Rejection::Capacity)
-    );
 }
 
 #[test]
@@ -332,7 +358,7 @@ fn zkrdf_refuses_empty_results_absence_and_unsupported_patterns() {
     for (query, reason) in [
         (
             "SELECT ?x { ?x <urn:missing> ?y }",
-            Rejection::ZkRdf(Error::NoSolutions),
+            Rejection::RequiresCompleteDataset,
         ),
         (
             "ASK { ?s ?p ?o MINUS { ?s <urn:p> ?x } }",
@@ -385,8 +411,13 @@ fn zkrdf_checks_issuer_method_and_entire_offer_before_consumption() {
         .unwrap();
     // Check interoperability independently of the adapter's request conversion.
     let native = sparq_zkrdf::QueryRequest {
+        profile: sparq_zkrdf::Profile::Ask,
         query: query.into(),
-        trusted_issuers: vec![*pk],
+        trusted_issuers: vec![sparq_zkrdf::IssuerKey {
+            issuer: ISSUER.into(),
+            verification_method: "urn:bank:bbs".into(),
+            key: *pk,
+        }],
         domain: AUDIENCE.into(),
         challenge: req.digest().unwrap(),
         max_result_size: req.max_result_size as usize,
@@ -440,11 +471,22 @@ fn zkrdf_checks_issuer_method_and_entire_offer_before_consumption() {
 }
 
 #[test]
-fn disclosed_credentials_require_issuer_signature_and_exact_result() {
+fn disclosed_credentials_require_issuer_signature_and_matching_result() {
     let (wallet, keys) = bank();
     let (_, other) = bank();
-    for method in [FullDisclosure, SelectiveDisclosure] {
-        let req = request(SELECT, &keys, &[&method]);
+    for method in [
+        FullDisclosure,
+        FullDisclosureEcdsa,
+        FullDisclosureMlDsa44,
+        SelectiveDisclosure,
+        SelectiveDisclosureBbs,
+    ] {
+        let query = if method.declaration().result_kind == ResultKind::Exact {
+            SELECT
+        } else {
+            POSITIVE
+        };
+        let req = request(query, &keys, &[&method]);
         let p = prove(&method, &req, &wallet, &options()).unwrap();
         let store = Store::default();
         let v = verifier(&store);
@@ -473,25 +515,31 @@ fn disclosed_credentials_require_issuer_signature_and_exact_result() {
         let mut bad = p.clone();
         bad.commitment[0] ^= 1;
         check(&bad, Rejection::Commitment);
-        let mut bad = p.clone();
-        let Answer::Select { rows, .. } = &mut bad.result else {
-            panic!()
-        };
-        rows[0][0] = Some("not a term".into());
-        check(&bad, Rejection::ResultForm);
-        let mut bad = p.clone();
-        let Answer::Select { rows, .. } = &mut bad.result else {
-            panic!()
-        };
-        rows[0][0] = Some("<urn:other>".into());
-        check(&bad, Rejection::ResultMismatch);
-        let mut bad = p.clone();
-        let Answer::Select { rows, .. } = &mut bad.result else {
-            panic!()
-        };
-        rows.push(rows[0].clone());
-        rows.push(rows[0].clone());
-        check(&bad, Rejection::ResultSize);
+        if let Answer::Select { .. } = &p.result {
+            let mut bad = p.clone();
+            let Answer::Select { rows, .. } = &mut bad.result else {
+                panic!()
+            };
+            rows[0][0] = Some("not a term".into());
+            check(&bad, Rejection::ResultForm);
+            let mut bad = p.clone();
+            let Answer::Select { rows, .. } = &mut bad.result else {
+                panic!()
+            };
+            rows[0][0] = Some("<urn:other>".into());
+            check(&bad, Rejection::ResultMismatch);
+            let mut bad = p.clone();
+            let Answer::Select { rows, .. } = &mut bad.result else {
+                panic!()
+            };
+            rows.push(rows[0].clone());
+            rows.push(rows[0].clone());
+            check(&bad, Rejection::ResultSize);
+        } else {
+            let mut bad = p.clone();
+            bad.result = Answer::Ask(false);
+            check(&bad, Rejection::RequiresCompleteDataset);
+        }
         let mut wrong = req.clone();
         wrong.keys = other.clone();
         let mut bad = p.clone();
@@ -541,6 +589,7 @@ fn cross_method_replay_and_request_binding() {
         |r| r.keys[0].issuer.push('x'),
         |r| r.keys[0].verification_method.push('x'),
         |r| r.methods[1].verification_key.push(1),
+        |r| r.methods[1].result_kind = ResultKind::Exact,
         |r| r.commitment = Some([1; 32]),
     ] {
         let mut other = req.clone();
@@ -718,7 +767,7 @@ fn v5_binds_the_original_request_and_agreed_dataset() {
     );
     verify(&vm, &req, &p.encode(), &v).unwrap();
     let wrong = ZkVm::new([1; 8], "/no-such-answers-helper");
-    let pinned = ZkVm::new(IMAGE, "/no-such-answers-helper");
+    let pinned = ZkVm::new(example_image(), "/no-such-answers-helper");
     let req = request(POSITIVE, &keys, &[&pinned]);
     assert_eq!(prove(&wrong, &req, &wallet, &opts), Err(Rejection::Pin));
     let graph = request("ASK { GRAPH ?g { ?s ?p ?o } }", &keys, &[&vm]);
@@ -752,4 +801,1815 @@ fn issuer_graph_and_repeated_variables_do_not_select_unrelated_statements() {
         &verifier(&Store::default()),
     )
     .unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned native Noir compiler, backend and CRS"]
+fn native_ecdsa_lender() {
+    let dir = tempfile::tempdir().unwrap();
+    let crs = std::env::temp_dir().join("sparq_noir_query_crs");
+    let compiler = compiler(dir.path(), &crs);
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    let signer = SigningKey::random(&mut rand_core::OsRng);
+    let (wallet, keys) = bank_with_p256(&signer);
+    for (q, expected) in [
+        (Q1, Answer::Ask(false)),
+        (POSITIVE, Answer::Ask(true)),
+        (
+            AMOUNTS,
+            Answer::Select {
+                variables: vec!["amount".into()],
+                rows: vec![vec![Some(
+                    "\"1310\"^^<http://www.w3.org/2001/XMLSchema#integer>".into(),
+                )]],
+            },
+        ),
+    ] {
+        let circuit =
+            Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES).unwrap();
+        assert_eq!(circuit.declaration().suite, "ecdsa-rdfc-2019");
+        let req = request(q, &keys, &[&circuit]);
+        let p = prove(&circuit, &req, &wallet, &options()).unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
+        assert_eq!(frame["signatures"], serde_json::json!([]));
+        let store = Store::default();
+        let v = verifier(&store);
+        assert_eq!(p.result_kind, ResultKind::Exact);
+        let mut contained = p.clone();
+        contained.result_kind = ResultKind::Contained;
+        assert_eq!(
+            verify(&circuit, &req, &contained.encode(), &v),
+            Err(Rejection::ResultForm)
+        );
+        let mut bad = p.clone();
+        bad.commitment[0] ^= 1;
+        assert!(verify(&circuit, &req, &bad.encode(), &v).is_err());
+        assert_eq!(
+            verify(&circuit, &req, &p.encode(), &v).unwrap().result,
+            expected
+        );
+        assert_eq!(
+            verify(&circuit, &req, &p.encode(), &v),
+            Err(Rejection::Replay)
+        );
+    }
+
+    let revealed =
+        Circuit::prepare_ecdsa(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed, BYTES)
+            .unwrap();
+    let mut req = request(POSITIVE, &keys, &[&revealed]);
+    req.modes = vec![Mode::Revealed];
+    let p = prove(&revealed, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let mut bad = p.clone();
+    edit_proof(&mut bad, |frame| {
+        let b = &mut frame["signatures"][0][1][0];
+        *b = serde_json::json!(b.as_u64().unwrap() ^ 1);
+    });
+    assert!(verify(&revealed, &req, &bad.encode(), &verifier(&store)).is_err());
+
+    // Sign a different statement under the same authorized method. The new
+    // disclosure passes native verification independently of the proof.
+    let original = &wallet.ecdsa[0];
+    let other = original.document.replace("1310", "1311");
+    assert_ne!(original.document, other);
+    let data = sparq_zk_query::ecdsa::hash_data(&other, &original.proof_config);
+    let signature: Signature = signer.sign(&data);
+    let raw = signature.to_bytes();
+    sparq_vc::ecdsa::verify_p256(signer.verifying_key(), &data, &raw).unwrap();
+    let mut substituted = p.clone();
+    edit_proof(&mut substituted, |frame| {
+        let disclosure = &mut frame["signatures"][0];
+        let point = signer.verifying_key().to_encoded_point(true);
+        assert_eq!(disclosure[0], format!("u{}", URL_SAFE_NO_PAD.encode(point)));
+        assert_ne!(disclosure[1], serde_json::json!(data.as_slice()));
+        disclosure[1] = serde_json::json!(data.as_slice());
+        disclosure[2] = format!("u{}", URL_SAFE_NO_PAD.encode(raw)).into();
+    });
+    assert_eq!(
+        verify(&revealed, &req, &substituted.encode(), &verifier(&store)),
+        Err(Rejection::InvalidProof)
+    );
+    assert_eq!(
+        verify(&revealed, &req, &p.encode(), &verifier(&store))
+            .unwrap()
+            .result,
+        Answer::Ask(true)
+    );
+}
+
+#[test]
+fn p256_alumni_vector_authenticates_the_same_dataset_for_both_methods() {
+    let multikey = "zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP";
+    let key = bs58::decode(&multikey[1..]).into_vec().unwrap();
+    let keys = [IssuerKey {
+        issuer: "https://vc.example/issuers/5678".into(),
+        verification_method: format!("did:key:{multikey}#{multikey}"),
+        key: Key::P256Rdfc(key[2..].try_into().unwrap()),
+    }];
+    let mut wallet = Wallet {
+        ecdsa: vec![SignedCredential {
+            document: include_str!("../../../crates/sparq-zk/tests/fixtures/w3c-di-vectors/credential.nq").into(),
+            proof_config: include_str!("../../../crates/sparq-zk/tests/fixtures/w3c-di-vectors/ecdsa-rdfc-2019.proof-config.nq").into(),
+            signature: bs58::decode("aHXrr7AQdydBk3ahpCDpWbxfLokDqmCToYm2dyWvpcFVyWooC2he63w1f7UNQoAMKdhaRtcnaE2KTo5o5vTCcfw").into_vec().unwrap(),
+        }],
+        ..Wallet::default()
+    };
+    let vm = ZkVm::development().with_suite(VmSuite::EcdsaRdfc2019);
+    let guest =
+        ZkVm::new(example_image(), "/no-such-answers-helper").with_suite(VmSuite::EcdsaRdfc2019);
+    let mut req = request(
+        r#"ASK { ?s <https://schema.org/name> "Alumni Credential" }"#,
+        &keys,
+        &[&FullDisclosureEcdsa, &vm, &guest],
+    );
+    let mut opts = options();
+    opts.salt = Some([7; 32]);
+    let full = prove(&FullDisclosureEcdsa, &req, &wallet, &opts).unwrap();
+    req.commitment = Some(full.commitment);
+    for method in [&FullDisclosureEcdsa as &dyn ProofMethod, &vm] {
+        let p = prove(method, &req, &wallet, &opts).unwrap();
+        assert_eq!(p.suite, "ecdsa-rdfc-2019");
+        assert_eq!(p.commitment, full.commitment);
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default()))
+                .unwrap()
+                .result,
+            Answer::Ask(true)
+        );
+    }
+    assert_eq!(guest.declaration().mode, Mode::Hidden);
+    assert_eq!(
+        prove(&guest, &req, &wallet, &opts),
+        Err(Rejection::BackendUnavailable)
+    );
+    req.commitment = None;
+    let invalid = |wallet: &Wallet, req: &Request| {
+        for method in [&FullDisclosureEcdsa as &dyn ProofMethod, &vm, &guest] {
+            assert_eq!(
+                prove(method, req, wallet, &opts),
+                Err(Rejection::Credential)
+            );
+        }
+    };
+    let original = wallet.ecdsa[0].clone();
+    wallet.ecdsa[0].document = original.document.replace("School", "College");
+    invalid(&wallet, &req);
+    wallet.ecdsa[0] = original.clone();
+    wallet.ecdsa[0].signature[0] ^= 1;
+    invalid(&wallet, &req);
+    wallet.ecdsa[0] = original.clone();
+    wallet.ecdsa[0].proof_config = original
+        .proof_config
+        .replace("ecdsa-rdfc-2019", "eddsa-rdfc-2022");
+    invalid(&wallet, &req);
+    wallet.ecdsa[0] = original;
+    let Key::P256Rdfc(pk) = &mut req.keys[0].key else {
+        unreachable!()
+    };
+    pk[0] ^= 1;
+    invalid(&wallet, &req);
+}
+
+#[test]
+fn suite_is_bound_to_each_offer_and_issuer_key() {
+    let (wallet, keys) = bank();
+    let req = request(POSITIVE, &keys, &DISCLOSURE_METHODS);
+    let mut reordered = req.clone();
+    reordered.keys.reverse();
+    assert_eq!(req.digest().unwrap(), reordered.digest().unwrap());
+    let mut swapped = req.clone();
+    for issuer in &mut swapped.keys {
+        issuer.key = match issuer.key {
+            Key::P256(pk) => Key::P256Rdfc(pk),
+            Key::P256Rdfc(pk) => Key::P256(pk),
+            _ => continue,
+        };
+    }
+    // The global suite set and each publicKeyMultibase are unchanged.
+    assert_ne!(req.digest().unwrap(), swapped.digest().unwrap());
+    let mut p = prove(&FullDisclosureEcdsa, &req, &wallet, &options()).unwrap();
+    p.suite = sparq_vc::CRYPTOSUITE.into();
+    let store = Store::default();
+    let verifier = verifier(&store);
+    assert_eq!(
+        verify(&FullDisclosureEcdsa, &req, &p.encode(), &verifier),
+        Err(Rejection::Method)
+    );
+    assert_eq!(
+        verify(&FullDisclosure, &req, &p.encode(), &verifier),
+        Err(Rejection::Credential)
+    );
+    let mut duplicate = req.clone();
+    duplicate.methods.push(FullDisclosureEcdsa.declaration());
+    assert_eq!(duplicate.digest(), Err(Rejection::InvalidRequest));
+    let mut unsupported = req.clone();
+    unsupported.methods.retain(|m| m.suite != "bbs-2023");
+    assert_eq!(
+        prove(&SelectiveDisclosureBbs, &unsupported, &wallet, &options()),
+        Err(Rejection::Method)
+    );
+}
+
+#[test]
+fn bbs_disclosure_binds_the_original_request_inside_the_proof() {
+    let (wallet, keys) = bank();
+    let mut req = request(POSITIVE, &keys, &[&SelectiveDisclosureBbs]);
+    let mut p = prove(&SelectiveDisclosureBbs, &req, &wallet, &options()).unwrap();
+    req.challenge[0] ^= 1;
+    p.challenge = req.challenge;
+    p.request_digest = req.digest().unwrap();
+    let digest = p.request_digest;
+    edit_proof(&mut p, |proof| {
+        proof["request_digest"] = serde_json::json!(digest)
+    });
+    assert_eq!(
+        verify(
+            &SelectiveDisclosureBbs,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Err(Rejection::Credential)
+    );
+}
+
+#[test]
+fn both_p256_request_variants_require_valid_compressed_multikeys() {
+    let (_, keys) = bank();
+    let valid = request(POSITIVE, &keys, &DISCLOSURE_METHODS);
+    valid.digest().unwrap();
+    for rdfc in [false, true] {
+        for tag in [5, 2] {
+            let mut req = valid.clone();
+            let pk = req
+                .keys
+                .iter_mut()
+                .find_map(|issuer| match &mut issuer.key {
+                    Key::P256Rdfc(pk) if rdfc => Some(pk),
+                    Key::P256(pk) if !rdfc => Some(pk),
+                    _ => None,
+                })
+                .unwrap();
+            pk[0] = tag;
+            if tag == 2 {
+                pk[1..].fill(0xff);
+            }
+            assert_eq!(req.digest(), Err(Rejection::Issuer));
+        }
+    }
+}
+
+#[test]
+fn mldsa44_disclosure_and_replay_share_the_issuer_policy() {
+    let (mut wallet, keys) = bank();
+    let vm = ZkVm::development().with_suite(VmSuite::Mldsa44Rdfc2024);
+    let methods: [&dyn ProofMethod; 2] = [&FullDisclosureMlDsa44, &vm];
+    let mut req = request(POSITIVE, &keys, &methods);
+    let mut opts = options();
+    opts.salt = Some([22; 32]);
+    let full = prove(&FullDisclosureMlDsa44, &req, &wallet, &opts).unwrap();
+    assert_eq!(full.suite, "mldsa44-rdfc-2024");
+    req.commitment = Some(full.commitment);
+    let mut wrong = req.clone();
+    wrong.keys.retain(|k| !matches!(k.key, Key::MlDsa44(_)));
+    let mut wrong_issuer = req.clone();
+    wrong_issuer
+        .keys
+        .iter_mut()
+        .find(|k| matches!(k.key, Key::MlDsa44(_)))
+        .unwrap()
+        .issuer = "urn:other".into();
+    for method in methods {
+        let p = prove(method, &req, &wallet, &opts).unwrap();
+        assert_eq!(p.commitment, full.commitment);
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default()))
+                .unwrap()
+                .result,
+            Answer::Ask(true)
+        );
+        for other in [&wrong, &wrong_issuer] {
+            assert!(prove(method, other, &wallet, &opts).is_err());
+        }
+    }
+    wallet.mldsa44[0].signature[999] ^= 1;
+    for method in methods {
+        assert_eq!(
+            prove(method, &req, &wallet, &opts),
+            Err(Rejection::Credential)
+        );
+    }
+}
+
+#[test]
+fn selective_identity_follows_the_base_proof_across_views() {
+    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let keys = [IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: "urn:issuer:p256".into(),
+        key: Key::P256(
+            signing
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes()
+                .try_into()
+                .unwrap(),
+        ),
+    }];
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(br#"
+            <urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+            <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+            _:member <urn:role> <urn:editor> .
+            _:member <urn:team> <urn:blue> .
+        "#)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let issue = || sd::issue(&triples, "urn:issuer:p256", None, &signing).unwrap();
+    let mut wallet = Wallet {
+        selective: vec![issue(), issue()],
+        ..Wallet::default()
+    };
+    let base = &wallet.selective[0];
+    let small = base.derive(|t| t.predicate.as_str() == "urn:role").unwrap();
+    let large = base.derive(|_| true).unwrap();
+    assert_ne!(small.document, large.document);
+    let queries = [
+        "ASK { GRAPH ?g1 { ?x <urn:role> <urn:editor> }
+               GRAPH ?g2 { ?y <urn:role> <urn:editor> } FILTER(?g1 != ?g2) }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:editor> FILTER(?x != ?y) }",
+    ];
+    for query in queries {
+        let req = request(query, &keys, &[&SelectiveDisclosure]);
+        // Independent issuances with identical visible triples have distinct keys.
+        let p = prove(&SelectiveDisclosure, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        for views in [[&small, &large], [&large, &small]] {
+            let mut repeated = p.clone();
+            edit_proof(&mut repeated, |proof| {
+                proof["dataset"]["credentials"] = serde_json::json!(views);
+            });
+            assert_eq!(
+                verify(&SelectiveDisclosure, &req, &repeated.encode(), &v),
+                Err(Rejection::Credential)
+            );
+        }
+        assert_eq!(verify(&SelectiveDisclosure, &req, &p.encode(), &v), Ok(p));
+    }
+    wallet.selective[1].proof_value = wallet.selective[0].proof_value.clone();
+    for query in queries {
+        let req = request(query, &keys, &[&SelectiveDisclosure]);
+        assert_eq!(
+            prove(&SelectiveDisclosure, &req, &wallet, &options()),
+            Err(Rejection::Credential)
+        );
+    }
+}
+
+#[test]
+fn disclosure_capacity_precedes_credential_parsing() {
+    let (mut wallet, keys) = bank();
+    let req = request(POSITIVE, &keys, &[&SelectiveDisclosure]);
+    let mut p = prove(&SelectiveDisclosure, &req, &wallet, &options()).unwrap();
+    edit_proof(&mut p, |proof| {
+        proof["dataset"]["credentials"] = serde_json::json!([null, null, null, null, null]);
+    });
+    assert_eq!(
+        verify(
+            &SelectiveDisclosure,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Err(Rejection::Capacity)
+    );
+    edit_proof(&mut p, |proof| {
+        let mut body = serde_json::json!({"document":"invalid", "proof_config":"", "signature":[]});
+        let first = body.clone();
+        body["document"] = serde_json::json!("<urn:s> <urn:p> <urn:o> .\n".repeat(129));
+        proof["dataset"]["credentials"] = serde_json::json!([first, body]);
+    });
+    assert_eq!(
+        verify(
+            &SelectiveDisclosure,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Err(Rejection::Capacity)
+    );
+    wallet.selective = (0..5)
+        .map(|_| sd::BaseCredential {
+            document: vec![],
+            verification_method: String::new(),
+            created: None,
+            proof_value: String::new(),
+        })
+        .collect();
+    assert_eq!(
+        prove(&SelectiveDisclosure, &req, &wallet, &options()),
+        Err(Rejection::Capacity)
+    );
+}
+
+#[test]
+fn selective_disclosure_bounds_documents_and_proof_configurations() {
+    let (mut wallet, keys) = bank();
+    let req = request(POSITIVE, &keys, &[&SelectiveDisclosure]);
+    let p = prove(&SelectiveDisclosure, &req, &wallet, &options()).unwrap();
+    for (field, n) in [("document", 129), ("proof_config", 9)] {
+        let mut oversized = p.clone();
+        edit_proof(&mut oversized, |proof| {
+            proof["dataset"]["credentials"][0][field] =
+                serde_json::json!("<urn:s> <urn:p> <urn:o> .\n".repeat(n));
+        });
+        assert_eq!(
+            verify(
+                &SelectiveDisclosure,
+                &req,
+                &oversized.encode(),
+                &verifier(&Store::default())
+            ),
+            Err(Rejection::Capacity)
+        );
+    }
+    let doc = &mut wallet.selective[0].document;
+    doc.resize(129, doc[0].clone());
+    assert_eq!(
+        prove(&SelectiveDisclosure, &req, &wallet, &options()),
+        Err(Rejection::Capacity)
+    );
+}
+
+#[test]
+fn result_kind_is_pinned_and_returned_by_the_verifier() {
+    let (wallet, keys) = bank();
+    let replay = VM_SUITES.map(|suite| ZkVm::development().with_suite(suite));
+    let methods = [
+        (&FullDisclosure as &dyn ProofMethod, ResultKind::Exact),
+        (&FullDisclosureEcdsa, ResultKind::Exact),
+        (&FullDisclosureMlDsa44, ResultKind::Exact),
+        (&SelectiveDisclosure, ResultKind::Contained),
+        (&SelectiveDisclosureBbs, ResultKind::Contained),
+        (&ZkRdf, ResultKind::Contained),
+    ];
+    for (method, expected) in methods.into_iter().chain(
+        replay
+            .iter()
+            .map(|vm| (vm as &dyn ProofMethod, ResultKind::Exact)),
+    ) {
+        let req = request(POSITIVE, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        let mut wrong = p.clone();
+        wrong.result_kind = match expected {
+            ResultKind::Exact => ResultKind::Contained,
+            ResultKind::Contained | ResultKind::AuthenticatedMatches => ResultKind::Exact,
+        };
+        assert_eq!(
+            verify(method, &req, &wrong.encode(), &v),
+            Err(Rejection::ResultForm)
+        );
+        let accepted = verify(method, &req, &p.encode(), &v).unwrap();
+        assert_eq!(accepted.result_kind, expected);
+        assert_eq!(accepted.result, Answer::Ask(true));
+    }
+}
+
+#[test]
+fn selective_methods_refuse_select_at_both_protocol_boundaries() {
+    let (wallet, keys) = bank();
+    for method in [
+        &SelectiveDisclosure as &dyn ProofMethod,
+        &SelectiveDisclosureBbs,
+        &ZkRdf,
+    ] {
+        let mut req = request(POSITIVE, &keys, &[method]);
+        let mut p = prove(method, &req, &wallet, &options()).unwrap();
+        for query in [
+            SELECT,
+            "SELECT DISTINCT * { ?s ?p ?o }",
+            "SELECT DISTINCT ?s { ?s ?p ?o } LIMIT 1",
+            "ASK { ?s ?p ?o } LIMIT 1",
+        ] {
+            req.query = query.into();
+            p.request_digest = req.digest().unwrap();
+            assert_eq!(
+                prove(method, &req, &wallet, &options()),
+                Err(Rejection::RequiresCompleteDataset)
+            );
+            assert_eq!(
+                verify(method, &req, &p.encode(), &verifier(&Store::default())),
+                Err(Rejection::RequiresCompleteDataset)
+            );
+        }
+        req.query = "ASK { { SELECT ?s { ?s ?p ?o } } }".into();
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery)
+        );
+    }
+}
+
+#[test]
+fn selective_filters_require_a_binding_in_every_union_branch() {
+    let (wallet, keys) = bank();
+    let good = "ASK { { ?s ?p ?o } UNION { ?s ?p ?z } FILTER (?s = ?s) }";
+    let bad = "ASK { { ?s ?p ?o } UNION { ?x ?p ?z } FILTER (?s = ?s) }";
+    for method in [&SelectiveDisclosure, &SelectiveDisclosureBbs] {
+        let mut req = request(good, &keys, &[method]);
+        let mut p = prove(method, &req, &wallet, &options()).unwrap();
+        req.query = bad.into();
+        p.request_digest = req.digest().unwrap();
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery)
+        );
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Err(Rejection::UnsupportedQuery)
+        );
+    }
+}
+
+fn bbs_member(issuer: &str, method: &str) -> (sd::BaseCredential, IssuerKey) {
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    (
+        bbs_credential(issuer, method, &signing, "editor"),
+        IssuerKey {
+            issuer: issuer.into(),
+            verification_method: method.into(),
+            key: Key::Bbs2023(signing.public_key()),
+        },
+    )
+}
+
+fn bbs_credential(
+    issuer: &str,
+    method: &str,
+    signing: &sparq_zkrdf::bbs::SecretKey,
+    role: &str,
+) -> sd::BaseCredential {
+    let doc = format!(
+        "<{method}:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+         <{method}:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
+         _:member <urn:role> <urn:{role}> .
+         _:member <urn:team> <urn:blue> ."
+    );
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(doc.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    sd::issue_bbs(&triples, method, None, signing).unwrap()
+}
+
+#[test]
+fn bbs_holder_presents_one_credential_per_issuer_that_answers() {
+    let method = &SelectiveDisclosureBbs;
+    let (editor, key) = bbs_member("urn:issuer", "urn:key:1");
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let admin = bbs_credential("urn:issuer", "urn:key:2", &signing, "admin");
+    let keys = [
+        key,
+        IssuerKey {
+            issuer: "urn:issuer".into(),
+            verification_method: "urn:key:2".into(),
+            key: Key::Bbs2023(signing.public_key()),
+        },
+    ];
+    let wallet = Wallet {
+        bbs: vec![editor, admin],
+        ..Wallet::default()
+    };
+    // The holder's order puts one of the two first. Each query is answered
+    // only by one of them, so one of the two needs the second choice.
+    for role in ["editor", "admin"] {
+        let req = request(
+            &format!("ASK {{ ?x <urn:role> <urn:{role}> }}"),
+            &keys,
+            &[method],
+        );
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p)
+        );
+    }
+    // Neither credential answers alone, and a false ASK is refused as for one credential.
+    for query in [
+        "ASK { ?x <urn:role> <urn:owner> }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:admin> }",
+    ] {
+        let req = request(query, &keys, &[method]);
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::RequiresCompleteDataset),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn bbs_holder_presents_the_same_credential_in_either_wallet_order() {
+    let method = &SelectiveDisclosureBbs;
+    let signing = [1, 2].map(|_| sparq_zkrdf::bbs::SecretKey::generate());
+    let keys = [1, 2].map(|i| IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: format!("urn:key:{i}"),
+        key: Key::Bbs2023(signing[i - 1].public_key()),
+    });
+    let member = |i: usize| {
+        bbs_credential(
+            "urn:issuer",
+            &format!("urn:key:{i}"),
+            &signing[i - 1],
+            "editor",
+        )
+    };
+    let req = request("ASK { ?x <urn:role> <urn:editor> }", &keys, &[method]);
+    // Both answer. Report whether the presented credential is the first.
+    let presents_first = |bbs| {
+        let wallet = Wallet {
+            bbs,
+            ..Wallet::default()
+        };
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        let proof = String::from_utf8(proof_bytes(&p)).unwrap();
+        assert_ne!(proof.contains("urn:key:1"), proof.contains("urn:key:2"));
+        proof.contains("urn:key:1")
+    };
+    assert_eq!(
+        presents_first(vec![member(1), member(2)]),
+        presents_first(vec![member(2), member(1)])
+    );
+}
+
+#[test]
+fn bbs_holder_finds_a_later_choice_across_two_issuers() {
+    let method = &SelectiveDisclosureBbs;
+    let mut keys = Vec::new();
+    let mut wallet = Wallet::default();
+    for issuer in ["urn:a", "urn:b"] {
+        let signing = sparq_zkrdf::bbs::SecretKey::generate();
+        let vm = format!("{issuer}:key");
+        for i in 0..2 {
+            let role = format!("{}{i}", &issuer[4..]);
+            wallet
+                .bbs
+                .push(bbs_credential(issuer, &vm, &signing, &role));
+        }
+        keys.push(IssuerKey {
+            issuer: issuer.into(),
+            verification_method: vm,
+            key: Key::Bbs2023(signing.public_key()),
+        });
+    }
+    // Only the pair (a_i, b_j) answers. One of the four pairs is the last
+    // choice in each group.
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let query = format!("ASK {{ ?x <urn:role> <urn:a{i}> . ?y <urn:role> <urn:b{j}> }}");
+        let req = request(&query, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true), "{query}");
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p)
+        );
+    }
+}
+
+#[test]
+fn bbs_holder_moves_past_a_choice_over_the_size_limit() {
+    let method = &SelectiveDisclosureBbs;
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let key = IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: "urn:key".into(),
+        key: Key::Bbs2023(signing.public_key()),
+    };
+    let credential = |note: &str| {
+        let doc = format!(
+            "<urn:key:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+             <urn:key:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+             _:member <urn:role> <urn:editor> .
+             _:member <urn:note> \"{note}\" ."
+        );
+        let triples = oxttl::NTriplesParser::new()
+            .for_slice(doc.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        sd::issue_bbs(&triples, "urn:key", None, &signing).unwrap()
+    };
+    let req = request(
+        "ASK { ?x <urn:role> <urn:editor> . ?x <urn:note> ?n }",
+        std::slice::from_ref(&key),
+        &[method],
+    );
+    // The long note exceeds the disclosed document limit. Whichever of the
+    // two comes first in the holder's order, the short one is presented.
+    let long = || credential(&"x".repeat(9_000));
+    let single = Wallet {
+        bbs: vec![long()],
+        ..Wallet::default()
+    };
+    assert_eq!(
+        prove(method, &req, &single, &options()),
+        Err(Rejection::Capacity)
+    );
+    for k in 0..8 {
+        let wallet = Wallet {
+            bbs: vec![long(), credential(&format!("short {k}"))],
+            ..Wallet::default()
+        };
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+    }
+}
+
+#[test]
+fn bbs_holder_bounds_its_choices_per_issuer() {
+    let method = &SelectiveDisclosureBbs;
+    let limit = sparq_zkrdf::MAX_SELECTIONS;
+    let mut keys = Vec::new();
+    let mut wallet = Wallet::default();
+    // Nine and eight credentials from two issuers give 72 choices.
+    for (issuer, count) in [("urn:a", 9), ("urn:b", 8)] {
+        let signing = sparq_zkrdf::bbs::SecretKey::generate();
+        let vm = format!("{issuer}:key");
+        for i in 0..count {
+            let role = format!("role{i}");
+            wallet
+                .bbs
+                .push(bbs_credential(issuer, &vm, &signing, &role));
+        }
+        keys.push(IssuerKey {
+            issuer: issuer.into(),
+            verification_method: vm,
+            key: Key::Bbs2023(signing.public_key()),
+        });
+    }
+    let req = request("ASK { ?x <urn:team> <urn:blue> }", &keys, &[method]);
+    assert_eq!(
+        prove(method, &req, &wallet, &options()),
+        Err(Rejection::SelectionLimit { limit })
+    );
+}
+
+#[test]
+fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
+    use sha2::{Digest as _, Sha256};
+
+    let (base, key) = bbs_member("urn:issuer", "urn:key");
+    // A second credential of the same issuer, under another key.
+    let (other, other_key) = bbs_member("urn:issuer", "urn:key:2");
+    let keys = [key, other_key];
+    let method = &SelectiveDisclosureBbs;
+    for (query, second) in [
+        "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+         ASK { GRAPH vcq:verifiedIssuers { ?g1 vcq:verifiedIssuer ?i . ?g2 vcq:verifiedIssuer ?i }
+               FILTER(?g1 != ?g2) }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:editor> FILTER(?x != ?y) }",
+    ]
+    .into_iter()
+    .flat_map(|query| [(query, &base), (query, &other)])
+    {
+        let req = request(query, &keys, &[method]);
+        let digest = req.digest().unwrap();
+        let views = [
+            base.derive_bbs(&digest, |t| t.predicate.as_str() == "urn:role")
+                .unwrap(),
+            second.derive_bbs(&digest, |_| true).unwrap(),
+        ];
+        assert_ne!(views[0].document, views[1].document);
+        // Commit to the two canonical documents independently of holder admission.
+        let salt = [7u8; 32];
+        let mut hashes = views.each_ref().map(|v| Sha256::digest(&v.document));
+        hashes.sort();
+        let mut commitment = Sha256::new();
+        commitment.update(b"sparq:selective-disclosure:v1\0");
+        commitment.update(salt);
+        for hash in hashes {
+            commitment.update(hash);
+        }
+        let proof = serde_json::json!({
+            "request_digest": digest, "dataset": {"credentials": views, "salt": salt}
+        });
+        let p = AnswerPresentation {
+            method: method.declaration().iri.into(),
+            suite: sd::BBS_SUITE.into(),
+            request_digest: digest,
+            challenge: req.challenge,
+            audience: req.audience.clone(),
+            mode: Mode::Disclosed,
+            commitment: commitment.finalize().into(),
+            result_kind: ResultKind::Contained,
+            result: Answer::Ask(true),
+            proof: format!(
+                "u{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&proof).unwrap())
+            ),
+        };
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Err(Rejection::Credential),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn bbs_credential_graphs_are_distinct_by_issuer_even_across_keys() {
+    let method = &SelectiveDisclosureBbs;
+    for issuer in ["urn:a", "urn:b"] {
+        let (first, a) = bbs_member("urn:a", "urn:key:1");
+        let (second, b) = bbs_member(issuer, "urn:key:2");
+        let wallet = Wallet {
+            bbs: vec![first, second],
+            ..Wallet::default()
+        };
+        let req = request(
+            "ASK { GRAPH ?g1 { ?x <urn:role> <urn:editor> }
+                   GRAPH ?g2 { ?y <urn:role> <urn:editor> } FILTER(?g1 != ?g2) }",
+            &[a, b],
+            &[method],
+        );
+        let result = prove(method, &req, &wallet, &options());
+        if issuer == "urn:a" {
+            // The holder presents one of the two, over which the ASK is false.
+            assert_eq!(result, Err(Rejection::RequiresCompleteDataset));
+        } else {
+            let p = result.unwrap();
+            assert_eq!(p.result, Answer::Ask(true));
+            assert_eq!(
+                verify(method, &req, &p.encode(), &verifier(&Store::default())),
+                Ok(p)
+            );
+        }
+    }
+}
+
+#[test]
+fn zkrdf_requires_the_listed_issuer_for_the_signing_key() {
+    let (mut wallet, mut keys) = bank();
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    keys.push(IssuerKey {
+        issuer: "urn:registry".into(),
+        verification_method: "urn:registry#key".into(),
+        key: Key::Bbs(key.public_key()),
+    });
+    let claims = r#"
+        <urn:record> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+        <urn:record> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .
+        <urn:record> <urn:member> <urn:alice> .
+    "#;
+    let req = request("ASK { ?s <urn:member> ?o }", &keys, &[&ZkRdf]);
+    wallet.zkrdf = vec![sparq_zkrdf::issue(&key, claims).unwrap()];
+    assert_eq!(
+        prove(&ZkRdf, &req, &wallet, &options()),
+        Err(Rejection::Issuer)
+    );
+    wallet.zkrdf = vec![sparq_zkrdf::issue(&key, &claims.replace(ISSUER, "urn:registry")).unwrap()];
+    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    verify(&ZkRdf, &req, &p.encode(), &verifier(&Store::default())).unwrap();
+    keys.push(IssuerKey {
+        issuer: "urn:second".into(),
+        verification_method: "urn:second#key".into(),
+        key: Key::Bbs(key.public_key()),
+    });
+    let duplicate = request(&req.query, &keys, &[&ZkRdf]);
+    for candidate in [&wallet, &Wallet::default()] {
+        assert_eq!(
+            prove(&ZkRdf, &duplicate, candidate, &options()),
+            Err(Rejection::Issuer)
+        );
+    }
+}
+
+#[test]
+fn selective_limits_apply_across_the_whole_frame() {
+    let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:bank:sd".into(),
+        key: Key::P256(
+            signing
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes()
+                .try_into()
+                .unwrap(),
+        ),
+    }];
+    let req = request("ASK { ?s ?p ?o }", &keys, &[&SelectiveDisclosure]);
+    let issue = |id, count, size| {
+        let mut doc = format!(
+            "<urn:vc:{id}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:vc:{id}> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .\n"
+        );
+        for n in 0..count {
+            doc.push_str(&format!(
+                "<urn:vc:{id}> <urn:p:{n}> \"{}\" .\n",
+                "a".repeat(size)
+            ));
+        }
+        let triples = oxttl::NTriplesParser::new()
+            .for_slice(doc.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        sd::issue(&triples, "urn:bank:sd", None, &signing).unwrap()
+    };
+    let mut wallet = Wallet {
+        selective: (0..4).map(|id| issue(id, 1, 0)).collect(),
+        ..Wallet::default()
+    };
+    let p = prove(&SelectiveDisclosure, &req, &wallet, &options()).unwrap();
+    verify(
+        &SelectiveDisclosure,
+        &req,
+        &p.encode(),
+        &verifier(&Store::default()),
+    )
+    .unwrap();
+    for (count, size) in [(63, 0), (1, 7700)] {
+        wallet.selective = (0..4).map(|id| issue(id, count, size)).collect();
+        assert_eq!(
+            prove(&SelectiveDisclosure, &req, &wallet, &options()),
+            Err(Rejection::Capacity)
+        );
+        wallet.selective.pop();
+        prove(&SelectiveDisclosure, &req, &wallet, &options()).unwrap();
+    }
+}
+
+fn bank_with_matches() -> (Wallet, Vec<IssuerKey>) {
+    let (mut wallet, mut keys) = bank();
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    wallet
+        .zkrdf
+        .push(sparq_zkrdf::Profile::Matches.issue(&key, DOCUMENT).unwrap());
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    });
+    let ask = sparq_zkrdf::bbs::SecretKey::generate();
+    wallet
+        .zkrdf
+        .push(sparq_zkrdf::Profile::AskV3.issue(&ask, DOCUMENT).unwrap());
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:ask-v2".into(),
+        key: Key::BbsAskV3(ask.public_key()),
+    });
+    (wallet, keys)
+}
+
+#[test]
+fn zkrdf_binds_authenticated_projection_and_hidden_range_before_consumption() {
+    let (wallet, keys) = bank_with_matches();
+    let req = request(SELECT, &keys, &[&ZkRdfMatches, &SelectiveDisclosure]);
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["s".into()],
+            rows: vec![vec![Some("<urn:payment:2026-07>".into())]],
+        }
+    );
+    let inner: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
+    assert!(!inner["view"].to_string().contains("\"1310\""));
+    assert_eq!(inner["ranges"].as_array().unwrap().len(), 1);
+    let again = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(proof_bytes(&p).len(), proof_bytes(&again).len());
+    assert_eq!(p.encode().len(), again.encode().len());
+    let mut changed = p.clone();
+    changed.commitment = [0; 32];
+    let zero_bytes = changed.encode().len();
+    changed.commitment = [255; 32];
+    assert_eq!(zero_bytes, changed.encode().len());
+    assert_ne!(p.commitment, again.commitment);
+    let store = Store::default();
+    let v = verifier(&store);
+    for cell in [Some("<urn:other>".into()), None] {
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows[0][0] = cell;
+        assert!(verify(&ZkRdfMatches, &req, &bad.encode(), &v).is_err());
+    }
+    let mut bad = p.clone();
+    bad.result_kind = ResultKind::Exact;
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+        Err(Rejection::ResultForm)
+    );
+    let mut bad = p.clone();
+    edit_proof(&mut bad, |proof| proof["ranges"] = serde_json::json!([]));
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+        Err(Rejection::InvalidProof)
+    );
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p.clone()));
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &p.encode(), &v),
+        Err(Rejection::Replay)
+    );
+    assert_eq!(
+        prove(&SelectiveDisclosure, &req, &wallet, &options()),
+        Err(Rejection::RequiresCompleteDataset)
+    );
+}
+
+#[test]
+fn zkrdf_binds_construct_group_and_limit_in_the_protocol() {
+    let (wallet, keys) = bank_with_matches();
+    for q in [
+        "CONSTRUCT { ?s <urn:v> ?v } WHERE { ?s <https://bank.example/vocab#amount> ?v }",
+        "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v } GROUP BY ?s LIMIT 1",
+    ] {
+        let req = request(q, &keys, &[&ZkRdfMatches]);
+        let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        let mut bad = p.clone();
+        match &mut bad.result {
+            Answer::Construct { nquads } => {
+                assert_eq!(
+                    nquads,
+                    "<urn:payment:2026-07> <urn:v> \"1310\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+                );
+                *nquads = nquads.replace("1310", "1010");
+            }
+            Answer::Select { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                rows[0][0] = Some("<urn:wrong>".into());
+            }
+            Answer::Ask(_) => unreachable!(),
+        }
+        assert_eq!(
+            verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+            Err(Rejection::ResultMismatch)
+        );
+        let mut bad = p.clone();
+        edit_proof(&mut bad, |proof| {
+            proof["signatures"] = serde_json::json!([])
+        });
+        assert_eq!(
+            verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+            Err(Rejection::InvalidProof)
+        );
+        assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p));
+    }
+    let q = "SELECT ?s (COUNT(?v) AS ?n) { ?s <https://bank.example/vocab#amount> ?v } GROUP BY ?s";
+    let req = request(q, &keys, &[&ZkRdfMatches]);
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::RequiresCompleteDataset)
+    );
+}
+
+#[test]
+fn zk_profiles_bind_different_methods_and_result_kinds_into_the_request() {
+    let (wallet, keys) = bank_with_matches();
+    assert_ne!(ZkRdf.declaration().iri, ZkRdfMatches.declaration().iri);
+    for (q, method, other) in [
+        (
+            SELECT,
+            &ZkRdfMatches as &dyn ProofMethod,
+            &ZkRdf as &dyn ProofMethod,
+        ),
+        (
+            POSITIVE,
+            &ZkRdf as &dyn ProofMethod,
+            &ZkRdfMatches as &dyn ProofMethod,
+        ),
+    ] {
+        let req = request(q, &keys, &[method, other]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let refusal = if q == SELECT {
+            Rejection::RequiresCompleteDataset
+        } else {
+            Rejection::UnsupportedQuery
+        };
+        assert_eq!(prove(other, &req, &wallet, &options()), Err(refusal));
+        let mut altered = req.clone();
+        altered
+            .methods
+            .iter_mut()
+            .find(|m| m.iri == p.method)
+            .unwrap()
+            .result_kind = other.declaration().result_kind;
+        assert_ne!(req.digest().unwrap(), altered.digest().unwrap());
+        assert_eq!(
+            prove(method, &altered, &wallet, &options()),
+            Err(Rejection::Pin)
+        );
+        let store = Store::default();
+        let v = verifier(&store);
+        let expected = if q == SELECT {
+            Rejection::Malformed
+        } else {
+            Rejection::Method
+        };
+        assert_eq!(verify(other, &req, &p.encode(), &v), Err(expected));
+        let mut wrong = p.clone();
+        wrong.method = other.declaration().iri.into();
+        wrong.suite = other.declaration().suite.into();
+        wrong.result_kind = other.declaration().result_kind;
+        assert_eq!(verify(other, &req, &wrong.encode(), &v), Err(refusal));
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
+    }
+}
+
+#[test]
+fn zk_ask_checks_the_original_algebra_at_both_endpoints() {
+    let (wallet, keys) = bank();
+    let req = request(POSITIVE, &keys, &[&ZkRdf]);
+    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let v = verifier(&store);
+    for (q, expected) in [
+        (
+            "ASK { ?s ?p ?o } LIMIT 10",
+            Rejection::RequiresCompleteDataset,
+        ),
+        (
+            "ASK { ?s ?p ?o } VALUES ?s { <urn:record> }",
+            Rejection::UnsupportedQuery,
+        ),
+        (
+            "ASK { ?s ?p ?o OPTIONAL { ?s ?p ?v } }",
+            Rejection::RequiresCompleteDataset,
+        ),
+        (
+            "ASK { ?s ?p ?o } OFFSET 1",
+            Rejection::RequiresCompleteDataset,
+        ),
+    ] {
+        let mut changed = req.clone();
+        changed.query = q.into();
+        let mut envelope = p.clone();
+        envelope.request_digest = changed.digest().unwrap();
+        assert_eq!(prove(&ZkRdf, &changed, &wallet, &options()), Err(expected));
+        assert_eq!(
+            verify(&ZkRdf, &changed, &envelope.encode(), &v),
+            Err(expected)
+        );
+    }
+    assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p));
+}
+
+#[test]
+fn zk_original_ask_keeps_the_carrier_allowlist_and_local_errors() {
+    let (wallet, keys) = bank_with_matches();
+    let (old, new) = (&ZkRdf as &dyn ProofMethod, &ZkRdfAskV3 as &dyn ProofMethod);
+    for (compact, spaced) in [("-1", "- 1"), ("7", "+ 7")] {
+        let q = format!(
+            "ASK {{ ?s <https://bank.example/vocab#amount> ?n FILTER(?n >= {compact} && ?n <= 1310) }}"
+        );
+        let req = request(&q, &keys, &[old, new]);
+        let p = prove(old, &req, &wallet, &options()).unwrap();
+        let mut other = req.clone();
+        other.query = q.replacen(compact, spaced, 1);
+        let mut rebound = p.clone();
+        rebound.request_digest = other.digest().unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        assert_eq!(
+            prove(old, &other, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery)
+        );
+        // A post-proof check alone gives the same refusal on a full
+        // wallet. Admission must also precede an empty-wallet error.
+        assert_eq!(
+            prove(old, &other, &Wallet::default(), &options()),
+            Err(Rejection::UnsupportedQuery)
+        );
+        assert_eq!(
+            verify(old, &other, &rebound.encode(), &v),
+            Err(Rejection::UnsupportedQuery)
+        );
+        let current = prove(new, &other, &wallet, &options()).unwrap();
+        assert_eq!(
+            verify(new, &other, &current.encode(), &verifier(&Store::default())),
+            Ok(current)
+        );
+        if compact == "7" {
+            // Attached plus is an integer token. The original native
+            // integer check rejects its noncanonical spelling.
+            other.query = q.replacen(compact, "+7", 1);
+            assert_eq!(
+                prove(old, &other, &wallet, &options()),
+                Err(Rejection::ZkRdf(sparq_zkrdf::Error::UnsupportedComparison))
+            );
+        }
+        other = req.clone();
+        other.commitment = Some([0; 32]);
+        assert_eq!(
+            prove(old, &other, &wallet, &options()),
+            Err(Rejection::Commitment)
+        );
+        other.commitment = None;
+        other.max_presentation_bytes = proof_bytes(&p).len() as u32 + 200;
+        assert_eq!(
+            prove(old, &other, &wallet, &options()),
+            Err(Rejection::PresentationSize)
+        );
+        other.max_presentation_bytes = 100;
+        assert_eq!(
+            prove(old, &other, &wallet, &options()),
+            Err(Rejection::Capacity)
+        );
+        assert_eq!(verify(old, &req, &p.encode(), &v), Ok(p));
+    }
+}
+
+#[test]
+fn zk_issuer_key_authorization_is_bound_to_the_requested_suite() {
+    let (wallet, keys) = bank_with_matches();
+    assert_ne!(ZkRdf.declaration().suite, ZkRdfMatches.declaration().suite);
+    for (q, method, other) in [
+        (
+            POSITIVE,
+            &ZkRdf as &dyn ProofMethod,
+            &ZkRdfMatches as &dyn ProofMethod,
+        ),
+        (
+            SELECT,
+            &ZkRdfMatches as &dyn ProofMethod,
+            &ZkRdf as &dyn ProofMethod,
+        ),
+    ] {
+        let req = request(q, &keys, &[method, other]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let mut wrong = req.clone();
+        wrong
+            .keys
+            .retain(|k| k.key.suite() != method.declaration().suite);
+        assert_eq!(
+            prove(method, &wrong, &wallet, &options()),
+            Err(Rejection::Issuer)
+        );
+        let mut envelope = p.clone();
+        envelope.request_digest = wrong.digest().unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        assert_eq!(
+            verify(method, &wrong, &envelope.encode(), &v),
+            Err(Rejection::Issuer)
+        );
+        envelope = p.clone();
+        envelope.suite = other.declaration().suite.into();
+        assert_eq!(
+            verify(method, &req, &envelope.encode(), &v),
+            Err(Rejection::Method)
+        );
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
+    }
+}
+
+#[test]
+fn zk_available_matches_is_a_holder_choice_with_an_unchanged_verifier() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    let doc = format!(
+        r#"{DOCUMENT}
+<urn:other> <https://bank.example/vocab#amount> "1310.0"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let q = "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v FILTER(?v = 1310) }";
+    let req = request(q, &keys, &[&ZkRdfMatches]);
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+    );
+    let holder = ZkRdfMatches.available();
+    assert_eq!(holder.declaration(), ZkRdfMatches.declaration());
+    let p = prove(&holder, &req, &wallet, &options()).unwrap();
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["s".into()],
+            rows: vec![vec![Some("<urn:payment:2026-07>".into())]],
+        }
+    );
+    let store = Store::default();
+    let v = verifier(&store);
+    let mut bad = p.clone();
+    let Answer::Select { rows, .. } = &mut bad.result else {
+        unreachable!()
+    };
+    rows[0][0] = Some("<urn:other>".into());
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+        Err(Rejection::ResultMismatch)
+    );
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p));
+}
+
+#[test]
+fn zk_separate_masks_disclose_one_chain_match_under_the_original_offer() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    let doc = format!(
+        "{DOCUMENT}\n<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n<urn:c> <urn:p> <urn:d> ."
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let q = "SELECT ?x { ?x <urn:p> ?y . ?y <urn:p> ?z }";
+    let req = request(q, &keys, &[&ZkRdfMatches]);
+    let ordinary = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    let holder = ZkRdfMatches.separate_masks();
+    assert_eq!(holder.declaration(), ZkRdfMatches.declaration());
+    let p = prove(&holder, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.request_digest, ordinary.request_digest);
+    assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["x".into()],
+            rows: vec![vec![Some("<urn:a>".into())]],
+        }
+    );
+    assert!(
+        String::from_utf8(proof_bytes(&ordinary))
+            .unwrap()
+            .contains("urn:b")
+    );
+    assert!(
+        !String::from_utf8(proof_bytes(&p))
+            .unwrap()
+            .contains("urn:b")
+    );
+    let store = Store::default();
+    let v = verifier(&store);
+    let mut bad = p.clone();
+    bad.result = ordinary.result;
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+        Err(Rejection::ResultMismatch)
+    );
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p.clone()));
+    assert_eq!(
+        verify(&holder, &req, &p.encode(), &v),
+        Err(Rejection::Replay)
+    );
+}
+
+#[test]
+fn zk_detached_public_constants_do_not_require_a_second_range_proof() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    // The second pattern discloses an amount which also matches the
+    // first pattern. The comparison rejects it in the signed graph.
+    let doc = format!(
+        r#"{DOCUMENT}
+<urn:payment:2026-07> <https://bank.example/vocab#amount> "4"^^<http://www.w3.org/2001/XMLSchema#int> ."#
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let query = r#"SELECT ?s {
+        ?s <https://bank.example/vocab#amount> ?v, "4"^^<http://www.w3.org/2001/XMLSchema#int> .
+        FILTER(?v = 1310)
+    }"#;
+    let req = request(query, &keys, &[&ZkRdfMatches]);
+    let available = ZkRdfMatches.available();
+    let separate = ZkRdfMatches.separate_masks();
+    let mut size = None;
+    for method in [&ZkRdfMatches as &dyn ProofMethod, &available, &separate] {
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let wire = p.encode();
+        assert_eq!(*size.get_or_insert(wire.len()), wire.len());
+        assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![Some("<urn:payment:2026-07>".into())]],
+            }
+        );
+        let store = Store::default();
+        let v = verifier(&store);
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows[0][0] = Some("<urn:account>".into());
+        assert_eq!(
+            verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+            Err(Rejection::ResultMismatch)
+        );
+        assert_eq!(verify(&ZkRdfMatches, &req, &wire, &v), Ok(p));
+        assert_eq!(verify(method, &req, &wire, &v), Err(Rejection::Replay));
+    }
+}
+
+#[test]
+fn zk_detached_search_keeps_the_short_witness_as_the_budget_grows() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: "urn:issuer:0".into(),
+        verification_method: "urn:issuer:0#key".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    let doc = format!(
+        "<urn:vc:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc:0> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:0> .\n\
+         <urn:a> <http://a.org/{}> <urn:v> .\n<urn:a> <urn:p> <urn:v> .",
+        "x".repeat(1900)
+    );
+    let long = doc.replace("<urn:a> <urn:p> <urn:v> .", "");
+    let wallet = Wallet {
+        zkrdf: [&long, &doc]
+            .map(|data| sparq_zkrdf::Profile::Matches.issue(&key, data).unwrap())
+            .to_vec(),
+        ..Wallet::default()
+    };
+    let query = "SELECT DISTINCT ?s { ?s ?p <urn:v> }";
+    let mut req = request(query, &keys, &[&ZkRdfMatches]);
+    let mut size = None;
+    for cap in [4000, 5000, 10000] {
+        req.max_presentation_bytes = cap;
+        let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.request_digest, req.digest().unwrap());
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![Some("<urn:a>".into())]]
+            }
+        );
+        assert!(p.encode().len() <= cap as usize);
+        assert_eq!(*size.get_or_insert(p.encode().len()), p.encode().len());
+        assert!(
+            !String::from_utf8(proof_bytes(&p))
+                .unwrap()
+                .contains("http://a.org/")
+        );
+        assert_eq!(
+            verify(
+                &ZkRdfMatches,
+                &req,
+                &p.encode(),
+                &verifier(&Store::default())
+            ),
+            Ok(p)
+        );
+    }
+    req.max_presentation_bytes = size.unwrap() as u32;
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.encode().len(), req.max_presentation_bytes as usize);
+    assert_eq!(
+        verify(
+            &ZkRdfMatches,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Ok(p)
+    );
+    req.max_presentation_bytes -= 1;
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+    );
+
+    // One candidate uses a single long predicate.
+    // Its native proof fits but the carrier needs the two-triple witness.
+    let doc = doc.replace(
+        "<urn:a> <urn:p> <urn:v> .",
+        "<urn:a> <urn:p> <urn:x> .\n<urn:a> <urn:q> <urn:x> .",
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let query = "SELECT DISTINCT ?s { { ?s ?p <urn:v> } UNION { ?s <urn:p> ?x ; <urn:q> ?x } }";
+    let mut req = request(query, &keys, &[&ZkRdfMatches]);
+    req.max_presentation_bytes = 5000;
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    let proof = String::from_utf8(proof_bytes(&p)).unwrap();
+    assert!(!proof.contains("http://a.org/"));
+    assert!(proof.contains("urn:p") && proof.contains("urn:q"));
+    assert_eq!(
+        verify(
+            &ZkRdfMatches,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Ok(p)
+    );
+}
+
+#[test]
+fn zk_extended_wallet_failures_share_a_public_refusal_after_admission() {
+    let (wallet, keys) = bank_with_matches();
+    let refused = Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable);
+    let available = ZkRdfMatches.available();
+    let separate = ZkRdfMatches.separate_masks();
+    for (method, query) in [
+        (
+            &ZkRdfAskV3 as &dyn ProofMethod,
+            "ASK { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
+            &ZkRdfMatches,
+            "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
+            &available,
+            "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
+            &separate,
+            "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+    ] {
+        let mut req = request(query, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p.clone())
+        );
+        assert_eq!(
+            prove(method, &req, &Wallet::default(), &options()),
+            Err(refused)
+        );
+        req.commitment = Some([0; 32]);
+        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+        req.commitment = None;
+        req.max_presentation_bytes = (p.encode().len() - 1) as u32;
+        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Err(Rejection::PresentationSize)
+        );
+        req.max_presentation_bytes = 100;
+        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+    }
+}
+
+#[test]
+fn zk_unavailable_issuer_cannot_change_a_fixed_offer() {
+    use sparq_zkrdf::{Profile, bbs::SecretKey};
+
+    let (mut wallet, mut keys) = bank_with_matches();
+    let wrong_issuer = SecretKey::generate();
+    let wrong_suite = SecretKey::generate();
+    keys.extend([
+        IssuerKey {
+            issuer: "urn:registry".into(),
+            verification_method: "urn:registry#key".into(),
+            key: Key::BbsMatches(wrong_issuer.public_key()),
+        },
+        IssuerKey {
+            issuer: ISSUER.into(),
+            verification_method: "urn:bank:ask".into(),
+            key: Key::Bbs(wrong_suite.public_key()),
+        },
+    ]);
+    // Keep the request, signing keys, document lengths and issuer values
+    // fixed. A smaller subject from either unrelated graph would win LIMIT.
+    let extra = DOCUMENT.replace("2026-07", "2026-01");
+    assert_eq!(extra.len(), DOCUMENT.len());
+    let unrelated =
+        [&wrong_issuer, &wrong_suite].map(|key| Profile::Matches.issue(key, &extra).unwrap());
+    let base = wallet.zkrdf.clone();
+    let separate = ZkRdfMatches.separate_masks();
+    let available = ZkRdfMatches.available();
+    for q in [
+        "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v } LIMIT 1",
+        "CONSTRUCT { ?s <urn:amount> ?v } WHERE { ?s <https://bank.example/vocab#amount> ?v }",
+    ] {
+        let req = request(q, &keys, &[&ZkRdfMatches]);
+        wallet.zkrdf.clone_from(&base);
+        let mut expected = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+        let bytes = expected.encode().len();
+        expected.commitment = [0; 32];
+        expected.proof.clear();
+        for method in [&ZkRdfMatches as &dyn ProofMethod, &available, &separate] {
+            wallet.zkrdf = unrelated.to_vec();
+            assert_eq!(
+                prove(method, &req, &wallet, &options()),
+                Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+            );
+            wallet.zkrdf.extend_from_slice(&base);
+            let mut p = prove(method, &req, &wallet, &options()).unwrap();
+            let wire = p.encode();
+            assert_eq!(wire.len(), bytes);
+            let store = Store::default();
+            let v = verifier(&store);
+            let mut bad = p.clone();
+            edit_proof(&mut bad, |value| value["view"][0]["issuer"] = 1.into());
+            assert!(verify(&ZkRdfMatches, &req, &bad.encode(), &v).is_err());
+            assert_eq!(verify(&ZkRdfMatches, &req, &wire, &v), Ok(p.clone()));
+            assert_eq!(
+                verify(&ZkRdfMatches, &req, &wire, &v),
+                Err(Rejection::Replay)
+            );
+            p.commitment = [0; 32];
+            p.proof.clear();
+            assert_eq!(p, expected);
+        }
+    }
+}
+
+#[test]
+fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
+    let (wallet, keys) = bank_with_matches();
+    let query = "ASK { ?s <https://bank.example/vocab#amount> ?v }";
+    let methods: [&dyn ProofMethod; 3] = [&ZkRdf, &ZkRdfAskV3, &ZkRdfMatches];
+    let req = request(query, &keys, &methods);
+    assert_eq!(
+        ZkRdfAskV3.declaration().iri,
+        "urn:sparq:vcq:method:zkrdf:v3"
+    );
+    assert_eq!(ZkRdfAskV3.declaration().suite, "zkrdf-bbs-sha256-v2");
+    for method in &methods[..2] {
+        let method = *method;
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let mut missing = req.clone();
+        missing
+            .keys
+            .retain(|k| k.key.suite() != method.declaration().suite);
+        assert_eq!(
+            prove(method, &missing, &wallet, &options()),
+            Err(Rejection::Issuer)
+        );
+        let store = Store::default();
+        let v = verifier(&store);
+        for other in methods {
+            if other.declaration() == method.declaration() {
+                continue;
+            }
+            let mut rebound = p.clone();
+            rebound.method = other.declaration().iri.into();
+            rebound.suite = other.declaration().suite.into();
+            rebound.result_kind = other.declaration().result_kind;
+            assert!(verify(other, &req, &rebound.encode(), &v).is_err());
+        }
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p.clone()));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &v),
+            Err(Rejection::Replay)
+        );
+    }
+    let mut zero = req.clone();
+    zero.max_result_size = 0;
+    let p = prove(&ZkRdf, &zero, &wallet, &options()).unwrap();
+    assert_eq!(p.encode(), serde_json::to_vec(&p).unwrap());
+    assert_eq!(
+        verify(&ZkRdf, &zero, &p.encode(), &verifier(&Store::default())),
+        Ok(p)
+    );
+    assert_eq!(
+        prove(&ZkRdfAskV3, &zero, &wallet, &options()),
+        Err(Rejection::ResultSize)
+    );
+    let (original, mut keys) = bank();
+    let pk = keys
+        .iter()
+        .find_map(|k| {
+            if let Key::Bbs(pk) = k.key {
+                Some(pk)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:other".into(),
+        key: Key::BbsAskV3(pk),
+    });
+    let offer = request(query, &keys, &methods);
+    assert_eq!(
+        prove(&ZkRdfAskV3, &offer, &original, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+    );
+}
+
+#[test]
+fn original_ask_refuses_new_carrier_variants_before_the_digest() {
+    let (wallet, keys) = bank_with_matches();
+    let req = request(POSITIVE, &keys, &[&ZkRdf]);
+    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let v = verifier(&store);
+    for stale in [false, true] {
+        let mut bad = p.clone();
+        if stale {
+            bad.request_digest[0] ^= 1;
+            assert_eq!(
+                verify(&ZkRdf, &req, &bad.encode(), &v),
+                Err(Rejection::RequestDigest)
+            );
+        }
+        let mut kind = bad.clone();
+        kind.result_kind = ResultKind::AuthenticatedMatches;
+        bad.result = Answer::Construct {
+            nquads: String::new(),
+        };
+        for changed in [kind, bad] {
+            assert_eq!(
+                verify(&ZkRdf, &req, &changed.encode(), &v),
+                Err(Rejection::Malformed)
+            );
+        }
+    }
+    assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p));
+    let req = request(SELECT, &keys, &[&ZkRdfMatches]);
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(
+        verify(
+            &ZkRdfMatches,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Ok(p)
+    );
+}
+
+#[test]
+fn zk_detached_bag_uses_the_remaining_envelope_budget_for_the_same_offer() {
+    let keys = [1, 2].map(|n| sparq_zkrdf::bbs::SecretKey::from_bytes(&[n; 32]).unwrap());
+    let issuers = [0, 1].map(|i| IssuerKey {
+        issuer: format!("urn:issuer:{i}"),
+        verification_method: format!("urn:issuer:{i}#key"),
+        key: Key::BbsMatches(keys[i].public_key()),
+    });
+    let mut wallet = Wallet::default();
+    for (i, pred) in ["p", "q"].into_iter().enumerate() {
+        let doc = format!(
+            "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n\
+             <urn:a> <urn:{pred}> <urn:v> ."
+        );
+        wallet
+            .zkrdf
+            .push(sparq_zkrdf::Profile::Matches.issue(&keys[i], &doc).unwrap());
+    }
+    let mut req = request("SELECT ?s { ?s ?p <urn:v> }", &issuers, &[&ZkRdfMatches]);
+    let expected = |n| Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![Some("<urn:a>".into())]; n],
+    };
+    let check = |req: &Request, wallet: &Wallet, n| {
+        let p = prove(&ZkRdfMatches, req, wallet, &options()).unwrap();
+        assert_eq!(p.result, expected(n));
+        let mut changed = p.clone();
+        changed.result = expected(3 - n);
+        let store = Store::default();
+        let v = verifier(&store);
+        assert!(verify(&ZkRdfMatches, req, &changed.encode(), &v).is_err());
+        let bytes = p.encode();
+        assert_eq!(verify(&ZkRdfMatches, req, &bytes, &v), Ok(p));
+        bytes.len() as u32
+    };
+    req.max_result_size = 2;
+    let full = check(&req, &wallet, 2);
+    req.max_result_size = 1;
+    let single = check(&req, &wallet, 1);
+    assert!(full > single);
+    req.max_result_size = 2;
+    for _ in 0..2 {
+        req.max_presentation_bytes = single;
+        assert_eq!(check(&req, &wallet, 1), single);
+        req.max_presentation_bytes -= 1;
+        assert_eq!(
+            prove(&ZkRdfMatches, &req, &wallet, &options()),
+            Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+        );
+        req.max_presentation_bytes = full;
+        assert_eq!(check(&req, &wallet, 2), full);
+        wallet.zkrdf.reverse();
+    }
 }

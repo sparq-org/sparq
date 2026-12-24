@@ -13,7 +13,7 @@ use sparq_zk::Fr;
 use sparq_zk_query::{
     credential::{Credential, VERIFIED_ISSUER, VERIFIED_ISSUERS},
     driver::BackendWitness,
-    plan::Plan,
+    plan::{CommitmentHash, Plan},
     Error,
 };
 
@@ -26,7 +26,10 @@ pub(crate) struct Quad {
     pub object_enc: W,
 }
 pub(crate) fn same(c: &Circuit, a: TermWire, b: TermWire) -> W {
-    [0, 1, 2, 7]
+    // The identity comes last: for signed resources the other fields are
+    // shared constant wires, so their reused flags and partial product are
+    // shared by every row compared against the same term.
+    [0, 1, 7, 2]
         .into_iter()
         .fold(c.one(), |v, i| c.mul(v, c.eq(a[i], b[i])))
 }
@@ -38,9 +41,20 @@ pub(crate) fn property(
     object: Option<TermWire>,
     active: W,
 ) -> TermWire {
+    property_hits(c, rows, subject, predicate, object, active).0
+}
+/// The selected cell and the per-row hit flags, at most one of them set.
+pub(crate) fn property_hits(
+    c: &Circuit,
+    rows: &[Quad],
+    subject: Option<TermWire>,
+    predicate: &str,
+    object: Option<TermWire>,
+    active: W,
+) -> (TermWire, Vec<W>) {
     let p = term::fixed(c, &term::iri(predicate));
     let mut found = Vec::new();
-    let mut out = [c.zero(); 8];
+    let mut picks = Vec::new();
     for q in rows {
         let [s, pred, o, _] = q.cells;
         let mut hit = c.mul(q.active, same(c, p, pred));
@@ -51,11 +65,14 @@ pub(crate) fn property(
             hit = c.mul(hit, same(c, o, w));
         }
         found.push(hit);
-        let cell = if subject.is_some() { o } else { s };
-        out = std::array::from_fn(|i| c.select(hit, cell[i], out[i]));
+        picks.push((hit, if subject.is_some() { o } else { s }));
     }
-    c.constrain(c.sum(found), active);
-    out
+    c.constrain(c.sum(found.iter().copied()), active);
+    // Each hit is a product of booleans and the hits sum to the boolean
+    // `active`, so at most one is set. The sum of hit * cell is then exactly
+    // the selected cell, or zero, as a chain of selects would give.
+    let cell = std::array::from_fn(|i| c.sum(picks.iter().map(|&(hit, cell)| c.mul(hit, cell[i]))));
+    (cell, found)
 }
 
 fn root(c: &Circuit, mut leaves: Vec<W>, active: &[W]) -> W {
@@ -102,8 +119,9 @@ pub(crate) fn dataset(
     c.range(c.sub(bound, count), 32);
     let hidden = public.words[64];
     c.range(hidden, 1);
-    c.constrain(public.revealed[0], c.mul(c.not(hidden), count));
+    c.constrain(public.revealed[0], c.and_not(count, hidden));
     let mut messages = Vec::new();
+    let mut identities = Vec::new();
     let mut used = Vec::new();
     let mut dataset = Vec::new();
     let limits = plan.opening_profile().limits();
@@ -152,6 +170,7 @@ pub(crate) fn dataset(
         let mut leaves = vec![];
         let mut flags = vec![];
         let mut previous = None;
+        let mut content = c.hash(&[c.constant(suite::CONTENT_DOMAIN), qcount]);
         let mut quads = Vec::new();
         let assertion = term::iri(VERIFIED_ISSUER);
         for j in 0..n {
@@ -180,6 +199,9 @@ pub(crate) fn dataset(
                 c.implies(live, c.field_lt(prior, hash), c.one());
             }
             previous = Some(hash);
+            // MRK-35 uses the strictly ordered hashes before leaf salting.
+            // Omit inactive rows even when two slot capacities differ.
+            content = c.select(live, c.hash(&[content, hash]), content);
             let leaf_salt = c.hash(&[c.constant(suite::SALT_DOMAIN), salt, c.constant(j)]);
             leaves.push(c.mul(
                 live,
@@ -216,7 +238,7 @@ pub(crate) fn dataset(
             }
         }
         let created = term::object(c, created, limits.created as usize)?;
-        scalar::check(c, &created)?;
+        scalar::check_time(c, &created)?;
         c.fix(
             c.sub(
                 created.cell[1],
@@ -255,7 +277,7 @@ pub(crate) fn dataset(
             message,
             c.mul(active, hidden),
         );
-        let released = c.mul(active, c.not(hidden));
+        let released = c.and_not(active, hidden);
         c.constrain(c.mul(released, message), public.revealed[1 + i]);
         c.constrain(c.mul(released, key), public.revealed[1 + cap + i]);
         messages.push(c.mul(active, message));
@@ -269,7 +291,20 @@ pub(crate) fn dataset(
             Some(vc),
             active,
         );
-        let issuer = property(
+        // C4 requires at least one subject, independently of holder binding.
+        // Unlike issuer, credentialSubject can have several values.
+        let predicate = term::fixed(
+            c,
+            &term::iri("https://www.w3.org/2018/credentials#credentialSubject"),
+        );
+        let subjects = c.sum(quads.iter().map(|q| {
+            c.mul(
+                q.active,
+                c.mul(same(c, q.cells[0], subject), same(c, q.cells[1], predicate)),
+            )
+        }));
+        c.constrain(c.not(c.is(subjects, 0)), active);
+        let (issuer, hits) = property_hits(
             c,
             &quads,
             Some(subject),
@@ -280,14 +315,14 @@ pub(crate) fn dataset(
         c.constrain(issuer[1], active);
         // An IRI has no key. Recover its signed encoding from the same
         // uniquely selected object, never from a supplied issuer name.
-        let pred = term::fixed(c, &term::iri("https://www.w3.org/2018/credentials#issuer"));
-        let issuer_enc = c.sum(quads.iter().map(|q| {
-            let hit = c.mul(
-                q.active,
-                c.mul(same(c, q.cells[0], subject), same(c, q.cells[1], pred)),
-            );
-            c.mul(hit, q.object_enc)
-        }));
+        // The hits are the selection flags already constrained above.
+        let issuer_enc = c.sum(
+            quads
+                .iter()
+                .zip(hits)
+                .map(|(q, hit)| c.mul(hit, q.object_enc)),
+        );
+        identities.push((issuer_enc, content));
         let leaf = c.hash(&[
             c.constant(0x5643515f454b4559u64),
             issuer_enc,
@@ -336,13 +371,17 @@ pub(crate) fn dataset(
             object_enc: issuer_enc,
         });
     }
+    c.section.set("credential distinctness");
+    crypto::distinct_credentials(c, &identities, &used);
     c.section.set("commitment");
-    crypto::commitment(
-        c,
-        &messages,
-        &used,
-        input.map_or([0; 32], |x| x.salt),
-        &public.words[32..64],
-    );
+    let salt = input.map_or([0; 32], |x| x.salt);
+    match plan.commitment_hash() {
+        CommitmentHash::Sha256 => {
+            crypto::commitment(c, &messages, &used, salt, &public.words[32..64])
+        }
+        CommitmentHash::Poseidon2 => {
+            crypto::poseidon2_commitment(c, &messages, &used, count, salt, &public.words[32..64])
+        }
+    }
     Ok(dataset)
 }

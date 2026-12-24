@@ -266,6 +266,7 @@ impl Fixture {
             blob: Arc::new(self.backend.clone()),
             blob_scope: BlobScopePolicy::Solid,
             body_cache: Arc::new(BodyCache::disabled()),
+            failed_folds: Default::default(),
             lifecycle: Default::default(),
             history: Default::default(),
             holding: Default::default(),
@@ -282,6 +283,49 @@ impl Fixture {
 const ALICE: &str = "https://pod.example/alice/file";
 const BOB: &str = "https://pod.example/bob/file";
 const BODY: &[u8] = b"the original resource bytes";
+
+#[tokio::test]
+async fn enabling_encryption_preserves_the_failed_fold_cooldown() {
+    let counters = BackendCounters::new();
+    let plain = CompositeStore::new(
+        InMemorySparqClient::new(),
+        CountingBlobStore::new(InMemoryBlobStore::new(), counters.clone()),
+    );
+    plain
+        .write(ALICE, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let insert = Bytes::from_static(b"insert\n");
+    let mut expected = Vec::new();
+    for _ in 0..32 {
+        plain.append(ALICE, insert.clone()).await.unwrap();
+        expected.extend_from_slice(&insert);
+    }
+    let snapshot = plain.meta(ALICE).await.unwrap().unwrap();
+    // The next insert makes the snapshot's fold lose the index comparison.
+    let later = Bytes::from_static(b"later\n");
+    plain.append(ALICE, later.clone()).await.unwrap();
+    let writes = counters.measure();
+    assert_eq!(plain.read_at(ALICE, &snapshot).await.unwrap(), expected);
+    assert_eq!(writes.delta().blob_puts, 1);
+
+    let encrypted = plain
+        .encrypt_blobs(provider(0x31), CryptScheme::Solid, CryptOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(encrypted.read_at(ALICE, &snapshot).await.unwrap(), expected);
+    assert_eq!(
+        writes.delta().blob_puts,
+        1,
+        "no second fold of the stale snapshot"
+    );
+    expected.extend_from_slice(&later);
+    assert_eq!(encrypted.read(ALICE).await.unwrap().body, expected);
+    assert_eq!(writes.delta().blob_puts, 2, "the current snapshot can fold");
+    let folded = encrypted.meta(ALICE).await.unwrap().unwrap();
+    assert_eq!(folded.append_seq, 0);
+    assert!(envelope_key(&folded.blob_key));
+}
 
 #[tokio::test]
 async fn encrypted_inserts_and_folds_keep_scoped_snapshots() {
@@ -1320,6 +1364,7 @@ async fn composite_write_paths_are_scoped_and_etags_remain_plaintext_derived() {
         )),
         blob_scope: BlobScopePolicy::Solid,
         body_cache: Arc::new(BodyCache::disabled()),
+        failed_folds: store.failed_folds,
         lifecycle: store.lifecycle,
         history: store.history,
         holding: Default::default(),

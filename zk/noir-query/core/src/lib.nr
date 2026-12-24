@@ -1,6 +1,7 @@
 // Research-grade and externally unaudited.
 pub mod suite_constants;
 pub mod suite;
+pub mod credential_content;
 pub mod term;
 mod term_key;
 mod term_float;
@@ -74,3 +75,11 @@ mod suite_mixed_tests;
 
 pub mod ops_path;
 mod ops_path_tests;
+pub mod rdfc;
+pub mod ecdsa;
+// Opt-in post-quantum members (hash-based issuer signature in the circuit, or
+// ML-DSA-44 checked by the verifier) with a hash-preimage holder key.
+pub mod suite_pq;
+
+pub mod ops_construct;
+mod ops_construct_tests;

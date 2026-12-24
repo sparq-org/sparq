@@ -384,6 +384,12 @@ primitive atomically publishes the insert record and directory, allocates its vi
 sequence and refreshes validators while the target still names `key`. Its default
 refuses. Composite append uses publication rather than a preliminary metadata bump,
 so a read snapshot cannot acquire an insert after its validators were issued.
+If publication loses to a fold, the store calls `SparqClient::fold_successor`
+with the original key and retries once with the same insert blob against the
+current key. A fold records its direct predecessor in the same index transaction.
+Inserts preserve that record, and replacement or deletion clears it. The default
+`fold_successor` reports no known successor. Other publication races return a
+retryable resource-change error.
 HTTP append and fold publication uses both the nonce fence and the active writer
 epoch, with confirmation through a unique receipt under the same serial-update
 backend assumption as reclamation. A superseded epoch is reported as refused before
@@ -406,8 +412,9 @@ retained version and trash records keep that same pod when folded, and their
 catalog metadata follows the new pointer in the same index transaction.
 The old directory is reclaimed when no live record, version or hold names its key.
 The first uncached read assembles the chain; a successful fold lets later reads use
-the folded base. Folding is best effort: a full shared quota or unsupported index
-can defer it while the original snapshot remains intact and readable.
+the folded base. Folding is best effort. A full shared quota can defer it. An
+index refusal or a lost snapshot comparison briefly defers another attempt
+for that resource and snapshot while reads continue to serve the merged bytes.
 
 Individual inserts do not create history versions, even with version retention
 enabled. A fold changes storage layout only and also creates no history version.
@@ -426,6 +433,16 @@ observation, so ordinary reads and writes with no appends retain their backend c
 Its default conservatively requests a directory check after a successful claim.
 
 ### Child record replacement
+
+`Store::create_in_container_if_absent(container, child, body, content_type)`
+publishes a new child and its containment edge through
+`SparqClient::create_child_if_absent(container, child, meta)`. Both return
+`true` on creation and `false` on an occupied child. The parent must exist.
+The trait defaults refuse, so storage adapters must implement or delegate the
+operation. The HTTP client fences the update and confirms a nonce-scoped receipt
+that records creation, an occupied child, or a missing parent at update time.
+The wasm snapshot adapter journals successful creations with its existing
+child-create record.
 
 `SparqClient::replace_child(container, child, meta)` commits the child record and
 containment together, reporting the previous metadata when supported. The in-memory
@@ -582,7 +599,9 @@ one. Container IRIs are refused from their trailing slash alone. Other stored ty
 (including JSON-LD and non-RDF types) remain refused (`403` for an authenticated writer),
 using the index's type alone: accepting lines that no representation shows would lose the
 inserted data. Creating a missing target also needs
-`acl:Append` on its container; appending to an existing document does not. CTH
+`acl:Append` on its container; appending to an existing document does not. If a
+concurrent writer creates the target first, the PATCH retries the insert against
+that document. CTH
 `web-access-control/protected-operation/write-access-bob.feature`, "Bob can PATCH rdf no A",
 pins the latter behavior. A full store still answers `507` against the shared ceilings. A
 reader's `PATCH` reads the document by the same stored type, keeps that type, and leaves an
@@ -795,12 +814,14 @@ GET/HEAD support. The SPARQL service and root GET/HEAD discovery link appear onl
 with `sparql-endpoint`, independent of the requester's readable resources.
 
 LWS serves its CID description at `/` with `Accept: application/lws+cid`, preserving
-its verification key and validators. It includes the storage-description service,
-protocol conformance URI, JSON Patch formats and recursive deletion; `MoveResource`
+its verification key and validators. It includes the protocol conformance URI, one
+`PatchSupport` per JSON media type and recursive deletion; `MoveResource`
 is absent; changing `up` through a linkset edit or a content replacement with
 `Prefer: set-linkset` gets `409 Conflict`.
-Notification subscription types come from the catalog (currently webhooks).
-Draft extension terms use an inline context.
+Notification subscription types come from the catalog (webhook, SSE and WebSocket).
+Draft extension terms use the `https://jeswr.org/ns/solid-sd/context/v1` context,
+listed after the CID and LWS contexts. Both modes follow the Solid Storage Service
+Description draft's shapes.
 See [catalog entries and embedding](references/service-description.md) for the
 RDF terms, media maps and the `describe::ServiceCatalog` registration API.
 
@@ -819,6 +840,8 @@ timestamp. A bounded history of envelope keys lets a later listing confirm a
 replayable write for that revision even when another copy would exceed the flush limit.
 Folded resources reported missing by an authorized deletion count as already deleted.
 Admission keeps headroom for a compaction snapshot.
+The relay refreshes a stale listing once if a member disappears before its read.
+Compaction reuses a lone snapshot only if it covers the live document, including deletions.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,
 read/write access, awareness, persistent room logs and configurable bounds.
 Live updates broadcast before persistence: clients retain their local Yjs state

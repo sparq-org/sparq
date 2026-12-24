@@ -4,7 +4,33 @@ use serde_json::{json, Value};
 use sparq_jsonld::{JsonLdError, RemoteDocument};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+// Each repository input is spelled out in full so the CI input audit attributes it.
+const STORAGE_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/sparq-lws-core/tests/fixtures/storage-description"
+);
+const VC_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/sparq-vc/tests/api-fixtures"
+);
+const REGISTRY_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/sparq-jsonld-registry/contexts"
+);
+const BENCH_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/jsonld/fixtures");
+const NS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../site/public/ns");
+const SOLID_VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/sparq-solid/tests/fixtures/odrl-bridge-main.json"
+);
+const FUZZ_PIPELINE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fuzz/seeds/jsonld_pipeline"
+);
+const FUZZ_TO_RDF: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fuzz/seeds/jsonld_to_rdf"
+);
 const STORAGE: &str = "crates/sparq-lws-core/tests/fixtures/storage-description";
 const VC: &str = "crates/sparq-vc/tests/api-fixtures";
 const BASE: &str = "https://pod.example/";
@@ -27,14 +53,14 @@ struct Contexts(BTreeMap<String, String>);
 
 impl Contexts {
     fn new() -> Arc<Self> {
-        let root = Path::new(ROOT);
         let mut docs = BTreeMap::new();
-        for key in ["cid", "lws"] {
-            let path = root.join(STORAGE).join(format!("{key}-context.jsonld"));
-            docs.insert(
-                format!("https://www.w3.org/ns/{key}/v1"),
-                fs::read_to_string(path).unwrap(),
-            );
+        for (url, file) in [
+            ("https://www.w3.org/ns/cid/v1", "cid"),
+            ("https://www.w3.org/ns/lws/v1", "lws"),
+            ("https://jeswr.org/ns/solid-sd/context/v1", "solid-sd"),
+        ] {
+            let path = Path::new(STORAGE_DIR).join(format!("{file}-context.jsonld"));
+            docs.insert(url.into(), fs::read_to_string(path).unwrap());
         }
         // The offline mapping used by storage_description.rs.
         docs.insert("https://www.w3.org/ns/solid/notifications-context/v1".into(), json!({
@@ -42,7 +68,7 @@ impl Contexts {
                 "channelType":{"@id":"http://www.w3.org/ns/solid/notifications#channelType","@type":"@vocab"},
                 "feature":{"@id":"http://www.w3.org/ns/solid/notifications#feature","@type":"@vocab"}}
         }).to_string());
-        let dir = root.join(VC).join("contexts");
+        let dir = Path::new(VC_DIR).join("contexts");
         let manifest: Value =
             serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
         for (file, entry) in manifest.as_object().unwrap() {
@@ -100,16 +126,18 @@ fn compare(rows: &mut Report, id: &str, text: &str, contexts: &Arc<Contexts>) {
 #[test]
 fn repository_documents() {
     let contexts = Contexts::new();
-    for dir in [
-        STORAGE,
-        VC,
-        "crates/sparq-jsonld-registry/contexts",
-        "bench/jsonld/fixtures",
-        "site/public/ns",
+    for (dir, abs) in [
+        (STORAGE, STORAGE_DIR),
+        (VC, VC_DIR),
+        ("crates/sparq-jsonld-registry/contexts", REGISTRY_DIR),
+        ("bench/jsonld/fixtures", BENCH_DIR),
+        ("site/public/ns", NS_DIR),
     ] {
         let mut rows = Report::default();
-        for path in files(&Path::new(ROOT).join(dir)) {
-            let id = path.strip_prefix(ROOT).unwrap().to_str().unwrap();
+        for path in files(Path::new(abs)) {
+            let rel = path.strip_prefix(abs).unwrap().to_str().unwrap();
+            let id = &format!("{dir}/{rel}");
+            let id = id.as_str();
             match path.extension().and_then(|s| s.to_str()) {
                 Some("jsonld") => compare(
                     &mut rows,
@@ -152,7 +180,7 @@ fn repository_documents() {
 fn solid_policy_graphs() {
     // These repository policies are stored as Turtle inside the Solid bridge
     // vectors. Use the LWS writer and retain the original graph as an oracle.
-    let path = Path::new(ROOT).join("crates/sparq-solid/tests/fixtures/odrl-bridge-main.json");
+    let path = Path::new(SOLID_VECTORS);
     let vectors: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let mut rows = Report::default();
     let mut unsupported = 0;
@@ -199,9 +227,12 @@ fn solid_policy_graphs() {
 
 #[test]
 fn fuzz_corpus() {
-    for target in ["jsonld_pipeline", "jsonld_to_rdf"] {
+    for (target, dir) in [
+        ("jsonld_pipeline", FUZZ_PIPELINE),
+        ("jsonld_to_rdf", FUZZ_TO_RDF),
+    ] {
         let mut rows = Report::default();
-        for path in files(&Path::new(ROOT).join("fuzz/seeds").join(target)) {
+        for path in files(Path::new(dir)) {
             let bytes = fs::read(&path).unwrap();
             // The pipeline corpus reserves its first byte as a leg selector.
             let payload = if target == "jsonld_pipeline" {

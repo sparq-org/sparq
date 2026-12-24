@@ -1,0 +1,6 @@
+{
+  "trustedIssuers": [
+    { "type": "OpenIssuers", "securingMechanism": ["DataIntegrityRdfc"] }
+  ],
+  "cryptosuite": ["eddsa-rdfc-2022"], "signatureMode": ["revealed"]
+}

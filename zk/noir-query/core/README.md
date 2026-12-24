@@ -1,8 +1,14 @@
 # Noir query core
 
 Research-grade, externally unaudited credential gadgets for the query-method
-programme. This lane supplies `suite*` and `term*`; operators and expressions
-belong to the other lanes.
+programme. The Merkle and P-256 openings share the term and operator gadgets.
+
+For `ecdsa-rdfc-2019`, `rdfc.nr` consumes the complete default-graph document
+and single assertion proof configuration in canonical N-Quads. It checks lexical
+hints, delimiters, escapes, strict line order and the exact end position.
+`ecdsa.nr` hashes both byte streams, authorizes the issuer and binds the P-256
+key and message in hidden and revealed modes. Run
+`nargo test rdfc:: ecdsa::` here for the parser and authorization controls.
 
 Use nargo `1.0.0-beta.21` and bb `5.0.0-nightly.20260324`. Run `nargo test`
 here. Nargo manifests use the repository convention `>=1.0.0`; this compiler
@@ -127,6 +133,14 @@ an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list ev
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
 
+Both whole-document suites check for a single VerifiableCredential root with an
+issuer IRI and at least one `cred:credentialSubject`. They exclude the reserved
+issuer predicate throughout the signed graph. Each plan uses one suite.
+`ops_core_statement::check_suite_dataset` compares the issuer and content of
+each occupied pair. Complete Merkle uses `credential_content::digest` over the
+count and ordered unsalted hashes. ECDSA uses two big-endian 128-bit halves of
+the document hash. The dataset commitment still uses the ordered messages.
+
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
 Its `QuadOpening` carries subjects and predicates as `ResourceDigestOpening`
 digests and objects as bytes; normalization derives bound flags and the default
@@ -163,6 +177,9 @@ packed-time adapter for operator consumers and retains the exact zero-tail const
 Indexed SCAN uses private target and source arrays to check that every matching
 source binding is present and every active output has a matching source.
 Bindings are unique. The first matching source fixes each output payload.
+In indexed, closed and substitution scans, the first position of a repeated
+variable supplies its payload. Every occurrence must match the same RDF term.
+Negated property sets scan the surviving endpoint pairs in subject then object order.
 `table::assert_canonicalized` checks stable canonical permutations for projection
 and SELECT. Computed occurrence ordinals preserve repeated rows and their full
 payload order. No witness-chosen permutation or source index is used; metadata
@@ -204,6 +221,11 @@ Endpoint comparisons reopen lexical values at their consumer's read site.
 
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.
+Language strings compare by lexical form and tag. Numeric promotion still applies.
+Well-typed literals from disjoint supported families compare false. For two
+distinct literal terms, an ill-typed literal or an unsupported datatype causes
+an expression error. Equality and IN check every typed key against its lexical
+form even when a constant belongs to a different family.
 
 Closed FILTER membership (`ops_closed_expr::membership`) is separate from those
 identity-string reads: at a FILTER's top-level AND/OR only, `?v = c` and

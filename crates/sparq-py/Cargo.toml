@@ -38,13 +38,13 @@ doctest = false
 
 [build-dependencies]
 # build.rs: emit the macOS `-undefined dynamic_lookup` link args for extension modules.
-pyo3-build-config = "0.29"
+pyo3-build-config = "0.30"
 
 [dependencies]
 # `extension-module` tells pyo3 NOT to link libpython (the interpreter provides the
 # symbols at import time) — required for manylinux wheels, and it keeps a plain
 # `cargo build -p sparq-py` working without Python development headers.
-pyo3 = { version = "0.29", features = ["abi3-py39", "extension-module"] }
+pyo3 = { version = "0.30", features = ["abi3-py39", "extension-module"] }
 # `mmap` enables Graph::save / Graph::open (the out-of-core persisted-index path).
 sparq-core = { path = "../sparq-core", features = ["mmap"] }
 # sq-11664: enable the same planner/optimizer feature trio the CLI ships
@@ -73,11 +73,11 @@ spargebra.workspace = true
 # so the lean wheel pulls ZERO Arrow code. `sparq-arrow/arrow` gives the QueryResult ->
 # RecordBatch projection (one struct column per variable); `arrow-array`/`arrow-schema`
 # with their `ffi` feature give the C Data Interface (`FFI_ArrowArrayStream`) we hand to
-# pyarrow as a PyCapsule (no re-serialisation). Versions are workspace-pinned to match
-# sparq-arrow's arrow 59 exactly so the `RecordBatch` type is byte-identical across the edge.
+# pyarrow as a PyCapsule (no re-serialisation). Both crates inherit the Arrow versions
+# from the workspace so they share the same `RecordBatch` type.
 sparq-arrow = { path = "../sparq-arrow", features = ["arrow"], optional = true }
-arrow-array = { version = "59", features = ["ffi"], optional = true }
-arrow-schema = { version = "59", features = ["ffi"], optional = true }
+arrow-array = { workspace = true, features = ["ffi"], optional = true }
+arrow-schema = { workspace = true, features = ["ffi"], optional = true }
 
 [features]
 # sq-oy1f.20: JSON-LD is DEFAULT-ON in the Python wheel — the maintainer-

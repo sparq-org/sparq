@@ -617,6 +617,43 @@ mod tests {
     }
 
     #[test]
+    fn scoped_account_status_and_owner_require_one_credential() {
+        let (issuer, _, base) = fixture();
+        let mut policy: Value = parse(&base).unwrap();
+        policy["issuers"] = json!({"urn:bank": parse::<Value>(&issuer).unwrap()["publicKey"]});
+        let policy = policy.to_string();
+        let credentials = vec![
+            issue(&issuer, "<urn:acct> <urn:status> <urn:Open> .", STATUS).unwrap(),
+            issue(
+                &issuer,
+                "<urn:acct> <urn:status> <urn:Closed> .\n<urn:acct> <urn:owner> <urn:alice> .",
+                STATUS,
+            )
+            .unwrap(),
+        ];
+        let query = "PREFIX vcq: <https://w3id.org/sparq/vcq#> SELECT DISTINCT ?owner WHERE {
+            ?g vcq:verifiedIssuer <urn:bank> .
+            GRAPH ?g { ?a <urn:status> <urn:Open> . ?a <urn:owner> ?owner }
+        }";
+        let reason = "scoped GRAPH requires one triple pattern per graph variable";
+        let separate = query.replace(
+            ". ?a <urn:owner>",
+            "} ?h vcq:verifiedIssuer <urn:bank> . GRAPH ?h { ?a <urn:owner>",
+        );
+        let prepared: Value =
+            parse(&prepare(&separate, credentials.clone(), &policy, "0x1234", "{}").unwrap())
+                .unwrap();
+        let mut skeleton = prepared["presentationSkeleton"].clone();
+        reconstruct_public_inputs(&separate, &skeleton.to_string(), &policy, "0x1234").unwrap();
+        let refusal = prepare(query, credentials, &policy, "0x1234", "{}").unwrap_err();
+        assert!(refusal.contains(reason), "{refusal}");
+        skeleton["query"] = json!(query);
+        let refusal =
+            reconstruct_public_inputs(query, &skeleton.to_string(), &policy, "0x1234").unwrap_err();
+        assert!(refusal.contains(reason), "{refusal}");
+    }
+
+    #[test]
     fn expanded_scoped_graph_requires_one_pattern_per_variable() {
         let (issuer, _, base) = fixture();
         let mut policy: Value = parse(&base).unwrap();
@@ -667,7 +704,7 @@ mod tests {
                 "{g} GRAPH ?g {{ {degree} }} GRAPH ?g {{ {approved} }}"
             )),
         ] {
-            let reason = "scoped query expansion requires one triple pattern per graph variable";
+            let reason = "scoped GRAPH requires one triple pattern per graph variable";
             let mut presentation = skeleton.clone();
             presentation["query"] = json!(same);
             for (operation, result) in [

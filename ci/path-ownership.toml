@@ -230,6 +230,12 @@ crates = ["sparq-zk"]
 pattern = "zk/compose/compose_core/src/hashes.nr"
 crates = ["sparq-zk"]
 
+# The hash-based signature test vectors, read by sparq-zk's
+# tests/hbs_noir_vectors.rs (the Rust signer and the Noir verifier must agree).
+[[map]]
+pattern = "zk/compose/compose_core/src/hbs_vectors.nr"
+crates = ["sparq-zk"]
+
 # sq-j506: the V2-member unreachability guard
 # (crates/sparq-zk-compose/tests/v2_dual_leaf_members_unreachable.rs) compiles in
 # each V2 member's own main.nr with include_str!, so a change to either must
@@ -349,6 +355,17 @@ crates = ["sparq-zk-compose"]
 pattern = "site/scripts/capture-zk-manifest.mjs"
 crates = ["sparq-zk-compose"]
 
+# sparq-conformance's JSON-LD conversion suite (tests/jsonld_suite/fixtures.rs)
+# reads these repository JSON-LD documents. Matched before the site/** safe entry
+# (first match wins).
+[[map]]
+pattern = "bench/jsonld/fixtures/**"
+crates = ["sparq-conformance"]
+
+[[map]]
+pattern = "site/public/ns/**"
+crates = ["sparq-conformance"]
+
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
 # across a boundary where a real cargo dep edge would be a forbidden CYCLE, so no
@@ -374,6 +391,23 @@ crates = ["sparq-zk-compose"]
 # the ORDINARY reverse-dependency closure over real cargo edges — the selector
 # reaches all three without a map entry. Do not re-add them; re-adding one would
 # mean a cross-package `include_str!` came back (see sq-3705).
+
+# sparq-conformance's JSON-LD conversion suite reads these sibling-crate fixtures.
+# It has no cargo edge to either crate, so they are additional readers.
+[[map]]
+pattern = "crates/sparq-lws-core/tests/fixtures/storage-description/**"
+readers = ["sparq-conformance"]
+
+[[map]]
+pattern = "crates/sparq-jsonld-registry/contexts/**"
+readers = ["sparq-conformance"]
+
+# sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
+# fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be
+# a cycle: additional-readers instead.
+[[map]]
+pattern = "crates/sparq-zk/tests/fixtures/w3c-di-vectors/**"
+readers = ["sparq-vc"]
 
 # Cross-crate ODRL fixture read by sparq-policy's differential parser test.
 [[map]]

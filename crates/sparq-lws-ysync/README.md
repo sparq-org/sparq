@@ -2,10 +2,8 @@
 
 <!-- internal-stub -->
 
-Internal, unpublished Yjs relay shared by the native Solid and LWS servers.
-`yrs` supplies Yjs v1 update merging, state vectors and sync/awareness encoding.
-The crate has no HTTP framework dependency. `RoomStore` and `Authorizer` adapt
-ordinary resource operations and the active protocol's access decisions.
+The native Solid and LWS servers share this internal Yjs relay built on `yrs`.
+`RoomStore` and `Authorizer` adapt storage and access decisions independently of HTTP.
 
 Rooms broadcast accepted edits before asynchronous, per-author log writes.
 Each log resource begins with a fixed envelope: a four-byte update or snapshot
@@ -19,6 +17,8 @@ possible copy and newer edits, even when multiple calls share a key.
 Compaction checks writer authority before reading the log and backs off without
 progress. Reload reads outside the room lock and retains concurrently recorded
 files. Compaction confirms snapshot creation before deleting any folded resources.
+The relay relists once if a listed member disappears before its read.
+Compaction reuses a lone snapshot only if it includes all live edits and deletions.
 
 `Relay`, `Limits`, `Session` and `Changes` support bounded room admission,
 single-use tickets, presence cleanup, retried flushes and event-driven ingestion.

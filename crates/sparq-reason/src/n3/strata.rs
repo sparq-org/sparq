@@ -161,6 +161,11 @@ fn has_store_negation(atoms: &[[Term; 3]]) -> bool {
 /// The `(predicate, negative)` dependencies of premise `atoms`.
 fn premise_deps<'a>(atoms: &'a [[Term; 3]], neg: bool, out: &mut Vec<Dep<'a>>) {
     for atom in atoms {
+        // Only asserted rules can satisfy this lookup. An ordinary
+        // log:implies join still depends on facts the program can derive.
+        if super::quantified_implication(atom) {
+            continue;
+        }
         let rel = relation(&atom[1]);
         if let Relation::Scope(op) = rel {
             if matches!(op, ScopeOp::Supports) {

@@ -1,7 +1,7 @@
 use rand_core::{OsRng, RngCore};
 use sparq_zk_answers::*;
 use sparq_zk_query::{
-    capacity::{Bounds, BucketPolicy},
+    capacity::{Bounds, BucketPolicy, EcdsaBounds, OpeningProfile},
     credential::Credential,
     method::Compiler,
 };
@@ -15,6 +15,11 @@ use std::{
 pub const Q1: &str =
     include_str!("../../../../zk/sparql-evaluator/fixtures/paper/q1-ask-payment-returned.rq");
 pub const POSITIVE: &str = "PREFIX bank: <https://bank.example/vocab#> ASK { ?p bank:amount ?amount FILTER(?amount > 1300) }";
+pub const AMOUNTS: &str = "SELECT ?amount WHERE { ?p <https://bank.example/vocab#amount> ?amount }";
+pub const BYTES: EcdsaBounds = EcdsaBounds {
+    document_bytes: 800,
+    config_bytes: 416,
+};
 pub const BOUNDS: Bounds = Bounds {
     credentials: 1,
     quads_per_credential: 8,
@@ -22,14 +27,39 @@ pub const BOUNDS: Bounds = Bounds {
 };
 pub const AUDIENCE: &str = "https://lender.example/";
 pub const ISSUER: &str = "https://bank.example/";
-pub const DISCLOSURE_METHODS: [&dyn ProofMethod; 3] =
-    [&FullDisclosure, &SelectiveDisclosure, &ZkRdf];
-// Approved V5 image recorded in research/vc-query-methods.json.
-pub const IMAGE: [u32; 8] = [
-    2794517044, 4278390001, 1088095536, 53994879, 3259643235, 835127579, 1589380955, 3166477348,
+pub const DISCLOSURE_METHODS: [&dyn ProofMethod; 6] = [
+    &FullDisclosure,
+    &FullDisclosureEcdsa,
+    &FullDisclosureMlDsa44,
+    &SelectiveDisclosure,
+    &SelectiveDisclosureBbs,
+    &ZkRdf,
+];
+pub const VM_SUITES: [VmSuite; 4] = [
+    VmSuite::EddsaRdfc2022,
+    VmSuite::EcdsaRdfc2019,
+    VmSuite::Mldsa44Rdfc2024,
+    VmSuite::EddsaSha256Merkle2026,
 ];
 
-const DOCUMENT: &str = r#"<urn:record> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+/// Local fixture for the authenticated V5 guest. Deployments approve their own export.
+pub fn image_pin(reader: impl std::io::Read) -> [u32; 8] {
+    #[derive(serde::Deserialize)]
+    struct Pin {
+        image_id: [u32; 8],
+    }
+    serde_json::from_reader::<_, Pin>(reader)
+        .expect("parse approved image pin")
+        .image_id
+}
+
+pub fn example_image() -> [u32; 8] {
+    image_pin(
+        &include_bytes!("../../../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json")[..],
+    )
+}
+
+pub const DOCUMENT: &str = r#"<urn:record> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
 <urn:record> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .
 <urn:record> <https://www.w3.org/2018/credentials#credentialSubject> <urn:account> .
 <urn:account> <https://bank.example/vocab#completeFor> "2026-06-01/2026-08-31" .
@@ -47,19 +77,48 @@ pub fn now() -> u64 {
 }
 
 pub fn bank() -> (Wallet, Vec<IssuerKey>) {
+    bank_with_p256(&p256::ecdsa::SigningKey::random(&mut OsRng))
+}
+
+pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey>) {
     let doc = oxttl::NTriplesParser::new()
         .for_slice(DOCUMENT.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let ed = sparq_vc::SigningKey::generate();
+    let mldsa = sparq_vc::MlDsa44SigningKey::generate();
+    let merkle = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let bbs_di = sparq_zkrdf::bbs::SecretKey::generate();
     let sd = p256::ecdsa::SigningKey::random(&mut OsRng);
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
     let schnorr = sparq_zk::sig::SecretKey::generate().unwrap();
     let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:bank:sn> .\n";
     let mut seed = [0; 32];
     OsRng.fill_bytes(&mut seed);
+    let mut salt = [0; 32];
+    OsRng.fill_bytes(&mut salt);
+    let ed_credential = sign_ed25519(&doc, "urn:bank:ed", &ed).unwrap();
+    let merkle_config = sparq_vc::ProofConfig::new("urn:bank:merkle")
+        .to_triples(VmSuite::EddsaSha256Merkle2026.name())
+        .unwrap();
+    let merkle_config = sparq_canon::canonicalize_triples(&merkle_config)
+        .unwrap()
+        .to_nquads();
     let wallet = Wallet {
-        ed25519: vec![sign_ed25519(&doc, "urn:bank:ed", &ed).unwrap()],
+        vc_jwt: Vec::new(),
+        ed25519: vec![ed_credential],
+        mldsa44: vec![sign_mldsa44(&doc, "urn:bank:ml", &mldsa).unwrap()],
+        ecdsa: vec![sign_p256(&doc, "urn:bank:ec", ecdsa).unwrap()],
+        merkle: vec![
+            sparq_proved_evaluator_model::merkle_suite::issue(
+                DOCUMENT,
+                &merkle_config,
+                &merkle,
+                salt,
+            )
+            .unwrap(),
+        ],
+        bbs: vec![sd::issue_bbs(&doc, "urn:bank:di-bbs", None, &bbs_di).unwrap()],
         selective: vec![sd::issue(&doc, "urn:bank:sd", None, &sd).unwrap()],
         zkrdf: vec![sparq_zkrdf::issue(&bbs, DOCUMENT).unwrap()],
         circuit: vec![Credential {
@@ -72,6 +131,13 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
             issuer_siblings: vec![],
         }],
     };
+    let compressed = |key: &p256::ecdsa::SigningKey| {
+        key.verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap()
+    };
     let key = |vm: &str, key| IssuerKey {
         issuer: ISSUER.into(),
         verification_method: vm.into(),
@@ -81,18 +147,16 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
         wallet,
         vec![
             key("urn:bank:ed", Key::Ed25519(ed.verifying_key().to_bytes())),
-            key(
-                "urn:bank:sd",
-                Key::P256(
-                    sd.verifying_key()
-                        .to_encoded_point(true)
-                        .as_bytes()
-                        .try_into()
-                        .unwrap(),
-                ),
-            ),
+            key("urn:bank:sd", Key::P256(compressed(&sd))),
             key("urn:bank:sn", Key::Schnorr(schnorr.public_key())),
             key("urn:bank:bbs", Key::Bbs(bbs.public_key())),
+            key("urn:bank:ec", Key::P256Rdfc(compressed(ecdsa))),
+            key(
+                "urn:bank:merkle",
+                Key::Ed25519Merkle(merkle.verifying_key().to_bytes()),
+            ),
+            key("urn:bank:di-bbs", Key::Bbs2023(bbs_di.public_key())),
+            key("urn:bank:ml", Key::MlDsa44(Box::new(mldsa.verifying_key()))),
         ],
     )
 }
@@ -119,8 +183,10 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
 
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
-    for q in [Q1, POSITIVE] {
-        allowed.allow_plan(&sparq_zk_query::lower::lower(q, BOUNDS).unwrap());
+    for q in [Q1, POSITIVE, AMOUNTS] {
+        let plan = sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
+        allowed.allow_plan(&plan);
+        allowed.allow_plan(&plan.with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES)));
     }
     Compiler::new(root, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"))
         .unwrap()

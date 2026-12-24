@@ -311,12 +311,14 @@ impl StepBudget {
         self.depth += 1;
     }
 
-    /// A formula match ended. When it was the outermost, its unused free steps are
-    /// dropped.
-    pub(crate) fn exit_formula(&mut self) {
+    /// Leave this match, returning any unused outermost allowance to it alone.
+    /// A suspended match can resume with that remainder, never a fresh allowance.
+    pub(crate) fn exit_formula(&mut self) -> usize {
         self.depth -= 1;
         if self.depth == 0 {
-            self.free = 0;
+            std::mem::take(&mut self.free)
+        } else {
+            0
         }
     }
 
@@ -541,12 +543,13 @@ const CLOSURE_CUT: &str = "forward closure limit exceeded";
 ///   bounded by its own step budget (`CONTAINMENT_BUDGET`, through
 ///   `StepBudget::containment`), and a search it stops is a cut;
 /// * the pairings formula unification tries (a `{ … }` pattern matched against a
-///   `{ … }` value, `formula_unify` in the text engine): it returns at most one binding,
-///   so it adds no rows. Each unification has its own step budget
+///   `{ … }` value, `formula_unify` in the text engine). Ordinary unification stops
+///   at the first match. A quantified implication searches both sides together,
+///   charging each complete binding as a join row. Each unification has a step budget
 ///   (`StepBudget::unification`): `UNIFICATION_BUDGET` steps, plus a free allowance for
 ///   its outermost formula match that covers a search that never backtracks and is
-///   dropped when that match ends. Past it the terms do not unify and the run records a
-///   cut. The unifications of one formula-containment search share one such budget, and
+///   dropped when that match ends. Exhaustion stops the search and records a cut.
+///   The unifications of one formula-containment search share one such budget, and
 ///   one that runs out stops that search as a cut (GH #6953);
 /// * the document's own parse, which is not charged: its memory is bounded by its input
 ///   text. A `log:parsedAsN3` / `log:semantics` parse is charged; beyond its allowance it
@@ -688,6 +691,11 @@ impl JoinWork {
             spent: Cell::new(false),
             unbounded: limit == usize::MAX && total_limit == usize::MAX,
         }
+    }
+
+    /// Whether the evaluator may fuse joins and firings without counting intermediate rows.
+    pub(super) fn is_unbounded(&self) -> bool {
+        self.unbounded
     }
 
     /// A new round: the full PER-ROUND allowance again, unless it was spent. The closure's
@@ -2314,12 +2322,11 @@ mod tests {
         (r.map(|c| c.facts.len()), run.get())
     }
 
-    /// Rounds the `n`-edge linear chain needs: one per edge, plus the round that finds
-    /// nothing new and the closing check of the stratum.
-    const fn linear_rounds(n: usize) -> usize {
-        n + LINEAR_EXTRA_ROUNDS
+    /// One round per edge and one that finds nothing new. This chain has no
+    /// downstream reader, so only debug builds run a further closing check.
+    fn linear_rounds(n: usize) -> usize {
+        n + 1 + usize::from(cfg!(debug_assertions))
     }
-    const LINEAR_EXTRA_ROUNDS: usize = 2;
 
     #[test]
     fn a_long_linear_walk_closes_under_the_default_allowance() {

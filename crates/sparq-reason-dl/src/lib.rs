@@ -63,6 +63,7 @@
 //! a guess). The `dispatch` feature pulls `sparq-reason` + `sparq-reason-el` as optional deps —
 //! **off by default**, so L1–L3 stay dependency-light.
 
+mod dependency;
 pub mod extract;
 pub mod model;
 

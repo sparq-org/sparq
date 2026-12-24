@@ -18,11 +18,21 @@
 #                          lost its integration-tests dir (had_integration_dir: true ->
 #                          now absent).
 #   --allow-lower          permit --seed to LOWER a count (deliberate test removal).
-import argparse, json, os, re, sys
+import argparse, os, re, sys
+
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    # Isolated interpreters and file loaders can omit the script directory.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import ratchet
+    finally:
+        sys.path.pop(0)
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CRATES_DIR = os.path.join(ROOT, "crates")
-DEFAULT = os.path.join(ROOT, "bench", "coverage-presence.json")
+DEFAULT = ratchet.baseline_path(__file__, "coverage-presence.json")
 
 # Harness/binding crates that legitimately carry few/no #[test]s — recorded but their
 # count floor is 0 (presence of the dir is still tracked where applicable).
@@ -63,25 +73,17 @@ def scan():
 
 def seed(path, allow_lower):
     cur = scan()
-    existing = json.load(open(path))["crates"] if os.path.exists(path) else {}
-    res, raised, kept, lowered, new = {}, [], [], [], []
+    existing = ratchet.existing_crates(path)
+    changes = ratchet.Seed(ratchet.FLOOR, allow_lower)
+    res = {}
     for crate, info in cur.items():
+        proposed = 0 if crate in NO_TEST_CRATES else info["tests"]
         prev = existing.get(crate)
-        floor = info["tests"]
-        if crate in NO_TEST_CRATES:
-            floor = 0
-        if prev is not None:
-            pf = prev.get("min_tests", 0)
-            if floor > pf:
-                raised.append(f"{crate} {pf}->{floor}")
-            elif floor < pf and not allow_lower:
-                floor = pf; kept.append(crate)
-            elif floor < pf:
-                lowered.append(f"{crate} {pf}->{floor}")
-            else:
-                kept.append(crate)
-        else:
-            new.append(f"{crate}={floor}")
+        previous = prev.get("min_tests", 0) if prev is not None else None
+        chosen = changes.choose(crate, previous, proposed, is_new=prev is None)
+        # Only a strictly higher retained floor overrides the measured integer.
+        # This also replaces an equivalent decimal or an unordered NaN.
+        floor = chosen if chosen > proposed else proposed
         entry = {"min_tests": floor, "had_integration_dir": info["integration_dir"]}
         if crate in NO_TEST_CRATES:
             entry["note"] = NO_TEST_CRATES[crate]
@@ -100,25 +102,20 @@ def seed(path, allow_lower):
         ],
         "crates": res,
     }
-    json.dump(doc, open(path, "w"), indent=2, sort_keys=True); open(path, "a").write("\n")
-    print(f"seeded {path}: {len(res)} crates")
-    if new:     print("  NEW:    " + ", ".join(new))
-    if raised:  print("  RAISED: " + ", ".join(raised))
-    if lowered: print("  LOWERED (--allow-lower): " + ", ".join(lowered))
-    if kept:    print(f"  kept:   {len(kept)} unchanged")
-    return 0
+    return changes.write(path, doc)
 
 def check(path):
-    floors = json.load(open(path))["crates"]
+    floors = ratchet.load(path)["crates"]
     cur = scan()
+    missing = ratchet.missing_rows(floors, cur)
     fails, oks = [], []
     for crate, fentry in sorted(floors.items()):
-        info = cur.get(crate)
-        if info is None:
+        if crate in missing:
             fails.append(f"{crate}: crate DISAPPEARED from crates/ (was tracked)")
             continue
+        info = cur[crate]
         mn = fentry.get("min_tests", 0)
-        if info["tests"] < mn:
+        if ratchet.FLOOR.regressed(info["tests"], mn):
             fails.append(f"{crate}: {info['tests']} tests < floor {mn} "
                          f"(tests removed?)")
         elif fentry.get("had_integration_dir") and not info["integration_dir"]:
@@ -129,17 +126,15 @@ def check(path):
     for o in oks:   print(f"  ok   {o}")
     for fl in fails: print(f"  FAIL {fl}")
     if fails:
-        print(f"::error::test-presence gate: {len(fails)} crate(s) regressed")
+        ratchet.error(f"test-presence gate: {len(fails)} crate(s) regressed")
     print(f"\npresence gate: {len(oks)} ok / {len(fails)} fail")
     return 1 if fails else 0
 
 def main():
     ap = argparse.ArgumentParser(description="per-crate test-presence ratchet gate")
-    g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--seed", action="store_true")
-    g.add_argument("--check", action="store_true")
+    ratchet.add_modes(ap)
     ap.add_argument("--file", default=DEFAULT)
-    ap.add_argument("--allow-lower", action="store_true")
+    ratchet.add_options(ap, ratchet.FLOOR)
     a = ap.parse_args()
     p = os.path.abspath(a.file)
     sys.exit(seed(p, a.allow_lower) if a.seed else check(p))

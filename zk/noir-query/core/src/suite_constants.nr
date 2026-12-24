@@ -42,6 +42,9 @@ pub global DT_UNSIGNEDBYTE: Field = 0x0bbd090cd528cd9095b7d23b0c3a70b568c389e5d8
 pub global DT_POSITIVEINTEGER: Field = 0x02b0b0cea3b1390254029161fc49193254f5705d4a1b6b115269718e204c108b;
 pub global DT_LANGSTRING: Field = 0x0eb6478ded5db6ac415603573fafac6836b76d48c2315d3b206ee24b3c31ffd5;
 pub global SUITE_ID: Field = 0x28bc522d9aa85e85e67d0a3b45124f91251266934bd325a9aa440043e74f16ff;
+// hash_bytes(SUITE_DOMAIN, member name) of the opt-in post-quantum members.
+pub global HBS_SUITE_ID: Field = 0x2dfad5f6bb59cd3d198ce32c847abf5bae96cb156c3123aa583eac1933887a47;
+pub global MLDSA_SUITE_ID: Field = 0x014c6aa019c5d582591c35f6dea8fd8d11e2b1f7c84bf12da4e6f8300e711a6c;
 
 pub global KIND_DEFAULT_GRAPH: u8 = 0;
 pub global KIND_IRI: u8 = 1;

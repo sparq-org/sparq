@@ -38,7 +38,9 @@ retrieve remote contexts or resources.
   `https://sparq.jeswr.org/ns/vc-api#testOnly`.
 
 Issue options: `type`, `cryptosuite`, `proofPurpose`, `verificationMethod`,
-`created`, `domain`, `challenge`. Supported identifiers are `DataIntegrityProof`,
+`created`, `domain`, `challenge`. Supply `created` as a timestamp string with
+`Z` or a numeric timezone offset. Omit it to use the current UTC time.
+Supported identifiers are `DataIntegrityProof`,
 `eddsa-rdfc-2022`, and `assertionMethod`. Verify accepts those identifiers,
 `checks: ["proof"]`, `domain`, and `challenge`. Defaults select a proof check;
 current-time credential validity is outside this endpoint's scope. Presentation
@@ -49,6 +51,9 @@ exact string match. Embedded credentials use assertion proofs and the existing
 credential verifier's default proof check. A supplied holder must match the
 terminal presentation proof's `did:key` controller; holder omission is supported.
 Unsupported proof kinds and unsigned documents are errors.
+
+Issuance and verification use RDFC-1.0 Appendix A for signature input,
+including the escapes for U+FFFE and U+FFFF in literal values.
 
 Proofs may be an object or a nonempty set. `previousProof` is a string or
 nonempty list of proof IDs in that set. Dependencies verify first; terminal

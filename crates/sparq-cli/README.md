@@ -32,13 +32,13 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 
 - **`query`** — load a file and run one query; SELECT/ASK output as table / tsv / csv / xml /
   json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
-- **`build` / `query-mmap`** — build an on-disk index once, then query it memory-mapped
-  without loading the dataset into RAM.
-- **`memstat <file> <format> [compressed]`** reports graph heap and Linux post-load and peak RSS.
-  Load time includes the default CLI's request for mimalloc to release idle pages after the build.
-- **`bench` / `bench-mmap`** run each `*.rq` in a directory N times, printing one TSV row per query.
-  Add `--json <path>` for the same results in the benchmark catalog format (`name`, `rows`,
-  `min_micros` across runs). Timings depend on the host. Keep them out of commits.
+- **`build` / `query-mmap`** — build on-disk indexes once and query them memory-mapped.
+- **`memstat <file> <format> [compressed]`** reports encoding, permutation count, heap and Linux
+  post-load and peak RSS. Load time includes the default mimalloc collection. Opt in to
+  [SPO, POS and OSP](../../research/compact-index-native.md) with `--features compact-index`
+  to save memory at a potential join cost. The native default keeps all six indexes.
+- **`bench` / `bench-mmap`** time each `*.rq` in a directory over repeated runs. Output is TSV
+  with optional `--json <path>` (`name`, `rows`, `min_micros`). Keep timings out of commits.
 - **`dump <file> <in-fmt> <out-fmt>`** — re-serialize to stdout: `turtle[-pretty]` / `trig[-pretty]` /
   `nquads` / `ntriples` / `jsonld[-expanded|-flattened|-compacted]` / `jsonld-pretty…`; `jsonld-compact[-pretty]`
   runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>`. The matrix is the `serialize-rdf`

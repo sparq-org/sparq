@@ -19,6 +19,10 @@ use std::cmp::Ordering;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     Ask(bool),
+    /// RDFC-1.0 canonical N-Triples of the complete result graph.
+    Construct {
+        ntriples: String,
+    },
     Select {
         variables: Vec<String>,
         rows: Vec<Vec<Option<Term>>>,
@@ -38,6 +42,16 @@ impl Answer {
     /// Check the released answer and derive the circuit result. Both native
     /// and WebAssembly verification must use this before proof verification.
     pub fn encode_for_plan(&self, plan: &Plan) -> Result<ResultValue, Error> {
+        if matches!(self, Self::Construct { .. })
+            || plan.form() == crate::plan::ResultForm::Construct
+        {
+            let value = self.encode(&SuiteEncoder)?;
+            let ResultValue::Construct(rows) = &value else {
+                return Err(Error::Invalid("result form".into()));
+            };
+            crate::construct::check_rows(plan, rows)?;
+            return Ok(value);
+        }
         if !plan.released_set()
             && plan.disclosure.bindings.is_empty()
             && plan.disclosure.order.is_empty()
@@ -85,6 +99,7 @@ impl Answer {
     fn keyed(&self, encoder: &impl EncodeTerm) -> Result<ResultValue, Error> {
         Ok(match self {
             Self::Ask(value) => ResultValue::Ask(*value),
+            Self::Construct { ntriples } => return crate::construct::encode(ntriples, encoder),
             Self::Select { variables, rows } => ResultValue::Select {
                 variables: variables.clone(),
                 rows: rows
@@ -130,6 +145,16 @@ impl Answer {
         vocabulary: &[Term],
         encoder: &impl EncodeTerm,
     ) -> Result<Self, Error> {
+        Self::release_with_labels(value, plan, vocabulary, encoder, None)
+    }
+
+    pub(crate) fn release_with_labels(
+        value: &ResultValue,
+        plan: &Plan,
+        vocabulary: &[Term],
+        encoder: &impl EncodeTerm,
+        labels: Option<&mut [[u32; 2]]>,
+    ) -> Result<Self, Error> {
         let mut catalog = vocabulary.to_vec();
         catalog.extend([true, false].map(|value| Term::Literal(oxrdf::Literal::from(value))));
         catalog.extend(
@@ -165,39 +190,37 @@ impl Answer {
                     .map(|cell| (crate::interp::released_cell(cell), term))
             })
             .collect::<Result<_, _>>()?;
+        let resolve = |cell: &Cell| {
+            if !cell.bound {
+                return Ok(None);
+            }
+            if cell.kind == 2 {
+                let label = u32::from_be_bytes(cell.enc[28..].try_into().unwrap());
+                if cell.enc[..28] != [0; 28] || label == 0 {
+                    return Err(Error::Invalid("result blank-node label".into()));
+                }
+                return Ok(Some(Term::BlankNode(
+                    BlankNode::new(format!("b{label}"))
+                        .map_err(|e| Error::Invalid(e.to_string()))?,
+                )));
+            }
+            catalog
+                .iter()
+                .find(|(c, _)| c == cell)
+                .map(|(_, t)| Some(t.clone()))
+                .ok_or_else(|| Error::Invalid("missing RDF result term".into()))
+        };
         let mut answer = match value {
             ResultValue::Ask(value) => Self::Ask(*value),
+            ResultValue::Construct(rows) => {
+                crate::construct::check_rows(plan, rows)?;
+                return crate::construct::release(rows, resolve, labels);
+            }
             ResultValue::Select { variables, rows } => Self::Select {
                 variables: variables.clone(),
                 rows: rows
                     .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(|cell| {
-                                if !cell.bound {
-                                    return Ok(None);
-                                }
-                                if cell.kind == 2 {
-                                    let label =
-                                        u32::from_be_bytes(cell.enc[28..].try_into().unwrap());
-                                    if cell.enc[..28] != [0; 28] || label == 0 {
-                                        return Err(Error::Invalid(
-                                            "result blank-node label".into(),
-                                        ));
-                                    }
-                                    return Ok(Some(Term::BlankNode(
-                                        BlankNode::new(format!("b{label}"))
-                                            .map_err(|e| Error::Invalid(e.to_string()))?,
-                                    )));
-                                }
-                                catalog
-                                    .iter()
-                                    .find(|(c, _)| c == cell)
-                                    .map(|(_, t)| Some(t.clone()))
-                                    .ok_or_else(|| Error::Invalid("missing RDF result term".into()))
-                            })
-                            .collect()
-                    })
+                    .map(|r| r.iter().map(resolve).collect())
                     .collect::<Result<_, Error>>()?,
             },
         };

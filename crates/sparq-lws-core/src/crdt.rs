@@ -18,6 +18,7 @@ use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, 
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, WacAuthorizer};
 use crate::authz::{mode_for_operation, AccessMode};
+use crate::error::ServerError;
 use crate::ldp::handler::{delete_handler, post_handler, LdpState};
 use crate::lws::{self, access::Action, LwsRequest, LwsState};
 use crate::store::Store;
@@ -273,8 +274,8 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
             Self::Solid(s) => s.store.read(file).await,
             Self::Lws(w) => w.upgrade().ok_or(Fault::Store)?.store.read(file).await,
         }
-        .map_err(|err| match err {
-            crate::error::ServerError::NotFound => Fault::NotFound,
+        .map_err(|error| match error {
+            ServerError::NotFound => Fault::NotFound,
             _ => Fault::Store,
         })?;
         let limit = match self {
@@ -374,10 +375,10 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
                     Ok(response) => response,
                     Err(error) => {
                         return Err(match error {
-                            crate::error::ServerError::NotFound => Fault::NotFound,
+                            ServerError::NotFound => Fault::NotFound,
                             // Ordinary Solid deletion also represents absence as a denial.
                             // Confirm absence before completing cleanup on that response.
-                            crate::error::ServerError::Forbidden
+                            ServerError::Forbidden
                                 if matches!(s.store.exists(file).await, Ok(false)) =>
                             {
                                 Fault::NotFound
@@ -468,8 +469,8 @@ pub(crate) fn register(catalog: &mut crate::describe::ServiceCatalog, base: &str
         format!("{}{path}", base.trim_end_matches('/')),
     );
     entry.extras.insert(
-        "profile".into(),
-        json!(format!("{}y-protocol-v1", crate::describe::SSD)),
+        "conformsTo".into(),
+        json!([format!("{}y-protocol-v1", crate::describe::SSD)]),
     );
     entry.extras.insert(
         "roomTemplate".into(),
@@ -766,9 +767,18 @@ async fn room_read_reports_confirmed_absence() {
     use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
 
     let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
-    let backend = Backend::Solid(Arc::new(LdpState::new(store, "https://pod.example")));
-    assert_eq!(
-        backend.read("https://pod.example/room/missing").await,
-        Err(Fault::NotFound)
-    );
+    let state = Arc::new(LdpState::new(store, "https://pod.example"));
+    let backend = Backend::Solid(state.clone());
+    let member = "https://pod.example/room/update";
+    assert_eq!(backend.read(member).await, Err(Fault::NotFound));
+
+    let body = b"JYU1";
+    state
+        .store
+        .write(member, Bytes::from_static(body), "application/octet-stream")
+        .await
+        .unwrap();
+    assert_eq!(backend.read(member).await.as_deref(), Ok(body.as_slice()));
+    state.store.delete(member, None).await.unwrap();
+    assert_eq!(backend.read(member).await, Err(Fault::NotFound));
 }

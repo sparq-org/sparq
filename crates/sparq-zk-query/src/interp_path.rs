@@ -60,7 +60,15 @@ pub(super) fn bind(
     vars: &[Var],
     params: &[Option<Cell>],
 ) -> Vec<Row> {
-    let columns = columns(ends, vars);
+    // PathMatch projects the same columns as the generated ops_path::bind call.
+    let columns = vars
+        .iter()
+        .map(|&v| {
+            ends.iter()
+                .rposition(|s| *s == Slot::Variable(v))
+                .expect("path column")
+        })
+        .collect::<Vec<_>>();
     rows.iter()
         .filter(|r| endpoints_match(ends, [r[0], r[1]], params))
         .map(|r| columns.iter().map(|&i| r[i]).collect())
@@ -74,33 +82,16 @@ pub(super) fn negated(
     vars: &[Var],
     params: &[Option<Cell>],
 ) -> Vec<Row> {
-    let columns = columns(ends, vars);
-    let mut seen = BTreeSet::new();
-    source
+    // Like ops_path::negated, scan the surviving endpoint pairs in source order.
+    let pairs = source
         .iter()
-        .filter_map(|&[s, p, o]| {
-            let pair = [s, o];
-            if excluded
+        .filter(|[_, p, _]| {
+            !excluded
                 .iter()
                 .any(|&c| p.same_term(params[c as usize].expect("excluded predicate")))
-                || !endpoints_match(ends, pair, params)
-            {
-                return None;
-            }
-            let row = columns.iter().map(|&i| pair[i]).collect::<Row>();
-            seen.insert(row_key(&row)).then_some(row)
         })
-        .collect()
-}
-
-fn columns(ends: &[Slot; 2], vars: &[Var]) -> Vec<usize> {
-    vars.iter()
-        .map(|&v| {
-            ends.iter()
-                .rposition(|s| *s == Slot::Variable(v))
-                .expect("path column")
-        })
-        .collect()
+        .map(|&[s, _, o]| [s, o]);
+    scan_rows(ends, vars, pairs, params, None)
 }
 
 fn endpoints_match(ends: &[Slot; 2], pair: [Cell; 2], params: &[Option<Cell>]) -> bool {

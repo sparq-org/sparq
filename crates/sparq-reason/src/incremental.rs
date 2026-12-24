@@ -1848,7 +1848,7 @@ fn n3_apply(t: &N3Term, b: &NB) -> N3Term {
 
 fn n3_unify(pat: &N3Term, val: &N3Term, b: &mut NB) -> bool {
     match pat {
-        N3Term::Var(v) => match b.get(v) {
+        N3Term::Var(v) if !crate::n3::quoted_universal(v) => match b.get(v) {
             Some(bound) => bound == val,
             None => {
                 b.insert(v.clone(), val.clone());

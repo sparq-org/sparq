@@ -56,7 +56,7 @@ test('holder capacity refusals are uniform and diagnostics stay in the local cal
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   await assert.rejects(prove({ request: stored, credentials: [], backend: 'wasm', onCapacityDiagnostic: 'remote' }),
     { message: 'capacity diagnostic callback rejected' });
-  for (const [p, q, expected] of [[5, 1, 'operator output'], [3, 2, 'join output']]) {
+  for (const [p, q, expected] of [[5, 0, 'operator output'], [3, 2, 'join output']]) {
     const graph = [['p', p], ['q', q]].flatMap(([predicate, count]) =>
       Array.from({ length: count }, (_, i) => `<urn:s> <urn:${predicate}> <urn:o${i}> .\n`)).join('');
     const credentials = [issueFixture(issuer, canonicalGraph(graph), '01'.repeat(32))];

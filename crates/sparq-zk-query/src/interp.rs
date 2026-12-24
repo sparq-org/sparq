@@ -11,7 +11,7 @@ mod path;
 
 use crate::{plan::*, Error};
 use oxrdf::Term;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
@@ -43,6 +43,17 @@ impl Cell {
             && (!self.bound
                 || (self.kind == other.kind && self.enc == other.enc && self.scope == other.scope))
     }
+
+    // SCAN keeps the first position's payload and matches later positions by term identity.
+    pub(crate) fn bind_scan_cell(&mut self, next: Self) -> bool {
+        if self.bound {
+            self.same_term(next)
+        } else {
+            *self = next;
+            true
+        }
+    }
+
     fn identity(self) -> (bool, Word, u8, u32) {
         (self.bound, self.enc, self.kind, self.scope)
     }
@@ -89,12 +100,14 @@ pub enum ResultValue {
         rows: Vec<Row>,
     },
     Ask(bool),
+    Construct(Vec<Row>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
+    pub(crate) graph_labels: Vec<[u32; 2]>,
 }
 
 impl Trace {
@@ -304,7 +317,11 @@ pub fn evaluate_dataset(
         tables.push(Table { rows });
     }
     let output = tables[plan.result as usize].rows.clone();
+    let mut graph_labels = Vec::new();
     let result = match plan.form {
+        ResultForm::Construct => {
+            crate::construct::evaluate(plan, output, &params, &mut graph_labels)
+        }
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
@@ -322,7 +339,11 @@ pub fn evaluate_dataset(
             tables[plan.result as usize].rows = rows;
         }
     }
-    Ok(Trace { tables, result })
+    Ok(Trace {
+        tables,
+        result,
+        graph_labels,
+    })
 }
 
 pub(crate) fn parameter_cells(
@@ -349,10 +370,10 @@ pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(boo
     eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
 }
 
-fn scan_rows<'a>(
+fn scan_rows(
     pattern: &[Slot],
     variables: &[Var],
-    dataset: impl IntoIterator<Item = &'a [Cell; 4]>,
+    dataset: impl IntoIterator<Item = impl AsRef<[Cell]>>,
     parameters: &[Option<Cell>],
     context: Option<(&[Var], Option<&[Cell]>)>,
 ) -> Vec<Row> {
@@ -361,26 +382,24 @@ fn scan_rows<'a>(
     }
     let mut rows = vec![];
     let mut seen = BTreeSet::new();
-    for quad in dataset {
+    for cells in dataset {
+        let cells = cells.as_ref();
         let mut row = vec![Cell::default(); variables.len()];
         let mut matches = true;
         for (i, slot) in pattern.iter().enumerate() {
             match slot {
                 Slot::Parameter(p) => {
-                    matches &= quad[i].same_term(parameters[*p as usize].expect("term parameter"));
+                    matches &= cells[i].same_term(parameters[*p as usize].expect("term parameter"));
                 }
                 Slot::Variable(v) => {
                     let captured = context
                         .and_then(|(schema, row)| row.map(|row| lookup(schema, row, *v)))
                         .unwrap_or_default();
                     if captured.bound {
-                        matches &= quad[i].same_term(captured);
+                        matches &= cells[i].same_term(captured);
                     } else {
                         let col = variables.iter().position(|x| x == v).expect("scan schema");
-                        if row[col].bound {
-                            matches &= row[col].same_term(quad[i]);
-                        }
-                        row[col] = quad[i];
+                        matches &= row[col].bind_scan_cell(cells[i]);
                     }
                 }
             }
@@ -456,7 +475,12 @@ impl Value {
                         "language-tagged effective boolean value".into(),
                     ));
                 }
-                0 if NUMERIC_BOOLEAN_DATATYPES.contains(&c.dt) => (false, false),
+                0 if INTEGER_DATATYPES.contains(&c.dt)
+                    || c.dt == *DECIMAL_DATATYPE
+                    || FLOAT_BOOLEAN_DATATYPES.contains(&c.dt) =>
+                {
+                    (false, false)
+                }
                 1 => {
                     check_exact_magnitude(c)?;
                     let mut zero = [0; 32];
@@ -504,21 +528,19 @@ fn datatype_id(iri: &[u8]) -> Word {
         iri,
     ))
 }
-static STRING_DATATYPE: std::sync::LazyLock<Word> =
-    std::sync::LazyLock::new(|| datatype_id(b"http://www.w3.org/2001/XMLSchema#string"));
-static LANGUAGE_STRING_DATATYPE: std::sync::LazyLock<Word> = std::sync::LazyLock::new(|| {
-    datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString")
-});
+static STRING_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("string"));
+pub(crate) static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
+    LazyLock::new(|| datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"));
 fn plain_string(c: Cell) -> bool {
     c.lang == [0; 32] || c.dt == *STRING_DATATYPE
 }
-static NUMERIC_BOOLEAN_DATATYPES: std::sync::LazyLock<Vec<Word>> = std::sync::LazyLock::new(|| {
+fn xsd_datatype(name: &str) -> Word {
+    datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
+}
+pub(crate) static DECIMAL_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("decimal"));
+pub(crate) static INTEGER_DATATYPES: LazyLock<[Word; 13]> = LazyLock::new(|| {
     [
         "integer",
-        "decimal",
-        "double",
-        "float",
-        "boolean",
         "nonPositiveInteger",
         "negativeInteger",
         "long",
@@ -532,10 +554,10 @@ static NUMERIC_BOOLEAN_DATATYPES: std::sync::LazyLock<Vec<Word>> = std::sync::La
         "unsignedByte",
         "positiveInteger",
     ]
-    .iter()
-    .map(|name| datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes()))
-    .collect()
+    .map(xsd_datatype)
 });
+static FLOAT_BOOLEAN_DATATYPES: LazyLock<[Word; 3]> =
+    LazyLock::new(|| ["double", "float", "boolean"].map(xsd_datatype));
 fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
@@ -573,7 +595,7 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
     }
     if op == Compare::Equal {
         for c in [&mut a, &mut b] {
-            if c.kind == 3 && c.dt == *STRING_DATATYPE {
+            if c.kind == 3 && (c.dt == *STRING_DATATYPE || c.dt == *LANGUAGE_STRING_DATATYPE) {
                 c.key_class = 6;
                 c.key = [0; 32];
                 c.key[1] = 6;
@@ -592,9 +614,6 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         return Err(Error::Unsupported("floating-point comparison".into()));
     }
     if a.kind == 3 && b.kind == 3 {
-        if matches!(a.key_class, 3 | 4 | 8) && matches!(b.key_class, 3 | 4 | 8) && a.dt != b.dt {
-            return Err(Error::Unsupported("mixed temporal datatypes".into()));
-        }
         if op != Compare::Equal
             && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
                 || (RELEASED
@@ -606,40 +625,16 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         }
         if matches!(a.key_class, 3 | 4 | 8)
             && matches!(b.key_class, 3 | 4 | 8)
+            && a.dt == b.dt
             && a.key_class != b.key_class
         {
             return Err(Error::Unsupported("mixed timezone comparison".into()));
         }
-        if op == Compare::Equal && string_cell(a) && string_cell(b) {
-            return Ok(Value::Boolean(a.same_term(b), false));
-        }
-        if op == Compare::Equal
-            && (a.dt == *LANGUAGE_STRING_DATATYPE || b.dt == *LANGUAGE_STRING_DATATYPE)
-        {
-            // The engine decides equality of a language-tagged literal by
-            // RDF identity. Keep the circuit mirror's error lane separate.
-            if RELEASED
-                && [a, b]
-                    .iter()
-                    .any(|c| c.key_class == 0 && c.dt != *LANGUAGE_STRING_DATATYPE)
-            {
-                return Err(Error::Unsupported(
-                    "literal equality without a supported value key".into(),
-                ));
-            }
-            let same = a.same_term(b);
-            return Ok(Value::Boolean(same, !RELEASED && !same));
-        }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
-            return Ok(Value::Boolean(false, true));
+            return Ok(identity_equality(a, b));
         }
         if string_cell(a) && string_cell(b) && (a.key_class == 7 || b.key_class == 7) {
             return Err(Error::Unsupported("string comparison capacity".into()));
-        }
-        if op == Compare::Equal && (a.key_class == 0 || b.key_class == 0) {
-            return Err(Error::Unsupported(
-                "literal equality without a supported value key".into(),
-            ));
         }
     }
     if a.kind == 3
@@ -659,14 +654,18 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         ));
     }
     if op == Compare::Equal {
-        if a.kind != 3 || b.kind != 3 {
-            return Ok(Value::Boolean(a.same_term(b), false));
-        }
-        if a.same_term(b) {
-            return Ok(Value::Boolean(true, false));
-        }
+        return Ok(identity_equality(a, b));
     }
     Ok(Value::Boolean(false, true))
+}
+
+// Value-comparable operands take precedence. For the remaining families,
+// distinct literals raise an error for ill-typed or unsupported values.
+// The equality view above classifies language strings by datatype.
+fn identity_equality(a: Cell, b: Cell) -> Value {
+    let same = a.same_term(b);
+    let unknown = a.kind == 3 && b.kind == 3 && (a.key_class == 0 || b.key_class == 0);
+    Value::Boolean(same, !same && unknown)
 }
 
 fn eval<const RELEASED: bool>(

@@ -34,8 +34,9 @@ impl OpenIssuerRequest {
         if self.nonce == [0; 32]
             || disclosed.len() > auth::MAX_CREDENTIALS
             || disclosed.iter().any(|key| {
-                key.issuer.len() > auth::MAX_IRI_BYTES
-                    || key.verification_method.len() > auth::MAX_IRI_BYTES
+                key.public_key.len() != self.cryptosuite.key_bytes()
+                    || key.issuer.len() > self.cryptosuite.iri_bytes()
+                    || key.verification_method.len() > self.cryptosuite.iri_bytes()
             })
         {
             return Err(Error("invalid open issuer request"));

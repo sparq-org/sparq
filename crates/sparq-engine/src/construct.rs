@@ -392,6 +392,11 @@ fn blank_labels(mut terms: Vec<Term>, labels: &mut FxHashSet<String>) {
 /// all triples with the resource as subject, recursing through blank-node
 /// objects (cycle-safe), deduplicated.
 fn cbd(graph: &Graph, solutions: &QueryResult) -> Result<Vec<Triple>, String> {
+    // DESCRIBE traverses the active default graph. A dataset clause has
+    // already folded the view into its graph and suspended this restriction.
+    if crate::exec::view::default_is_empty() {
+        return Ok(Vec::new());
+    }
     // Described resources in first-seen order.
     let mut queue: Vec<Term> = Vec::new();
     let mut visited: FxHashSet<Term> = FxHashSet::default();

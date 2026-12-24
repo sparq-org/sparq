@@ -67,12 +67,27 @@ pub struct OpenedCredential<let N: u32> {
     rows: [[TermCell; 3]; N],
     active: [bool; N],
     message: Field,
+    // One suite per plan. Merkle uses one field and a zero limb.
+    // RDFC uses both limbs to preserve all 256 bits of the document hash.
+    content: [Field; 2],
     graph: TermCell,
 }
 
 impl<let N:u32> OpenedCredential<N> {
     pub fn rows(self) -> [[TermCell;3];N] {self.rows}
     pub fn active(self) -> [bool;N] {self.active}
+    pub fn content(self) -> [Field; 2] { self.content }
+    // Suite fixtures can omit the VC root. Closed fixtures separately check
+    // that every issuer field agrees with the registry.
+    pub fn fixture_issuer(self) -> Field {
+        let mut issuer: Field = 0;
+        for i in 0..N {
+            if self.active[i] & (self.rows[i][1].enc == crate::term::iri_issuer().identity()) {
+                issuer = self.rows[i][2].enc;
+            }
+        }
+        issuer
+    }
     pub fn message(self) -> Field {self.message}
     pub fn graph(self) -> TermCell {self.graph}
 }
@@ -106,7 +121,7 @@ pub fn open_one<let N: u32, let L: u32>(
     request_digest: [u8;32],
 ) -> OpenedCredential<N> {
     check_limits::<N>(count, quad_bound);
-    let mut opened = OpenedCredential {constructed:[],rows: [[unbound(); 3]; N], active: [false; N], message: 0, graph: unbound()};
+    let mut opened = OpenedCredential {constructed:[],rows: [[unbound(); 3]; N], active: [false; N], message: 0, content: [0; 2], graph: unbound()};
     if active {
         let authenticated = authenticate(credentials,proof,count,quad_bound,credential_index);
         key_set_membership(proof.pk, issuer_root, proof.issuer_index, proof.issuer_siblings);
@@ -134,9 +149,12 @@ pub fn from_authenticated<let N:u32, let L:u32>(authenticated:crate::suite_metad
 }
 fn convert_authenticated<let N:u32>(authenticated:crate::suite_metadata::OpenedCredential<N>,
     credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
-        let quads = authenticated.quads();
-        let count=authenticated.count();
-        let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:authenticated.message(),graph:unbound()};
+    from_quads(authenticated.quads(), authenticated.count(), authenticated.message(), [authenticated.content(), 0], credential_index, request_digest)
+}
+
+pub(crate) fn from_quads<let N:u32>(quads:[[crate::term::TermCell;4];N], count:u32, message:Field, content:[Field;2],
+    credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
+        let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message,content,graph:unbound()};
         let mut request: [u128;2] = [0;2];
         for i in 0..32 { request[i/16] = request[i/16] * 256 + request_digest[i] as u128; }
         opened.graph = table_cell(crate::term::credential_graph(request, credential_index));
@@ -164,10 +182,10 @@ pub fn inactive_credential<let N:u32, let L:u32>(credentials:[[TermOpening<L>;4]
     count:u32,quad_bound:u32,credential_index:u32) -> OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
     check_inactive(credentials,proof,count,credential_index);
-    OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
+    OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
 }
 
-fn check_limits<let N:u32>(count:u32, quad_bound:u32) {
+pub(crate) fn check_limits<let N:u32>(count:u32, quad_bound:u32) {
     assert((quad_bound <= N) & (count <= quad_bound), "per-credential quad count");
 }
 fn check_inactive<let N:u32, let L:u32>(credentials:[[TermOpening<L>;4];N],
@@ -269,12 +287,11 @@ pub global READ_DATE:u32=8;
 pub global READ_DATETIME:u32=16;
 pub global READ_BOOLEAN:u32=32;
 pub global READ_ALL:u32=63;
-/// `checked_bounded_literal` restricted to a compile-time datatype profile. Key checks
-/// outside the profile are not compiled. A supported datatype outside the profile keeps
-/// its unchecked key: every consumer of a profiled column compares it only with
-/// constants whose class differs, and the comparator dispatches such a pair to a type
-/// error from the authenticated datatype and key class, never from the key payload.
-/// An unsupported datatype has no proof.
+/// Ordering against a temporal constant checks both date and dateTime keys.
+/// Equality and membership require all typed keys, even across families, since
+/// the lexical form determines whether a literal is ill-typed. Plain strings
+/// can use authenticated identity at identity-only sites. Unsupported private
+/// datatypes are refused.
 pub fn checked_profiled_literal<let L:u32>(cell:TermCell,raw:BoundedTermOpening<L,41,1>,profile:u32) -> TermCell {
     assert((cell.dt==DT_STRING)|(cell.dt==DT_INTEGER)|(cell.dt==DT_DECIMAL)|(cell.dt==DT_DATE)
         |(cell.dt==DT_DATETIME)|(cell.dt==DT_BOOLEAN),"N0 credential literal datatype");
@@ -348,7 +365,12 @@ pub fn inactive_bounded<let N:u32,let R:u32,let L:u32>(
         assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
         check_inactive_bounded(raw,proof,count,credential_index);
     }
-    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
+    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
+}
+
+/// Empty table view for a slot whose opening another suite member performs.
+pub(crate) fn empty_view<let N:u32>() -> OpenedCredential<N> {
+    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
 }
 
 /// Thin lifecycle dispatch; the suite owns the only credential opener.
@@ -361,7 +383,7 @@ pub fn open_profile_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32>(
     credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32]) -> OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
-    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()};
+    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
     if active {
         let authenticated=authenticate_profile_bounded::<N,R,L,M>(credentials,proof,count,quad_bound,credential_index);
         key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
@@ -398,7 +420,7 @@ pub fn open_profile_mode_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u
     signature_mode:u8,revealed_message:Field,revealed_key:Field) -> OpenedCredential<N> {
     assert(signature_mode<=1,"suite signature mode");
     check_limits::<N>(count,quad_bound);
-    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()};
+    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
     if active {
         let authenticated=authenticate_profile_bounded_mode::<N,R,L,M>(credentials,proof,count,quad_bound,credential_index,
             signature_mode,revealed_message,revealed_key);
@@ -419,7 +441,7 @@ fn empty_opening<let L: u32>() -> TermOpening<L> {
 fn inactive(proof:CredentialProof<1>,count:u32,bound:u32) -> OpenedCredential<1> {
     check_limits::<1>(count,bound);
     check_inactive([[empty_opening::<1>();4]],proof,count,0);
-    OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,graph:unbound()}
+    OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,content:[0;2],graph:unbound()}
 }
 #[test]
 fn credential_flags_are_exact() { assert(credential_flags::<4>(2,4,1) == [true,true,false,false]); }
@@ -470,7 +492,7 @@ fn dataset_assembly_cannot_hide_a_credential() {
 #[test]
 fn dataset_assembly_copies_every_row_and_flag() {
     let cell=TermCell {bound:true,kind:1,enc:7,key_class:0,key:0,dt:0,lang:0,scope:0};
-    let opened=OpenedCredential {constructed:[],rows:[[cell,cell,cell]],active:[true],message:0,graph:unbound()};
+    let opened=OpenedCredential {constructed:[],rows:[[cell,cell,cell]],active:[true],message:0,content:[0;2],graph:unbound()};
     let dataset=append_credential(empty_dataset::<2>(),opened,1);
     assert(crate::table::equal_row(dataset.rows[1], [cell,cell,cell]));assert(dataset.active == [false,true]);
 }
@@ -526,7 +548,7 @@ fn input_cannot_supply_a_verified_issuer_assertion() { check_input_predicate(VER
 #[test]
 fn named_view_keeps_a_graph_per_active_row() {
     let graph=TermCell {bound:true,kind:2,enc:7,key_class:0,key:0,dt:0,lang:0,scope:1};
-    let opened=OpenedCredential {constructed:[],rows:[[unbound();3];2],active:[true,false],message:0,graph};
+    let opened=OpenedCredential {constructed:[],rows:[[unbound();3];2],active:[true,false],message:0,content:[0;2],graph};
     let dataset=append_credential(empty_dataset::<2>(),opened,0);
     assert(crate::table::equal_cell(dataset.graphs[0],graph));
     assert(crate::table::equal_cell(dataset.graphs[1],unbound()));
@@ -534,7 +556,7 @@ fn named_view_keeps_a_graph_per_active_row() {
 #[test]
 fn verified_issuer_assertion_is_in_the_reserved_graph() {
     let graph=TermCell {bound:true,kind:2,enc:7,key_class:0,key:0,dt:0,lang:0,scope:1};
-    let opened=OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,graph};
+    let opened=OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,content:[0;2],graph};
     let issuer=crate::term::iri_vc_type();
     let dataset=append_verified_issuer(empty_dataset::<1>(),opened,issuer,true,0);
     assert(dataset.active[0]);

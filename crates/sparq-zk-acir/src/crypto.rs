@@ -21,14 +21,20 @@ fn add(c: &Circuit, [x, y]: Point, [u, v]: Point) -> Point {
     let a = c.mul(x, u);
     let b = c.mul(y, v);
     let t = c.mul(a, b);
-    let divide = |n: W, d: Fr| {
-        let q = c.input(c.val(n) * (ONE + d * c.val(t)).inverse().unwrap_or(ZERO));
-        c.assert_zero(Some((d, q, t)), &[(ONE, q), (-ONE, n)], ZERO);
+    // Each numerator enters its quotient gate as the same linear terms,
+    // so q * (1 + d t) = n holds exactly as before with fewer gates.
+    let divide = |n: &[(Fr, W)], d: Fr| {
+        let value = n.iter().fold(ZERO, |s, &(r, w)| s + r * c.val(w));
+        let q = c.input(value * (ONE + d * c.val(t)).inverse().unwrap_or(ZERO));
+        let mut equation = vec![(ONE, q)];
+        equation.extend(n.iter().map(|&(r, w)| (-r, w)));
+        c.assert_zero(Some((d, q, t)), &equation, ZERO);
         q
     };
+    let xv = c.mul(x, v);
     [
-        divide(c.add(c.mul(x, v), c.mul(y, u)), D),
-        divide(c.sub(b, a), -D),
+        divide(&[(ONE, c.product(ONE, y, u, &[(ONE, xv)], ZERO))], D),
+        divide(&[(ONE, b), (-ONE, a)], -D),
     ]
 }
 
@@ -131,7 +137,9 @@ fn joint(c: &Circuit, pk: Point, s: &[W], h: W) -> Point {
     let coordinates = [0, 1].map(|j| c.rom(points.iter().map(|p| p[j]).collect()));
     let mut acc = id;
     for (a, b) in s.iter().zip(digits) {
-        let index = c.linear(&[(ONE, *a), (Fr::from(8), b)], ZERO);
+        // Both digits are proven below eight, so the packed index is proven
+        // below the table length and its read needs no range check.
+        let index = c.pack(&[b, *a], 3);
         let step = coordinates.each_ref().map(|rom| c.read(rom, index));
         acc = add(c, double(c, double(c, double(c, acc))), step);
     }
@@ -144,12 +152,27 @@ pub(crate) fn set_root(c: &Circuit, leaf: W, depth: W, index: u64, path: &[Fr]) 
     for (i, &bit) in bits.iter().rev().enumerate() {
         let sibling = c.input(path.get(i).copied().unwrap_or(ZERO));
         let used = c.lt(c.constant(i as u32), depth, 3);
-        c.forbid(c.not(used), bit);
-        c.forbid(c.not(used), sibling);
-        let parent = c.hash(&[c.select(bit, sibling, node), c.select(bit, node, sibling)]);
+        c.zero_unless(used, bit);
+        c.zero_unless(used, sibling);
+        // The right child is the other one: node + sibling - left equals
+        // select(bit, node, sibling) as a field identity.
+        let left = c.select(bit, sibling, node);
+        let right = c.linear(&[(ONE, node), (ONE, sibling), (-ONE, left)], ZERO);
+        let parent = c.hash(&[left, right]);
         node = c.select(used, parent, node);
     }
     node
+}
+
+/// The flags are prefix bits derived from the same bounded count. If j is
+/// active, every earlier slot is active too. Padding need not be distinct.
+pub(crate) fn distinct_credentials(c: &Circuit, identities: &[(W, W)], active: &[W]) {
+    for (j, &(issuer, content)) in identities.iter().enumerate() {
+        for &(prior_issuer, prior_content) in &identities[..j] {
+            let duplicate = c.mul(c.eq(prior_issuer, issuer), c.eq(prior_content, content));
+            c.forbid(active[j], duplicate);
+        }
+    }
 }
 
 /// SHA-256 over the exact active prefix. Message lengths are sixteen or
@@ -168,7 +191,7 @@ pub(crate) fn commitment(c: &Circuit, messages: &[W], active: &[W], salt: [u8; 3
         let [a, b] = c.split(msg);
         data.extend(c.unpack(a, 16, 8));
         data.extend(c.unpack(b, 16, 8));
-        c.forbid(c.not(active[i]), msg);
+        c.zero_unless(active[i], msg);
     }
     data.resize((data.len() / 64 + 1) * 64, c.zero());
     let mut state = [
@@ -208,6 +231,37 @@ pub(crate) fn commitment(c: &Circuit, messages: &[W], active: &[W], salt: [u8; 3
     for (expected, b) in state.into_iter().zip(digest.chunks_exact(4)) {
         c.constrain(expected, c.pack(b, 8));
     }
+}
+
+/// Poseidon2 over the domain, the salt reduced into the field and the active
+/// message prefix. The sponge length is 2 + count, and block `i > 0` starts with
+/// message `3i - 2`, so its prefix flag selects that block. Inactive messages are
+/// zero, which is the sponge's own padding of a partial block.
+pub(crate) fn poseidon2_commitment(
+    c: &Circuit,
+    messages: &[W],
+    active: &[W],
+    count: W,
+    salt: [u8; 32],
+    digest: &[W],
+) {
+    // Every field element is the reduction of some 32-byte salt, so the salt
+    // word needs no range check.
+    let salt = c.input(Fr::from_be_bytes_mod_order(&salt));
+    let mut words = vec![
+        c.constant(sparq_zk_query::credential::POSEIDON2_DATASET_DOMAIN),
+        salt,
+    ];
+    words.extend(messages);
+    let more: Vec<_> = (1..words.len().div_ceil(3))
+        .map(|i| active[3 * i - 2])
+        .collect();
+    let h = c.sponge(&words, c.add(c.constant(2), count), &more);
+    // The digest bytes are range checked with the statement. Canonical limbs
+    // make the 32 public bytes the unique big-endian encoding of h.
+    let [hi, lo] = c.split(h);
+    c.constrain(hi, c.pack(&digest[..16], 8));
+    c.constrain(lo, c.pack(&digest[16..], 8));
 }
 
 #[cfg(test)]
@@ -252,6 +306,86 @@ mod tests {
             let c = Circuit::default();
             response(&c, c.input(s));
             assert!(c.check().is_err());
+        }
+    }
+
+    #[test]
+    fn distinctness_covers_nonadjacent_active_slots_and_ignores_padding() {
+        for (issuers, contents, count, valid) in [
+            ([1u32, 2, 1, 0], [4u32, 2, 4, 0], 3, false),
+            ([1, 1, 2, 1], [4, 2, 1, 2], 4, false),
+            ([1, 2, 1, 2], [4, 4, 2, 2], 4, true),
+            ([1, 1, 0, 0], [4, 2, 0, 0], 2, true),
+            ([0; 4], [0; 4], 1, true),
+        ] {
+            let c = Circuit::default();
+            let active = std::array::from_fn::<_, 4, _>(|i| c.bit(i < count));
+            let pairs =
+                std::array::from_fn::<_, 4, _>(|i| (c.input(issuers[i]), c.input(contents[i])));
+            distinct_credentials(&c, &pairs, &active);
+            assert_eq!(c.check().is_ok(), valid, "{issuers:?} {contents:?}");
+        }
+    }
+
+    #[test]
+    fn poseidon2_commitment_matches_the_host_for_every_active_prefix() {
+        use sparq_merkle_suite::poseidon::field_bytes;
+        use sparq_zk_query::plan::CommitmentHash;
+        let salt = [0xa5; 32];
+        let words = [11u32, 12, 13, 14].map(|m| Fr::from(m) * pow2(200) + Fr::from(m));
+        let mut code = None;
+        for count in 0..=4 {
+            let bytes: Vec<_> = words[..count].iter().map(|&w| field_bytes(w)).collect();
+            let run = |digest: [u8; 32]| {
+                let c = Circuit::default();
+                let public = digest.map(|b| c.public(b.into()));
+                let active: Vec<_> = (0..4).map(|i| c.bit(i < count)).collect();
+                let messages: Vec<_> = (0..4)
+                    .map(|i| c.input(if i < count { words[i] } else { ZERO }))
+                    .collect();
+                let n = c.input(count as u32);
+                poseidon2_commitment(&c, &messages, &active, n, salt, &public);
+                (c.check().is_ok(), c.bytecode().0)
+            };
+            let host = CommitmentHash::Poseidon2.commit(&bytes, salt).unwrap();
+            let (ok, program) = run(host);
+            assert!(ok, "count {count}");
+            assert_eq!(code.get_or_insert_with(|| program.clone()), &program);
+            // The other configuration's digest, and a neighbouring one, fail.
+            let sha = CommitmentHash::Sha256.commit(&bytes, salt).unwrap();
+            assert_ne!(sha, host);
+            assert!(!run(sha).0);
+            let mut next = host;
+            next[31] ^= 1;
+            assert!(!run(next).0);
+        }
+    }
+
+    #[test]
+    fn poseidon2_commitment_rejects_the_noncanonical_encoding() {
+        use sparq_zk_query::plan::CommitmentHash;
+        // A small digest plus the modulus still fits in 32 bytes.
+        let salt = (0u8..).find_map(|i| {
+            let salt = [i; 32];
+            let h = CommitmentHash::Poseidon2.commit(&[], salt).unwrap();
+            (h[0] < 0x10).then_some((salt, h))
+        });
+        let (salt, h) = salt.unwrap();
+        let mut wide = [0u8; 32];
+        let p = Fr::MODULUS.to_bytes_be();
+        let mut carry = 0u16;
+        for i in (0..32).rev() {
+            let v = h[i] as u16 + p[i] as u16 + carry;
+            wide[i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(carry, 0);
+        for (digest, valid) in [(h, true), (wide, false)] {
+            let c = Circuit::default();
+            let public = digest.map(|b| c.public(b.into()));
+            let active = [c.bit(false)];
+            poseidon2_commitment(&c, &[c.zero()], &active, c.zero(), salt, &public);
+            assert_eq!(c.check().is_ok(), valid);
         }
     }
 
