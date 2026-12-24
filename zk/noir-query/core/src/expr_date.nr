@@ -70,13 +70,46 @@ pub(crate) fn trim<let L: u32>(raw: BoundedVec<u8, L>) -> BoundedVec<u8, L> {
             }
         }
     }
-    let mut text: BoundedVec<u8, L> = BoundedVec::new();
-    for i in 0..L {
-        if (i >= start) & (i < end) {
-            text.push(raw.get_unchecked(i));
+    // Move the text by each bit of the leading count. A bit whose step
+    // exceeds the capacity is zero, because start is at most L.
+    std::static_assert(L < 1024, "trimmed text capacity");
+    let moved = (start as Field).to_le_bits::<10>();
+    let mut bytes = raw.storage();
+    for k in 0..10 {
+        let step: u32 = 1 << k;
+        for i in 0..L {
+            if (step <= L) & moved[k] {
+                bytes[i] = if i + step < L { bytes[i + step] } else { 0 };
+            }
         }
     }
-    text
+    let len = end - start;
+    for i in 0..L {
+        if i >= len { bytes[i] = 0; }
+    }
+    BoundedVec::from_parts_unchecked(bytes, len)
+}
+
+#[test]
+fn trim_moves_every_leading_count_and_clears_the_tail() {
+    for start in 0..9 {
+        for end in start..9 {
+            let mut bytes: [u8; 9] = [32; 9];
+            for i in start..end { bytes[i] = 97 + i as u8; }
+            // An interior space is part of the text.
+            if end > start + 2 { bytes[start + 1] = 32; }
+            let text = trim(BoundedVec::from_parts_unchecked(bytes, 9));
+            assert(text.len() == end - start);
+            for i in 0..9 {
+                assert(text.get_unchecked(i) == if i < end - start { bytes[start + i] } else { 0 });
+            }
+        }
+    }
+    // Bytes past the length are not text, whatever a caller leaves there.
+    let short = trim(BoundedVec::<u8, 4>::from_parts_unchecked([9, 55, 56, 57], 2));
+    assert(short.len() == 1);
+    assert(short.storage() == [55, 0, 0, 0]);
+    assert(trim(BoundedVec::<u8, 4>::new()).len() == 0);
 }
 
 // Input validity is checked independently of the key's representability. This
