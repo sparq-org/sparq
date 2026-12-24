@@ -111,11 +111,18 @@ async fn offline_restore_rejects_invalid_images_before_replacing_the_index() {
     refuses(&id, "do not match");
     fs::rename(snapshot.join("index"), other_index).unwrap();
     fs::rename(snapshot.join("original"), snapshot.join("index")).unwrap();
-    FsBlobStore::open(data.join("blobs"))
-        .unwrap()
-        .delete(&old.blob_key)
-        .unwrap();
+    let suffix = old.blob_key.strip_prefix("b1-").unwrap();
+    let path = data
+        .join("blobs/objects")
+        .join(&suffix[..2])
+        .join(&suffix[2..4])
+        .join(&old.blob_key);
+    fs::rename(&path, data.join("saved")).unwrap();
     refuses(&id, "missing blob");
+    fs::create_dir(&path).unwrap();
+    refuses(&id, "regular file");
     let (_index, store) = open(data);
-    assert_eq!(store.read(DOC).await.unwrap().meta, new);
+    let live = store.read(DOC).await.unwrap();
+    assert_eq!(live.meta, new);
+    assert_eq!(live.body, b"live"[..]);
 }

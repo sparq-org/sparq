@@ -1,53 +1,38 @@
 //! Native-only snapshot controls shared by the Solid and LWS application routers.
 
 use std::io;
+use std::sync::Arc;
 
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::{routing::post, Json, Router};
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{from_fn, Next};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use sparq_lws_core::store::{BlobStore, EmbeddedSparqClient};
 use subtle::ConstantTimeEq;
 
 use super::{invalid, validate_format, StorageConfig, ENV_DATA_DIR};
 
+const SNAPSHOT_PATH: &str = "/admin/snapshot";
+
 impl StorageConfig {
+    /// Answer the operator's POST ahead of `app`. Every other request passes through
+    /// unchanged, so a resource allocated at this path stays reachable.
     pub(crate) fn with_snapshot_route(&self, app: Router, client: EmbeddedSparqClient) -> Router {
         let Some(token) = self.snapshot_token.clone() else {
             return app;
         };
-        app.route(
-            "/admin/snapshot",
-            post(move |headers: HeaderMap| async move {
-                let mut auth = headers.get_all(header::AUTHORIZATION).iter();
-                let allowed = auth
-                    .next()
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.split_once(' '))
-                    .is_some_and(|(scheme, value)| {
-                        scheme.eq_ignore_ascii_case("Bearer")
-                            && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
-                    })
-                    && auth.next().is_none();
-                if !allowed {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        [(header::WWW_AUTHENTICATE, "Bearer")],
-                    )
-                        .into_response();
+        let operator = Arc::new((token, client));
+        app.layer(from_fn(move |request: Request, next: Next| {
+            let operator = operator.clone();
+            async move {
+                if request.method() != Method::POST || request.uri().path() != SNAPSHOT_PATH {
+                    return next.run(request).await;
                 }
-                match client.snapshot().await {
-                    Ok(id) => (
-                        StatusCode::CREATED,
-                        Json(serde_json::json!({"timestamp": id})),
-                    )
-                        .into_response(),
-                    Err(error) => {
-                        eprintln!("Snapshot failed: {error}");
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                    }
-                }
-            }),
-        )
+                let (token, client) = &*operator;
+                take_snapshot(request.headers(), token, client).await
+            }
+        }))
     }
 
     pub(crate) async fn restore_snapshot(&self, id: &str) -> io::Result<()> {
@@ -77,11 +62,45 @@ impl StorageConfig {
         if _major == 2 {
             // Apply the same wrapped-key checks as startup, against the saved
             // records. The marker is already encrypted so no upgrade runs.
-            let index = EmbeddedSparqClient::over(image.fork()).map_err(io::Error::other)?;
-            self.encrypt(std::sync::Arc::new(index), blobs).await?;
+            let isolated = || EmbeddedSparqClient::over(image.fork()).map_err(io::Error::other);
+            self.encrypt(Arc::new(isolated()?), blobs).await?;
+            // The saved seal counts are behind those of the replaced index, so
+            // no saved key may seal again.
+            return live.restore_in_place(isolated()?.into_restore_image().await?);
         }
         // The read-only snapshot stays immutable. A fork shares its mapped
         // base and supplies independent write state for the replacement.
         live.restore_in_place(image.fork())
+    }
+}
+
+async fn take_snapshot(headers: &HeaderMap, token: &str, client: &EmbeddedSparqClient) -> Response {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let allowed = auth
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, value)| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
+        })
+        && auth.next().is_none();
+    if !allowed {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    match client.snapshot().await {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({"timestamp": id})),
+        )
+            .into_response(),
+        Err(error) => {
+            eprintln!("Snapshot failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }

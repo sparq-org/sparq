@@ -61,6 +61,10 @@ use oxrdf::NamedNode;
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     held: std::sync::atomic::AtomicBool,
+    /// Keys owned by an in-flight write or by the sweep, one at a time. A leaf
+    /// lock: taken for one set operation, never across an await or with the
+    /// snapshot pins' lock. Reservations are only tried, so none waits for another.
+    reserved: Mutex<std::collections::HashSet<String>>,
     #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
     snapshots: Option<embedded::Snapshots>,
     /// Last reclaim attempted by the history worker, shared by all handles
@@ -71,15 +75,53 @@ pub struct Lifecycle {
     released: tokio::sync::Notify,
 }
 
+struct BlobReservation<'a> {
+    lifecycle: &'a Lifecycle,
+    key: String,
+}
+
+impl Drop for BlobReservation<'_> {
+    fn drop(&mut self) {
+        self.lifecycle
+            .reserved
+            .lock()
+            .expect("blob reservations")
+            .remove(&self.key);
+    }
+}
+
 impl Lifecycle {
+    /// Own `key` until the guard drops, also when its operation is cancelled. A
+    /// commit such an operation had already queued runs before any later query,
+    /// as the embedded actor is first in, first out: the sweep reserves a key,
+    /// then queries, so it sees that commit.
+    fn try_reserve(&self, key: &str) -> Option<BlobReservation<'_>> {
+        let mut reserved = self.reserved.lock().expect("blob reservations");
+        reserved.insert(key.to_owned()).then(|| BlobReservation {
+            lifecycle: self,
+            key: key.to_owned(),
+        })
+    }
+
+    /// Whether a retained snapshot names `key`. Pins are added in the actor job
+    /// that publishes the snapshot, so a query after that job finds them here.
+    fn pinned(&self, key: &str) -> bool {
+        #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+        return self.snapshots.as_ref().is_some_and(|s| s.contains(key));
+        #[cfg(not(all(feature = "embedded-sparq", not(target_arch = "wasm32"))))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
     /// A retained snapshot keeps the bytes even after the live reclaim completes.
     async fn reclaim_bytes<B: BlobStore + ?Sized>(
         &self,
         blob: &B,
         key: &str,
     ) -> Result<(), BlobError> {
-        #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
-        if self.snapshots.as_ref().is_some_and(|s| s.contains(key)) {
+        if self.pinned(key) {
             return Ok(());
         }
         match blob.delete(key).await {
@@ -823,21 +865,23 @@ async fn reclaim_append_records<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     let dir = append_dir(key);
     let lifecycle = sparq.lifecycle();
     for name in sparq.list_children(&dir).await.map_err(map_sparq)? {
-        // Detach first, as for a base body. An actor snapshot before the detach
-        // pins this insert, and one after it cannot name the bytes we remove.
-        let Some(insert) = sparq
+        let record = match sparq.get_meta(&name).await {
+            Ok(record) => record,
+            Err(SparqError::NotFound) => continue,
+            Err(e) => return Err(map_sparq(e)),
+        };
+        // Remove bytes first here: the parent is already unreferenced and its
+        // reclaim marker makes the directory unreachable to a put-back. The
+        // record outlives its bytes, so cleanup cut short at any await is found
+        // again. A snapshot leaves out the inserts of a parent so marked.
+        lifecycle
+            .reclaim_bytes(blob, &record.blob_key)
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))?;
+        sparq
             .delete_resource(&name, Some(&dir))
             .await
-            .map_err(map_sparq)?
-        else {
-            continue;
-        };
-        if let Err(error) = lifecycle.reclaim_bytes(blob, &insert).await {
-            // The directory no longer records this key. Let interrupted
-            // reclaim cleanup retry it independently of the parent.
-            sparq.begin_reclaim(&insert).await.map_err(map_sparq)?;
-            return Err(ServerError::Storage(error.to_string()));
-        }
+            .map_err(map_sparq)?;
     }
     sparq
         .delete_meta_if_empty(&dir, None)
@@ -1003,7 +1047,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         let Ok(scope) = self.body_scope(iri).await else {
             return;
         };
-        let Ok(blob_key) = Self::mint_blob_key(iri, self.blob.requires_envelope()) else {
+        let Ok((blob_key, _reservation)) = self.reserve_blob_key(iri) else {
             return;
         };
         // A read still succeeds when the shared write ceiling refuses maintenance.
@@ -1276,7 +1320,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         only_if_absent: bool,
     ) -> ServerResult<(ResourceMeta, bool)> {
         refuse_marker(&[Some(container), Some(child)])?;
-        let blob_key = Self::mint_blob_key(child, self.blob.requires_envelope())?;
+        let (blob_key, _reservation) = self.reserve_blob_key(child)?;
         let etag = Self::etag_for(content_type, &body);
         self.blob
             .put_scoped(&self.blob_scope.scope(child), &blob_key, body)
@@ -1357,7 +1401,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             append_seq: 0,
         };
         let dir = held_dir(key);
-        for _ in 0..3 {
+        for attempt in 0..3 {
             match self
                 .sparq
                 .create_child(&dir, &held_record(key, holder), record(key, holder))
@@ -1366,6 +1410,15 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 Ok(()) => return Ok(()),
                 Err(SparqError::NotFound) => {}
                 Err(e) => return Err(map_sparq(e)),
+            }
+            // Absent again with its container just created: that was removed meanwhile, or
+            // the embedded index refused the hold as the resource no longer names the key.
+            if attempt > 0 {
+                match self.sparq.get_meta(iri).await {
+                    Ok(now) if now.blob_key == key => {}
+                    Ok(_) | Err(SparqError::NotFound) => return Err(ServerError::ResourceChanged),
+                    Err(e) => return Err(map_sparq(e)),
+                }
             }
             // The key's container is absent (no hold stood, or the last one's release removed
             // it meanwhile): created, under the holds' container, created first if need be.
@@ -1402,6 +1455,17 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             .await
             .map_err(map_sparq)?;
         Ok(())
+    }
+
+    // Reserve before the backend can expose the key to a listing. The caller
+    // retains the guard until the index operation has settled.
+    fn reserve_blob_key(&self, iri: &str) -> ServerResult<(String, BlobReservation<'_>)> {
+        let key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
+        let guard = self
+            .lifecycle
+            .try_reserve(&key)
+            .ok_or_else(|| ServerError::Storage("blob key already reserved".into()))?;
+        Ok((key, guard))
     }
 
     /// Mint a fresh, **unique-per-write** opaque blob-store key for an IRI.
@@ -1760,7 +1824,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         //
         // Minting FAILS CLOSED if the OS RNG is unavailable (rather than minting a weak, possibly-colliding
         // key) — the write errors instead, so the no-two-writes-share-a-key invariant holds even then.
-        let blob_key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
+        let (blob_key, _reservation) = self.reserve_blob_key(iri)?;
         let etag = Self::etag_for(content_type, &body);
         self.blob
             .put_scoped(&self.blob_scope.scope(iri), &blob_key, body)
@@ -1827,7 +1891,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         if !sparq::appendable(&target.content_type) {
             return Err(ServerError::Forbidden);
         }
-        let blob_key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
+        let (blob_key, _reservation) = self.reserve_blob_key(iri)?;
         self.blob
             .put_scoped(&self.blob_scope.scope(iri), &blob_key, ntriples)
             .await
@@ -1896,7 +1960,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
     ) -> ServerResult<ResourceMeta> {
         refuse_marker(&[Some(iri), container])?;
         // As `write` and `create_in_container`, with the record's own validators kept.
-        let blob_key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
+        let (blob_key, _reservation) = self.reserve_blob_key(iri)?;
         self.blob
             .put_scoped(&self.blob_scope.scope(iri), &blob_key, body)
             .await
@@ -1971,6 +2035,9 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                 // only withdrawn: a reclaim through this instance meanwhile skipped these bytes
                 // for the count, and they are reclaimed here unless a record names them.
                 let _ = self.release(&meta, holder).await;
+                if matches!(e, ServerError::ResourceChanged) {
+                    continue;
+                }
                 return Err(e);
             }
             match self.sparq.get_meta(iri).await {

@@ -253,8 +253,23 @@ mod durable {
             .write(iri, Bytes::from_static(BODY), "application/octet-stream")
             .await
             .unwrap();
+        let other = "https://pod.example/bob/document";
+        let bob = store
+            .write(other, Bytes::from_static(b"bob"), "text/plain")
+            .await
+            .unwrap();
         let id = index.snapshot().await.unwrap();
         let ciphertext = raw(&dir, &old.blob_key);
+        let key_id = |key: &str| {
+            sparq_lws_crypt::parse_header(&raw(&dir, key))
+                .unwrap()
+                .dek_id
+        };
+        let mut ids =
+            std::collections::HashSet::from([key_id(&old.blob_key), key_id(&bob.blob_key)]);
+        assert_eq!(ids.len(), 2);
+        drop((store, index));
+        let (index, store) = encrypted_store(&cfg).await;
         store
             .write(iri, Bytes::from_static(b"new"), "text/plain")
             .await
@@ -266,10 +281,26 @@ mod durable {
             let (_, store) = encrypted_store(&cfg).await;
             assert_eq!(store.read(iri).await.unwrap().body, b"new"[..]);
         }
-        cfg.restore_snapshot(&id).await.unwrap();
-        let (_, store) = encrypted_store(&cfg).await;
-        assert_eq!(raw(&dir, &old.blob_key), ciphertext);
-        assert_eq!(store.read(iri).await.unwrap().body, BODY);
+        for _ in 0..2 {
+            cfg.restore_snapshot(&id).await.unwrap();
+            let (index, store) = encrypted_store(&cfg).await;
+            assert_eq!(raw(&dir, &old.blob_key), ciphertext);
+            assert_eq!(store.read(iri).await.unwrap().body, BODY);
+            let restored = records(&index).await;
+            assert_eq!(restored.len(), 2);
+            assert!(restored.iter().all(|key| key["current"] == false));
+            assert_eq!(store.read(other).await.unwrap().body, "bob");
+            let next = store
+                .write(
+                    "https://pod.example/alice/next",
+                    Bytes::from_static(b"next"),
+                    "text/plain",
+                )
+                .await
+                .unwrap();
+            assert!(ids.insert(key_id(&next.blob_key)));
+            assert_eq!(store.read(iri).await.unwrap().body, BODY);
+        }
     }
 
     #[tokio::test]

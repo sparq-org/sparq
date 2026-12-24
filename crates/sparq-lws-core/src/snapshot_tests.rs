@@ -60,7 +60,7 @@ async fn snapshot_route_is_opt_in_and_operator_only_in_both_protocols() {
 
         let issuer = auth_fixture::KeyKit::generate();
         let router = embedded::protocol_router(index.clone(), blobs, lws, true, &issuer).await;
-        let app = cfg.with_snapshot_route(router, index.clone());
+        let app = cfg.with_snapshot_route(router.clone(), index.clone());
         for bad in [
             None,
             Some("Bearer snapshot-tesT"),
@@ -79,6 +79,25 @@ async fn snapshot_route_is_opt_in_and_operator_only_in_both_protocols() {
             StatusCode::UNAUTHORIZED
         );
         assert!(!dir.0.join("snapshots").exists());
+        // Only the operator's POST is answered here. Any other response is the
+        // storage router's own, headers included.
+        for (method, path) in [("GET", PATH), ("DELETE", PATH), ("POST", "/admin/other")] {
+            let ask = || {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let with = app.clone().oneshot(ask()).await.unwrap();
+            let without = router.clone().oneshot(ask()).await.unwrap();
+            assert_eq!(with.status(), without.status(), "{method} {path}");
+            assert_eq!(
+                with.headers().get(header::ALLOW),
+                without.headers().get(header::ALLOW),
+                "{method} {path}"
+            );
+        }
         let id = take(app).await;
         let snapshot = dir.0.join("snapshots").join(id);
         assert_eq!(
@@ -281,8 +300,12 @@ async fn snapshot_pins_survive_pending_reclaim_and_expire_independently() {
     drop((store, index, blobs));
 
     fs::remove_dir_all(root.join(one)).unwrap();
-    fs::create_dir(root.join(".pending-9")).unwrap();
+    // A stop while copying leaves an unfinished directory, which pins nothing.
+    let unfinished = root.join(".pending-9");
+    fs::create_dir(&unfinished).unwrap();
+    fs::write(unfinished.join("blob-keys.txt"), &first.blob_key).unwrap();
     let (index, blobs) = cfg.open_embedded().await.unwrap();
+    assert!(!unfinished.exists());
     assert_eq!(sweep(&index, &blobs).await, 1);
     assert!(!blobs.exists(&first.blob_key).await.unwrap());
     assert_eq!(blobs.get(&second.blob_key).await.unwrap(), b"two"[..]);
@@ -381,7 +404,7 @@ async fn failed_insert_cleanup_stays_retryable_and_out_of_the_next_snapshot() {
     store.delete(DOC, None).await.unwrap();
     fs::remove_dir(&file).unwrap();
     fs::rename(saved, file).unwrap();
-    assert!(index.reclaiming().await.unwrap().contains(&insert));
+    assert_eq!(index.reclaiming().await.unwrap(), [base.blob_key]);
     let id = index.snapshot().await.unwrap();
     assert_eq!(
         fs::read(dir.0.join("snapshots").join(id).join("blob-keys.txt")).unwrap(),
@@ -390,4 +413,80 @@ async fn failed_insert_cleanup_stays_retryable_and_out_of_the_next_snapshot() {
     store.finish_reclaims().await.unwrap();
     assert!(blobs.list().await.unwrap().is_empty());
     assert!(index.reclaiming().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_post_leaves_the_allocated_lws_resource_reachable() {
+    let dir = Directory::new();
+    let cfg = config(&[
+        (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+        (ENV_SNAPSHOT_TOKEN, TOKEN),
+    ])
+    .unwrap();
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    let issuer = auth_fixture::KeyKit::generate();
+    let router = embedded::protocol_router(index.clone(), blobs, true, true, &issuer).await;
+    let enabled = cfg.with_snapshot_route(router.clone(), index.clone());
+    let disabled = dir.config().with_snapshot_route(router, index);
+    let container = Request::post("/")
+        .header("slug", "admin")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .header(
+            header::LINK,
+            r#"<https://www.w3.org/ns/lws#Container>; rel="type""#,
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        enabled.clone().oneshot(container).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+    let child = Request::post("/admin/")
+        .header("slug", "snapshot")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from("resource"))
+        .unwrap();
+    let created = enabled.clone().oneshot(child).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let location = created.headers()[header::LOCATION].to_str().unwrap();
+    assert_eq!(location, "https://pod.example/admin/snapshot");
+    for app in [disabled, enabled] {
+        let get = Request::get(location).body(Body::empty()).unwrap();
+        let response = app.oneshot(get).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            "resource"
+        );
+    }
+}
+
+#[tokio::test]
+async fn snapshot_only_base_allows_orphan_append_cleanup_after_restart() {
+    let dir = Directory::new();
+    let cfg = dir.config();
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let base = store
+        .write(DOC, Bytes::from_static(b"base"), "text/turtle")
+        .await
+        .unwrap();
+    let id = index.snapshot().await.unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    let appends = sparq_lws_core::store::append_dir(&base.blob_key);
+    assert!(index.exists(&appends).await.unwrap());
+    assert_eq!(sweep(&index, &blobs).await, 0);
+    assert_eq!(blobs.list().await.unwrap().len(), 2);
+    index.delete_resource(DOC, None).await.unwrap();
+    drop((store, index, blobs));
+
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    sweep(&index, &blobs).await;
+    assert!(!index.exists(&appends).await.unwrap());
+    assert!(index.reclaiming().await.unwrap().is_empty());
+    assert_eq!(blobs.list().await.unwrap().len(), 1);
+    assert_eq!(blobs.get(&base.blob_key).await.unwrap(), "base");
+    drop((index, blobs));
+    cfg.restore_snapshot(&id).await.unwrap();
 }

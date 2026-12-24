@@ -108,7 +108,9 @@ of the volume, bucket or external key material.
    A configured token must be nonempty visible ASCII without spaces and requires
    a data directory. Restrict the route to operators and use HTTPS.
 2. At the native origin, send an empty POST with one bearer credential. This
-   route is outside the storage mount. Save the returned decimal timestamp
+   route is outside the storage mount. Only POST to that exact path is
+   intercepted. Other methods still reach the storage router unchanged, so a
+   resource allocated there stays readable and writable. Save the returned decimal timestamp
    string exactly, without converting it to a floating point number.
 
    ```sh
@@ -128,6 +130,7 @@ of the volume, bucket or external key material.
    `blob-keys.sha256` checksum. Each line is one logical key, including any
    pool prefix. Leave all four together. The checksum detects a truncated
    manifest at boot. Directories named `.pending-*` are unpublished.
+   The next start removes one left by a stop during the copy.
 4. To roll back, stop the server. Retain the same base URL, protocol, blob
    configuration and any encryption keys. With the original storage settings
    in the environment and `timestamp` set to the saved string, run
@@ -139,7 +142,8 @@ of the volume, bucket or external key material.
    The command exits without serving. It immediately refuses a busy writer
    lock. It checks the data format, exact marker match, manifest checksum,
    agreement with the snapshot index and existence of each key before using
-   the core's recoverable index swap. Restart after success. Later resources
+   the core's recoverable index swap. Each filesystem key must open as a
+   readable regular file. Restart after success. Later resources
    disappear from the live index. A reconciler pass after the usual grace
    period removes later blobs unless another retained snapshot needs them.
    Set `SOLID_SERVER_RECONCILE_INTERVAL_SECS` to a positive integer to enable
@@ -147,7 +151,12 @@ of the volume, bucket or external key material.
 
 Every retained manifest contributes pins on startup, even with the route
 disabled. Inline reclaims, interrupted cleanup and orphan sweeps respect the
-pins. To expire a snapshot, stop the server, move its complete timestamp
+pins. The composite store reserves each new key on the shared index lifecycle
+before publishing its bytes. A sweep skips reserved keys and holds its own
+reservations through the final check of live references and pins and the
+delete. These reservations apply within the single writer process.
+Retaining a base does not retain later inserts outside the saved manifest.
+To expire a snapshot, stop the server, move its complete timestamp
 directory out of `snapshots/` and restart. Keys still used by the live index
 or another snapshot stay pinned. A moved snapshot loses retention protection.
 Use a snapshot-aware binary while retaining snapshots.
@@ -166,7 +175,12 @@ Rust integrations validate the marker and open the data root with
 `client.snapshot().await?` to create a snapshot. `EmbeddedSparqClient::open_snapshot(data, id)`
 returns a read-only graph and its checked key set for offline use under the
 live index lock. Use `EmbeddedSparqClient::over(image.fork())` for an isolated
-actor over a fork of that graph. Bare `open`, `open_or_create` and `save` operate only on graph
+actor over a fork of that graph. For encrypted restores, validate the keys
+on one such actor. Then call `into_restore_image().await?` on another, while
+it has no other handle, and pass the returned graph to `live.restore_in_place`.
+The saved wrapped keys remain available for reads. The next write in each pod
+generates a fresh key, also after restoring the same snapshot again.
+Bare `open`, `open_or_create` and `save` operate only on graph
 directories and do not manage retained blob references.
 
 ## Backup and restore

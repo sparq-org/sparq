@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::super::{sha_hex, Lifecycle};
-use super::{engine_err, graph_blob_keys, refuse_frozen, EmbeddedSparqClient, Graph, SparqError};
+use super::super::{append_dir, sha_hex, sparql, Lifecycle};
+use super::{
+    engine_err, graph_blob_keys, graph_children, graph_meta, graph_reclaiming, refuse_frozen,
+    EmbeddedSparqClient, Graph, SparqError,
+};
 
 #[derive(Debug)]
 pub(in crate::store) struct Snapshots {
@@ -44,12 +47,33 @@ impl EmbeddedSparqClient {
                     SparqError::Backend("snapshot requires a native data directory".into())
                 })?;
                 graph.compact().map_err(|e| engine_err("compact", e))?;
-                let keys = graph_blob_keys(graph)?;
+                let keys = image_blob_keys(graph)?;
                 snapshots
                     .publish(keys)
                     .map_err(|e| engine_err("snapshot", e.to_string()))
             })
             .await
+    }
+
+    /// Finish staging an encrypted snapshot fork. Retain wrapped keys for reads
+    /// and let the first new write in each pod select a fresh key. Requires the
+    /// only handle on an actor over a fork, never a live directory.
+    #[cfg(feature = "crypt")]
+    pub async fn into_restore_image(self) -> io::Result<Graph> {
+        if std::sync::Arc::strong_count(&self.actor) != 1
+            || self
+                .dispatch(|graph| Ok(graph.is_directory_backed()))
+                .await
+                .map_err(io::Error::other)?
+        {
+            return Err(invalid("expected an isolated snapshot fork"));
+        }
+        crate::store::blob_crypt::retire_write_keys(std::sync::Arc::new(self.clone()))
+            .await
+            .map_err(io::Error::other)?;
+        self.dispatch(|graph| Ok(graph.fork()))
+            .await
+            .map_err(io::Error::other)
     }
 
     /// Read a retained image without replaying logs into the snapshot directory.
@@ -71,16 +95,46 @@ impl EmbeddedSparqClient {
         let keys = read_keys(&dir)?;
         check_dir(&dir.join("index"))?;
         let graph = Graph::open_read_only(&dir.join("index"))?;
-        if graph_blob_keys(&graph).map_err(io::Error::other)? != keys {
+        if image_blob_keys(&graph).map_err(io::Error::other)? != keys {
             return Err(invalid("snapshot blob keys do not match its index"));
         }
         Ok((graph, keys))
     }
 }
 
+/// The keys whose bytes an image of `graph` needs. Cleaning up a reclaimed document
+/// removes each insert's bytes before the insert's record, so the records left under
+/// a key marked as being reclaimed may name bytes already gone. No reader reaches
+/// them, and a restored image finishes that cleanup as an interrupted server does.
+fn image_blob_keys(graph: &Graph) -> Result<HashSet<String>, SparqError> {
+    let mut keys = graph_blob_keys(graph)?;
+    for base in graph_reclaiming(graph)? {
+        let dir = append_dir(&base);
+        let name = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(&dir));
+        if graph.named_graph(&name).is_none() {
+            continue;
+        }
+        for insert in
+            graph_children(graph, &sparql::select_children(&dir)?, usize::MAX)?.unwrap_or_default()
+        {
+            match graph_meta(graph, &sparql::select_meta(&insert)?) {
+                Ok(record) => {
+                    keys.remove(&record.blob_key);
+                }
+                Err(SparqError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(keys)
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+/// Prefix of a snapshot being written. Only its rename to a timestamp commits it.
+const PENDING: &str = ".pending-";
 
 fn timestamp(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
@@ -113,10 +167,17 @@ impl Snapshots {
             Ok(()) => {
                 for entry in fs::read_dir(root)? {
                     let entry = entry?;
-                    // Only a rename to a timestamp commits a snapshot. Ignore staging.
-                    if entry.file_name().to_str().is_some_and(timestamp) {
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    if timestamp(name) {
                         check_dir(&entry.path())?;
                         pins.extend(read_keys(&entry.path())?);
+                    } else if name.strip_prefix(PENDING).is_some_and(timestamp) {
+                        // Left by a stop while copying. The writer lock is held, so
+                        // no other process is still writing it.
+                        if let Err(error) = fs::remove_dir_all(entry.path()) {
+                            eprintln!("  WARNING: cannot remove unfinished snapshot: {error}");
+                        }
                     }
                 }
             }
@@ -129,10 +190,6 @@ impl Snapshots {
 
     pub(in crate::store) fn contains(&self, key: &str) -> bool {
         self.pins.read().expect("snapshot pins").contains(key)
-    }
-
-    pub(super) fn include_pins(&self, keys: &mut HashSet<String>) {
-        keys.extend(self.pins.read().expect("snapshot pins").iter().cloned());
     }
 
     fn publish(&self, keys: HashSet<String>) -> io::Result<String> {
@@ -154,7 +211,7 @@ impl Snapshots {
                 "snapshot already exists",
             ));
         }
-        let stage = root.join(format!(".pending-{id}"));
+        let stage = root.join(format!("{PENDING}{id}"));
         fs::create_dir(&stage)?;
         let result = (|| {
             // The compacted tree includes mutable journals. A hard link would
@@ -217,3 +274,6 @@ fn copy_index(source: &Path, dest: &Path) -> io::Result<()> {
     }
     File::open(dest)?.sync_all()
 }
+
+#[cfg(all(test, feature = "blob-fs"))]
+mod tests;
