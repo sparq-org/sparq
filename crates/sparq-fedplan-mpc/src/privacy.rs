@@ -10,7 +10,7 @@
 //!
 //! The whole point of the seam is to *minimise* what leaves a source in the clear, so the
 //! safe default is to treat **every** predicate as PRIVATE — disclosable only when the source
-//! has explicitly opted it in. [`SourcePrivacyDescriptor::default`] therefore discloses
+//! has explicitly opted it in. A [`SourcePrivacyDescriptor`] with no marks therefore discloses
 //! NOTHING, and [`SourcePrivacyDescriptor::may_disclose`] returns `false` for any predicate
 //! that was not explicitly marked [`Disclosability::Public`]. A later pass *reads* the
 //! descriptor, and the source re-checks it fail-closed against the declared envelope (the design

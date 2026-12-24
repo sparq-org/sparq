@@ -121,7 +121,7 @@ pub enum Operand {
 
 impl Operand {
     /// The predicate id this operand is keyed on (for the per-source disclosability lookup).
-    fn predicate(&self) -> &str {
+    pub(crate) fn predicate(&self) -> &str {
         match self {
             Operand::GlobalIri { predicate } => predicate,
             Operand::Predicate(p) => p,

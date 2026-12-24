@@ -20,7 +20,7 @@ let plan = sparq_fedplan_mpc::route_live_combinations(
     &bgp, &descriptors, &selected, &privacy, &operators, RoutingPolicy::Default, max_combinations,
 )?;
 let Some(routing) = plan.routing else {
-    return Ok(no_answers); // no combination is live, so nothing runs
+    return Ok(no_solutions); // no combination is live, so nothing runs (an aggregate still gives its value over no rows, e.g. COUNT = 0)
 };
 let selected = plan.selected; // only the candidates that a live combination uses
 // plan.live — the combinations to evaluate, one source index per pattern
@@ -76,7 +76,7 @@ assert!(sparq_fedplan_mpc::bind_plan_to_proof(&claimed, &statement).is_err()); /
   declined** — not recall-safely expressible from the public summary (single-IRI `may_hold_authority`, no authority-set enumerator) — so a future
   contributor does not build an unsound prune. Pattern ids that are not a permutation of the BGP's, an out-of-range candidate index, and a `source_id`
   mismatched to its descriptor all fail closed (`DescriptorMismatch`/`SourceCombination`).
-- **`route_live_combinations`** (Phase 6 into Phase 3) — acts on that report: it enumerates the combinations not proved dead (up to a limit, else `SeamError::TooManyCombinations`), narrows the selection to the candidates they use, and runs `route_operators` on it. No source leaves the plan while a combination is live, so the same policies decide the routing. The `live` list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not take such a list yet, so **no MPC cost is saved until an executor uses it**. Pass only patterns that every answer must match (no `OPTIONAL` patterns).
+- **`route_live_combinations`** (Phase 6 into Phase 3) — acts on that report: it enumerates the combinations not proved dead (up to a limit, else `SeamError::TooManyCombinations`), narrows the selection to the candidates they use, and runs `route_operators` on it. No source leaves the plan while a combination is live, so the same policies decide the routing. The `live` list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not take such a list yet, so **no MPC cost is saved until an executor uses it**. Pass only patterns that every answer must match (no `OPTIONAL` patterns), and only operators that read those patterns: one that names another predicate is refused (`SeamError::OperandOutsideBgp`), because the policy of a source outside this selection would not count. Route such an operator with `route_operators` over a selection for all its patterns.
 - **`commit_plan` + `revalidate_plan`** (Phase 5, sq-1fo4) — the **untrusted-plan binding seam**, and **only its canonicalisation half**. `commit_plan`
   reduces the produced plan (Phase-2 per-pattern source assignment + Phase-3 disclosed/hidden route + Phase-4 participation set) to a deterministic,
   domain-separated `PlanCommitment` whose `plan_digest()` is one `sparq_mpc::FieldWord` — shaped to become a public input once a proof exists to carry it.

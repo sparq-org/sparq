@@ -21,16 +21,20 @@
 //! of sources whose policies decide the routing, and which must ratify the envelope, is therefore
 //! the one Phase 2 selected. Only the patterns that a source is asked about can become fewer.
 //!
+//! That set is the one selected for the BGP given here. A source that only an `OPTIONAL` or
+//! another `UNION` branch needs is not in it, so its policy is not asked. Therefore this pass
+//! takes only operators that read this BGP, and refuses one that names another predicate.
+//!
 //! This is planning over public summaries. It performs **no** MPC and makes **no** privacy or
 //! soundness claim; see the crate `README.md`.
 
 use std::collections::BTreeSet;
 
-use sparq_fedplan::{Bgp, SourceDescriptor};
+use sparq_fedplan::{Bgp, SourceDescriptor, Term};
 
 use crate::combination::{prune_source_combinations, PrunedCombinations};
 use crate::routing::{route_operators, QueryOperator, RoutingPolicy};
-use crate::seam::{PrivateRouting, SeamError};
+use crate::seam::{PrivateRouting, SeamError, SeamPhase};
 use crate::selection::{PrivatePatternSources, SelectedPrivateSources};
 use crate::SourcePrivacyDescriptor;
 
@@ -71,6 +75,13 @@ impl LiveRouting {
 /// whole `bgp`, so pass only patterns that every answer must match: leave out the patterns of an
 /// `OPTIONAL`, and call this once for each branch of a `UNION`.
 ///
+/// `operators` must read nothing but the bindings of `bgp`. Route an operator that also reads an
+/// `OPTIONAL` or several `UNION` branches with [`route_operators`], over a selection for all the
+/// patterns it reads: with the selection for `bgp` alone, the policy of a source that matters
+/// only for the other patterns would be ignored. This function refuses an operator that names a
+/// predicate which `bgp` cannot bind. It cannot see an operator that reads another pattern with
+/// a predicate that `bgp` has too, or any predicate if `bgp` has a variable one.
+///
 /// `max_combinations` bounds the list, whose length can grow exponentially with the number of
 /// patterns.
 ///
@@ -78,7 +89,9 @@ impl LiveRouting {
 ///
 /// - [`SeamError::TooManyCombinations`] if more than `max_combinations` are live, or if the
 ///   search for them takes too many steps.
-/// - [`SeamError::DescriptorMismatch`] from either pass that this one runs.
+/// - [`SeamError::OperandOutsideBgp`] if an operator names a predicate that `bgp` cannot bind.
+/// - [`SeamError::DescriptorMismatch`] from either pass that this one runs, or if `selected`
+///   lists a source twice for one pattern.
 pub fn route_live_combinations(
     bgp: &Bgp,
     sources: &[SourceDescriptor],
@@ -89,11 +102,22 @@ pub fn route_live_combinations(
     max_combinations: usize,
 ) -> Result<LiveRouting, SeamError> {
     let pruned = prune_source_combinations(bgp, sources, selected)?;
+    require_operands_in(bgp, operators)?;
 
     // The prune has checked that the pattern ids are a permutation of the BGP's, so after
     // sorting, position and pattern id agree.
     let mut patterns: Vec<&PrivatePatternSources> = selected.per_pattern.iter().collect();
     patterns.sort_by_key(|p| p.pattern);
+    for p in &patterns {
+        let mut seen = BTreeSet::new();
+        if let Some(twice) = p.candidates.iter().find(|c| !seen.insert(c.source)) {
+            return Err(SeamError::DescriptorMismatch {
+                phase: SeamPhase::SourceCombination,
+                source_id: twice.source_id.0.clone(),
+                detail: "listed twice as a candidate for one pattern",
+            });
+        }
+    }
 
     let total = patterns
         .iter()
@@ -121,7 +145,9 @@ pub fn route_live_combinations(
     };
 
     // `route_operators` reads an empty selection as "no selection given" and then consults every
-    // descriptor, so it must not be asked about a plan in which nothing runs.
+    // descriptor, so it must not be asked about a plan in which nothing runs. (An empty BGP has
+    // one live combination, the empty one. Every descriptor is consulted then, and that can only
+    // hide more.)
     let routing = if live.is_empty() {
         None
     } else {
@@ -133,6 +159,33 @@ pub fn route_live_combinations(
         selected: narrowed,
         routing,
     })
+}
+
+/// Refuse an operator that names a predicate which no pattern of `bgp` can bind.
+fn require_operands_in(bgp: &Bgp, operators: &[QueryOperator]) -> Result<(), SeamError> {
+    let mut predicates = BTreeSet::new();
+    for pattern in &bgp.patterns {
+        match &pattern.predicate {
+            Term::Var(_) => return Ok(()),
+            Term::Iri(iri) => {
+                predicates.insert(iri.as_str());
+            }
+            _ => {}
+        }
+    }
+    for operator in operators {
+        for operand in &operator.operands {
+            let predicate = operand.predicate();
+            // The empty string is a global IRI that binds no predicate.
+            if !predicate.is_empty() && !predicates.contains(predicate) {
+                return Err(SeamError::OperandOutsideBgp {
+                    operator: operator.operator.clone(),
+                    predicate: predicate.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Depth-first search over the patterns that abandons a prefix as soon as it holds a dead
@@ -454,6 +507,88 @@ mod tests {
         patterns.extend(star(3).patterns);
         let err = route(&Bgp::new(patterns), &sources, 10).unwrap_err();
         assert_eq!(err, SeamError::TooManyCombinations { limit: 10 });
+    }
+
+    /// `{ ?s p0 ?o0 OPTIONAL { ?s p1 ?o1 } }`, where only b holds p1 and keeps it private. The
+    /// required part selects a alone, whose policy would disclose p1, so the operator on p1 is
+    /// refused here. Over a selection for both patterns it is hidden.
+    #[test]
+    fn an_operator_on_an_optional_pattern_is_refused() {
+        let sources = [source("http://a/", &[&[0]]), source("http://b/", &[&[1]])];
+        let privacy = [
+            SourcePrivacyDescriptor::builder(SourceId::new("http://a/"))
+                .public_predicate(P[0])
+                .public_predicate(P[1])
+                .build(),
+            SourcePrivacyDescriptor::builder(SourceId::new("http://b/")).build(),
+        ];
+        let sum = [operators().remove(1)];
+        let live = |bgp: &Bgp| {
+            let selected = select_private_sources(bgp, &sources, &privacy).unwrap();
+            route_live_combinations(
+                bgp,
+                &sources,
+                &selected,
+                &privacy,
+                &sum,
+                RoutingPolicy::Strict,
+                9,
+            )
+        };
+        let err = live(&star(1)).unwrap_err();
+        assert_eq!(
+            err,
+            SeamError::OperandOutsideBgp {
+                operator: "sum".into(),
+                predicate: P[1].into(),
+            }
+        );
+        assert!(err.to_string().contains("no pattern of this BGP"));
+
+        let whole = select_private_sources(&star(2), &sources, &privacy).unwrap();
+        let routed = route_operators(&whole, &privacy, &sum, RoutingPolicy::Strict).unwrap();
+        assert_eq!(
+            routed.routing[0].routing,
+            Routing::Hidden(OperatorClass::LinearAggregate)
+        );
+
+        // A variable predicate can bind p1, and then b is selected and its policy counts.
+        let any = Bgp::new(vec![TriplePattern::new(
+            Term::Var(Var::new("s")),
+            Term::Var(Var::new("p")),
+            Term::Var(Var::new("o")),
+        )]);
+        let routing = live(&any).unwrap().routing.unwrap().routing;
+        assert_eq!(
+            routing[0].routing,
+            Routing::Hidden(OperatorClass::LinearAggregate)
+        );
+    }
+
+    #[test]
+    fn a_source_listed_twice_for_a_pattern_is_refused() {
+        let sources = [source("http://a/", &[&[0, 1]])];
+        let privacy = policies(&sources);
+        let mut selected = select_private_sources(&star(2), &sources, &privacy).unwrap();
+        let again = selected.per_pattern[1].candidates[0].clone();
+        selected.per_pattern[1].candidates.push(again);
+        let routed = route_live_combinations(
+            &star(2),
+            &sources,
+            &selected,
+            &privacy,
+            &operators(),
+            RoutingPolicy::Default,
+            9,
+        );
+        assert!(matches!(
+            routed,
+            Err(SeamError::DescriptorMismatch {
+                phase: SeamPhase::SourceCombination,
+                detail: "listed twice as a candidate for one pattern",
+                ..
+            })
+        ));
     }
 
     /// The narrowed selection goes through the envelope, the ratification and the commitment, and
