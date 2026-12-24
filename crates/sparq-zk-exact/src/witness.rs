@@ -3,11 +3,11 @@ use crate::{
     statement::{commit, Statement},
     Approved, Digest, Error, IssuerKey, Plan, Request, Result, VerifierKey,
 };
-use ark_bn254::{Bn254, Fr, G1Projective};
-use ark_ec::{AffineRepr, VariableBaseMSM};
+use ark_bn254::{Bn254, Fr};
+use ark_ec::AffineRepr;
 use ark_ed_on_bn254::{EdwardsAffine, Fr as Scalar};
-use ark_ff::{BigInteger, PrimeField, UniformRand, Zero};
-use ark_groth16::{Groth16, Proof};
+use ark_ff::{BigInteger, PrimeField, UniformRand};
+use ark_groth16::Proof;
 use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystem, SynthesisMode};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::rngs::OsRng;
@@ -648,6 +648,8 @@ impl VerifierKey {
 
     /// Check a proof against exactly the inputs that this key defines.
     pub(crate) fn accepts(&self, proof: &Proof<Bn254>, inputs: &[Fr]) -> Result<bool> {
+        use ark_bn254::{G1Affine, G2Affine};
+        use ark_ec::{pairing::Pairing, CurveGroup};
         let [constant, points @ ..] = self.prepared.vk.gamma_abc_g1.as_slice() else {
             return Err(Error::Key);
         };
@@ -655,17 +657,26 @@ impl VerifierKey {
         if points.len() != inputs.len() {
             return Err(Error::Plan);
         }
-        // Public values only. Padding contributes nothing.
-        let (points, inputs): (Vec<_>, Vec<_>) = points
-            .iter()
-            .zip(inputs)
-            .filter(|(_, x)| !x.is_zero())
-            .unzip();
-        let sum = G1Projective::msm_unchecked(&points, &inputs) + constant;
-        Ok(Groth16::<Bn254>::verify_proof_with_prepared_inputs(
-            &self.prepared,
-            proof,
-            &sum,
-        )?)
+        // Public data only. Run the three Miller loops and the input sum in
+        // parallel, then multiply and apply one final exponentiation.
+        let p = &self.prepared;
+        let miller = |a: G1Affine, b: ark_ec::bn::G2Prepared<ark_bn254::Config>| {
+            Bn254::multi_miller_loop([a], [b]).0
+        };
+        let (ab, (c, sum)) = rayon::join(
+            || miller(proof.a, G2Affine::from(proof.b).into()),
+            || {
+                rayon::join(
+                    || miller(proof.c, p.delta_g2_neg_pc.clone()),
+                    || -> Result<_> {
+                        let sum = self.input_sum(inputs)? + constant;
+                        Ok(miller(sum.into_affine(), p.gamma_g2_neg_pc.clone()))
+                    },
+                )
+            },
+        );
+        let f = ark_ec::pairing::MillerLoopOutput(ab * c * sum?);
+        let test = Bn254::final_exponentiation(f).ok_or(Error::Proof)?;
+        Ok(test.0 == p.alpha_g1_beta_g2)
     }
 }

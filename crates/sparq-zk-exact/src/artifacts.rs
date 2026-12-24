@@ -1,6 +1,7 @@
 //! Verifier setup, independent holder compilation and CRS validation.
 mod decode;
 mod fixed;
+mod inputs;
 mod matrix;
 mod orient;
 mod sum;
@@ -451,6 +452,7 @@ impl Entry {
             + vector_bytes(&prepared.vk.gamma_abc_g1)
             + vector_bytes(&prepared.gamma_g2_neg_pc.ell_coeffs)
             + vector_bytes(&prepared.delta_g2_neg_pc.ell_coeffs)
+            + approved.verifier.inputs.bytes()
             + vector_bytes(&p.a_query)
             + vector_bytes(&p.b_g1_query)
             + vector_bytes(&p.b_g2_query)
@@ -620,6 +622,8 @@ pub struct VerifierKey {
     // from unverified header fields or an incoming presentation.
     pub(crate) fixed_setup_bytes: usize,
     pub(crate) prepared: PreparedVerifyingKey<Bn254>,
+    // Signed windows of every input point, prepared once per key.
+    pub(crate) inputs: Arc<inputs::Table>,
     pub(crate) digest: Digest,
 }
 impl VerifierKey {
@@ -638,6 +642,7 @@ impl VerifierKey {
             shape,
             fixed_setup_bytes: 7 + artifact.compressed_size(),
             prepared: prepare_verifying_key(vk),
+            inputs: Arc::new(inputs::Table::new(&vk.gamma_abc_g1[1..])),
             digest: vk_digest(vk),
         })
     }
@@ -656,6 +661,18 @@ impl VerifierKey {
 
     pub fn digest(&self) -> Digest {
         self.digest
+    }
+
+    // Allocated bytes of the prepared input windows. Registration builds
+    // them from the key alone. Their size depends only on the input count.
+    #[cfg(test)]
+    pub(crate) fn input_table_bytes(&self) -> usize {
+        self.inputs.bytes()
+    }
+
+    /// The same sum as arkworks' prepared inputs, without the constant.
+    pub(crate) fn input_sum(&self, inputs: &[Fr]) -> crate::Result<G1> {
+        self.inputs.sum(inputs)
     }
 }
 
@@ -916,9 +933,10 @@ impl Artifact {
             }
         }
         let r = random(n);
-        if Bn254::pairing(msm(&self.powers[1..], &r)?, q)
-            != Bn254::pairing(msm(&self.powers[..n], &r)?, self.tau)
-        {
+        // Independent sums of one check run together. Each still reads
+        // its own coefficients, and a check holds only if all of it holds.
+        let (high, low) = rayon::join(|| msm(&self.powers[1..], &r), || msm(&self.powers[..n], &r));
+        if Bn254::pairing(high?, q) != Bn254::pairing(low?, self.tau) {
             return Err(Error::Key);
         }
         // Release each batch before allocating the next. Shadowing a
@@ -941,13 +959,15 @@ impl Artifact {
         };
         for (i, query) in [&p.a_query, &p.b_g1_query].into_iter().enumerate() {
             let r = random(t.variables);
-            if eval(i, &r)? != msm(query, &r)? {
+            let (local, key) = rayon::join(|| eval(i, &r), || msm(query, &r));
+            if local? != key? {
                 return Err(Error::Plan);
             }
         }
         let r = random(t.variables);
         let b2 = |r: &[Fr]| sum::checked(&p.b_g2_query, r);
-        if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
+        let (b1, b2r) = rayon::join(|| msm(&p.b_g1_query, &r), || b2(&r));
+        if Bn254::pairing(b1?, q) != Bn254::pairing(g, b2r?) {
             return Err(Error::Key);
         }
         drop(r);
@@ -965,18 +985,21 @@ impl Artifact {
             if std::ptr::eq(query, &p.l_query) {
                 sum::L_BATCH_TERMS.set(sum::LAST_BATCH_TERMS.get());
             }
+            let ((a, b), c) = rayon::join(
+                || rayon::join(|| msm(&p.a_query, &r), || b2(&r)),
+                || eval(2, &r),
+            );
             if Bn254::pairing(left, divisor)
-                != Bn254::pairing(msm(&p.a_query, &r)?, v.beta_g2)
-                    + Bn254::pairing(v.alpha_g1, b2(&r)?)
-                    + Bn254::pairing(eval(2, &r)?, q)
+                != Bn254::pairing(a?, v.beta_g2)
+                    + Bn254::pairing(v.alpha_g1, b?)
+                    + Bn254::pairing(c?, q)
             {
                 return Err(Error::Key);
             }
         }
         let r = random(n - 1);
-        if Bn254::pairing(msm(&p.h_query, &r)?, v.delta_g2)
-            != Bn254::pairing(msm(&self.powers[..n - 1], &r)?, self.tau_n - q)
-        {
+        let (h, powers) = rayon::join(|| msm(&p.h_query, &r), || msm(&self.powers[..n - 1], &r));
+        if Bn254::pairing(h?, v.delta_g2) != Bn254::pairing(powers?, self.tau_n - q) {
             return Err(Error::Key);
         }
         Ok(())
@@ -1530,7 +1553,14 @@ mod tests {
             + m.capacity() * size_of::<Matrix<Fr>>()
             + m.iter().map(Vec::capacity).sum::<usize>() * size_of::<Vec<(Fr, usize)>>()
             + m.iter().flatten().map(Vec::capacity).sum::<usize>() * size_of::<(Fr, usize)>()
-            + first.prover_table_bytes();
+            + first.prover_table_bytes()
+            + stored.verifier.input_table_bytes();
+        // One window table per input point, each point charged once.
+        let inputs = pk.vk.gamma_abc_g1.len() - 1;
+        let table = stored.verifier.input_table_bytes();
+        assert!(
+            table >= inputs * size_of::<G1Affine>() && table <= 64 * inputs * size_of::<G1Affine>()
+        );
         assert_eq!(lru.retained_bytes(), one);
         assert_eq!(
             first.prover_table_bytes() != 0,

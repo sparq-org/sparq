@@ -64,16 +64,48 @@ pub(crate) fn cross_verify(
 // included, and any other length must fail, with an otherwise honest proof.
 fn every_input_is_bound(key: &crate::VerifierKey, proof: &Proof<Bn254>, public: &[Fr]) {
     assert!(key.accepts(proof, public).unwrap());
+    let stock = |p: &Proof<Bn254>, x: &[Fr]| {
+        let fast = key.accepts(p, x).unwrap();
+        assert_eq!(
+            fast,
+            Groth16::<Bn254>::verify_proof(&key.prepared, p, x).unwrap()
+        );
+        fast
+    };
     let mut changed = public.to_vec();
     for i in 0..public.len() {
-        for other in [public[i] + Fr::ONE, -public[i], Fr::ZERO] {
+        for other in [public[i] + Fr::ONE, -public[i], Fr::ZERO, Fr::ONE, -Fr::ONE] {
             if other != public[i] {
                 changed[i] = other;
-                assert!(!key.accepts(proof, &changed).unwrap(), "input {i}");
+                assert!(!stock(proof, &changed), "input {i}");
             }
         }
         changed[i] = public[i];
     }
+    // Points at infinity and swapped or negated points, against arkworks.
+    use ark_ec::AffineRepr;
+    let g1 = <Bn254 as Pairing>::G1Affine::generator();
+    for edit in [
+        |p: &mut Proof<Bn254>| p.a = Default::default(),
+        |p: &mut Proof<Bn254>| p.b = Default::default(),
+        |p: &mut Proof<Bn254>| p.c = Default::default(),
+        |p: &mut Proof<Bn254>| std::mem::swap(&mut p.a, &mut p.c),
+        |p: &mut Proof<Bn254>| p.a = -p.a,
+        |p: &mut Proof<Bn254>| p.c = -p.c,
+    ] {
+        let mut altered = proof.clone();
+        edit(&mut altered);
+        assert!(!stock(&altered, public));
+    }
+    let mut shifted = proof.clone();
+    shifted.c = (shifted.c + g1).into();
+    assert!(!stock(&shifted, public));
+    assert_eq!(
+        key.input_sum(public).unwrap() + key.prepared.vk.gamma_abc_g1[0],
+        Groth16::<Bn254>::prepare_inputs(&key.prepared, public).unwrap()
+    );
+    let zeros = vec![Fr::ZERO; public.len()];
+    assert!(ark_ff::Zero::is_zero(&key.input_sum(&zeros).unwrap()));
     assert_eq!(key.accepts(proof, &public[1..]), Err(Error::Plan));
     changed.push(Fr::ZERO);
     assert_eq!(key.accepts(proof, &changed), Err(Error::Plan));
