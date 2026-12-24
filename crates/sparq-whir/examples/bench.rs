@@ -9,11 +9,17 @@
 //! `(coefficient, column)`, then `Vec<Fr>` = the full assignment `z` (`z[0] = 1`,
 //! public inputs next). `num_public` defaults to 1.
 //!
+//! With `RAW=1` the file is the same without the assignment and uncompressed; the
+//! bench then proves a random assignment without the satisfaction check (the same
+//! work as a real proof), so the proofs do not verify and verification stops at the
+//! final check.
+//!
 //! Environment overrides of [`Params::default`]: `RATE`, `F0`, `F1`, `KNEE`,
 //! `HASH=sha2|blake3`; `REPS` sets the repetition count (default 5).
 
 use std::{sync::Arc, time::Instant};
 
+use ark_ff::UniformRand;
 use ark_serialize::CanonicalDeserialize;
 use sparq_whir::{Circuit, Fr, Hash, Key, Params};
 
@@ -31,9 +37,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let num_public: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(1);
     let bytes = std::fs::read(path)?;
     let mut reader = &bytes[..];
-    let num_variables = usize::try_from(u64::deserialize_compressed(&mut reader)?)?;
-    let matrices: Vec<Rows> = Vec::deserialize_compressed_unchecked(&mut reader)?;
-    let z: Vec<Fr> = Vec::deserialize_compressed_unchecked(&mut reader)?;
+    let raw = std::env::var_os("RAW").is_some();
+    let (num_variables, matrices, z) = if raw {
+        let n = usize::try_from(u64::deserialize_uncompressed_unchecked(&mut reader)?)?;
+        let matrices: Vec<Rows> = Vec::deserialize_uncompressed_unchecked(&mut reader)?;
+        let mut rng = ark_std::test_rng();
+        let mut z: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        z[0] = Fr::from(1u64);
+        (n, matrices, z)
+    } else {
+        let n = usize::try_from(u64::deserialize_compressed(&mut reader)?)?;
+        let matrices: Vec<Rows> = Vec::deserialize_compressed_unchecked(&mut reader)?;
+        let z: Vec<Fr> = Vec::deserialize_compressed_unchecked(&mut reader)?;
+        (n, matrices, z)
+    };
     let [a, b, c]: [Rows; 3] = matrices
         .try_into()
         .map_err(|_| "expected exactly three matrices")?;
@@ -64,22 +81,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let key = Key::new(circuit.clone(), params)?;
     let key_time = t.elapsed();
+    let rewritten = circuit.rewritten();
     println!(
         "constraints {} variables {} build {build:?} key {key_time:?} {params:?}",
         circuit.constraints(),
         circuit.variables(),
     );
-    println!("{key:?}");
+    println!("{rewritten:?}");
+    println!("{key:?} worst-case bytes {}", key.worst_case_proof_bytes());
 
     let public = &z[1..=num_public];
     let (mut prove_ms, mut verify_ms, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
     let mut laps_total: Vec<(&'static str, f64)> = Vec::new();
     for _ in 0..reps {
         let t = Instant::now();
-        let proof = key.prove(&z, b"bench")?;
+        let proof = if raw {
+            key.prove_unchecked(&z, b"bench")?
+        } else {
+            key.prove(&z, b"bench")?
+        };
         prove_ms.push(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
-        let laps = key.verify_profiled(public, b"bench", &proof)?;
+        let laps = match key.verify_profiled(public, b"bench", &proof) {
+            Ok(laps) => laps,
+            Err(_) if raw => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
         verify_ms.push(t.elapsed().as_secs_f64() * 1e3);
         assert_eq!(proof.len(), key.proof_bytes());
         // Unpadded payload: both length prefixes plus NARG and hints.

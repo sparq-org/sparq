@@ -4,7 +4,7 @@
 
 //! Transparent, post-quantum, zero-knowledge proofs for R1CS over BN254 `Fr`.
 //!
-//! A Spartan-style zero-knowledge sumcheck reduces `Az ∘ Bz = Cz` to three linear
+//! A Spartan-style zero-knowledge sumcheck reduces the row identities to linear
 //! openings of the committed assignment, which a hiding WHIR multilinear commitment
 //! (Johnson-bound decoding regime, 128-bit target, `Mode::ZeroKnowledge`) proves
 //! together with a binding of the public inputs and the sumcheck blinding
@@ -14,11 +14,36 @@
 //! <https://github.com/worldfnd/provekit>) on top of the crates.io `provekit-whir`
 //! crate, without any Noir/ACIR machinery and with a single witness commitment.
 //!
+//! **Fewer committed values.** The prover's cost is dominated by Reed–Solomon
+//! encoding of the committed vector, whose length is the next power of two of the
+//! number of columns. [`Circuit::from_rows`] therefore rewrites the caller's rows
+//! into an equivalent smaller system over the row identity
+//! `a·b − c + d⁵ + q(e) = 0`, `q(e) = e(e−1)(e−2)(e−3)`, with two extra sparse
+//! matrices `D` and `E`: chains `x·x = x2, x2·x2 = x4, x4·x = x5` whose `x2`, `x4`
+//! are used nowhere else become one fifth-power row; pairs of boolean columns used
+//! only as `c·(b0 + 2b1)` become one two-bit digit; and columns defined by linear
+//! rows may be substituted away. Each step removes caller rows that pin the removed
+//! columns down uniquely, so an assignment satisfies the caller's rows iff it
+//! satisfies those removed rows and its projection satisfies the rewritten ones, and
+//! column 0 and the public columns are never touched: the proved statement is the
+//! caller's. The rewrite is deterministic and only applied when it shrinks the
+//! committed domain. [`Key::prove`] still takes the caller's full assignment, checks
+//! every removed row on it and commits only the projection. The sumcheck has degree
+//! 6 when `D` or `E` is used (3 otherwise).
+//!
 //! **Zero knowledge for arbitrary R1CS.** The sumcheck reveals `Az(α)`, `Bz(α)`,
-//! `Cz(α)`. ProveKit's Noir compiler appends three random "opening mask" witnesses
-//! and gates so these values are uniformly random; [`Circuit::from_rows`] appends
-//! the same gates to every circuit and [`Key::prove`] fills the mask columns with
-//! fresh randomness. Callers see only their own rows and columns.
+//! `Cz(α)` and, when used, `Dz(α)`, `Ez(α)`. ProveKit's Noir compiler appends three
+//! random "opening mask" witnesses and gates so the first three are uniformly random;
+//! [`Circuit::from_rows`] appends the same gates to every circuit, plus, when `D` or
+//! `E` is used, random columns `R_D`, `R_E` and `W = R_D⁵ + q(R_E)` in one more row
+//! `−W + R_D⁵ + q(R_E) = 0` (with `R_D` in `D`, `R_E` in `E`, `W` in `C`). With
+//! `e_i = eq(x_i, α)` for the mask rows `x_i`, `Dz(α)` and `Ez(α)` are shifted by
+//! `e_4·R_D` and `e_4·R_E`, so they are uniform; given those (and hence `W`), the
+//! shift of `(Az, Bz, Cz)(α)` by `(R_A, R_B, R_C)` is linear with determinant
+//! `e_1·e_2·e_3`, so the whole tuple is uniform whenever every `e_i ≠ 0` (all but a
+//! negligible fraction of `α`). [`Key::prove`] fills the mask columns with fresh
+//! randomness. The blinding polynomial `G = g₀ + Σ g̃_i(x_i)` has degree 6 per
+//! variable, matching the sumcheck. Callers see only their own rows and columns.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -41,6 +66,7 @@
 mod covector;
 mod prover;
 mod r1cs;
+mod reduce;
 mod size;
 mod sumcheck;
 mod verifier;
@@ -61,10 +87,9 @@ use whir::{
 };
 
 pub use crate::r1cs::Circuit;
-use crate::{
-    r1cs::{fr_bytes, MergedTranspose},
-    sumcheck::log2_ceil,
-};
+use crate::r1cs::{fr_bytes, layout, MergedTranspose};
+#[doc(hidden)]
+pub use crate::r1cs::{Rewrite, Rewritten};
 
 type WhirConfig = whir::ProtocolConfig<Identity<Fr>>;
 
@@ -75,11 +100,15 @@ type TranscriptSponge = spongefish::instantiations::Hash<sha2::Sha256>;
 const VERSION_LABEL: &str = concat!(
     "sparq-whir/",
     env!("CARGO_PKG_VERSION"),
-    "/provekit-r1cs-1.2.1/provekit-whir-0.3.0"
+    "/gates-d5-e4/provekit-r1cs-1.2.1/provekit-whir-0.3.0"
 );
 
 /// Smallest WHIR witness size (log2), as in ProveKit's scheme builder.
-const MIN_WHIR_NUM_VARIABLES: usize = 14;
+pub(crate) const MIN_WHIR_NUM_VARIABLES: usize = 14;
+
+/// Fresh proofs drawn when the Merkle hints exceed the per-key budget, which each
+/// attempt does with probability at most 2⁻⁴⁰.
+const PROVE_ATTEMPTS: usize = 4;
 /// Largest WHIR witness size (log2) attempted.
 const MAX_WHIR_NUM_VARIABLES: usize = 28;
 
@@ -121,12 +150,15 @@ pub struct Params {
     pub hash: Hash,
 }
 
+// The default favours proving time first and proof size second, measured on the
+// rewritten (fifth-power / digit) circuits: a lower starting rate halves the first
+// encoding, at the price of more queries.
 impl Default for Params {
     fn default() -> Self {
         Self {
-            rate: 3,
+            rate: 2,
             folds: [3, 3],
-            knee: 0.5,
+            knee: 0.25,
             hash: Hash::Blake3,
         }
     }
@@ -240,15 +272,17 @@ pub struct Key {
     /// Number of sumcheck rounds (log2 of the padded constraint count).
     m_0: usize,
     whir: WhirConfig,
-    /// `Aᵀ`, `Bᵀ`, `Cᵀ` over the internal (masked) matrices, merged.
+    /// Transposes of the claimed internal (masked) matrices, merged.
     transposed: MergedTranspose,
     digest: [u8; 32],
     /// Protocol identifier (binds the label, key digest and WHIR config).
     domain_separator: DomainSeparator<'static, ()>,
     /// Exact NARG length of every proof.
     narg_len: usize,
-    /// Upper bound on the hint length.
+    /// Hint budget: every proof's hints fit (the prover redraws otherwise).
     hints_max: usize,
+    /// Worst-case hint length, for comparison.
+    hints_worst: usize,
 }
 
 #[allow(dead_code)]
@@ -284,13 +318,14 @@ impl Key {
     /// the key digest.
     pub fn new(circuit: Arc<Circuit>, params: Params) -> Result<Self, Error> {
         register_ntt();
-        let w1_size = circuit.internal_variables();
-        let m_0 = log2_ceil(circuit.internal_constraints()).max(1);
-        let mut m = log2_ceil(w1_size).max(MIN_WHIR_NUM_VARIABLES);
-        // Room for the blinding polynomial's 4·m_0 coefficients after the witness.
-        if (1usize << m) - w1_size < 4 * m_0 {
-            m += 1;
-        }
+        let gates = circuit.gates;
+        let reduced = circuit.rewritten();
+        // Room for the blinding polynomial's coefficients after the witness.
+        let (m_0, m) = layout(gates, reduced.variables, reduced.constraints);
+        debug_assert_eq!(
+            1usize << m_0,
+            circuit.internal_constraints().next_power_of_two().max(2)
+        );
         if m > MAX_WHIR_NUM_VARIABLES {
             return Err(Error::TooLarge);
         }
@@ -319,10 +354,11 @@ impl Key {
         let digest: [u8; 32] = h.finalize().into();
         let domain_separator = DomainSeparator::protocol(&(VERSION_LABEL, digest, &whir));
 
-        // R1CS part of the NARG: Σg, four coefficients per sumcheck round and the
-        // three claims Az(α), Bz(α), Cz(α); of the hints: G(α).
-        let narg_len = 32 * (1 + 4 * m_0 + 3) + sizes.whir_narg;
+        // Sumcheck part of the NARG: Σg, `degree` coefficients per round (the linear
+        // one is implied) and the claims; of the hints: G(α).
+        let narg_len = 32 * (1 + gates.degree() * m_0 + gates.num_claims()) + sizes.whir_narg;
         let hints_max = 32 + sizes.whir_hints_max;
+        let hints_worst = 32 + sizes.whir_hints_worst;
         Ok(Self {
             circuit,
             params,
@@ -334,6 +370,7 @@ impl Key {
             domain_separator,
             narg_len,
             hints_max,
+            hints_worst,
         })
     }
 
@@ -346,9 +383,10 @@ impl Key {
     ///
     /// Proofs are `[u32 BE narg_len][narg][u32 BE hints_len][hints]` followed by zero
     /// padding up to this length. The NARG length is exact for the WHIR configuration;
-    /// the hint part is padded to a worst-case bound derived from the configuration
-    /// (every Merkle opening assumed to share no siblings beyond saturated layers), so
-    /// the length never depends on the witness or the sampled queries.
+    /// the hint part is padded to a budget derived from the configuration that the
+    /// Merkle sibling hints exceed with probability at most 2⁻⁴⁰ (they depend only on
+    /// the public-coin query positions), and [`Key::prove`] redraws the proof in that
+    /// case, so the length never depends on the witness or the sampled queries.
     pub fn proof_bytes(&self) -> usize {
         8 + self.narg_len + self.hints_max
     }
@@ -368,9 +406,37 @@ impl Key {
         self.params
     }
 
-    /// Prove that `z` (the full assignment, `z[0] = 1`, public inputs at
+    /// The worst-case proof length without the probabilistic hint budget (for
+    /// comparison only; proofs are always [`Key::proof_bytes`] long).
+    #[doc(hidden)]
+    pub fn worst_case_proof_bytes(&self) -> usize {
+        8 + self.narg_len + self.hints_worst
+    }
+
+    /// Prove that `z` (the full caller assignment, `z[0] = 1`, public inputs at
     /// `1..=num_public`) satisfies the circuit, binding `context` into the transcript.
+    ///
+    /// Every caller row is checked, including those the rewrite removed, so a wrong
+    /// value in a column that is not committed is refused as well.
     pub fn prove(&self, z: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
+        self.check_shape(z)?;
+        let zr = self
+            .circuit
+            .reduced_assignment(z)
+            .ok_or(Error::Unsatisfied)?;
+        self.prove_reduced(&z[1..=self.circuit.num_public], &zr, context)
+    }
+
+    /// [`Key::prove`] without the satisfaction check, for benchmarking circuits
+    /// without a witness: the output verifies only if `z` satisfies the circuit.
+    #[doc(hidden)]
+    pub fn prove_unchecked(&self, z: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
+        self.check_shape(z)?;
+        let zr = self.circuit.project(z);
+        self.prove_reduced(&z[1..=self.circuit.num_public], &zr, context)
+    }
+
+    fn check_shape(&self, z: &[Fr]) -> Result<(), Error> {
         let circuit = &*self.circuit;
         if z.len() != circuit.num_variables {
             return Err(Error::WitnessLength {
@@ -381,21 +447,29 @@ impl Key {
         if z[0] != Fr::one() {
             return Err(Error::ConstantNotOne);
         }
-        if !circuit.is_satisfied(z) {
-            return Err(Error::Unsatisfied);
+        Ok(())
+    }
+
+    fn prove_reduced(&self, public: &[Fr], zr: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
+        let instance = self.instance(public, context);
+        for _ in 0..PROVE_ATTEMPTS {
+            // Each attempt draws fresh masks, so fresh query positions.
+            let (narg, hints) = prover::prove(self, zr, &instance)?;
+            if narg.len() != self.narg_len {
+                return Err(Error::Internal("proof length outside the derived layout"));
+            }
+            if hints.len() > self.hints_max {
+                continue;
+            }
+            let mut out = Vec::with_capacity(self.proof_bytes());
+            out.extend_from_slice(&(narg.len() as u32).to_be_bytes());
+            out.extend_from_slice(&narg);
+            out.extend_from_slice(&(hints.len() as u32).to_be_bytes());
+            out.extend_from_slice(&hints);
+            out.resize(self.proof_bytes(), 0);
+            return Ok(out);
         }
-        let instance = self.instance(&z[1..=circuit.num_public], context);
-        let (narg, hints) = prover::prove(self, z, &instance)?;
-        if narg.len() != self.narg_len || hints.len() > self.hints_max {
-            return Err(Error::Internal("proof length outside the derived bound"));
-        }
-        let mut out = Vec::with_capacity(self.proof_bytes());
-        out.extend_from_slice(&(narg.len() as u32).to_be_bytes());
-        out.extend_from_slice(&narg);
-        out.extend_from_slice(&(hints.len() as u32).to_be_bytes());
-        out.extend_from_slice(&hints);
-        out.resize(self.proof_bytes(), 0);
-        Ok(out)
+        Err(Error::Internal("proof hints exceed the derived budget"))
     }
 
     /// Verify `proof` for the public inputs `public` (`z[1..=num_public]`) under `context`.
@@ -492,7 +566,7 @@ impl Key {
         h.finalize().into()
     }
 
-    /// `eq(α, ·)ᵀ (A + βB + β²C)`: the batched R1CS row at the sumcheck point.
+    /// `eq(α, ·)ᵀ Σ βᵏ M_k`: the batched row at the sumcheck point.
     fn batched_row(&self, alpha: &[Fr], beta: Fr) -> Vec<Fr> {
         let circuit = &*self.circuit;
         let eq = sumcheck::eq_evaluations(alpha, circuit.internal_constraints());

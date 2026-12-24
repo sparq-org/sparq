@@ -19,36 +19,67 @@ Run `examples/bench.rs` on a circuit file for timings and sizes.
 
 ## ✨ Differences from upstream ProveKit
 
-- **Opening masks for every circuit.** The sumcheck reveals `Az(α)`, `Bz(α)`, `Cz(α)`.
-  ProveKit's Noir compiler appends three random witnesses and gates that make these
-  uniform, and only exposes arbitrary-R1CS proving behind an opt-in feature because
-  an R1CS without them is not zero-knowledge. `Circuit::from_rows` always appends the
-  same three gates and columns; `Key::prove` fills them with fresh randomness.
-  `Circuit::constraints`/`variables` report the caller's sizes only.
-- **One batched row opening.** The three claims are transcript messages and WHIR opens
-  the single form `eq(α,·)ᵀ(A + βB + β²C)` (with `β` drawn after the claims) instead
-  of three forms, which removes two witness-length forms from both prover and verifier.
-  The public-input evaluation is recomputed by the verifier rather than sent.
+- **Fewer committed values.** Proving cost is dominated by Reed–Solomon encoding of
+  the committed vector, sized to the next power of two of its length.
+  `Circuit::from_rows` compiles the caller's rows into an equivalent system over the
+  row identity `a·b − c + d⁵ + q(e) = 0`, `q(e) = e(e−1)(e−2)(e−3)`, with two extra
+  sparse matrices `D`, `E`:
+  - *fifth powers*: `x·x = x2`, `x2·x2 = x4`, `x4·x = x5` (`x` any linear
+    combination, coefficients general) whose private `x2`, `x4` occur nowhere else
+    become one row `−x5 + x⁵ = 0`;
+  - *two-bit digits*: private boolean columns `b0`, `b1` (each with a row equivalent
+    to `b(b−1) = 0`) that every other row uses only as a multiple of `b0 + 2b1`
+    become one column `e` with `q(e) = 0`;
+  - *linear rows* may substitute a private column away (at most a few uses).
+
+  Each step deletes caller rows that determine the deleted columns uniquely from the
+  rest, so `z` satisfies the caller's rows iff those rows hold and the projection of
+  `z` satisfies the compiled ones; column 0 and the public columns are never touched.
+  The choice of steps is deterministic and made only when it shrinks the committed
+  domain. `Key::prove` takes the caller's full assignment, checks the deleted rows on
+  it and the compiled rows on its projection (equivalent to checking the caller's
+  rows) and commits the projection; `constraints`/`variables` report caller sizes.
+- **Opening masks for every circuit.** The sumcheck reveals `Az(α)`, `Bz(α)`, `Cz(α)`
+  and, when used, `Dz(α)`, `Ez(α)`. ProveKit's Noir compiler appends three random
+  witnesses and gates that make the first three uniform, and only exposes
+  arbitrary-R1CS proving behind an opt-in feature because an R1CS without them is not
+  zero-knowledge. `Circuit::from_rows` always appends those gates and, with `D` or
+  `E`, random `R_D`, `R_E` and `W = R_D⁵ + q(R_E)` in one more row: `Dz(α)`, `Ez(α)`
+  are then shifted by independent uniform values, and given them (hence `W`) the
+  shift of `(Az, Bz, Cz)(α)` is an invertible linear map of `(R_A, R_B, R_C)`, so the
+  revealed tuple is uniform except for a negligible set of `α`. `Key::prove` fills the
+  mask columns with fresh randomness.
+- **Sumcheck.** Degree 6 per variable when `D` or `E` is used, else 3; the blinding
+  polynomial `g₀ + Σ g̃_i(x_i)` has the same degree and one shared constant (only the
+  sum of constants enters the transcript). Each round omits its linear coefficient,
+  which the verifier derives from the running claim, and the prover factors `eq(r, ·)`
+  out of each round instead of tabulating it.
+- **One batched row opening.** The claims are transcript messages and WHIR opens the
+  single form `eq(α,·)ᵀ(Σ βᵏ M_k)` (with `β` drawn after the claims) instead of one
+  form per matrix. The public-input evaluation is recomputed by the verifier.
 - **Single commitment only**; no logup challenge path, no ACIR/Noir code.
-- **Per-circuit precomputation.** The circuit hash and the merged transposes of
-  `A`, `B`, `C` are computed once in `Key::new` (upstream recomputes both on every
+- **Per-circuit precomputation.** The circuit hash and one merged transpose of all
+  claimed matrices are computed once in `Key::new` (upstream recomputes both on every
   verify); unit coefficients skip the field multiplication.
 - **Transcript binding.** The protocol id binds a version label, the key digest
-  (circuit hash, params, sizes) and the derived WHIR config; the instance binds the
-  key digest, the caller's `context` and the public inputs.
+  (circuit hash including the compiled system, params, sizes) and the derived WHIR
+  config; the instance binds the key digest, the caller's `context` and the public
+  inputs.
 
 ## 📚 Proof format
 
 Every proof for a key has exactly `Key::proof_bytes()` bytes:
 `[u32 BE narg_len][narg][u32 BE hints_len][hints][zero padding]`. The NARG length is
-fixed by the WHIR configuration; the padding target is a worst-case hint bound derived
-from the configuration (`src/size.rs`: every Merkle opening assumed to share siblings
-only on saturated layers), so the length reveals nothing about the witness or the
-sampled queries. `verify` rejects any other length, inconsistent length prefixes and
-non-zero padding. `prove` refuses to return a proof that would fall outside the
-derived layout, so a drift between `src/size.rs` and the pinned `provekit-whir` shows
-up as an `Error::Internal`, never as an unverifiable proof (the tests prove under a
-grid of parameters to catch it).
+fixed by the WHIR configuration. The Merkle multiproofs in the hints vary with the
+public-coin query positions only, so the padding target is a per-key budget that a
+fresh proof exceeds with probability at most 2⁻⁴⁰ (`src/size.rs`: an exact
+moment-generating-function recursion over the Merkle tree and a Chernoff bound,
+evaluated deterministically); `prove` redraws its randomness on overflow, which
+reveals nothing about the witness and fails only with negligible probability. `verify`
+rejects any other length, inconsistent length prefixes and non-zero padding. A drift
+between `src/size.rs` and the pinned `provekit-whir` shows up as an `Error::Internal`
+from `prove`, never as an unverifiable proof (the tests prove under a grid of
+parameters to catch it).
 
 ## Notes
 

@@ -1,8 +1,7 @@
 // Derived from ProveKit 1.2.1 (MIT), https://github.com/worldfnd/provekit
-// (`provekit-common/src/utils/{mod,sumcheck}.rs`). The `MaybeUninit`-based array
-// unzip is replaced by a safe one so the crate can `forbid(unsafe_code)`.
-
-use std::array;
+// (`provekit-common/src/utils/{mod,sumcheck}.rs`). The fold/map/reduce helper and
+// its `MaybeUninit`-based array unzip are gone: the prover now factors `eq` out of
+// each round (see `prover::run_zk_sumcheck_prover`).
 
 use ark_ff::{AdditiveGroup, Field, One, Zero};
 
@@ -20,107 +19,6 @@ pub(crate) const fn log2_ceil(n: usize) -> usize {
         0
     } else {
         (usize::BITS - (n - 1).leading_zeros()) as usize
-    }
-}
-
-/// Unzip `[(T, T); N]` into `([T; N], [T; N])` without `unsafe`.
-fn unzip_array<T, const N: usize>(input: [(T, T); N]) -> ([T; N], [T; N]) {
-    let mut left: [Option<T>; N] = array::from_fn(|_| None);
-    let mut right: [Option<T>; N] = array::from_fn(|_| None);
-    for (i, (l, r)) in input.into_iter().enumerate() {
-        left[i] = Some(l);
-        right[i] = Some(r);
-    }
-    // Every slot was filled above.
-    (left.map(Option::unwrap), right.map(Option::unwrap))
-}
-
-/// Unzip `[[(T, T); N]; M]` into `([[T; N]; M], [[T; N]; M])`.
-fn unzip_double_array<T, const N: usize, const M: usize>(
-    input: [[(T, T); N]; M],
-) -> ([[T; N]; M], [[T; N]; M]) {
-    unzip_array(input.map(unzip_array))
-}
-
-/// Sum a vector-valued function over the boolean hypercube in the leading
-/// variable, optionally folding the previous round's challenge in first.
-pub(crate) fn sumcheck_fold_map_reduce<const N: usize, const M: usize>(
-    mles: [&mut [Fr]; N],
-    fold: Option<Fr>,
-    map: impl Fn([(Fr, Fr); N]) -> [Fr; M] + Send + Sync + Copy,
-) -> [Fr; M] {
-    let size = mles[0].len();
-    assert!(size.is_power_of_two());
-    assert!(size >= 2);
-    assert!(mles.iter().all(|mle| mle.len() == size));
-
-    if let Some(fold) = fold {
-        assert!(size >= 4);
-        let slices = mles.map(|mle| {
-            let (p0, tail) = mle.split_at_mut(size / 4);
-            let (p1, tail) = tail.split_at_mut(size / 4);
-            let (p2, p3) = tail.split_at_mut(size / 4);
-            [p0, p1, p2, p3]
-        });
-        sumcheck_fold_map_reduce_inner::<N, M>(slices, fold, map)
-    } else {
-        let slices = mles.map(|mle| -> (&[Fr], &[Fr]) { mle.split_at(size / 2) });
-        sumcheck_map_reduce_inner::<N, M>(slices, map)
-    }
-}
-
-fn sumcheck_map_reduce_inner<const N: usize, const M: usize>(
-    mles: [(&[Fr], &[Fr]); N],
-    map: impl Fn([(Fr, Fr); N]) -> [Fr; M] + Send + Sync + Copy,
-) -> [Fr; M] {
-    let size = mles[0].0.len();
-    if size * N * 2 > workload_size::<Fr>() {
-        let pairs = mles.map(|(p0, p1)| (p0.split_at(size / 2), p1.split_at(size / 2)));
-        let left = pairs.map(|((l0, _), (l1, _))| (l0, l1));
-        let right = pairs.map(|((_, r0), (_, r1))| (r0, r1));
-        let (l, r) = rayon::join(
-            || sumcheck_map_reduce_inner(left, map),
-            || sumcheck_map_reduce_inner(right, map),
-        );
-        array::from_fn(|i| l[i] + r[i])
-    } else {
-        let mut result = [Fr::zero(); M];
-        for i in 0..size {
-            let e = mles.map(|(p0, p1)| (p0[i], p1[i]));
-            let local = map(e);
-            result.iter_mut().zip(local).for_each(|(r, l)| *r += l);
-        }
-        result
-    }
-}
-
-fn sumcheck_fold_map_reduce_inner<const N: usize, const M: usize>(
-    mut mles: [[&mut [Fr]; 4]; N],
-    fold: Fr,
-    map: impl Fn([(Fr, Fr); N]) -> [Fr; M] + Send + Sync + Copy,
-) -> [Fr; M] {
-    let size = mles[0][0].len();
-    if size * N * 4 > workload_size::<Fr>() {
-        let pairs = mles.map(|mles| mles.map(|p| p.split_at_mut(size / 2)));
-        let (left, right) = unzip_double_array(pairs);
-        let (l, r) = rayon::join(
-            || sumcheck_fold_map_reduce_inner(left, fold, map),
-            || sumcheck_fold_map_reduce_inner(right, fold, map),
-        );
-        array::from_fn(|i| l[i] + r[i])
-    } else {
-        let mut result = [Fr::zero(); M];
-        for i in 0..size {
-            let e = array::from_fn(|j| {
-                let mle = &mut mles[j];
-                mle[0][i] += fold * (mle[2][i] - mle[0][i]);
-                mle[1][i] += fold * (mle[3][i] - mle[1][i]);
-                (mle[0][i], mle[1][i])
-            });
-            let local = map(e);
-            result.iter_mut().zip(local).for_each(|(r, l)| *r += l);
-        }
-        result
     }
 }
 
@@ -162,9 +60,65 @@ fn eval_eq(eval: &[Fr], out: &mut [Fr], scalar: Fr, subtree_size: usize) {
     }
 }
 
-/// Evaluate the cubic `poly[0] + poly[1] x + poly[2] x² + poly[3] x³`.
-pub(crate) fn eval_cubic_poly(poly: [Fr; 4], point: Fr) -> Fr {
-    poly[0] + point * (poly[1] + point * (poly[2] + point * poly[3]))
+/// Evaluate `Σ poly[k]·xᵏ` (Horner).
+pub(crate) fn eval_poly(poly: &[Fr], point: Fr) -> Fr {
+    poly.iter()
+        .rev()
+        .fold(Fr::zero(), |acc, &c| acc * point + c)
+}
+
+/// Coefficients of the degree-`degree` polynomial with constant term `h0`, leading
+/// coefficient `lead` and the given values at `points` (`degree − 1` distinct
+/// non-zero points).
+pub(crate) fn interpolate(
+    h0: Fr,
+    lead: Fr,
+    points: &[Fr],
+    values: &[Fr],
+    degree: usize,
+) -> Vec<Fr> {
+    let n = degree - 1; // unknowns h_1 … h_{degree-1}
+    debug_assert!(points.len() == n && values.len() == n);
+    // Row for point t: Σ h_k tᵏ = h(t) − h0 − lead·t^degree.
+    let mut rows: Vec<Vec<Fr>> = points
+        .iter()
+        .zip(values)
+        .map(|(&t, &v)| {
+            let mut row = Vec::with_capacity(n + 1);
+            let mut pow = t;
+            for _ in 0..n {
+                row.push(pow);
+                pow *= t;
+            }
+            row.push(v - h0 - lead * pow);
+            row
+        })
+        .collect();
+    // Gauss–Jordan elimination on a scaled Vandermonde system.
+    for col in 0..n {
+        let pivot = (col..n)
+            .find(|&r| !rows[r][col].is_zero())
+            .expect("distinct non-zero points");
+        rows.swap(col, pivot);
+        let inv = rows[col][col].inverse().expect("non-zero pivot");
+        for x in rows[col].iter_mut() {
+            *x *= inv;
+        }
+        let pivot_row = rows[col].clone();
+        for (r, row) in rows.iter_mut().enumerate() {
+            if r != col && !row[col].is_zero() {
+                let f = row[col];
+                for (x, &p) in row.iter_mut().zip(&pivot_row) {
+                    *x -= f * p;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(degree + 1);
+    out.push(h0);
+    out.extend(rows.iter().map(|r| r[n]));
+    out.push(lead);
+    out
 }
 
 /// `eq(r, alpha) = Π (r_i α_i + (1 − r_i)(1 − α_i))`.
@@ -177,12 +131,6 @@ pub(crate) fn calculate_eq(r: &[Fr], alpha: &[Fr]) -> Fr {
 /// `1/2` in the field.
 pub(crate) fn half() -> Fr {
     Fr::from(2u64).inverse().unwrap_or(Fr::ZERO)
-}
-
-/// Pad with zeros to a power-of-two length of at least 2.
-pub(crate) fn pad_to_pow2_len_min2(v: &mut Vec<Fr>) {
-    let target = v.len().max(2).next_power_of_two();
-    v.resize(target, Fr::zero());
 }
 
 #[cfg(test)]
@@ -203,9 +151,15 @@ mod tests {
     }
 
     #[test]
-    fn unzip_preserves_order() {
-        let (l, r) = unzip_double_array([[(1, 2), (3, 4)], [(5, 6), (7, 8)]]);
-        assert_eq!(l, [[1, 3], [5, 7]]);
-        assert_eq!(r, [[2, 4], [6, 8]]);
+    fn interpolation_recovers_coefficients() {
+        let points = [Fr::one(), -Fr::one(), Fr::from(2u64), -Fr::from(2u64)];
+        for degree in [2usize, 3, 5] {
+            let h: Vec<Fr> = (0..=degree as u64)
+                .map(|i| Fr::from(7 * i * i + 3))
+                .collect();
+            let pts = &points[..degree - 1];
+            let values: Vec<Fr> = pts.iter().map(|&t| eval_poly(&h, t)).collect();
+            assert_eq!(interpolate(h[0], h[degree], pts, &values, degree), h);
+        }
     }
 }

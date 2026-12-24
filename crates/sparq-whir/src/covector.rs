@@ -4,8 +4,9 @@
 // succinct transcript encoding), the public-input weight and the sumcheck
 // blinding-polynomial weight (offset covector). Upstream opens the three alpha
 // rows `eq(α,·)ᵀA`, `eq(α,·)ᵀB`, `eq(α,·)ᵀC` as three forms; here they are batched
-// into one form `A + βB + β²C` with a Fiat–Shamir `β` drawn after the three
-// claimed values are in the transcript.
+// with `D` and `E` (when used) into one form `Σ βᵏ M_k` with a Fiat–Shamir `β`
+// drawn after the claimed values are in the transcript, and the blinding weights
+// follow the shared-constant layout.
 
 use std::ops::Range;
 
@@ -56,7 +57,7 @@ impl Encoding for PrefixCovector {
     fn encode(&self) -> Self::Encoded {
         let mut out = Vec::new();
         if let Some(row) = &self.alpha_row {
-            encode_tag(&mut out, "sparq-whir/r1cs-batched-alpha-row");
+            encode_tag(&mut out, "sparq-whir/batched-alpha-row/v2");
             out.extend_from_slice(&U64(self.domain_size as u64).encode());
             out.extend_from_slice(&row.circuit_hash);
             out.extend_from_slice(&U64(row.col_range.start as u64).encode());
@@ -171,12 +172,15 @@ impl LinearForm<Fr> for OffsetCovector {
     }
 }
 
-/// Expand each value into `[1, x, …, x^{D-1}]` (the blinding-polynomial weights).
-pub(crate) fn expand_powers<const D: usize>(values: &[Fr]) -> Vec<Fr> {
-    let mut result = Vec::with_capacity(values.len() * D);
-    for &value in values {
-        let mut power = Fr::one();
-        for _ in 0..D {
+/// The blinding-polynomial weights `[1, α_0, …, α_0^degree, α_1, …]`: `G(α)` for the
+/// layout of the prover's `Blinding` (one shared constant, then the non-constant
+/// coefficients of each round).
+pub(crate) fn blinding_weights(alpha: &[Fr], degree: usize) -> Vec<Fr> {
+    let mut result = Vec::with_capacity(1 + alpha.len() * degree);
+    result.push(Fr::one());
+    for &value in alpha {
+        let mut power = value;
+        for _ in 0..degree {
             result.push(power);
             power *= value;
         }
@@ -208,7 +212,7 @@ pub(crate) fn compute_public_eval(x: Fr, num_public: usize, z: &[Fr]) -> Fr {
     eval
 }
 
-/// The batched R1CS row form `eq(α,·)ᵀ(A + βB + β²C)` over `col_range`.
+/// The batched row form `eq(α,·)ᵀ Σ βᵏ M_k` over `col_range`.
 pub(crate) fn build_row_covector(
     domain_size: usize,
     circuit_hash: [u8; 32],
