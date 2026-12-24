@@ -155,19 +155,33 @@ export function corpusPrograms(root) {
   };
 }
 
-export async function agreement({ root, directory, nargo, bb }) {
+// Keep every n-th program in plan hash order, with all of its claims. The scope
+// lists every program, so an aggregate can check that the parts add up to it.
+export function selectPrograms(claims, planHash, part) {
+  const [, index, parts] = (/^([1-9]\d*)\/([1-9]\d*)$/.exec(part) ?? []).map(Number);
+  const programs = Map.groupBy(claims, claim => planHash(claim.id));
+  const hashes = [...programs.keys()].sort();
+  assert(index <= parts && parts <= hashes.length, `invalid program part: ${part}`);
+  const item = key => `${key}=${programs.get(key).map(claim => claim.id).sort().join(',')}`;
+  const selected = hashes.filter((_, n) => n % parts === index - 1);
+  return { claims: selected.flatMap(key => programs.get(key)), scope: hashes.map(item), selected: selected.map(item) };
+}
+
+export async function agreement({ root, directory, nargo, bb, part }) {
   const summaryPath = join(directory, 'compiler-agreement.json');
   rmSync(summaryPath, { force: true });
   const { compilerControl } = await import('./compiler-control.mjs');
   const { wasmProverFits } = await import('../wasm-prover.mjs');
   await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
   const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
-  const { claims, prepare } = corpusPrograms(root);
+  const { claims: every, prepare } = corpusPrograms(root);
   // Rust and JavaScript enumerate the fixtures independently. Compare
   // both the native plan and the exact source before using cached evidence.
   const { compilerCases } = await import('./compiler-fixtures.mjs');
   const native = new Map(compilerCases(root).map(c => [c.id, c]));
-  assert.deepEqual([...native.keys()].sort(), claims.map(c => c.id).sort(), 'native and WebAssembly fixture inventories differ');
+  assert.deepEqual([...native.keys()].sort(), every.map(c => c.id).sort(), 'native and WebAssembly fixture inventories differ');
+  const selection = part && selectPrograms(every, id => native.get(id).planHash, part);
+  const claims = selection ? selection.claims : every;
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));
   const crsPoints = JSON.parse(crsPins)['bn254_g1.dat'].bytes / 64 - 1;
@@ -228,6 +242,6 @@ export async function agreement({ root, directory, nargo, bb }) {
   assert.equal(results.length, claims.length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;
   const summary = { programs: { agreement: count('agreement'), bytecodeAgreementNativeKey: count('bytecode-agreement-native-key'), nativeKeyWasmCompilerTrap: count('native-key-wasm-compiler-trap'), exceedsPackageCrs: count('exceeds-package-crs') }, keyAgreementBound: 'dyadic circuit size at most the WebAssembly prover bound (2^21)', agreementBound: `dyadic circuit size at most the bundled CRS (${crsPoints} points)` };
-  writeFileSync(summaryPath, JSON.stringify({ authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
-  return results;
+  writeFileSync(summaryPath, JSON.stringify({ ...(part && { part }), authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
+  return selection ? { results, ...selection } : results;
 }

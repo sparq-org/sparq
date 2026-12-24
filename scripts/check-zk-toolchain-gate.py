@@ -38,6 +38,24 @@ QUERY EXECUTION PROFILES
     the inventory; profile selection never removes sites from that inventory.
     Each job requires its own complete entry/completion ledger.
 
+    The full sweep is a matrix of shards (`query-shard`). Each shard verifies the
+    ledger of the work units `scripts/zk_query_ci.py` assigns to it. A split test
+    runs only some of its cases per unit, so its two ledger lines alone do not
+    show that every case ran. The `query-full` profile therefore also requires
+    `--evidence`, the unit records, and rejects a ledger without them:
+
+      * every selected unit has exactly one passing record of this revision;
+      * the parts of a split test add up to the scope each part recorded;
+      * without `--shard` or `--only`, the records equal the whole inventory:
+        every passing manifest case executed and compiled by both agreement
+        drivers, every Noir core test, and every host test that is not live.
+
+    `query-full` is the job that reports a full result. It runs after the matrix
+    whether or not that succeeded, and fails unless every shard did. A run with a
+    selection reports through `query-partial` instead, and `query-full` is then
+    skipped. No job may set the case selection variables, and no ledger verifies
+    while they are set.
+
 THE LEDGER
     `zk-toolchain.yml` sets `SPARQ_ZK_LIVE_LEDGER` at JOB level (the name is a
     PRIVATE const inside the gate module, so no test can read or redirect it). Each
@@ -273,6 +291,7 @@ USAGE
     python3 scripts/check-zk-toolchain-gate.py --check
     python3 scripts/check-zk-toolchain-gate.py --self-test
     python3 scripts/check-zk-toolchain-gate.py --verify-ledger <path>
+    ... --profile query-full --evidence <records> [--shard i/N] [--only <regex>]
     --root PATH   check PATH instead of the repository root.
 
 DEPENDENCIES: PyYAML (installed with `python3 -m pip` by the lanes that call this).
@@ -281,6 +300,7 @@ DEPENDENCIES: PyYAML (installed with `python3 -m pip` by the lanes that call thi
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import sys
@@ -1876,6 +1896,134 @@ def query_policy(root: Path) -> dict:
     return runpy.run_path(str(root / "scripts/zk_query_ci.py"))
 
 
+def query_ledger(profile: str) -> str:
+    return "${{ github.workspace }}/.zk-query-" + profile + "-${{ github.run_id }}-${{ github.run_attempt }}.txt"
+
+
+def check_query_steps(jid: str, doc: dict, job: dict, profile: str, required: dict[str, dict]) -> list[Finding]:
+    """Shared rules: failures propagate, the ledger is literal, and every required
+    step appears once, unconditionally and unchanged, with the last one last."""
+    findings = []
+    steps = job.get("steps") or []
+    if job.get("continue-on-error") or job.get("defaults") is not None or doc.get("defaults") is not None \
+            or any("continue-on-error" in step for step in steps):
+        findings.append(Finding(jid, "D", "query execution must propagate failures"))
+    if (job.get("env") or {}).get(LEDGER_ENV) != query_ledger(profile):
+        findings.append(Finding(jid, "D", "query ledger must be set literally at job level"))
+    for name, fields in required.items():
+        if [step for step in steps if step.get("name") == name] != [{"name": name, **fields}]:
+            findings.append(Finding(jid, "D", f"required query step changed: {name}"))
+    if not steps or steps[-1].get("name") != list(required)[-1]:
+        findings.append(Finding(jid, "D", "query verification must be last"))
+    if any(step.get("shell") not in (None, "bash") for step in steps):
+        findings.append(Finding(jid, "D", "query steps require the normal bash failure behavior"))
+    return findings
+
+
+def check_hosted_job(doc: dict, job: object) -> list[Finding]:
+    jid = "query-hosted"
+    if not isinstance(job, dict):
+        return [Finding(jid, "D", "query execution job is missing")]
+    findings = check_query_steps(jid, doc, job, "hosted", {
+        "Check query execution profiles": {"run": "python3 scripts/tests/test_zk_query_ci.py"},
+        "Exercise the shared answer verifier with native proofs": {
+            "env": {"HARDWARE_CONCURRENCY": "2", "CARGO_BUILD_JOBS": "2"},
+            "run": (
+                "cargo test --locked --manifest-path proof-methods/Cargo.toml "
+                "-p sparq-zk-answers --test answers -- --ignored --exact "
+                "native_circuit_comparison native_ecdsa_lender --test-threads=1"
+            ),
+        },
+        "Run hosted query profile": {"run": "python3 scripts/zk_query_ci.py hosted"},
+        "Verify hosted query ledger": {
+            "run": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{query_ledger("hosted")}" --profile query-hosted',
+        },
+    })
+    if str(job.get("if", "")).strip() != "needs.forge-suite.outputs.zk == 'true'" or job.get("needs") != "forge-suite":
+        findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
+    if not any(step.get("uses") == "./.github/actions/noir-toolchain" for step in job.get("steps") or []):
+        findings.append(Finding(jid, "D", "query job must install the shared pinned tools"))
+    return findings
+
+
+QUERY_DISPATCH = "github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+QUERY_EVIDENCE = "${{ github.workspace }}/.zk-query-evidence"
+
+
+def check_full_jobs(policy: dict, doc: dict, jobs: dict) -> list[Finding]:
+    """The matrix, the aggregate that alone reports a full result, and the
+    differently named aggregate of a partial selection."""
+    findings: list[Finding] = []
+    shards = policy["FULL_SHARDS"]
+    verify = (f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{query_ledger("full")}" '
+              f'--profile query-full --evidence "{QUERY_EVIDENCE}"')
+    shard = f'--shard "${{{{ matrix.shard }}}}/{shards}"'
+    only = ' --only "$QUERY_ONLY"'
+    pinned = re.compile(r"actions/(upload|download)-artifact@[0-9a-f]{40}")
+
+    def artifact(steps: list[dict], action: str, fields: dict) -> bool:
+        matches = [s for s in steps if (m := pinned.fullmatch(str(s.get("uses", "")))) and m[1] == action]
+        return len(matches) == 1 and {k: v for k, v in matches[0].items() if k not in ("name", "uses")} == fields
+
+    jid = "query-shard"
+    job = jobs.get(jid)
+    if not isinstance(job, dict):
+        findings.append(Finding(jid, "D", "query execution job is missing"))
+    else:
+        steps = job.get("steps") or []
+        findings += check_query_steps(jid, doc, job, "full", {
+            "Check query execution profiles": {"run": "python3 scripts/tests/test_zk_query_ci.py"},
+            "Run query shard": {"run": f'python3 scripts/zk_query_ci.py full {shard}{only} --evidence "{QUERY_EVIDENCE}"'},
+            "Verify query shard ledger": {"run": f"{verify} {shard}{only}"},
+        })
+        if str(job.get("if", "")).strip() != QUERY_DISPATCH or job.get("needs") is not None:
+            findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
+        strategy = job.get("strategy") or {}
+        if strategy.get("fail-fast") is not False or strategy.get("matrix") != {"shard": list(range(1, shards + 1))}:
+            findings.append(Finding(jid, "D", f"the matrix must run all {shards} shards to the end"))
+        if not any(step.get("uses") == "./.github/actions/noir-toolchain" for step in steps):
+            findings.append(Finding(jid, "D", "query job must install the shared pinned tools"))
+        if not artifact(steps, "download", {"if": "github.run_attempt != '1'", "with": {
+                "pattern": "zk-query-evidence-${{ matrix.shard }}", "path": QUERY_EVIDENCE, "merge-multiple": True}}):
+            findings.append(Finding(jid, "D", "only a later attempt of this run may restore this shard's records"))
+        uploads = [s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+        if len(uploads) != 1 or not pinned.fullmatch(uploads[0]["uses"]) or uploads[0].get("if") != "always()" \
+                or (uploads[0].get("with") or {}).get("name") != "zk-query-evidence-${{ matrix.shard }}" \
+                or uploads[0]["with"].get("path") != QUERY_EVIDENCE:
+            findings.append(Finding(jid, "D", "every shard must publish its records"))
+        if any("if" in step for step in steps if not pinned.fullmatch(str(step.get("uses", "")))):
+            findings.append(Finding(jid, "D", "query shard steps must be unconditional"))
+        if (job.get("env") or {}).get("QUERY_ONLY") != "${{ inputs.full_query_only }}":
+            findings.append(Finding(jid, "D", "the selection must come from the dispatch input"))
+    for jid, comparison, selection, label in (("query-full", "==", "", "full"), ("query-partial", "!=", only, "partial")):
+        job = jobs.get(jid)
+        if not isinstance(job, dict):
+            findings.append(Finding(jid, "D", "query aggregate job is missing"))
+            continue
+        steps = job.get("steps") or []
+        findings += check_query_steps(jid, doc, job, "full", {
+            "Merge query shard evidence": {
+                "run": (f'python3 scripts/zk_query_ci.py aggregate --shards {shards} '
+                        f'--shard-result "${{{{ needs.query-shard.result }}}}"{selection} --evidence "{QUERY_EVIDENCE}"'),
+            },
+            f"Verify {label} query ledger": {"run": verify + selection},
+        })
+        if str(job.get("if", "")).strip() != f"always() && {QUERY_DISPATCH} && inputs.full_query_only {comparison} ''" \
+                or job.get("needs") != "query-shard":
+            findings.append(Finding(jid, "D", "query aggregate condition or dependency changed"))
+        if not artifact(steps, "download", {"with": {"pattern": "zk-query-evidence-*", "path": QUERY_EVIDENCE}}):
+            findings.append(Finding(jid, "D", "the aggregate must read the records of every shard"))
+        if any("if" in step for step in steps):
+            findings.append(Finding(jid, "D", "query aggregate steps must be unconditional"))
+        if (job.get("env") or {}).get("QUERY_ONLY") != ("${{ inputs.full_query_only }}" if selection else None):
+            findings.append(Finding(jid, "D", "the selection must come from the dispatch input"))
+        if ("partial" in str(job.get("name", "")).lower()) != bool(selection):
+            findings.append(Finding(jid, "D", "only a partial run may, and must, call itself partial"))
+    if any(name in str(doc) for name in policy["CASE_ENV"]):
+        findings.append(Finding(WORKFLOW_REL, "D", "the workflow may not select the cases of a live test"))
+    return findings
+
+
 def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
     findings = []
     jobs = doc.get("jobs") or {}
@@ -1884,48 +2032,8 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
         policy["live_tests"](root)
     except (OSError, ValueError, KeyError) as error:
         return [Finding("query profiles", "D", str(error))]
-    for profile in ("hosted", "full"):
-        jid = f"query-{profile}"
-        job = jobs.get(jid)
-        if not isinstance(job, dict):
-            findings.append(Finding(jid, "D", "query execution job is missing")); continue
-        condition = "needs.forge-suite.outputs.zk == 'true'"
-        if profile == "full":
-            condition += " && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
-        if str(job.get("if", "")).strip() != condition or job.get("needs") != "forge-suite":
-            findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
-        if job.get("continue-on-error") or job.get("defaults") is not None or doc.get("defaults") is not None:
-            findings.append(Finding(jid, "D", "query execution must propagate failures"))
-        ledger = '${{ github.workspace }}/.zk-query-' + profile + '-${{ github.run_id }}-${{ github.run_attempt }}.txt'
-        if (job.get("env") or {}).get(LEDGER_ENV) != ledger:
-            findings.append(Finding(jid, "D", "query ledger must be set literally at job level"))
-        steps = job.get("steps") or []
-        required = {
-            "Check query execution profiles": {"run": "python3 scripts/tests/test_zk_query_ci.py"},
-            f"Run {profile} query profile": {"run": f"python3 scripts/zk_query_ci.py {profile}"},
-            f"Verify {profile} query ledger": {
-                "run": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-{profile}',
-            },
-        }
-        if profile == "hosted":
-            required["Exercise the shared answer verifier with native proofs"] = {
-                "env": {"HARDWARE_CONCURRENCY": "2", "CARGO_BUILD_JOBS": "2"},
-                "run": (
-                    "cargo test --locked --manifest-path proof-methods/Cargo.toml "
-                    "-p sparq-zk-answers --test answers -- --ignored --exact "
-                    "native_circuit_comparison native_ecdsa_lender --test-threads=1"
-                ),
-            }
-        for name, fields in required.items():
-            matches = [step for step in steps if step.get("name") == name]
-            if matches != [{"name": name, **fields}]:
-                findings.append(Finding(jid, "D", f"required unconditional query step changed: {name}"))
-        if not steps or steps[-1].get("name") != f"Verify {profile} query ledger":
-            findings.append(Finding(jid, "D", "query verification must be last"))
-        if not any(step.get("uses") == "./.github/actions/noir-toolchain" for step in steps):
-            findings.append(Finding(jid, "D", "query job must install the shared pinned tools"))
-        if any(step.get("shell") not in (None, "bash") for step in steps):
-            findings.append(Finding(jid, "D", "query steps require the normal bash failure behavior"))
+    findings.extend(check_hosted_job(doc, jobs.get("query-hosted")))
+    findings.extend(check_full_jobs(policy, doc, jobs))
     job = jobs.get("query-package") or {}
     ledger = '${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt'
     steps = job.get("steps") or []
@@ -2158,7 +2266,8 @@ def report_check(root: Path) -> int:
     return 1
 
 
-def verify_ledger(root: Path, ledger: Path, profile: str = "all") -> int:
+def verify_ledger(root: Path, ledger: Path, profile: str = "all", evidence: Path | None = None,
+                  shard: str | None = None, only: str | None = None) -> int:
     findings, sites = static_findings(root)
     blocking = findings
     if blocking:
@@ -2167,6 +2276,36 @@ def verify_ledger(root: Path, ledger: Path, profile: str = "all") -> int:
         for f in blocking:
             print(f"  {f}", file=sys.stderr)
         return 1
+    selected: set[str] | None = None
+    if (root / "scripts/zk_query_ci.py").is_file():
+        policy = query_policy(root)
+        if any(os.environ.get(name) for name in policy["CASE_ENV"]):
+            print("FAIL: a case selection is set, so the ledger may hold partly executed tests",
+                  file=sys.stderr)
+            return 1
+        if profile == "query-full":
+            if evidence is None:
+                print("FAIL: the full query profile requires the work unit records (--evidence)",
+                      file=sys.stderr)
+                return 1
+            try:
+                problems, _ = policy["check_evidence"](root, evidence, policy["revision"](root), shard, only)
+                units = policy["selected_units"](root, shard, only)
+            except (ValueError, OSError) as error:
+                problems, units = [str(error)], []
+            if problems:
+                print("FAIL: the work unit records do not prove this selection:", file=sys.stderr)
+                for problem in problems:
+                    print(f"  {problem}", file=sys.stderr)
+                return 1
+            if shard or only:
+                selected = {"sparq-zk-query/" + unit.ident for unit in units if unit.ident}
+    if profile != "query-full" and (evidence or shard or only):
+        print("FAIL: only the full query profile has shards", file=sys.stderr)
+        return 1
+    if selected is not None and not selected and ledger.is_file() and not ledger.read_text().strip():
+        print("OK: this selection has no live call site, and its records are complete.")
+        return 0
     if not ledger.is_file():
         print(f"FAIL: the ledger {ledger} does not exist. The gate appends one line per "
               "live body it lets run, so no file means no live test reached the gate.",
@@ -2201,7 +2340,12 @@ def verify_ledger(root: Path, ledger: Path, profile: str = "all") -> int:
     keys = {s.key for s in sites}
     try:
         expected = profile_keys(root, sites, profile)
-    except (ValueError, OSError) as error:
+        if selected is not None:
+            by_ident = {site.ident: site.key for site in sites}
+            expected &= {by_ident[ident] for ident in selected}
+            if len(expected) != len(selected) or entered - expected:
+                raise ValueError("the ledger and the selected work units name different call sites")
+    except (ValueError, OSError, KeyError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     if not expected:
@@ -2255,6 +2399,10 @@ def verify_ledger(root: Path, ledger: Path, profile: str = "all") -> int:
               file=sys.stderr)
     if no_entry or no_completion:
         return 1
+    if only:
+        print(f"\nPARTIAL: only the work units matching {only!r} were checked; this is not a full result.")
+    elif shard:
+        print(f"\nnote: this is shard {shard}; the aggregate job checks the whole inventory.")
     print("\nOK: every inventoried gate call site left an entry line AND a completion "
           "line, and the ledger holds nothing else. That proves each live body was let "
           "through the gate and reached the completion call placed after its "
@@ -3254,13 +3402,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="run the negative fixtures")
     ap.add_argument("--verify-ledger", metavar="PATH", help="verify a runtime ledger")
     ap.add_argument("--profile", choices=("all", "estate", "query-hosted", "query-full", "query-package"), default="all", help="explicit workflow execution profile")
+    ap.add_argument("--evidence", type=Path, help="work unit records, required by --profile query-full")
+    ap.add_argument("--shard", help="query-full: verify only shard i/N")
+    ap.add_argument("--only", help="query-full: verify only the matching work units (a partial run)")
     ap.add_argument("--root", default=None, help="root to check (default: this repo)")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
     root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
     if args.verify_ledger:
-        return verify_ledger(root, Path(args.verify_ledger), args.profile)
+        return verify_ledger(root, Path(args.verify_ledger), args.profile, args.evidence, args.shard, args.only)
     return report_check(root)
 
 
