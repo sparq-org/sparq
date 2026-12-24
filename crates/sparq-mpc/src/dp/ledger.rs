@@ -36,10 +36,11 @@ impl BudgetAccount {
 /// The rule "stop when a sum would exceed the budget" also holds when the parameters of a release
 /// depend on earlier results. The proof is by induction on the number of releases. Let the budget
 /// be `(E, F)`. Let the first release cost `(x, y)` and have the result `o`. Whatever `o` is, the
-/// later releases stay within `(E - x, F - y)`. So for a set `S` of later results,
-/// `P[S | o] <= min(1, e^(E-x) P'[S | o]) + (F - y)`. Now average over `o`. The `min` lies between
-/// 0 and 1, so by the guarantee of the first release its average under `P` is at most `e^x` times
-/// its average under `P'`, plus `y`. Together, `P[S] <= e^E P'[S] + F`.
+/// later releases stay within `(E - x, F - y)`. Take a set `S` of sequences of all results, and let
+/// `S_o` be the later results that complete `o` to a member of `S`. Then
+/// `P[S_o | o] <= min(1, e^(E-x) P'[S_o | o]) + (F - y)`. Now average over `o`. The `min` lies
+/// between 0 and 1, so by the guarantee of the first release its average under `P` is at most
+/// `e^x` times its average under `P'`, plus `y`. Together, `P[S] <= e^E P'[S] + F`.
 ///
 /// It is not `Clone`, because a copy would allow the same budget to be spent twice. There is no
 /// way to refund a charge or to reset an account.

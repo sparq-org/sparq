@@ -45,8 +45,8 @@ pub struct DpOutputCost {
     pub padding_slots: usize,
     /// The second shuffle, or `None` when all `B` slots were released.
     pub resize_shuffle: Option<ShuffleCost>,
-    /// The values that the compute parties opened: the noised size, and one bit for each slot
-    /// of the second shuffle.
+    /// The values that the compute parties opened in the output stage: the noised size, and one
+    /// bit for each slot of the second shuffle. The equality tests of a join are not included.
     pub opens: usize,
 }
 
