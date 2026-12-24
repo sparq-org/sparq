@@ -26,9 +26,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 # `sparq-mpc`), so `sparq-core` / `sparq-engine` / `sparq-substrate` and the wasm
 # artifact are byte-identical with or without it. Encryption + key material live ONLY
 # behind this crate boundary (research doc §7): the core crates never link a cipher.
-# This bead is the PRIMITIVES layer only — capability / envelope / epoch + the key
-# schedule, signatures and deterministic codec underneath them. Sync / broker /
-# CRDT / materialize are separate later beads and are NOT implemented here.
+# It has the primitives — capability / envelope / epoch + the key schedule, signatures
+# and deterministic codec underneath them — and the client/broker protocol. The broker
+# itself is `sparq-e2ee-ng-broker`. Sync client / CRDT / materialize are not implemented.
 [dependencies]
 # Deterministic key schedule: HKDF-SHA256 (extract + expand) built on the RustCrypto
 # `hmac` + `sha2` already vetted-and-present in the tree (sparq-vc / sparq-zk). SHA-256
@@ -58,5 +58,5 @@ proptest = "1"
 [features]
 # Lean by default: the whole primitive surface is always available (there is no heavier
 # opt-in tier at the primitives layer). The feature exists so a downstream selecting
-# `sparq-e2ee-ng` stays explicit and future sync/broker tiers can gate additively.
+# `sparq-e2ee-ng` stays explicit and future tiers can gate additively.
 default = []

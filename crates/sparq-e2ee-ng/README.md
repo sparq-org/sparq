@@ -15,13 +15,13 @@ codec with explicit parser limits, and golden test vectors. API and disclosure l
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**
 > Every confidentiality / integrity / authorization / revocation property is
 > **designed/intended, not proven**; the v0 suite name is a placeholder pending
-> external review; sync / broker / CRDT / materialize are NOT in this crate.
+> external review; sync client / CRDT / materialize are NOT in this crate. The client/broker
+> protocol is; the broker is [`sparq-e2ee-ng-broker`](../sparq-e2ee-ng-broker/README.md).
 > <!-- privacy-claims-allow: NEGATIVE/scoped — explicitly denies any proven soundness/privacy claim; sq-qhy4 pending -->
 > Encryption + key material live ONLY behind this crate: `sparq-core` /
 > `sparq-engine` / `sparq-substrate` do not depend on it, and the default + wasm
 > builds are byte-identical with or without it.
 
-Design: [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md).
 How-to: [`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKILL.md).
 Contributing: [`AGENTS.md`](../../AGENTS.md).
 

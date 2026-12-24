@@ -185,21 +185,18 @@ closure, epochs, and CRDT rules locally.
 
 - transport facts: client IP/network endpoint, connection and account identity or
   pseudonymous peer public key, broker authentication outcome, session duration;
-- overlay identifiers and membership/contact patterns; topic IDs, subscriptions,
-  publisher registrations, and which peer publishes to or fetches from which topic;
+- membership/contact patterns; topic IDs, subscriptions, publisher registrations, which peer
+  publishes to or fetches from which topic, and which topic replaces which at an epoch advance;
 - message types, timing, ordering, sequence/cursor values, retry behavior, and sizes;
 - ciphertext envelope bytes, opaque block IDs, requested/present/missing block-ID sets,
   pin/unpin state, retention state, and storage volume;
-- commit/event IDs and declared topic/epoch; **if clear routing headers are enabled**, the
-  parent commit IDs, block counts, and root block IDs, revealing a commit DAG. v0's
-  default is `opaque-header`, where parents are inside ciphertext and only event order
-  and opaque IDs remain visible;
-- registered publisher public keys and signatures needed for broker admission; and
-- broker-to-broker routing topology in an overlay.
+- commit/event IDs, their root block IDs and declared topic/epoch. v0 has one header mode,
+  `opaque-header`: parents are inside ciphertext, and only event order and opaque IDs remain
+  visible. A clear-header mode would also reveal the commit DAG; and
+- admin and publisher public keys and the signatures needed for broker admission.
 
 These observations permit traffic correlation and inference about activity, membership,
-co-access, update rate, approximate object size, and (with clear headers) branch history
-shape. Padding/batching can reduce but does not eliminate this metadata.
+co-access, update rate, and approximate object size. Padding/batching can reduce but does not eliminate this metadata.
 
 ### Hidden from a conforming broker by design
 
@@ -211,7 +208,7 @@ shape. Padding/batching can reduce but does not eliminate this metadata.
 - SPARQL query text/algebra, local indexes/plans, intermediate bindings, answers, and
   which locally materialized graphs contributed to an answer;
 - the plaintext materialized repository and local sparq store; and
-- encrypted parent/child relationships in `opaque-header` mode.
+- encrypted parent/child relationships.
 
 The broker necessarily learns that a peer fetched some blocks. It does not learn whether
 those blocks were fetched for a SPARQL query, background replication, or UI rendering.
@@ -221,13 +218,12 @@ NG MUST NOT be described as hiding access patterns, membership, volume, or timin
 
 1. **Open.** The local verifier imports a read/write/admin capability from protected
    client storage, connects to a listed broker, authenticates transport, and sends
-   `OpenRepo` using only overlay/topic routing fields.
-2. **Subscribe.** It sends `TopicSub(topic_id, epoch, cursor?)`. For an initial clone it
-   sends `TopicSyncReq` with an empty frontier; for an incremental clone it sends known
-   heads and a compact known-ID summary. Bloom filters are permitted only as a bandwidth
-   hint; false positives are repaired by parent-closure fetching.
-3. **Have/want.** The broker returns advertised heads and missing opaque IDs. The client
-   uses `BlocksExist`, `BlocksGet`, and, for publication, `BlocksPut`. Every received
+   `OpenRepo` with only the topic and epoch, plus an admission grant if it will write.
+2. **Subscribe.** It sends `TopicSub(topic_id, cursor?)`. It then sends `TopicSyncReq`,
+   without a cursor for an initial clone and with the last one for an incremental clone. The
+   request says nothing about which commits the client holds.
+3. **Have/want.** The broker returns announcements and opaque block IDs after the cursor;
+   the client asks for those it lacks. It uses `BlocksExist`, `BlocksGet`, and, for publication, `BlocksPut`. Every received
    block is size-checked, AEAD-opened locally, and linked to the expected object.
 4. **Validate/replay.** The verifier decrypts commit envelopes, checks branch/epoch,
    author/admin signatures, causal parents and CRDT validity, topologically replays new
@@ -279,7 +275,7 @@ MUST use deterministic CBOR (RFC 8949 core deterministic encoding). Integers are
 unsigned unless stated; byte strings have the exact lengths below. Unknown mandatory
 fields cause rejection; extension keys are negative integers and are ignored unless a
 negotiated extension says otherwise. Maximum message/block sizes are deployment limits
-advertised by `Hello`, never assumed from NextGraph's limits.
+advertised by `HelloAck`, never assumed from NextGraph's limits.
 
 Implementations MUST provide algorithm agility. v0 suite names are placeholders pending
 external review: `AEAD-256`, `KDF-256`, `SIG-256`, and `WRAP-256`. A deployment MUST bind
@@ -403,29 +399,73 @@ repair, or invalid CRDT operations.
 
 ### 8.4 Client/broker messages
 
-Every request carries `request_id`; every response echoes it and returns either `ok` or
-a typed error. Routing fields are outside commit ciphertext and are broker-visible.
+Implemented by the `broker_protocol` module of `sparq-e2ee-ng` and, on the broker side, by
+`sparq-e2ee-ng-broker`. Golden vectors fix the encoding.
 
-- `Hello{versions, suites, max_block_size, padding_classes}` / `HelloAck{chosen,...}`.
-- `OpenRepo{overlay_id, topic_id, epoch, peer_id, auth}` establishes routing context;
-  despite its name it MUST NOT send stable repo/branch IDs.
-- `PinRepo{topic_id, retention}` and `RepoPinStatus{topic_id}` manage opaque retention.
-- `TopicSub{topic_id, epoch, after_cursor?}` subscribes; `TopicUnsub{topic_id}` stops it.
-- `TopicSyncReq{topic_id, epoch, known_heads[], target_heads[]?, known_commits?}` asks for
-  reconciliation. `known_commits` may be a negotiated Bloom filter and is non-authoritative.
-- `TopicSyncResp{advertised_heads[], missing_block_ids[], cursor, more}` pages the reply.
-- `BlocksExist{ids[]}` returns a bit vector; `BlocksGet{ids[]}` returns envelopes or
-  `missing`; `BlocksPut{envelopes[]}` stores opaque blocks idempotently.
-- `CommitGet{commit_ids[]}` resolves root block envelopes when the mapping is retained.
-- `PublishEvent{topic_id, epoch, commit_id, root_block_id, publisher_key_id, signature}`
-  announces an uploaded commit; `Event{..., cursor}` is its fan-out form.
-- `EpochAdvance{old_topic, new_topic, transition_commit_id, admin_signature}` replaces
-  routing/admission state. New capabilities travel outside this API.
+**Frames.** Each message is one deterministic CBOR map `{1: version, 2: request_id, 3: kind,
+4: body}` with version `0`. A response echoes `request_id` and is either a result or
+`Error{code}`; a code has no accompanying text. `request_id` `0` marks what the broker sends
+unasked (`Event`, `TopicRetired`) and errors for frames whose ID cannot be read. On a byte
+stream, a 4-byte big-endian length precedes each frame. The broker checks it against the limit
+in force before it buffers the frame. The transport supplies confidentiality; the messages do not.
 
-The broker MUST authenticate publisher admission, enforce negotiated sizes/rate limits,
-store exact envelope bytes, make idempotent operations stable, and never request a read
-secret. It MAY garbage-collect unpinned/unreachable opaque blocks under an advertised
-retention policy. It MUST NOT claim completeness: clients detect missing causal closure.
+**Requests.**
+
+- `Hello{versions, suites, header_modes}` / `HelloAck{limits, challenge, unpinned_ttl,
+  max_topic_bytes}` comes first. v0 defines the header mode `opaque-header`.
+- `OpenRepo{topic_id, epoch, auth?}` opens a topic for the connection; despite its name it
+  MUST NOT carry stable repo/branch IDs. Without `auth` it is for reading: knowing a random
+  topic ID is the permission to read its ciphertext. With `auth` it admits a publisher or the
+  admin, and creates an unknown topic.
+- `PinRepo{topic_id, pinned}` and `RepoPinStatus{topic_id}` manage opaque retention.
+- `TopicSub{topic_id, after?}` subscribes from a cursor; `TopicUnsub{topic_id}` closes the
+  topic for the connection.
+- `TopicSyncReq{topic_id, after?}` / `SyncResp{events[], block_ids[], cursor, more,
+  retired_by?}` pages through what was announced and uploaded, in arrival order.
+- `BlocksExist{topic_id, ids[]}` returns one boolean per ID;
+  `BlocksGet{topic_id, ids[]}` returns envelopes, `missing` IDs and IDs `deferred` because the
+  frame was full; `BlocksPut{topic_id, envelopes[]}` stores all of them or none.
+- `CommitGet{topic_id, commit_ids[]}` resolves the root blocks of announced commits.
+- `PublishEvent{topic_id, epoch, commit_id, root_block_id, publisher_key, signature}`
+  announces an uploaded commit; `Event{announcement, cursor}` is its fan-out form, with the
+  publisher's signature.
+- `EpochAdvance{old_topic, old_epoch, new_topic, new_epoch, transition_commit_id,
+  release_old, signature}` retires the old topic. New capabilities travel outside this API.
+
+**Cursors.** A cursor is `{log ID, sequence number}`. The log ID is random and drawn again
+whenever the broker loads a topic. With a cursor of another log, the broker starts from the
+beginning, so a cursor never skips data after a restart or rollback.
+
+**Admission.** `auth` holds an admission grant and a proof. The grant is signed by the
+repository admin and contains topic, epoch, suite, admin key, optional publisher key and
+validity window. It is a separate statement because the public grant of §8.2 and the epoch
+transition of §8.3 name repository and branch; neither is ever sent to a broker in clear. The
+proof is a signature with the publisher key, or with the admin key if the grant names no
+publisher, over the `HelloAck` challenge, topic and epoch. It cannot be replayed on another
+connection, but it is not bound to the transport channel. The first admin of a topic stays its
+admin; a broker MAY restrict which admin keys it accepts. Each signature covers a label for its
+purpose, so one kind of statement cannot stand in for another.
+
+**Epoch advance.** The admin of the old topic signs it. The old topic becomes read-only and
+its subscribers receive `TopicRetired{topic_id, transition_commit_id}`. The broker MUST NOT
+tell them the new topic, since a removed member may be among them; members get it with their new
+capability. The broker does tell anyone who opens the old topic that it is retired. It learns
+no publisher set from the advance: each publisher presents its own grant. The new topic
+inherits the pin. `release_old` unpins the old one, for `history-rekeyed`; otherwise it keeps
+its pin, for `forward-only`. After that only an admin can change it.
+
+The broker MUST authenticate publisher admission and apply a grant's validity window to every
+write, not only on opening. It MUST enforce negotiated sizes and rate limits, store exact
+envelope bytes, refuse different bytes under a stored block ID, verify that a commit ID is the
+hash of its root block, and give repeated requests the same result. It MUST NOT request a read
+secret. It MAY garbage-collect blocks of unpinned topics under the advertised retention policy;
+it cannot tell which blocks are unreachable. It MUST NOT claim completeness: clients detect
+missing causal closure. Its log MUST NOT contain topic, key, block or commit identifiers.
+
+**Left out of v0**, compared with earlier drafts of this section: overlay and peer IDs, since
+no message is routed between brokers and they only identify clients; Bloom filters and
+known/target heads, since cursors page the same data without telling the broker what a client
+holds; a clear header mode; and negotiation of padding classes, which §8.3 fixes.
 
 ### 8.5 Sync API exposed to applications
 

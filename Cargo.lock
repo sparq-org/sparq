@@ -5392,6 +5392,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-e2ee-ng-broker"
+version = "0.1.9"
+dependencies = [
+ "fs4",
+ "proptest",
+ "sha2 0.10.9",
+ "sparq-e2ee-ng",
+ "tempfile",
+]
+
+[[package]]
 name = "sparq-engine"
 version = "0.1.9"
 dependencies = [

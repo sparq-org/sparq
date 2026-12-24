@@ -11,8 +11,9 @@
 //!   `K_read` or `sk_publish`.
 //!
 //! A capability has a **canonical CBOR** representation (deterministic, so the
-//! `cap_id` is stable) split into a **public grant** (safe to hand a broker for
-//! admission, and the thing an admin signature authenticates) and **secret
+//! `cap_id` is stable) split into a **public grant** (no key material, and the
+//! thing an admin signature authenticates; for members only, never for a broker,
+//! see [`PublicGrant`]) and **secret
 //! fields** (`K_read`, private keys) that MUST be recipient-wrapped
 //! ([`crate::wrap`]) or moved out of band — never placed in RDF, logs, URLs, or
 //! topic messages (§4.2). [`wrap_capability`] / [`unwrap_capability`] are the
@@ -133,8 +134,11 @@ fn check_scope(scope: &[ScopedBranch]) -> Result<()> {
     Ok(())
 }
 
-/// The **public grant** — everything a broker may see and the exact bytes an
-/// admin signature authenticates. Contains no secret key material.
+/// The **public grant** — the exact bytes an admin signature authenticates.
+/// Contains no secret key material, but it is for repository members only: it
+/// names the stable [`RepoId`] and [`BranchId`], which a broker must not learn
+/// (§5). Broker admission uses the topic-scoped
+/// [`crate::broker_protocol::AdmissionGrant`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicGrant {
     /// Repository identifier (§8.2 field 2).

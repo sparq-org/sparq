@@ -1,0 +1,225 @@
+//! What a broker with a journal still knows after a restart.
+
+mod common;
+
+use common::*;
+use sparq_e2ee_ng::broker_protocol::*;
+use sparq_e2ee_ng_broker::{Broker, BrokerConfig};
+use std::fs;
+use std::path::Path;
+
+fn open(path: &Path) -> World {
+    World::with(Broker::open(BrokerConfig::default(), path).unwrap())
+}
+
+fn refusal(path: &Path) -> String {
+    Broker::open(BrokerConfig::default(), path)
+        .unwrap_err()
+        .to_string()
+}
+
+/// Everything a reader and the admin can see of a topic.
+fn view(w: &World, r: &Repo) -> impl PartialEq + std::fmt::Debug {
+    let mut p = w.reader(r);
+    let page = p.page(r, None);
+    let status = p.call(r.status()).unwrap();
+    let blocks = p.fetch(r, &page.block_ids);
+    (page.events, page.block_ids, page.retired_by, status, blocks)
+}
+
+#[test]
+fn a_restart_changes_nothing_but_the_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let w = open(&path);
+    let (r, s) = (Repo::new(), Repo::new());
+    let mut p = w.publisher(&r);
+    let root = r.block(b"a");
+    p.publish(&r, &root);
+    p.ok(r.pin(true));
+    let (next, advance) = r.next_epoch(false);
+    p.ok(Request::EpochAdvance(advance));
+    let mut q = w.publisher(&next);
+    q.publish(&next, &next.block(b"b"));
+    q.call(next.put(&[next.block(b"unannounced")])).unwrap();
+    let cursor = q.publish(&next, &next.block(b"c"));
+    w.publisher(&s).publish(&s, &s.block(b"d"));
+    let before = [&r, &next, &s].map(|t| view(&w, t));
+    drop((p, q, w));
+
+    let w = open(&path);
+    assert_eq!([&r, &next, &s].map(|t| view(&w, t)), before);
+    let mut q = w.reader(&next);
+    let page = q.page(&next, Some(cursor));
+    assert_eq!(
+        page.events.len(),
+        2,
+        "an old cursor starts from the beginning"
+    );
+    // The topic still belongs to its admin, and the old one is still retired.
+    let mallory = Repo {
+        topic: s.topic,
+        epoch: s.epoch,
+        ..Repo::new()
+    };
+    let refused = w.peer().open(mallory.grant(), &mallory.publisher);
+    assert_eq!(refused, Err(ErrorCode::NotAdmitted));
+    let refused = w.publisher(&r).call(r.put(&[r.block(b"z")]));
+    assert_eq!(refused, Err(ErrorCode::Retired));
+}
+
+#[test]
+fn a_torn_last_record_is_dropped_and_appending_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let r = Repo::new();
+    let w = open(&path);
+    let mut p = w.publisher(&r);
+    let a = r.block(b"a");
+    p.publish(&r, &a);
+    let whole = fs::read(&path).unwrap().len();
+    p.call(r.put(&[r.block(b"b"), r.block(b"c")])).unwrap();
+    drop((p, w));
+    let full = fs::read(&path).unwrap();
+    for cut in (whole..full.len())
+        .step_by(97)
+        .chain([whole + 1, whole + 47, full.len() - 1])
+    {
+        fs::write(&path, &full[..cut]).unwrap();
+        let w = open(&path);
+        let mut p = w.publisher(&r);
+        assert_eq!(
+            p.page(&r, None).block_ids,
+            [a.id()],
+            "cut at {cut}: both or neither"
+        );
+        let d = r.block(b"d");
+        p.publish(&r, &d);
+        drop((p, w));
+        let w = open(&path);
+        assert_eq!(w.reader(&r).page(&r, None).block_ids, [a.id(), d.id()]);
+    }
+    // The last record is complete but was not all written.
+    let mut torn = full.clone();
+    *torn.last_mut().unwrap() ^= 1;
+    fs::write(&path, &torn).unwrap();
+    assert_eq!(open(&path).reader(&r).page(&r, None).block_ids, [a.id()]);
+}
+
+#[test]
+fn a_crash_while_creating_the_journal_is_harmless() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    drop(open(&path));
+    let magic = fs::read(&path).unwrap();
+    for n in 0..magic.len() {
+        fs::write(&path, &magic[..n]).unwrap();
+        drop(open(&path));
+        assert_eq!(fs::read(&path).unwrap(), magic);
+    }
+}
+
+/// Cutting at damage in the middle would silently lose acknowledged uploads.
+#[test]
+fn damage_before_the_last_record_refuses_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let r = Repo::new();
+    let w = open(&path);
+    let mut p = w.publisher(&r);
+    let start = fs::read(&path).unwrap().len();
+    p.publish(&r, &r.block(b"a"));
+    drop((p, w));
+    let full = fs::read(&path).unwrap();
+    for at in [start, start + 7, start + 10, start + 20, start + 60] {
+        let mut bad = full.clone();
+        bad[at] ^= 1;
+        fs::write(&path, &bad).unwrap();
+        assert!(refusal(&path).contains("damaged"), "byte {at}");
+        assert_eq!(fs::read(&path).unwrap(), bad, "left for inspection");
+    }
+    fs::write(&path, b"something else entirely").unwrap();
+    assert!(refusal(&path).contains("not a broker journal"));
+}
+
+#[test]
+fn a_journal_has_one_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let w = open(&path);
+    assert!(refusal(&path).contains("in use"));
+    drop(w);
+    open(&path);
+}
+
+#[test]
+fn limits_apply_to_uploads_not_to_what_is_already_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let r = Repo::new();
+    let a = r.block(b"a");
+    open(&path).publisher(&r).publish(&r, &a);
+    let cfg = BrokerConfig {
+        max_topic_bytes: 1,
+        max_total_bytes: 1,
+        ..Default::default()
+    };
+    let w = World::with(Broker::open(cfg, &path).unwrap());
+    let mut p = w.publisher(&r);
+    assert_eq!(p.fetch(&r, &[a.id()]), [a]);
+    assert_eq!(
+        p.call(r.put(&[r.block(b"b")])),
+        Err(ErrorCode::QuotaExceeded)
+    );
+}
+
+#[test]
+fn expired_blocks_leave_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let w = open(&path);
+    let (r, kept) = (Repo::new(), Repo::new());
+    let mut p = w.publisher(&r);
+    for i in 0..40 {
+        p.publish(&r, &r.block(&vec![i; 50_000]));
+    }
+    let mut q = w.publisher(&kept);
+    q.publish(&kept, &kept.block(b"k"));
+    q.ok(kept.pin(true));
+    let before = view(&w, &kept);
+    let large = fs::metadata(&path).unwrap().len();
+    w.wait(BrokerConfig::default().unpinned_ttl_secs);
+    w.broker.lock().unwrap().collect_garbage(w.now()).unwrap();
+    let small = fs::metadata(&path).unwrap().len();
+    assert!(small * 100 < large, "{small} of {large}");
+    // The file in place now is the one that is appended to.
+    let more = kept.block(b"more");
+    q.publish(&kept, &more);
+    drop((p, q, w));
+    let w = open(&path);
+    assert_eq!(w.peer().call(r.open()), Err(ErrorCode::NotFound));
+    let ids = w.reader(&kept).page(&kept, None).block_ids;
+    assert_eq!(ids.len(), 2);
+    assert_ne!(view(&w, &kept), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_read_the_journal() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let _w = open(&path);
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// `/dev/full` accepts opening and refuses every write.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_journal_that_cannot_be_created_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+    assert!(Broker::open(BrokerConfig::default(), &path).is_err());
+}
