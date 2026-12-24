@@ -37,7 +37,7 @@
     "@solid/access-token-verifier": "^2.1.2"
   },
   "peerDependencies": {
-    "fastify": "^5.12.9"
+    "fastify": "^5.12.10"
   },
   "peerDependenciesMeta": {
     "fastify": {
@@ -45,7 +45,7 @@
     }
   },
   "devDependencies": {
-    "fastify": "^5.12.9",
+    "fastify": "^5.12.10",
     "jose": "^6.3.1"
   },
   "repository": {
