@@ -16,12 +16,16 @@ on:
     paths:
       - "crates/sparq-lws-core/**"
       - "crates/sparq-lws-authn*/**"
+      - "crates/sparq-lws-blob-*/**"
+      - "crates/sparq-lws-crypt/**"
       - ".github/workflows/lws-conformance.yml"
   push:
     branches: [main]
     paths:
       - "crates/sparq-lws-core/**"
       - "crates/sparq-lws-authn*/**"
+      - "crates/sparq-lws-blob-*/**"
+      - "crates/sparq-lws-crypt/**"
       - ".github/workflows/lws-conformance.yml"
   workflow_dispatch:
     inputs:
@@ -50,11 +54,14 @@ env:
 
 jobs:
   blob-object:
-    # Dispatch-only integration signal; not a required PR check.
-    if: github.event_name == 'workflow_dispatch' && inputs.blob_object
+    # Off draft PR heads like the legs below; a dispatch runs it on request.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.blob_object) ||
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft != true)
     name: lws object-store integration
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -63,25 +70,44 @@ jobs:
       LWS_BLOB_TEST_ENDPOINT: http://127.0.0.1:9000
       LWS_BLOB_TEST_ACCESS_KEY: local-contract-user
       LWS_BLOB_TEST_SECRET_KEY: local-contract-password
+      # Match the toolchain directive in the pinned MinIO go.mod.
+      MINIO_GO_VERSION: "1.24.2"
+      # RELEASE.2025-04-22T22-12-26Z, commit 0d7408fc9969caf07de6a8c3a84f9fbb10a6739e.
+      MINIO_VERSION: v0.0.0-20250422221226-0d7408fc9969
+      # The object-store wrapper has no bucket API; avoid custom signing in the test.
+      MINIO_CLIENT_VERSION: v0.0.0-20250312172924-c1d5d4cbb4ca
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: lws-blob-object
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      # The key names every pin, so a version bump rebuilds both binaries.
+      - name: Restore the pinned MinIO binaries
+        id: minio-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Match the toolchain directive in the pinned MinIO go.mod.
-          go-version: "1.24.2"
+          path: ${{ runner.temp }}/minio-bin
+          key: minio-${{ runner.os }}-${{ runner.arch }}-go${{ env.MINIO_GO_VERSION }}-${{ env.MINIO_VERSION }}-${{ env.MINIO_CLIENT_VERSION }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.minio-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.MINIO_GO_VERSION }}
           cache: false
       - name: Install pinned MinIO and bucket client
+        if: steps.minio-cache.outputs.cache-hit != 'true'
         run: |
           export GOBIN="$RUNNER_TEMP/minio-bin"
           mkdir -p "$GOBIN"
-          # RELEASE.2025-04-22T22-12-26Z, commit 0d7408fc9969caf07de6a8c3a84f9fbb10a6739e.
-          go install github.com/minio/minio@v0.0.0-20250422221226-0d7408fc9969
-          # The object-store wrapper has no bucket API; avoid custom signing in the test.
-          go install github.com/minio/mc@v0.0.0-20250312172924-c1d5d4cbb4ca
+          go install "github.com/minio/minio@$MINIO_VERSION"
+          go install "github.com/minio/mc@$MINIO_CLIENT_VERSION"
+      # Only main's entries are visible to every branch, so only main saves.
+      - name: Save the pinned MinIO binaries
+        if: github.ref == 'refs/heads/main' && steps.minio-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/minio-bin
+          key: ${{ steps.minio-cache.outputs.cache-primary-key }}
       - name: Start isolated MinIO
         env:
           MINIO_ROOT_USER: ${{ env.LWS_BLOB_TEST_ACCESS_KEY }}
@@ -101,11 +127,11 @@ jobs:
             "$LWS_BLOB_TEST_ACCESS_KEY" "$LWS_BLOB_TEST_SECRET_KEY"
           "$RUNNER_TEMP/minio-bin/mc" --config-dir "$RUNNER_TEMP/minio-client" \
             mb fixture/blob-contract
-      - name: Run MinIO contract, router round trip and grace-window sweep
+      - name: Run MinIO contract, router, process restart and reconciler tests
         run: |
           cargo test -p sparq-lws-core \
-            --features blob-object,test-support,sparq-lws-blob-object/aws \
-            --test blob_object minio_contract_router_and_orphan_sweep -- --ignored
+            --features blob-object,crypt,test-support,sparq-lws-blob-object/aws \
+            --test blob_object --test restart_planes minio_ -- --ignored
       - name: Print MinIO server log
         if: failure()
         run: |
@@ -129,16 +155,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - backend: memory
+          - leg: memory
+            backend: memory
+            crypt: none
             name: lws touchstone
             timeout: 45
-          - backend: durable
+          - leg: durable
+            backend: durable
+            crypt: none
             name: lws touchstone durable
             # Initial, post-SIGTERM and post-SIGKILL full suites.
             timeout: 135
+          - leg: durable-encrypted
+            backend: durable
+            # The same runs and floor over an encrypted byte plane.
+            crypt: local
+            name: lws touchstone durable encrypted
+            timeout: 135
     env:
       PSS_SPARQ_BACKEND: ${{ matrix.backend }}
-      OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.backend }}
+      SOLID_SERVER_CRYPT_PROVIDER: ${{ matrix.crypt }}
+      OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.leg }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -163,9 +200,10 @@ jobs:
       - name: build touchstone
         working-directory: touchstone
         run: ./mvnw -q -B -ntp -pl harness-cli -am -Dmaven.test.skip=true package
-      # Every authentication suite, so the auth module tests each one.
+      # Every authentication suite, so the auth module tests each one. `crypt` is inert unless
+      # a leg selects a provider, so every leg shares one build.
       - name: build sparq-lws-core
-        run: cargo build -p sparq-lws-core --features authn-saml
+        run: cargo build -p sparq-lws-core --features authn-saml,crypt
       - name: run touchstone
         env:
           TOUCHSTONE: ${{ github.workspace }}/touchstone
@@ -175,11 +213,11 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: lws-touchstone-report-${{ matrix.backend }}
+          name: lws-touchstone-report-${{ matrix.leg }}
           path: |
-            target/lws-touchstone-${{ matrix.backend }}/runs
-            target/lws-touchstone-${{ matrix.backend }}/post-*/runs
-            target/lws-touchstone-${{ matrix.backend }}/server*.log
+            target/lws-touchstone-${{ matrix.leg }}/runs
+            target/lws-touchstone-${{ matrix.leg }}/post-*/runs
+            target/lws-touchstone-${{ matrix.leg }}/server*.log
           retention-days: 14
 
   lws-net:

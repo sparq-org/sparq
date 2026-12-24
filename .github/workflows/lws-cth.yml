@@ -34,6 +34,11 @@ on:
         type: choice
         options: [memory, embedded, durable]
         default: memory
+      crypt_provider:
+        description: "Encryption at rest (local = envelopes under a key generated for the run; needs the durable storage mode)."
+        type: choice
+        options: [none, local]
+        default: none
 
 # Cap the lane to a single concurrent run repo-wide. `cancel-in-progress: false` on purpose: cancelling
 # mid-run orphans the socat sidecar container and the detached server process.
@@ -73,13 +78,14 @@ jobs:
     timeout-minutes: 60
     env:
       PSS_SPARQ_BACKEND: ${{ inputs.sparq_backend }}
+      SOLID_SERVER_CRYPT_PROVIDER: ${{ inputs.crypt_provider }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
 
       - name: build the server binary
-        run: cargo build --release -p sparq-lws-core
+        run: cargo build --release -p sparq-lws-core --features crypt
 
       # run.sh pre-flights every external prerequisite (Keycloak realm, ath-patched CTH image, Docker)
       # and fails with an actionable message if the runner does not have them. It then ratchets the
@@ -91,6 +97,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: lws-cth-reports-${{ inputs.sparq_backend }}
+          name: lws-cth-reports-${{ inputs.sparq_backend }}${{ inputs.crypt_provider == 'local' && '-encrypted' || '' }}
           path: crates/sparq-lws-core/conformance/reports/
           if-no-files-found: warn

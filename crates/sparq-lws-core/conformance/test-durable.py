@@ -29,12 +29,22 @@ def event(value):
         stream.write(json.dumps(value) + "\n")
 
 
+def fixture_kek():
+    path = os.environ.get("SOLID_SERVER_CRYPT_LOCAL_KEK_FILE")
+    if path:
+        return [os.stat(path).st_mode & 0o777, hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+                len(Path(path).read_bytes())]
+    return None
+
+
 def fixture_server():
     directory = os.environ.get("SOLID_SERVER_DATA_DIR")
     event({"boot": directory, "backend": os.environ.get("PSS_SPARQ_BACKEND"),
            "seed": os.environ.get("SOLID_SERVER_SEED_CONFORMANCE"),
            "allow_seed": os.environ.get("SOLID_SERVER_ALLOW_SEED_NONMEMORY"),
-           "wait": os.environ.get("SOLID_SERVER_WAIT_FOR_LOCK_SECS"), "pid": os.getpid()})
+           "wait": os.environ.get("SOLID_SERVER_WAIT_FOR_LOCK_SECS"), "pid": os.getpid(),
+           "crypt": {name: value for name, value in os.environ.items() if name.startswith("SOLID_SERVER_CRYPT_")},
+           "kek": fixture_kek()})
     key = os.environ.get("SOLID_SERVER_LWS_AS_KEY_FILE")
     if key and not Path(key).exists():
         Path(key).write_text('{"fixture":true}')
@@ -373,8 +383,79 @@ class ResourceTests(unittest.TestCase):
         self.cli("check", "solid")
 
 
+class EncryptedStoreTests(unittest.TestCase):
+    """Each fault below is one way an "encrypted" run could pass without encrypting."""
+
+    BODY = b"probe bytes that must never be stored"
+    KEK = bytes(range(32))
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="sparq-encrypted-test-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.data = self.root / "data"
+        for plane, name in (("objects/ab/cd", "e1-" + "ab" * 16), ("pool/ab/cd", "$pool$e1-" + "cd" * 16)):
+            folder = self.data / "blobs" / plane
+            folder.mkdir(parents=True)
+            (folder / name).write_bytes(b"SQLB\x01" + os.urandom(64))
+        self.blob = self.data / "blobs/objects/ab/cd" / ("e1-" + "ab" * 16)
+        (self.data / "index").mkdir()
+        self.format({"major": 2, "encryption": "envelope-v1"})
+        (self.root / "kek").write_bytes(self.KEK)
+        self.probes([{"url": "http://localhost/probe", "status": 200, "body": durable.b64(self.BODY)}])
+
+    def format(self, blobs):
+        (self.data / "format.json").write_text(json.dumps({"schema": 1, "index": {"major": 1}, "blobs": blobs}))
+
+    def probes(self, resources):
+        (self.root / "manifest.json").write_text(json.dumps(
+            {"probes": ["http://localhost/probe"], "resources": resources}))
+
+    def check(self, error=None):
+        result = subprocess.run([sys.executable, "-B", str(HERE / "durable-check.py"), "encrypted",
+                                 "--data-dir", str(self.data), "--kek", str(self.root / "kek"),
+                                 "--manifest", str(self.root / "manifest.json")],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode == 0, error is None, result.stdout + result.stderr)
+        self.assertIn(error or "Every stored body is encrypted", result.stdout + result.stderr)
+
+    def test_envelopes_pass_and_the_plaintext_index_is_allowed(self):
+        (self.data / "index/terms").write_bytes(self.BODY)
+        self.check()
+
+    def test_plaintext_format_fails(self):
+        self.format({"major": 1})
+        self.check("does not mark an encrypted byte plane")
+
+    def test_plaintext_name_fails(self):
+        self.blob.rename(self.blob.with_name("b1-" + "ab" * 16))
+        self.check("unencrypted blob name")
+
+    def test_non_envelope_bytes_fail(self):
+        self.blob.write_bytes(self.BODY)
+        self.check("not an envelope")
+
+    def test_plaintext_inside_an_envelope_or_leftover_fails(self):
+        self.blob.write_bytes(b"SQLB\x01" + self.BODY)
+        self.check("plaintext body found")
+        self.blob.write_bytes(b"SQLB\x01" + os.urandom(64))
+        (self.data / "blobs/tmp").mkdir()
+        (self.data / "blobs/tmp/leftover").write_bytes(self.BODY)
+        self.check("plaintext body found")
+
+    def test_stored_key_fails(self):
+        (self.data / "index/record").write_bytes(b"prefix" + self.KEK)
+        self.check("key-encryption key found")
+
+    def test_empty_evidence_fails(self):
+        self.probes([])
+        self.check("no captured probe body")
+        shutil.rmtree(self.data / "blobs")
+        self.check("no stored body witnesses encryption")
+
+
 class DriverTests(unittest.TestCase):
-    def run_driver(self, protocol, bad_floor=False, mode="durable", bad_shutdown=False):
+    def run_driver(self, protocol, bad_floor=False, mode="durable", bad_shutdown=False, crypt=None, refused=None):
         with tempfile.TemporaryDirectory(prefix="sparq-driver-test-") as directory:
             root = Path(directory)
             harness = root / "conformance"
@@ -391,7 +472,12 @@ class DriverTests(unittest.TestCase):
                    "PSS_SPARQ_BACKEND": mode, "SERVER_BIN": str(commands / "sparq-fixture"),
                    "BIN": str(commands / "sparq-fixture"), "TOUCHSTONE": str(root), "SPEC_TESTS": str(root),
                    "OUT": str(root / "out"), "RUNNER_TEMP": str(root), "FIXTURE_TRACE": str(trace),
-                   "SOLID_SERVER_SEED_DEMO": "1", "SOLID_SERVER_SPARQ_DIR": str(root / "wrong-index")}
+                   "SOLID_SERVER_SEED_DEMO": "1", "SOLID_SERVER_SPARQ_DIR": str(root / "wrong-index"),
+                   "SOLID_SERVER_CRYPT_LOCAL_KEK_FILE": str(root / "wrong-kek"),
+                   "SOLID_SERVER_CRYPT_POD_SCOPE": "wrong-pod", "SOLID_SERVER_CRYPT_DEK_TTL_SECS": "bad"}
+            env.pop("SOLID_SERVER_CRYPT_PROVIDER", None)
+            if crypt:
+                env["SOLID_SERVER_CRYPT_PROVIDER"] = crypt
             if bad_floor:
                 env["FIXTURE_BAD_FLOOR"] = bad_floor
             if bad_shutdown:
@@ -410,9 +496,26 @@ class DriverTests(unittest.TestCase):
                         except ProcessLookupError:
                             pass
             self.assertFalse(lingering, "driver left a fixture server alive")
+            if refused:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(refused, result.stderr)
+                self.assertFalse(events, "a refused configuration must not start anything")
+                return
             self.assertEqual(result.returncode == 0, not bad_floor and not bad_shutdown, result.stdout + result.stderr)
             self.assertTrue(trace.exists(), result.stdout + result.stderr)
             boots = [row for row in events if "boot" in row]
+            if crypt == "local":
+                # One owner-only key per run, outside the volume it protects, and removed with it.
+                settings = boots[0]["crypt"]
+                self.assertEqual(settings.pop("SOLID_SERVER_CRYPT_PROVIDER"), "local")
+                key = Path(settings.pop("SOLID_SERVER_CRYPT_LOCAL_KEK_FILE"))
+                self.assertEqual(settings, {}, "caller settings reached the server")
+                self.assertNotIn(Path(boots[0]["boot"]), key.parents)
+                self.assertEqual([boots[0]["kek"][0], boots[0]["kek"][2]], [0o600, 32])
+                self.assertEqual({json.dumps(row["kek"]) for row in boots}, {json.dumps(boots[0]["kek"])})
+                self.assertFalse(key.parent.exists(), "temporary key was not removed")
+            else:
+                self.assertTrue(all(row["crypt"] == {} for row in boots), events)
             if protocol == "lws":
                 expected = "1" if mode == "durable" else "16"
                 self.assertTrue(all(row["parallelism"] == expected for row in events if "suite" in row), events)
@@ -442,8 +545,9 @@ class DriverTests(unittest.TestCase):
             order = [next(key for key in ("boot", "suite", "verify", "term") if key in row)
                      + (":" + row["verify"] if "verify" in row else "") for row in events]
             self.assertEqual(order, ["boot", "suite", "verify:capture", "term", "boot", "verify:check", "suite",
-                                     "verify:capture", "boot", "verify:check", "suite", "term"])
-            verifies = [row for row in events if "verify" in row]
+                                     "verify:capture", "boot", "verify:check", "suite", "term"]
+                             + ["verify:encrypted"] * (crypt == "local"))
+            verifies = [row for row in events if row.get("verify") in ("capture", "check")]
             for row in verifies:
                 self.assertEqual(row["args"][row["args"].index("--protocol") + 1], protocol)
             captures = [row["args"] for row in verifies if row["verify"] == "capture"]
@@ -454,6 +558,19 @@ class DriverTests(unittest.TestCase):
 
     def test_touchstone_driver(self):
         self.run_driver("lws")
+
+    def test_encrypted_drivers(self):
+        for protocol in ("solid", "lws"):
+            with self.subTest(protocol=protocol):
+                self.run_driver(protocol, crypt="local")
+
+    def test_unusable_encryption_settings_are_refused_before_boot(self):
+        for protocol in ("solid", "lws"):
+            for mode, crypt, message in (("memory", "local", "requires the durable backend"),
+                                         ("embedded", "local", "requires the durable backend"),
+                                         ("durable", "aws-kms", "none or local")):
+                with self.subTest(protocol=protocol, mode=mode, crypt=crypt):
+                    self.run_driver(protocol, mode=mode, crypt=crypt, refused=message)
 
     def test_final_shutdown_failure_fails_both_drivers(self):
         for protocol in ("solid", "lws"):
@@ -507,6 +624,9 @@ class WorkflowTests(unittest.TestCase):
         cth = (workflows / "lws-cth.yml").read_text()
         self.assertIn("        options: [memory, embedded, durable]\n", cth)
         self.assertIn("      PSS_SPARQ_BACKEND: ${{ inputs.sparq_backend }}\n", cth)
+        self.assertIn("        options: [none, local]\n", cth)
+        self.assertIn("      SOLID_SERVER_CRYPT_PROVIDER: ${{ inputs.crypt_provider }}\n", cth)
+        self.assertIn("        run: cargo build --release -p sparq-lws-core --features crypt\n", cth)
         self.assertIn("    if: ${{ inputs.run_harness }}\n", cth)
         cth_step = re.search(r"      - name: run the Solid CTH\n(.*?)(?=      - )", cth, re.S)
         self.assertIsNotNone(cth_step, "CTH workflow invocation is absent")
@@ -523,15 +643,26 @@ class WorkflowTests(unittest.TestCase):
       fail-fast: false
       matrix:
         include:
-          - backend: memory
+          - leg: memory
+            backend: memory
+            crypt: none
             name: lws touchstone
             timeout: 45
-          - backend: durable
+          - leg: durable
+            backend: durable
+            crypt: none
             name: lws touchstone durable
+            timeout: 135
+          - leg: durable-encrypted
+            backend: durable
+            crypt: local
+            name: lws touchstone durable encrypted
             timeout: 135
     env:
       PSS_SPARQ_BACKEND: ${{ matrix.backend }}
-      OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.backend }}""")
+      SOLID_SERVER_CRYPT_PROVIDER: ${{ matrix.crypt }}
+      OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.leg }}""")
+        self.assertIn("        run: cargo build -p sparq-lws-core --features authn-saml,crypt\n", job)
         run_step = re.search(r"      - name: run touchstone\n(.*?)(?=      - )", job, re.S)
         self.assertIsNotNone(run_step, "Touchstone workflow invocation is absent")
         self.assertEqual(run_step.group(1), """        env:

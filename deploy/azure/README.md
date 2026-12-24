@@ -141,6 +141,9 @@ curl -H "Authorization: Bearer <your-token>" \
 is not yet published. The template is structurally complete and valid but the image will not
 resolve until sq-lmz40 merges.
 
+Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
+listener, storage reachable only by the server's identity, and audit logging on.
+
 > **Note on replicas:** sparq-lws-core uses an in-memory DPoP-jti replay store. The canonical
 > image contract does not promise the opt-in `redis-replay` build feature, so this template
 > hard-pins `maxReplicas: 1`. A separately built Redis-enabled image and reviewed template

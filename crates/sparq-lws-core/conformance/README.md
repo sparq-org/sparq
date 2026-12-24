@@ -167,6 +167,14 @@ before PUT replaces their contents; LWS PUT does not create missing resources.
 Only successful suite PUTs on the storage origin count as persistence evidence; writes to
 the identity and webhook fixture host are excluded before any resources are read.
 
+Set `SOLID_SERVER_CRYPT_PROVIDER=local` as well to run either durable driver with encrypted
+bodies. The binary needs the `crypt` feature. The driver writes a random key-encryption key to a
+temporary directory of its own, outside the data directory, and gives every boot the same key.
+After the last suite it stops the server and checks the store at rest: `format.json` names the
+envelope format, every stored body is an envelope, and neither the key nor a probe body appears
+in the clear. Any other backend or provider is refused before boot. In CI this is the
+`lws touchstone durable encrypted` leg and the `crypt_provider` input of `lws-cth.yml`.
+
 Initial reports keep their usual location. Restart reports are separated into `post-term/` and
 `post-kill/`, with distinct server logs. The drivers remove their temporary stores on exit and
 only signal their own child process. Touchstone's generated key files and target configurations
