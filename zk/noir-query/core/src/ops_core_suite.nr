@@ -371,8 +371,8 @@ fn check_inactive_bounded<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
     assert(credential_index < 0xffffffff,"credential scope capacity");
     let quads=crate::suite_entry::open_credential_digest_quads(crate::ops_core_profile::normalize(credentials,0),credential_index+1);
     for n in 0..N {for p in 0..4 {quads[n][p].assert_padding();}}
-    crate::suite_entry::open_bounded_cell(proof.created,0).assert_padding();
-    crate::suite_entry::open_bounded_method(crate::ops_core_profile::optional_resource(proof.method)).assert_padding();
+    crate::suite_entry::assert_absent(proof.created);
+    crate::suite_entry::assert_absent(crate::ops_core_profile::optional_resource(proof.method));
     check_proof_padding(proof.salt,proof.salts,proof.config,proof.pk,proof.r,proof.s,proof.e,proof.e_k,
         proof.issuer_index,proof.issuer_siblings);
 }

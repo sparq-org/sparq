@@ -192,6 +192,12 @@ pub(crate) fn merge_mixed_rows<let N: u32, let S: u32, let K: u32>(
     rows
 }
 
+/// Require canonical absence without building the bound alternative.
+pub(crate) fn assert_absent<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>) {
+    assert(!raw.bound & (raw.kind == 0) & (raw.lexical_len == 0) & (raw.datatype_len == 0)
+        & (raw.language_len == 0), "non-zero padding");
+    assert_raw_padding(raw);
+}
 fn assert_raw_padding<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) {
     // Byte ranges make this sum nonnegative and smaller than the field modulus.
     let sum = crate::term_bytes::byte_sum(raw.lexical) + crate::term_bytes::byte_sum(raw.datatype)
