@@ -405,10 +405,9 @@ impl StorageConfig {
             use sparq_lws_core::store::EmbeddedSparqClient;
             if let Some(data) = data_dir {
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
-                let client =
-                    crate::lock_wait::open_with_retry(&data.join("index"), wait, |_| {
-                        EmbeddedSparqClient::open_data_dir(&data)
-                    })?;
+                let client = crate::lock_wait::open_with_retry(&data.join("index"), wait, |_| {
+                    EmbeddedSparqClient::open_data_dir(&data)
+                })?;
                 // A prior holder may have upgraded the marker while this boot waited.
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
                 Ok(client)
