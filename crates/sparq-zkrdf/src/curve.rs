@@ -9,6 +9,8 @@
 //! a test counts their instructions. All other functions run in variable time
 //! and take public values. Only `pairings` also takes the signature of a
 //! holder, and it branches on nothing but exceptional points there.
+// The guest backend has methods of its own with some of these names.
+#[cfg_attr(target_os = "zkvm", allow(unused_imports))]
 use group::{prime::PrimeCurveAffine, Curve, Group, GroupEncoding};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::LazyLock;

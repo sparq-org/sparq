@@ -7,6 +7,8 @@ use crate::bbs::random;
 use crate::curve::{self, text, Fixed, Point, Scalar};
 use crate::{Error, Result};
 use ff::PrimeField;
+// The guest backend has methods of its own with some of these names.
+#[cfg_attr(target_os = "zkvm", allow(unused_imports))]
 use group::Group;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;

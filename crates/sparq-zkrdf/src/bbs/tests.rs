@@ -1,5 +1,5 @@
 use super::*;
-use group::GroupEncoding;
+use group::Curve;
 
 // draft-irtf-cfrg-bbs-signatures-15, sections 8.2 and 8.4.4–8.4.5.
 // Only the test harness can supply deterministic ProofInit randomness.
@@ -80,10 +80,26 @@ fn the_guest_table_lists_the_generators_of_the_draft_interface() {
     use curve::guest::message_generator;
     const COUNT: usize = 64;
     for (i, expected) in generators(API, COUNT).iter().enumerate() {
-        let point = message_generator(i).unwrap();
-        assert_eq!(point.to_bytes().as_ref(), expected.bytes);
+        let point = bls12_381::G1Affine::from(message_generator(i).unwrap());
+        let expected = expected.point.to_affine();
+        assert_eq!(point.to_uncompressed(), expected.to_uncompressed());
     }
     assert!(message_generator(COUNT).is_none());
+}
+
+#[test]
+fn the_guest_sum_equals_the_pairing_input_of_the_native_check() {
+    let sk = SecretKey::generate();
+    for n in [0, 1, 7] {
+        let params = Parameters::new(API, sk.public_key(), b"header", n);
+        let mut messages: Vec<_> = (0..n).map(|_| random()).collect();
+        let sig = params.sign(&sk, &messages).unwrap();
+        assert_eq!(params.sum(&sig, &messages), sig.0 * sk.0);
+        messages.reverse();
+        let sig = Signature(sig.0, random());
+        let expected = params.b(&messages) - sig.0 * sig.1;
+        assert_eq!(params.sum(&sig, &messages), expected);
+    }
 }
 
 #[test]

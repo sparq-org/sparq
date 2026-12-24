@@ -312,18 +312,24 @@ impl Parameters {
 
     // Check a signature without other use of its messages.
     fn accepts(&self, sig: &Signature, messages: &[Scalar], pairings: &mut Pairings) -> Result<()> {
-        let mut add = |b| pairings.add(self.key, sig.0, b);
-        if !cfg!(target_os = "zkvm") {
-            let b = self.b(messages) - sig.0 * sig.1;
-            return add(b).ok_or(Error::InvalidSignature);
-        }
-        // Nobody can time single steps of a zkVM run, and its length depends
-        // on the private input in any case. Use one sum in variable time.
+        #[cfg(target_os = "zkvm")]
+        let b = self.sum(sig, messages);
+        #[cfg(not(target_os = "zkvm"))]
+        let b = self.b(messages) - sig.0 * sig.1;
+        let added = pairings.add(self.key, sig.0, b);
+        added.ok_or(Error::InvalidSignature)
+    }
+
+    // The point that pairs with the generator, as one sum in variable time.
+    // Nobody can time single steps of a zkVM run, and its length depends on
+    // the private input in any case.
+    #[cfg(any(test, target_os = "zkvm"))]
+    fn sum(&self, sig: &Signature, messages: &[Scalar]) -> Point {
         let points = self.h.iter().map(|h| h.point).chain([-sig.0]);
         let scalars = [self.domain].into_iter().chain(messages.iter().copied());
         let points: Vec<_> = points.collect();
         let scalars: Vec<_> = scalars.chain([sig.1]).collect();
-        add(*BASE + curve::sum(&points, &scalars)).ok_or(Error::InvalidSignature)
+        *BASE + curve::sum(&points, &scalars)
     }
 
     // Draft ProofChallengeCalculate input, before the presentation header.

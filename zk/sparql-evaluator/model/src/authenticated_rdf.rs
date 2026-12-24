@@ -985,7 +985,7 @@ fn authenticate_checked(
         hash.update(credential.document_hash);
         hash.update(credential.config_hash);
         let graph = if policy.mapping == Mapping::VerifiedIssuerGraphs {
-            let issuer = &lookup(&table, &credential.method)?.0.issuer;
+            let issuer = &lookup(table, &credential.method)?.0.issuer;
             let name = format!("urn:sparq:vcq:credential:{scope}");
             writeln!(
                 nquads,
