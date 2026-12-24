@@ -1,7 +1,5 @@
 // Solid Vector Search API: an optional extension of the Solid SPARQL query specification.
-// It adds vector index resources, an ingestion interface for embeddings computed outside the
-// server, and the meaning of the `vec:` patterns of sparql-vector-genai.typ over the
-// requester's authorized dataset. It defines no similarity vocabulary of its own.
+// It reuses the `vec:` vocabulary of sparql-vector-genai.typ and defines no second one.
 
 #import "_lib/spec.typ": spec-head, sotd, intro-section, references, dfn, note, cite, heading-anchor
 
@@ -33,41 +31,27 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  This document adds vector search to a Solid storage that offers a SPARQL query service. A
-  vector index is a resource of the storage, created, described and deleted with the Solid
-  Protocol. Embeddings are computed outside the server and written one source resource at a
-  time. Queries use the `vec:` patterns of the SPARQL Vector & GenAI Extension, evaluated only
-  over entries whose source resource the requester can read. Exact search is mandatory;
-  approximate search is optional, requested per query, and carries a recall disclosure. The
-  whole document is optional: a Solid SPARQL query server that implements none of it remains
-  conformant.
+  This document adds vector search to the SPARQL query service of a Solid storage. A vector index
+  is a resource of the storage. Embeddings are computed outside the server and written one source
+  resource at a time. Queries use the `vec:` patterns of the SPARQL Vector & GenAI Extension over
+  the entries whose source resource the requester can read. Search is exact unless the requester
+  asks for approximate results.
 ]
 
 #sotd()
 
-#intro-section("implementation-standing", "Implementation standing")[
-  #strong[Every requirement in this document is a proposal.] No sparq component claims a
-  conformance class defined here. @sec-status lists the existing building blocks and the gaps.
-]
-
 = Introduction <sec-intro>
 
-#cite("SOLID-SPARQL-QUERY") (the #emph[base specification]) lets a client query the RDF content
-of one Solid storage. It evaluates each query over the resources that the requester can read
-and hides the existence of all others. #cite("SPARQL-VEC-GENAI") (the #emph[vector
-extension]) lets a SPARQL query retrieve the RDF terms nearest to a given term or vector.
-
-This document combines them. It defines how an index and its contents are managed through HTTP
-(@sec-index, @sec-entries), what a `vec:` pattern means for a particular requester
-(@sec-query), and which observations must not reveal data that the requester cannot read
-(@sec-security).
+#cite("SOLID-SPARQL-QUERY") (the #emph[base specification]) lets a client query the RDF content of
+one Solid storage. It evaluates each query over the resources that the requester can read.
+#cite("SPARQL-VEC-GENAI") (the #emph[vector extension]) lets a SPARQL query retrieve the RDF terms
+nearest to a given term or vector. This document combines them.
 
 == Example storage <sec-example>
 
-The examples use the storage `https://alice.pod.example/`. Alice can read everything in it. Bob
-can read the three notes and the index descriptor `/indexes/notes`, but not `/private/journal`.
-Vectors have three components to keep the arithmetic visible. Similarity is the cosine with the
-vector of `</notes/garden#it>`.
+The examples use the storage `https://alice.pod.example/`. Alice can read everything in it. Bob can
+read the three notes and the index descriptor `/indexes/notes`, but not `/private/journal`.
+Similarity is the cosine with the vector of `</notes/garden#it>`.
 
 #table(
   columns: 4,
@@ -78,57 +62,49 @@ vector of `</notes/garden#it>`.
   [`/notes/shopping`], [`</notes/shopping#it>`], [`[0, 1, 0]`], [0],
 )
 
-The two terms nearest to the garden note are the journal and the recipes for Alice, and the
-recipes and the shopping list for Bob. Bob receives two results, as he would if the journal did
-not exist.
-
 = Conformance <sec-conformance>
 
-The key words #strong[MUST], #strong[MUST NOT], #strong[SHOULD], #strong[SHOULD NOT],
-#strong[MAY] and #strong[OPTIONAL] are to be interpreted as described in #cite("RFC2119") and
-#cite("RFC8174") when, and only when, they appear in all capitals.
+The key words #strong[MUST], #strong[MUST NOT], #strong[SHOULD], #strong[SHOULD NOT] and
+#strong[MAY] are to be interpreted as described in #cite("RFC2119") and #cite("RFC8174") when, and
+only when, they appear in all capitals. Examples, notes, @sec-intro, @sec-rationale, @sec-status and
+@sec-open are non-normative.
 
-This document defines three conformance classes. Each is #strong[OPTIONAL]. An implementation
-conforms to a class if it satisfies every requirement of the sections listed.
+An implementation conforms to a class below if it satisfies every requirement of the sections
+listed. All three classes are optional, and conformance to the base specification does not depend on
+them.
 
 #table(
   columns: 3,
   table.header[Class][What it is][Requirements],
   [#dfn[Vector query service]], [a query service, as defined by the base specification, that
-    evaluates `vec:` patterns], [@sec-conformance, @sec-query, @sec-approx, @sec-security],
+    evaluates `vec:` patterns],
+    [@sec-conformance, @sec-binding, @sec-query, @sec-approx, @sec-security],
   [#dfn[Index host]], [a Solid server that manages vector indexes and their entries],
-    [@sec-index, @sec-entries, @sec-security],
+    [@sec-descriptor, @sec-entries, @sec-security],
   [#dfn[Ingestion agent]], [an HTTP client that computes embeddings and writes them to an index
     host], [@sec-agent],
 )
 
-This document places no requirement on a server that claims none of these classes. Conformance
-to the base specification does not depend on this document.
-
-- A vector query service #strong[MUST] satisfy every requirement that the base specification
-  places on servers, and #strong[MUST] answer a query that contains no `vec:` pattern as if this
-  document were not implemented. #rid("SV-OPT-1")
-- A vector query service #strong[MUST] satisfy the requirements that the vector extension places
-  on a vec-extended processor. Where the vector extension refers to the vectors, candidates or
-  scores of a store, the definitions of @sec-query apply instead. #rid("SV-OPT-2")
-- A query service that does not conform to the vector query service class #strong[MUST NOT]
-  advertise the feature `solid-sparql:VectorSearch`. #rid("SV-OPT-3")
-
-Examples, notes, @sec-intro, @sec-rationale, @sec-status and @sec-open are non-normative.
+- A vector query service #strong[MUST] satisfy every requirement that the base specification places
+  on servers, and #strong[MUST] answer a query that contains no `vec:` pattern as if this document
+  were not implemented. #rid("SV-OPT-1")
+- A vector query service #strong[MUST] satisfy the requirements that the vector extension places on
+  a vec-extended processor. Where the vector extension refers to the vectors, candidates or scores
+  of a store, the definitions of @sec-query apply instead. #rid("SV-OPT-2")
 
 = Terms and namespaces <sec-terms>
 
 The terms #emph[storage], #emph[requester], #emph[RDF source], #emph[readable], #emph[resource
 graph], #emph[authorized dataset] and #emph[query service] are used as the base specification
-defines them. In particular, a resource is readable by a requester exactly when the storage's
-access control system, WAC #cite("WAC") or ACP #cite("ACP"), would authorize a `GET` on it.
+defines them. A resource is readable by a requester if the access control system of the storage, WAC
+#cite("WAC") or ACP #cite("ACP"), would authorize their `GET` on it.
 
 - A #dfn[vector index] is a set of index entries described by an #dfn[index descriptor], an RDF
-  source of the storage (@sec-index). The IRI of the descriptor names the index.
-- An #dfn[index entry] consists of a #dfn[source resource], an indexed term, and a vector. The
-  source resource is an RDF source of the same storage; the indexed term is an IRI or a literal
-  that occurs in its resource graph.
-- An #dfn[entry set] is all the entries of one index that have one source resource.
+  source of the storage (@sec-descriptor), whose IRI names the index.
+- An #dfn[index entry] consists of a #dfn[source resource], which is an RDF source of the same
+  storage; an #dfn[indexed term], which is an IRI or a literal that is the subject, predicate or
+  object of a triple in its resource graph; and a vector.
+- An #dfn[entry set] is all the entries of one index with the same source resource.
 - The #dfn[provenance record] of an index states which embedding function produced its vectors.
 - The #dfn[bound index] of a query service is the index it searches (@sec-binding).
 
@@ -138,8 +114,7 @@ access control system, WAC #cite("WAC") or ACP #cite("ACP"), would authorize a `
   [`solid-sparql:`], [`http://www.w3.org/ns/solid/sparql#`, the namespace of the base
     specification],
   [`vec:`], [`http://sparq.dev/vec#`, the query vocabulary of the vector extension],
-  [`spqvp:`], [`http://sparq.dev/spqv-prov#`, the terms with which `sparq-vectors` writes a
-    provenance record as RDF],
+  [`spqvp:`], [`http://sparq.dev/spqv-prov#`, provenance terms of the `sparq-vectors` crate],
   [`sd:`], [`http://www.w3.org/ns/sparql-service-description#`
     #cite("SPARQL11-SERVICE-DESCRIPTION")],
 )
@@ -150,11 +125,11 @@ This document proposes the following additions to the `solid-sparql:` namespace.
   columns: 3,
   table.header[Term][Kind][Meaning],
   [`VectorIndex`], [class], [index descriptors],
-  [`vectorEntries`], [link relation], [from an index descriptor to its entries resource],
+  [`vector-entries`], [link relation], [from an index descriptor to its entries resource],
   [`vectorIndex`], [property], [from a query service to its bound index],
   [`VectorSearch`], [`sd:Feature`], [the service is a vector query service],
-  [`ApproximateVectorSearch`], [`sd:Feature`], [the service accepts requests for approximate
-    search],
+  [`ApproximateVectorSearch`], [`sd:Feature`], [the service is a vector query service that
+    supports approximate search],
   [`recallReport`], [property], [from a query service to its recall report (@sec-approx)],
 )
 
@@ -162,12 +137,10 @@ This document proposes the following additions to the `solid-sparql:` namespace.
 
 == The index descriptor <sec-descriptor>
 
-An RDF source with IRI _D_ is an index descriptor if its resource graph contains the triple
-_D_ `rdf:type` `solid-sparql:VectorIndex`. Being an ordinary resource, it is created, read,
-replaced and deleted as the Solid Protocol #cite("SOLID-PROTOCOL") prescribes, and the access
-control system of the storage governs each operation.
-
-The resource graph of a descriptor carries the provenance record as triples with subject _D_:
+An RDF source with IRI _D_ is an index descriptor if its resource graph contains the triple _D_
+`rdf:type` `solid-sparql:VectorIndex`. Like any resource, it is created, read, replaced and deleted
+as the Solid Protocol #cite("SOLID-PROTOCOL") prescribes, under the access control of the storage.
+Its resource graph carries the provenance record as triples with subject _D_:
 
 #table(
   columns: 3,
@@ -185,16 +158,15 @@ The resource graph of a descriptor carries the provenance record as triples with
 - An index host #strong[MUST] reject, with status 422, a request that would leave an index
   descriptor without a provenance record of this form, and #strong[MUST] then leave the resource
   unchanged. #rid("SV-IDX-1")
-- An index host #strong[MUST] include in its responses to successful `GET` and `HEAD` requests
-  on an index descriptor a `Link` header #cite("RFC8288") with relation type
-  `http://www.w3.org/ns/solid/sparql#vectorEntries`. Its target is the #dfn[entries resource] of
+- An index host #strong[MUST] include in its responses to successful `GET` and `HEAD` requests on an
+  index descriptor a `Link` header #cite("RFC8288") with relation type
+  `http://www.w3.org/ns/solid/sparql#vector-entries`. Its target is the #dfn[entries resource] of
   the index, an IRI without query or fragment that is unique to the index. #rid("SV-IDX-2")
-- An index host #strong[MUST] remove all entry sets of an index when its descriptor is deleted,
-  when the descriptor ceases to be an index descriptor, and when its provenance record changes.
-  An index created later at the same IRI #strong[MUST] start empty. #rid("SV-IDX-3")
-
-The absence of the `Link` header tells a client that the server stored the document but does not
-host an index for it.
+- The IRI of an entries resource #strong[MUST] lie in a part of the storage where clients can never
+  create resources, and #strong[MUST NOT] appear in a container listing. #rid("SV-IDX-3")
+- When a descriptor is deleted or ceases to be an index descriptor, the index host #strong[MUST]
+  remove all entry sets of the index, and any binding of the index (@sec-binding) ends. When its
+  provenance record changes, the index host #strong[MUST] remove all entry sets. #rid("SV-IDX-4")
 
 Alice creates an index:
 
@@ -215,90 +187,76 @@ If-None-Match: *
   spqvp:dimension 3 .
 ```
 
-A later `GET` on the descriptor returns this header:
+A later `GET` on the descriptor confirms that the server hosts the index:
 
 ```http
-Link: </indexes/notes.vectors>; rel="http://www.w3.org/ns/solid/sparql#vectorEntries"
+Link: </.vectors/notes>; rel="http://www.w3.org/ns/solid/sparql#vector-entries"
 ```
 
 == Binding an index to a query service <sec-binding>
 
-A storage can hold several indexes, for example while its owner moves to another model. A
-`vec:` pattern has no argument that selects one.
-
-- A vector query service #strong[MUST] have at most one bound index at a time, and it
-  #strong[MUST] be an index of the storage that the service queries. #rid("SV-BND-1")
-- The bound index #strong[MUST] be chosen by an explicit action of the storage owner or the
-  server operator. A service #strong[MUST NOT] bind an index merely because a descriptor was
-  created. #rid("SV-BND-2")
-- A vector query service #strong[MUST] return a service description as the base specification
-  describes, and that description #strong[MUST] state `sd:feature solid-sparql:VectorSearch` for
-  every requester, whether or not an index is bound. #rid("SV-BND-3")
-- The description #strong[MUST] state `solid-sparql:vectorIndex` with the IRI of the bound index
-  if the requester can read its descriptor, and #strong[MUST NOT] indicate in any way that an
-  index is bound if the requester cannot. #rid("SV-BND-4")
-
-Bob's service description contains:
-
-```turtle
-<https://alice.pod.example/sparql> a sd:Service ;
-  sd:endpoint <https://alice.pod.example/sparql> ;
-  sd:feature solid-sparql:VectorSearch ;
-  solid-sparql:vectorIndex <https://alice.pod.example/indexes/notes> .
-```
+- A vector query service #strong[MUST] have at most one bound index at a time, which #strong[MUST]
+  be an index of the storage that it queries. #rid("SV-BND-1")
+- The bound index #strong[MUST] be chosen by an explicit action of the storage owner or the server
+  operator. Creating a descriptor, including one at the IRI of a deleted descriptor, is not such an
+  action. #rid("SV-BND-2")
+- The service description that the base specification requires #strong[MUST] state
+  `sd:feature solid-sparql:VectorSearch`, whether or not an index is bound. #rid("SV-BND-3")
+- The service description #strong[MUST] state `solid-sparql:vectorIndex` with the IRI of the bound
+  index if the requester can read its descriptor, and #strong[MUST] omit it otherwise.
+  #rid("SV-BND-4")
 
 = Index entries <sec-entries>
 
 == Addressing and authorization <sec-entry-access>
 
 The entry set of source resource _S_ is addressed by the IRI of the entries resource followed by
-`?source=` and _S_, encoded in UTF-8 with every octet outside the unreserved set of
-#cite("RFC3986") percent-encoded. The operations are:
+`?source=` and _S_, encoded in UTF-8 with every octet outside the unreserved set of #cite("RFC3986")
+percent-encoded. Every operation requires that the requester can read the descriptor.
 
 #table(
   columns: 3,
-  table.header[Method][Effect][Condition],
-  [`GET`], [returns the entry set], [the requester can read the descriptor and _S_],
-  [`PUT`], [creates or replaces the entry set], [the requester can read the descriptor and _S_,
-    and would be authorized to replace the descriptor with `PUT`],
-  [`DELETE`], [removes the entry set if it exists], [the requester can read the descriptor and
-    would be authorized to replace it with `PUT`],
+  table.header[Method][Effect][Further condition],
+  [`GET`], [returns the entry set], [the requester can read _S_],
+  [`PUT`], [creates or replaces the entry set], [the requester can read _S_ and would be
+    authorized to replace the descriptor with `PUT`],
+  [`DELETE`], [removes the entry set if it exists], [the requester would be authorized to replace
+    the descriptor with `PUT`],
 )
 
-- An index host #strong[MUST] authenticate these requests as it does any other request in the
-  storage, and #strong[MUST] refuse a request that does not meet its condition.
+- If the requester cannot read the descriptor, the index host #strong[MUST] answer a request on the
+  entries resource as it answers the same request for an unused IRI in that part of the storage.
   #rid("SV-ENT-1")
-- If a condition on the descriptor fails, the status #strong[MUST] be the one the same requester
-  receives for a `GET` on the descriptor if they cannot read it, and otherwise the one with which
-  the server refuses their `PUT` on it. #rid("SV-ENT-2")
-- For `GET` and `PUT`, the status #strong[MUST] be 404 if _S_ is unreadable by the requester,
-  does not exist, or is not an RDF source of the storage. For `GET` it #strong[MUST] also be 404
-  if no entry set for _S_ exists. Responses in these cases #strong[MUST] be indistinguishable
-  from one another. #rid("SV-ENT-3")
-- A `DELETE` that meets its condition #strong[MUST] receive status 204, whether or not an entry
-  set existed. #rid("SV-ENT-4")
-- An index host #strong[MUST] prevent shared caches from serving a response of the entries
-  resource to another requester. #rid("SV-ENT-5")
+- If the requester can read the descriptor but would not be authorized to replace it, the status of
+  a `PUT` or `DELETE` #strong[MUST] be the one with which the server refuses their `PUT` on the
+  descriptor. #rid("SV-ENT-2")
+- For `GET` and `PUT`, the status #strong[MUST] be 404 if _S_ is unreadable by the requester, does
+  not exist, or is not an RDF source of the storage. For `GET` it #strong[MUST] also be 404 if _S_
+  has no entry set. Responses in these cases #strong[MUST] be indistinguishable. #rid("SV-ENT-3")
+- #rref("SV-ENT-1") and #rref("SV-ENT-2") #strong[MUST] take precedence over the checks of
+  @sec-accept, and #rref("SV-ENT-3") over those with status 409 and 422. #rid("SV-ENT-4")
+- A `DELETE` that meets its conditions #strong[MUST] receive status 204, whether or not an entry set
+  existed. #rid("SV-ENT-5")
+- Responses of the entries resource #strong[MUST] carry the `Cache-Control` directive `private` or
+  `no-store`. #rid("SV-ENT-6")
 
-An entries resource is not an RDF source and therefore contributes no graph to the queried
-dataset.
+An entries resource contributes no graph to the queried dataset.
 
 == Representation <sec-representation>
 
-An entry set is represented as a JSON #cite("RFC8259") object of media type `application/json`
-with these members:
+An entry set is represented as a JSON #cite("RFC8259") object of media type `application/json` with
+these members:
 
-- `sourceETag`: a string holding the entity tag #cite("RFC9110") of the representation of the
-  source resource from which the vectors were computed, including its quotation marks and, if
-  present, its `W/` prefix.
-- `provenance`: an object that repeats the provenance record. Its member names are the local
-  names of the `spqvp:` properties, `dimension` is a number, and the other values are strings.
-- `entries`: a non-empty array of objects with the members `term` and `vector`. `term` encodes
-  an IRI or a literal as in the SPARQL 1.1 JSON results format #cite("SPARQL11-RESULTS-JSON").
-  `vector` is an array of numbers, each denoting the nearest IEEE 754 binary32 value.
+- `sourceETag`: a string holding the entity tag #cite("RFC9110") of the representation from which
+  the vectors were computed, with its quotation marks and any `W/` prefix.
+- `provenance`: an object that repeats the provenance record. Its member names are the local names
+  of the `spqvp:` properties, `dimension` is a number, and the other values are strings.
+- `entries`: a non-empty array of objects with the members `term` and `vector`. `term` encodes an
+  IRI or a literal as in the SPARQL 1.1 JSON results format #cite("SPARQL11-RESULTS-JSON"). `vector`
+  is an array of numbers, each denoting the nearest IEEE 754 binary32 value.
 
 ```http
-PUT /indexes/notes.vectors?source=https%3A%2F%2Falice.pod.example%2Fnotes%2Frecipes HTTP/1.1
+PUT /.vectors/notes?source=https%3A%2F%2Falice.pod.example%2Fnotes%2Frecipes HTTP/1.1
 Host: alice.pod.example
 Content-Type: application/json
 
@@ -319,13 +277,10 @@ Content-Type: application/json
 
 == Accepting an entry set <sec-accept>
 
-An index host #strong[MUST] accept a `PUT` that meets its condition and passes every check
-below, with status 201 if it created the entry set and 204 if it replaced one.
-#rid("SV-ENT-6") If a check fails, the host #strong[MUST] respond with the status shown and
-#strong[MUST] leave the stored entry set unchanged. #rid("SV-ENT-7") When several checks fail,
-any of their statuses is allowed. The refusals of #rref("SV-ENT-2") take precedence over every
-check, and the 404 of #rref("SV-ENT-3") over 409 and 422, so that a malformed request reveals no
-more than a well-formed one.
+An index host #strong[MUST] accept a `PUT` that meets its conditions and passes every check below,
+with status 201 if it created the entry set and 204 if it replaced one. #rid("SV-ENT-7") If a check
+fails, the host #strong[MUST] respond with the status shown and #strong[MUST] leave the stored entry
+set unchanged. If several fail, it uses the status of any of them. #rid("SV-ENT-8")
 
 #table(
   columns: 2,
@@ -334,118 +289,108 @@ more than a well-formed one.
     is not a JSON object of the form in @sec-representation],
   [413], [the body exceeds a size limit that the host documents],
   [415], [the media type is not `application/json`],
-  [409], [`sourceETag` is not a current entity tag of the source resource, using the weak
-    comparison of #cite("RFC9110")],
+  [409], [`sourceETag` is not a current entity tag of _S_ under the weak comparison of
+    #cite("RFC9110")],
   [422], [`provenance` differs from the provenance record in any member],
-  [422], [a term is a blank node or triple term, does not occur in the resource graph of the
-    source resource, or appears in two entries],
+  [422], [a term is not an indexed term as defined in @sec-terms, or appears in two entries],
   [422], [a vector has a number of components other than the declared dimension, has a component
     that is not finite in binary32, or has an L2 norm that differs from 1 by more than 0.001],
 )
 
 == Currency and atomicity <sec-currency>
 
-- An index host #strong[MUST] send an `ETag` header with every representation of an RDF source
-  of the storage, and the entity tag #strong[MUST] change whenever the resource graph changes.
-  #rid("SV-ENT-8")
+- An index host #strong[MUST] send an `ETag` header with every representation of an RDF source of
+  the storage, and the entity tag #strong[MUST] change whenever the resource graph changes.
+  #rid("SV-ENT-9")
 - When a source resource is deleted or its resource graph changes, the index host #strong[MUST]
   remove its entry sets from every index. A request that starts after the change completes
-  #strong[MUST NOT] observe them. #rid("SV-ENT-9")
-- A `PUT` #strong[MUST] take effect atomically. A concurrent query observes the previous entry
-  set or the new one, and an entry set #strong[MUST NOT] become observable for a state of the
-  source resource other than the one its `sourceETag` names. #rid("SV-ENT-10")
-- An index host #strong[SHOULD] erase the stored vectors of a removed entry set, including
-  copies in derived search structures, within a period that it documents. #rid("SV-ENT-11")
+  #strong[MUST NOT] observe them. #rid("SV-ENT-10")
+- A `PUT` #strong[MUST] take effect atomically. A concurrent query observes the previous entry set
+  or the new one, and an entry set #strong[MUST NOT] become observable for a state of the source
+  resource other than the one its `sourceETag` names. #rid("SV-ENT-11")
+- An index host #strong[SHOULD] erase the stored vectors of a removed entry set, including copies in
+  derived search structures, within a period that it documents. #rid("SV-ENT-12")
 
-If Alice edits her recipes, that note disappears from search results until its new text has been
-embedded and written.
+An edited resource is therefore not found by vector search until it is embedded again.
 
 = Ingestion agents <sec-agent>
 
-The embedding model runs outside the index host and the query service. Any component that
-computes embeddings of storage content is an ingestion agent, wherever it runs.
+- For each text that it embeds, an ingestion agent #strong[MUST] obtain exactly one finite vector of
+  the declared dimension and write it for the term whose text produced it. If the output of the
+  provider does not allow this, the agent #strong[MUST NOT] write the entry set. #rid("SV-AGT-1")
+- It #strong[MUST] compute the vectors of an entry set only from the resource graph of the source
+  resource, using the model and rendering rule that the provenance record names. #rid("SV-AGT-2")
+- It #strong[MUST] send as `sourceETag` the entity tag from the response whose content it embedded;
+  after a 409 response it therefore reads and embeds the source resource again. #rid("SV-AGT-3")
+- It #strong[MUST NOT] send storage content to an embedding provider unless its configuration names
+  that provider, and its default configuration #strong[MUST NOT] name a remote one. #rid("SV-AGT-4")
 
-- An ingestion agent #strong[MUST] satisfy the requirements that the vector extension places on
-  an embedding client. #rid("SV-AGT-1")
-- It #strong[MUST] compute the vectors of an entry set only from the resource graph of the
-  source resource, using the model and rendering rule that the provenance record names. Content
-  of other resources #strong[MUST NOT] influence them. #rid("SV-AGT-2")
-- It #strong[MUST] send as `sourceETag` the entity tag from the response whose content it
-  embedded. #rid("SV-AGT-3")
-- It #strong[MUST NOT] send storage content to an embedding provider unless its configuration
-  names that provider, and its default configuration #strong[MUST NOT] name a remote one.
-  #rid("SV-AGT-4")
-- After a 409 response it #strong[MUST NOT] send the same vectors again with a newer entity tag;
-  it reads and embeds the source resource again. #rid("SV-AGT-5")
-
-#rref("SV-AGT-2") protects readers. A vector that also encoded the journal would disclose
-something about the journal to everyone who can read the recipes.
+If the vector of the recipes also encoded the journal, it would disclose something about the journal
+to Bob.
 
 = Querying <sec-query>
 
 == Which entries a query can use <sec-eligible>
 
-The #dfn[effective index] of a request is the bound index if the requester can read its
-descriptor. Otherwise the request has no effective index.
+The #dfn[effective index] of a request is the bound index. There is none if the requester cannot
+read its descriptor.
 
-The #dfn[eligible entries] of a query are the entries of the effective index whose source
-resource is readable by the requester and contributes its resource graph to the query's dataset,
-either as a named graph or as part of the default graph.
+The #dfn[eligible entries] of a query are the entries of the effective index whose source resource
+is readable by the requester and contributes its resource graph to the query's dataset, either as a
+named graph or as part of the default graph.
 
 - If a request has no effective index, every well-formed `vec:` pattern #strong[MUST] yield zero
-  solutions. #rid("SV-QRY-1")
-- A `vec:` pattern #strong[MUST] be evaluated using eligible entries only.
-  #rid("SV-QRY-2")
-
-The vector extension requires an error when the dimension of a query vector differs from that of
-the index (#vg("VG-ERR-5")). This error arises only if the request has an effective index, whose
-dimension the requester can read in its descriptor. Errors in the form of a pattern depend on
-the query text alone and arise for every requester.
+  solutions. The dimension error of #vg("VG-ERR-5") #strong[MUST NOT] be raised, because it would
+  reveal the index. #rid("SV-QRY-1")
 
 == Candidates and scores <sec-candidates>
 
 For a `vec:` pattern evaluated against an active graph:
 
-+ The #dfn[active entries] are the eligible entries whose source resource contributes its
-  resource graph to the active graph.
-+ The #dfn[candidate terms] are the indexed terms of the active entries, without the seed term
-  if the query argument is an IRI. If other triple patterns constrain the neighbour variable,
-  only terms in the candidate mask of #vg("VG-FILT-1"), derived over the active graph, are
-  candidates.
-+ The #dfn[score] of a candidate term is the greatest cosine similarity between the query vector
-  and the vectors of its active entries.
++ The #dfn[active entries] are the eligible entries whose source resource contributes its resource
+  graph to the active graph.
++ The #dfn[candidate terms] are the indexed terms of the active entries, without the seed term if
+  the query argument is an IRI. If other triple patterns constrain the neighbour variable, only
+  terms in the candidate mask of #vg("VG-FILT-1"), derived over the active graph, are candidates.
++ The #dfn[score] of a candidate term is the greatest cosine similarity between the query vector and
+  the vectors of its active entries, so that _k_ counts distinct terms.
 
-- A `vec:` pattern #strong[MUST] return the `min(k, n)` candidate terms with the greatest
-  scores, each once, where _n_ is the number of candidate terms. Ties at the boundary are broken
-  as #vg("VG-TIE-1") requires. #rid("SV-QRY-3")
-- The computed similarity of two vectors #strong[MUST] be within 0.001 of their cosine
-  similarity and #strong[MUST] depend on those two vectors only. The comparisons of
-  #rref("SV-QRY-3") and the `?score` binding use the same computed values. #rid("SV-QRY-4")
-- A service #strong[MAY] limit _k_, the number of `vec:` patterns, or the work done per query.
-  If a limit is exceeded, the service #strong[MUST] return an error and #strong[MUST NOT] return
-  a shortened result. #rid("SV-QRY-5")
+- A `vec:` pattern #strong[MUST] return the `min(k, n)` candidate terms with the greatest scores,
+  each once, where _n_ is the number of candidate terms. This is the true top-_k_ of
+  #vg("VG-MODE-1"), with ties at the boundary broken as #vg("VG-TIE-1") requires. #rid("SV-QRY-2")
+- The similarity of two vectors #strong[MUST] be computed from their binary32 components, as written
+  to the index or given in the query, with at least binary32 arithmetic and without quantization or
+  dimension reduction. Its value #strong[MUST] depend on those two vectors only. The same values
+  #strong[MUST] decide the ranking and be bound to `?score`. #rid("SV-QRY-3")
+- A service #strong[MAY] limit _k_, the number of `vec:` patterns, or the work done per query. If a
+  limit is exceeded, it #strong[MUST] return an error, not a shortened result. #rid("SV-QRY-4")
 
-The all-zero query vector and `k = 0` yield zero solutions, as the vector extension specifies.
+#note[
+  Rounding differs between implementations. A test can accept a `?score` within 0.001 of the cosine
+  similarity if its vectors have scores that are identical or further apart than that.
+]
 
 == The seed vector <sec-seed>
 
-- If the query argument is an IRI, the query vector #strong[MUST] be the vector of an eligible
-  entry with that indexed term. The entry need not be active. If the query has no such entry, the
-  pattern #strong[MUST] yield zero solutions. #rid("SV-QRY-6")
+- If the query argument is an IRI, the query vector #strong[MUST] be the vector of an eligible entry
+  with that indexed term, active or not. Without such an entry, the pattern #strong[MUST] yield zero
+  solutions. #rid("SV-QRY-5")
 - If several eligible entries have that term, the service #strong[MUST] use the one whose source
   resource IRI equals the seed IRI without its fragment, if there is one, and otherwise the one
-  whose source resource IRI comes first in Unicode codepoint order. #rid("SV-QRY-7")
+  whose source resource IRI comes first in Unicode codepoint order. #rid("SV-QRY-6")
 
-== Examples <sec-query-examples>
+== Example <sec-query-example>
 
-The default graph of the base specification is empty unless the query describes one, so a
-`vec:` pattern outside `GRAPH` needs a `FROM` clause. This query searches everything that the
-requester can read:
+The default graph of the base specification is empty unless the query describes one, so a `vec:`
+pattern outside `GRAPH` needs `FROM` clauses:
 
 ```sparql
 PREFIX vec: <http://sparq.dev/vec#>
 SELECT ?note ?score
-FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>
+FROM <https://alice.pod.example/notes/garden>
+FROM <https://alice.pod.example/notes/recipes>
+FROM <https://alice.pod.example/notes/shopping>
+FROM <https://alice.pod.example/private/journal>
 WHERE {
   ( ?note ?score ) vec:search ( <https://alice.pod.example/notes/garden#it> 2 )
 }
@@ -460,224 +405,106 @@ ORDER BY DESC(?score)
   [a requester who cannot read `/indexes/notes`], [none],
 )
 
-Inside `GRAPH ?g`, the active graph is one resource graph at a time. The next query returns up
-to two terms #emph[per resource] and binds `?g` to the source resource of each:
+ Where the service states `solid-sparql:UnionDefaultGraphOptIn`, the clause
+ `FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` instead searches everything that the
+ requester can read. Inside `GRAPH ?g`, the pattern returns up to _k_ terms for each resource graph.
 
-```sparql
-PREFIX vec: <http://sparq.dev/vec#>
-SELECT ?g ?note ?score WHERE {
-  GRAPH ?g {
-    ( ?note ?score ) vec:search ( <https://alice.pod.example/notes/garden#it> 2 )
-  }
-}
-```
-
-To search by text, a client embeds the text with the model that the descriptor names and passes
-the vector as a literal, for example `( "0.8,0.6,0" 2 )`.
-
-#note[
-  A query service that does not implement this document treats a `vec:` pattern as ordinary
-  triple patterns, which normally match nothing. The query succeeds without solutions. A client
-  avoids mistaking this for an empty search by first checking the service description for
-  `solid-sparql:VectorSearch`.
-]
+To search by text, a client embeds the text with the model that the descriptor names and passes the
+vector as a literal, for example `( "0.8,0.6,0" 2 )`.
 
 = Approximate search <sec-approx>
 
-Support for approximate search is #strong[OPTIONAL]. A requester asks for it by adding the
-parameter `vector-search=approximate` to a SPARQL Protocol #cite("SPARQL11-PROTOCOL") query
-request, in the place where that request would carry `default-graph-uri`.
+A vector query service #strong[MAY] support approximate search. A requester asks for it by adding
+the parameter `vector-search=approximate` to a SPARQL Protocol #cite("SPARQL11-PROTOCOL") query
+request, in the place where that request would carry `default-graph-uri`. A service without support
+evaluates exactly.
 
-- Without this parameter, a vector query service #strong[MUST] evaluate every `vec:` pattern
-  exactly, as #rref("SV-QRY-3") requires. If a request whose query contains a `vec:` pattern
-  repeats the parameter or gives it another value, the service #strong[MUST] respond with
-  status 400. #rid("SV-APX-1")
-- With the parameter, a service that supports approximate search #strong[MAY]
-  return fewer candidate terms than #rref("SV-QRY-3") requires, or omit a term in favour of one
-  with a lower score. Every other requirement still applies: returned terms are candidate terms,
-  and their scores satisfy #rref("SV-QRY-4"). #rid("SV-APX-2")
+- If a request whose query contains a `vec:` pattern repeats the parameter or gives it another
+  value, a vector query service #strong[MUST] respond with status 400. #rid("SV-APX-1")
+- With the parameter, a service that supports approximate search #strong[MAY] return fewer candidate
+  terms than #rref("SV-QRY-2") requires, or omit a term in favour of one with a lower score. The
+  scores that it returns still satisfy #rref("SV-QRY-3"). #rid("SV-APX-2")
 - A service that supports approximate search #strong[MUST] state
-  `sd:feature solid-sparql:ApproximateVectorSearch` in its service description and give a
-  `solid-sparql:recallReport`. Any other vector query service #strong[MUST NOT] state the
-  feature, and #strong[MUST] evaluate exactly if it receives the parameter. #rid("SV-APX-3")
-- The value of `solid-sparql:recallReport` #strong[MUST] be the IRI of a publicly readable
-  document. The document #strong[MUST] state that results can omit true neighbours. For each
-  measurement it #strong[MUST] give the dataset, the dimension, _k_, the settings of the search
-  structure, and the recall. It #strong[MUST NOT] be based on storage content that is not
-  publicly readable. #rid("SV-APX-4")
+  `sd:feature solid-sparql:ApproximateVectorSearch` and a `solid-sparql:recallReport` in its service
+  description. #rid("SV-APX-3")
+- The value of `solid-sparql:recallReport` #strong[MUST] be the IRI of a publicly readable document.
+  The report #strong[MUST] state that results can omit true neighbours, #strong[MUST] give the
+  recall (the fraction of the exact result that the approximate result contains) with the dataset,
+  dimension, _k_ and search settings of each measurement, and #strong[MUST NOT] be based on storage
+  content that is not publicly readable. #rid("SV-APX-4")
 
-#dfn[Recall] is the fraction of the terms in the exact result that the approximate result also
-contains.
-
-Approximation does not weaken #rref("SV-SEC-1"). A proximity graph built over all entries of an
-index does not satisfy it when some entries are unreadable to the requester: the unreadable
-vectors shaped the graph, so they influence which readable terms the search finds, even if they
-are never returned. A conforming service can search one structure per source resource, or one per
-group of resources with the same readers, and merge the results.
+Approximation does not weaken #rref("SV-SEC-1"). A proximity graph or a quantizer codebook built
+over all entries lets unreadable vectors influence which readable terms the search finds. A
+conforming service can keep one structure for each group of resources with the same readers and
+merge the results.
 
 = Security and privacy considerations <sec-security>
 
 == Results depend only on readable data
 
-- Suppose two states of a storage differ only in resources that a requester cannot read, in
-  entries whose source resource or descriptor the requester cannot read, and in whether an index
-  with such a descriptor is bound. The responses to the same query, to the same request for the
-  service description, and to the same request on an entries resource whose descriptor the
-  requester can read #strong[MUST] then be the same in both states. Header fields that vary
-  independently of storage content, such as `Date`, are exempt. A randomized approximate search
-  #strong[MUST] have the same distribution of responses in both states. #rid("SV-SEC-1")
-- The time taken to answer #strong[SHOULD NOT] depend on descriptors or entries that the
-  requester cannot use. #rid("SV-SEC-2")
+- For given permissions of the requester, responses to queries and to requests for the service
+  description or an entries resource #strong[MUST NOT] depend on resources that the requester cannot
+  read, on entries whose source resource or descriptor they cannot read, or on whether an index with
+  such a descriptor exists or is bound. #rid("SV-SEC-1")
+- The time taken to answer #strong[SHOULD NOT] depend on them either. #rid("SV-SEC-2")
 
-These requirements cover the following channels.
+Three implementation choices need care:
 
-/ Result size: A service that ranks all entries and then drops unreadable ones returns fewer
-  than _k_ results when an unreadable entry ranks high. By choosing query vectors, a requester
-  could map the unreadable entries. #rref("SV-QRY-3") fixes the size as a function of readable
-  data.
-/ Scores: A score is a function of two vectors. Both must come from the query or from eligible
-  entries, so an unreadable seed gives no solutions (#rref("SV-QRY-6")). Aggregates over scores
-  inherit this property.
-/ Existence of an index: A requester who cannot read the descriptor gets the same answers whether
-  or not an index is bound (#rref("SV-QRY-1"), #rref("SV-BND-4")). To let another person search,
-  the owner grants read access to the descriptor as well as to the notes. The descriptor names a
-  model and lists no resources.
-/ Caches: A candidate mask cached under the query pattern alone would carry one requester's data
-  to another. A cache key has to include the authorized dataset.
-/ Timing: Scanning the whole index and skipping ineligible entries makes the response time grow
-  with content that the requester cannot read. Storing entries by source resource and visiting
-  only eligible sources avoids the largest part of this effect. Shared caches and storage latency
-  remain.
+/ Late filtering: Ranking all entries and then dropping unreadable ones violates #rref("SV-SEC-1"),
+  because the result is shorter when an unreadable entry ranks high.
+/ Caches: The key of a cached candidate mask has to include the authorized dataset. Otherwise one
+  requester's data reaches another.
+/ Timing: Skipping ineligible entries in a scan of the whole index makes the response time grow with
+  unreadable content. Storing entries by source resource and visiting only eligible sources avoids
+  most of this.
 
 == Vectors are personal data
 
 Text can be partly reconstructed from its embedding #cite("EMB-INVERSION"), and embeddings reveal
 attributes of the text they encode #cite("EMB-LEAKAGE"). A vector therefore needs the same
-protection as its source resource, including in backups and logs. A literal query vector reveals
-what the requester was looking for, so query logs that contain one need the confidentiality that
-the base specification asks for query logs.
-
-An ingestion agent that uses a remote embedding provider discloses to it the text of every
-resource that it embeds. #rref("SV-AGT-4") makes this a deliberate choice, but does not limit
-what the provider does with the text.
+protection as its source resource, including in backups. A literal query vector reveals what the
+requester was looking for, so query logs need protection too. Nothing here limits what a remote
+embedding provider does with the text that it receives.
 
 == Trust in the index
 
-An agent that can write to an index can store any vector for a term in a resource that it can
-read, and so promote or hide that term in the results of other readers. The index host cannot
-detect this. Rank and score are therefore not evidence about the content of a resource, and
-write access to a descriptor should be granted as carefully as write access to the resources it
-covers. A forged vector does not give anyone access to a resource that they cannot read.
-
-This document protects against requesters. It gives no protection against the server, which holds
-all vectors in the clear.
+An agent that can write to an index can store any vector for a term in a resource that it can read,
+and so promote or hide that term for other readers. The index host cannot detect this, so rank and
+score are not evidence about the content of a resource. This document gives no protection against
+the server, which holds all vectors in the clear.
 
 = Rationale <sec-rationale>
 
-#emph[This section is non-normative.]
+Entries belong to one source resource because Solid controls access per resource. The same IRI can
+occur in a public and a private resource, so a single vector for it would have no correct access
+rule.
 
-- #strong[Entries belong to one source resource] because access control in Solid does. The same
-  IRI can occur in a public and a private resource. If the index held one vector per IRI, there
-  would be no correct answer to the question of who may use it.
-- #strong[An entry set is discarded when its source changes.] Checking only that the indexed term
-  still occurs would keep a vector computed from text that the owner has since deleted. The cost
-  is that an edited resource is not searchable until it is embedded again.
-- #strong[Using an index requires read access to its descriptor.] The alternative, answering from
-  readable entries whatever the access to the descriptor, reveals the existence and dimension of
-  an index that the requester may not read. It would also have to replace the dimension error of
-  the vector extension with an empty result for everyone.
-- #strong[A term is returned once per pattern], with its best score, so that _k_ counts distinct
-  neighbours and the tie-break of the vector extension, which is defined on terms, still applies.
-- #strong[Exact search is the baseline] because it needs no structure that relates entries to one
-  another, and so satisfies #rref("SV-SEC-1") for any combination of readers.
+= Implementation status <sec-status>
 
-= Implementation status in sparq <sec-status>
-
-#emph[This section is non-normative.] The repository contains the parts on both sides of this
-design. No code connects them, and no vector feature is exposed by the Solid server.
-
-#table(
-  columns: 3,
-  table.header[Requirements][Available today][Missing],
-  [`SV-OPT`, `SV-BND`], [`sparq-solid` evaluates a query over the readable graphs of a session
-    and passes the query-semantics suite of the base specification. `sparq-lws-core` serves
-    `/sparql` under WAC], [service description terms; binding],
-  [`SV-IDX`, `SV-ENT`], [`sparq-vectors` rejects vectors with a wrong dimension, a non-finite
-    component or zero length. With the feature `spqv-provenance` it stores a provenance record,
-    which it can write as RDF with the `spqvp:` terms], [the HTTP interface; source resources; norm check;
-    removal when a source changes. A `.spqv` store holds one vector per term for a whole graph],
-  [`SV-AGT`], [the `Embedder` trait, text rendering, and a default build without network
-    access], [an agent that reads resources over HTTP; embedding is per graph, not per resource],
-  [`SV-QRY`], [with the features `vec-predicate` and `filtered-ann`, the `vec:` patterns, exact
-    search with the required tie-break, and search within a set of candidate terms],
-    [eligible entries; the best of several vectors per term; the seed rule. The query rewrite
-    runs one search per pattern over the whole store and ignores `GRAPH`],
-  [`SV-APX`], [an on-disk Vamana index and, with the feature `approx-ann`, an HNSW index],
-    [the request parameter and the report. Both indexes span a whole store, so they satisfy
-    #rref("SV-SEC-1") only if every requester can read every entry],
-  [`SV-SEC`], [exact search over a candidate set gives the same result whatever lies outside the
-    set], [an end-to-end comparison test; caching of masks per authorized dataset],
-)
-
-= Conformance tests <sec-tests>
-
-No test suite accompanies this draft. A suite needs at least the tests below, which use the
-storage of @sec-example. "Compare" means that two runs give responses that satisfy
-#rref("SV-SEC-1").
+Every requirement in this document is a proposal. In sparq, `sparq-solid` and `sparq-lws-core`
+provide access-controlled queries, and `sparq-vectors` provides vector storage, the provenance
+record and the `vec:` patterns. The parts are not connected:
 
 #table(
   columns: 2,
-  table.header[Test][Covers],
-  [Run the test suite of the base specification with and without a bound index],
-    [`SV-OPT-1`, `SV-OPT-3`],
-  [Create a descriptor; repeat with each property missing, duplicated or invalid; check the
-    `Link` header], [`SV-IDX-1`, `SV-IDX-2`],
-  [Change `spqvp:modelVersion`; delete and recreate the descriptor; confirm that no entry set
-    remains], [`SV-IDX-3`],
-  [Create a second descriptor and confirm that the binding is unchanged. Compare Bob's service
-    description with and without a bound index he cannot read], [`SV-BND-1` to `SV-BND-4`],
-  [As an index writer without access to `/private/journal`, `GET` and `PUT` its entry set and
-    that of a missing resource; compare. `DELETE` both; compare], [`SV-ENT-1` to `SV-ENT-5`],
-  [Violate each check of @sec-accept in turn; confirm the status and that the previous entry set
-    is still served], [`SV-ENT-6`, `SV-ENT-7`],
-  [Edit `/notes/recipes`; confirm that its term is no longer returned and that the old
-    `sourceETag` gives 409. Edit it while an entry set is being written],
-    [`SV-ENT-8` to `SV-ENT-10`],
-  [Run an agent against a recording provider: with the default configuration; after a change to
-    an unrelated resource; and through a 409 response], [`SV-AGT-1` to `SV-AGT-5`],
-  [Run the queries of @sec-query-examples as Alice, as Bob, and as a requester who cannot read
-    the descriptor], [`SV-OPT-2`, `SV-QRY-1` to `SV-QRY-4`],
-  [As Bob, compare the queries with and without `/private/journal`, with that resource as the
-    seed, and with `FROM </notes/recipes>`, which excludes the seed's source],
-    [`SV-QRY-2`, `SV-QRY-6`, `SV-SEC-1`],
-  [Write entries for one term from two sources with different vectors; use it as neighbour and as
-    seed], [`SV-QRY-3`, `SV-QRY-7`],
-  [Constrain the neighbour with a triple pattern that the best-ranked term does not match; expect
-    `min(k, n)` solutions], [`SV-QRY-3`],
-  [Exceed each documented limit; expect an error], [`SV-QRY-5`],
-  [Send `vector-search=approximate` to a service with and without support; check the description
-    and the report; compare with and without unreadable entries], [`SV-APX-1` to `SV-APX-4`],
+  table.header[Requirements][Missing],
+  [`SV-OPT`, `SV-BND`], [the binding and its service description terms],
+  [`SV-IDX`, `SV-ENT`], [the HTTP interface, entry sets per source resource, and their removal
+    when the source changes],
+  [`SV-AGT`], [an agent that reads and embeds resources over HTTP],
+  [`SV-QRY`], [selection of eligible and active entries, several vectors per term, and the seed
+    rule],
+  [`SV-APX`], [the request parameter, the recall report, and search structures that satisfy
+    #rref("SV-SEC-1")],
+  [`SV-SEC`], [a test that compares responses with and without unreadable data],
 )
-
-`SV-ENT-11` and `SV-SEC-2` need inspection or statistical measurement rather than a pass or fail
-exchange.
 
 = Open questions <sec-open>
 
-#emph[This section is non-normative.]
-
-+ #strong[Namespaces.] The `solid-sparql:` additions need the agreement of the editors of the
-  base specification. The `vec:` and `spqvp:` namespaces belong to the sparq project and do not
-  resolve today. The vector extension has yet to name its RDF terms for the provenance record; if
-  it chooses others, they replace `spqvp:` here.
++ #strong[Namespaces.] The `solid-sparql:` additions need the agreement of the editors of the base
+  specification. The `vec:` and `spqvp:` namespaces do not resolve today.
 + #strong[Binding through the API.] A client can create and fill an index but cannot bind it. An
-  interface for this needs a rule for who may change what every reader's queries search.
-+ #strong[Choosing among indexes.] Selecting an index per query needs an argument in the `vec:`
-  vocabulary, which the vector extension defines.
-+ #strong[Shared approximate structures.] Whether one structure can serve readers with different
-  access, satisfy #rref("SV-SEC-1"), and stay smaller than separate structures is unresolved.
-+ #strong[Compact encoding.] JSON arrays suit one resource at a time. Large resources would
-  benefit from a binary representation, chosen together with the vector extension.
+  interface needs a rule for who may change what every reader's queries search.
 
 = References
 
@@ -692,8 +519,8 @@ exchange.
     https://solidproject.org/TR/2024/protocol-20240512.]),
   ("WAC", [Capadisli, S. (ed.) #emph[Web Access Control], Version 1.0.0. Draft Community Group
     Report, 12 May 2024. https://solidproject.org/TR/2024/wac-20240512.]),
-  ("ACP", [W3C Solid Community Group. #emph[Access Control Policy (ACP)], Version 0.9.0. 18
-    May 2022. https://solidproject.org/TR/2022/acp-20220518.]),
+  ("ACP", [Bosquet, M. (ed.) #emph[Access Control Policy (ACP)], Version 0.9.0. Editor's Draft,
+    18 May 2022. https://solidproject.org/TR/2022/acp-20220518.]),
   ("SPARQL11-PROTOCOL", [Feigenbaum, L.; Williams, G. T.; Clark, K. G.; Torres, E. (eds.)
     #emph[SPARQL 1.1 Protocol]. W3C Recommendation, 21 March 2013.
     https://www.w3.org/TR/2013/REC-sparql11-protocol-20130321/.]),
