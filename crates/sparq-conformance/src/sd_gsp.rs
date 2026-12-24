@@ -25,8 +25,7 @@
 //!
 //! The **no-over-advertising** invariant is checked positively (every advertised format is one
 //! the server actually serves — the lane cross-checks each by issuing the corresponding real
-//! request) AND negatively (a format the server does NOT serve — JSON-LD, whose `sparq-server/jsonld`
-//! feature is NOT on in this lane — must NOT appear in the SD).
+//! request) AND negatively (SPARQL 1.2, which is only partly implemented, must NOT appear).
 //!
 //! ## (B) Graph Store HTTP Protocol (GSP, §§4–6)
 //!
@@ -276,15 +275,24 @@ fn service_description_assertions(report: &mut SuiteReport, addr: SocketAddr) {
         &[&iri_obj("BasicFederatedQuery", SD)],
     );
 
-    // --- NO OVER-ADVERTISING (the load-bearing honesty invariant) ---
-    // The server does NOT serve JSON-LD in this build (no `sparq-server/jsonld`), so its W3C
-    // format IRI must NOT appear in the SD. (The SD's result-format list is a fixed const that
-    // never names JSON-LD, so this is a stable honesty check the lane pins.)
-    assert_absent(
+    // JSON-LD is a default feature of the server, so this build serves and parses it.
+    assert_contains(
         report,
-        "SD does NOT over-advertise JSON-LD (sparq-server/jsonld is not on in this build)",
+        "SD advertises JSON-LD (sparq-server/jsonld is on by default)",
         body,
-        "JSON-LD",
+        &[&fmt_obj("JSON-LD")],
+    );
+    assert_status_ct(
+        report,
+        "advertised sd:resultFormat JSON-LD is genuinely served (CONSTRUCT Accept → that media type)",
+        addr,
+        &HttpRequest::new(
+            "GET",
+            &format!("/sparql?query={}", url_encode("CONSTRUCT WHERE { ?s ?p ?o }")),
+        )
+        .header("Accept", "application/ld+json"),
+        200,
+        "application/ld+json",
     );
 
     // CROSS-CHECK: each advertised result format is one the server ACTUALLY emits. We issue the

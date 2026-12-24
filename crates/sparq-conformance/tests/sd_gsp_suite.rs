@@ -11,11 +11,11 @@
 //! endpoint is live — over RAW HTTP:
 //!
 //! * **(A) SERVICE DESCRIPTION** — the `sd:Service` document advertises exactly the result/input
-//!   formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML), query/update languages
+//!   formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML/JSON-LD), query/update languages
 //!   (`sd:SPARQL11Query`/`Update` + the version-agnostic `sd:SPARQLQuery`/`Update`), SPARQL versions
 //!   (`sd:supportedVersion` 1.0/1.1/1.2) and `sd:BasicFederatedQuery` that the server GENUINELY
 //!   implements — checked positively (each advertised result format is cross-checked against a real
-//!   SELECT request) AND negatively (JSON-LD, which this build does NOT serve, must NOT appear).
+//!   SELECT or CONSTRUCT request) AND negatively (SPARQL 1.2 must NOT appear).
 //! * **(B) GRAPH STORE PROTOCOL** — a GET/PUT/POST/DELETE round-trip on a named graph (indirect
 //!   `?graph=<iri>` + direct `/graphs/<path>`) and the default graph (`?default`), VERIFYING store
 //!   state after every op (PUT→GET-back-equal; PUT replaces; POST merges; DELETE removes;
@@ -61,7 +61,7 @@ mod gated {
     /// `tests/scoreboard_floors.rs`. It may only RISE — never lower it. This is the ACTUAL current
     /// pass count, not an aspirational target. Documented SD/GSP DIVERGENCES (e.g. a GSP read of an
     /// absent graph returning 200+empty rather than 404) are reported separately and NOT counted here.
-    pub const SD_GSP_FLOOR: usize = 39;
+    pub const SD_GSP_FLOOR: usize = 40;
 
     #[test]
     fn sd_gsp_ratchet() {

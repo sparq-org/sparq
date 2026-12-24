@@ -285,17 +285,18 @@ processor options; see `skills/cli/SKILL.md`.
 
 The server negotiates `application/ld+json` (gated on the `jsonld` feature, which the
 server default build enables). A CONSTRUCT/DESCRIBE or Graph Store read requested as
-`application/ld+json` returns the engine's **flattened** JSON-LD serialisation — that is
-the only verified wire form today. Profile-parameterised negotiation for the expanded /
-compacted / framed forms (`Accept: application/ld+json;profile=…`) is planned
-(`sq-oy1f.34`); it is **not** a current server capability. See
-`skills/http-server/SKILL.md` for content negotiation generally.
+`application/ld+json` returns the engine's **flattened** JSON-LD serialisation. A
+`profile` on the range (`Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#…"`)
+selects `expanded`, `flattened`, `compacted` or `framed` instead. The context and frame come
+from the request's `Link` headers and resolve only to files the operator supplied with
+`--jsonld-document IRI PATH`; the server never fetches one. See "Document forms" in
+`skills/http-server/SKILL.md`.
 
 ### Solid/LWS server (`sparq-lws-core`, experimental)
 
 The experimental Solid/LDP server serialises RDF resource reads through the
 vendored oxjsonld writer (neither the native pipeline nor the engine writer) and —
-unlike `sparq-server` — already honours the JSON-LD `profile` media-type parameter on
+like `sparq-server` — honours the JSON-LD `profile` media-type parameter on
 an explicit `Accept: application/ld+json;profile="…"` range, for the LDP and identity
 read paths. The honoured profile is echoed back quoted in the response `Content-Type`
 (`NegotiatedFormat::content_type`; `JsonLdProfileParam::iri` pins the canonical IRIs).

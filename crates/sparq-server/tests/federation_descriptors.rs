@@ -382,6 +382,14 @@ async fn sd_parses_and_carries_mandatory_terms() {
             "input format {f} advertised: {input_formats:?}"
         );
     }
+    // JSON-LD is advertised in both directions exactly when the build speaks it.
+    for formats in [&result_formats, &input_formats] {
+        assert_eq!(
+            formats.contains(&format!("{FMT}JSON-LD")),
+            cfg!(feature = "jsonld"),
+            "{formats:?}"
+        );
+    }
 }
 
 #[tokio::test]

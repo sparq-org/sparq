@@ -11,6 +11,7 @@
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
+//!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
 //!                [--tls-cert FILE --tls-key FILE]
 //!                [--http3 [--http3-addr HOST:PORT]]
@@ -558,6 +559,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 service_allow_file =
                     Some(args.next().ok_or("--service-allow-file requires a path")?);
             }
+            // A JSON-LD context or frame that requests may name in a Link header. Repeatable.
+            #[cfg(feature = "jsonld")]
+            "--jsonld-document" => {
+                const USAGE: &str = "--jsonld-document requires an IRI and a file path";
+                let (iri, path) = (args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("--jsonld-document {path}: {e}"))?;
+                let added = config.jsonld_documents.add(&iri, text);
+                added.map_err(|e| format!("--jsonld-document: {e}"))?;
+            }
             // sq-o7o0 (ASVS V14.5.3): first-party CORS origin allowlist. Repeatable:
             // each value adds one exact origin (`https://app.example.org`). With NO allowlist
             // (the default) NO CORS headers are emitted (a cross-origin browser read is blocked).
@@ -579,6 +590,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let service = if cfg!(feature = "service") {
                     " [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]"
+                } else {
+                    ""
+                };
+                let jsonld = if cfg!(feature = "jsonld") {
+                    " [--jsonld-document IRI PATH]..."
                 } else {
                     ""
                 };
@@ -649,7 +665,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-body-bytes N] [--max-concurrent N] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
-                     [--max-subscriptions-per-conn N]{time_travel}{service}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
+                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
                      [--log-full-requests]{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \

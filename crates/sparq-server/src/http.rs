@@ -520,6 +520,11 @@ pub struct ServerConfig {
     /// this field is still present (so the config shape is stable) but inert: no
     /// federation code is compiled and a SERVICE clause errors at execution as before.
     pub service_allow: crate::service_config::ServiceAllowlist,
+    /// The JSON-LD contexts and frames a request may name in a `Link` header, by IRI
+    /// (`--jsonld-document`). Empty by default: a request that names one is then a `400`.
+    /// The server never fetches a context.
+    #[cfg(feature = "jsonld")]
+    pub jsonld_documents: crate::jsonld::JsonLdDocuments,
     /// (sq-9xoh) OPTIONAL per-request SERVICE egress allowlist override hook for
     /// multi-tenant / gateway deployments. The operator installs ONE static allowlist in
     /// [`service_allow`](Self::service_allow); a gateway in front of many tenants may instead want
@@ -937,6 +942,8 @@ impl Default for ServerConfig {
             auth_token_read: false,
             // sq-4w18: safe default — empty allowlist = deny ALL SERVICE.
             service_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "jsonld")]
+            jsonld_documents: crate::jsonld::JsonLdDocuments::default(),
             // sq-9xoh: no per-request override by default — every request uses the
             // single static `service_allow`, exactly as before this hook existed.
             #[cfg(feature = "service")]
@@ -7064,6 +7071,10 @@ async fn run_query_pinned(
                 Ok(f) => f,
                 Err(_) => return not_acceptable_response(head_only),
             };
+            let output = match GraphOutput::resolve(gfmt, headers, &config).await {
+                Ok(output) => output,
+                Err(response) => return response,
+            };
             let query = prepared.runnable();
             // (sq-qsm5z) Register with the running-query registry.
             #[cfg(feature = "query-registry")]
@@ -7089,7 +7100,7 @@ async fn run_query_pinned(
                     return stream_workers_exhausted();
                 };
                 let held = StreamHeld { qr_guard, slot };
-                return stream_graph_result(gen, query, gfmt, budget, allow, held, &config)
+                return stream_graph_result(gen, query, output, budget, allow, held, &config)
                     .await;
             }
             let cfg = config.clone();
@@ -7103,9 +7114,9 @@ async fn run_query_pinned(
                     sparq_engine::construct_or_describe_with_budget(gen.snapshot(), &query, &budget)
                 }) {
                     Ok(triples) => {
-                        match serialise_graph_triples(&triples, gfmt) {
-                            Ok(body) => text_response(StatusCode::OK, gfmt.content_type(), body, head_only),
-                            Err(e) => execution_error(&e, cfg.redact_logs),
+                        match output.render(&triples) {
+                            Ok(body) => text_response(StatusCode::OK, output.content_type(), body, head_only),
+                            Err(e) => engine_error_response(&e, &cfg, true),
                         }
                     }
                     // CONSTRUCT/DESCRIBE used `make_budget(_, true)` → max_results applied.
@@ -8158,7 +8169,7 @@ impl std::io::Write for ChunkSink {
 async fn stream_graph_result(
     gen: PinnedGen,
     runnable: String,
-    gfmt: GraphFormat,
+    output: GraphOutput,
     budget: QueryBudget,
     allow: crate::service_config::ServiceAllowlist,
     // (sq-qsm5z) The RAII running-query registry guard plus the streamed-worker
@@ -8167,12 +8178,12 @@ async fn stream_graph_result(
     config: &ServerConfig,
 ) -> Response {
     let job = MaterialisedStream {
-        ct: gfmt.content_type(),
+        ct: output.content_type(),
         eval: move |graph: &Graph, budget: &QueryBudget| {
             sparq_engine::construct_or_describe_with_budget(graph, &runnable, budget)
         },
         render: move |triples: &Vec<oxrdf::Triple>, sink: &mut ChunkSink| {
-            serialise_graph_triples_to(triples, gfmt, sink)
+            output.write_to(triples, sink)
         },
     };
     stream_materialised_result(gen, job, budget, allow, held, config).await
@@ -8915,6 +8926,14 @@ mod truncation_safety_tests {
 /// makes the message path-accurate (the 413 status itself was always correct — only the
 /// human-readable knob name / row number could be wrong).
 pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_results: bool) -> Response {
+    // The graph has no document in the JSON-LD form the request asked for.
+    #[cfg(feature = "jsonld")]
+    if let Some(detail) = e
+        .strip_prefix("serialising the result: ")
+        .and_then(|e| e.strip_prefix(JSONLD_FORM_PREFIX))
+    {
+        return bad_request(&format!("JSON-LD: {detail}"));
+    }
     if e.contains("query budget exceeded (timeout)") {
         return timeout_response(config);
     }
@@ -9738,24 +9757,109 @@ async fn serialise_graph(
     head_only: bool,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let gfmt = negotiate_graph(accept);
-    let ct = gfmt.content_type().to_string();
     let config = state.config.clone();
+    let output = match GraphOutput::resolve(negotiate_graph(accept), headers, &config).await {
+        Ok(output) => output,
+        Err(response) => return response,
+    };
     let budget = make_budget(&config, false);
     // Pinned for the whole dump: the serialisation is consistent with request start.
     let gen = state.current();
     let cfg = config.clone();
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
-            Ok(triples) => match serialise_graph_triples(&triples, gfmt) {
-                Ok(body) => text_response(StatusCode::OK, &ct, body, head_only),
-                Err(e) => execution_error(&e, cfg.redact_logs),
+            Ok(triples) => match output.render(&triples) {
+                Ok(body) => text_response(StatusCode::OK, output.content_type(), body, head_only),
+                Err(e) => engine_error_response(&e, &cfg, false),
             },
             // GSP-read used `make_budget(_, false)` → max_results did NOT apply.
             Err(e) => engine_error_response(&e, &cfg, false),
         }
     });
     await_worker(task, &config).await
+}
+
+/// Marks the serialisation errors that [`engine_error_response`] answers with a `400`: the
+/// context or frame the request chose cannot represent the graph, or exceeds a processing limit.
+#[cfg(feature = "jsonld")]
+const JSONLD_FORM_PREFIX: &str = "as the requested JSON-LD form: ";
+
+/// How a CONSTRUCT / DESCRIBE result or a Graph Store read is written: the negotiated format
+/// and, for JSON-LD, the document form its profile asks for.
+struct GraphOutput {
+    format: GraphFormat,
+    #[cfg(feature = "jsonld")]
+    document: Option<crate::jsonld::JsonLdOutput>,
+}
+
+impl GraphOutput {
+    /// Resolves the JSON-LD profile of the request, if any. A context or frame that is missing,
+    /// not one of [`ServerConfig::jsonld_documents`], or rejected by the JSON-LD processor is a
+    /// `400` with the specification's error code.
+    #[cfg(feature = "jsonld")]
+    async fn resolve(
+        format: GraphFormat,
+        headers: &HeaderMap,
+        config: &ServerConfig,
+    ) -> Result<Self, Response> {
+        use crate::jsonld::JsonLdOutput;
+        let refused = |e: sparq_engine::serialize::JsonLdError| bad_request(&format!("JSON-LD: {e}"));
+        let mut document = None;
+        if format == GraphFormat::JsonLd {
+            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+            let links = headers.get_all(header::LINK).iter().filter_map(|v| v.to_str().ok());
+            document =
+                JsonLdOutput::negotiate(accept, links, &config.jsonld_documents).map_err(refused)?;
+        }
+        if let Some(output) = document.clone().filter(JsonLdOutput::has_template) {
+            // Processing a large context is CPU-bound, so off the async workers.
+            let checked = tokio::task::spawn_blocking(move || output.check()).await;
+            checked.map_err(query_worker_error)?.map_err(refused)?;
+        }
+        Ok(GraphOutput { format, document })
+    }
+
+    #[cfg(not(feature = "jsonld"))]
+    async fn resolve(
+        format: GraphFormat,
+        _headers: &HeaderMap,
+        _config: &ServerConfig,
+    ) -> Result<Self, Response> {
+        Ok(GraphOutput { format })
+    }
+
+    fn content_type(&self) -> &'static str {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            return document.content_type();
+        }
+        self.format.content_type()
+    }
+
+    fn write_to<W: std::io::Write>(
+        &self,
+        triples: &[oxrdf::Triple],
+        w: &mut W,
+    ) -> std::io::Result<()> {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            let text = document
+                .write(triples)
+                .map_err(|e| std::io::Error::other(format!("{JSONLD_FORM_PREFIX}{e}")))?;
+            return w.write_all(text.as_bytes());
+        }
+        serialise_graph_triples_to(triples, self.format, w)
+    }
+
+    fn render(&self, triples: &[oxrdf::Triple]) -> Result<String, String> {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            return document
+                .write(triples)
+                .map_err(|e| format!("serialising the result: {JSONLD_FORM_PREFIX}{e}"));
+        }
+        serialise_graph_triples(triples, self.format)
+    }
 }
 
 /// sq-rt6v: serialises an RDF graph (triple list) in the negotiated [`GraphFormat`]
