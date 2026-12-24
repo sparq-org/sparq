@@ -36,7 +36,7 @@ from __future__ import annotations
 import re
 import subprocess
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CONFIG = REPO_ROOT / ".github" / "dependabot.yml"
@@ -110,26 +110,28 @@ def _as_dir(rel_path: str) -> str:
 
 
 def parse_update_entries(text: str) -> list[dict]:
-    """Extract (package-ecosystem, directory) from each `updates:` entry.
+    """Extract the ecosystem and the directories of each `updates:` entry.
 
-    Deliberately narrow: it matches only the two keys at their exact nesting depth,
-    so comment prose (which in this file quotes both key names) cannot be mistaken
+    Deliberately narrow: it matches only `package-ecosystem`, `directory` and `directories` at their exact nesting depth,
+    so comment prose (which in this file quotes the key names) cannot be mistaken
     for configuration. A parse that silently yields nothing is caught by
     test_parser_sees_every_entry.
     """
     entries: list[dict] = []
     current: dict | None = None
     eco_re = re.compile(r'^  - package-ecosystem:\s*["\']?([\w-]+)["\']?\s*(?:#.*)?$')
-    dir_re = re.compile(r'^    directory:\s*["\']?(\S*?)["\']?\s*(?:#.*)?$')
+    # `directory: x`, or an item of a `directories:` list. No other list in the file holds
+    # absolute paths.
+    dir_re = re.compile(r'^    (?:directory:|  -)\s*["\']?(/\S*?)["\']?\s*(?:#.*)?$')
     for line in text.splitlines():
         m = eco_re.match(line)
         if m:
-            current = {"ecosystem": m.group(1), "directory": None}
+            current = {"ecosystem": m.group(1), "directories": []}
             entries.append(current)
             continue
         m = dir_re.match(line)
         if m and current is not None:
-            current["directory"] = m.group(1)
+            current["directories"].append(m.group(1))
     return entries
 
 
@@ -183,9 +185,9 @@ class TestDependabotCoverage(unittest.TestCase):
         cls.text = CONFIG.read_text(encoding="utf-8")
         cls.entries = parse_update_entries(cls.text)
         cls.covered = {
-            (e["ecosystem"], e["directory"])
+            (e["ecosystem"], directory)
             for e in cls.entries
-            if e["directory"] is not None
+            for directory in e["directories"]
         }
 
     # --- parser sanity: a silently-broken parser must not pass everything ---------
@@ -199,11 +201,21 @@ class TestDependabotCoverage(unittest.TestCase):
             "parser dropped entries — the coverage assertions below would be vacuous",
         )
         for e in self.entries:
-            self.assertIsNotNone(
-                e["directory"],
-                "entry for ecosystem %r has no `directory:` at the expected depth"
+            self.assertTrue(
+                e["directories"],
+                "entry for ecosystem %r has no directory at the expected depth"
                 % e["ecosystem"],
             )
+
+    # --- GitHub Actions ----------------------------------------------------------
+    def test_every_action_definition_is_covered(self):
+        """`/` covers the workflows only; a composite action needs its own directory."""
+        covered = [d for eco, d in self.covered if eco == "github-actions"]
+        self.assertIn("/", covered)
+        actions = {_as_dir(p) for p in _git_tracked(".github/actions/**/action.y*ml")}
+        self.assertTrue(actions)
+        for action in sorted(actions):
+            self.assertTrue(any(PurePosixPath(action).match(d) for d in covered), action)
 
     # --- npm ---------------------------------------------------------------------
     def test_every_tracked_npm_lock_is_covered_or_excluded(self):

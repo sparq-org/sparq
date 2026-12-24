@@ -1023,20 +1023,23 @@ jobs:
           set -euo pipefail
           cd release-assets
           gui_shipped="" gui_missing=""
+          note_gui() { # note_gui <file> [<name for the release notes>]
+            if [ -f "$1" ]; then gui_shipped+=", \`${2:-$1}\`"; else gui_missing+=", \`${2:-$1}\`"; fi
+          }
           stage() { # stage <canonical-versioned-source> <version-stable-alias>
             if [ -f "$1" ]; then
               cp -- "$1" "$2"
               echo "alias staged: $2 <- $1"
-              case "$2" in sparq-gui-*) gui_shipped+=", \`$2\`" ;; esac
             else
               echo "WARN: source asset '$1' absent; alias '$2' not staged" >&2
-              case "$2" in sparq-gui-*) gui_missing+=", \`$2\`" ;; esac
             fi
+            case "$2" in sparq-gui-*) note_gui "$1" "$2" ;; esac
           }
           # GUI installers (alias <- sparq-gui_<version>_<arch>.<ext>)
           stage "sparq-gui_${VERSION}_aarch64.dmg"    sparq-gui-arm64-darwin.dmg
           stage "sparq-gui_${VERSION}_x86_64.dmg"     sparq-gui-x64-darwin.dmg
           stage "sparq-gui_${VERSION}_x64.msi"        sparq-gui-win-x64.msi
+          note_gui "sparq-gui_${VERSION}_x64-setup.exe" # NSIS; has no alias
           stage "sparq-gui_${VERSION}_amd64.AppImage" sparq-gui-x64-linux.AppImage
           stage "sparq-gui_${VERSION}_amd64.deb"      sparq-gui-x64-linux.deb
           stage "sparq-gui_${VERSION}_arm64.AppImage" sparq-gui-arm64-linux.AppImage
@@ -1097,7 +1100,7 @@ jobs:
 
             **Served-surface SPARQL 1.1 Protocol conformance.** This release attaches a machine-readable conformance report (`served-conformance-${{ needs.setup.outputs.version }}.json`) recording what the *served HTTP surface* (`sparq-server`'s `/sparql`) passes at this exact commit — the SPARQL 1.1 Protocol lane (GET/POST query+update, the QUERY method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, status codes) and the Service-Description + Graph-Store-Protocol lane, with per-assertion pass/divergence/fail outcomes, per-suite counts + ratchet floors, and provenance (commit, date, CI run). Counts are conformance facts; documented divergences are reported separately and are never summed into the pass count. It is generated fail-closed (a vacuous, failing, or below-floor run blocks the release). See the [served-surface conformance page](https://github.com/${{ github.repository }}/blob/${{ needs.setup.outputs.version }}/site/src/app/assurance/served-conformance/page.tsx) for the rendered view.
 
-            **Desktop GUI bundles (UNSIGNED).** The [sparq GUI](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) desktop installers are published as `sparq-gui_${{ needs.setup.outputs.version }}_*`, with version-independent copies. ${{ steps.aliases.outputs.gui-notes }} **These bundles are NOT code-signed or notarized.** On macOS, Gatekeeper will quarantine them; on Windows, SmartScreen will warn — see [/download](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) for the install bypass instructions (Gatekeeper/SmartScreen). OS-level code-signing (Apple Developer ID notarization + Windows Authenticode) requires maintainer-held credentials and is tracked separately — until then, treat the GUI bundles as developer/test installs. The SLSA attestation below proves *who built* each bundle (build provenance); it is not a substitute for OS code-signing. (No `win-arm64` GUI installer yet — the Tauri bundler cannot cross-bundle it from the x64 Windows runner; no mobile app bundles yet.)
+            **Desktop GUI bundles (UNSIGNED).** The [sparq GUI](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) desktop installers are published as `sparq-gui_${{ needs.setup.outputs.version }}_*`, most with a version-independent copy. ${{ steps.aliases.outputs.gui-notes }} **These bundles are NOT code-signed or notarized.** On macOS, Gatekeeper will quarantine them; on Windows, SmartScreen will warn — see [/download](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) for the install bypass instructions (Gatekeeper/SmartScreen). OS-level code-signing (Apple Developer ID notarization + Windows Authenticode) requires maintainer-held credentials and is tracked separately — until then, treat the GUI bundles as developer/test installs. The SLSA attestation below proves *who built* each bundle (build provenance); it is not a substitute for OS code-signing. (No `win-arm64` GUI installer yet — the Tauri bundler cannot cross-bundle it from the x64 Windows runner; no mobile app bundles yet.)
 
             **Experimental — read before you rely on this.** sparq is a pre-1.0 research engine and the API is unstable. The zero-knowledge (`sparq-zk`) and multi-party-computation (`sparq-mpc`) surfaces are **research scaffolds shipped for experimentation only**: no external accredited cryptographer has reviewed them, the MPC protocols are honest-majority semi-honest only, and this release makes **no** soundness, security or privacy claim for either. Do not present their output as a production-grade guarantee. See [SECURITY.md](https://github.com/${{ github.repository }}/blob/${{ needs.setup.outputs.version }}/SECURITY.md) for the full scope and caveats. <!-- privacy-claims-allow: NEGATIVE caveat — states the ABSENCE of any soundness/privacy claim and that external audit is pending; issue #2552 -->
 

@@ -1,4 +1,4 @@
-// CI coverage (#3006): this suite runs in the GATING gui.yml `shared TS client typecheck`
+// CI coverage (#3006): this suite runs in the GATING gui.yml `site-with-shared-client`
 // job (`npm test` in packages/sparq-client), NOT in js.yml — js.yml runs the js/,
 // rdfjs-conformance, eyereasoner-compat and solid-server suites only, so its verdict says
 // nothing about the codec paths below. A green js.yml is not evidence that these pass.

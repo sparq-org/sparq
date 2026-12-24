@@ -941,9 +941,9 @@ jobs:
       # sq-khm3f: lanes install wasm-pack as a PREBUILT, SHA-pinned, exactly-versioned
       # binary; reverting to `cargo install wasm-pack` re-exposes them to a transient
       # crates.io blip. Hermetic + stdlib-only. Also pins: every lane asks for the SAME
-      # version (#5771), no lane except the allowlisted release `gui-bundle` source-
-      # compiles it (#5776), and the contributor-facing install hints in js/README.md +
-      # the two guardrails/prepare-build.mjs name that same pin (#5777).
+      # version (#5771), no lane source-compiles it (#5776), the contributor-facing install
+      # hints in js/README.md + the two guardrails/prepare-build.mjs name that same pin
+      # (#5777), and those two `prepare` hooks build nothing under --ignore-scripts.
       # (The name is quoted: unquoted, YAML would truncate it at the first ` #`.)
       - name: "wasm-pack install posture (prebuilt + pinned + one version + hints — sq-khm3f, #5771, #5776, #5777)"
         run: python3 scripts/tests/test_js_wasm_pack_install.py

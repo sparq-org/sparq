@@ -63,14 +63,19 @@
 #      checker can see them; they need this doc-side extractor.
 #
 # The step splitter is single-sourced from scripts/check-install-action-tool.py
-# rather than re-implemented. Hermetic: stdlib only (no PyYAML, no network, no gh).
+# rather than re-implemented. Hermetic: stdlib, node and npm only (no PyYAML, no network).
 # Run:  python3 scripts/tests/test_js_wasm_pack_install.py
 
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -829,6 +834,46 @@ class ContributorHintsMatchThePin(unittest.TestCase):
         reding the gate for a purely cosmetic edit)."""
         wrapped = "(`cargo install wasm-pack --locked\n--version =0.15.0`); without"
         self.assertEqual([v for v, _ in _hint_commands(wrapped)], ["0.15.0"])
+
+
+class PrepareHooks(unittest.TestCase):
+    """The GUI, pages, release and nightly jobs install with --ignore-scripts because they
+    build their own bundles. npm 10 runs a workspace's `prepare` regardless of that flag, so
+    the hooks have to honour it themselves."""
+
+    # {package directory: the crate its hook builds}
+    PACKAGES = {"js": "sparq-wasm", "packages/eyereasoner-compat": "sparq-reason-wasm"}
+
+    def _install(self, package: str, *flags: str) -> int:
+        """`npm install` in a workspace of just that package, with no wasm-pack on PATH."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hook = Path(package) / "guardrails" / "prepare-build.mjs"
+            crate = Path("crates") / self.PACKAGES[package] / "Cargo.toml"
+            for path in (hook, crate, Path("bin") / "x"):
+                (root / path).parent.mkdir(parents=True)
+            shutil.copy(REPO_ROOT / hook, root / hook)
+            (root / crate).touch()
+            for tool in ("node", "npm", "sh"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
+            (root / "package.json").write_text(json.dumps({"private": True, "workspaces": [package]}))
+            manifest = json.loads((REPO_ROOT / package / "package.json").read_text())
+            (root / package / "package.json").write_text(json.dumps({
+                "name": "fixture", "version": "1.0.0",
+                "scripts": {"prepare": manifest["scripts"]["prepare"]},
+            }))
+            return subprocess.run(
+                [root / "bin" / "npm", "install", "--offline", "--no-audit", *flags],
+                cwd=root, capture_output=True, timeout=120,
+                env={"PATH": str(root / "bin"), "HOME": os.environ.get("HOME", tmp)},
+            ).returncode
+
+    def test_ignore_scripts_builds_nothing(self):
+        for package in self.PACKAGES:
+            with self.subTest(package=package):
+                self.assertEqual(self._install(package, "--ignore-scripts"), 0)
+                # The same install without the flag does reach the hook, which wants wasm-pack.
+                self.assertNotEqual(self._install(package), 0)
 
 
 if __name__ == "__main__":

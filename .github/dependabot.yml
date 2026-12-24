@@ -47,7 +47,11 @@ updates:
 
   # ---- GitHub Actions ----
   - package-ecosystem: github-actions
-    directory: "/"
+    # "/" reads only .github/workflows, so the composite actions are named as well. One entry,
+    # so that a shared pin moves in both in one PR.
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
       day: monday

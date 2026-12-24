@@ -7,8 +7,11 @@ Run: python3 scripts/tests/test_e2e_guard_wiring.py
 from __future__ import annotations
 
 import collections
+import contextlib
 import importlib.util
+import io
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -29,6 +32,23 @@ GUARDS = (
     ("gui.yml", "gui-app", ".", "bash gui/e2e-playwright/support/no-timeout-gate.sh"),
     ("gui.yml", "gui-app", "gui/e2e-playwright", "npm test"),
 )
+
+# What the guards of each workflow scan or drive: a change there must start the workflow.
+TREES = {"site-e2e.yml": "site/**", "gui.yml": "gui/**"}
+DRAFT_CONDITION = "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+
+# Every line that selects specs in the configuration a pull-request run uses.
+SELECTION = {
+    "site": [
+        'testDir: "./e2e",',
+        r"testIgnore: [/e2e[\\/]visual[\\/]/, /e2e[\\/]nightly[\\/]/],",
+    ],
+    "gui/e2e-playwright": [
+        'testDir: "./specs",',
+        r"testIgnore: /.*\.web\.spec\.ts$/,",
+        r"testMatch: /.*\.web\.spec\.ts$/,",
+    ],
+}
 
 _spec = importlib.util.spec_from_file_location(
     "check_advisory_registry", REPO_ROOT / "scripts" / "check-advisory-registry.py"
@@ -54,6 +74,7 @@ class TestGuardWiring(unittest.TestCase):
                 job = jobs[(workflow, job_id)]
                 self.assertNotIn(job["name"], registry)
                 self.assertNotIn("continue-on-error", job)
+                self.assertEqual(job["if"], DRAFT_CONDITION)
                 default = job.get("defaults", {}).get("run", {}).get("working-directory", ".")
                 steps = [
                     step
@@ -64,6 +85,34 @@ class TestGuardWiring(unittest.TestCase):
                 self.assertEqual(len(steps), 1, f"{workflow} {job_id} must run `{command}` in {cwd}")
                 self.assertFalse({"if", "continue-on-error"} & steps[0].keys())
 
+
+    def test_a_change_to_the_guarded_tree_starts_the_workflow(self) -> None:
+        for workflow, tree in TREES.items():
+            with self.subTest(workflow=workflow):
+                # PyYAML reads the key `on` as True.
+                event = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))[True]
+                self.assertIn(tree, event["pull_request"]["paths"])
+                self.assertFalse(
+                    [p for p in event["pull_request"]["paths"] if p.startswith("!")]
+                )
+
+    def test_playwright_selects_the_guard_specs(self) -> None:
+        """`npm run test:e2e` proves nothing if the configuration leaves the ratchet out."""
+        self.assertTrue((REPO_ROOT / "site/e2e/a11y.spec.ts").is_file())
+        self.assertTrue((REPO_ROOT / "site/e2e/support/foundation.smoke.spec.ts").is_file())
+        for (package, script) in (("site", "test:e2e"), ("gui/e2e-playwright", "test")):
+            with self.subTest(package=package):
+                manifest = json.loads((REPO_ROOT / package / "package.json").read_text())
+                self.assertEqual(manifest["scripts"][script], "playwright test")
+                config = (REPO_ROOT / package / "playwright.config.ts").read_text(encoding="utf-8")
+                # The projects after this spread exist only in the nightly and visual lanes.
+                config = config.split("...(SPARQ_NIGHTLY_A11Y")[0]
+                self.assertEqual(
+                    re.findall(
+                        r"^\s*((?:testDir|testIgnore|testMatch|grep|grepInvert):.*)$", config, re.M
+                    ),
+                    SELECTION[package],
+                )
 
     def test_grep_gates_fail_from_any_directory(self) -> None:
         """A gate that greps relative to the caller's directory finds no files and passes."""
@@ -124,6 +173,10 @@ class TestCheckerSeesEveryJob(unittest.TestCase):
                 )
             )
             directions = [offence[:2] for offence in checker.check_workflows(root)]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(checker.main(["--root", tmp]), 1)
+            for direction in ("C2: a.yml", "C3: a.yml", "C4: "):
+                self.assertIn(f"\n  {direction}", out.getvalue())
         self.assertEqual(directions, ["C2", "C3", "C4"])
 
 

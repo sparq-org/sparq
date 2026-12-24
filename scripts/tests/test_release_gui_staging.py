@@ -143,6 +143,7 @@ class TestGuiReleaseNotes(unittest.TestCase):
         "sparq-gui_v0.1.2_aarch64.dmg": "sparq-gui-arm64-darwin.dmg",
         "sparq-gui_v0.1.2_x86_64.dmg": "sparq-gui-x64-darwin.dmg",
         "sparq-gui_v0.1.2_x64.msi": "sparq-gui-win-x64.msi",
+        "sparq-gui_v0.1.2_x64-setup.exe": "sparq-gui_v0.1.2_x64-setup.exe",
         "sparq-gui_v0.1.2_amd64.AppImage": "sparq-gui-x64-linux.AppImage",
         "sparq-gui_v0.1.2_amd64.deb": "sparq-gui-x64-linux.deb",
         "sparq-gui_v0.1.2_arm64.AppImage": "sparq-gui-arm64-linux.AppImage",
@@ -178,7 +179,7 @@ class TestGuiReleaseNotes(unittest.TestCase):
     def test_release_body_uses_the_notes_and_hardcodes_no_installer(self):
         body = next(s for s in self.STEPS if s.get("name") == "Create release")["with"]["body"]
         self.assertIn("${{ steps.aliases.outputs.gui-notes }}", body)
-        self.assertNotRegex(body, r"\.(dmg|msi|deb|AppImage)\b")
+        self.assertNotRegex(body, r"\.(dmg|msi|exe|deb|AppImage)\b")
 
 
 class TestTauriCliPins(unittest.TestCase):
