@@ -56,6 +56,9 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /the root block declares more plaintext octets than the limit for an envelope/);
   assert.match(e2ee, /the root block declares more blocks than the limit for an operation object/);
   assert.match(e2ee, /A commit with any other content token is invalid/);
+  assert.match(e2ee, /the one whose digest is in the transition record of\s+the commit's epoch root/);
+  assert.match(e2ee, /A commit that\s+opens only under another secret is invalid, for that commit identifier only/);
+  assert.match(e2ee, /Valid commits with the same content digest/);
   assert.match(e2ee, /A rejection #must apply to the rejected commit\s+identifier only/);
 });
 

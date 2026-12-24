@@ -409,9 +409,8 @@ fetch. A person removed from access control alone can still decrypt any copy the
   client #mustnot use the secret or any other part of the capability.
 ]
 
-The first check comes before anything is opened because of `ED-5`. Under a made-up secret, someone could
-seal another member's signed commit again. That copy would open, its operation object would not, and the
-client would skip an object that other clients apply.
+Under a made-up secret the commits of the branch do not open, and whoever made it up can read what the
+client seals with it.
 
 There is no capability for part of a branch. To share a part of a dataset, a client creates another
 branch.
@@ -577,8 +576,8 @@ This table shows what protects each part of Alice's delta:
 
 #req("ED-4", "proposal")[
   The dataset #must be a function of the set of valid commits received. Duplicates, delivery order and
-  replays #mustnot change it. Commits with the same content digest (@sec-annex-a) are one commit, and
-  the same envelope named by two commits is one envelope.
+  replays #mustnot change it. Valid commits with the same content digest (@sec-annex-a) are one commit,
+  and the same envelope named by two commits is one envelope.
 ]
 
 #req("ED-5", "proposal")[
@@ -590,14 +589,22 @@ This table shows what protects each part of Alice's delta:
   - the root block declares more plaintext octets than the limit for an envelope; or
   - the root block declares more blocks than the limit for an operation object.
 
+  "Does not decrypt" means under the right read secret: the one whose digest is in the transition record of
+  the commit's epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that
+  opens only under another secret is invalid, for that commit identifier only (`BR-6`).
+
   If a commit names several operation objects, the client #must skip all of them. Skipping happens at the
   commit's place in the replay order. It does not affect which commits count, and the client #must report
   it. A commit that names no operation object, for whatever reason, counts like any other and changes
   nothing.
 ]
 
-A snapshot object that matches its root digest but does not decrypt or decode does not affect whether its
-commit counts, but no client can start from it. An object of which a block is missing or does not match
+Anyone who can read a commit can seal its signed record again under another secret. The copy has its own
+commit identifier and does not replace the original. It is a copy under the wrong secret, not a commit with
+an unreadable operation object.
+
+A snapshot object that matches its root digest but does not decrypt or decode under the right read secret
+does not affect whether its commit counts, but no client can start from it. An object of which a block is missing or does not match
 its digest has not been received yet (`BR-6`). The exception is the transition record: if it cannot be
 read, its commit is invalid (@sec-annex-a).
 
