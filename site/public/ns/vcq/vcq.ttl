@@ -326,7 +326,7 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
 <urn:sparq:vcq:method:exact-g16-linkable:compact:v2> rdfs:label "Exact Proof Method, linkable (provisional)"@en ;
   rdfs:comment "The exact proof method with issuer signatures that the verifier checks. Provisional identifier."@en ;
-  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-linkable> .
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-compatibility> .
 <urn:sparq:vcq:method:full-disclosure:v2> rdfs:label "Full Disclosure Proof Method"@en ;
   rdfs:comment "The method proof carries whole credentials; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .

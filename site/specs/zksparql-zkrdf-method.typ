@@ -668,8 +668,8 @@ All methods use the second generator `H=hash_to_curve_g1("blinding",dst)` with t
 `dst="SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_"`. A point `BP1*m+H*s` is a #dfn[Pedersen
 commitment] to m with opening (m,s).
 
-#rid("ZKRDF-14") P MUST draw each random scalar uniformly from 1…r−1 with a cryptographically secure
-generator and MUST use it for one proof attempt only.
+#rid("ZKRDF-14") P MUST draw each random scalar uniformly from 1…r−1 with a cryptographic random
+number generator and MUST use it for one proof attempt only.
 
 == Supports, EstablishKey, ResultKind and DecodeTrustList <sec-zkrdf-supports>
 
