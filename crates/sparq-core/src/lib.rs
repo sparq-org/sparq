@@ -5968,13 +5968,35 @@ fn staging_scratch(staging: &std::path::Path) -> std::path::PathBuf {
 /// Makes the `kind` staging directory `staging` of the store `id`, carrying its record from the
 /// moment it has its name: made under its scratch name, given its record, synced, then renamed.
 /// A scratch directory a crash left there holds nothing but (part of) a record, and is removed
-/// first; anything else there is refused.
+/// first; anything else there is refused. On Unix it takes the group and permissions
+/// of `replaces`, the directory the swap puts it in place of, as a replaced file's successor
+/// takes its permissions; without the right to give it that group, it has no group access.
 #[cfg(feature = "mmap")]
-fn create_staging(staging: &std::path::Path, kind: &str, id: &str) -> std::io::Result<()> {
+fn create_staging(
+    staging: &std::path::Path,
+    kind: &str,
+    id: &str,
+    replaces: &std::path::Path,
+) -> std::io::Result<()> {
     let scratch = staging_scratch(staging);
     remove_staging_scratch(staging, kind)?;
     fault_point("create", staging)?;
     std::fs::create_dir(&scratch)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        let old = std::fs::metadata(replaces)?;
+        // The swap itself has to write there, whatever the old directory allowed its owner.
+        let mut mode = old.mode() | 0o700;
+        if std::fs::metadata(&scratch)?.gid() != old.gid()
+            && chown(&scratch, None, Some(old.gid())).is_err()
+        {
+            mode &= !0o070;
+        }
+        std::fs::set_permissions(&scratch, PermissionsExt::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = replaces;
     mark_staging(&scratch, kind, id)?;
     publish_rename(&scratch, staging)?;
     fsync_dir(staging.parent().unwrap_or_else(|| std::path::Path::new(".")))
@@ -7076,7 +7098,7 @@ where
     remove_staging(&old_dir, "compact-old", Some(&id), dir).map_err(unchanged)?;
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
-    create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
+    create_staging(&new_dir, "compact-new", &id, dir).map_err(unchanged)?;
     write_marker(&new_dir, role, &id).map_err(unchanged)?;
     write_new_base(&new_dir, role).map_err(unchanged)?;
     // A root store's new base gets its inside lock file now; on Unix it is locked now too, so

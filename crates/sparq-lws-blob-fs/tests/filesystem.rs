@@ -385,3 +385,28 @@ fn envelope_keys_share_layout_validation_and_reopen() {
         assert!(!store.exists(key).unwrap());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn created_directories_are_owner_only_and_existing_ones_keep_their_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Directory::new();
+    let root = dir.0.join("data/blobs");
+    fs::create_dir_all(root.join("pool")).unwrap();
+    fs::set_permissions(root.join("pool"), fs::Permissions::from_mode(0o750)).unwrap();
+    let store = FsBlobStore::open(&root).unwrap();
+    store.put(KEY, b"body").unwrap();
+    store.put(POOLED, b"body").unwrap();
+    let mode = |path: &str| fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o777;
+    for path in ["objects", "objects/01", "objects/01/23", "pool/fe", "tmp"] {
+        assert_eq!(mode(path), 0o700, "{path}");
+    }
+    assert_eq!(mode("pool"), 0o750);
+    // Missing parents are created the same way.
+    let nested = dir.0.join("new/blobs");
+    FsBlobStore::open(&nested).unwrap();
+    for path in [nested.parent().unwrap(), &nested] {
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", path.display());
+    }
+}

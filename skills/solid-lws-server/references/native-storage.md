@@ -50,6 +50,27 @@ lock never opens or sweeps blobs. `SOLID_SERVER_WAIT_FOR_LOCK_SECS`
 `WouldBlock` with bounded backoff until that duration, then reports the lock path.
 Other errors fail immediately.
 
+## Owner-only storage directories
+
+On Unix, every storage directory the server creates has mode `0700`: a missing
+`SOLID_SERVER_DATA_DIR` (and missing parents), `index/`, `blobs/` and its fan-out,
+`snapshots/` and the unfinished snapshots in it. Compaction and
+`restore-snapshot` give the replacement index directory the group and mode of the
+one they replace. The lock files beside the index are created `0600`. On other platforms
+the platform's default permissions apply.
+`store::embedded::owner_only_dirs()` returns the `DirBuilder` used here.
+
+Directories that already exist keep the mode the operator set. When an existing
+data directory is accessible by users other than its owner and group, boot logs
+one warning naming the directory and its mode, and continues. Remove that access
+with `chmod o-rwx <data>`. Group access is not reported: with `fsGroup`, as the
+Helm chart sets, Kubernetes grants it on the volume root. A directory from an
+earlier release keeps its previous mode; to narrow one, stop the server and run
+`chmod 700 <data>/index <data>/blobs <data>/snapshots` for those that exist.
+
+A `file://` object location is not covered, nor is a directory you create for a
+restored archive; `mktemp -d` below creates an owner-only one.
+
 ## Embedded snapshot reopen and lock handles
 
 With `embedded-sparq`, `EmbeddedSparqClient::open(dir)` opens a saved graph and
@@ -233,6 +254,7 @@ if ! wait "$server_pid"; then
 fi
 data_dir=/srv/solid/data
 archive=/srv/backups/solid-data.tar
+umask 077
 tar -cpf "$archive" -C "$data_dir" .
 ```
 
