@@ -56,6 +56,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from lib.bot_issues import gh, open_bot_issues
+
 PROG = "bench-triage"
 FLAKE_LABEL = "bench-flake"
 REGRESSION_LABEL = "bench-regression"
@@ -385,32 +387,21 @@ def merge_hardzone_rows(soft_rows: list[dict], extra: list[dict]) -> list[dict]:
     return [r for r in soft_rows if r["name"] not in have] + extra
 
 
-# ── gh helpers (fail-soft) ─────────────────────────────────────────────────────────
-def gh(*argv: str) -> str:
-    return subprocess.run(["gh", *argv], check=True, capture_output=True, text=True).stdout.strip()
-
-
+# ── gh helpers (writes are fail-soft) ─────────────────────────────────────────────────────────
 def ensure_label(name: str, color: str, desc: str) -> None:
     """Create the label if missing (idempotent via --force). Fail-soft."""
     try:
         gh("label", "create", name, "--color", color, "--description", desc, "--force")
     except subprocess.CalledProcessError as e:
-        log(f"warning: label create {name} failed (non-fatal): {e.stderr.strip() if e.stderr else e}")
+        log(f"warning: label create {name} failed (non-fatal): {e}")
 
 
 def find_open_issue(marker: str, key: str) -> str | None:
-    try:
-        out = gh(
-            "issue", "list", "--state", "open",
-            "--search", f'in:title "{marker} {key}"',
-            "--json", "number,title", "--limit", "10",
-        )
-        for item in json.loads(out or "[]"):
-            title = item.get("title", "")
-            if marker in title and key in title:
-                return str(item["number"])
-    except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
-        log(f"warning: issue dedupe search failed ({e})")
+    """The open issue this script filed under `marker key:`. A failed lookup raises: filing
+    on "could not tell" is how duplicates appear, and the workflow steps only warn."""
+    for issue in open_bot_issues():
+        if issue["title"].startswith(f"{marker} {key}:"):
+            return str(issue["number"])
     return None
 
 
@@ -430,7 +421,7 @@ def _post_issue(title: str, body: str, labels: list[str], existing: str | None) 
         log(f"filed issue: {url}")
         return url
     except subprocess.CalledProcessError as e:
-        log(f"warning: gh issue filing failed (non-fatal): {e.stderr.strip() if e.stderr else e}")
+        log(f"warning: gh issue filing failed (non-fatal): {e}")
         return None
     finally:
         Path(body_file).unlink(missing_ok=True)

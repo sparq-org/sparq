@@ -25,8 +25,8 @@
 //!
 //! The first non-Pass verdict is echoed at the end of the log as a complete
 //! deterministic repro block (`FIRST FAILING CASE:` — seed, oracle, replay command,
-//! all queries, the N-Triples graph), which `scripts/ci-file-metamorph-failure.py`
-//! parses into the auto-filed GitHub issue + P1 bug bead.
+//! all queries, the N-Triples graph), which `scripts/ci_report_finding.py`
+//! turns into the failure report on the lane's GitHub issue.
 //!
 //! # Non-vacuity anchor
 //!
@@ -94,7 +94,7 @@ impl WindowReport {
     }
 
     /// The one-line machine-readable summary the workflow log ends with (parsed by
-    /// `scripts/ci-file-metamorph-failure.py`).
+    /// `scripts/ci_report_finding.py`).
     pub fn summary_line(&self) -> String {
         format!(
             "metamorph seeds {}..{}: checked={} pass={} tlp-violation={} norec-violation={} engine-failure={}",
