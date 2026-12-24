@@ -550,7 +550,7 @@ The media type proposed for a single envelope is
   "removes": [
     {
       "quad": "<https://ex/s> <https://ex/p> \"old\" <https://ex/g> .",
-      "dots": [["cGVlci1b", "19"]]
+      "dots": [["cGVlci1i", "19"]]
     }
   ]
 }
@@ -612,11 +612,27 @@ can demand more, that every removed dot is already in that context. Because hone
 arrive out of order, it has to defer an envelope that fails this test until the missing additions
 arrive, not discard it.
 
+A forged removal spreads. Once a replica accepts one that names a dot nobody has minted yet, the dot
+is in its causal context, and so in every `basis` and snapshot it produces from then on. The replica
+whose dot it is must then fail closed on data from that peer, honest though the peer is. So a replica
+that is shown a dot of its own it has no record of cannot tell whether its own history was lost or
+cloned, or whether some origin forged the removal. It has to continue under a new identifier in both
+cases, because the group would suppress the dot when it is minted.
+
 The check for another quad covers the live store only. Once a dot has been removed, the state
 `(store, context)` no longer records which quad it asserted, and a receiver is not required to keep
 that history. It does not need it for safety: the dot is in the context, so `CRDT-JOIN-1` suppresses
 any later add that carries it, under whichever quad. That no dot is ever minted for two quads is the
-origin's duty under `CRDT-DOT-1`, and an assumption of `CRDT-SEC-1`.
+origin's duty under `CRDT-DOT-1`, and an assumption of `CRDT-SEC-1`. If an origin breaks it, by
+sending different peers one dot under two quads, the damage is lasting: peers with the dot live under
+one quad must reject the additions that name the other and, just as firmly, every honest removal that
+does. The two groups then stay apart until each has removed the quad it holds under that dot.
+
+A receiver may bound the size of its state. Refusing an otherwise valid envelope or snapshot
+because of such a bound is not a rejection under `CRDT-WIRE-4`: the receiver does not add the envelope
+to its journal frontier, and can accept it later, for example once other envelopes have filled the gaps
+in its causal context. Since each envelope carries the whole context as `basis`, a replica that bounds
+the size of envelopes ought to bound its context below that, or it can be left unable to commit.
 
 == Journal frontier, relay, and catch-up
 
@@ -633,9 +649,9 @@ This separate namespace records delete-only and no-op envelopes, which mint no d
 ]
 
 #proposal("CRDT-JOURNAL-2")[
-  A full snapshot #strong[MUST] carry the dataset identifier, complete dot store, complete
-  data causal context, and journal frontier under one format version. Joining snapshot state
-  #strong[MUST] use `CRDT-JOIN-1`. A journal envelope #strong[MAY] be pruned only after a
+  A full snapshot #strong[MUST] carry the dataset identifier, the membership epoch it was taken in,
+  the complete dot store, the complete data causal context, and the journal frontier under one format
+  version. Joining snapshot state #strong[MUST] use `CRDT-JOIN-1`. A journal envelope #strong[MAY] be pruned only after a
   durable snapshot incorporates it and the relay's retention policy guarantees that a peer
   missing it can obtain an equal-or-newer snapshot. Pruning #strong[MUST NOT] discard the
   causal context needed to suppress removed dots.
@@ -777,7 +793,7 @@ more than one role, but a claim for one does not imply another.
   concrete envelopes and #strong[MUST] reject receiver-side re-evaluation.
 ]
 
-The fixture corpus is not part of this greenfield document. These requirements pin what the
+The fixture corpus is not part of this document. These requirements pin what the
 implementation beads must supply before any sparq build claims conformance.
 
 == Assertion groups

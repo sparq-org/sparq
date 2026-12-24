@@ -11,7 +11,7 @@
 //! third-party serialiser's output details.
 
 use crate::CrdtError;
-use crate::id::{Dot, ReplicaId};
+use crate::id::{Dot, MAX_REPLICA_ID_BYTES, ReplicaId};
 use crate::summary::CausalSummary;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -175,6 +175,46 @@ pub(crate) fn write_summary(out: &mut String, summary: &CausalSummary) {
         write_dot(out, dot);
     }
     out.push_str("]}");
+}
+
+/// The most that observing one dot can add to [`basis_size_bound`]: a clock
+/// entry and a cloud entry with the longest identifier.
+pub(crate) const MAX_DOT_SIZE_BOUND: usize = {
+    let id = MAX_REPLICA_ID_BYTES.div_ceil(3) * 4;
+    (id + CLOCK_ENTRY_OVERHEAD) + (id + CLOUD_ENTRY_OVERHEAD + 20)
+};
+/// `"":"",` and the longest counter.
+const CLOCK_ENTRY_OVERHEAD: usize = 6 + 20;
+/// `["",""],`.
+const CLOUD_ENTRY_OVERHEAD: usize = 8;
+
+/// An upper bound on the length of [`write_summary`]'s output for `summary`,
+/// now and after `own` has minted any number of further dots.
+///
+/// It charges a clock entry with the longest counter for `own` and for every
+/// replica `summary` knows, cloud-only ones included. So it does not rise when
+/// a known replica's next dot arrives, and falls when that dot closes a gap.
+pub(crate) fn basis_size_bound(summary: &CausalSummary, own: &ReplicaId) -> usize {
+    let id_len = |replica: &ReplicaId| (replica.as_bytes().len() * 4).div_ceil(3);
+    let clock = summary.clock();
+    let mut size = "{\"clock\":{},\"cloud\":[]}".len();
+    for replica in clock.keys() {
+        size += id_len(replica) + CLOCK_ENTRY_OVERHEAD;
+    }
+    if !clock.contains_key(own) {
+        size += id_len(own) + CLOCK_ENTRY_OVERHEAD;
+    }
+    let mut previous = own;
+    for dot in summary.cloud() {
+        let replica = dot.replica();
+        if replica != previous && replica != own && !clock.contains_key(replica) {
+            size += id_len(replica) + CLOCK_ENTRY_OVERHEAD;
+        }
+        previous = replica;
+        let digits = dot.counter().ilog10() as usize + 1;
+        size += id_len(replica) + CLOUD_ENTRY_OVERHEAD + digits;
+    }
+    size
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +422,47 @@ mod tests {
             out,
             "{\"clock\":{\"cGVlci1h\":\"1\"},\"cloud\":[[\"cGVlci1i\",\"2\"]]}"
         );
+    }
+
+    #[test]
+    fn basis_size_bound_covers_every_later_counter_and_never_rises_as_gaps_fill() {
+        let encoded = |summary: &CausalSummary| {
+            let mut out = String::new();
+            write_summary(&mut out, summary);
+            out.len()
+        };
+        let own = rid(b"own-id");
+        let longest = [7; MAX_REPLICA_ID_BYTES];
+        let mut summary = CausalSummary::new();
+        let mut bound = basis_size_bound(&summary, &own);
+        for (replica, counter) in [
+            (&b"a"[..], 2),
+            (b"a", 1000),
+            (b"bb", 1),
+            (b"ccc", 7),
+            (b"own-id", 1),
+            (&longest, u64::MAX),
+        ] {
+            summary.insert(Dot::new(rid(replica), counter).unwrap());
+            let grown = basis_size_bound(&summary, &own);
+            assert!(grown - bound <= MAX_DOT_SIZE_BOUND);
+            bound = grown;
+            // The same with every clock counter at its longest, `own` included.
+            let mut clock = summary.clock().clone();
+            clock.insert(own.clone(), u64::MAX);
+            clock.values_mut().for_each(|n| *n = u64::MAX);
+            let cloud = summary.cloud().iter();
+            let cloud: Vec<Dot> = cloud.filter(|d| !clock.contains_key(d.replica())).cloned().collect();
+            let latest = CausalSummary::from_parts(clock, cloud).unwrap();
+            assert!(encoded(&latest) <= bound && encoded(&summary) <= bound);
+        }
+        // Closing a gap, and extending a known replica's run, only shrink it.
+        for (replica, counter) in [(&b"a"[..], 1), (b"bb", 2), (b"own-id", 2)] {
+            summary.insert(Dot::new(rid(replica), counter).unwrap());
+            let after = basis_size_bound(&summary, &own);
+            assert!(after <= bound);
+            bound = after;
+        }
     }
 
     #[test]
