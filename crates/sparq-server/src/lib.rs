@@ -47,6 +47,8 @@ pub mod redact;
 pub mod http;
 #[cfg(feature = "server")]
 mod self_wake;
+#[cfg(feature = "server")]
+mod small_query;
 
 /// (sq-r5bv, gh-50) **Stable HTTP error/status contract** — the consumer-facing
 /// transient-vs-permanent classification a client should encode (which status codes/messages

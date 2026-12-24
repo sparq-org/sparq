@@ -1,0 +1,838 @@
+//! Answers a basic graph pattern on the request thread when its whole cost is
+//! provably tiny.
+//!
+//! Handing a query to the blocking pool costs more than a short index join.
+//! This module joins a plain BGP by index lookups under one hard cap on the
+//! work it does: index searches, index rows read and terms decoded. It pays
+//! for each step before taking it and declines when the cap would be passed,
+//! so a wrong estimate costs at most the cap and never a long scan. A
+//! declined query goes to the engine unchanged.
+//!
+//! Only raw in-memory indexes without pending updates qualify. There a range
+//! is a borrowed slice whose exact size is known before any row is read, and
+//! no lookup can block on a page or decode a compressed block.
+
+use std::borrow::Cow;
+
+use oxrdf::{Term, Variable};
+use spargebra::algebra::GraphPattern;
+use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
+use spargebra::Query;
+use sparq_core::dict::{self, Id, TermParts};
+use sparq_core::store::{Pattern, Perm};
+use sparq_core::Graph;
+use sparq_engine::{PreparedQuery, QueryBudget};
+
+/// These keep the request thread busy for tens of microseconds at most, even
+/// when every search misses the CPU caches.
+const MAX_PATTERNS: usize = 12;
+const MAX_VARIABLES: usize = 16;
+/// Work is counted in units of one index row. A search of a whole index can
+/// miss the CPU caches a dozen times, reading a term a few times.
+const MAX_WORK: usize = 1800;
+const SEARCH: usize = 16;
+const TERM: usize = 6;
+const NARROW: usize = 2;
+const SUBJECT_SLOTS: usize = 128;
+const MAX_TERM_BYTES: usize = 8 * 1024;
+/// Hashing a constant and repeating a variable name cost per byte.
+const MAX_CONSTANT_BYTES: usize = 1024;
+const MAX_NAME_BYTES: usize = 128;
+/// Far below the size at which the engine's own document would be split into
+/// more than one chunk, so the response framing cannot differ.
+const MAX_BODY_BYTES: usize = 32 * 1024;
+
+/// The SPARQL JSON document of a plain `SELECT` over one small BGP.
+pub(crate) fn select_json(
+    graph: &Graph,
+    query: &PreparedQuery,
+    budget: &QueryBudget,
+) -> Option<String> {
+    let Query::Select {
+        dataset: None,
+        pattern: GraphPattern::Project { inner, variables },
+        base_iri: None,
+    } = query.query()
+    else {
+        return None;
+    };
+    if variables.len() > MAX_VARIABLES
+        || variables.iter().any(|v| v.as_str().len() > MAX_NAME_BYTES)
+    {
+        return None;
+    }
+    guarded(graph, query, budget, inner, |table| {
+        let body = table.to_json(graph, variables)?;
+        (body.len() <= MAX_BODY_BYTES).then_some(body)
+    })
+}
+
+/// Whether a small BGP has a solution.
+pub(crate) fn ask(graph: &Graph, query: &PreparedQuery, budget: &QueryBudget) -> Option<bool> {
+    let Query::Ask {
+        dataset: None,
+        pattern,
+        base_iri: None,
+    } = query.query()
+    else {
+        return None;
+    };
+    // The parser wraps the ASK body in a projection over its variables.
+    let body = match pattern {
+        GraphPattern::Project { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    guarded(graph, query, budget, body, |table| Some(!table.is_empty()))
+}
+
+fn guarded<T>(
+    graph: &Graph,
+    query: &PreparedQuery,
+    budget: &QueryBudget,
+    body: &GraphPattern,
+    finish: impl FnOnce(&Table) -> Option<T>,
+) -> Option<T> {
+    let GraphPattern::Bgp { patterns } = body else {
+        return None;
+    };
+    // Working-set limits can refuse intermediate results of the engine's own
+    // plan. Leave those, and cancellation, to the worker.
+    if patterns.is_empty()
+        || patterns.len() > MAX_PATTERNS
+        || budget.max_rows.is_some()
+        || budget.max_bytes.is_some()
+        || budget.cancel.is_some()
+        || !can_probe_inline(graph, query)
+    {
+        return None;
+    }
+    // The worker maps an engine panic to its own response. Let it.
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        finish(&join(graph, patterns)?)
+    }))
+    .unwrap_or(None);
+    // A late result must go through the normal budget error mapping.
+    if budget
+        .deadline
+        .is_some_and(|end| std::time::Instant::now() >= end)
+    {
+        return None;
+    }
+    answer
+}
+
+/// Whether index and dictionary lookups on `graph` cost what they seem to.
+pub(crate) fn can_probe_inline(graph: &Graph, query: &PreparedQuery) -> bool {
+    query.versions().is_empty()
+        // The worker would not inherit a caller's thread-local empty default.
+        && !sparq_engine::view_empties_default_graph()
+        && !graph.store().has_overlay()
+        && graph.has_raw_memory_indexes()
+}
+
+/// A query variable, or a blank node of the pattern, which joins like a
+/// variable but can never be projected.
+#[derive(Clone, Copy, PartialEq)]
+enum Name<'q> {
+    Variable(&'q str),
+    Blank(&'q str),
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Constant(Id),
+    Column(usize),
+}
+
+/// Solutions as rows of ids, one column per name. A name that no joined
+/// pattern has bound yet holds `NO_ID`.
+struct Table<'q> {
+    names: Vec<Name<'q>>,
+    cells: Vec<Id>,
+    /// Work the join left over.
+    work: usize,
+}
+
+impl<'q> Table<'q> {
+    fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    fn column(&mut self, name: Name<'q>) -> Option<usize> {
+        let (Name::Variable(text) | Name::Blank(text)) = name;
+        if let Some(column) = self.names.iter().position(|known| *known == name) {
+            return Some(column);
+        }
+        if self.names.len() == MAX_VARIABLES || text.len() > MAX_NAME_BYTES {
+            return None;
+        }
+        self.names.push(name);
+        Some(self.names.len() - 1)
+    }
+
+    fn to_json(&self, graph: &Graph, variables: &[Variable]) -> Option<String> {
+        let width = self.names.len().max(1);
+        let columns: Vec<Option<usize>> = variables
+            .iter()
+            .map(|v| {
+                self.names
+                    .iter()
+                    .position(|n| *n == Name::Variable(v.as_str()))
+            })
+            .collect();
+        if self.cells.len() / width * variables.len() * TERM > self.work {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut rows = Vec::with_capacity(self.cells.len() / width);
+        for row in self.cells.chunks_exact(width) {
+            let mut terms = Vec::with_capacity(columns.len());
+            for column in &columns {
+                terms.push(match column {
+                    // Projected, but not part of the pattern.
+                    None => None,
+                    Some(column) => {
+                        let id = row[*column];
+                        bytes += term_bytes(graph, id)?;
+                        if bytes > MAX_TERM_BYTES {
+                            return None;
+                        }
+                        Some(graph.dict().term(id))
+                    }
+                });
+            }
+            rows.push(terms);
+        }
+        Some(sparq_engine::json::to_sparql_json_rows(variables, &rows))
+    }
+}
+
+/// The text a term adds to the document, known without copying it. A triple
+/// term nests to any depth, so leave those to the engine.
+fn term_bytes(graph: &Graph, id: Id) -> Option<usize> {
+    if dict::is_inline(id) {
+        return Some(0);
+    }
+    match graph.dict().term_parts(id) {
+        TermParts::Iri { prefix, suffix } => Some(prefix.len() + suffix.len()),
+        TermParts::Lit {
+            value,
+            datatype,
+            lang,
+        } => Some(value.len() + datatype.len() + lang.map_or(0, str::len)),
+        TermParts::Blank(label) => Some(label.len()),
+        TermParts::Triple(_) => None,
+    }
+}
+
+/// Index rows and the permutation that lays them out.
+#[derive(Clone, Copy)]
+struct Range<'g> {
+    rows: &'g [[Id; 3]],
+    order: [usize; 3],
+}
+
+/// Index access that pays for its work before doing it.
+struct Reader<'g> {
+    graph: &'g Graph,
+    work: usize,
+    /// All triples of the last subject. The patterns of a star share their
+    /// subject, so only the first one searches the whole index.
+    subject: (Id, &'g [[Id; 3]]),
+    /// Earlier subjects, for stars around more than one. Filled on demand.
+    earlier: Vec<(Id, &'g [[Id; 3]])>,
+}
+
+impl<'g> Reader<'g> {
+    fn new(graph: &'g Graph) -> Self {
+        Self {
+            graph,
+            work: MAX_WORK,
+            subject: (dict::NO_ID, &[]),
+            earlier: Vec::new(),
+        }
+    }
+
+    fn spend(&mut self, work: usize) -> Option<()> {
+        self.work = self.work.checked_sub(work)?;
+        Some(())
+    }
+
+    fn search(&mut self, key: &Pattern) -> Option<Range<'g>> {
+        self.spend(SEARCH)?;
+        let scan = self.graph.store().scan(key);
+        match scan.rows {
+            Cow::Borrowed(rows) => Some(Range {
+                rows,
+                order: scan.perm.order(),
+            }),
+            Cow::Owned(_) => None,
+        }
+    }
+
+    /// Makes `subject` the last one, searching for it unless it is known.
+    fn locate(&mut self, subject: Id) -> Option<()> {
+        let slot = |id: Id| id as usize % SUBJECT_SLOTS;
+        if self.subject.0 != dict::NO_ID {
+            if self.earlier.is_empty() {
+                self.earlier.resize(SUBJECT_SLOTS, (dict::NO_ID, &[]));
+            }
+            self.earlier[slot(self.subject.0)] = self.subject;
+        }
+        self.subject = match self.earlier.get(slot(subject)) {
+            Some(known) if known.0 == subject => *known,
+            _ => {
+                let all = self.search(&[Some(subject), None, None])?;
+                // Every other order sorts the predicates of a subject apart.
+                if all.order != Perm::Spo.order() {
+                    return None;
+                }
+                (subject, all.rows)
+            }
+        };
+        Some(())
+    }
+
+    /// The exact range of `key`. None of its rows has been read or paid for.
+    fn range(&mut self, key: &Pattern) -> Option<Range<'g>> {
+        let (subject, predicate, object) = match *key {
+            [Some(s), Some(p), o] => (s, p, o),
+            _ => return self.search(key),
+        };
+        if self.subject.0 != subject {
+            self.locate(subject)?;
+        }
+        self.spend(NARROW)?;
+        let rows = self.subject.1;
+        let from = [predicate, object.unwrap_or(Id::MIN)];
+        let to = [predicate, object.unwrap_or(Id::MAX)];
+        let start = rows.partition_point(|row| [row[1], row[2]] < from);
+        let rows = &rows[start..];
+        let end = rows.partition_point(|row| [row[1], row[2]] <= to);
+        Some(Range {
+            rows: &rows[..end],
+            order: Perm::Spo.order(),
+        })
+    }
+}
+
+struct Step<'g> {
+    slots: [Slot; 3],
+    /// The exact number of triples that match the constants alone.
+    matches: usize,
+    /// Those triples, when a constant subject or object narrows them.
+    range: Option<Range<'g>>,
+}
+
+impl Step<'_> {
+    /// The fixed positions for one row: constants and columns bound so far.
+    fn key(&self, row: &[Id]) -> Pattern {
+        self.slots.map(|slot| match slot {
+            Slot::Constant(id) => Some(id),
+            Slot::Column(column) => Some(row[column]).filter(|id| *id != dict::NO_ID),
+        })
+    }
+
+    /// Mean matches per row for a pattern that shares a bound column.
+    /// `None` when the statistics say nothing about it.
+    fn fan_out(&self, graph: &Graph, key: &Pattern) -> Option<f64> {
+        let (subject, object) = match key {
+            [Some(_), Some(_), Some(_)] => return Some(1.0),
+            [s, Some(_), o] => (s.is_some(), o.is_some()),
+            _ => return None,
+        };
+        let Slot::Constant(predicate) = self.slots[1] else {
+            return None;
+        };
+        let stat = graph.store().pred_stat(predicate)?;
+        let distinct = match (subject, object) {
+            (true, _) => stat.ndv_subj,
+            (_, true) => stat.ndv_obj,
+            _ => return None,
+        };
+        Some(stat.count as f64 / distinct.max(1) as f64)
+    }
+
+    /// Appends `row` extended by every triple of `range` that agrees with it.
+    fn extend(&self, range: &Range<'_>, row: &[Id], out: &mut Vec<Id>) {
+        for triple in range.rows {
+            let start = out.len();
+            out.extend_from_slice(row);
+            let agrees =
+                range
+                    .order
+                    .iter()
+                    .zip(triple)
+                    .all(|(&position, &id)| match self.slots[position] {
+                        Slot::Constant(constant) => constant == id,
+                        Slot::Column(column) => {
+                            let cell = &mut out[start + column];
+                            if *cell == dict::NO_ID {
+                                *cell = id;
+                            }
+                            *cell == id
+                        }
+                    });
+            if !agrees {
+                out.truncate(start);
+            }
+        }
+    }
+}
+
+/// Every solution of the pattern, or `None` when finding them could cost more
+/// than the cap allows.
+fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
+    // Exact counts and distinct values bound the work before it starts.
+    if !graph.store().has_exact_pred_stats() {
+        return None;
+    }
+    let mut table = Table {
+        names: Vec::with_capacity(MAX_VARIABLES),
+        cells: Vec::new(),
+        work: 0,
+    };
+    let mut reader = Reader::new(graph);
+    let mut steps = Vec::with_capacity(patterns.len());
+    for triple in patterns {
+        let mut slots = [Slot::Constant(dict::NO_ID); 3];
+        let mut key = [None; 3];
+        for position in 0..3 {
+            let slot = match compile(graph, &mut table, triple, position)? {
+                Some(slot) => slot,
+                // A term the dictionary lacks matches nothing.
+                None => return Some(table),
+            };
+            if let Slot::Constant(id) = slot {
+                key[position] = Some(id);
+            }
+            slots[position] = slot;
+        }
+        let range = if key[0].is_some() || key[2].is_some() {
+            Some(reader.search(&key)?)
+        } else {
+            None
+        };
+        let matches = match (&range, key[1]) {
+            (Some(range), _) => range.rows.len(),
+            (None, Some(p)) => graph.store().pred_stat(p).map_or(0, |stat| stat.count),
+            (None, None) => graph.store().len(),
+        };
+        if matches == 0 {
+            return Some(table);
+        }
+        steps.push(Step {
+            slots,
+            matches,
+            range,
+        });
+    }
+
+    // A pattern of constants only still has one (empty) solution to extend.
+    let width = table.names.len().max(1);
+    let mut rows = vec![dict::NO_ID; width];
+    let mut joined = Vec::with_capacity(width);
+    // Columns whose subjects have been looked up for every row.
+    let mut located = [false; MAX_VARIABLES];
+    while !steps.is_empty() {
+        let count = rows.len() / width;
+        // Every row has the same columns bound.
+        let bound = &rows[..width];
+        let (next, shares, fan_out) = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| {
+                let shares = step.slots.iter().any(
+                    |slot| matches!(slot, Slot::Column(column) if bound[*column] != dict::NO_ID),
+                );
+                let fan_out = if shares {
+                    step.fan_out(graph, &step.key(bound))?
+                } else {
+                    f64::INFINITY
+                };
+                let fan_out = fan_out.min(step.matches as f64);
+                Some((index, shares, fan_out))
+            })
+            .min_by(|(_, _, a), (_, _, b)| a.total_cmp(b))?;
+        let step = steps.swap_remove(next);
+        // Decline before reading anything when this step and the ones after
+        // it are expected to pass the cap. The size of a range that every row
+        // extends is exact. For a lookup per row only a mean is known, which
+        // leaves out the rows that find nothing, so take one match per row.
+        let read = count as f64 * fan_out;
+        let kept = if shares { count as f64 } else { read };
+        let subject = match step.slots[0] {
+            Slot::Column(column) if bound[column] != dict::NO_ID => Some(column),
+            _ => None,
+        };
+        let now = match subject {
+            _ if !shares => 0,
+            Some(column) if located[column] => NARROW,
+            _ => SEARCH,
+        };
+        if let Some(column) = subject {
+            located[column] = true;
+        }
+        let mut seen = located;
+        let later: usize = steps
+            .iter()
+            .map(|step| match step.slots[0] {
+                Slot::Column(column) if !std::mem::replace(&mut seen[column], true) => SEARCH,
+                _ => NARROW,
+            })
+            .sum();
+        if (count * now) as f64 + read + kept * later as f64 > reader.work as f64 {
+            return None;
+        }
+        joined.clear();
+        if shares {
+            let mut last: Option<(Pattern, Range<'_>)> = None;
+            for row in rows.chunks_exact(width) {
+                let key = step.key(row);
+                // Rows that one solution fanned out to are adjacent.
+                let range = match last {
+                    Some((known, range)) if known == key => range,
+                    _ => reader.range(&key)?,
+                };
+                last = Some((key, range));
+                reader.spend(range.rows.len())?;
+                step.extend(&range, row, &mut joined);
+            }
+        } else {
+            reader.spend(count.checked_mul(step.matches)?)?;
+            let range = match step.range {
+                Some(range) => range,
+                None => reader.search(&step.key(bound))?,
+            };
+            for row in rows.chunks_exact(width) {
+                step.extend(&range, row, &mut joined);
+            }
+        }
+        if joined.is_empty() {
+            return Some(table);
+        }
+        std::mem::swap(&mut rows, &mut joined);
+    }
+    table.cells = rows;
+    table.work = reader.work;
+    Some(table)
+}
+
+/// The slot of one position. `None` declines, `Some(None)` is a constant that
+/// does not occur in the graph.
+fn compile<'q>(
+    graph: &Graph,
+    table: &mut Table<'q>,
+    triple: &'q TriplePattern,
+    position: usize,
+) -> Option<Option<Slot>> {
+    let term = match position {
+        0 => &triple.subject,
+        1 => {
+            return match &triple.predicate {
+                NamedNodePattern::NamedNode(p) => {
+                    constant(graph, p.as_str().len(), || p.clone().into())
+                }
+                NamedNodePattern::Variable(v) => table
+                    .column(Name::Variable(v.as_str()))
+                    .map(|column| Some(Slot::Column(column))),
+            }
+        }
+        _ => &triple.object,
+    };
+    match term {
+        TermPattern::NamedNode(n) => constant(graph, n.as_str().len(), || n.clone().into()),
+        TermPattern::Literal(l) => {
+            let bytes =
+                l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len);
+            constant(graph, bytes, || l.clone().into())
+        }
+        TermPattern::Variable(v) => table
+            .column(Name::Variable(v.as_str()))
+            .map(|column| Some(Slot::Column(column))),
+        TermPattern::BlankNode(b) => table
+            .column(Name::Blank(b.as_str()))
+            .map(|column| Some(Slot::Column(column))),
+        #[allow(unreachable_patterns)] // Triple terms exist under a parser feature.
+        _ => None,
+    }
+}
+
+fn constant(graph: &Graph, bytes: usize, term: impl FnOnce() -> Term) -> Option<Option<Slot>> {
+    if bytes > MAX_CONSTANT_BYTES {
+        return None;
+    }
+    Some(graph.id_of(&term()).map(Slot::Constant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prepare(text: &str) -> PreparedQuery {
+        PreparedQuery::parse(text).unwrap()
+    }
+
+    fn select(graph: &Graph, text: &str) -> Option<String> {
+        select_json(graph, &prepare(text), &QueryBudget::default())
+    }
+
+    /// The head and the sorted solutions of a JSON document.
+    fn solutions(json: &str) -> (serde_json::Value, Vec<String>) {
+        let mut document: serde_json::Value = serde_json::from_str(json).unwrap();
+        let rows = document["results"]["bindings"].as_array().unwrap();
+        let mut rows: Vec<_> = rows.iter().map(ToString::to_string).collect();
+        rows.sort();
+        (document["head"].take(), rows)
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 20) as usize % n
+        }
+
+        fn pick(&mut self, from: &[&str]) -> String {
+            from[self.below(from.len())].to_owned()
+        }
+    }
+
+    #[test]
+    fn random_patterns_match_the_engine() {
+        const NODES: [&str; 6] = [":a", ":b", ":c", ":d", ":p", "_:n"];
+        const LITERALS: [&str; 6] = [
+            "1",
+            "01",
+            "\"x\"",
+            "\"x\"@en",
+            "\"q\\\"\\n\"",
+            "\"2020-01-01\"^^<urn:t>",
+        ];
+        const PREDICATES: [&str; 4] = [":p", ":q", ":r", ":absent"];
+        const VARIABLES: [&str; 5] = ["?v", "?b", "?x", "?y", "_:b"];
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut answered, mut nonempty, mut multiple) = (0, 0, 0);
+        for _ in 0..60 {
+            let mut ttl = String::from("@prefix : <urn:> .\n");
+            for _ in 0..random.below(40) {
+                let object = if random.below(3) == 0 {
+                    random.pick(&LITERALS)
+                } else {
+                    random.pick(&NODES)
+                };
+                let subject = random.pick(&NODES);
+                let predicate = random.pick(&PREDICATES[..3]);
+                ttl.push_str(&format!("{subject} {predicate} {object} .\n"));
+            }
+            let graph = Graph::load_str(&ttl, "turtle").unwrap();
+            for _ in 0..60 {
+                let mut body = String::new();
+                for _ in 0..=random.below(4) {
+                    let subject = match random.below(3) {
+                        0 => random.pick(&NODES[..5]),
+                        _ => random.pick(&VARIABLES),
+                    };
+                    let predicate = match random.below(5) {
+                        0 => random.pick(&VARIABLES[..4]),
+                        _ => random.pick(&PREDICATES),
+                    };
+                    let object = match random.below(6) {
+                        0 => random.pick(&NODES[..5]),
+                        1 => random.pick(&LITERALS),
+                        _ => random.pick(&VARIABLES),
+                    };
+                    body.push_str(&format!("{subject} {predicate} {object} . "));
+                }
+                let head = random.pick(&["*", "?v", "?b ?v", "?y ?missing ?x"]);
+                let text = format!("PREFIX : <urn:> SELECT {head} WHERE {{ {body} }}");
+                if let Some(json) = select(&graph, &text) {
+                    let expected = sparq_engine::query_json(&graph, &text).unwrap();
+                    let (got, want) = (solutions(&json), solutions(&expected));
+                    assert_eq!(got, want, "{text}\n{ttl}");
+                    assert_eq!(json.len(), expected.len());
+                    answered += 1;
+                    nonempty += usize::from(!want.1.is_empty());
+                    multiple += usize::from(want.1.len() > 1);
+                }
+                let text = format!("PREFIX : <urn:> ASK {{ {body} }}");
+                let query = prepare(&text);
+                if let Some(answer) = ask(&graph, &query, &QueryBudget::default()) {
+                    let expected = sparq_engine::ask_prepared(&graph, &query).unwrap();
+                    assert_eq!(answer, expected, "{text}\n{ttl}");
+                }
+            }
+        }
+        assert!(answered > 1500, "{answered}");
+        assert!(nonempty > 400, "{nonempty}");
+        assert!(multiple > 200, "{multiple}");
+    }
+
+    #[test]
+    fn a_skewed_join_stops_at_the_cap() {
+        // On average each :p subject has two objects. One has thousands.
+        let mut ttl = String::from("@prefix : <urn:> . :hub :to :many . :x :to :few . :few :p 1 .");
+        for n in 0..5000 {
+            ttl.push_str(&format!(" :many :p {n} . :s{n} :p {n} ."));
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        let run = |start: &str| {
+            let text = format!("PREFIX : <urn:> SELECT * WHERE {{ {start} :to ?m . ?m :p ?o }}");
+            select(&graph, &text)
+        };
+        assert!(run(":x").unwrap().contains("\"value\":\"1\""));
+        assert!(run(":hub").is_none());
+        // Writing no terms does not make the join itself cheap.
+        let text = "PREFIX : <urn:> ASK { :hub :to ?m . ?m :p ?o }";
+        assert!(ask(&graph, &prepare(text), &QueryBudget::default()).is_none());
+        // Reading a range is paid for in full before its first row.
+        let mut reader = Reader::new(&graph);
+        assert!(reader.spend(MAX_WORK).is_some());
+        assert!(reader.spend(1).is_none());
+        let id = |name: &str| {
+            graph.id_of(&oxrdf::NamedNode::new_unchecked(format!("urn:{name}")).into())
+        };
+        assert!(reader.range(&[id("x"), id("to"), None]).is_none());
+    }
+
+    #[test]
+    fn a_star_searches_the_index_once_per_subject() {
+        let ttl = "@prefix : <urn:> . :s :p 1 ; :q 2 ; :r 3 . :t :p 1 .";
+        let graph = Graph::load_str(ttl, "turtle").unwrap();
+        let id = |name: &str| {
+            graph.id_of(&oxrdf::NamedNode::new_unchecked(format!("urn:{name}")).into())
+        };
+        let mut reader = Reader::new(&graph);
+        for (subject, predicate, rows, cost) in [
+            ("s", "p", 1, SEARCH + NARROW),
+            ("s", "q", 1, NARROW),
+            ("s", "r", 1, NARROW),
+            ("t", "p", 1, SEARCH + NARROW),
+            ("t", "q", 0, NARROW),
+        ] {
+            let before = reader.work;
+            let range = reader.range(&[id(subject), id(predicate), None]).unwrap();
+            assert_eq!(range.rows.len(), rows);
+            assert_eq!(before - reader.work, cost);
+        }
+    }
+
+    #[test]
+    fn subjects_that_share_a_slot_replace_each_other() {
+        let ttl: String = (0..=2 * SUBJECT_SLOTS)
+            .map(|n| format!("<urn:s{n}> <urn:p> \"{n}\" .\n"))
+            .collect();
+        let graph = Graph::load_str(&ttl, "nt").unwrap();
+        let mut reader = Reader::new(&graph);
+        reader.work = usize::MAX;
+        for _ in 0..2 {
+            for [s, p, o] in graph.iter_ids() {
+                assert_eq!(
+                    reader.range(&[Some(s), Some(p), None]).unwrap().rows,
+                    [[s, p, o]]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_answers_and_long_terms_decline() {
+        let mut ttl = String::from("@prefix : <urn:> .");
+        // Short enough to write, too many terms to read.
+        for n in 0..280 {
+            ttl.push_str(&format!(" :wide :p {n} ."));
+        }
+        ttl.push_str(&format!(
+            " :long :p \"{}\" .",
+            "x".repeat(MAX_TERM_BYTES + 1)
+        ));
+        ttl.push_str(&format!(" :quoted :p \"{}\" .", "\\u0001".repeat(6000)));
+        ttl.push_str(" :short :p :o .");
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        for (subject, answered) in [
+            ("short", true),
+            ("wide", false),
+            ("long", false),
+            ("quoted", false),
+        ] {
+            let text = format!("SELECT * WHERE {{ <urn:{subject}> <urn:p> ?o }}");
+            assert_eq!(select(&graph, &text).is_some(), answered, "{subject}");
+            // Existence needs no terms.
+            let text = format!("ASK {{ <urn:{subject}> <urn:p> ?o }}");
+            let answer = ask(&graph, &prepare(&text), &QueryBudget::default());
+            assert_eq!(answer, Some(true), "{subject}");
+        }
+    }
+
+    #[test]
+    fn anything_but_a_plain_pattern_on_raw_indexes_declines() {
+        let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        let plain = "SELECT * WHERE { <urn:s> <urn:p> ?o }";
+        let query = prepare(plain);
+        let unlimited = QueryBudget::default();
+        assert!(select_json(&graph, &query, &unlimited).is_some());
+        for budget in [
+            QueryBudget {
+                max_rows: Some(1),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_bytes: Some(1),
+                ..Default::default()
+            },
+            QueryBudget {
+                deadline: Some(std::time::Instant::now()),
+                ..Default::default()
+            },
+            QueryBudget::cancelled_by(Default::default()),
+        ] {
+            assert!(select_json(&graph, &query, &budget).is_none());
+        }
+        let long = "x".repeat(MAX_CONSTANT_BYTES);
+        for text in [
+            "SELECT * FROM <urn:g> WHERE { <urn:s> <urn:p> ?o }".to_owned(),
+            format!("BASE <urn:x> {plain}"),
+            format!("VERSION \"1.2\" {plain}"),
+            format!("{plain} LIMIT 1"),
+            format!("{plain} ORDER BY ?o"),
+            "SELECT DISTINCT * WHERE { <urn:s> <urn:p> ?o }".into(),
+            "SELECT (?o AS ?x) WHERE { <urn:s> <urn:p> ?o }".into(),
+            "SELECT * WHERE { <urn:s> <urn:p> ?o FILTER(?o != <urn:x>) }".into(),
+            "SELECT * WHERE { <urn:s> <urn:p> ?o OPTIONAL { ?o <urn:p> ?x } }".into(),
+            "SELECT * WHERE { { <urn:s> <urn:p> ?o } UNION { ?o <urn:p> <urn:s> } }".into(),
+            "SELECT * WHERE { <urn:s> <urn:p>+ ?o }".into(),
+            "SELECT * WHERE { GRAPH <urn:g> { <urn:s> <urn:p> ?o } }".into(),
+            "SELECT * WHERE { <urn:s> <urn:p> <<( ?a ?b ?c )>> }".into(),
+            "SELECT * WHERE { }".into(),
+            format!("SELECT * WHERE {{ <urn:{long}> <urn:p> ?o }}"),
+            format!(
+                "SELECT ?{} WHERE {{ <urn:s> <urn:p> ?o }}",
+                &long[..=MAX_NAME_BYTES]
+            ),
+            format!(
+                "SELECT * WHERE {{ {} }}",
+                "<urn:s> <urn:p> ?o . ".repeat(MAX_PATTERNS + 1)
+            ),
+        ] {
+            assert!(select(&graph, &text).is_none(), "{text}");
+        }
+        let compressed = graph.fork().into_compressed();
+        assert!(select(&compressed, plain).is_none());
+        let view = sparq_engine::DatasetView {
+            base: &graph,
+            named: Default::default(),
+            default: sparq_engine::DefaultGraphMode::Empty,
+        };
+        assert!(sparq_engine::with_view(&view, || select(&graph, plain)).is_none());
+        let [s, p, o] = graph
+            .iter_ids()
+            .next()
+            .unwrap()
+            .map(|id| graph.dict().term(id));
+        graph.remove_triple(s, p, o).unwrap();
+        assert!(select(&graph, plain).is_none());
+    }
+}
