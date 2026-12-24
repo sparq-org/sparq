@@ -32,8 +32,8 @@ or exposes HTTP/3 yet.
   whole thing behind a default-off feature. External helper crates exist
   (`h3-axum`, `libhttp3`, `h3x`) but are early/thin — the design does **not**
   depend on them; it drives `h3` directly and dispatches into the shared
-  `axum::Router` via `tower::Service`. The helper pins `h3` 0.0.8,
-  `h3-quinn` 0.0.10, and Quinn 0.11; `Cargo.lock` remains the authoritative
+  `axum::Router` via `tower::Service`. The helper pins `h3` 0.0.9,
+  `h3-quinn` 0.0.12, and Quinn 0.11; `Cargo.lock` remains the authoritative
   resolved dependency set.
 - **This is a work box (EC2).** No timings are canonical; none are quoted.
 

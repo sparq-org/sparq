@@ -1550,6 +1550,11 @@ impl Dict {
         self.intern_iri_parts(prefix, suffix)
     }
 
+    /// Release spare term slots after a bounded bulk load, retaining every id.
+    pub(crate) fn shrink_term_capacity(&mut self) {
+        self.terms.shrink_to_fit();
+    }
+
     /// Interns an IRI whose parts already match the boundary from `split_iri`.
     /// Both hashing and equality require that same split across all callers.
     #[inline]
