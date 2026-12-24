@@ -539,6 +539,8 @@ std::thread_local! {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static LAST_COLUMN_SEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static KEYED_STAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static MERGED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -557,7 +559,7 @@ pub(super) fn observe_scan(_pattern: IdPattern) {
     not(target_arch = "wasm32")
 ))]
 #[test]
-fn small_key_list_merges_only_with_a_planned_large_scan() {
+fn key_list_merge_preserves_payload_order_and_selective_probes() {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::{Perm, BUILT};
 
@@ -570,6 +572,7 @@ fn small_key_list_merges_only_with_a_planned_large_scan() {
             ttl.push_str(&format!(" :s{i} :key 3 ."));
         }
     }
+    ttl.push_str("\n:s0 :small 2, 3 . :s1 :small 4 ; :other 7 . :s22 :small 5, 6 .");
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
     let pso = BUILT.contains(&Perm::Pso);
@@ -581,6 +584,12 @@ fn small_key_list_merges_only_with_a_planned_large_scan() {
     let compressed = graph.fork().into_compressed();
     let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
     for (graph, keys, data, filter, direct) in [
+        (&graph, "?s :key 3", "?s :small ?o", None, pso),
+        (&graph, "?s :key 1", "?s :other ?o", None, pso),
+        (&graph, "?s :key 1", "?s :small ?o", None, false),
+        (&graph, "?s :key 3", "?s :small ?o", gt, false),
+        (&updated, "?s :key 3", "?s :small ?o", None, false),
+        (&compressed, "?s :key 3", "?s :small ?o", None, false),
         (&graph, "?s :key 1", "?s :p ?o", None, pso),
         (&graph, "?s :key 2", "?s :p ?o", None, pso),
         (&graph, "?s :key 3", "?s :p ?o", None, pso),
@@ -698,8 +707,12 @@ fn merged_scans_match_materialised_leaves_in_order() {
                 let reference = join_bindings(leaf(i), leaf(j));
                 let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
                 MERGED_SCANS.take();
+                LAST_COLUMN_SEEKS.take();
                 let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
                 assert_eq!(MERGED_SCANS.take(), usize::from(expected[i]), "{body}");
+                if expected[i] {
+                    assert_eq!(LAST_COLUMN_SEEKS.take(), 0, "{body}");
+                }
                 assert_eq!(actual.vars, reference.vars, "{body}");
                 assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
                 assert_eq!(actual.rows, reference.rows, "{body}");
@@ -1484,6 +1497,28 @@ fn keyed_star_matches_materialized_joins_in_order() {
         });
         assert!(KEYED_STAR.take());
         assert_eq!(err, "query budget exceeded (cancelled)");
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn keyed_star_skips_known_gaps_without_reprobing_subjects() {
+    let left: Vec<_> = (1..=1026).map(|i| [1, 2, i]).collect();
+    let right = [[1, 2, 1], [1, 2, 1025], [1, 2, 1026]];
+    let payload = [[3, 1025, 7], [3, 1025, 8], [3, 1026, 9]];
+    for (a, b) in [(&left[..], &right[..]), (&right[..], &left[..])] {
+        LAST_COLUMN_SEEKS.take();
+        let i = bind_seek(a, 2, payload[0][1]);
+        let j = bind_seek(b, 2, payload[0][1]);
+        assert_eq!(LAST_COLUMN_SEEKS.take(), 2);
+        let expected = merge_keyed_star(&a[i..], &b[j..], &payload, None);
+        assert_eq!(expected.len(), payload.len());
+        assert_eq!(merge_keyed_star(a, b, &payload, None), expected);
+        assert_eq!(LAST_COLUMN_SEEKS.take(), 0);
     }
 }
 

@@ -888,6 +888,10 @@ fn probe_unique_batches(probe: &[Row], emit: impl Fn(&[Row], &mut Vec<Row>)) -> 
 /// Skip a gap between successive bind keys. Exponential search keeps adjacent
 /// probes cheap and avoids walking the intervening rows of a sparse index.
 pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+    #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+    if col == 2 {
+        wcoj_tests::LAST_COLUMN_SEEKS.set(wcoj_tests::LAST_COLUMN_SEEKS.get() + 1);
+    }
     let mut start = 0;
     let mut step = 1;
     while start + step <= rows.len() && rows[start + step - 1][col] < key {
@@ -3847,6 +3851,17 @@ pub(super) fn try_keyed_star(
     Some(Bindings::new(vars, rows, sorted_by))
 }
 
+/// Advance an ordered merge after comparing its two heads. The first
+/// row is already below the target, so start at its neighbour and gallop
+/// only if that key also falls short.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[inline]
+fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
+    let below = |row: &[Id; 3]| row[col] < key;
+    debug_assert!(below(&rows[0]));
+    &rows[equal_run_len(rows, below)..]
+}
+
 /// Intersect the two unique subject ranges and one payload on the same
 /// ID. With two payloads, seek the second only for surviving subjects and
 /// expand in the original left-major order.
@@ -3874,11 +3889,11 @@ pub(super) fn merge_keyed_star(
         }
         let key = u[2].max(v[2]).max(p[1]);
         if u[2] < key {
-            left = &left[bind_seek(left, 2, key)..];
+            left = skip_below(left, 2, key);
             continue;
         }
         if v[2] < key {
-            right = &right[bind_seek(right, 2, key)..];
+            right = skip_below(right, 2, key);
             continue;
         }
         if p[1] < key {
@@ -4032,14 +4047,18 @@ pub(super) fn try_project_scans(
     let (Leaf(i), Leaf(j)) = (l, r) else {
         return None;
     };
-    // A generic tree may materialise a large PSO leaf even for a small
-    // key list. Merge borrowed ranges unless probes could save a full
-    // parallel scan. An indexed plan already made its own probe decision.
+    // A generic tree would materialise both small leaves. Merge the
+    // borrowed ranges when the payload is no larger than the key list.
+    // Respect indexed probes and probes that save a full parallel scan.
     #[cfg(feature = "parallel")]
     let planned_merge = prepared[*i].est >= PAR_THRESHOLD
         || indexed_merge.unwrap_or_else(|| {
-            prepared[*j].est >= PAR_THRESHOLD
-                && !prepared[*j].saves_parallel_scan(prepared[*i].est, BIND_PROBE_COST)
+            if prepared[*j].est < PAR_THRESHOLD {
+                return prepared[*j].est <= prepared[*i].est
+                    && graph.has_raw_memory_indexes()
+                    && graph.store().has_exact_pred_stats();
+            }
+            !prepared[*j].saves_parallel_scan(prepared[*i].est, BIND_PROBE_COST)
                 && !graph.store().is_compressed()
                 && !graph.store().has_overlay()
         });
@@ -4111,8 +4130,8 @@ pub(super) fn try_project_scans(
             break;
         }
         match a[lk].cmp(&b[rk]) {
-            Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
-            Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
+            Ordering::Less => l = skip_below(l, lk, b[rk]),
+            Ordering::Greater => r = skip_below(r, rk, a[lk]),
             Ordering::Equal => {
                 let nl = equal_run_len(l, |x| x[lk] == a[lk]);
                 let nr = equal_run_len(r, |x| x[rk] == b[rk]);
