@@ -185,11 +185,13 @@ export function BrowseTool() {
   }, [selection]);
   const map = useStoreTask(mapTask, active);
 
-  // Leaving an entity page puts focus back on the results it was opened from.
+  // Leaving an entity page or removing a filter takes the focused button away, so focus goes to
+  // the results.
   const resultsRef = React.useRef<HTMLDivElement>(null);
+  const focusResults = () => requestAnimationFrame(() => resultsRef.current?.focus());
   const backToResults = () => {
     setTrail([]);
-    requestAnimationFrame(() => resultsRef.current?.focus());
+    focusResults();
   };
 
   const pending = resolved.pending || total.pending || results.pending;
@@ -271,6 +273,7 @@ export function BrowseTool() {
                       onClick={() => {
                         if (filter.kind === "text") setText("");
                         setFilters(toggleFilter(filters, filter));
+                        focusResults();
                       }}
                       data-browse-filter
                     >

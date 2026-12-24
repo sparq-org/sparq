@@ -89,7 +89,7 @@ test("an entity page shows both directions, nested blank nodes, and links onward
   const york = panel.locator(`[data-entity-page="${EX}york"]`);
   // From ann directly, and from ann's address.
   await expect(york.locator("[data-entity-in-total]")).toHaveText("2");
-  await expect(york.locator("[data-entity-in]")).toContainText("blank node of Ann");
+  await expect(york.locator("[data-entity-in]")).toContainText(/blank node\s*of\s*Ann/);
 
   await york.locator("[data-entity-back]").click();
   await expect(ann).toBeVisible();

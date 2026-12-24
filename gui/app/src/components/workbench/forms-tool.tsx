@@ -67,21 +67,21 @@ export function FormsTool() {
 
   const ready = status.kind === "ready";
 
-  // A resource opened from another tool becomes the focus. The picker lists only the first
-  // resources of the store, so it is added when it is not one of them.
+  // A resource opened from another tool. The picker lists only the first resources of the
+  // store, so it is added when it is not one of them.
   const handoff = useHandoff("forms");
   const handedIri = handoff?.iri;
   const [appliedHandoff, setAppliedHandoff] = React.useState(0);
-  if (handoff && handoff.seq !== appliedHandoff) {
-    setAppliedHandoff(handoff.seq);
-    setSelection({ focus: { kind: "iri", value: handoff.iri }, mode: selection?.mode ?? "edit" });
-  }
 
   // Every content epoch (workspace hydration, import, or update) replaces the candidate list.
   const candidates = React.useMemo(() => {
     try {
       const resources = ready ? listFormResources() : [];
-      if (ready && handedIri !== undefined && !resources.some((r) => r.kind === "iri" && r.value === handedIri)) {
+      if (
+        handedIri !== undefined &&
+        resources.length > 0 &&
+        !resources.some((r) => r.kind === "iri" && r.value === handedIri)
+      ) {
         resources.unshift({ kind: "iri", value: handedIri });
       }
       return { storeEpoch, resources, error: null };
@@ -110,6 +110,10 @@ export function FormsTool() {
         setDescriptionOrigin(null);
       }
     }
+  } else if (handoff && handoff.seq !== appliedHandoff) {
+    // After the reconciliation above, which would otherwise put its own choice back.
+    setAppliedHandoff(handoff.seq);
+    setSelection({ focus: { kind: "iri", value: handoff.iri }, mode: selection?.mode ?? "edit" });
   }
   // Resolve resources and selection first; an unselected/manual form needs no dataset copy.
   // Wait for candidate reconciliation so a store epoch serializes only the resolved selection.

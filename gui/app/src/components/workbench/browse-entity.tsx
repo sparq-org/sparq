@@ -24,7 +24,7 @@ import {
   entityTableQuery,
   typesQuery,
 } from "@/lib/browse-query";
-import { chooseLabels, countOf, iriOf, labelsQuery } from "@/lib/explore-query";
+import { bounded, chooseLabels, countOf, iriOf, labelsQuery, type Bounded } from "@/lib/explore-query";
 import { abbreviateIri } from "@/lib/iri-label";
 import { useStoreTask } from "@/lib/store-reader";
 import type { SparqlBinding, SparqlTerm } from "@sparq/client";
@@ -37,7 +37,7 @@ const LABEL_ROWS = 2_000;
 const GRAPH_TRIPLES = 200;
 
 interface EntityData {
-  types: string[];
+  types: Bounded<string>;
   out: SparqlBinding[];
   outTotal: number;
   incoming: SparqlBinding[];
@@ -88,7 +88,10 @@ export function EntityPage({
     if (!reader) return null;
     return async (signal: AbortSignal): Promise<EntityData> => {
       const select = (query: string) => reader.select(query, signal);
-      const types = (await select(typesQuery(scope, [iri], TYPES))).flatMap((r) => iriOf(r, "c") ?? []);
+      const types = bounded(
+        (await select(typesQuery(scope, [iri], TYPES + 1))).flatMap((r) => iriOf(r, "c") ?? []),
+        TYPES,
+      );
       const out = await select(entityStatementsQuery(scope, iri, "out", outLimit));
       const [outCount] = await select(entityCountQuery(scope, iri, "out"));
       const incoming = await select(entityStatementsQuery(scope, iri, "in", inLimit));
@@ -112,7 +115,7 @@ export function EntityPage({
         }
       }
 
-      const shown = new Set([iri, ...types]);
+      const shown = new Set([iri, ...types.rows]);
       for (const row of [...out, ...incoming, ...blankRows]) {
         for (const term of [row["s"], row["o"]]) if (term?.type === "uri") shown.add(term.value);
       }
@@ -133,7 +136,6 @@ export function EntityPage({
   }, [reader, scope, iri, outLimit, inLimit]);
   const { data, pending, error } = useStoreTask(task, active);
 
-
   return (
     <article className="space-y-3 overflow-y-auto p-3 text-xs" data-entity-page={iri}>
       <Button size="sm" variant="ghost" onClick={onBack} data-entity-back>
@@ -144,12 +146,13 @@ export function EntityPage({
           {data?.labels.get(iri) ?? abbreviateIri(iri)}
         </h3>
         <p className="font-mono text-[11px] break-all text-muted-foreground">{iri}</p>
-        {data && data.types.length > 0 ? (
+        {data && data.types.rows.length > 0 ? (
           <p className="flex flex-wrap gap-x-3" data-entity-types>
             <span className="text-muted-foreground">Type</span>
-            {data.types.map((type) => (
+            {data.types.rows.map((type) => (
               <TermView key={type} term={{ type: "uri", value: type }} labels={data.labels} onOpen={onOpen} />
             ))}
+            {data.types.truncated ? <span className="text-muted-foreground">first {TYPES}</span> : null}
           </p>
         ) : null}
         <div className="flex flex-wrap gap-1.5">
@@ -231,8 +234,8 @@ export function EntityPage({
                         <li key={i}>
                           <TermView term={term} labels={data.labels} onOpen={onOpen} />
                           {term.type === "bnode" && data.parents.has(term.value) ? (
-                            <>
-                              {" of "}
+                            <span className="inline-flex flex-wrap gap-x-2 pl-1">
+                              of
                               {data.parents.get(term.value)!.map((parent) => (
                                 <TermView
                                   key={parent}
@@ -241,7 +244,7 @@ export function EntityPage({
                                   onOpen={onOpen}
                                 />
                               ))}
-                            </>
+                            </span>
                           ) : null}
                         </li>
                       ))}

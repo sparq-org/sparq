@@ -110,7 +110,7 @@ export function ClassHierarchyView({
                       data-class={node.iri}
                     >
                       <IriText iri={node.iri} caption={caption(node.iri)} />
-                      {depth > 0 ? <span className="sr-only">, level {depth + 1}</span> : null}
+                      {depth > 0 ? <span className="sr-only"> (level {depth + 1})</span> : null}
                     </button>
                   </td>
                   <td className="tabular px-3 py-1 text-right" data-class-count={node.iri}>

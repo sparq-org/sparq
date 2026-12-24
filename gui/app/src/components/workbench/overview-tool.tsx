@@ -101,7 +101,8 @@ export function OverviewTool() {
         ))}
         {data ? (
           <p className="ml-auto text-[11px] text-muted-foreground" role="status" data-overview-summary>
-            {data.resources.toLocaleString()} typed resources in {data.classes.toLocaleString()} classes
+            {data.resources.toLocaleString()} typed {data.resources === 1 ? "resource" : "resources"} in{" "}
+            {data.classes.toLocaleString()} {data.classes === 1 ? "class" : "classes"}
             {data.classesTruncated ? `, largest ${CLASS_LIMIT} shown` : ""}
             {data.linksTruncated ? `, first ${SUBCLASS_LIMIT.toLocaleString()} subclass links used` : ""}
           </p>

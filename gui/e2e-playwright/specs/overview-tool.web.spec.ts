@@ -35,7 +35,7 @@ test("class hierarchy: exact counts in the table and the bubbles", async ({ page
     );
   }
   // Dog is nested under Animal, and the nesting is said, not only indented.
-  await expect(panel.getByRole("button", { name: "ex:Dog, level 2", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "ex:Dog (level 2)", exact: true })).toBeVisible();
 });
 
 test("the bubbles are one tab stop, moved by arrow keys and chosen by Enter", async ({ page }) => {
@@ -119,7 +119,7 @@ test("the graph choice changes what is counted, and a repeat counts once", async
   await expect(dogs).toHaveText("3");
   await panel.locator("[data-explore-scope]").selectOption(`named:${EX}shelter`);
   await expect(dogs).toHaveText("2");
-  await expect(panel.locator("[data-overview-summary]")).toHaveText("2 typed resources in 1 classes");
+  await expect(panel.locator("[data-overview-summary]")).toHaveText("2 typed resources in 1 class");
 });
 
 test("an update in another tool refreshes the counts without touching the last-run figures", async ({
@@ -141,4 +141,18 @@ test("data only in named graphs: says so and offers to count them", async ({ pag
   await expect(panel.locator("[data-explore-empty]")).toContainText("Default graph only");
   await panel.getByRole("button", { name: "Count all graphs instead" }).click();
   await expect(panel.locator(`[data-class-count="${EX}Thing"]`)).toHaveText("1");
+});
+
+test("with inference on, the counts are those of the closure the Query tool reads", async ({ page }) => {
+  await page.locator('[data-tool="inference"]').click();
+  await page.locator('[data-tab="inference"] [data-inference-mode="rdfs"]').click();
+  await expect(
+    page.locator('[data-tab="inference"] [data-inference-status="ready"]').first(),
+  ).toBeVisible();
+  await page.locator('[data-tool="overview"]').click();
+  const panel = panelOf(page);
+  // Every dog and cat is an animal now, and zed's graph is folded in: 2 + 1 dogs, tom, generic.
+  await expect(panel.locator(`[data-class-count="${EX}Animal"]`)).toHaveText("5");
+  await expect(panel.locator(`[data-class-count="${EX}Dog"]`)).toHaveText("3");
+  await expect(panel.locator("[data-explore-scope]")).toBeDisabled();
 });
