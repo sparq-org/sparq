@@ -566,7 +566,6 @@ mod tests {
                 Compiler::new(&mut report, schema, 1),
                 None,
                 None,
-                None,
             )
             .unwrap();
             let release = p.evaluate(&[]).unwrap().1;
