@@ -133,8 +133,8 @@ gate.
 | Tier-1 benchmark harness (modelled counters + loopback + netem profiles) | **DONE** | `bench.rs`, `metrics.rs`, `netprofiles.rs` |
 | IT-MAC authenticated sharing foundation | **DONE** | `authenticated.rs`; design `mpc-malicious-security-design.md` |
 | Witness-validation-before-proving test obligation (coZK 2025/1026) | **DONE** | `witness_validation_tests.rs`; bead `sq-7leq` ✓ |
-| IT-MAC gate verification, batched check, checked comparison and threshold disclosure (trusted-dealer model) | **DONE** | `shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs` |
-| Full IT-MAC malicious-with-abort (equality join, registry wiring, no trusted dealer) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN; dealer: `sq-yyro` |
+| IT-MAC gate verification, batched check, checked comparison, threshold disclosure and equality join (trusted-dealer model) | **DONE** | `shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`, `auth_join.rs` |
+| Full IT-MAC malicious-with-abort (registry wiring, no trusted dealer, verified shuffle) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN; dealer: `sq-yyro` |
 | ORQ-style O(n log n) sort-merge / linear circuit-PSI join | **DESIGNED** | beads `sq-ujz8` / `sq-t21` / `sq-h99` OPEN |
 | **Collaborative ZK proof over secret-shared witness (`prove`/`verify`)** | **STUB** | `proof.rs` returns `MpcError::NotYetImplemented` — verified |
 
@@ -230,7 +230,7 @@ is already implemented; it stands, and this navigator endorses it.
 | Sub-component | Verdict | Honest basis |
 |---|---|---|
 | **MPC correctness (B), honest-majority semi-honest, LAN, ≤10³–10⁴ triples/party, few-pattern BGP, verifier-recomputed aggregates** | **FEASIBLE — and substantially BUILT** | M0–M3 + degree-reduction + secure-compare + bounded paths are on `main` and tested; aligns with the published sub-second-for-≤10³-triples single-prover anchor |
-| **MPC malicious-with-abort (D), honest-majority IT-MAC** | **FEASIBLE — designed + foundation built, finish in flight** | gate verification, the batched check, the checked comparison and threshold disclosure are built in the trusted-dealer model; `sq-km34.*` covers the remaining equality join and registry wiring; no ZK gate (pure MPC layer) |
+| **MPC malicious-with-abort (D), honest-majority IT-MAC** | **FEASIBLE — designed + foundation built, finish in flight** | gate verification, the batched check, the checked comparison, threshold disclosure and equality join are built in the trusted-dealer model; `sq-km34.*` covers the remaining registry wiring; no ZK gate (pure MPC layer) |
 | **Verifier-side attestation (C, federated, the M4-v1 interim)** | **FEASIBLE-BUT-UNBUILT — the buildable next step** | single-prover binding exists (`bind_issuer_attestations`); needs the federated layout + freshness binding (`sq-34ml`) then the gate assembly (`sq-f7bu`); checks the sig *out-of-circuit*, so it **gives up source-unlinkability and a single succinct sig↔witness proof** |
 | **In-circuit distributed signature over secret-shared witness (C, source-unlinkable, the thesis novelty)** | **RESEARCH-GRADE, UNSOLVED — correctly DEFERRED** | "the join nobody has built" — no published system verifies an issuer signature over a *secret-shared* witness inside a collaborative proof; held as spike `sq-bjl`; budget as research risk, **never** "seconds" |
 | **Confidentiality routing (A), disclosed/hidden split + leakage envelope** | **FEASIBLE — BUILT** | `sparq-fedplan-mpc` routing + envelope + dual ratification on `main` and differentially tested |
@@ -320,8 +320,8 @@ is the value. Each is opt-in, touches neither the lean core nor the audit postur
    negative e2e tests (forged source / replayed manifest / out-of-`K` key all REJECT). Ship behind
    the opt-in, "research, unaudited" label. **Not production-claimable until `sq-qhy4`.**
 3. **`sq-km34.*`** *(OPEN, P2, no ZK gate)* — finish honest-majority IT-MAC malicious-with-abort
-   (the equality join, registry wiring and the AXIS-1 bench lift; gate verification, the batched
-   check, comparison and threshold disclosure are built). Internally actionable now.
+   (the registry wiring and the AXIS-1 bench lift; gate verification, the batched check,
+   comparison, threshold disclosure and the equality join are built). Internally actionable now.
 4. **`sq-ujz8` / `sq-t21` / `sq-h99`** *(OPEN)* — replace the all-pairs hidden join with the
    ORQ-style O(n log n) sort-merge / linear circuit-PSI join; differentially tested against the
    all-pairs oracle. Internally actionable now.

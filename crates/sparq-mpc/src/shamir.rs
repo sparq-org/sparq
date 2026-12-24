@@ -677,6 +677,12 @@ impl ShamirDealer {
             transcript: Vec::new(),
             #[cfg(test)]
             lie: None,
+            #[cfg(test)]
+            fault: None,
+            #[cfg(test)]
+            shared: 0,
+            #[cfg(test)]
+            multiplied: 0,
         }
     }
 }
@@ -739,16 +745,42 @@ pub struct MacSession<'a> {
     /// **Test-only.** The shares the parties report at one kind of open, computed from the
     /// true ones (a rushing adversary sees those first).
     #[cfg(test)]
-    lie: Option<(OpenSite, Lie)>,
+    pub(crate) lie: Option<(OpenSite, Lie)>,
+    /// **Test-only.** One deviation, injected at a chosen step of a protocol that runs on
+    /// this session, so a test can try every step of the real path.
+    #[cfg(test)]
+    pub(crate) fault: Option<Fault>,
+    /// **Test-only.** How many authenticated sharings this session has dealt.
+    #[cfg(test)]
+    pub(crate) shared: usize,
+    /// **Test-only.** How many multiplications this session has run.
+    #[cfg(test)]
+    pub(crate) multiplied: usize,
+}
+
+/// **Test-only.** One deviation by a corrupted party.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Fault {
+    /// Move the value of the `.0`-th dealt sharing by `.1`, consistently, leaving its MAC.
+    ShiftShare(usize, Fp),
+    /// Turn the value of the `.0`-th dealt sharing into zero, leaving its MAC.
+    ZeroShare(usize),
+    /// Party 1 holds a wrong value share of the `.0`-th dealt sharing, so the shares no
+    /// longer lie on a degree-`t` polynomial.
+    InconsistentShare(usize),
+    /// Move the value and the MAC that the `.0`-th multiplication outputs by `.1` and `.2`:
+    /// what a party achieves by re-sharing a wrong sub-share in the two degree reductions.
+    ShiftProduct(usize, Fp, Fp),
 }
 
 /// **Test-only.** Maps the true shares of one open to the shares the parties report.
 #[cfg(test)]
-type Lie = fn(&[Share]) -> Vec<Share>;
+pub(crate) type Lie = fn(&[Share]) -> Vec<Share>;
 
 /// The three opens of [`MacSession::mac_check_and_open`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenSite {
+pub(crate) enum OpenSite {
     /// `W = Σ_j χ_j·v_j + ρ`.
     MaskedCombination,
     /// `s·σ`.
@@ -822,6 +854,8 @@ impl MacSession<'_> {
         let value = self.dealer.share(x);
         // The MAC is α·x, shared on a FRESH independent degree-t polynomial.
         let mac = self.dealer.share(self.alpha.mul(x));
+        #[cfg(test)]
+        let value = self.fault_share(x, value);
         // value and mac are both n-party canonical sharings (x = 1..=n), so the
         // point-alignment invariant in `AuthenticatedShare::new` always holds.
         crate::authenticated::AuthenticatedShare::new(value, mac)
@@ -905,6 +939,8 @@ impl MacSession<'_> {
         if !std::ptr::eq(x, y) {
             self.pending.push(y.clone());
         }
+        #[cfg(test)]
+        let (z, mac) = self.fault_product(z, mac);
         crate::authenticated::AuthenticatedShare::new(z, mac)
     }
 
@@ -1162,6 +1198,97 @@ impl MacSession<'_> {
             check.opened = opened.len();
         }
         opened
+    }
+
+    /// Run [`Self::mac_check`] over the recorded operands if more than `limit` are waiting.
+    ///
+    /// The operands stay in memory until a check covers them, so a protocol with many
+    /// multiplications calls this in its loop to keep that memory bounded. It opens none of
+    /// the protocol's values.
+    pub(crate) fn mac_check_when_pending_exceeds(&mut self, limit: usize) -> Result<(), MpcError> {
+        if self.pending.len() > limit {
+            self.mac_check(&[])?;
+        }
+        Ok(())
+    }
+
+    /// An authenticated sharing of a fresh uniform nonzero value, for masking a zero test.
+    pub(crate) fn authenticated_nonzero_mask(
+        &mut self,
+    ) -> crate::authenticated::AuthenticatedShare {
+        let r = self.dealer.draw_nonzero_fp();
+        self.authenticated_share(r)
+    }
+
+    /// Permute `rows` by a secret uniform permutation and refresh every sharing in them, the
+    /// MAC sharings included.
+    ///
+    /// Each value moves together with its MAC, so a share changed during or after the
+    /// shuffle is caught by the next check that covers the row. **The MACs do not show that
+    /// the output is a permutation of the input**: a shuffler that repeats one row and drops
+    /// another returns rows whose MACs all hold. Here the trusted dealer shuffles, so that
+    /// is part of what the dealer is trusted for; a protocol without the dealer needs a
+    /// verified shuffle.
+    pub(crate) fn shuffle_rows(
+        &mut self,
+        rows: Vec<Vec<crate::authenticated::AuthenticatedShare>>,
+    ) -> Result<Vec<Vec<crate::authenticated::AuthenticatedShare>>, MpcError> {
+        self.refuse_if_aborted()?;
+        let n = self.dealer.parties();
+        let column = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .flat_map(|x| x.value_shares().iter().chain(x.mac_shares()).cloned())
+                    .collect()
+            })
+            .collect();
+        // The shuffle refuses a row whose shares are inconsistent. That is an abort too.
+        self.aborted = true;
+        let (shuffled, _cost) =
+            crate::randomness::checked_oblivious_shuffle(&mut *self.dealer, column)?;
+        self.aborted = false;
+        shuffled
+            .iter()
+            .map(|entry| {
+                entry
+                    .chunks(2 * n)
+                    .map(|pair| {
+                        let (value, mac) = pair.split_at(n);
+                        crate::authenticated::AuthenticatedShare::new(value.to_vec(), mac.to_vec())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// **Test-only.** Apply [`Self::fault`] to a freshly dealt value sharing of `x`.
+    #[cfg(test)]
+    fn fault_share(&mut self, x: Fp, mut value: Vec<Share>) -> Vec<Share> {
+        let index = self.shared;
+        self.shared += 1;
+        match self.fault {
+            Some(Fault::ShiftShare(at, delta)) if at == index => add_constant(&value, delta),
+            Some(Fault::ZeroShare(at)) if at == index => add_constant(&value, x.neg()),
+            Some(Fault::InconsistentShare(at)) if at == index => {
+                value[0].y = value[0].y.add(Fp::one());
+                value
+            }
+            _ => value,
+        }
+    }
+
+    /// **Test-only.** Apply [`Self::fault`] to the two reduced products of a gate.
+    #[cfg(test)]
+    fn fault_product(&mut self, z: Vec<Share>, mac: Vec<Share>) -> (Vec<Share>, Vec<Share>) {
+        let index = self.multiplied;
+        self.multiplied += 1;
+        match self.fault {
+            Some(Fault::ShiftProduct(at, dv, dm)) if at == index => {
+                (add_constant(&z, dv), add_constant(&mac, dm))
+            }
+            _ => (z, mac),
+        }
     }
 
     /// The check of [`Self::mac_check_and_open`] without the opens: verify every recorded

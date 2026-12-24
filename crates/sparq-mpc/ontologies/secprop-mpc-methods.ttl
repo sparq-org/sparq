@@ -145,6 +145,25 @@ mpc:auth-disclose-threshold-v1
       secx:auditStatus secx:ExternalSignOffPending ] .
 
 # ════════════════════════════════════════════════════════════════════════════
+# mpc:auth-join-v1 — the IT-MAC equality test and hidden-value joins (src/auth_join.rs
+# experimental_tamper_evident_equal / experimental_tamper_evident_batched_join /
+# experimental_tamper_evident_fully_oblivious_batched_join). Same model and same caveats as
+# mpc:auth-compare-v1; the dealer also shuffles, and the holders' inputs are taken as given.
+# ════════════════════════════════════════════════════════════════════════════
+
+mpc:auth-join-v1
+  rdfs:comment "EXPERIMENTAL tamper-evident-with-abort equality test and hidden-value joins. Every multiplication gate and every opened value are MAC-checked before the open, in the trusted-dealer model and without external review, so AXIS-1 stays SemiHonest. The inputs, the masks and the shuffle are the dealer's. Selective abort, never identifiable abort, never guaranteed output."@en-GB ;
+  secx:hasProperty
+    [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ;
+      secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
+      secx:assumption secx:SemiHonest ] ,
+    [ secx:property secx:CorruptionThreshold ; secx:level secx:HonestMajority ;
+      secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
+      secx:assumption secx:HonestMajority ] ,
+    [ secx:property secx:AssuranceLevel ; secx:level secx:Claimed ;
+      secx:auditStatus secx:ExternalSignOffPending ] .
+
+# ════════════════════════════════════════════════════════════════════════════
 # mpc:federated-pipeline-v1 — the end-to-end federated driver (src/pipeline.rs).
 # Its own docs: "Honest-majority, semi-honest — exactly ShamirBackend's tier,
 # inherited unchanged (the driver adds no new crypto assumption)."

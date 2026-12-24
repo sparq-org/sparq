@@ -111,9 +111,10 @@ the same leak, fully documented and currently fail-closed:
   (`mpc-malicious-security-design.md` §2.5, "Confidentiality-before-open discipline (coZK
   2025/1026)"; "aborts *before* the inconsistent-witness leak path can be exploited"). That
   MAC-check-before-open is the **MPC-layer analogue** of the paper's validate-before-prove
-  defence. **Status 2026-12-24:** landed for the comparison and threshold-disclosure paths
-  (`auth_compare.rs`, `auth_disclose.rs`) in the trusted-dealer model, not for the equality
-  join, and not externally reviewed (sq-qhy4).
+  defence. **Status 2026-12-24:** landed for the comparison, threshold-disclosure and
+  equality-join paths (`auth_compare.rs`, `auth_disclose.rs`, `auth_join.rs`) in the
+  trusted-dealer model, and not externally reviewed (sq-qhy4). The default joins in `join.rs`
+  remain unauthenticated.
 
 For the **collaborative-proving** layer specifically (not the MPC aggregate), the
 validate-the-extended-witness-before-proving check has **no design artefact and no test

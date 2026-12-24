@@ -159,6 +159,11 @@ pub mod auth_compare;
 // module docs' "Security tier". The entry point keeps the name
 // `experimental_tamper_evident_disclose_threshold_verdict` for that reason.
 pub mod auth_disclose;
+// The IT-MAC twins of the equality test and the hidden-value joins (sq-km34.5): every key,
+// mask, payload limb and product carries a MAC, and nothing is opened before a check has
+// covered it and both operands of every multiplication so far. Trusted-dealer model, not
+// externally reviewed: see the module docs' "Security tier".
+pub mod auth_join;
 // sq-sxm: the (security model × N × query class) benchmark MATRIX
 // harness + its deterministic communication/round/multiplication counter — the
 // IN-PROCESS counting tier (Tier 1). New modules, isolated from the protocol
@@ -398,6 +403,11 @@ pub use auth_compare::{
 // three decomposition opens (a², c=sum+r, verdict) routed through the MAC-check.
 // Named like the `auth_compare` pair, for the same reason.
 pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
+// The checked equality test and hidden-value joins, named for the same reason.
+pub use auth_join::{
+    experimental_tamper_evident_batched_join, experimental_tamper_evident_equal,
+    experimental_tamper_evident_fully_oblivious_batched_join,
+};
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
 pub use join::{

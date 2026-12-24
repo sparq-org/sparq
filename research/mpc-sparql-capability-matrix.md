@@ -303,7 +303,7 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 |---|---|---|---|
 | SH, HM, any N | **BUILT** | equality-to-zero: `d=a−b`, mask `m=d·r`, open `m`; `m==0 ⇔ equal`. 1 mult + 1 open. Leaks only the match bit. | `secure_equal` (`join.rs:411`) |
 | Mal, HM, over-provisioned N | KNOWN→partial | same with checked open; full malicious needs IT-MAC | `reconstruct_degree` checks the 2t open where redundancy exists |
-| Mal, HM, **minimal N=2t+1** | **OPEN (the one real hole)** | **IT-MAC** on the degree-2t product (NOT RS redundancy — there is none at degree 2t when n=2t+1) | documented gap; seam **sq-6d6g**. Per coZK eprint 2025/1026 this is also a *confidentiality* hole, not just correctness |
+| Mal, HM, **minimal N=2t+1** | partial → KNOWN | **IT-MAC** on the degree-2t product (NOT RS redundancy — there is none at degree 2t when n=2t+1) | the default join has the gap (seam **sq-6d6g**); the IT-MAC twin `auth_join` closes it in the trusted-dealer model, and no backend advertises it. Per coZK eprint 2025/1026 this is also a *confidentiality* hole, not just correctness |
 | any, DM | KNOWN | SPDZ equality (MAC-checked) | no backend |
 
 #### Inner JOIN (hidden key) / cross-credential hidden join
@@ -464,8 +464,8 @@ Goyal–Song–Liu) for the arithmetic operators *once the primitives exist* —
 **[RECONCILED 2026-06-16] those primitives (P4 `degree_reduce`/P5 comparator) now exist**, so
 this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]** The IT-MAC
 machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
-(`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`); the equality join and the registry
-wiring remain (`sq-km34.*`). The cost is in the
+(`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`), and for the equality join
+(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell
 pays the SPDZ preprocessing tax (Beaver triples + MACs), and — critically — **no published
@@ -669,8 +669,8 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    interaction. **[RECONCILED 2026-06-16] Now beaded and IN FLIGHT:** the authenticated-sharing
    foundation (`authenticated.rs`, **`sq-km34.1` CLOSED**) has landed, and the work is decomposed
    into **`sq-km34.2–.9`**. **[RECONCILED 2026-12-24]** The MAC-carrying multiplication, the
-   batched MAC check that verifies every gate, the checked comparison and threshold disclosure,
-   and their tamper tests are built, in the trusted-dealer model. The equality join, the registry
+   batched MAC check that verifies every gate, the checked comparison, threshold disclosure and
+   equality join, and their tamper tests are built, in the trusted-dealer model. The registry
    wiring and the bench AXIS-1 lift remain.
 6. **Distributed randomness (PRSS / dealer-less VSS).** Replace the single-dealer simulation so
    masks/correlated randomness are jointly generated — prerequisite for any real federation and

@@ -41,7 +41,8 @@ entirely on internal single-model (Opus 4.8) self-audits.
 
 - **IT-MAC twins (tamper-evident with abort, honest majority, trusted-dealer model)**: IT-MAC
   authenticated sharing foundation `authenticated.rs` (sq-km34.1), `auth_compare.rs`
-  (sq-ka8m), `auth_disclose.rs` (sq-6fv7) — every gate and the verdict MAC-checked before
+  (sq-ka8m), `auth_disclose.rs` (sq-6fv7), `auth_join.rs` (sq-km34.5) — every gate and every
+  opened value MAC-checked before
   the open, at minimal n=2t+1 (`lib.rs:131–151`).
 
 - **Oblivious shuffle** (Waksman/Benes) + **sort** (Batcher odd-even mergesort) and

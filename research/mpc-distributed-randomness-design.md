@@ -405,7 +405,7 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      sharings and the oblivious shuffle's permutation draws. It mints its own dealer from the
      backend, so `hidden_distinct` / `hidden_path` / the batched joins still reach the dealer
      there.
-   - The IT-MAC twins (`authenticated` / `auth_compare` / `auth_disclose`), which draw through
+   - The IT-MAC twins (`authenticated` / `auth_compare` / `auth_disclose` / `auth_join`), which draw through
      their `MacSession`.
    - `transport` and `bench`.
    - `ShamirDealer::draw_bit`, used only by the test-only reference generator

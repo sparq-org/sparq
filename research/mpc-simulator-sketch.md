@@ -90,7 +90,7 @@ This matters because it bounds what the sketch can claim:
   dealer does, but now over a socket"). The coordinator therefore holds the cleartext and **is a
   trusted dealer**. The star gives real bytes-on-wire and real round latency; it does **not** give
   the mesh protocol whose views a standalone proof would simulate.
-- **Every open on the semi-honest path is unauthenticated.** `auth_disclose.rs` / `auth_compare.rs`
+- **Every open on the semi-honest path is unauthenticated.** `auth_disclose.rs` / `auth_compare.rs` / `auth_join.rs`
   are the *IT-MAC twins* of the same routines (the `sq-km34.*` line); the semi-honest
   path this record models does not MAC-check before opening.
 
@@ -205,7 +205,7 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
-- **`auth_compare.rs` / `auth_disclose.rs`** — the IT-MAC twins (§5 O5). A different
+- **`auth_compare.rs` / `auth_disclose.rs` / `auth_join.rs`** — the IT-MAC twins (§5 O5). A different
   adversary model with a different (check-then-open) discipline; out of the semi-honest scope.
 
 So: this record analyzes `run_federated`, **not** "all production semi-honest APIs". Extending it to

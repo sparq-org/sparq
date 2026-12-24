@@ -30,10 +30,11 @@ half on the *adversary* axis (AXIS-1: semi-honest → malicious).
   majority").
 
 **Implementation status (2026-12-24).** §2.1 to §2.5 are implemented in `shamir.rs`,
-`authenticated.rs` and `coin.rs`, and used by the comparison and threshold-disclosure paths
-(`auth_compare.rs`, `auth_disclose.rs`). The equality join (§3) does not use them, and no backend
-advertises them. What is delivered is active security with **selective** abort *in the
-trusted-dealer model*, without external review (`sq-qhy4`); the unanimous-abort tier below is the
+`authenticated.rs` and `coin.rs`, and used by the comparison, threshold-disclosure and
+equality-join paths (`auth_compare.rs`, `auth_disclose.rs`, `auth_join.rs`). The backend's own
+equality join (§3) is still the semi-honest one, and no backend advertises the checked paths.
+What is delivered is active security with **selective** abort *in the trusted-dealer model*, which
+for a join includes the masks and the shuffle, without external review (`sq-qhy4`); the unanimous-abort tier below is the
 target, not the current state. `MacSession::mac_check_and_open` carries the exact statement.
 
 **The targeted tier, stated up front (and not over-claimed):** this design delivers
