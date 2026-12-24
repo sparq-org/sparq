@@ -1,8 +1,7 @@
 // sq-py8h.4 — hidden-key endpoint DISTINCT (the gated sub-piece of the
 // bounded property-path operator): collapse duplicate *secret* endpoint pairs.
 //! Hidden-key endpoint **DISTINCT**: collapse duplicate *secret* endpoint pairs
-//! `(?a, ?b)` into a set using an in-process simulation of the secret-key
-//! circuit (design
+//! `(?a, ?b)` into a set on shared keys and shared terms (design
 //! `research/mpc-bounded-property-path-design.md` §2.5, §3 "the one genuinely gated
 //! sub-piece", §6 step 4).
 //!
@@ -26,47 +25,40 @@
 //!    gated piece (it was blocked on the secure comparator `sq-rrz4` → degree
 //!    reduction `sq-dvuc`, both now landed).
 //!
-//! ## The construction (design §2.5 / §3, realised against landed primitives)
+//! ## The construction (design §2.5 / §3)
 //!
-//! Given `N` candidate rows, each carrying a secret-shared composite key
-//! `(a_key, b_key)` (both canonical [`Fp`] field elements) and the
-//! disclosed-on-output endpoint terms `(a_term, b_term)`:
+//! Each of the `N` input rows has a private composite key `(a_key, b_key)` (any canonical
+//! [`Fp`] values) and two private endpoint terms.
 //!
-//! 1. **Oblivious sort by the secret composite key.** Run the data-independent
-//!    [`crate::oblivious::SortingNetwork`] (Batcher odd-even mergesort — its
-//!    compare-exchange access pattern is a function of `N` only, the obliviousness
-//!    substrate). At each compare-exchange `(i, j)` we decide the swap with a
-//!    **secret-shared** comparator: `swap = lex_greater((a_i,b_i), (a_j,b_j))` built
-//!    from full-field ordering and
-//!    [`crate::compare::secure_equal_to_bit`] (lexicographic on `a` then `b`) — a
-//!    fresh degree-`t` 0/1 sharing that is **NEVER opened**. The two rows' key limbs
-//!    are then swapped by the arithmetic **conditional swap** `x' = x + swap·(y − x)`,
-//!    and the payload terms follow the same permutation. The output stage shuffles
-//!    the slots before revealing them.
+//! 1. **Share.** The holder packs the two terms into limbs of one uniform width, as the
+//!    output stage does, and shares the bits of both keys and every limb. From here on the
+//!    parties work on shares only, and nothing is opened before step 4.
+//! 2. **Sort by the key.** The rows go through a [`crate::oblivious::SortingNetwork`], whose
+//!    compare-exchanges depend on `N` only. Each one compares two keys on their shared bits
+//!    and moves key and terms together by an arithmetic conditional swap
+//!    ([`crate::shared_table`]).
+//! 3. **Mark the first row of each key.** Rows with equal keys are neighbours now. One shared
+//!    equality test per neighbouring pair gives `keep = 1 - equal to the row before`.
+//! 4. **Output.** The oblivious output stage ([`crate::oblivious_join`]) multiplies every limb
+//!    by its row's keep-bit, so that a dropped row turns into a dummy, adds dummies up to the
+//!    public bound `B`, shuffles the `B` slots and opens them.
 //!
-//! 2. **Adjacent-equality scan → secret keep-bit.** After the sort, equal-key rows
-//!    are contiguous. For each row `r > 0` we compute `dup_r = [key_r == key_{r−1}]`
-//!    (one [`crate::compare::secure_equal_to_bit`] per key limb, ANDed) — a
-//!    secret-shared bit, never opened — and set `keep_r = 1 − dup_r` (the first
-//!    occurrence of each distinct key has `keep = 1`; every later duplicate has
-//!    `keep = 0`). Row 0 always keeps. This is the classic *adjacent-equality* dedup
-//!    a sorted run admits, lifted into MPC.
+//! Rows with equal keys should carry the same terms. If they do not, one of them survives,
+//! and which one is not specified.
 //!
-//! 3. **Oblivious compaction.** Each sorted row becomes a
-//!    [`crate::oblivious_join::Candidate`] whose disclosed payload is `(a_term,
-//!    b_term)` and whose [`crate::oblivious_join::MatchBit::SecretShared`] selector
-//!    is `keep_r`. Feeding them to [`crate::oblivious_join::oblivious_set_output`]
-//!    with a public padded bound `B` performs the oblivious select (`tag = keep ·
-//!    real_tag`, one product, no open), re-shuffles the slots, and reveals exactly
-//!    `B` shuffled slots: a duplicate row (`keep = 0`) opens to a dummy and is
-//!    filtered, so each distinct secret pair survives **once**.
+//! ## What is disclosed
 //!
-//! ## Output disclosure
+//! - **Public sizes:** the row count `N`, the bound `B` and the packed width of the terms.
+//!   The width is that of the longest row unless the caller declares it
+//!   ([`distinct_hidden_pairs_oblivious_with_widths`]).
+//! - **The output, to all parties:** `B` slots in random order. The real slots show the
+//!   distinct endpoint pairs, and therefore how many there are.
 //!
-//! The input count `N` and padded bound `B` are public. The all-party output
-//! opens `B` shuffled slot tags and the endpoint terms of the real slots. The
-//! tags disclose the exact distinct count. The simulator host must be trusted
-//! with both key limbs and the input endpoint terms.
+//! The sequence of operations depends on the public sizes only. How often a pair is repeated,
+//! and which rows were duplicates, stays shared. The keys are never opened.
+//!
+//! This crate simulates all parties in one process. That process reads the input keys and
+//! terms to share them, so it must be trusted with them.
 //!
 //! ## Security tier (HONESTY — privacy-claims gate, cite sq-qhy4)
 //!
@@ -81,36 +73,29 @@
 //!
 //! ## Cost (MODELLED — counted, not measured)
 //!
-//! The sort is `O(N log² N)` compare-exchanges, each a lexicographic secure compare
-//! (a bit-decomposition + AND-tree, the cost [`crate::compare::secure_greater_than`]
-//! pays) plus a constant-limb conditional swap; the adjacent scan is `N − 1` secure
-//! equalities; the compaction is the `B`-slot [`crate::oblivious_join`] cost. The
-//! returned [`DistinctCost`] reports these counts (no hard-coded wall-clock).
+//! The sort has `O(N log² N)` compare-exchanges. Each costs a comparison of two double-width
+//! keys and one multiplication per key bit and per term limb, so long terms make the sort more
+//! expensive as well as the output. The scan is `N − 1` equality tests, and the output is the
+//! `B`-slot [`crate::oblivious_join`] cost. [`DistinctCost`] reports the counts.
 //!
 //! ## Randomness (sq-yyro, issue #6117)
 //!
-//! The sort-and-scan stage draws every sharing through the
-//! [`crate::randomness::DistributedRandomness`] seam: the key sharings (`a_key`
-//! then `b_key`, row by row) via `vss_own_input`, every conditional swap and AND
-//! via [`crate::shamir::degree_reduce_through`], and every comparison / equality
-//! via the [`crate::compare`] `*_through` chain. A seeded test pins the current
-//! full-width sort-and-scan draw prefix. A source that cannot share a holder's
-//! own input (PRSS today) makes DISTINCT fail closed. The final oblivious output
-//! stage draws from the same source
-//! (`oblivious_join::oblivious_set_output_through`), so one continuous
-//! source covers the whole operator — and because that stage always shares the
-//! real-row tag and the payload limbs, even an EMPTY DISTINCT now fails closed
-//! under PRSS.
+//! One [`crate::randomness::DistributedRandomness`] source covers the whole operator: the
+//! input sharings, every multiplication and the output stage. A source that cannot share a
+//! holder's own input (PRSS today) makes DISTINCT fail closed, also for an empty input when
+//! `B > 0`.
 
-use crate::compare::{secure_equal_to_bit_through, secure_key_greater_than_through};
+use crate::compare::KEY_BITS;
 use crate::field::Fp;
 use crate::oblivious::SortingNetwork;
 use crate::oblivious_join::{
-    oblivious_set_output_through, Candidate, MatchBit, ObliviousOutput, OutputSlot, PayloadWidths,
+    oblivious_set_output_shared_through, ObliviousOutput, OutputSlot, PayloadWidths, SharedRow,
+    SlotPlan, MAX_SLOT_WORK,
 };
 use crate::partial::{HolderId, MpcError, PartialResult};
-use crate::randomness::{checked_vss_own_input, require_source_matches, DistributedRandomness};
-use crate::shamir::{self, ShamirBackend, Share};
+use crate::randomness::{require_source_matches, DistributedRandomness};
+use crate::shamir::ShamirBackend;
+use crate::shared_table::{constant, one_minus, Lane, Sharing, TableCircuit};
 use oxrdf::{Term, Variable};
 
 /// Reserved subject-end / object-end variable names the operator projects onto
@@ -162,8 +147,8 @@ impl std::fmt::Debug for SecretEndpointPair {
 pub struct DistinctCost {
     /// Input rows `N`.
     pub rows: usize,
-    /// Sort-network compare-exchange gates (= secure lexicographic comparisons +
-    /// conditional swaps the sort pays).
+    /// Compare-exchanges of the sort: one key comparison and one conditional swap of the
+    /// whole row each.
     pub sort_compare_exchanges: usize,
     /// Adjacent-equality secure equalities (`N − 1`).
     pub adjacent_equalities: usize,
@@ -171,115 +156,8 @@ pub struct DistinctCost {
     pub output_bound: usize,
 }
 
-/// A secret-shared row carried through the oblivious sort: the two secret key limbs
-/// (degree-`t` sharings) plus the disclosed payload terms co-indexed. The payload
-/// rides the conditional swap in the clear (the simulation plays all parties), the
-/// keys ride as sharings; the swap BIT is always secret, so the permutation is never
-/// revealed (mirrors the cleartext-payload co-permutation of
-/// [`crate::oblivious_join::oblivious_set_output`]).
-struct SortRow {
-    a_key: Vec<Share>,
-    b_key: Vec<Share>,
-    a_term: Term,
-    b_term: Term,
-}
-
-/// Conditional swap of two sharings under a secret 0/1 control bit: returns
-/// `(x', y')` where `x' = x + bit·(y − x)` and `y' = y − bit·(y − x)`. When
-/// `bit = 0` the pair is unchanged; when `bit = 1` it is swapped. One
-/// [`shamir::mul_shares_raw`] + [`shamir::degree_reduce_through`] for the shared
-/// `bit·(y − x)` term, reused for both sides; nothing is opened.
-fn conditional_swap(
-    source: &mut dyn DistributedRandomness,
-    bit: &[Share],
-    x: &[Share],
-    y: &[Share],
-) -> Result<(Vec<Share>, Vec<Share>), MpcError> {
-    let y_minus_x = shamir::sub_shares(y, x)?;
-    let delta_2t = shamir::mul_shares_raw(bit, &y_minus_x)?; // bit·(y − x), degree 2t
-    let delta = shamir::degree_reduce_through(source, &delta_2t)?; // back to degree t
-    let x_new = shamir::add_shares(x, &delta)?; // x + bit·(y − x)
-    let y_new = shamir::sub_shares(y, &delta)?; // y − bit·(y − x)
-    Ok((x_new, y_new))
-}
-
-/// Secret AND of two 0/1 sharings: `[a ∧ b] = [a]·[b]` (one mul + degree reduce).
-/// Local mirror of `compare.rs`'s `secret_and` (file-lane discipline).
-fn secret_and(
-    source: &mut dyn DistributedRandomness,
-    a: &[Share],
-    b: &[Share],
-) -> Result<Vec<Share>, MpcError> {
-    let prod_2t = shamir::mul_shares_raw(a, b)?;
-    shamir::degree_reduce_through(source, &prod_2t)
-}
-
-/// Secret-shared lexicographic strict-greater on the composite key `(a, b)`:
-/// `(a_i, b_i) > (a_j, b_j)` iff `a_i > a_j`, OR `a_i == a_j` AND `b_i > b_j`. Built
-/// from full-field ordering and equality over the two limbs. The result is a
-/// fresh degree-`t` 0/1 sharing that is **never opened** (it drives
-/// the conditional swap arithmetically).
-fn lex_greater_bit(
-    source: &mut dyn DistributedRandomness,
-    a_i: Fp,
-    b_i: Fp,
-    a_j: Fp,
-    b_j: Fp,
-) -> Result<Vec<Share>, MpcError> {
-    let a_gt = secure_key_greater_than_through(source, a_i, a_j)?; // [a_i > a_j]
-    let a_eq = secure_equal_to_bit_through(source, a_i, a_j)?; // [a_i == a_j]
-    let b_gt = secure_key_greater_than_through(source, b_i, b_j)?; // [b_i > b_j]
-
-    // tie_break = [a_i == a_j] ∧ [b_i > b_j]
-    let tie_break = secret_and(source, &a_eq, &b_gt)?;
-    // `a_gt` and `tie_break` are mutually exclusive (`tie_break ⇒ a_i == a_j ⇒
-    // ¬(a_i > a_j)`), so their disjunction is their SUM (no overlap to subtract);
-    // both are 0/1 so the sum is 0/1.
-    shamir::add_shares(&a_gt, &tie_break)
-}
-
-/// Secret-shared equality on the composite key `(a, b)`: `(a_i, b_i) == (a_j, b_j)`
-/// iff `a_i == a_j` AND `b_i == b_j`. Two [`crate::compare::secure_equal_to_bit`]
-/// (seam-drawing form) + one [`secret_and`]; never opened.
-fn lex_equal_bit(
-    source: &mut dyn DistributedRandomness,
-    a_i: Fp,
-    b_i: Fp,
-    a_j: Fp,
-    b_j: Fp,
-) -> Result<Vec<Share>, MpcError> {
-    let a_eq = secure_equal_to_bit_through(source, a_i, a_j)?;
-    let b_eq = secure_equal_to_bit_through(source, b_i, b_j)?;
-    secret_and(source, &a_eq, &b_eq)
-}
-
-/// Reconstruct the plaintext composite key of a [`SortRow`] for the secret
-/// comparator's bit-decomposition inputs. The simulation plays ALL parties, so it
-/// holds the cleartext exactly as [`crate::shamir::ShamirDealer::share`] and the
-/// secure comparator already do — nothing is revealed OUTSIDE the simulation (the
-/// verdict it produces is a sharing that is never opened). Returns `(a, b)` as
-/// field elements.
-fn row_key(backend: &ShamirBackend, row: &SortRow) -> Result<(Fp, Fp), MpcError> {
-    Ok((
-        backend.reconstruct(&row.a_key)?,
-        backend.reconstruct(&row.b_key)?,
-    ))
-}
-
-/// `1 − x` for a 0/1 sharing (local affine NOT): negate then add the constant 1.
-fn sub_from_one(x: &[Share]) -> Vec<Share> {
-    let neg = shamir::scale(x, Fp::zero().sub(Fp::one()));
-    shamir::add_constant(&neg, Fp::one())
-}
-
-/// Degree-`t` sharing of a PUBLIC constant `c` on points `1..=n` (the constant
-/// polynomial `f(x) = c`). Local mirror of `compare.rs`'s `const_sharing`.
-fn const_sharing(n: usize, c: Fp) -> Vec<Share> {
-    (1..=n as u64).map(|x| Share { x, y: c }).collect()
-}
-
-/// Fail-closed parameter checks: `n >= 2t+1` (the conditional swap / AND / compare
-/// all need the degree-reduction headroom), `N` within [`MAX_DISTINCT_ROWS`],
+/// Fail-closed parameter checks: `n >= 2t+1` (every multiplication needs the
+/// degree-reduction headroom), `N` within [`MAX_DISTINCT_ROWS`],
 /// and `bound >= N` (never truncate a distinct pair). All checks precede draws.
 fn check_params(backend: &ShamirBackend, row_count: usize, bound: usize) -> Result<(), MpcError> {
     let t = backend.threshold();
@@ -312,99 +190,80 @@ fn check_params(backend: &ShamirBackend, row_count: usize, bound: usize) -> Resu
     Ok(())
 }
 
-/// Oblivious-sort the rows by their secret composite key (secret-control
-/// compare-exchange — the swap bit is never opened), then run the adjacent-equality
-/// scan so each distinct key's FIRST occurrence has `keep = 1` and every later
-/// duplicate has `keep = 0`. Returns one [`Candidate`] per sorted row (payload
-/// `(a_term, b_term)`, selector the secret keep-bit) plus the modelled gate counts.
-///
-/// Every sharing is drawn from `source`, which the caller has matched to
-/// `backend` ([`require_source_matches`]).
-fn build_distinct_candidates(
-    backend: &ShamirBackend,
-    source: &mut dyn DistributedRandomness,
+/// Shared bits of a composite key.
+const PAIR_KEY_BITS: usize = 2 * KEY_BITS;
+
+/// Refuse a sort that would move more shared elements than [`MAX_SLOT_WORK`]. Every factor
+/// is a public size. The output stage has its own budget, but its work does not grow with the
+/// sort's.
+fn check_sort_work(
+    compare_exchanges: usize,
+    limbs: usize,
+    parties: usize,
+    threshold: usize,
+) -> Result<(), MpcError> {
+    let row = (PAIR_KEY_BITS as u64).checked_add(limbs as u64);
+    let work = [compare_exchanges, parties, 2 * threshold + 1]
+        .iter()
+        .try_fold(row, |work, &factor| {
+            work.map(|w| w.checked_mul(factor as u64))
+        });
+    match work.flatten() {
+        Some(work) if work <= MAX_SLOT_WORK => Ok(()),
+        _ => Err(MpcError::Protocol(format!(
+            "hidden-key DISTINCT: sorting with {compare_exchanges} compare-exchanges of rows of \
+             {PAIR_KEY_BITS} key bits and {limbs} term limbs among {parties} parties exceeds the \
+             MAX_SLOT_WORK budget of {MAX_SLOT_WORK} — refusing before any sharing"
+        ))),
+    }
+}
+
+/// Sort lanes by the number in their first `key_width` bits and return, for each sorted lane,
+/// a shared bit that is 1 on the first lane of every key. Opens nothing.
+fn sort_and_mark_first(
+    circuit: &mut TableCircuit<'_>,
+    lanes: &mut [Lane],
+    key_width: usize,
+) -> Result<Vec<Sharing>, MpcError> {
+    circuit.sort_lanes(lanes, key_width)?;
+    let neighbours: Vec<(&[Sharing], &[Sharing])> = lanes
+        .windows(2)
+        .map(|w| (&w[0][..key_width], &w[1][..key_width]))
+        .collect();
+    let repeats = circuit.equal(&neighbours)?;
+    let first = (!lanes.is_empty()).then(|| constant(circuit.n, Fp::one()));
+    Ok(first
+        .into_iter()
+        .chain(repeats.iter().map(|r| one_minus(r)))
+        .collect())
+}
+
+/// Steps 1 to 3 of the module docs: share the rows, sort them and mark the first of each key.
+/// `plan` packs row `i`'s two terms.
+fn sorted_distinct_rows(
+    circuit: &mut TableCircuit<'_>,
     pairs: &[SecretEndpointPair],
-) -> Result<(Vec<Candidate>, usize, usize), MpcError> {
-    // The sort network's width BEFORE any key is shared: `MAX_DISTINCT_ROWS` is
-    // below `MAX_NETWORK_WIDTH`, so a caller that came through `check_params`
-    // cannot trip this — but this function takes `pairs` directly, and leaving the
-    // width check until after the per-row sharings would mean a refusal that had
-    // already drawn `2N` sharings. Checked here, it draws nothing.
-    crate::oblivious::check_network_width("hidden-key DISTINCT sort", pairs.len())?;
-    // Share each pair's keys (a_key then b_key, row by row — the holder's own
-    // inputs, shape-checked); carry the disclosed terms co-indexed.
-    let n = backend.parties();
-    let mut rows: Vec<SortRow> = Vec::with_capacity(pairs.len());
-    for p in pairs {
-        let a_key = checked_vss_own_input(source, n, p.a_key)?;
-        let b_key = checked_vss_own_input(source, n, p.b_key)?;
-        rows.push(SortRow {
-            a_key,
-            b_key,
-            a_term: p.a_term.clone(),
-            b_term: p.b_term.clone(),
-        });
+    plan: &SlotPlan<'_>,
+) -> Result<Vec<SharedRow>, MpcError> {
+    let mut lanes = Vec::with_capacity(pairs.len());
+    for (i, pair) in pairs.iter().enumerate() {
+        // Lowest bit first, so the subject key comes last and decides first.
+        let mut values: Vec<Fp> = [pair.b_key, pair.a_key]
+            .iter()
+            .flat_map(|key| (0..KEY_BITS).map(|k| Fp::new((key.value() >> k) & 1)))
+            .collect();
+        values.extend(plan.padded_slot_limbs(i)?);
+        lanes.push(circuit.share_lane(&values)?);
     }
-
-    // --- Oblivious sort by the secret composite key. ---
-    // Width already refused above, before any sharing was drawn; `try_new` is kept
-    // as the only public constructor, and here it cannot fail.
-    let net = SortingNetwork::try_new(rows.len())?;
-    let mut compare_exchanges = 0usize;
-    for &(i, j) in net.compare_exchanges() {
-        // Plaintext composite keys (held by the simulation as the dealer; the secure
-        // comparator below shares them and never opens its verdict).
-        let (ai, bi) = row_key(backend, &rows[i])?;
-        let (aj, bj) = row_key(backend, &rows[j])?;
-
-        // Secret swap bit: swap iff row[i] > row[j] lexicographically (so the column
-        // ends ASCENDING). A fresh degree-`t` 0/1 sharing — NEVER opened; it drives
-        // the arithmetic conditional swap of the key limbs below.
-        let swap = lex_greater_bit(source, ai, bi, aj, bj)?;
-        let (a_i_new, a_j_new) = conditional_swap(source, &swap, &rows[i].a_key, &rows[j].a_key)?;
-        let (b_i_new, b_j_new) = conditional_swap(source, &swap, &rows[i].b_key, &rows[j].b_key)?;
-        rows[i].a_key = a_i_new;
-        rows[j].a_key = a_j_new;
-        rows[i].b_key = b_i_new;
-        rows[j].b_key = b_j_new;
-
-        // Co-permute the disclosed payload terms by the SAME swap. In a real
-        // deployment the terms would be secret-shared limbs swapped by the secret
-        // `swap` arithmetically; in this in-process simulation they are cleartext and
-        // relabelled when the swap fires. The swap value equals the lexicographic
-        // predicate the secure comparator decided, recomputed locally from the
-        // cleartext the simulation already holds — the secret verdict is NOT opened.
-        if (ai.value(), bi.value()) > (aj.value(), bj.value()) {
-            let (ta, tb) = (rows[i].a_term.clone(), rows[i].b_term.clone());
-            rows[i].a_term = rows[j].a_term.clone();
-            rows[i].b_term = rows[j].b_term.clone();
-            rows[j].a_term = ta;
-            rows[j].b_term = tb;
-        }
-        compare_exchanges += 1;
-    }
-
-    // --- Adjacent-equality scan → secret keep-bit. ---
-    let mut adjacent_equalities = 0usize;
-    let mut candidates: Vec<Candidate> = Vec::with_capacity(rows.len());
-    for r in 0..rows.len() {
-        let keep = if r == 0 {
-            // Row 0 always keeps: the constant shared 1.
-            const_sharing(n, Fp::one())
-        } else {
-            let (a_r, b_r) = row_key(backend, &rows[r])?;
-            let (a_p, b_p) = row_key(backend, &rows[r - 1])?;
-            let dup = lex_equal_bit(source, a_r, b_r, a_p, b_p)?;
-            adjacent_equalities += 1;
-            sub_from_one(&dup) // keep = 1 − dup
-        };
-        candidates.push(Candidate {
-            payload: vec![Some(rows[r].a_term.clone()), Some(rows[r].b_term.clone())],
-            matched: MatchBit::SecretShared(keep),
-        });
-    }
-
-    Ok((candidates, compare_exchanges, adjacent_equalities))
+    let keep = sort_and_mark_first(circuit, &mut lanes, PAIR_KEY_BITS)?;
+    Ok(lanes
+        .into_iter()
+        .zip(keep)
+        .map(|(mut lane, keep)| SharedRow {
+            limbs: lane.split_off(PAIR_KEY_BITS),
+            keep,
+        })
+        .collect())
 }
 
 /// Evaluate the hidden-key endpoint **DISTINCT** over `pairs` and return the
@@ -458,14 +317,7 @@ pub fn distinct_hidden_pairs_slots(
     )
 }
 
-/// [`distinct_hidden_pairs_slots`] with one continuous [`DistributedRandomness`]
-/// source for the full-width sort and scan and the oblivious output stage
-/// ([`oblivious_set_output_through`]). The shuffle draws from the same source
-/// after the sort and scan.
-///
-/// A source whose `(n, t)` differs from `backend`'s is
-/// refused ([`require_source_matches`]); a source that cannot share a holder's own
-/// input (PRSS today) makes the DISTINCT fail closed with that source's error.
+/// [`distinct_hidden_pairs_slots`] with all randomness drawn from `source`.
 pub(crate) fn distinct_hidden_pairs_slots_through(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,
@@ -473,6 +325,22 @@ pub(crate) fn distinct_hidden_pairs_slots_through(
     widths: PayloadWidths,
     bound: usize,
 ) -> Result<(Vec<OutputSlot>, DistinctCost), MpcError> {
+    let ((slots, _), cost) = distinct_through(source, backend, pairs, widths, bound)?;
+    Ok((slots, cost))
+}
+
+/// The whole operator on one [`DistributedRandomness`] source.
+///
+/// A source whose `(n, t)` differs from `backend`'s is
+/// refused ([`require_source_matches`]); a source that cannot share a holder's own
+/// input (PRSS today) makes the DISTINCT fail closed with that source's error.
+fn distinct_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    pairs: &[SecretEndpointPair],
+    widths: PayloadWidths,
+    bound: usize,
+) -> Result<(ObliviousOutput, DistinctCost), MpcError> {
     // The output stage's PUBLIC-ONLY caps at THIS operator's entry, before a
     // candidate is built or a share drawn: the padded bound, the payload arity (2 —
     // the two endpoint terms), and — only if the caller
@@ -486,19 +354,40 @@ pub(crate) fn distinct_hidden_pairs_slots_through(
         backend.parties(),
         backend.threshold(),
     )?;
-
     require_source_matches(source, backend)?;
     check_params(backend, pairs.len(), bound)?;
-    let (candidates, sort_ce, adj_eq) = build_distinct_candidates(backend, source, pairs)?;
-    let (slots, _out_cost) =
-        oblivious_set_output_through(source, backend, &candidates, widths, bound)?;
+
+    // Pack the terms before the sort. The width is resolved over all input rows, duplicates
+    // included, so it does not say which rows survive.
+    let terms: Vec<[Option<Term>; 2]> = pairs
+        .iter()
+        .map(|p| [Some(p.a_term.clone()), Some(p.b_term.clone())])
+        .collect();
+    let widths = widths.resolve_rows(terms.iter().map(|row| &row[..]))?;
+    let plan = SlotPlan::decide(
+        terms.iter().map(|row| &row[..]).collect(),
+        widths,
+        bound,
+        backend.parties(),
+        backend.threshold(),
+    )?;
+    let compare_exchanges = SortingNetwork::try_new(pairs.len())?.gate_count();
+    check_sort_work(
+        compare_exchanges,
+        plan.limb_capacity(),
+        backend.parties(),
+        backend.threshold(),
+    )?;
+
+    let rows = sorted_distinct_rows(&mut TableCircuit::through(source)?, pairs, &plan)?;
+    let output = oblivious_set_output_shared_through(source, backend, rows, &plan, bound)?;
     let cost = DistinctCost {
         rows: pairs.len(),
-        sort_compare_exchanges: sort_ce,
-        adjacent_equalities: adj_eq,
+        sort_compare_exchanges: compare_exchanges,
+        adjacent_equalities: pairs.len().saturating_sub(1),
         output_bound: bound,
     };
-    Ok((slots, cost))
+    Ok((output, cost))
 }
 
 /// The raw oblivious output (`ObliviousOutput`-shaped: `B` slots + output cost), for
@@ -545,29 +434,8 @@ fn distinct_oblivious_with(
     widths: PayloadWidths,
     bound: usize,
 ) -> Result<ObliviousOutput, MpcError> {
-    distinct_hidden_pairs_oblivious_through(&mut backend.dealer(), backend, pairs, widths, bound)
-}
-
-fn distinct_hidden_pairs_oblivious_through(
-    source: &mut dyn DistributedRandomness,
-    backend: &ShamirBackend,
-    pairs: &[SecretEndpointPair],
-    widths: PayloadWidths,
-    bound: usize,
-) -> Result<ObliviousOutput, MpcError> {
-    // Public caps precede candidate construction and every draw on this source.
-    // A derived width is resolved at the output stage, over its candidates.
-    crate::oblivious_join::check_output_entry_caps(
-        &widths,
-        bound,
-        backend.parties(),
-        backend.threshold(),
-    )?;
-
-    require_source_matches(source, backend)?;
-    check_params(backend, pairs.len(), bound)?;
-    let (candidates, _ce, _eq) = build_distinct_candidates(backend, source, pairs)?;
-    oblivious_set_output_through(source, backend, &candidates, widths, bound)
+    let (output, _) = distinct_through(&mut backend.dealer(), backend, pairs, widths, bound)?;
+    Ok(output)
 }
 
 #[cfg(test)]

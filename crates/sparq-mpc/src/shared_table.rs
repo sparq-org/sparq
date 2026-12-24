@@ -1104,6 +1104,16 @@ impl<'a> TableCircuit<'a> {
         checked_vss_own_input(self.source, self.n, value)
     }
 
+    /// Share a holder's own values as one lane.
+    pub(crate) fn share_lane(&mut self, values: &[Fp]) -> Result<Lane, MpcError> {
+        let lane = values
+            .iter()
+            .map(|&v| self.share_input(v))
+            .collect::<Result<_, _>>()?;
+        self.record(CircuitStep::Share(values.len()));
+        Ok(lane)
+    }
+
     /// Steps of size 0 communicate nothing and are left out.
     fn record(&mut self, step: CircuitStep) {
         if !matches!(

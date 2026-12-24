@@ -251,7 +251,8 @@ use crate::field::Fp;
 use crate::oblivious::{SecretColumn, ShuffleCost};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{
-    checked_oblivious_shuffle, checked_vss_own_input, require_source_matches, DistributedRandomness,
+    checked_oblivious_shuffle, checked_vss_own_input, require_canonical_sharing,
+    require_source_matches, DistributedRandomness,
 };
 use crate::shamir::{self, ShamirBackend, Share};
 use oxrdf::{Term, Variable};
@@ -1686,6 +1687,79 @@ pub(crate) fn output_stage_shuffled_through(
         backend.threshold(),
     )?;
 
+    let selectors: Vec<&MatchBit> = candidates.iter().map(|c| &c.matched).collect();
+    select_and_shuffle(source, backend, &selectors, &plan, None, bound)
+}
+
+/// A candidate row whose payload is already secret-shared.
+pub(crate) struct SharedRow {
+    /// The payload as [`SlotPlan`] packs it: one degree-`t` sharing per limb, padded to the
+    /// plan's width.
+    pub(crate) limbs: Vec<Vec<Share>>,
+    /// A degree-`t` sharing of 1 for a row to keep and 0 for a row to drop. Its producer
+    /// guarantees that the value is 0 or 1.
+    pub(crate) keep: Vec<Share>,
+}
+
+/// [`oblivious_set_output_through`] for rows whose payload an earlier stage already shared
+/// and may have moved obliviously. `plan` is the plan those payloads were packed with.
+///
+/// It runs the same select, shuffle and opens, so it reveals the same: `bound` shuffled
+/// slots, with the payload of the kept rows only.
+pub(crate) fn oblivious_set_output_shared_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    rows: Vec<SharedRow>,
+    plan: &SlotPlan<'_>,
+    bound: usize,
+) -> Result<ObliviousOutput, MpcError> {
+    check_output_public_shape(
+        &plan.widths,
+        bound,
+        backend.parties(),
+        backend.threshold(),
+    )?;
+    check_output_bound(bound, rows.len())?;
+    require_source_matches(source, backend)?;
+    let (mut limbs, mut selectors) = (Vec::new(), Vec::new());
+    for row in rows {
+        if row.limbs.len() != plan.limb_capacity() {
+            return Err(MpcError::Protocol(format!(
+                "oblivious output stage: a shared payload has {} limb(s), but the slots have {}",
+                row.limbs.len(),
+                plan.limb_capacity()
+            )));
+        }
+        for limb in &row.limbs {
+            require_canonical_sharing(limb, backend.parties())?;
+        }
+        limbs.push(row.limbs);
+        selectors.push(MatchBit::SecretShared(row.keep));
+    }
+    let selectors: Vec<&MatchBit> = selectors.iter().collect();
+    let (tags, limb_blocks, dummy_block, cost) =
+        select_and_shuffle(source, backend, &selectors, plan, Some(&limbs), bound)?;
+    let arity = plan.widths.arity();
+    let decoded = open_and_decode_slots(
+        &tags,
+        &limb_blocks,
+        &dummy_block,
+        arity,
+        backend.threshold(),
+    )?;
+    Ok((narrow_decoded_slots(decoded, arity)?, cost))
+}
+
+/// Steps 1 to 4 of the output stage, after every public check. The payload of candidate `i`
+/// is `shared[i]`, or is shared here from the plan's row `i`.
+fn select_and_shuffle(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    candidates: &[&MatchBit],
+    plan: &SlotPlan<'_>,
+    shared: Option<&[Vec<Vec<Share>>]>,
+    bound: usize,
+) -> Result<ShuffledStage, MpcError> {
     let (n, t) = (backend.parties(), backend.threshold());
     // The select multiplication AND the degree reduction that re-randomises it both
     // need honest-majority headroom n >= 2t+1.
@@ -1712,8 +1786,8 @@ pub(crate) fn output_stage_shuffled_through(
     let mut selectors: Vec<Vec<Share>> = Vec::with_capacity(bound);
     let mut degree_reductions = 0usize;
 
-    for c in candidates {
-        let sel = selector_sharing(source, n, &c.matched)?;
+    for bit in candidates {
+        let sel = selector_sharing(source, n, bit)?;
         // tag_out = sel * real_tag  (degree 2t). sel=1 → REAL_TAG; sel=0 → 0.
         let real_tag_share = checked_vss_own_input(source, n, real_tag)?;
         let tag_out = shamir::mul_shares_raw(&sel, &real_tag_share)?;
@@ -1744,7 +1818,7 @@ pub(crate) fn output_stage_shuffled_through(
         shuffle_cost,
         payload_select_mults,
         limb_reductions,
-    ) = shuffle_with_payloads(source, n, tag_col, &plan, &selectors)?;
+    ) = shuffle_with_payloads(source, n, tag_col, plan, shared, &selectors)?;
     degree_reductions += limb_reductions;
 
     let cost = ObliviousOutputCost {
@@ -1985,7 +2059,7 @@ pub(crate) struct SlotPlan<'a> {
 impl<'a> SlotPlan<'a> {
     /// The uniform packed limb width — the resolved width, or `0` when there is no
     /// slot at all.
-    fn limb_capacity(&self) -> usize {
+    pub(crate) fn limb_capacity(&self) -> usize {
         self.dummy_block.len()
     }
 
@@ -2000,6 +2074,13 @@ impl<'a> SlotPlan<'a> {
             )?)),
             None => Ok(bytes_to_limbs(&self.dummy_encoded)),
         }
+    }
+
+    /// [`Self::slot_limbs`] padded to the uniform width.
+    pub(crate) fn padded_slot_limbs(&self, i: usize) -> Result<Vec<Fp>, MpcError> {
+        let mut limbs = self.slot_limbs(i)?;
+        limbs.resize(self.limb_capacity(), Fp::new(PAD_LIMB));
+        Ok(limbs)
     }
 
     /// Decide the plan from resolved values: bound and arity caps first,
@@ -2256,6 +2337,7 @@ fn shuffle_with_payloads(
     nparties: usize,
     tag_col: SecretColumn,
     plan: &SlotPlan<'_>,
+    shared: Option<&[Vec<Vec<Share>>]>,
     selectors: &[Vec<Share>],
 ) -> Result<ShuffledColumn, MpcError> {
     let n = tag_col.len();
@@ -2285,14 +2367,23 @@ fn shuffle_with_payloads(
         let mut entry = tag; // tag shares first (already degree-reduced)
                              // Encoded on demand, one slot at a time: the plan holds no per-candidate
                              // encoding, so the peak is one slot's bytes.
-        let limbs = plan.slot_limbs(slot)?;
+        let moved = shared.and_then(|rows| rows.get(slot));
+        let limbs = match moved {
+            Some(_) => Vec::new(),
+            None => plan.slot_limbs(slot)?,
+        };
         // `dummy_block` is exactly `limb_capacity` long, so iterating it walks the
         // uniform width and supplies each limb's public pad value.
         for (i, &pad) in dummy_block.iter().enumerate() {
-            // Draw order is unchanged: the row's own limbs first, then PAD_LIMB up
-            // to the uniform width.
-            let value = limbs.get(i).copied().unwrap_or(Fp::new(PAD_LIMB));
-            let limb_share = checked_vss_own_input(source, nparties, value)?;
+            let limb_share = match moved {
+                Some(row) => row[i].clone(),
+                None => {
+                    // Draw order is unchanged: the row's own limbs first, then PAD_LIMB
+                    // up to the uniform width.
+                    let value = limbs.get(i).copied().unwrap_or(Fp::new(PAD_LIMB));
+                    checked_vss_own_input(source, nparties, value)?
+                }
+            };
             // limb_out = pad + sel·(limb − pad): local shift, one multiplication,
             // local shift back. The product is degree `2t`, like the tag's.
             let shifted = shamir::add_constant(&limb_share, pad.neg());

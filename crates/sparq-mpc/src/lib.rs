@@ -204,10 +204,8 @@ pub mod bounded_path;
 // reconstructed. Honest-majority / semi-honest only. See the module docs.
 pub mod field;
 // sq-py8h.4: hidden-key endpoint DISTINCT — collapse duplicate SECRET
-// endpoint pairs (both endpoints private keys) via the secret-control oblivious sort
-// (SortingNetwork compare-exchange decided by a never-opened secure comparator +
-// arithmetic conditional swap) + adjacent-equality scan (secret keep-bit) +
-// oblivious compaction (oblivious_set_output). The gated sub-piece of the bounded
+// endpoint pairs (both endpoints private keys) on shared keys and shared terms: oblivious
+// sort + adjacent-equality scan (secret keep-bit) + oblivious output. The gated sub-piece of the bounded
 // property-path operator; needs the now-landed secure comparator (sq-rrz4) + degree
 // reduction (sq-dvuc). Honest-majority / semi-honest only. See the module docs.
 pub mod hidden_distinct;
