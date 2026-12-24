@@ -2792,7 +2792,7 @@ fn eval_graph_pattern_inner(
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
-fn eval_graph_pattern_unsubstituted(
+pub(super) fn eval_graph_pattern_unsubstituted(
     graph: &Graph,
     local: &mut LocalVocab,
     p: &GraphPattern,
@@ -2860,13 +2860,7 @@ fn eval_graph_pattern_unsubstituted(
                 return Ok(b);
             }
             let mut b = eval_filter_input(graph, local, inner, expr)?;
-            #[cfg(feature = "id-filter-fastpath")]
-            {
-                let cols = nonliteral_filter_cols(graph, inner, &b);
-                with_idfast_nonlit_cols(cols, || apply_filter(graph, local, &mut b, expr))?;
-            }
-            #[cfg(not(feature = "id-filter-fastpath"))]
-            apply_filter(graph, local, &mut b, expr)?;
+            filter_solutions(graph, local, inner, &mut b, expr)?;
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
@@ -2980,6 +2974,24 @@ fn eval_graph_pattern_unsubstituted(
     }
 }
 
+/// Apply a FILTER to the solutions of `inner`, from which the static term-kind
+/// analysis learns the columns whose equality is ID equality.
+pub(super) fn filter_solutions(
+    graph: &Graph,
+    local: &LocalVocab,
+    _inner: &GraphPattern,
+    b: &mut Bindings,
+    expr: &Expression,
+) -> Result<(), String> {
+    #[cfg(feature = "id-filter-fastpath")]
+    {
+        let cols = nonliteral_filter_cols(graph, _inner, b);
+        with_idfast_nonlit_cols(cols, || apply_filter(graph, local, b, expr))
+    }
+    #[cfg(not(feature = "id-filter-fastpath"))]
+    apply_filter(graph, local, b, expr)
+}
+
 /// Pass the projection only to its immediate input. A modifier between
 /// them, or a correlated EXISTS, may still read columns outside SELECT.
 fn eval_project_input(
@@ -3034,7 +3046,24 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
     projection: Option<&[Variable]>,
 ) -> Result<Bindings, String> {
-    let (mut b, residual) = if bgp_uses_binary(patterns) {
+    eval_flat_conjunctive_from(graph, local, patterns, filters, projection, None)
+}
+
+/// As above, optionally joined to an input table that shares variables with
+/// a group the binary planner accepts.
+pub(super) fn eval_flat_conjunctive_from(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    patterns: &[TriplePattern],
+    filters: Vec<Expression>,
+    projection: Option<&[Variable]>,
+    input: Option<Bindings>,
+) -> Result<Bindings, String> {
+    let (mut b, residual) = if input.is_some() {
+        let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
+        let bound = eval_bgp_binary_from::<true>(graph, patterns, &pat_filters, &[], None, input)?;
+        (bound, residual)
+    } else if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.

@@ -654,6 +654,15 @@ use self::compose::*;
 mod antijoin;
 use self::antijoin::*;
 
+/// Evaluation seeded from the keys of an already known operand.
+#[cfg(not(target_arch = "wasm32"))]
+mod restrict;
+/// Set-at-a-time EXISTS.
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_join;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_join_tests;
+
 mod aggregation;
 pub(crate) use self::aggregation::*;
 
