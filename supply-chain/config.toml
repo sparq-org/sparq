@@ -781,15 +781,15 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 version = "0.5.8"
 criteria = "safe-to-deploy"
 
-[[exemptions.derive-where]]
-version = "1.7.0"
-criteria = "safe-to-deploy"
-notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
-
 [[exemptions.derivative]]
 version = "2.2.0"
 criteria = "safe-to-deploy"
 notes = "Pulled in by sparq-zk-exact's Groth16 constraint system. Accepted for the experimental proof method; not a source audit."
+
+[[exemptions.derive-where]]
+version = "1.7.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
 
 [[exemptions.derive_builder]]
 version = "0.20.2"

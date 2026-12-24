@@ -266,9 +266,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 accepted.push((value, present));
             }
         }
-        let holder_message = x
-            .shape
-            .holder
+        let holder_message = (x.shape.holder && !x.shape.pq)
             .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]))
             .transpose()?;
         let mut db = crate::plan::Database::default();

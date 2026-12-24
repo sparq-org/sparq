@@ -341,3 +341,40 @@ fn circuit_accessors_report_caller_sizes() {
     assert!(!circuit.is_satisfied(&[one, Fr::from(8u64), Fr::from(3u64)]));
     assert!(!circuit.is_satisfied(&z[..2]));
 }
+
+/// The derived layout uses floating-point logarithms. These values must be the same on
+/// every platform, or a prover and a verifier would derive different keys.
+#[test]
+fn layout_is_the_same_on_every_platform() {
+    let one = Fr::one();
+    for (rows, bytes, digest) in [
+        (
+            3usize,
+            176_392usize,
+            "7ddac2fe269d89f39af629ba180e41ec9886e0da9b2c360f384e3c891cceb530",
+        ),
+        (
+            1 << 10,
+            177_160,
+            "e1fdb255d7a085d9994f5cf61ec48a41238504f33c259d4e7870fe9a976a0d39",
+        ),
+        (
+            1 << 13,
+            177_448,
+            "ba922d3cbb65f1c1a34bf322e694f3b27f1af1d7df7c36f47cfd46453302db6e",
+        ),
+        (
+            1 << 16,
+            241_800,
+            "8b1cf3c906b38dd2217758dc5ea6af939954953623b2ef55b5b63042956906ee",
+        ),
+    ] {
+        let a: Rows = (0..rows).map(|i| vec![(one, i + 1)]).collect();
+        let b: Rows = (0..rows).map(|i| vec![(one, 0), (one, i + 1)]).collect();
+        let c: Rows = (0..rows).map(|i| vec![(one, i + 2)]).collect();
+        let circuit = Arc::new(Circuit::from_rows(&a, &b, &c, rows + 2, 1).unwrap());
+        let key = Key::new(circuit, Params::default()).unwrap();
+        let hex: String = key.digest().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!((key.proof_bytes(), &*hex), (bytes, digest), "{rows} rows");
+    }
+}

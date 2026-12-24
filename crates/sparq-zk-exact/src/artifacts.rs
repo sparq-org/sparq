@@ -270,8 +270,18 @@ pub(crate) fn raw_matrix_digest(shape: Shape) -> Digest {
 }
 
 /// Locally synthesized matrices for the transparent post-quantum method.
-pub(crate) fn pq_template(shape: &Shape) -> crate::Result<Arc<Template>> {
-    local_template(shape, None)
+/// The matrices of a post-quantum shape and their size under the rule that
+/// bounds a setup. The size is checked before the rows are expanded.
+pub(crate) fn pq_template(shape: &Shape) -> crate::Result<(usize, Template)> {
+    let cs = synthesize(shape.clone())?;
+    let sized = finalize_for_generation(shape, cs, MAX_ARTIFACT)?;
+    #[cfg(test)]
+    LOCAL_SOURCES.with_borrow_mut(|trace| {
+        if let Some(sources) = trace {
+            sources.push(shape.program.as_ref().map(|p| p.source.clone()));
+        }
+    });
+    Ok(sized)
 }
 
 fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
@@ -724,6 +734,9 @@ impl Setup {
     /// Compile the public algebra, page selection, capacities and check flags.
     /// Constants can vary when the structural plan is unchanged.
     pub fn generate_for(req: &Request) -> crate::Result<Self> {
+        if req.is_pq() {
+            return Err(Error::Plan);
+        }
         Self::generate_shape(req.shape_for_generation()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {

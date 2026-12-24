@@ -27,7 +27,7 @@
 //! satisfies those removed rows and its projection satisfies the rewritten ones, and
 //! column 0 and the public columns are never touched: the proved statement is the
 //! caller's. The rewrite is deterministic and only applied when it shrinks the
-//! committed domain. [`Key::prove`] still takes the caller's full assignment, checks
+//! committed domain or, at an equal domain and degree, saves sumcheck rounds. [`Key::prove`] still takes the caller's full assignment, checks
 //! every removed row on it and commits only the projection. The sumcheck has degree
 //! 6 when `D` or `E` is used (3 otherwise).
 //!
@@ -343,6 +343,18 @@ impl Key {
 
         let transposed = MergedTranspose::new(&circuit);
 
+        // Sumcheck part of the NARG: Σg, `degree` coefficients per round (the linear
+        // one is implied) and the claims; of the hints: G(α).
+        let narg_len = 32 * (1 + gates.degree() * m_0 + gates.num_claims()) + sizes.whir_narg;
+        let hints_max = 32 + sizes.whir_hints_max;
+        let hints_worst = 32 + sizes.whir_hints_worst;
+
+        // The derived layout goes through floating-point logarithms, so it is part of
+        // the digest: a platform that derives another one gets another key instead of
+        // proofs that fail to verify. Same encoding as in the protocol id below.
+        let mut layout = Vec::new();
+        ciborium::into_writer(&whir, &mut layout)
+            .map_err(|_| Error::Internal("the WHIR layout does not serialize"))?;
         let mut h = Sha256::new();
         h.update(b"sparq-whir/key\0");
         h.update(VERSION_LABEL.as_bytes());
@@ -350,14 +362,13 @@ impl Key {
         h.update(params.encode());
         h.update((m as u64).to_le_bytes());
         h.update((m_0 as u64).to_le_bytes());
+        h.update((layout.len() as u64).to_le_bytes());
+        h.update(&layout);
+        h.update((narg_len as u64).to_le_bytes());
+        h.update((hints_max as u64).to_le_bytes());
         let digest: [u8; 32] = h.finalize().into();
         let domain_separator = DomainSeparator::protocol(&(VERSION_LABEL, digest, &whir));
 
-        // Sumcheck part of the NARG: Σg, `degree` coefficients per round (the linear
-        // one is implied) and the claims; of the hints: G(α).
-        let narg_len = 32 * (1 + gates.degree() * m_0 + gates.num_claims()) + sizes.whir_narg;
-        let hints_max = 32 + sizes.whir_hints_max;
-        let hints_worst = 32 + sizes.whir_hints_worst;
         Ok(Self {
             circuit,
             params,
@@ -373,7 +384,8 @@ impl Key {
         })
     }
 
-    /// SHA-256 binding the circuit matrices, the params and the crate version label.
+    /// SHA-256 binding the circuit matrices, the params, the derived WHIR layout and
+    /// proof length, and the crate version label.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }

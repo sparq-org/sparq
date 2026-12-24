@@ -261,7 +261,8 @@ pub struct Inputs<'a> {
     /// Post-quantum holder secrets, kept apart from the discrete-log keys.
     pub holder_secrets: &'a [columns::registry::HolderSecret],
     /// Post-quantum method: refuse any listed registry root that attests
-    /// fewer leaves than this. Holders should set their own floor.
+    /// fewer leaves than this. The default of zero refuses every request, so
+    /// that each holder chooses a floor. The leaf count is the issuer's claim.
     pub min_registry: u32,
 }
 

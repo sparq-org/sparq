@@ -36,7 +36,7 @@ Run `examples/bench.rs` on a circuit file for timings and sizes.
   rest, so `z` satisfies the caller's rows iff those rows hold and the projection of
   `z` satisfies the compiled ones; column 0 and the public columns are never touched.
   The choice of steps is deterministic and made only when it shrinks the committed
-  domain. `Key::prove` takes the caller's full assignment, checks the deleted rows on
+  domain or, at an equal domain and degree, saves sumcheck rounds. `Key::prove` takes the caller's full assignment, checks the deleted rows on
   it and the compiled rows on its projection (equivalent to checking the caller's
   rows) and commits the projection; `constraints`/`variables` report caller sizes.
 - **Opening masks for every circuit.** The sumcheck reveals `Az(α)`, `Bz(α)`, `Cz(α)`
@@ -65,8 +65,8 @@ Run `examples/bench.rs` on a circuit file for timings and sizes.
   claimed matrices are computed once in `Key::new` (upstream recomputes both on every
   verify); unit coefficients skip the field multiplication.
 - **Transcript binding.** The protocol id binds a version label, the key digest
-  (circuit hash including the compiled system, params, sizes) and the derived WHIR
-  config; the instance binds the key digest, the caller's `context` and the public
+  (circuit hash including the compiled system, params, sizes, derived WHIR config and
+  proof length) and that config again; the instance binds the key digest, the caller's `context` and the public
   inputs.
 
 ## 📚 Proof format

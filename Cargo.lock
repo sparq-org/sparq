@@ -6821,6 +6821,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "ciborium",
  "provekit-whir",
  "rayon",
  "serde_json",

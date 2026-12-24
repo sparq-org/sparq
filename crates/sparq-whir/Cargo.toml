@@ -21,3 +21,5 @@ rayon.workspace = true
 sha2 = "0.11"
 # Reads the derived WHIR layout (see `size.rs`).
 serde_json = "1"
+# Binds that layout into the key digest, encoded as in the WHIR protocol id.
+ciborium = "0.2"

@@ -373,6 +373,22 @@ issuer. These are the only additional disclosures intended beyond the
 [hidden method](../zk-answers/SKILL.md#exact-bounded-answers). Only the
 ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
 
+## Registry credentials
+
+For the experimental, externally unaudited post-quantum exact method the issuer
+signs no credential on its own. `columns::registry::issue(schema, nquads, method,
+&key, salt, times)?` returns the credential and its private field message. Collect
+the messages in `Registry::new(leaves)?`, which refuses repeated leaves, sign the
+root with `Registry::sign(&key, method, schema, epoch)` under an ML-DSA-44
+`registry::SigningKey`, and give each holder `Registry::membership(message)` with
+the credential. A registry holds up to 2^20 messages. Append only, and raise the
+epoch each time you sign a new root.
+
+Holders bind these credentials with `registry::holder_multikey(&secret)` of a fresh
+`registry::HolderSecret`. This suite accepts only that key encoding, and the other
+column suites accept only the Baby Jubjub Multikey. See
+[post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
+
 ## Signed tables
 
 Use the experimental, externally unaudited `LICENCE3` schema with

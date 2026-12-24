@@ -413,16 +413,21 @@ exact method, with the same disclosures, and needs no setup.
    messages: `columns::registry::issue`, `Registry::new`, `Registry::sign`. Give the
    holder the credential and its `Registry::membership`.
 2. The verifier lists `IssuerKey::Registry { key, root }` issuers only (no mixing with
-   other key kinds) and calls `StoredRequest::create_pq`. `max_bytes` must cover
-   `sparq_zk_exact::pq::PROOF_BOUND`.
+   other key kinds) and calls `StoredRequest::create_pq`. Set `max_bytes` to
+   at least `Request::explain().encoded_bytes`; `1 << 20` covers every request.
 3. The holder reads with `StoredRequest::read_pq` and independently resolved issuers,
    imports with `Imported::import_registry`, and presents with `present_pq`. Set
-   `Inputs::min_registry` to the smallest anonymity set you accept: each root
-   attests its leaf count (`Root::size`), and a small root identifies the holder.
+   `Inputs::min_registry` to the smallest anonymity set you accept (zero, the
+   default, refuses): each root attests its leaf count (`Root::size`), and a small
+   root identifies the holder. The count is only the issuer's claim.
    For holder binding, generate a fresh `registry::HolderSecret` (never derived from
    a classic key), put `registry::holder_multikey(&secret)` in the credential and
    pass the secret in `Inputs::holder_secrets`.
 4. The verifier calls `verify_pq` on the stored request.
+
+Compiled shapes are cached per process, so the timing of an answer can reveal that
+the holder handled the same query before. Call `pq::forget_keys()` after each
+request if that matters.
 
 For an agreement on a fixed dataset, create it with `Agreement::create_pq`, set
 `input_commitment` to its commitment and pass it in `Inputs::agreement`. Pin a

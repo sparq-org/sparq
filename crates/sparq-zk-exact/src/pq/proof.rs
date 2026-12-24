@@ -2,7 +2,7 @@
 use super::{decode_field, encode_field, METHOD, PROOF_BOUND};
 use crate::{
     admission::Shape,
-    artifacts::pq_template,
+    artifacts::{pq_template, setup_bytes, MAX_ARTIFACT},
     relation::Relation,
     statement::Statement,
     witness::{precheck, Evidence, Imported, Inputs},
@@ -12,42 +12,70 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 type Key = sparq_whir::Key;
 
-// Process-wide cache of compiled shapes. Each entry is derived only from
-// local synthesis of a public shape, never from peer-supplied material.
-type Keys = Mutex<Vec<(Shape, Arc<Key>)>>;
-static KEYS: LazyLock<Keys> = LazyLock::new(Default::default);
+struct Entry {
+    shape: Shape,
+    bytes: usize,
+    key: Arc<Key>,
+}
+
+// Process-wide cache of compiled shapes, oldest first. Each entry is derived
+// only from local synthesis of a public shape, never from peer-supplied
+// material.
+static KEYS: LazyLock<Mutex<Vec<Entry>>> = LazyLock::new(Default::default);
 const CACHED_KEYS: usize = 8;
-/// Largest compiled shape either party derives a key for.
-const MAX_ROWS: usize = 1 << 21;
+/// Total size of the cached shapes, by the rule that bounds one shape.
+const CACHED_BYTES: usize = 2 * MAX_ARTIFACT;
+
+fn cached<T>(shape: &Shape, get: impl FnOnce(&Entry) -> T) -> Result<Option<T>> {
+    let keys = KEYS.lock().map_err(|_| Error::Plan)?;
+    Ok(keys.iter().find(|e| e.shape.same_template(shape)).map(get))
+}
+
+/// Size of a shape's circuit by the rule that bounds a Groth16 setup, so both
+/// methods refuse oversized queries alike.
+pub(crate) fn circuit_bytes(shape: Shape) -> Result<usize> {
+    match cached(&shape, |e| e.bytes)? {
+        Some(bytes) => Ok(bytes),
+        None => setup_bytes(shape),
+    }
+}
 
 fn key(shape: &Shape) -> Result<Arc<Key>> {
-    if let Some((_, k)) = KEYS
-        .lock()
-        .map_err(|_| Error::Plan)?
-        .iter()
-        .find(|(s, _)| s.same_template(shape))
-    {
-        return Ok(k.clone());
+    if let Some(key) = cached(shape, |e| e.key.clone())? {
+        return Ok(key);
     }
-    let t = pq_template(shape)?;
+    let (bytes, t) = pq_template(shape)?;
     let [a, b, c] = t.matrices.as_slice() else {
         return Err(Error::Plan);
     };
-    if a.len() > MAX_ROWS || t.variables > MAX_ROWS {
-        return Err(Error::Capacity);
-    }
     let circuit =
         sparq_whir::Circuit::from_rows(a, b, c, t.variables, 1).map_err(|_| Error::Plan)?;
-    let k = Arc::new(Key::new(Arc::new(circuit), Default::default()).map_err(|_| Error::Plan)?);
-    if k.proof_bytes() > PROOF_BOUND {
+    let key = Arc::new(Key::new(Arc::new(circuit), Default::default()).map_err(|_| Error::Plan)?);
+    if key.proof_bytes() > PROOF_BOUND {
         return Err(Error::Capacity);
     }
     let mut keys = KEYS.lock().map_err(|_| Error::Plan)?;
-    if keys.len() == CACHED_KEYS {
+    while keys.len() >= CACHED_KEYS
+        || keys.iter().map(|e| e.bytes).sum::<usize>() + bytes > CACHED_BYTES
+    {
         keys.remove(0);
     }
-    keys.push((shape.clone(), k.clone()));
-    Ok(k)
+    keys.push(Entry {
+        shape: shape.clone(),
+        bytes,
+        key: key.clone(),
+    });
+    Ok(key)
+}
+
+/// Drop every compiled shape this process holds.
+///
+/// Compiled shapes are kept for reuse, keyed by query and parameters. A later
+/// request of a kept shape is answered faster, so its timing can reveal that
+/// this process has handled the same query before. A holder that must not show
+/// this calls `forget_keys` after each request.
+pub fn forget_keys() {
+    KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// The request's verification key: a digest of the locally compiled
@@ -72,9 +100,12 @@ pub fn prove(
     if !req.is_pq() || origin != req.domain {
         return Err(Error::Refused);
     }
-    let plan = req.admit(verification_key(req)?)?;
-    // The holder's own anonymity floor on every listed registry root.
-    if !req.issuers.iter().all(|k| {
+    let plan = verification_key(req)
+        .and_then(|key| req.admit(key))
+        .map_err(|_| Error::Refused)?;
+    // The holder's own anonymity floor on every listed registry root. Zero
+    // means that none was chosen.
+    if inputs.min_registry == 0 || !req.issuers.iter().all(|k| {
         matches!(&k.key, crate::IssuerKey::Registry { root, .. } if root.size >= inputs.min_registry)
     }) {
         return Err(Error::Refused);

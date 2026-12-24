@@ -318,7 +318,8 @@ pub struct Circuit {
     /// Removed caller rows `(A, B, C)`, checked on the caller's assignment.
     side: [SparseMatrix; 3],
     counts: [usize; 3],
-    /// SHA-256 of the caller and rewritten systems and the column map.
+    /// SHA-256 of the rewritten system, the removed caller rows and the column map,
+    /// which together determine the caller's rows up to equivalence.
     pub(crate) hash: [u8; 32],
 }
 

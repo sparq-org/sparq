@@ -9,6 +9,14 @@ pub(crate) struct Authority {
     pub method: String,
 }
 
+/// Inputs of a holder that accepts any non-empty registry.
+fn chosen<'a>() -> Inputs<'a> {
+    Inputs {
+        min_registry: 1,
+        ..Default::default()
+    }
+}
+
 impl Authority {
     pub fn new(i: u8) -> Self {
         Self {
@@ -78,7 +86,7 @@ pub(crate) fn pq_request(issuers: Vec<Issuer>, query: &str) -> Request {
 }
 
 fn satisfied_pq(r: Relation) -> bool {
-    let t = pq_template(&r.statement.shape).unwrap();
+    let (_, t) = pq_template(&r.statement.shape).unwrap();
     let z = r.assign_with(t.variables, false).unwrap();
     t.check(&z).is_ok()
 }
@@ -188,7 +196,7 @@ fn registry_agreements_fix_the_dataset() {
     let r = keyed(r);
     let agreed = Inputs {
         agreement: Some(&a),
-        ..Default::default()
+        ..chosen()
     };
     let run = |r: &Request, i: usize, inputs: &Inputs<'_>| {
         prove(
@@ -205,18 +213,18 @@ fn registry_agreements_fix_the_dataset() {
     verify(&r, &e).unwrap();
     // The agreed credential cannot be swapped, and the opening is required.
     assert!(run(&r, 1, &agreed).is_err());
-    assert!(run(&r, 0, &Inputs::default()).is_err());
+    assert!(run(&r, 0, &chosen()).is_err());
     let other = Agreement::create_pq(&[&wallet[0]]).unwrap();
     let other = Inputs {
         agreement: Some(&other),
-        ..Default::default()
+        ..chosen()
     };
     assert!(run(&r, 0, &other).is_err());
     // A fresh commitment does not answer a request that fixes one.
     let mut free = r.clone();
     free.input_commitment = None;
     let free = keyed(free);
-    let fresh = run(&free, 0, &Inputs::default()).unwrap();
+    let fresh = run(&free, 0, &chosen()).unwrap();
     assert!(matches!(verify(&r, &fresh), Err(Error::Commitment)));
     let mut moved = fresh.clone();
     moved.commitment = a.commitment;
@@ -246,7 +254,7 @@ fn registry_trust_lists_are_pinned_and_readable() {
         .present_pq(
             &local.request().domain.clone(),
             &wallet,
-            &Inputs::default(),
+            &chosen(),
             Clock::new(5).slot(),
             |_| Some(vec![1]),
         )
@@ -320,13 +328,13 @@ fn registry_holder_binding() {
     let keys = [registry::HolderSecret::from_seed([9; 32])];
     let inputs = Inputs {
         holder_secrets: &keys,
-        ..Default::default()
+        ..chosen()
     };
     // The discrete-log key list is never searched for this method.
     let classic = [keypair_from_seed(&[9; 32])];
     let classic = Inputs {
         keys: &classic,
-        ..Default::default()
+        ..chosen()
     };
     assert!(Relation::select(&r, &plan, &[&wallet[0]], &classic).is_err());
     let rel = Relation::select(&r, &plan, &[&wallet[0]], &inputs).unwrap();
@@ -336,18 +344,18 @@ fn registry_holder_binding() {
     wrong.slots[0].holder_secret += Fr::from(1);
     assert!(!satisfied_pq(wrong));
     // Without the secret, or with another holder's, there is no selection.
-    assert!(Relation::select(&r, &plan, &[&wallet[0]], &Inputs::default()).is_err());
+    assert!(Relation::select(&r, &plan, &[&wallet[0]], &chosen()).is_err());
     let other = [registry::HolderSecret::from_seed([8; 32])];
     let other = Inputs {
         holder_secrets: &other,
-        ..Default::default()
+        ..chosen()
     };
     assert!(Relation::select(&r, &plan, &[&wallet[0]], &other).is_err());
     // An unbound request needs no secret.
     let mut unbound = r.clone();
     unbound.checks.holder_binding = None;
     let plan = unbound.admit(unbound.verification_key).unwrap();
-    let rel = Relation::select(&unbound, &plan, &[&wallet[0]], &Inputs::default()).unwrap();
+    let rel = Relation::select(&unbound, &plan, &[&wallet[0]], &chosen()).unwrap();
     assert!(satisfied_pq(rel));
 }
 
@@ -369,7 +377,7 @@ fn cached_template(shape: &crate::admission::Shape) -> std::sync::Arc<crate::art
     {
         return t.clone();
     }
-    let t = pq_template(shape).unwrap();
+    let t = std::sync::Arc::new(pq_template(shape).unwrap().1);
     let mut cache = PARITY_TEMPLATES.lock().unwrap();
     if cache.len() == 4 {
         cache.remove(0);
@@ -430,7 +438,6 @@ fn replay(
     classic: &Relation,
 ) {
     if req.link_key().is_some()
-        || req.link_key().is_some()
         || req.checks.holder_binding.is_some()
         || req.input_commitment.is_some()
         || req.trust_list.is_some()
@@ -485,7 +492,7 @@ fn replay(
         .unwrap_or_else(|e| panic!("post-quantum admission {e:?}: {}", req.query));
     let pq_inputs = Inputs {
         snapshots,
-        ..Default::default()
+        ..chosen()
     };
     let rel = Relation::select(&twin, &plan, &refs, &pq_inputs)
         .unwrap_or_else(|e| panic!("post-quantum selection {e:?}: {}", req.query));
@@ -559,7 +566,7 @@ fn registry_proofs_verify_and_bind_everything() {
         &[(1, age(1, &["2009-05-23"])), (2, age(2, &["2010-01-01"]))],
     );
     let r = keyed(pq_request(issuers.clone(), QUERY));
-    let inputs = Inputs::default();
+    let inputs = chosen();
     let pick = |i: usize| move |_: &Request| Some(vec![i]);
     let yes = prove(&r, &r.domain, &wallet, &inputs, pick(0), |_, _| true).unwrap();
     let no = prove(&r, &r.domain, &wallet, &inputs, pick(1), |_, _| true).unwrap();
@@ -629,15 +636,18 @@ fn registry_proofs_verify_and_bind_everything() {
     )
     .is_err());
     assert!(prove(&r, &r.domain, &wallet, &inputs, pick(0), |_, _| false).is_err());
-    // The holder's anonymity floor applies to every listed root.
+    // A holder that chose no anonymity floor presents nothing. A chosen floor
+    // applies to every listed root.
+    let unset = Inputs::default();
+    assert!(prove(&r, &r.domain, &wallet, &unset, pick(0), |_, _| true).is_err());
     let floor = Inputs {
         min_registry: 5,
-        ..Default::default()
+        ..chosen()
     };
     assert!(prove(&r, &r.domain, &wallet, &floor, pick(0), |_, _| true).is_err());
     let floor = Inputs {
         min_registry: 4,
-        ..Default::default()
+        ..chosen()
     };
     prove(&r, &r.domain, &wallet, &floor, pick(0), |_, _| true).unwrap();
     // A Groth16 key digest is not a post-quantum key.
@@ -671,12 +681,12 @@ fn registry_presentation_service() {
     let (issuers, wallet) = wallet(columns::SCHEMA, &[(1, age(1, &["2009-05-23"]))]);
     let stored = StoredRequest::create_pq(pq_request(issuers.clone(), QUERY), [3; 32]).unwrap();
     StoredRequest::check_profile(stored.bytes()).unwrap();
-    // The registry terms are plain JSON-LD members of the issuer entry.
+    // The signed root's members sit on the issuer's key object.
     let doc: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
-    let entry = &doc["trustedIssuers"][0];
-    assert_eq!(entry["registrySize"], 4);
-    assert!(entry["registryEpoch"].is_u64());
-    assert!(entry["registryRoot"].is_string() && entry["registrySignature"].is_string());
+    let key = &doc["trustedIssuers"][0]["verificationMethod"][0];
+    assert_eq!(key["registrySize"], 4);
+    assert!(key["registryEpoch"].is_u64());
+    assert!(key["registryRoot"].is_string() && key["registrySignature"].is_string());
     let local = StoredRequest::read_pq(stored.bytes(), issuers.clone()).unwrap();
     assert_eq!(local.request(), stored.request());
     let mut tampered = stored.bytes().to_vec();
@@ -688,7 +698,7 @@ fn registry_presentation_service() {
         .present_pq(
             &local.request().domain.clone(),
             &wallet,
-            &Inputs::default(),
+            &chosen(),
             clock.slot(),
             |_| Some(vec![0]),
         )
@@ -759,7 +769,7 @@ fn registry_bench() {
                 &r,
                 &r.domain,
                 &wallet,
-                &Inputs::default(),
+                &chosen(),
                 |_| Some(all.clone()),
                 |_, _| true,
             )
@@ -772,7 +782,7 @@ fn registry_bench() {
         }
         prove_ms.sort_by(f64::total_cmp);
         verify_ms.sort_by(f64::total_cmp);
-        let t = pq_template(&r.shape().unwrap()).unwrap();
+        let (_, t) = pq_template(&r.shape().unwrap()).unwrap();
         println!(
             "PQBENCH\t{name}\trows={}\tvars={}\tcompile_ms={:.0}\tprove_ms={:.1}\tverify_ms={:.1}\tproof_bytes={bytes}",
             t.matrices[0].len(),
@@ -782,4 +792,37 @@ fn registry_bench() {
             verify_ms[2]
         );
     }
+}
+
+#[test]
+fn registry_requests_are_sized_before_expansion() {
+    use crate::service::StoredRequest;
+    let (issuers, _) = wallet(columns::SCHEMA, &[(1, age(1, &["2009-05-23"]))]);
+    // The reported size is the least that a request can carry.
+    let mut r = pq_request(issuers.clone(), QUERY);
+    r.max_bytes = r.explain().encoded_bytes as u32;
+    StoredRequest::create_pq(r.clone(), [3; 32]).unwrap();
+    // No Groth16 setup exists for this method.
+    assert!(matches!(crate::Setup::generate_for(&r), Err(Error::Plan)));
+    r.max_bytes -= 1;
+    assert!(StoredRequest::create_pq(r, [3; 32]).is_err());
+    // An oversized circuit is refused from its dimensions, and says so.
+    let mut large = pq_request(
+        issuers,
+        "PREFIX e:<https://example.org/> ASK { ?a e:amount ?b . ?a ?p ?q FILTER(?b = ?q) }",
+    );
+    large.max_credentials = 4;
+    let report = large.explain();
+    assert!(
+        report
+            .first_failure
+            .as_ref()
+            .is_some_and(|f| f.starts_with("circuit bytes")),
+        "{:?}",
+        report.first_failure
+    );
+    assert!(matches!(
+        crate::pq::verification_key(&large),
+        Err(Error::Capacity)
+    ));
 }

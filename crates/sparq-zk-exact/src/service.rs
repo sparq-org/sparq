@@ -175,30 +175,32 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
             let mut entry = json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
             "verificationMethod":[{"id":k.method,"type":key_type,"controller":k.iri,"publicKeyMultibase":pk}]});
             if let crate::IssuerKey::Registry { root, .. } = &k.key {
+                // The signed root is state of the key, so it sits on the key object.
+                let method = &mut entry["verificationMethod"][0];
                 let digest = mb(&crate::pq::encode_field(root.root));
-                emit(&node, VCQ, "registryRoot", typed(&digest, SEC, "multibase"));
+                emit(&vm, VCQ, "registryRoot", typed(&digest, SEC, "multibase"));
                 emit(
-                    &node,
+                    &vm,
                     VCQ,
                     "registryEpoch",
                     typed(&root.epoch.to_string(), XSD, "nonNegativeInteger"),
                 );
                 emit(
-                    &node,
+                    &vm,
                     VCQ,
                     "registrySize",
                     typed(&root.size.to_string(), XSD, "nonNegativeInteger"),
                 );
                 emit(
-                    &node,
+                    &vm,
                     VCQ,
                     "registrySignature",
                     typed(&mb(&root.signature), SEC, "multibase"),
                 );
-                entry["registryRoot"] = digest.into();
-                entry["registryEpoch"] = root.epoch.into();
-                entry["registrySize"] = root.size.into();
-                entry["registrySignature"] = mb(&root.signature).into();
+                method["registryRoot"] = digest.into();
+                method["registryEpoch"] = root.epoch.into();
+                method["registrySize"] = root.size.into();
+                method["registrySignature"] = mb(&root.signature).into();
             }
             trusted.push(entry);
         }

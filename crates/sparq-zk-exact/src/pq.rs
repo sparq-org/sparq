@@ -14,16 +14,19 @@ use ark_ff::{BigInteger, PrimeField};
 use sparq_zk::poseidon2::hash;
 
 mod proof;
-pub use proof::{prove, verification_key, verify};
+pub(crate) use proof::circuit_bytes;
+pub use proof::{forget_keys, prove, verification_key, verify};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-whir:v1";
 /// Statement domain of the post-quantum method.
 pub const STATEMENT: u64 = u64::from_be_bytes(*b"PQSTMT01");
 /// Domain of the hash commitment to the ordered dataset digest.
 pub const COMMIT: u64 = u64::from_be_bytes(*b"PQCOMMT1");
-/// Upper bound on an encoded proof for every admitted shape. Presentation
-/// sizing uses it; verification also checks the shape's own tighter bound.
-pub const PROOF_BOUND: usize = 1 << 19;
+/// Upper bound on an encoded proof for every admitted shape. Verification
+/// also checks the shape's own exact length. A presentation adds its envelope
+/// and the text encoding of the proof: `Request::explain().encoded_bytes` is
+/// the least `max_bytes` that a request can carry.
+pub const PROOF_BOUND: usize = 5 << 16;
 
 /// Commit to the ordered selected messages under the method's message domain.
 pub fn commit(messages: &[Fr], blinder: Fr, domain: u64) -> Fr {

@@ -311,8 +311,13 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Leaves must be distinct, so that the signed size counts credentials.
     pub fn new(leaves: Vec<Fr>) -> Result<Self, Error> {
-        if leaves.len() > 1 << DEPTH || leaves.contains(&Fr::from(0)) {
+        let distinct: std::collections::HashSet<_> = leaves.iter().collect();
+        if leaves.len() > 1 << DEPTH
+            || distinct.len() != leaves.len()
+            || leaves.contains(&Fr::from(0))
+        {
             return Err(INVALID);
         }
         let mut levels = vec![leaves];
@@ -382,6 +387,7 @@ mod tests {
         }
         assert!(reg.membership(Fr::from(9)).is_none());
         assert!(Registry::new(vec![Fr::from(0)]).is_err());
+        assert!(Registry::new(vec![Fr::from(1); 2]).is_err());
         let root = reg.sign(&sk, "urn:key:1", super::super::SCHEMA, 3);
         assert!(pk.verify_root(&root));
         let mut bad = root.clone();

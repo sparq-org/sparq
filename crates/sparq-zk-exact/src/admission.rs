@@ -1,6 +1,5 @@
 use crate::plan::{ExactQuery, Program, ResourceReport};
 use crate::{Digest, Error, Result};
-use oxrdf::NamedNode;
 use sha2::{Digest as _, Sha256};
 use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
@@ -194,7 +193,7 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
                 IssuerKey::Registry { key, root } => {
                     root.method == k.method
                         && root.schema == k.schema
-                        && root.size > 0
+                        && (1..=1 << columns::registry::DEPTH).contains(&root.size)
                         // Exact as a JSON number in the request.
                         && root.epoch < 1 << 53
                         && key.valid()
@@ -815,14 +814,17 @@ impl Request {
         let (plan, shape) = self.compile_plan(report)?;
         // The registered dimensions are fixed by the validated artifact.
         // Source spelling can change independently of structural equality.
-        report.setup_bytes = if shape.pq {
-            // No structured reference string: both parties compile locally.
-            // A Groth16 verifier key never admits a post-quantum request.
+        if shape.pq {
+            // No setup: both parties compile locally, within the same size
+            // limit. A Groth16 verifier key never admits such a request.
             if expected.is_some() {
                 return Err(Error::Plan);
             }
-            0
-        } else if let Some((registered, fixed)) = expected {
+            let bytes = crate::pq::circuit_bytes(shape)?;
+            report.check("circuit bytes", bytes, crate::artifacts::MAX_ARTIFACT)?;
+            return Ok(plan);
+        }
+        report.setup_bytes = if let Some((registered, fixed)) = expected {
             if registered != &shape {
                 return Err(Error::Plan);
             }
