@@ -2,13 +2,17 @@
 //! the Merkle-link authentication, and the fail-closed rejections a tampered,
 //! truncated, padded, or reordered block set must produce.
 
-use sparq_e2ee_ng::cbor::Limits;
-use sparq_e2ee_ng::envelope::{BlockContext, BlockEnvelope, ObjectKind};
+use sparq_e2ee_ng::cbor::{enc_array, enc_bytes, enc_map, enc_uint, Limits};
+use sparq_e2ee_ng::envelope::{seal_block, BlockContext, BlockEnvelope, ObjectKind};
 use sparq_e2ee_ng::error::Error;
-use sparq_e2ee_ng::ids::{BranchId, Epoch, ObjectId, RepoId, Secret32};
+use sparq_e2ee_ng::ids::{BlockId, BranchId, Epoch, ObjectId, RepoId, Secret32};
 use sparq_e2ee_ng::object::{
-    open_object, seal_object, seal_object_with, ObjectLayout, ObjectLimits, ROOT_CHUNK_INDEX,
+    open_object, open_object_to, seal_object, seal_object_with, BlockStore, ObjectLayout,
+    ObjectLimits, SealedObject, ROOT_CHUNK_INDEX,
 };
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::Write;
 
 fn key() -> Secret32 {
     Secret32([4u8; 32])
@@ -127,7 +131,7 @@ fn object_merkle_root_is_the_root_block_digest() {
 
 /// Open a block set that is not the one `seal_object_with` produced.
 fn open_mutated(
-    sealed: &sparq_e2ee_ng::object::SealedObject,
+    sealed: &SealedObject,
     mutate: impl FnOnce(&mut Vec<BlockEnvelope>),
 ) -> Result<Vec<u8>, Error> {
     let (k, c) = (key(), ctx());
@@ -137,7 +141,7 @@ fn open_mutated(
     open_object(&k, &c, &root, &blocks, ObjectLimits::default())
 }
 
-fn sealed_sample() -> sparq_e2ee_ng::object::SealedObject {
+fn sealed_sample() -> SealedObject {
     seal_object_with(&key(), &ctx(), &ObjectId::random(), &sample(300), tiny()).unwrap()
 }
 
@@ -181,7 +185,7 @@ fn object_extra_block_fails_closed() {
     let sealed = sealed_sample();
     let got = open_mutated(&sealed, |b| {
         let mut extra = b[1].clone();
-        extra.block_id = sparq_e2ee_ng::ids::BlockId::random();
+        extra.block_id = BlockId::random();
         b.push(extra);
     });
     assert!(matches!(got, Err(Error::Schema(_))), "got {got:?}");
@@ -231,7 +235,7 @@ fn object_root_outside_the_block_set_fails_closed() {
     let mut blocks = sealed.blocks.clone();
     blocks.remove(0);
     let mut extra = blocks[0].clone();
-    extra.block_id = sparq_e2ee_ng::ids::BlockId::random();
+    extra.block_id = BlockId::random();
     blocks.push(extra);
     assert_eq!(blocks.len() as u64, root.chunk_count);
     let got = open_object(&k, &c, &root, &blocks, ObjectLimits::default());
@@ -270,6 +274,306 @@ fn object_wrong_read_secret_fails_closed() {
         sealed.open(&other, &ctx(), ObjectLimits::default()),
         Err(Error::Decrypt)
     ));
+}
+
+// ============================================================================
+// Opening against a block store
+// ============================================================================
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Fetch(BlockId),
+    Write(usize),
+}
+
+/// A store and a sink that record, in one shared log, what the opener did.
+/// `answer` decides what the store returns for an id.
+struct Logged<'a, F> {
+    log: &'a RefCell<Vec<Event>>,
+    answer: F,
+}
+
+impl<F: FnMut(&BlockId) -> Result<Option<BlockEnvelope>, Error>> BlockStore for Logged<'_, F> {
+    fn get(&mut self, id: &BlockId) -> Result<Option<BlockEnvelope>, Error> {
+        self.log.borrow_mut().push(Event::Fetch(*id));
+        (self.answer)(id)
+    }
+}
+
+struct LogSink<'a>(&'a RefCell<Vec<Event>>, Vec<u8>);
+
+impl Write for LogSink<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().push(Event::Write(b.len()));
+        self.1.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+type Map = BTreeMap<BlockId, BlockEnvelope>;
+
+fn map(blocks: &[BlockEnvelope]) -> Map {
+    blocks.iter().map(|b| (b.block_id, b.clone())).collect()
+}
+
+/// Open `root` against a store answering with `answer`; returns the outcome, the
+/// event log and whatever the sink had received by the end.
+fn open_logged(
+    root: &BlockEnvelope,
+    answer: impl FnMut(&BlockId) -> Result<Option<BlockEnvelope>, Error>,
+) -> (Result<(), Error>, Vec<Event>, Vec<u8>) {
+    let log = RefCell::new(Vec::new());
+    let mut sink = LogSink(&log, Vec::new());
+    let mut store = Logged { log: &log, answer };
+    let got =
+        open_object_to(&key(), &ctx(), root, &mut store, &mut sink, ObjectLimits::default());
+    let got = got.map(|_| ());
+    let bytes = sink.1;
+    (got, log.into_inner(), bytes)
+}
+
+fn fetches(log: &[Event]) -> usize {
+    log.iter().filter(|e| matches!(e, Event::Fetch(_))).count()
+}
+
+#[test]
+fn store_open_fetches_each_block_once_and_streams_leaves() {
+    let sealed = sealed_sample();
+    let mut blocks = map(&sealed.blocks);
+    // A real store holds other objects' blocks too; they are never touched.
+    blocks.extend(map(&sealed_sample().blocks));
+
+    let (got, log, bytes) =
+        open_logged(sealed.root().unwrap(), |id| Ok(blocks.get(id).cloned()));
+    got.unwrap();
+    assert_eq!(bytes, sample(300));
+
+    let fetched = log.iter().filter_map(|e| match e {
+        Event::Fetch(id) => Some(*id),
+        Event::Write(_) => None,
+    });
+    let mut fetched: Vec<BlockId> = fetched.collect();
+    fetched.sort();
+    let mut expected: Vec<BlockId> = sealed.blocks[1..].iter().map(|b| b.block_id).collect();
+    expected.sort();
+    assert_eq!(fetched, expected, "every non-root block once, nothing else");
+
+    // Each leaf is written before the next block is asked for.
+    // `sealed.blocks` is the root, then the 38 leaves in order.
+    let mut next_leaf = sealed.blocks[1..=38].iter().map(|b| b.block_id);
+    for (i, e) in log.iter().enumerate() {
+        if matches!(e, Event::Write(_)) {
+            assert_eq!(log[i - 1], Event::Fetch(next_leaf.next().unwrap()));
+        }
+    }
+    assert!(next_leaf.next().is_none(), "one write per leaf");
+}
+
+#[test]
+fn store_missing_block_fails_after_a_partial_write() {
+    let sealed = sealed_sample();
+    let mut blocks = map(&sealed.blocks);
+    let last_leaf = sealed.blocks.iter().find(|b| b.chunk_index == 38).unwrap().block_id;
+    blocks.remove(&last_leaf);
+
+    let (got, _, bytes) = open_logged(sealed.root().unwrap(), |id| Ok(blocks.get(id).cloned()));
+    assert!(matches!(got, Err(Error::Schema(_))), "got {got:?}");
+    // What a caller that kept the sink is left with: a truncated object.
+    assert_eq!(bytes, sample(300)[..37 * 8]);
+}
+
+#[test]
+fn store_failed_open_drops_the_sink() {
+    struct Staged<'a>(&'a RefCell<bool>);
+    impl Write for Staged<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Staged<'_> {
+        fn drop(&mut self) {
+            *self.0.borrow_mut() = true;
+        }
+    }
+
+    let sealed = sealed_sample();
+    let root = sealed.root().unwrap();
+    let mut blocks = map(&sealed.blocks);
+    let dropped = RefCell::new(false);
+    let sink = Staged(&dropped);
+    let sink =
+        open_object_to(&key(), &ctx(), root, &mut blocks, sink, ObjectLimits::default()).unwrap();
+    assert!(!*dropped.borrow(), "handed back on success");
+
+    blocks.pop_last();
+    blocks.pop_first();
+    let got = open_object_to(&key(), &ctx(), root, &mut blocks, sink, ObjectLimits::default());
+    assert!(got.is_err());
+    assert!(*dropped.borrow(), "discarded on failure");
+}
+
+#[test]
+fn store_wrong_answers_fail_closed() {
+    let sealed = sealed_sample();
+    let root = sealed.root().unwrap();
+    let blocks = map(&sealed.blocks);
+
+    // The same (genuine) block for every id.
+    let leaf = sealed.blocks[1].clone();
+    let (got, log, bytes) = open_logged(root, |_| Ok(Some(leaf.clone())));
+    assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
+    assert_eq!((fetches(&log), bytes.len()), (1, 0));
+
+    // The root for every id: a loop the store tries to create.
+    let (got, log, _) = open_logged(root, |_| Ok(Some(root.clone())));
+    assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
+    assert_eq!(fetches(&log), 1);
+
+    // The right position and id, sealed again under the same key: only the
+    // digest in the parent tells it apart.
+    let forged = seal_block(
+        &key(),
+        &ctx(),
+        &leaf.object_id,
+        &leaf.block_id,
+        leaf.chunk_index,
+        leaf.chunk_count,
+        [0x55; 24],
+        b"forged!!",
+    )
+    .unwrap();
+    let (got, _, bytes) = open_logged(root, |id| {
+        Ok(Some(if *id == leaf.block_id { forged.clone() } else { blocks[id].clone() }))
+    });
+    assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
+    assert!(bytes.is_empty());
+
+    // Another block of the same object, relabelled with the id asked for.
+    let (got, _, _) = open_logged(root, |id| {
+        let mut b = blocks[id].clone();
+        if *id == leaf.block_id {
+            b = sealed.blocks[2].clone();
+            b.block_id = *id;
+        }
+        Ok(Some(b))
+    });
+    assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
+}
+
+#[test]
+fn store_and_sink_failures_are_reported_as_such() {
+    let sealed = sealed_sample();
+    let root = sealed.root().unwrap();
+    let (got, log, _) = open_logged(root, |_| Err(Error::Store("offline".into())));
+    assert_eq!(got, Err(Error::Store("offline".into())));
+    assert_eq!(fetches(&log), 1, "no retry");
+
+    // `&mut [u8]` refuses to write past its end.
+    let mut small = [0u8; 20];
+    let mut blocks = map(&sealed.blocks);
+    let got = open_object_to(
+        &key(),
+        &ctx(),
+        root,
+        &mut blocks,
+        &mut small[..],
+        ObjectLimits::default(),
+    );
+    assert_eq!(got.err(), Some(Error::Sink(std::io::ErrorKind::WriteZero)));
+
+    // Data accepted into a buffer but lost on flush is not a success.
+    struct BadFlush;
+    impl Write for BadFlush {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+    }
+    let got =
+        open_object_to(&key(), &ctx(), root, &mut blocks, BadFlush, ObjectLimits::default());
+    assert_eq!(got.err(), Some(Error::Sink(std::io::ErrorKind::StorageFull)));
+}
+
+/// A child link: block id, chunk index, digest.
+type Link = (BlockId, u64, [u8; 32]);
+
+/// Seal a hand-built level-1 root, as a malicious holder of the read secret can.
+fn bad_root(object: &ObjectId, count: u64, links: &[Link], len: u64) -> BlockEnvelope {
+    let links: Vec<Vec<u8>> = links
+        .iter()
+        .map(|(b, i, d)| {
+            enc_map(vec![(1, enc_bytes(b.as_bytes())), (2, enc_uint(*i)), (3, enc_bytes(d))])
+        })
+        .collect();
+    let plaintext = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_uint(1)),
+        (3, enc_array(&links)),
+        (4, enc_uint(len)),
+    ]);
+    let id = BlockId([0xEE; 32]);
+    seal_block(&key(), &ctx(), object, &id, 0, count, [0xEE; 24], &plaintext).unwrap()
+}
+
+/// Trees an insider built to repeat work or to disagree with their own chunk
+/// count: rejected by both entry points, without re-fetching a block.
+#[test]
+fn malicious_trees_fail_closed() {
+    let o = ObjectId([9; 32]);
+    let leaf = |id: u8, index: u64, count: u64| {
+        seal_block(&key(), &ctx(), &o, &BlockId([id; 32]), index, count, [id; 24], b"leaf").unwrap()
+    };
+    let link = |b: &BlockEnvelope| (b.block_id, b.chunk_index, b.digest());
+
+    let l = leaf(1, 1, 3);
+    let l2 = leaf(2, 2, 3);
+    let relabelled = (l.block_id, 2, l.digest());
+    let same_position = leaf(2, 1, 3);
+    let to_root = (BlockId([0xEE; 32]), 2, [0; 32]);
+    let (m, m2) = (leaf(1, 1, 2), leaf(2, 2, 2));
+    let both = || vec![l.clone(), l2.clone()];
+    type Case = (&'static str, Vec<Link>, Vec<BlockEnvelope>);
+    let cases: [Case; 6] = [
+        ("leaf linked twice", vec![link(&l), link(&l)], both()),
+        ("leaf at two positions", vec![link(&l), relabelled], both()),
+        (
+            "two leaves at one position",
+            vec![link(&l), link(&same_position)],
+            vec![l.clone(), same_position],
+        ),
+        ("link to the root", vec![link(&l), to_root], both()),
+        ("fewer blocks than declared", vec![link(&l)], both()),
+        ("more blocks than declared", vec![link(&m), link(&m2)], vec![m, m2]),
+    ];
+    for (what, links, others) in cases {
+        let count = others[0].chunk_count;
+        let root = bad_root(&o, count, &links, 4 * links.len() as u64);
+        let blocks = map(&others);
+        let (got, log, _) = open_logged(&root, |id| Ok(blocks.get(id).cloned()));
+        assert!(matches!(got, Err(Error::Schema(_))), "{what}: {got:?}");
+        assert!(fetches(&log) < count as usize, "{what}: {log:?}");
+
+        let mut set = vec![root.clone()];
+        set.extend(others);
+        let got = open_object(&key(), &ctx(), &root, &set, ObjectLimits::default());
+        assert!(matches!(got, Err(Error::Schema(_))), "{what} (slice): {got:?}");
+    }
+
+    // A node that misstates its subtree length is only caught after its leaves
+    // were written.
+    let root = bad_root(&o, 3, &[link(&l), link(&l2)], 7);
+    let blocks = map(&[l, l2]);
+    let (got, _, bytes) = open_logged(&root, |id| Ok(blocks.get(id).cloned()));
+    assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
+    assert_eq!(bytes, b"leafleaf");
 }
 
 // ============================================================================
@@ -325,6 +629,19 @@ fn object_limits_are_enforced() {
         Err(Error::LimitExceeded(_))
     ));
 
+    // The same limits hold against a store, before anything is fetched.
+    for limits in [few_blocks, short, shallow] {
+        let mut store = |_: &BlockId| -> Result<Option<BlockEnvelope>, Error> {
+            panic!("fetched despite an over-limit root")
+        };
+        let log = RefCell::new(Vec::new());
+        let mut store = Logged { log: &log, answer: &mut store };
+        assert!(matches!(
+            open_object_to(&k, &c, root, &mut store, Vec::new(), limits),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
+
     // The honest layout is accepted under the defaults.
     open_object(&k, &c, root, &sealed.blocks, ObjectLimits::default()).unwrap();
 }
@@ -355,7 +672,45 @@ proptest::proptest! {
         );
         proptest::prop_assert_eq!(
             sealed.open(&k, &c, ObjectLimits::default()).unwrap(),
-            plaintext
+            &plaintext[..]
         );
+        let root = sealed.root().unwrap();
+        let mut store = map(&sealed.blocks);
+        let out =
+            open_object_to(&k, &c, root, &mut store, Vec::new(), ObjectLimits::default());
+        proptest::prop_assert_eq!(out.unwrap(), plaintext);
+    }
+
+    /// One altered store answer never yields an accepted object.
+    #[test]
+    fn store_single_fault_is_never_accepted(
+        len in 1usize..200,
+        victim in proptest::prelude::any::<proptest::sample::Index>(),
+        other in proptest::prelude::any::<proptest::sample::Index>(),
+        byte in proptest::prelude::any::<proptest::sample::Index>(),
+        fault in 0u8..4,
+    ) {
+        let (k, c) = (key(), ctx());
+        let sealed =
+            seal_object_with(&k, &c, &ObjectId::random(), &sample(len), tiny()).unwrap();
+        let mut store = map(&sealed.blocks);
+        let id = sealed.blocks[1 + victim.index(sealed.blocks.len() - 1)].block_id;
+        match fault {
+            0 => { store.remove(&id); }
+            1 => {
+                let v = store.get_mut(&id).unwrap();
+                let i = byte.index(v.ciphertext.len());
+                v.ciphertext[i] ^= 1;
+            }
+            2 => { store.get_mut(&id).unwrap().chunk_index += 1; }
+            _ => {
+                let o = sealed.blocks[other.index(sealed.blocks.len())].clone();
+                proptest::prop_assume!(o.block_id != id);
+                store.insert(id, o);
+            }
+        }
+        let root = sealed.root().unwrap();
+        let got = open_object_to(&k, &c, root, &mut store, Vec::new(), ObjectLimits::default());
+        proptest::prop_assert!(got.is_err());
     }
 }

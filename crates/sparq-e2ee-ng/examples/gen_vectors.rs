@@ -1,7 +1,10 @@
 //! Throwaway generator that prints the deterministic golden vectors baked into
 //! `tests/vectors.rs`. Run: `cargo run -p sparq-e2ee-ng --example gen_vectors`.
 
-use sparq_e2ee_ng::capability::{base_grant, Authority, Capability, Validity};
+use sparq_e2ee_ng::capability::{
+    base_grant, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
+    CAPABILITY_WRAP_AAD,
+};
 use sparq_e2ee_ng::envelope::{seal_block, BlockContext, Commit, ObjectKind};
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
@@ -110,4 +113,31 @@ fn main() {
     write.grant.cap_nonce = [0x42; 32];
     write.grant.sign(&admin);
     println!("CAP_SECRET = {}", hex::encode(write.encode_secret()));
+
+    // secret-bearing read capability over two branches (field 19), and wrapped
+    let branch2 = BranchId::from_bytes([6u8; 32]);
+    let mut grant = write.grant.clone();
+    grant
+        .set_branch_scope(vec![
+            ScopedBranch { branch, topic: TopicId::from_bytes([3u8; 32]) },
+            ScopedBranch { branch: branch2, topic: TopicId::from_bytes([4u8; 32]) },
+        ])
+        .unwrap();
+    let secrets = vec![
+        BranchReadSecret { branch, secret: Secret32([9u8; 32]) },
+        BranchReadSecret { branch: branch2, secret: Secret32([10u8; 32]) },
+    ];
+    let mut read = Capability::new_read_set(grant, secrets).unwrap();
+    read.grant.sign(&admin);
+    println!("CAP_ID_MULTI_BRANCH = {}", hex::encode(read.grant.cap_id().as_bytes()));
+    println!("CAP_SECRET_MULTI_BRANCH = {}", hex::encode(read.encode_secret()));
+    let w = wrap_with(
+        [11u8; 32],
+        [12u8; AEAD_NONCE_LEN],
+        &recipient.public(),
+        &read.encode_secret(),
+        CAPABILITY_WRAP_AAD,
+    )
+    .unwrap();
+    println!("CAP_WRAPPED_MULTI_BRANCH = {}", hex::encode(w.encode()));
 }
