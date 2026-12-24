@@ -104,6 +104,11 @@ pub fn typed_matches_iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf-matches:typed-v1"
 }
 
+/// Authenticated matches with one compact range proof and visible expressions.
+pub fn compact_matches_iri() -> &'static str {
+    "urn:sparq:vcq:method:zkrdf-matches:compact-v1"
+}
+
 /// The verifier selects the method and result semantics before requesting a proof.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub enum Profile {
@@ -114,11 +119,21 @@ pub enum Profile {
     Matches,
     /// Matches with value-preserving casts of typed comparison constants.
     TypedMatches,
+    /// Typed matches with one compact range proof and visible expressions.
+    CompactMatches,
 }
 
 impl Profile {
     fn is_matches(self) -> bool {
-        matches!(self, Self::Matches | Self::TypedMatches)
+        matches!(
+            self,
+            Self::Matches | Self::TypedMatches | Self::CompactMatches
+        )
+    }
+
+    // Whether typed literals can be comparison constants.
+    fn has_typed_constants(self) -> bool {
+        matches!(self, Self::TypedMatches | Self::CompactMatches)
     }
 
     fn is_v1(&self) -> bool {
@@ -137,6 +152,13 @@ impl Profile {
                 method: typed_matches_iri(),
                 signature_mode: "hidden",
                 cryptosuite: "zkrdf-matches-bbs-sha256-typed-v1",
+                result_kind: ResultKind::AuthenticatedMatches,
+                ..declaration()
+            },
+            Self::CompactMatches => Declaration {
+                method: compact_matches_iri(),
+                signature_mode: "hidden",
+                cryptosuite: "zkrdf-matches-bbs-sha256-compact-v1",
                 result_kind: ResultKind::AuthenticatedMatches,
                 ..declaration()
             },
@@ -178,6 +200,7 @@ impl Declaration {
         match self.method {
             name if name == matches_iri() => Profile::Matches,
             name if name == typed_matches_iri() => Profile::TypedMatches,
+            name if name == compact_matches_iri() => Profile::CompactMatches,
             name if name == ask_v3_iri() => Profile::AskV3,
             _ => Profile::Ask,
         }
@@ -493,6 +516,7 @@ fn challenge(
             Profile::AskV3 => b"SPARQ_ZKRDF_COMPOSITE_V2_",
             Profile::Matches => b"SPARQ_ZKRDF_MATCHES_ORDERED_V1_",
             Profile::TypedMatches => b"SPARQ_ZKRDF_MATCHES_TYPED_V1_",
+            Profile::CompactMatches => b"SPARQ_ZKRDF_MATCHES_COMPACT_V1_",
         },
     ))
 }
@@ -1739,9 +1763,11 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         Profile::Ask => serde_json::to_vec(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
-        Profile::AskV3 | Profile::Matches | Profile::TypedMatches => encode_presentation(p)
-            .map_err(|_| Error::InvalidProof)?
-            .len(),
+        Profile::AskV3 | Profile::Matches | Profile::TypedMatches | Profile::CompactMatches => {
+            encode_presentation(p)
+                .map_err(|_| Error::InvalidProof)?
+                .len()
+        }
     };
     if length > request.max_presentation_bytes {
         return Err(Error::Capacity);

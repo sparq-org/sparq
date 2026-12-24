@@ -384,7 +384,7 @@ impl Plan {
                         Some(Term::Literal(lit)) => satisfies(lit, *bounds, || {
                             // A public equality on a triple variable still
                             // needs a signed term in the active UNION arm.
-                            self.patterns.profile == Profile::TypedMatches
+                            self.patterns.profile.has_typed_constants()
                                 && !signed_vars.contains(var)
                                 && inputs.as_ref().is_ok_and(|vars| vars.contains(var))
                         }),

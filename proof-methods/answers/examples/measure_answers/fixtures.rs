@@ -227,6 +227,7 @@ impl Issuers {
             sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
             sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches,
+            sparq_zkrdf::Profile::CompactMatches => Key::BbsCompactMatches,
         };
         let entry = |i: usize, suffix: &str, key: Key| IssuerKey {
             issuer: self.iris[i].clone(),

@@ -76,7 +76,7 @@ pub(crate) fn number(lit: &Literal) -> Option<(Kind, i64)> {
 }
 
 fn bound(lit: &Literal, profile: Profile) -> Option<(Kind, i64)> {
-    if profile == Profile::TypedMatches
+    if profile.has_typed_constants()
         && matches!(lit.datatype(), xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
     {
         // A public comparison uses the instant, including end-of-day
@@ -134,7 +134,7 @@ fn constant(expr: &Expr, profile: Profile) -> Option<(Kind, i64)> {
                     profile,
                 );
             }
-            if profile != Profile::TypedMatches {
+            if !profile.has_typed_constants() {
                 return None;
             }
             // Check the input facet before widening. Only casts preserving

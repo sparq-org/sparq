@@ -112,6 +112,7 @@ impl Authority {
             sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
             sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches,
+            sparq_zkrdf::Profile::CompactMatches => Key::BbsCompactMatches,
         };
         let (verification_method, key) = match method {
             Method::Full => (

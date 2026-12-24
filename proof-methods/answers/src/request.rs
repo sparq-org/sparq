@@ -29,6 +29,8 @@ pub enum Key {
     BbsMatches(sparq_zkrdf::bbs::PublicKey),
     /// Dedicated authority for matches with typed comparison constants.
     BbsTypedMatches(sparq_zkrdf::bbs::PublicKey),
+    /// Dedicated authority for matches with compact range proofs.
+    BbsCompactMatches(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl Key {
@@ -48,6 +50,11 @@ impl Key {
             Self::BbsTypedMatches(_) => {
                 sparq_zkrdf::Profile::TypedMatches.declaration().cryptosuite
             }
+            Self::BbsCompactMatches(_) => {
+                sparq_zkrdf::Profile::CompactMatches
+                    .declaration()
+                    .cryptosuite
+            }
         }
     }
 
@@ -63,6 +70,7 @@ impl Key {
             | Self::BbsAskV3(pk)
             | Self::BbsMatches(pk)
             | Self::BbsTypedMatches(pk)
+            | Self::BbsCompactMatches(pk)
             | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);

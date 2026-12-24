@@ -2122,7 +2122,7 @@ fn alternate_witnesses_in_one_credential_can_meet_the_byte_limit() {
                 assert_eq!(p.result, Answer::Ask(true));
                 p
             }
-            Profile::Matches | Profile::TypedMatches => {
+            Profile::Matches | Profile::TypedMatches | Profile::CompactMatches => {
                 checked_select(&req, &[(&key, both.clone())])
             }
         };
