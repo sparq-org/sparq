@@ -609,75 +609,66 @@ Presentation limits precede parsing. Table 6 limits default graphs to 256 triple
 
 = zkRDF proof method <sec-sec-zkrdf>
 
-The suite in #cite("ZKSPARQL-ZKRDF") Table 3 uses BLS12-381 with generator BP1 and fixed point P1. Following admission item 3, assume that these points, hash-derived H and the message generators are nonidentity points without known discrete-logarithm relations. The scalar order r exceeds 2²⁵⁴, giving `2^66/r < 2^−188`.
+This section covers the four methods in Table 2 of #cite("ZKSPARQL-ZKRDF"). Step, table and requirement numbers without a document name refer to that specification. Its suites use BLS12-381. The points BP1, P1, H and the message generators are assumed to be non-identity points without a known discrete-logarithm relation. The scalar order r exceeds 2²⁵⁴, so `2^67/r < 2^−187`.
 
-For an admitted collection with true ASK, evaluation refuses exactly when every solution fails the kind or interval test (ZKRDF-6 R1) or is provable but lacks a counted preimage under substitution (R2). Substitution preserves constants, equality and filters. Choose Selection exposes root type, issuer objects, predicates, constants and type objects. Global labels preserve joins. Visible bindings and hidden range keys supply bounds. Search checks prefixes.
+Assumption SA3 states that the arguments for evaluation, soundness steps 5–6, completeness, binding and correlation are correct.
 
-Hidden roots and randomized proofs obscure base identity. One view per issuer guarantees distinctness regardless of issuer behaviour but excludes some answers. Without GRAPH, every listed issuer needs trust for every pattern.
-
-SA3 assumes hand-checked conclusions for soundness steps 5–6, completeness, binding, result injectivity and correlation. These claims lack test evidence.
+One view per issuer makes the credentials of a proof distinct regardless of issuer behaviour. Queries read only the default graph, so the verifier needs to trust every listed issuer for every triple pattern.
 
 == zkRDF soundness <sec-sec-zkrdf-soundness>
 
-Opening the Pedersen commitment `K = BP1·m + H·s` to different messages reveals H’s logarithm to base BP1, assumed hard to find under DL-BLS12. Uniform nonzero s excludes one point, giving statistical distance `1/(r−1)` between distinct messages.
+Opening a Pedersen commitment `BP1·m + H·s` to two messages reveals the logarithm of H to base BP1, which DL-BLS12 assumes hard. A uniform nonzero s hides m up to statistical distance `1/(r−1)`.
 
-SA6 models SHA-256 expansion per distinct tagged scalar input as 48 independent uniform bytes reduced modulo r. Point mass is at most 2/r. For qH distinct classical inputs only, collisions have probability at most `qH²/r` and hits on either encoded range at most `qH·2^66/r`.
+SA6 models each `hash_to_scalar` output as 48 uniform bytes reduced modulo r, so each value has probability at most 2/r. For qH distinct classical inputs a collision has probability at most `qH²/r`. The messages of Table 9 and the integers between two endpoints of Table 14, divided by the factor u, lie in a set of at most 2⁶⁶ scalars. A hashed term meets this set with probability at most `qH·2^67/r`.
 
-+ Two interactive challenges for `z=t+m·c` with common mask t recover m. Shared masks give matching responses for equal messages. The converse needs KS. Extending the interactive BBS result in @sec-sec-groups, SA1 assumes joint Fiat–Shamir extraction across positions, views and ranges under SA6 with error ε1.
-+ Extraction gives signatures under positioned keys, disclosed scalars, equal messages per shared label, bit openings and both linked range openings.
-+ SA2 assumes unforgeability with per-key error ε2 for derived exponents and generators. Barring forgery, issuers previously signed each list of four messages per line over 1–256 lines. Identity B forces identity A, preventing issuance. Each index identifies one triple. Canonical terms and disjoint encodings recover equality and kind outside scalar errors.
-+ Weighted bit openings give the lower endpoint plus digits and upper endpoint minus digits. Disagreement with signed m incurs logarithm error εDL. The differences sum to less than 2⁶⁵, so their modular sum equals the integer interval width and m lies between encoded endpoints.
-+ Consistent substitution maps the masked graph onto the union of views. Range checks and @sec-sec-containment give contained true S3.
-+ The extractor constructs the witness C in received order from each issued graph, extracted signature, method, masked view and range keys. Holder admission can still exclude a term visible elsewhere.
++ Two accepting runs that differ in the challenge yield the message behind each response `t + m·c`. Equal responses for one label under a common mask therefore give one message. SA1 assumes that this extraction works jointly for all views and ranges in the Fiat–Shamir proof, with error ε1. It extends the interactive BBS result of @sec-sec-groups.
++ Extraction gives a valid signature per view under the key at its position, the disclosed scalars, one message per label, and openings of all digits and both range sides.
++ SA2 bounds forgery by ε2 per key. Without forgery the issuer signed each extracted message list, which has four messages for each of 1–256 lines. Term forms are canonical and the encodings of Table 9 are disjoint, so equal messages mean equal terms outside the hash events above.
++ The digits of a range proof show that the hidden integer M equals `X + δ` and `Y − δ′` with δ and δ′ below 2⁶⁵. A disagreement between the two openings costs εDL. Since δ + δ′ is far below r, the equation `δ + δ′ = Y − X` holds over the integers and M lies between X and Y. For the factor 2, an even M encodes an `xsd:integer` and an odd M an `xsd:unsignedInt`, and the endpoints include both datatypes at the bounds.
++ Replacing placeholders by their extracted terms maps the evaluated triples into the union of the signed graphs. Triple patterns, joins and range checks survive this replacement. For ASK, @sec-sec-containment then gives the contained result `true`. For the matches methods every kept solution maps to a solution of the query on each dataset that contains the views, because the pattern has no operator that requires absence once unmatched `OPTIONAL` parts are dropped.
++ Check Multiplicity shows that the images of the selected solutions stay different. Solutions with different traces are different occurrences. Different cells of one view are different signed triples, because the issuer lists each triple once (ZKRDF-38). With `GROUP BY` the columns contain only grouping variables, so different cells mean different groups. Hence the result is a sub-multiset of the full answer. Template blank nodes are fresh for each solution, so the same argument covers CONSTRUCT.
 
-Verify steps 5–8 establish consistency, authorized profiles, conversion and S1 distinctness. Step 4 recomputes ordered views for S2. The singleton true result, Parse and structural bounds establish S4 without credential checks.
+Verify step 3 and ZKRDF-32 establish S1, step 2 establishes S2, and step 5 establishes S3 and the size bound of S4.
 
-For classical chosen graph issuance with base forms and n ≤ 64 key records, SA7 assumes `Pr[E] ≤ ε1 + n·ε2 + εDL + qH²/r + qH·2^66/r`. The count qH includes adversary, issuer and extractor queries. The logarithm term covers adversary and extractor.
+SA7 states the resulting bound for a classical adversary that obtains credentials for chosen graphs, with n key records: `Pr[E] ≤ ε1 + n·ε2 + εDL + qH²/r + qH·2^67/r`. The count qH includes the queries of issuer and extractor. The keyed statement order is a function of SK and the signed lines. SA2 therefore includes adversaries that see this order, and SA8 assumes that HMAC-SHA-256 and the signature algorithm may share SK.
 
 == zkRDF completeness <sec-sec-zkrdf-completeness>
 
-Under SA3 the first three BBS responses reconstruct both commitments. Challenge coefficients vanish by `Bbar + Abar·e − D·r1 = 0` and cancellation of visible and hidden contributions against B. Bilinearity gives the pairing equality from `Bbar=Abar·SK`.
+The equations of Verify Signature Proof restore T1 and T2, because the coefficients of c vanish by `b = d·r1 − a·e` and by the definition of B. The pairing test holds since `b = a·SK`. In each digit the real and the simulated branch of #cite("CDS94") have challenges that sum to c, and both initial points are restored. The opposite signs in Finish Range Proof cancel the digit sums.
 
-For each bit, #cite("CDS94") combines a real branch and a branch simulated backwards whose challenges sum to c. Verification restores both initial points. Opposite mask signs cancel lower and upper commitment contributions under c.
+Prove and Verify run the same Answer View on the same views and range keys. Where ranks tie, ZKRDF-39 makes every choice succeed. Prove draws again when a tested response is zero.
 
-Direct completeness requires hidden mode, a contained result, common datatypes, Table 2 proof size and an ordered, bounded witness outside R1/R2 with term equality. Prove 3 and Verify 5 agree on truth. Nonidentity A, B and `B−A·e` with nonzero randomisers keep derived points nonidentity. Step 9 redraws tested zeros. Create needs a feasible selection and assignment. A common map alone can allow shorter labels or keys in only one sharing view.
+A solution stays unprovable in the cases R1 and R2. A holder can always show more rows or terms, so the choice of labels causes no further exclusion.
 
 == zkRDF binding and possession <sec-sec-zkrdf-binding>
 
-Under CR-SHA256 or CR-P2, recomputing unsalted k from unique JSON binds ordered masked arrays. Parse and Verify step 2 fix the singleton result under SA3.
+The dataset commitment k is SHA-256 of one canonical JSON array and has no salt. Under CR-SHA256 it fixes the ordered masked views.
 
-SA4 separately assumes negligible cross-hash matches at the weaker generic collision margin. Verify steps 3–4 require both matches across choices. Explicit `inProofHash`, even the default, affects h and hence binding digest b.
+The binding digest b covers the method, suite, result kind, query, ordered key records, domain, h and both bounds. The digest h covers the complete request, including policy entries that the key table omits. The challenge covers b, k, the result, the range keys and all transcripts with their lengths. Two different statements for one proof therefore need a collision in SHA-256 (εSHA) or, in the classical model of SA6, in the challenge scalar (`qH²/r`). A quantum adversary faces the direct comparisons of Verify step 2 and 5, which leave εSHA.
 
-Under SA3 and CR-SHA256, canonical trust RDF binds mechanisms, issuer links and method keys. Resolve yields one issuer, literal key and expanded profile union per method. Validate step 5 and #cite("ZKSPARQL-ANSWERS") Table 4 fix the issuer, Multikey identifier and absolute profiles. Selected keys enter directly. The digest h covers remaining entries.
-
-Classically, under SA3, SA4 and SA6, Verify step 11 recomputes the shared challenge. Lengths and unique JSON bind method, mode, suite, query, ordered keys, domain, bounds and h. Result, signature mode, records and result kind are fixed. Failure terms cover SHA-256 including policy (εSHA), selected hash (εIPH), scalar collisions and cross-function matches (εX).
-
-For Q under SA3 and SA4, the proof fixes `request_digest` and `input_commitment`. Verify steps 2–4 check constants, b and commitments. Different inputs require a selected hash collision or cross-match. Changed policy or entry behind identical inputs requires a SHA-256 collision. The Q bound covers only event probabilities, independently of extraction.
-
-Under SA1–SA4 and SA6 the fresh challenge through h and b dates knowledge of signatures and messages to proof creation. Helpers can receive only h or b. Assistance and forwarding preclude inferring sender identity or base possession. STORE applies independently.
+Since h contains a fresh request challenge, the producer knew the signatures and messages after the request was made, under SA1, SA3 and SA6. The producer may act for another party, so acceptance identifies no holder. STORE provides single use.
 
 == zkRDF verdicts, privacy and lifetime <sec-sec-zkrdf-verdicts>
 
 #table(
   columns: (1.7fr,1.8fr,1.5fr),
-  table.header([Table 13, SHA-256 or Poseidon2], [C], [Q]),
-  [Issuer authenticity and answer soundness], [`+` SA7], [− Shor defeats signing and Pedersen binding.],
-  [Statement binding], [`+` with failure probability at most εSHA + εIPH + qH²/r + εX], [`+` with failure probability at most εSHA + εIPH + εX],
-  [Masked array binding], [`+` CR-SHA256 or CR-P2], [`+` Same premises at Q margins],
-  [Hiding masked arrays or binding hidden terms], [−], [−],
-  [Fresh knowledge / single use], [`+` SA1–SA4 and SA6 / `+` STORE], [− / `+` STORE],
-  [Withheld data / unlinkability], [`+` SA5 / −], [`+` SA5 live and stored / −],
+  table.header([Table 15], [C], [Q]),
+  [Signed rows, result kind, equal labels and intervals], [`+` SA7], [− Shor's algorithm breaks signatures and Pedersen binding.],
+  [Statement binding], [`+` with failure probability at most εSHA + qH²/r], [`+` with failure probability at most εSHA],
+  [Commitment fixes masked views], [`+` CR-SHA256], [`+` CR-SHA256 at the quantum margin],
+  [Commitment hides views or fixes hidden terms], [−], [−],
+  [Withheld triples and hidden terms / unlinkability], [`+` SA5 / −], [`+` SA5, live and recorded / −],
+  [Positions independent of lines], [`+` SA8, ASK v1 −], [−],
+  [Fresh knowledge / single use], [`+` SA1, SA3 and SA6 / `+` STORE], [− / `+` STORE],
 )
 
-Under SA6, SA5 assumes statistical simulation from the statement, §5.1 disclosures and one auxiliary pair (a,b) per signature. The simulator programs challenges. Joint proofs, pairs and random replies cover queries before, between and after retries. For live or recorded proofs, quantum superposition queries require negligible trace distance on bytes and retained registers, bounding every measurement probability gap.
+SA5 assumes a simulator that receives the statement, the disclosures of its “What the verifier learns” section and one pair (a, b) per view, and that programs the challenge. Shared masks, nonzero draws and repeated attempts go beyond published results for the interactive protocol. The line message of a masked row is hidden because it would allow a test of guesses for the complete line.
 
-A full-field mask would give a uniform response. Shared range masks, nonzero draws, retries on zero and differing branch restrictions exceed interactive simulation results. No published joint or quantum simulation covers them. Layout hides each masked triple’s line message to prevent completed-line guesses.
+Under the lexical order of ASK v1 the position of a row bounds its line between those of its neighbours. The keyed order removes this relation for parties without SK.
 
-Under extraction, matching labels imply equality. Distinct labels remain inconclusive. Pairings link fresh points to positioned keys. Predicates, claims and unusual lengths recur even with hidden roots. Levelling applies only within issuer and type. Visibility changes equality patterns. Changed withheld rows can preserve k.
+Rows, visible terms and the pattern of labels recur when a credential is used again, and the number of rows identifies unusual credentials. The holder's choice of solutions can depend on withheld data. ZKRDF-41 limits this channel, which the proof itself leaves open.
 
-Supports checks key limits before transmission. Verification uses stored keys. Verify bounds bytes, structures and counts before decoding points, then checks roots, issuers, keys, responses, digits and prefix before pairings. Holders bound search, prefix construction and textual-order joins locally. Operators see bases. Forwardable filled rows expose third parties.
-
-Policy associates key positions with issuers and methods. Signatures cover only message lists. Versions 1 and 2 have incompatible headers despite Table 3’s string. Prototype issuance and verification differ. Key exposure starts at publication (@sec-sec-adversaries). No registered quantum-resistant signature supplies these proofs. Hash choice affects only statement binding, commitment and fresh knowledge.
+The limits of Table 6 bound the verifier's work before pairings. The pair allowance N(N−1)/2 keeps the comparison of duplicate solutions within the result size that the verifier requested. Exposure of a key starts with its publication (@sec-sec-adversaries), and none of the suites resists a quantum adversary.
 
 = References <sec-sec-references>
 
