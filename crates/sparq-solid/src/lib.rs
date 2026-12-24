@@ -24,6 +24,9 @@ pub mod fixture;
 // and the `acp:vc` fail-closed matcher semantics it feeds are unconditional. Only the
 // `sparq-vc`-backed verification that populates it is behind the opt-in `acp-vc` feature.
 mod credentials;
+// Consumed by the scoped materializer (#5579); built and tested ahead of it (#5312).
+#[allow(dead_code)]
+mod deps;
 mod lifecycle;
 mod loader;
 mod materialize;
@@ -301,6 +304,8 @@ pub struct PodStore {
     /// The auth view was dropped (see [`PodStore::drop_auth_view`]) and no static
     /// materialization has succeeded since: no other grant source may install grants.
     view_dropped: bool,
+    /// The timings of the last successful WAC or ACP rebuild, whatever triggered it.
+    last_rebuild: Option<MaterializeStats>,
     /// The ODRL policies evaluated per request (issue #6743). Applied on top of the
     /// cached static view, so attaching or detaching needs no cache invalidation.
     #[cfg(feature = "odrl-bridge")]
@@ -525,6 +530,7 @@ impl PodStore {
             #[cfg(feature = "odrl-bridge")]
             bridge_ledger: odrl_bridge::BridgeLedger::new(),
             view_dropped: false,
+            last_rebuild: None,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
             #[cfg(feature = "odrl-bridge")]
@@ -644,6 +650,20 @@ impl PodStore {
         self.materialize_acp_ledger(&provenance, &credentials, ReindexScope::Full, false, ledger)
     }
 
+    /// The timings of the last successful WAC or ACP rebuild of the auth view, including one
+    /// an access-control write ([`PodStore::put_acl`], [`PodStore::delete_acl`]) or an update
+    /// that rebuilds the view (one changing an access-control or group document, or the
+    /// stored provenance an ACP view reads) ran. `None` before the first. A grant installed
+    /// on top of the view (a bridged ODRL or trust grant) is not a rebuild and records none.
+    ///
+    /// An update that changes rules first materializes them on a fork of the store, to
+    /// refuse rules that cannot be materialized before anything changes. That check is not
+    /// recorded: `last_rebuild` holds only the rebuild the commit ran, so the update's total
+    /// reasoning work is about twice what it shows.
+    pub fn last_rebuild(&self) -> Option<&MaterializeStats> {
+        self.last_rebuild.as_ref()
+    }
+
     /// [`PodStore::materialize_wac`] re-materializing the whole WAC view but invalidating the
     /// session cache only at `scope` — the internal seam an atomic single-`.acl` `put_acl`
     /// uses with [`ReindexScope::Origin`] so an ACL write to one pod does not cold-start every
@@ -664,8 +684,12 @@ impl PodStore {
         // container chains — so it is charged against the store's budget, and before the
         // materialization installs anything: a stored name past the enumeration caps refuses
         // the whole rebuild, fail-closed, with the view in force untouched.
+        let mut clock = materialize::Clock::start();
         let resources = self.enumerate_resources(ledger.materialize_deadline())?;
-        let stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
+        let enumerate_millis = clock.lap();
+        let mut stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
+        stats.add_assembly(enumerate_millis);
+        clock.lap(); // the materialization timed its own phases
         // Stored creator and owner facts of resources gone with their access control resource
         // go at any rebuild, so an ACP view built later never revives them.
         let provenance = std::mem::take(&mut self.acp_context.0);
@@ -676,6 +700,8 @@ impl PodStore {
         self.installed_acp = Some(false);
         self.reconcile_bridged_after_static()?;
         self.reindex_with(scope);
+        stats.index_millis = clock.lap();
+        self.last_rebuild = Some(stats.clone());
         Ok(stats)
     }
 
@@ -966,6 +992,8 @@ impl PodStore {
         &self,
         deadline: budget::MaterializeDeadline,
     ) -> Result<FxHashSet<String>, String> {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        materialize::ENUMERATE_DELAY.with(|delay| std::thread::sleep(delay.get()));
         loader::resources(
             &self.graph,
             &mut budget::AuthLedger::with_deadline(self.auth_budget, deadline),
@@ -1149,14 +1177,18 @@ impl PodStore {
         ledger: &mut AuthLedger,
     ) -> Result<MaterializeStats, String> {
         // Metered, and before anything is installed — see [`PodStore::materialize_wac_ledger`].
+        let mut clock = materialize::Clock::start();
         let resources = self.enumerate_resources(ledger.materialize_deadline())?;
-        let stats = materialize::materialize_acp_in(
+        let enumerate_millis = clock.lap();
+        let mut stats = materialize::materialize_acp_in(
             &mut self.graph,
             provenance,
             credentials,
             self.auth_limits,
             ledger,
         )?;
+        stats.add_assembly(enumerate_millis);
+        clock.lap(); // the materialization timed its own phases
         // Kept for exactly the resources the view was built over (see [`loader::resources`]).
         self.acp_context = (
             self.existing_provenance(provenance, supplied, &resources),
@@ -1169,6 +1201,8 @@ impl PodStore {
         self.view_dropped = false;
         self.reconcile_bridged_after_static()?;
         self.reindex_with(scope);
+        stats.index_millis = clock.lap();
+        self.last_rebuild = Some(stats.clone());
         Ok(stats)
     }
 

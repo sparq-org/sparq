@@ -29,7 +29,7 @@ use sparq_reason::n3::compiled::{
 use sparq_reason::{ClosureLimits, NegationCycles};
 use std::sync::OnceLock;
 // `std::time::Instant` is unusable on `wasm32-unknown-unknown` — `Instant::now()`
-// panics there (no monotonic clock). The wall-clock plumbing for `stats.millis` is
+// panics there (no monotonic clock). The wall-clock plumbing for the `stats` timings is
 // purely informational, so it is `cfg`-gated off and reported as `0.0` on wasm32
 // rather than trapping at runtime (sq-7agop).
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +40,9 @@ const WAC_RULES: &str = include_str!("../rules/wac.n3");
 const ACP_A: &str = include_str!("../rules/acp-a.n3");
 const ACP_B: &str = include_str!("../rules/acp-b.n3");
 const ACP_C: &str = include_str!("../rules/acp-c.n3");
+/// Every rule source the WAC and ACP materializations compile.
+#[cfg(test)]
+pub(crate) const RULE_SOURCES: [&str; 5] = [COMMON_RULES, WAC_RULES, ACP_A, ACP_B, ACP_C];
 
 /// Which reasoning allowance an authorization materialization reached.
 ///
@@ -352,6 +355,10 @@ std::thread_local! {
     pub(crate) static STRATUM_DELAY: std::cell::Cell<std::time::Duration> = const {
         std::cell::Cell::new(std::time::Duration::ZERO)
     };
+    /// Slept by a [`crate::PodStore`] rebuild's resource enumeration.
+    pub(crate) static ENUMERATE_DELAY: std::cell::Cell<std::time::Duration> = const {
+        std::cell::Cell::new(std::time::Duration::ZERO)
+    };
 }
 
 /// An authorization refusal of kind `kind` carrying `detail`: the same
@@ -442,7 +449,7 @@ const EXCEPT_MATCHER: &str = "https://sparq.dev/ns/auth#exceptMatcher";
 /// `provUndecided` marks a provenance matcher instance whose resource has no recorded
 /// creator/owner: the session layer reads it as the third truth value (an allow that needs
 /// the exception decided does not apply, a deny that needs it does).
-const MATCHER_FACTS: [&str; 4] = [
+pub(crate) const MATCHER_FACTS: [&str; 4] = [
     "https://sparq.dev/ns/solidx#acceptsAgentP",
     "https://sparq.dev/ns/solidx#acceptsClientP",
     "https://sparq.dev/ns/solidx#acceptsIssuerP",
@@ -462,7 +469,7 @@ const MATCHER_FACTS: [&str; 4] = [
 ///          stats.auth_triples, stats.strata_facts, stats.millis);
 /// # Ok::<(), String>(())
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MaterializeStats {
     /// Triples in the produced auth view.
     pub auth_triples: usize,
@@ -470,8 +477,43 @@ pub struct MaterializeStats {
     /// number of distinct ground triples the stratum's fixpoint had derived, input
     /// facts included. Informational only.
     pub strata_facts: Vec<usize>,
-    /// Wall-clock total.
+    /// Wall-clock total of the materialization: the sum of the three phases below.
     pub millis: f64,
+    /// Wall-clock time to load the rules and assemble the reasoning input from the dataset,
+    /// plus, for a [`crate::PodStore`] method, enumerating the store's resources first (a
+    /// separate walk that builds every resource's container chain). The free functions do
+    /// no enumeration, so running one on the same dataset separates the two.
+    pub assemble_millis: f64,
+    /// Wall-clock time of the reasoning fixpoint (every stratum).
+    pub reason_millis: f64,
+    /// Wall-clock time to filter the closure and install it as `<urn:sparq:auth>`.
+    pub install_millis: f64,
+    /// Wall-clock time the [`crate::PodStore`] methods spend after the install: pruning
+    /// stored provenance, recording static coverage, replaying bridged grants and rebuilding
+    /// the session index. Not part of `millis`; `0.0` from the free functions, which build
+    /// no index.
+    pub index_millis: f64,
+}
+
+impl MaterializeStats {
+    /// Record the three materialization phases, with `millis` their sum.
+    fn set_phases(&mut self, assemble: f64, reason: f64, install: f64) {
+        (
+            self.assemble_millis,
+            self.reason_millis,
+            self.install_millis,
+        ) = (assemble, reason, install);
+        self.millis = assemble + reason + install;
+    }
+
+    /// Charge `millis` of work done before the materialization to its assembly phase.
+    pub(crate) fn add_assembly(&mut self, millis: f64) {
+        self.set_phases(
+            self.assemble_millis + millis,
+            self.reason_millis,
+            self.install_millis,
+        );
+    }
 }
 
 /// Materialize the WAC auth view (single stratum) and install it as `<urn:sparq:auth>`.
@@ -572,12 +614,11 @@ fn materialize_wac_rules_in<'rules>(
     rules: impl FnOnce() -> Result<&'rules CompiledRuleSet, String>,
 ) -> Result<MaterializeStats, String> {
     let deadline = work.materialize_deadline();
-    #[cfg(not(target_arch = "wasm32"))]
-    let t0 = Instant::now();
     // Every fallible step runs BEFORE the first mutation of `graph`, so an `Err` leaves
     // the dataset — including any previously materialized `<urn:sparq:auth>` view —
     // byte-for-byte untouched, as the contract above promises. Assembly ignores the
     // reserved graph space itself, so it does not depend on the strip having run.
+    let mut clock = Clock::start();
     crate::loader::require_writable(graph)?;
     let rules = rules()?;
     let mut dict = Dict::new();
@@ -590,13 +631,12 @@ fn materialize_wac_rules_in<'rules>(
         &VerifiedCredentials::new(),
         work,
     )?;
+    let assemble_millis = clock.lap();
     let closure = auth_eval(&mut dict, &facts, rules, limits, work)?;
+    let reason_millis = clock.lap();
     let mut stats = install_auth_view(graph, &dict, &closure, deadline)?;
+    stats.set_phases(assemble_millis, reason_millis, clock.lap());
     stats.strata_facts = vec![closure.len()];
-    stats.millis = elapsed_millis(
-        #[cfg(not(target_arch = "wasm32"))]
-        t0,
-    );
     Ok(stats)
 }
 
@@ -751,13 +791,13 @@ pub(crate) fn materialize_acp_in(
     work: &mut AuthLedger,
 ) -> Result<MaterializeStats, String> {
     let deadline = work.materialize_deadline();
-    #[cfg(not(target_arch = "wasm32"))]
-    let t0 = Instant::now();
     // Fallible work first, mutation last — see [`materialize_wac`].
+    let mut clock = Clock::start();
     crate::loader::require_writable(graph)?;
     let rules = acp_rules()?;
     let mut dict = Dict::new();
     let facts = assemble_input_ids(&mut dict, graph, System::Acp, provenance, credentials, work)?;
+    let assemble_millis = clock.lap();
     // Chain the three strata entirely at the id level, in ONE dictionary: each stratum's
     // closure is the next one's fact set, so a negated predicate is complete before the
     // stratum that negates it runs (design doc §3.5) and nothing round-trips through text.
@@ -767,28 +807,45 @@ pub(crate) fn materialize_acp_in(
         closure = auth_eval(&mut dict, &closure, stratum, limits, work)?;
         strata_facts.push(closure.len());
     }
+    let reason_millis = clock.lap();
 
     let mut stats = install_auth_view(graph, &dict, &closure, deadline)?;
+    stats.set_phases(assemble_millis, reason_millis, clock.lap());
     stats.strata_facts = strata_facts;
-    stats.millis = elapsed_millis(
-        #[cfg(not(target_arch = "wasm32"))]
-        t0,
-    );
     Ok(stats)
 }
 
-/// Wall-clock milliseconds since `t0`, or `0.0` on `wasm32-unknown-unknown` where
-/// `std::time::Instant` is unavailable (sq-7agop). `stats.millis` is purely
-/// informational (logging / benchmarking), so wasm32 simply reports no timing
-/// rather than trapping.
-#[cfg(not(target_arch = "wasm32"))]
-fn elapsed_millis(t0: Instant) -> f64 {
-    t0.elapsed().as_secs_f64() * 1e3
+/// A lap timer for the [`MaterializeStats`] phases. Every lap reads `0.0` on
+/// `wasm32-unknown-unknown`, where `std::time::Instant` is unavailable (sq-7agop): the
+/// timings are purely informational (logging / benchmarking), so wasm32 simply reports no
+/// timing rather than trapping.
+pub(crate) struct Clock {
+    #[cfg(not(target_arch = "wasm32"))]
+    last: Instant,
 }
 
-#[cfg(target_arch = "wasm32")]
-fn elapsed_millis() -> f64 {
-    0.0
+impl Clock {
+    pub(crate) fn start() -> Self {
+        Clock {
+            #[cfg(not(target_arch = "wasm32"))]
+            last: Instant::now(),
+        }
+    }
+
+    /// Milliseconds since the start or the previous lap.
+    pub(crate) fn lap(&mut self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = Instant::now();
+            let ms = (now - self.last).as_secs_f64() * 1e3;
+            self.last = now;
+            ms
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0.0
+        }
+    }
 }
 
 /// Remove other reserved graphs while retaining a durable auth slot for replacement.
@@ -1230,6 +1287,116 @@ mod tests {
             .expect("poison graph loads")
             .take_named()
             .expect("an in-memory dataset")
+    }
+
+    /// `millis` is the sum of the three phases, and only a `PodStore` method times an index
+    /// rebuild.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_phase_timings_add_up() {
+        for acp in [false, true] {
+            let nq = if acp {
+                crate::acp_fixture()
+            } else {
+                crate::wac_fixture()
+            };
+            let mut graph = Graph::load_dataset(&nq, "nquads").expect("fixture loads");
+            let s = if acp {
+                materialize_acp(&mut graph)
+            } else {
+                materialize_wac(&mut graph)
+            }
+            .expect("materializes");
+            assert_eq!(
+                s.millis,
+                s.assemble_millis + s.reason_millis + s.install_millis
+            );
+            assert!(s.reason_millis > 0.0 && s.index_millis == 0.0, "{s:?}");
+            let mut store = crate::PodStore::new(graph);
+            assert!(store.last_rebuild().is_none());
+            let s = if acp {
+                store.materialize_acp()
+            } else {
+                store.materialize_wac()
+            }
+            .expect("materializes");
+            assert!(s.index_millis > 0.0, "{s:?}");
+            assert_eq!(store.last_rebuild().map(|l| l.millis), Some(s.millis));
+            // An access-control write records the rebuild it ran.
+            let doc = if acp {
+                "https://pod.ex/x.acr"
+            } else {
+                "https://pod.ex/x.acl"
+            };
+            let triple = format!("<{doc}#r> <urn:b> <urn:c> .");
+            if acp {
+                store.put_acl_acp(doc, &triple, "ntriples")
+            } else {
+                store.put_acl(doc, &triple, "ntriples")
+            }
+            .expect("writes");
+            let after = store.last_rebuild().expect("recorded");
+            assert!(
+                after.millis != s.millis && after.index_millis > 0.0,
+                "{after:?}"
+            );
+        }
+    }
+
+    /// A `PodStore` rebuild charges each phase where it runs: the resource enumeration before
+    /// the materialization to assembly, the strata to reasoning, and none of the
+    /// materialization to the index.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_store_rebuild_charges_each_phase_where_it_runs() {
+        use std::time::Duration;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ENUMERATE_DELAY.with(|d| d.set(Duration::ZERO));
+                STRATUM_DELAY.with(|d| d.set(Duration::ZERO));
+            }
+        }
+        let _reset = Reset;
+        const DELAY: Duration = Duration::from_millis(250);
+        let delay = DELAY.as_secs_f64() * 1e3;
+        for acp in [false, true] {
+            let nq = if acp {
+                crate::acp_fixture()
+            } else {
+                crate::wac_fixture()
+            };
+            let mut store =
+                crate::PodStore::new(Graph::load_dataset(&nq, "nquads").expect("fixture loads"));
+            // The delays sleep inside the materialization: without its deadline, a slow
+            // runner cannot turn them into an allowance refusal.
+            store.set_auth_budget(crate::default_auth_budget().without_deadline());
+            let mut rebuild = |enumerate: Duration, stratum: Duration| {
+                ENUMERATE_DELAY.with(|d| d.set(enumerate));
+                STRATUM_DELAY.with(|d| d.set(stratum));
+                if acp {
+                    store.materialize_acp()
+                } else {
+                    store.materialize_wac()
+                }
+                .expect("materializes")
+            };
+            let s = rebuild(DELAY, Duration::ZERO);
+            assert!(
+                s.assemble_millis >= delay,
+                "enumeration not in assembly: {s:?}"
+            );
+            assert_eq!(
+                s.millis,
+                s.assemble_millis + s.reason_millis + s.install_millis
+            );
+            let s = rebuild(Duration::ZERO, DELAY);
+            assert!(s.reason_millis >= delay, "{s:?}");
+            assert!(
+                s.index_millis < delay,
+                "materialization counted as index: {s:?}"
+            );
+        }
     }
 
     /// The documented contract is that an `Err` leaves the dataset's previous auth view
