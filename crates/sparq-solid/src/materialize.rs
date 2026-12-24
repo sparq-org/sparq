@@ -85,6 +85,8 @@ pub enum AuthAllowance {
     /// `max_materialize_time`: the native wall-clock allowance for the entire
     /// materialization. Never emitted on wasm32.
     Deadline,
+    /// The request policy parser reached its shared input budget.
+    PolicyInput,
     /// An allowance this crate does not name individually (a newer reasoner cut).
     Unspecified,
 }
@@ -105,6 +107,7 @@ impl AuthAllowance {
             AuthAllowance::ResourceIri => "max_resource_iri_bytes/max_resource_path_depth",
             AuthAllowance::DecisionWork => "max_decision_join_rows/max_decision_facts",
             AuthAllowance::Deadline => "max_materialize_time",
+            AuthAllowance::PolicyInput => "policy_input",
             AuthAllowance::Unspecified => "an unnamed limit",
         }
     }
@@ -123,6 +126,7 @@ impl AuthAllowance {
             AuthAllowance::ResourceIri => "resource-iri",
             AuthAllowance::DecisionWork => "decision-work",
             AuthAllowance::Deadline => "deadline",
+            AuthAllowance::PolicyInput => "policy-input",
             AuthAllowance::Unspecified => "unspecified",
         }
     }
@@ -142,6 +146,7 @@ impl AuthAllowance {
             AuthAllowance::ResourceIri,
             AuthAllowance::DecisionWork,
             AuthAllowance::Deadline,
+            AuthAllowance::PolicyInput,
         ] {
             if kind.tag() == tag {
                 return kind;
@@ -588,39 +593,21 @@ pub(crate) fn materialize_wac_limited(
     limits: ClosureLimits,
     budget: AuthBudget,
 ) -> Result<MaterializeStats, String> {
-    materialize_wac_with_deadline(
-        graph,
-        limits,
-        budget,
-        MaterializeDeadline::new(budget),
-        None,
-    )
-    .map(|(stats, _)| stats)
+    materialize_wac_in(graph, limits, &mut AuthLedger::new(budget), None).map(|(stats, _)| stats)
 }
 
-/// Continue the store's materialization clock after its provenance resource enumeration.
-/// Given `retain`, it also returns what later scoped rebuilds start from; the inner value is
+/// [`materialize_wac`] charged to the caller's ledger, under its deadline. Given `retain`, it also returns what later scoped rebuilds start from; the inner value is
 /// the index of `graph`'s documents when the caller has it, else it is built.
-pub(crate) fn materialize_wac_with_deadline(
+pub(crate) fn materialize_wac_in(
     graph: &mut Graph,
     limits: ClosureLimits,
-    budget: AuthBudget,
-    deadline: MaterializeDeadline,
+    work: &mut AuthLedger,
     retain: Option<Option<ControlDeps>>,
 ) -> Result<(MaterializeStats, Option<Retained>), String> {
     // WAC has no creator/owner vocabulary; provenance is ignored (the loader skips it).
     let (provenance, credentials) = Default::default();
     let context = (&provenance, &credentials);
-    materialize_rules(
-        graph,
-        System::Wac,
-        context,
-        limits,
-        budget,
-        deadline,
-        rules,
-        retain,
-    )
+    materialize_rules(graph, System::Wac, context, limits, work, rules, retain)
 }
 
 /// Evaluate `system`'s view over the whole of `graph` and install it.
@@ -630,8 +617,7 @@ fn materialize_rules<'rules>(
     system: System,
     context: (&AccessProvenance, &VerifiedCredentials),
     limits: ClosureLimits,
-    budget: AuthBudget,
-    deadline: MaterializeDeadline,
+    work: &mut AuthLedger,
     rules: impl FnOnce(System) -> Result<&'rules [CompiledRuleSet], String>,
     retain: Option<Option<ControlDeps>>,
 ) -> Result<(MaterializeStats, Option<Retained>), String> {
@@ -640,17 +626,10 @@ fn materialize_rules<'rules>(
     // byte-for-byte untouched, as the contract above promises. Assembly ignores the
     // reserved graph space itself, so it does not depend on the strip having run.
     crate::loader::require_writable(graph)?;
-    let mut run = evaluate(
-        &Source::Store(graph),
-        system,
-        context,
-        limits,
-        AuthLedger::with_deadline(budget, deadline),
-        rules,
-    )?;
+    let mut run = evaluate(&Source::Store(graph), system, context, limits, work, rules)?;
     let mut clock = Clock::start();
     let view = view_triples(&run.dict, &run.closure);
-    install_view(graph, &view, deadline)?;
+    install_view(graph, &view, work.materialize_deadline())?;
     let mut stats = MaterializeStats {
         auth_triples: view.len(),
         strata_facts: run.strata_facts.clone(),
@@ -658,7 +637,7 @@ fn materialize_rules<'rules>(
     };
     let retained = retain.and_then(|deps| {
         let deps = deps.unwrap_or_else(|| ControlDeps::build(graph, system));
-        Retained::split(graph, deps, &mut run, view)
+        Retained::split(graph, deps, &mut run, work, view)
     });
     stats.set_phases(run.assemble_millis, run.reason_millis, clock.lap());
     Ok((stats, retained))
@@ -669,8 +648,6 @@ pub(crate) struct Evaluated {
     pub dict: Dict,
     pub closure: Vec<[sparq_core::dict::Id; 3]>,
     pub strata_facts: Vec<usize>,
-    /// The ledger the run was charged to.
-    pub work: AuthLedger,
     pub assemble_millis: f64,
     pub reason_millis: f64,
 }
@@ -682,34 +659,26 @@ pub(crate) fn evaluate<'rules>(
     system: System,
     (provenance, credentials): (&AccessProvenance, &VerifiedCredentials),
     limits: ClosureLimits,
-    mut work: AuthLedger,
+    work: &mut AuthLedger,
     rules: impl FnOnce(System) -> Result<&'rules [CompiledRuleSet], String>,
 ) -> Result<Evaluated, String> {
     let mut clock = Clock::start();
     let rules = rules(system)?;
     let mut dict = Dict::new();
-    let mut closure = assemble_input_ids(
-        &mut dict,
-        source,
-        system,
-        provenance,
-        credentials,
-        &mut work,
-    )?;
+    let mut closure = assemble_input_ids(&mut dict, source, system, provenance, credentials, work)?;
     let assemble_millis = clock.lap();
     // Chain the strata entirely at the id level, in ONE dictionary: each stratum's closure is
     // the next one's fact set, so a negated predicate is complete before the stratum that
     // negates it runs (design doc §3.5) and nothing round-trips through text.
     let mut strata_facts = Vec::with_capacity(rules.len());
     for stratum in rules {
-        closure = auth_eval(&mut dict, &closure, stratum, limits, &mut work)?;
+        closure = auth_eval(&mut dict, &closure, stratum, limits, work)?;
         strata_facts.push(closure.len());
     }
     Ok(Evaluated {
         dict,
         closure,
         strata_facts,
-        work,
         assemble_millis,
         reason_millis: clock.lap(),
     })
@@ -830,39 +799,21 @@ pub(crate) fn materialize_acp_limited(
     limits: ClosureLimits,
     budget: AuthBudget,
 ) -> Result<MaterializeStats, String> {
-    materialize_acp_with_deadline(
-        graph,
-        provenance,
-        credentials,
-        limits,
-        budget,
-        MaterializeDeadline::new(budget),
-        None,
-    )
-    .map(|(stats, _)| stats)
+    let work = &mut AuthLedger::new(budget);
+    materialize_acp_in(graph, provenance, credentials, limits, work, None).map(|(stats, _)| stats)
 }
 
-/// ACP counterpart of [`materialize_wac_with_deadline`].
-pub(crate) fn materialize_acp_with_deadline(
+/// ACP counterpart of [`materialize_wac_in`].
+pub(crate) fn materialize_acp_in(
     graph: &mut Graph,
     provenance: &AccessProvenance,
     credentials: &VerifiedCredentials,
     limits: ClosureLimits,
-    budget: AuthBudget,
-    deadline: MaterializeDeadline,
+    work: &mut AuthLedger,
     retain: Option<Option<ControlDeps>>,
 ) -> Result<(MaterializeStats, Option<Retained>), String> {
     let context = (provenance, credentials);
-    materialize_rules(
-        graph,
-        System::Acp,
-        context,
-        limits,
-        budget,
-        deadline,
-        rules,
-        retain,
-    )
+    materialize_rules(graph, System::Acp, context, limits, work, rules, retain)
 }
 
 /// A lap timer for the [`MaterializeStats`] phases. Every lap reads `0.0` on
@@ -1133,21 +1084,17 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let mut graph = Graph::default();
         for system in [System::Wac, System::Acp] {
+            let mut work = AuthLedger::with_deadline(budget, deadline);
             let result = match system {
-                System::Wac => materialize_wac_with_deadline(
-                    &mut graph,
-                    default_auth_limits(),
-                    budget,
-                    deadline,
-                    None,
-                ),
-                System::Acp => materialize_acp_with_deadline(
+                System::Wac => {
+                    materialize_wac_in(&mut graph, default_auth_limits(), &mut work, None)
+                }
+                System::Acp => materialize_acp_in(
                     &mut graph,
                     &AccessProvenance::new(),
                     &VerifiedCredentials::new(),
                     default_auth_limits(),
-                    budget,
-                    deadline,
+                    &mut work,
                     None,
                 ),
             };
@@ -1377,6 +1324,16 @@ mod tests {
             .expect("materializes");
             assert!(s.index_millis > 0.0, "{s:?}");
             assert_eq!(store.last_rebuild().map(|l| l.millis), Some(s.millis));
+            // So does a build that spends a request's ledger.
+            let mut ledger = AuthLedger::new(default_auth_budget());
+            let s = if acp {
+                store.materialize_acp_in(&mut ledger)
+            } else {
+                store.materialize_wac_in(&mut ledger)
+            }
+            .expect("materializes");
+            assert!(s.reason_millis > 0.0 && s.index_millis > 0.0, "{s:?}");
+            assert_eq!(store.last_rebuild().map(|l| l.millis), Some(s.millis));
             // An access-control write records the rebuild it ran.
             let doc = if acp {
                 "https://pod.ex/x.acr"
@@ -1447,8 +1404,9 @@ mod tests {
             );
             let s = rebuild(Duration::ZERO, DELAY);
             assert!(s.reason_millis >= delay, "{s:?}");
+            // Against the materialization itself, not a fixed time a loaded machine could pass.
             assert!(
-                s.index_millis < delay,
+                s.index_millis < s.millis,
                 "materialization counted as index: {s:?}"
             );
         }
@@ -1610,8 +1568,7 @@ mod ledger_tests {
             System::Wac,
             (&AccessProvenance::new(), &VerifiedCredentials::new()),
             limits,
-            budget,
-            MaterializeDeadline::new(budget),
+            &mut AuthLedger::new(budget),
             |_| Ok(std::slice::from_ref(&rules)),
             None,
         )

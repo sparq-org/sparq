@@ -41,14 +41,11 @@ pub const ANY_ISSUER: &str = "https://sparq.dev/ns/auth#AnyIssuer";
 /// # The clock (`now`) — sq-0q7n
 ///
 /// `now` is the request instant as an `xsd:dateTime` lexical string (e.g.
-/// `"2026-06-17T09:00:00Z"`). It is consulted ONLY by time-windowed conditional grants
-/// (an `odrl:dateTime` constraint persisted as `auth:notBefore`/`auth:notAfter`
-/// bounds): the grant applies iff `now` falls inside the window, re-checked *per
-/// request* rather than frozen at materialization. **Fail-closed:** a time-windowed
-/// grant evaluated with `now == None` (no clock evidence) never applies — exactly
-/// mirroring the ODRL evaluator, which fails a `dateTime` constraint with no
-/// request-context value. A grant with NO time window ignores `now`, so an
-/// identity-only session need not supply it. Construct it with [`Session::at`].
+/// `"2026-06-17T09:00:00Z"`). Set it with [`Session::at`]. The auth index uses it
+/// for `auth:notBefore` and `auth:notAfter` bounds. With `odrl-bridge`, attached
+/// policies also use it as `odrl:dateTime` evidence on each request. A missing
+/// clock leaves a time constraint unknown, so it cannot establish a permission
+/// or rule out a prohibition.
 ///
 /// # Examples
 ///
@@ -87,9 +84,8 @@ pub struct Session<'a> {
     /// sq-3jtd.6 — only ACP matchers constrain on it; WAC has no issuer notion,
     /// so a WAC pod ignores it (no grant ever names a triple principal).
     pub issuer: Option<&'a str>,
-    /// The request instant as an `xsd:dateTime` lexical string, consulted only by
-    /// time-windowed conditional grants (sq-0q7n). `None` = no clock supplied
-    /// → a time-windowed grant fails closed.
+    /// Request instant as an `xsd:dateTime` lexical string for time windows
+    /// and attached ODRL policies. `None` means no clock evidence.
     pub now: Option<&'a str>,
 }
 

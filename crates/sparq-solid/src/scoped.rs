@@ -228,6 +228,7 @@ impl Retained {
         graph: &Graph,
         deps: ControlDeps,
         run: &mut Evaluated,
+        work: &AuthLedger,
         view: Vec<Triple>,
     ) -> Option<Self> {
         // The loader reads every stored graph of a name, a scoped run only the first.
@@ -236,7 +237,7 @@ impl Retained {
             return None;
         }
         let mut slices = partition(view)?;
-        let mut full = Usage::of(run);
+        let mut full = Usage::of(run, work);
         let mut state = Retained {
             deps,
             slices: FxHashMap::default(),
@@ -404,16 +405,17 @@ impl Retained {
                 any_inadmissible,
             };
             let provenance = provenance.at(|r| iri_origin(r) == origin);
+            let mut work = AuthLedger::with_deadline(budget, deadline);
             let mut run = evaluate(
                 &source,
                 system,
                 (&provenance, credentials),
                 limits,
-                AuthLedger::with_deadline(budget, deadline),
+                &mut work,
                 rules,
             )
             .map_err(|_| ScopeFallback::RunFailed)?;
-            let mut usage = Usage::of(&run);
+            let mut usage = Usage::of(&run, &work);
             let mut slice = partition(view_triples(&run.dict, &run.closure))
                 .ok_or(ScopeFallback::RunFailed)?
                 .remove(origin)
@@ -650,17 +652,22 @@ impl Retained {
         let system = self.system();
         assert_eq!(self.deps, ControlDeps::build(graph, system), "{what}");
         assert!(self.touched.docs.is_empty() && self.touched.origins.is_empty());
+        let mut work = AuthLedger::new(crate::default_auth_budget().without_deadline());
         let mut run = evaluate(
             &Source::Store(graph),
             system,
             (provenance, credentials),
             crate::default_auth_limits(),
-            AuthLedger::new(crate::default_auth_budget().without_deadline()),
+            &mut work,
             rules,
         )
         .expect("evaluates");
-        let (charge, view) = (Usage::of(&run), view_triples(&run.dict, &run.closure));
-        let fresh = Self::split(graph, ControlDeps::build(graph, system), &mut run, view);
+        let (charge, view) = (
+            Usage::of(&run, &work),
+            view_triples(&run.dict, &run.closure),
+        );
+        let deps = ControlDeps::build(graph, system);
+        let fresh = Self::split(graph, deps, &mut run, &work, view);
         let fresh = fresh.expect("partitions");
         for origin in self.slices.keys().chain(fresh.slices.keys()) {
             let (ours, theirs) = (self.slices.get(origin), fresh.slices.get(origin));
@@ -699,9 +706,9 @@ impl Retained {
 }
 
 impl Usage {
-    fn of(run: &Evaluated) -> Self {
+    fn of(run: &Evaluated, work: &AuthLedger) -> Self {
         Usage {
-            spent: CHARGED.map(|dim| run.work.spent(dim)),
+            spent: CHARGED.map(|dim| work.spent(dim)),
             stratum: run.strata_facts.iter().copied().max().unwrap_or(0),
             ..Default::default()
         }

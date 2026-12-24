@@ -52,9 +52,8 @@ let _public_only = store.query_as(&Session::default(), Mode::Read, q)?.rows.len(
 - **Write-path profile** — `MaterializeStats` splits `millis` into `assemble_millis`/`reason_millis`/`install_millis`, plus `index_millis`
   (the store's post-install work); `store.last_rebuild()` returns the last successful rebuild's stats, a `put_acl`'s included.
   `examples/acl_write_bench.rs` reports the split (design record `research/solid-pod-scoped-materializer-design.md` §5.1; SKILL for details).
-- **ODRL bridge (opt-in `odrl-bridge`, research-track — not a production cutover)** — runs the
-  [`sparq-policy`](../sparq-policy) ODRL evaluator and materializes the equivalent WAC/ACP grant (or dual
-  `auth:deny*`) into the auth view — no new enforcement engine (zero ODRL code by default; see below).
+- **ODRL bridge (opt-in `odrl-bridge`, research track)** — evaluates attached policies per request
+  through [`sparq-policy`](../sparq-policy). The materializing API also supports stored decisions.
 - **Trust-graph admission PoC (opt-in `trust-graph`, research — NOT a security guarantee)** — a [`sparq-trust`](../sparq-trust)
   admission stratum injects an issuer-signed, trusted-source-scoped credential fact ahead of the materialiser; OFF = byte-identical WAC/ACP. No privacy/ZK (`sq-qhy4` unaudited).
 - **Pattern-scoped masking (opt-in `pattern-scope`, spike `sq-lrtc3.3`)** — an ODRL target as allow/deny **triple patterns** over a
@@ -62,19 +61,21 @@ let _public_only = store.query_as(&Session::default(), Mode::Read, q)?.rows.len(
 - **Concurrent reads (`&self`, no feature flag)** — every read entry point (`accessible`, `view_for`,
   `query_as`/`query_json_as`/`ask_as`, `wac_allow`) takes `&self`, so N threads sharing one `Arc<PodStore>` query at once via a **sharded + bounded** session cache (interior `RwLock` stripes, LRU eviction); writes stay `&mut self`.
 
-## ODRL → AUTH_GRAPH bridge (opt-in `odrl-bridge`)
+## ODRL policies (opt-in `odrl-bridge`)
 
-A matched ODRL `Permission` becomes a concrete `principal auth:<mode> graph` triple **appended** to
-`<urn:sparq:auth>`; the *request* action maps conservatively to the narrowest WAC mode (`odrl:use`
-deliberately **unmapped → no grant**), and a Prohibition maps to the dual `auth:deny*`. **Fail-closed:**
-a grant materializes **only** on a definite Permit + mappable action + concrete party + target (a deny
-**only** on a genuine prohibition match); a Deny, unsatisfied constraint, undischarged duty, unmapped
-action, or partyless/targetless request materializes **nothing**.
+**Per request.** After WAC or ACP materialization, call `PodStore::attach_odrl_policy(policy)` with a trusted
+validated policy. Each request uses the accessing session's agent and clock (`Session::at`). Permissions can add Read,
+Write or Append on eligible existing graphs. Explicit denies take precedence. Use `add_odrl_asset_membership(asset,
+collection)` when an asset joins a collection and `remove_odrl_asset_membership(asset, collection)` when it leaves.
+The next decision uses the updated evidence without a ledger refresh. An attached policy supplies no usage count, so a
+permission requiring one cannot grant access here.
 
 **SPARQL-query action contract (sq-lrtc3.2).** Represent a query request with standard `odrl:read`, which maps exactly to `Mode::Read`; sparq does not mint a profile-specific query action IRI. A request carrying only the `odrl:use` umbrella remains unmapped and grants no `query_as` visibility. Although ODRL defines `read` below `use`, hierarchy matching is the policy evaluator's concern: the bridge maps the concrete request action and will not guess that the broader `use` request meant read rather than one of the mutation actions it also covers.
 
-**Conditions, refresh & revocation.** Allows are one-shot: the bridge stores the `party auth:<mode> target` triple from the `Permit` `decide` issued, only for a single-agent party and only when the permit depends on nothing that can change (`Permit::lasting`: an unconstrained grant to the named party, in a policy with no prohibitions). `materialize_odrl_permission_conditional` stores the same one-shot grant; constrained grants, and grants under any prohibition, are tracked in [#6743](https://github.com/sparq-org/sparq/issues/6743). Bridged grants are ledger-tracked; `refresh_odrl_grant(s)`
-rebuilds the view (static baseline + replay of valid entries), retracting lapsed ones. **Deny retraction is asymmetric (fail-OPEN risk):** an `auth:deny*` is retracted **only** on a *definite* `Withdrawn` verdict. Full detail in the SKILL.
+**Stored decisions.** The separate `materialize_odrl_*` methods, including `materialize_odrl_permission_conditional`,
+store a `party auth:<mode> target` grant only for a single agent with a lasting permit. `refresh_odrl_grants()`
+replays the ledger using its recorded requests and retracts a stored `auth:deny*` only on a definite withdrawal. Use
+attached policies for recipient sets, time windows and changing collection membership.
 
 ## WASM support
 
