@@ -146,7 +146,7 @@ export const SPECS: Spec[] = [
     date: "2026-12-24",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "A zero-knowledge proof method for ASK queries over BBS-signed RDF credentials with hidden terms and range proofs, after the zkRDF construction; with its security properties against a classical and a quantum adversary.",
+      "Zero-knowledge proof methods for ASK, SELECT and CONSTRUCT queries over BBS-signed RDF credentials with hidden terms and range proofs, after the zkRDF construction; with its security properties against a classical and a quantum adversary.",
   },
   {
     slug: "zksparql-answers-oid4vp",

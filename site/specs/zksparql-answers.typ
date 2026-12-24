@@ -200,7 +200,7 @@ A #dfn[zero-knowledge proof] reveals only declared information including the res
   [#dfn[Credential checks]],[Holder binding, status, validity and freshness (@sec-credential-checks)],
 
   [#dfn[Input dataset] D],[The RDF dataset built from a sequence C = (c₀,…,cₙ₋₁) of secured credentials or secured views, n ≥ 0],
-  [#dfn[Result kind]],[An exact answer over whole graphs or a contained result over views that also answers Q over whole graphs (@sec-answers)],
+  [#dfn[Result kind]],[An exact answer over whole graphs, a contained result over views that also answers Q over whole graphs, or authenticated matches over views (@sec-answers)],
   [#dfn[Statement] x],[The public record in @sec-statement],
   [#dfn[Witness] w],[The holder’s values related to x],
   [#dfn[Proof method]],[A procedure identified by an IRI for producing and verifying evidence that x has a witness],
@@ -459,7 +459,7 @@ Obtain and profiles MUST use the #dfn[context loader] throughout, including node
     [`vcq:DataIntegritySd`],[Derived `bbs-2023`],[RDF],[Undefined],[`view`],[hidden],
     [`vcq:JoseCose`],[`application/vc+jwt` or `application/vc+cose`, JOSE algorithm name],[JSON],[Undefined],[`whole`],[hidden, revealed],
     [`vcq:MerkleRoot`],[Merkle-root suites],[RDF],[Suite message],[`whole`],[All],
-    [`vcq:Columns`],[`schnorr-poseidon2-columns-v2`],[RDF],[Suite message],[`whole`],[All],
+    [`vcq:Columns`],[`schnorr-poseidon2-columns-v3`],[RDF],[Suite message],[`whole`],[All],
   )
 }
 
@@ -511,13 +511,20 @@ A #dfn[view dataset] follows Definition 1 with secured views. D′ #dfn[contains
 
 *Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). The sole extension compares `xsd:date` pairs for `= != < > <= >=` and `ORDER BY` using `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
 
-#rid("VCQ-ANS-7") H, V and methods evaluating Q or specifying evaluation MUST recognize exactly `rdf:langString`, `xsd:string`, `xsd:boolean`, `xsd:decimal`, `xsd:integer` and its built-in derivatives (#cite("XMLSCHEMA11-2")), `xsd:float`, `xsd:double`, `xsd:dateTime` and `xsd:date`. All others, including `rdf:dirLangString` and `xsd:dateTimeStamp`, are unrecognized.
+#rid("VCQ-ANS-7") H, V and methods evaluating Q or specifying evaluation MUST recognize exactly `rdf:langString`, `xsd:string`, `xsd:boolean`, `xsd:decimal`, `xsd:integer` and its built-in derivatives (#cite("XMLSCHEMA11-2")), `xsd:float`, `xsd:double`, `xsd:dateTime` and `xsd:date`. All others, including `rdf:dirLangString` and `xsd:dateTimeStamp`, are unrecognized. M MAY declare that it compares `xsd:dateTimeStamp` literals as `xsd:dateTime` literals and that it evaluates `xsd:date` casts of constants (#cite("XPATH-FUNCTIONS-31")). Definition 2 then includes that declaration.
 
 For all RDF terms, the six comparison operators MUST use the most specific match in #cite("SPARQL12-QUERY") §§17.3 and 17.4.2.2 or Definition 2. An operator for a literal datatype applies only to well-typed literals of that type. The operators `=` and `!=` compare triple terms componentwise. Two `"NaN"^^xsd:double` operands compare unequal under `=` even inside triple terms. The fallback for `=` is `sameValue`, which `!=` negates. Here identical terms match and different term kinds never match. Distinct literals compare by value if both are well typed and recognized, raising an error otherwise. Unmatched `<`, `>`, `<=` and `>=` raise errors. `IN` and `NOT IN` use `=` including errors. Joins (including `VALUES`), `DISTINCT`, grouping and `MINUS` use term identity. Methods MUST NOT compare unrecognized literals by value and MUST list and refuse unevaluated recognized cases under #rref("VCQ-ANS-6").
 
 *Definition 3.* An #dfn[exact answer] answers Q on D when every Gᵢ is a whole credential graph.
 
 *Definition 4.* A #dfn[contained result] R answers Q on the view dataset. For every D′ containing that dataset under σ, σ(R) answers Q on D′. The map σ replaces each blank node in R with its image.
+
+*Definition 4a.* Let Q′ be Q without `LIMIT`. For every D′ containing the view dataset under σ, nonempty #dfn[authenticated matches] R satisfy one condition by query form.
+
+- For SELECT, σ(R) is a sub-multiset of an answer to Q′ on D′.
+- For CONSTRUCT, an injective renaming of blank nodes maps σ(R) into the graph that answers Q′ on D′.
+
+With `LIMIT` ℓ, R comes from exactly ℓ solutions of Q′ on the view dataset. R makes no claim about further solutions.
 
 *Definition 5.* A query belongs to the #dfn[monotone fragment] exactly when its graph pattern’s #dfn[normalized translation] into SPARQL algebra matches pattern P below. Replace `ContextSolution` by the empty basic graph pattern Z, then each join with Z by its other operand. The pattern in `ASK {}` becomes Z.
 
@@ -530,20 +537,22 @@ BGP is a basic graph pattern, t is an IRI or variable and v is the bound variabl
 
 *Monotonicity lemma.* If D′ contains the view dataset under σ, each solution μ of pattern P on that dataset maps to a solution σ(μ) on D′ (@sec-lemma-proof).
 
-#rid("VCQ-ANS-1") H and methods MUST produce and AP MUST carry an exact answer or contained result.
+#rid("VCQ-ANS-1") H and methods MUST produce and AP MUST carry an exact answer, a contained result or authenticated matches.
 
-#rid("VCQ-ANS-2") V and methods MUST accept answers over views only for these monotone fragment queries without trailing `VALUES`.
+#rid("VCQ-ANS-2") V and methods MUST accept contained results only for these monotone fragment queries without trailing `VALUES`.
 
 - ASK has an empty `SolutionModifier` and returns true.
 - `SELECT DISTINCT` projects variables or `*` and returns exactly ℓ distinct solutions. Its only modifier is `LIMIT` ℓ with ℓ ≥ 1.
 
-#rid("VCQ-ANS-3") A method operating on views MUST prove only contained results and MUST refuse requests carrying `inputCommitment`.
+A method returning authenticated matches MUST declare the SELECT and CONSTRUCT queries for which it establishes Definition 4a.
+
+#rid("VCQ-ANS-3") A method operating on views MUST prove only contained results or authenticated matches and MUST refuse requests carrying `inputCommitment`.
 
 #rid("VCQ-ANS-4") H MAY choose any permitted answer including slice membership. Methods MAY fix that choice. If so, M MUST declare the rule and H MUST follow it.
 
 #rid("VCQ-ANS-5") H MUST refuse if no answer fits both `maxResultSize` and some entry’s request limits.
 
-#rid("VCQ-ANS-6") Methods MUST NOT prove results outside Definition 2. M MAY declare a closed list of exclusions and MUST then choose one scope below. An exclusion is a #dfn[credential exclusion] exactly when it depends on C alone. Every other exclusion is an #dfn[evaluation exclusion]. Prove preserves the order and errors of checks before evaluation. It MUST refuse credential exclusions with `RESULT_NOT_PROVABLE_ERROR` and otherwise MUST apply the table to the supplied R.
+#rid("VCQ-ANS-6") Methods MUST NOT prove results outside Definition 2 or, for authenticated matches, Definition 4a. M MAY declare a closed list of exclusions and MUST then choose one scope below. An exclusion is a #dfn[credential exclusion] exactly when it depends on C alone. Every other exclusion is an #dfn[evaluation exclusion]. Prove preserves the order and errors of checks before evaluation. It MUST refuse credential exclusions with `RESULT_NOT_PROVABLE_ERROR` and otherwise MUST apply the table to the supplied R.
 
 #table(columns: (auto,1fr,1fr),
   table.header[Scope and test][Same refusal required][Different error otherwise],
@@ -625,7 +634,7 @@ Compare statements field by field, using h for `request`. The witness w contains
 
 - *S1 Authentic.* #rref("VCQ-DAT-5") and #rref("VCQ-AUT-1") hold. When #rref("VCQ-PRE-5") requires records, they correspond one to one with credentials. Record i projects the issuer record of cᵢ per #rref("VCQ-PRE-5"), #rref("VCQ-PRE-6") and Table 6.
 - *S2 Committed.* Commit yields k for the committed data of C under the stated policy and mode, using the salt s if present.
-- *S3 Answered.* `result` canonically encodes some R of the stated kind. Exact answers satisfy Definition 3. Contained results require secured views throughout C and satisfy Definition 4 and #rref("VCQ-ANS-2").
+- *S3 Answered.* `result` canonically encodes some R of the stated kind. Exact answers satisfy Definition 3. Contained results require secured views throughout C and satisfy Definition 4 and #rref("VCQ-ANS-2"). Authenticated matches require secured views throughout C and satisfy Definition 4a.
 - *S4 Checked.* R fits `maxResultSize`, C and D fit request limits and every requested check passes.
 
 #rid("VCQ-STM-1") M MUST argue service soundness. Fix the stored QR and let a named adversary (@sec-adversaries) choose AP freely. M MUST bound the probability under its assumptions that V accepts without any w satisfying ℛ(x,w). For assumed steps, the security table (#rref("VCQ-MTH-7")) MUST cite an inequality naming the adversary, event, parameters and each assumed error term, possibly symbolic. Without a bound M MUST declare this requirement unmet and disclaim soundness per configuration and adversary.
@@ -678,7 +687,7 @@ Every operation takes the request and entry first. A #dfn[plan] selects credenti
   table.header[Operation][Further inputs][Output][Purpose],
   [Supports],[Any declared holder admission inputs],[ok],[Check capabilities],
   [EstablishKey],[—],[ok],[Check key and parameters enforce statement],
-  [ResultKind],[Mode],[Exact or contained],[Determine guarantee or refuse mode],
+  [ResultKind],[Mode],[Exact, contained or authenticated matches],[Determine guarantee or refuse mode],
   [DecodeTrustList],[`trustListContent` bytes],[Authorization set],[Interpret list],
   [Order],[Mode, admitted credentials],[C],[Assign indices],
   [GraphName],[Index i],[Blank node],[Name graph],
@@ -1430,7 +1439,7 @@ The carrying protocol authenticates V under `domain`, protects both documents an
 
 This section is non-normative.
 
-Six specifications define seven methods. #cite("ZKSPARQL-IMPL") reports implementation status.
+The specifications below define the methods. #cite("ZKSPARQL-IMPL") reports implementation status.
 
 #{
   set text(size: 9pt)
@@ -1439,7 +1448,7 @@ Six specifications define seven methods. #cite("ZKSPARQL-IMPL") reports implemen
     [#link("../zksparql-circuit-method/#sec-circ-config")[Circuit Proof Method]],[Configuration (CIRC-34)],[#link("../zksparql-circuit-method/#sec-circ-pq")[Tables 9 and 10]],
     [#link("../zksparql-circuit-opened-scans/#sec-os-opened")[Opened Scans extension for the indexed Merkle member]],[Opened scans (CIRC-38–CIRC-41)],[Provisional `urn:sparq:vcq:method:noir-query-pos:v1`],
     [#link("../zksparql-zkvm-method/#sec-zkvm-queries")[zkVM Proof Method]],[Query limits (ZKVM-4)],[#link("../zksparql-zkvm-method/#sec-zkvm-pq")[Table 13]],
-    [#link("../zksparql-zkrdf-method/#sec-zkrdf-profile")[zkRDF Proof Method]],[Issuance (ZKRDF-15)],[#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 13]],
+    [#link("../zksparql-zkrdf-method/#sec-zkrdf-methods")[zkRDF Proof Methods]],[Methods and issuance (ZKRDF-15)],[#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 15]],
     [#link("../zksparql-disclosure-methods/#sec-disc-queries")[Disclosure Proof Methods (full and selective)]],[Result kind (DISC-4)],[#link("../zksparql-disclosure-methods/#sec-disc-sec-table")[Table 7]],
     [#link("../zksparql-exact-method/#sec-exact-declaration")[Exact Proof Method]],[Method declaration (EXACT-2)],[#link("../zksparql-exact-method/#sec-exact-security")[Security considerations]],
     [#link("../zksparql-tee-method/#sec-tee-platforms")[Trusted Execution Proof Method]],[Platforms (TEE-6)],[#link("../zksparql-tee-method/#sec-tee-pq")[Table 9]],

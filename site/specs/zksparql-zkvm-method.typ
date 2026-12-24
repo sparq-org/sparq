@@ -266,7 +266,7 @@ For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issue
   [`vcq:MerkleRoot` `lms-poseidon2-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[G],
   [`vcq:MerkleRoot` `mldsa44-sha256-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[H],
   [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-pos-2026`],[—],[—],[—],[—],[—],[—],[—],[I],
-  [`vcq:Columns` `schnorr-poseidon2-columns-v2`],[—],[—],[—],[—],[—],[—],[—],[J],
+  [`vcq:Columns` `schnorr-poseidon2-columns-v3`],[—],[—],[—],[—],[—],[—],[—],[J],
   [`vcq:VcSdJwt` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
   [`vcq:SdJwtVc` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
 )

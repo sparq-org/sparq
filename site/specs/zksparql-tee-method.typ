@@ -535,7 +535,7 @@ issuance profiles, encodings and guest checks. EP uses #zreq("ZKVM-24") under
   [`vcq:MerkleRoot`\ `lms-poseidon2-merkle-2026`], ..unsupported, [Add a zkVM row, Poseidon2 and EP verification of stateful hash signatures (#cite("ZK-SIGNATURE-ALGORITHMS") #ssec("sec-sig-hbs")).],
   [`vcq:MerkleRoot`\ `mldsa44-sha256-merkle-2026`], ..unsupported, [Add a zkVM row that recomputes leaves and root under the original SHA-256 profile with the base key profile and XML Schema timezones. EP would verify ML-DSA-44. Legacy #enc("ENC-4") literal keys can yield different leaves from `eddsa-sha256-merkle-2026` (#esec("sec-enc-vec-keys"), first contrasting date-time).],
   [`vcq:MerkleRoot`\ `schnorr-poseidon2-merkle-pos-2026`], ..unsupported, [Add a zkVM row and recompute every root, including the index, from all quads.],
-  [`vcq:Columns`\ `schnorr-poseidon2-columns-v2`], ..unsupported, [Add a zkVM row. EP would recompute the #cite("ZK-COLUMNAR-CREDENTIALS") message from all quads and verify #sig("SIG-1").],
+  [`vcq:Columns`\ `schnorr-poseidon2-columns-v3`], ..unsupported, [Add a zkVM row. EP would recompute the #cite("ZK-COLUMNAR-CREDENTIALS") message from all quads and verify #sig("SIG-1").],
   [Reserved / `vcq:VcSdJwt`], ..unsupported, [This reserved IRI lacks a conversion. Define the main profile first.],
   [Reserved / `vcq:SdJwtVc`], ..unsupported, [This reserved IRI lacks a conversion. Define the main profile first.],
 )

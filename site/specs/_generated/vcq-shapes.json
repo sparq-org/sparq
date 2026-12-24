@@ -7,7 +7,7 @@
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
-      "sha256": "c25a4abd120efadbf2355f16f1ae5e1998474cbd7df91ad6940cdcc739e6065d"
+      "sha256": "51b30d963ac998ae6e7b9c3a9e035c690d5912a5a0fb7876efad500c642959e3"
     },
     "context": {
       "path": "site/public/ns/vcq/v1.jsonld",

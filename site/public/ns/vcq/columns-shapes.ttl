@@ -14,8 +14,9 @@
 # the holder key (COL-13), the column key classes of validity endpoints and proof instants
 # (COL-5, COL-13), the status sizes that a status check accepts (COL-37) and every cryptographic
 # check.
-# The shapes vcqsh:ColumnsCredentialShape and vcqsh:ColumnsDateShape are those of the column
-# schema LICENCE2 (Table 3), the only schema of schnorr-poseidon2-columns-v2 (COL-2).
+# The shapes vcqsh:ColumnsCredentialShape and vcqsh:ColumnsDateShape apply to all six column schemas
+# of schnorr-poseidon2-columns-v3 (Table 3, COL-2), which share one credential type and one date
+# predicate. The capacities and term limits of each schema (COL-8, COL-40) are left to the algorithms.
 PREFIX vcq:    <https://w3id.org/sparq/vcq#>
 PREFIX vcqsh:  <https://w3id.org/sparq/vcq/shapes#>
 PREFIX cred:   <https://www.w3.org/2018/credentials#>
@@ -40,7 +41,7 @@ vcqsh:ColumnsProofShape a sh:NodeShape ;
     [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue sec:DataIntegrityProof ;
       sh:order 1 ; sh:description "The type."@en ] ,
     [ sh:path sec:cryptosuite ; sh:minCount 1 ; sh:maxCount 1 ;
-      sh:hasValue "schnorr-poseidon2-columns-v2"^^sec:cryptosuiteString ;
+      sh:hasValue "schnorr-poseidon2-columns-v3"^^sec:cryptosuiteString ;
       sh:order 2 ; sh:description "The cryptosuite identifier."@en ] ,
     [ sh:path sec:verificationMethod ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
       sh:order 3 ; sh:description "The issuer's Multikey (COL-7)."@en ] ,
@@ -68,10 +69,10 @@ vcqsh:ColumnsRootShape a sh:NodeShape ;
       sh:nodeKind sh:BlankNodeOrIRI ;
       sh:description "The credential root."@en ] .
 
-# Schema LICENCE2: the root has the schema's type, one issuer IRI, at least one subject, at most
+# All schemas: the root has the schema's type, one issuer IRI, at least one subject, at most
 # one validity endpoint of each kind and at most four status entries.
 vcqsh:ColumnsCredentialShape a sh:NodeShape ;
-  rdfs:label "Credential root under LICENCE2"@en ;
+  rdfs:label "Credential root"@en ;
   rdfs:isDefinedBy spec:sec-col-companion ;
   sh:targetClass cred:VerifiableCredential ;
   sh:property
@@ -109,11 +110,11 @@ vcqsh:ColumnsReservedShape a sh:NodeShape ;
     [ sh:path vcq:verifiedIssuer ; sh:maxCount 0 ;
       sh:description "The reserved predicate does not occur."@en ] .
 
-# Schema LICENCE2: every object of schema:birthDate, whatever its subject, is a timezone-free
+# All schemas: every object of schema:birthDate, whatever its subject, is a timezone-free
 # xsd:date with a four-digit year other than 0000 (family 5 of Table 4). Ill-typed literals, such as
 # 2000-02-30, fail sh:datatype.
 vcqsh:ColumnsDateShape a sh:NodeShape ;
-  rdfs:label "Date-predicate objects under LICENCE2"@en ;
+  rdfs:label "Date-predicate objects"@en ;
   rdfs:isDefinedBy spec:sec-col-date ;
   sh:targetSubjectsOf schema:birthDate ;
   sh:property

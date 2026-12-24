@@ -194,25 +194,26 @@ Equal messages remain observable. The salt, configuration digest and applicable 
 
 = Columnar credentials <sec-sec-columnar>
 
-For Schnorr, Verify Proof recomputes the signed message m from the projection and checks the key (#cite("ZK-COLUMNAR-CREDENTIALS"), COL-17). All premises and inferences are assumed. Each positive Q verdict for Schnorr adds CA5, excluding quantum improvements on the generic bounds in @sec-sec-hash.
+This section covers suite `schnorr-poseidon2-columns-v3`. For Schnorr, Verify Proof recomputes the signed message m from the projection and checks the key (#cite("ZK-COLUMNAR-CREDENTIALS"), COL-17). All premises and inferences are assumed. Each positive Q verdict for Schnorr adds CA5, excluding quantum improvements on the generic bounds in @sec-sec-hash.
 
 #table(
   columns: (1.3fr,0.45fr,0.45fr,2.8fr),
   table.header([Table 8 property, Schnorr suite], [C], [Q], [Conditions]),
   [Authenticity], [`+`], [−], [CA6 applies DLB with issuer nonce and challenge labels `EXACTSN1` and `EXACTSC1`. For COL-41 it uses `EXACTHN1` and `EXACTHC1`. Each distinct scoped key signs the `EXACTHL1` hash of the request digest halves.],
   [Fixed-message binding], [`+`], [`+`], [CR-P2 and CR-SHA256 bind ordered inputs. Seven 32-bit lanes hold codes below 2²⁷. One byte indexes 256 residual positions.],
-  [Identity and scope], [`+`], [`+`], [Reversible codes fall below 2²⁴⁸. Hashed codes occupy multiples of 16 among the next 2²⁴⁴ values. Offsets 1–15 distinguish slots. Zero denotes padding. CA2 assumes collision resistance for the first 30 SHA-256 bytes (ideally 2¹²⁰ C, 2⁸⁰ Q), stronger than CR-SHA256.],
+  [Identity and scope], [`+`], [`+`], [Reversible codes fall below 2²⁴⁸ in disjoint ranges. Numeric codes occupy 2²³⁶ to 2²³⁶+2¹²⁹, above every tagged string and below every IRI. Hashed codes occupy multiples of 16 among the next 2²⁴⁴ values. Offsets 1–15 distinguish slots. Zero denotes padding. CA2 assumes collision resistance for the first 30 SHA-256 bytes (ideally 2¹²⁰ C, 2⁸⁰ Q), stronger than CR-SHA256.],
   [Opening soundness], [`+`], [−], [COL-25 needs KS, authenticity and fixed-message binding. Q loses authenticity. Groth16 also loses KS.],
-  [Graph agreement and duplicate checks], [`+`], [−], [These require opening soundness, CR-SHA256 and honest issuer projection (CA1). Openings skip reprojection, so inconsistent signed pages can support answers despite a genuine graph digest and failed import.],
+  [Additional columns], [`+`], [−], [Comparison keys, directories, name views, reference columns and the subject date (COL-48–53) are issuer assertions under CA1. CR-P2 binds each root. Directory intervals partition 0 to 2²⁴⁹, so one opened leaf shows the complete group of a constant or its absence. CR-SHA256 for 30 bytes binds the term and suffix digests of COL-51 and COL-52.],
+  [Graph agreement and duplicate checks], [`+`], [−], [These require opening soundness, CR-SHA256 and honest issuer projection (CA1).],
   [Date completeness], [`+`], [`+`], [CA7 admits exactly family-5 date codes.],
   [Separation], [`+`], [`+`], [CA3 assumes negligible overlap between complete P inputs across purposes, including both challenges. Distinct labels and CR-P2 separate messages and challenges even across suites sharing a key.],
   [Key validity], [`+`], [`+`], [COL-7 checks Baby Jubjub keys independently of authentication.],
   [Graph hiding given m alone], [`+`], [`+`], [CA4 assumes RF-P2 and 256 secret uniform salt bits in two unreduced halves (Q search 2¹²⁸). Only m is salted. Equality remains visible.],
-  [Graph hiding given unsalted data], [−], [−], [Roots and digests test pages, dates or graphs. Short cells decode directly.],
+  [Graph hiding given unsalted data], [−], [−], [Roots and digests test pages, dates, names or graphs. Short cells and comparison keys decode directly.],
   [Hidden input privacy], [`+`], [`+`], [COL-30 requires method ZK. Stored proofs need perfect or statistical ZK.],
 )
 
-A nonzero date code binds date, predicate and position. Subject substitution preserves the column but changes page zero and graph digests. A separate `cred:credentialSubject` row links the root.
+A nonzero date code binds date, predicate and position, and page zero binds its subject. A nonzero subject date binds the only birth date of the only credential subject. Zero carries no statement about the dates in the credential.
 
 #table(
   columns: (1fr,4fr),
@@ -224,13 +225,13 @@ A nonzero date code binds date, predicate and position. Subject substitution pre
   [Revealed, whole credentials], [Graph, salt, signature and checks expose roots, rows, codes and counts.],
 )
 
-The provisional revealed suites (COL-42–47) use `LINKHDR1` and `LINKMSG1`. The halves of the `LINKKEY1` SHA-256 digest of the framed suite and key replace Baby Jubjub coordinates. Each request needs explicit consent. Even fresh proofs expose stable digests and signatures.
+The provisional revealed suites (COL-42–47) use `LINKHDR1` and `LINKMSG2`. The halves of the `LINKKEY1` SHA-256 digest of the framed suite and key replace Baby Jubjub coordinates. Each request needs explicit consent. Even fresh proofs expose stable digests and signatures.
 
 #table(
   columns: (2.6fr,1fr,1fr),
   table.header([Revealed suite property], [C], [Q]),
-  [`ed25519-columns-link-v2` issuer authenticity], [`+` DLE], [−],
-  [`mldsa44-columns-link-v2` issuer authenticity], [`+` MLD], [`+` MLD],
+  [`ed25519-columns-link-v3` issuer authenticity], [`+` DLE], [−],
+  [`mldsa44-columns-link-v3` issuer authenticity], [`+` MLD], [`+` MLD],
   [Unlinkability of either suite], [−], [−],
 )
 
@@ -238,7 +239,7 @@ Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
 
 = Exact proof method <sec-sec-exact>
 
-#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The prototype at `e0f7e5a8c` establishes none of #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4") for v1.
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis refers to profile `algebra-bn254-v12`.
 
 Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts, including auxiliary powers. The bound also assumes exhaustive honest projections under COL-38 (CA1), binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
 
@@ -259,7 +260,9 @@ Here εKS bounds extraction failure. For the adversary and extractor together, �
 
 Under #mreq("VCQ-MTH-11"), the request determines contexts, types, purpose, method, domain, challenge, request digest, mode, reuse, proof length and verifying key identifier. These fields and the result determine wrapper syntax and length. List bytes, keys, methods and length recur unless uniquely pinned. New commitments and proofs count as fresh only with joint independence and ZK given successful encoding. Otherwise they recur, as do agreed commitments and discretionary entry or mode choices.
 
-Privacy covers openings, selected rows, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
+A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit it only when the query fixes that order through row values, so the positions in R follow from Q and D. Admission depends on the request alone and never on wallet data. A released product or resolved IRI (EXACT-48) binds the set of operands or references that give the public result and identifies no member of that set.
+
+Privacy covers openings, selected rows, directory groups, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
 
 = Circuit proof method <sec-sec-circuit>
 

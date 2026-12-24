@@ -275,7 +275,7 @@ The first five columns of @tab-compat describe the draft. The remaining columns 
   [`lms-poseidon2-merkle-2026`],..unsupported,..unavailable,
   [`mldsa44-sha256-merkle-2026`],..unsupported,..unavailable,
   [`schnorr-poseidon2-merkle-pos-2026`],..unsupported,..unavailable,
-  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v2`],..unsupported,..unavailable,
+  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v3`],..unsupported,..unavailable,
 ),caption:[Compatibility (#mreq("VCQ-MTH-8")). Read paired variants, results and fixtures in order. Dashes mean inapplicable.]) <tab-compat>
 ]
 

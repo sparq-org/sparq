@@ -585,7 +585,7 @@ in #cite("ZKSPARQL-IMPL"). Pending identifies code outside main at the
     [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019") P-384], [No], [—], [—], [—], [No], [None], [4],
     [#bid("vcq:DataIntegrityRdfc")], [#bid("eddsa-rdfc-2022")], [No], [—], [—], [—], [No], [None], [4],
     [#bid("vcq:DataIntegrityJcs")], [#bid("eddsa-jcs-2022")], [No], [—], [—], [—], [No], [None], [5],
-    [#bid("vcq:Columns")], [#bid("schnorr-poseidon2-columns-v2")], [No], [—], [—], [—], [No], [None], [11],
+    [#bid("vcq:Columns")], [#bid("schnorr-poseidon2-columns-v3")], [No], [—], [—], [—], [No], [None], [11],
     [#bid("vcq:DataIntegritySd")], [#bid("ecdsa-sd-2023")], [No], [—], [—], [—], [No], [None], [6],
     [#bid("vcq:DataIntegritySd")], [#bid("bbs-2023")], [No], [—], [—], [—], [No], [None], [6],
     [#bid("vcq:JoseCose")], [`EdDSA`], [No], [—], [—], [—], [No], [None], [7],
