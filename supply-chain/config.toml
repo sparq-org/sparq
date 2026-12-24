@@ -393,6 +393,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.12.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.bls12_381]]
+version = "0.8.0"
+criteria = "safe-to-deploy"
+notes = "BLS12-381 arithmetic of the zkVM guest backend in opt-in, unpublished sparq-zkrdf, and of its tests. The guest patches it to the RISC Zero fork. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.bls12_381_plus]]
 version = "0.8.18"
 criteria = "safe-to-deploy"

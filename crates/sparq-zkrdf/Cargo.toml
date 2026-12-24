@@ -32,11 +32,13 @@ blst = { version = "0.3", features = ["portable"] }
 blstrs = { version = "0.7", default-features = false }
 pairing = "0.23"
 
-# The tests compare both backends.
+# The tests compare both backends. The published ASK verifier needs the features
+# of the second crate.
 [target.'cfg(not(target_os = "zkvm"))'.dev-dependencies]
+bls12_381 = { version = "0.8", default-features = false, features = ["alloc", "pairings"] }
 bls12_381_plus = { version = "0.8.18", default-features = false, features = ["pairings", "expose-fields"] }
 
-# The authenticated RDF guest patches the pairing backend to its accelerated fork.
+# The authenticated RDF guest patches `bls12_381` to its accelerated fork.
 [target.'cfg(target_os = "zkvm")'.dependencies]
-bls12_381_plus = { version = "0.8.18", default-features = false, features = ["pairings", "expose-fields"] }
-bls12_381 = { version = "0.8", default-features = false, features = ["pairings"] }
+bls12_381 = { version = "0.8", default-features = false, features = ["alloc", "pairings"] }
+bls12_381_plus = { version = "0.8.18", default-features = false, features = ["groups"] }

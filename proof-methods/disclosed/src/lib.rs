@@ -9,8 +9,8 @@
 //!
 //! This is not a zero-knowledge method. The verifier learns every disclosed
 //! credential. Issuer signatures and disclosed data can link presentations.
-//! The selective suites use derived proofs. A verifier lists the `disclosed` signature
-//! mode only when it may see that data.
+//! The selective suites use derived proofs. A verifier authorizes
+//! this method only when it may see that data.
 //!
 //! [`auth::evaluate_disclosed`] shares the authenticated graph mapping with
 //! the private V5 guest ([`auth::evaluate`]). Both methods therefore compute the same dataset commitment

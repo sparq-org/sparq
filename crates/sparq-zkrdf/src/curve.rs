@@ -1,26 +1,29 @@
 //! BLS12-381 arithmetic for the signature and range proofs.
 //!
-//! Native builds use the assembly backend `blst`. The zkVM guest compiles the
-//! portable one. Both produce the same bytes, and the tests compare them.
+//! Native builds use the assembly backend `blst`. The zkVM guest uses one whose
+//! field operations are zkVM instructions. Both produce the same bytes, and the
+//! tests compare them.
 //!
 //! Functions named `secret` take scalars that the holder or the issuer keeps
-//! private. Their memory accesses and branches do not depend on a scalar. All
-//! other functions here run in variable time and take public values only.
+//! private. Their memory accesses and branches do not depend on a scalar, and
+//! a test counts their instructions. All other functions run in variable time
+//! and take public values. Only `Key::pairs` also takes the signature of a
+//! holder, and it branches on nothing but exceptional points there.
 use group::{prime::PrimeCurveAffine, Curve, Group, GroupEncoding};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::LazyLock;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
+#[cfg(any(test, target_os = "zkvm"))]
+pub(crate) mod guest;
 #[cfg(not(target_os = "zkvm"))]
 mod native;
-#[cfg(any(test, target_os = "zkvm"))]
-mod portable;
+#[cfg(target_os = "zkvm")]
+use guest as backend;
 #[cfg(not(target_os = "zkvm"))]
 use native as backend;
-#[cfg(target_os = "zkvm")]
-use portable as backend;
 
-pub(crate) use backend::{hash_to_curve, scalar_from_bytes, Key, Scalar};
+pub(crate) use backend::{hash_to_curve, message_generator, scalar_from_bytes, Key, Scalar};
 pub(crate) type Point = backend::Point;
 pub(crate) const ZERO: Scalar = <Scalar as ff::Field>::ZERO;
 #[cfg(test)]
@@ -145,7 +148,7 @@ fn select(row: &[Affine], digit: i64) -> Affine {
     for (i, entry) in row.iter().enumerate() {
         found.conditional_assign(entry, (i as u64 + 1).ct_eq(&index));
     }
-    let negated = -found;
+    let negated = backend::negate(&found);
     Affine::conditional_select(&found, &negated, Choice::from((sign & 1) as u8))
 }
 
@@ -224,28 +227,31 @@ pub(crate) fn sum_secret<'a>(terms: impl Iterator<Item = (&'a Term, &'a Scalar)>
 const CURVE: u64 = 0xd201_0000_0001_0000;
 const SQUARE: u128 = (CURVE as u128).pow(2);
 
-// Signed odd digits below 16 with at least four zeros after each one.
-fn sparse_digits(mut value: u128) -> Vec<(usize, i8)> {
-    let mut digits = Vec::with_capacity(26);
+// Signed odd digits below 16 with at least four zeros after each one, for a
+// value below 2^256.
+fn sparse_digits(words: [u64; 5]) -> Vec<(usize, i8)> {
+    let mut digits = Vec::with_capacity(44);
     let mut position = 0;
-    let mut carry = false;
-    while value != 0 || carry {
-        if (value & 1 == 1) == carry {
-            // An even remainder. A carry past the top stays for the next bit.
+    let mut carry = 0;
+    // A carry past the last bit gives one more digit.
+    while position <= 256 {
+        let (word, shift) = (position / 64, position % 64);
+        let low = u128::from(words[word]);
+        let high = u128::from(words.get(word + 1).copied().unwrap_or(0));
+        let window = ((low | high << 64) >> shift) as i8 & 31;
+        if window & 1 == carry {
             position += 1;
-            value >>= 1;
             continue;
         }
-        let window = (value & 31) as i8 + i8::from(carry);
-        carry = window >= 16;
-        digits.push((position, if carry { window - 32 } else { window }));
-        value >>= 5;
+        let digit = window + carry;
+        carry = i8::from(digit >= 16);
+        digits.push((position, digit - 32 * carry));
         position += 5;
     }
     digits
 }
 
-fn halves(scalar: &Scalar) -> [u128; 2] {
+fn halves(scalar: &Scalar) -> [[u64; 5]; 2] {
     let bytes = scalar_bytes(scalar);
     let [high, low] =
         [&bytes[..16], &bytes[16..]].map(|b| u128::from_be_bytes(b.try_into().expect("half")));
@@ -261,11 +267,11 @@ fn halves(scalar: &Scalar) -> [u128; 2] {
             quotient |= 1;
         }
     }
-    [rest, quotient]
+    [rest, quotient].map(|half| [half as u64, (half >> 64) as u64, 0, 0, 0])
 }
 
-// The odd multiples 1 to 15 of each point, then of its image under
-// multiplication by SQUARE.
+// The odd multiples 1 to 15 of each point. With the endomorphism, those of its
+// image under multiplication by SQUARE follow.
 struct Odd(Vec<Affine>);
 
 impl Odd {
@@ -280,21 +286,34 @@ impl Odd {
             }
         }
         let own = backend::normalize(&multiples);
+        let Some(times_square) = backend::TIMES_SQUARE else {
+            return Self(own);
+        };
         let mut all = Vec::with_capacity(2 * own.len());
         for row in own.chunks_exact(8) {
             all.extend(row);
-            all.extend(row.iter().map(backend::times_square));
+            all.extend(row.iter().map(times_square));
         }
         Self(all)
     }
 
     fn sum(&self, terms: impl Iterator<Item = (usize, Scalar)>) -> Point {
-        let mut schedule = vec![Vec::new(); 130];
-        for (index, scalar) in terms {
-            for (half, value) in halves(&scalar).into_iter().enumerate() {
-                for (position, digit) in sparse_digits(value) {
-                    schedule[position].push((8 * (2 * index + half), digit));
+        let mut schedule = Vec::new();
+        let mut plan = |row: usize, value: [u64; 5]| {
+            for (position, digit) in sparse_digits(value) {
+                if schedule.len() <= position {
+                    schedule.resize(position + 1, Vec::new());
                 }
+                schedule[position].push((8 * row, digit));
+            }
+        };
+        for (index, scalar) in terms {
+            if backend::TIMES_SQUARE.is_some() {
+                let [own, image] = halves(&scalar);
+                plan(2 * index, own);
+                plan(2 * index + 1, image);
+            } else {
+                plan(index, words(&scalar));
             }
         }
         let mut sum = Point::identity();

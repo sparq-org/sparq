@@ -156,7 +156,8 @@ fn generators(api: &'static [u8], count: usize) -> Vec<Arc<Generator>> {
     });
     for i in sequence.known.len() + 1..=count {
         sequence.state = expand(&[&sequence.state, &size(i)]);
-        let point = curve::hash_to_curve(&sequence.state, &dst);
+        let known = curve::message_generator(i - 1).filter(|_| api == API);
+        let point = known.unwrap_or_else(|| curve::hash_to_curve(&sequence.state, &dst));
         sequence.known.push(Arc::new(Generator {
             point,
             bytes: curve::compress(&point),
@@ -235,6 +236,22 @@ impl Parameters {
             return Err(Error::InvalidSignature);
         }
         Ok(b)
+    }
+
+    // Check a signature without other use of its messages.
+    fn accepts(&self, sig: &Signature, messages: &[Scalar]) -> Result<()> {
+        if !cfg!(target_os = "zkvm") {
+            return self.verify(sig, messages).map(|_| ());
+        }
+        // Nobody can time single steps of a zkVM run, and its length depends
+        // on the private input in any case. Use one sum in variable time.
+        let points = self.h.iter().map(|h| h.point).chain([-sig.0]);
+        let scalars = [self.domain].into_iter().chain(messages.iter().copied());
+        let points: Vec<_> = points.collect();
+        let scalars: Vec<_> = scalars.chain([sig.1]).collect();
+        let b = *BASE + curve::sum(&points, &scalars);
+        let valid = self.key.check(&sig.0, &b);
+        valid.then_some(()).ok_or(Error::InvalidSignature)
     }
 
     // Draft ProofChallengeCalculate input, before the presentation header.
@@ -421,9 +438,7 @@ pub fn sign(key: &SecretKey, header: &[u8], messages: &[&[u8]]) -> Result<[u8; 8
 
 /// Check a draft signature over the entire message list.
 pub fn verify(key: PublicKey, header: &[u8], messages: &[&[u8]], sig: &[u8; 80]) -> Result<()> {
-    Parameters::new(API, key, header, messages.len())
-        .verify(&signature(sig)?, &map(messages))
-        .map(|_| ())
+    Parameters::new(API, key, header, messages.len()).accepts(&signature(sig)?, &map(messages))
 }
 
 fn challenge(mut bytes: Vec<u8>, ph: &[u8]) -> Scalar {

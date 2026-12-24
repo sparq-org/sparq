@@ -163,6 +163,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the zkRDF unit, integration and documentation tests
         run: cargo test --locked -p sparq-zkrdf
+      - name: Count the instructions of products with private scalars
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends valgrind
+          test_name=curve::tests::secret_products_take_the_same_instructions_for_every_scalar
+          cargo test --locked -p sparq-zkrdf --lib -- \
+            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-count.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-count.log"
       - name: Exchange zkRDF ASK proofs with the published verifier
         shell: bash
         run: |

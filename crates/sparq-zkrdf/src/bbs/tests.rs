@@ -1,4 +1,5 @@
 use super::*;
+use group::GroupEncoding;
 
 // draft-irtf-cfrg-bbs-signatures-15, sections 8.2 and 8.4.4–8.4.5.
 // Only the test harness can supply deterministic ProofInit randomness.
@@ -72,4 +73,15 @@ fn randomized_proof_and_invalid_encodings() {
     assert!(PublicKey::from_bytes(&identity).is_err());
     assert!(SecretKey::from_bytes(&[0; 32]).is_err());
     assert!(verify(pk, b"", messages, &[0; 80]).is_err());
+}
+
+#[test]
+fn the_guest_table_lists_the_generators_of_the_draft_interface() {
+    use curve::guest::message_generator;
+    const COUNT: usize = 64;
+    for (i, expected) in generators(API, COUNT).iter().enumerate() {
+        let point = message_generator(i).unwrap();
+        assert_eq!(point.to_bytes().as_ref(), expected.bytes);
+    }
+    assert!(message_generator(COUNT).is_none());
 }

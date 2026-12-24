@@ -15,6 +15,11 @@ pub(crate) fn hash_to_curve(message: &[u8], dst: &[u8]) -> Point {
     Point::hash_to_curve(message, dst, &[])
 }
 
+// Hashing is quick here, so there is no table.
+pub(crate) fn message_generator(_: usize) -> Option<Point> {
+    None
+}
+
 pub(crate) fn scalar_from_bytes(bytes: &[u8; 32]) -> Option<Scalar> {
     Scalar::from_bytes_be(bytes).into()
 }
@@ -37,6 +42,12 @@ pub(super) fn normalize(points: &[Point]) -> Vec<Affine> {
     affine.as_slice().iter().map(own).collect()
 }
 
+// The negation of the backend branches on the identity, which would show that
+// a private digit is zero. The identity has two zero coordinates here.
+pub(super) fn negate(point: &Affine) -> Affine {
+    Affine::from_raw_unchecked(point.x(), -point.y(), false)
+}
+
 // A cube root of unity, (-1 + sqrt(-3)) / 2. The backend exports no name for
 // its base field, so take the type from a coordinate.
 fn cube_root<F: Field + From<u64>>(_: F) -> F {
@@ -45,7 +56,9 @@ fn cube_root<F: Field + From<u64>>(_: F) -> F {
 }
 
 // The image of (x, y) is (beta x, -y) for one of the two cube roots of unity.
-pub(super) fn times_square(point: &Affine) -> Affine {
+pub(super) const TIMES_SQUARE: Option<fn(&Affine) -> Affine> = Some(times_square);
+
+fn times_square(point: &Affine) -> Affine {
     // The first coordinate is beta. This pair is never used as a point.
     static BETA: LazyLock<Affine> = LazyLock::new(|| {
         let base = Affine::generator();

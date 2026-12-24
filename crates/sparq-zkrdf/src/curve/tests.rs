@@ -72,7 +72,7 @@ fn sums_agree_for_every_length_and_with_exceptional_points() {
 // The guest verifies proofs that a native holder made.
 #[test]
 fn both_backends_produce_the_same_bytes() {
-    use portable as other;
+    use guest as other;
     for (i, s) in samples().into_iter().enumerate() {
         let bytes = scalar_bytes(&s);
         let t = other::scalar_from_bytes(&bytes).unwrap();
@@ -80,14 +80,9 @@ fn both_backends_produce_the_same_bytes() {
         let message = i.to_be_bytes();
         let p = hash_to_curve(&message, b"a separate tag");
         let q = other::hash_to_curve(&message, b"a separate tag");
-        assert_eq!(compress(&p), q.to_compressed());
-        assert_eq!(compress(&(p * s)), (q * t).to_compressed());
-        let native = backend::normalize(&[p]);
-        let guest = other::normalize(&[q]);
-        assert_eq!(
-            backend::times_square(&native[0]).to_compressed(),
-            other::times_square(&guest[0]).to_compressed()
-        );
+        assert_eq!(&compress(&p), q.to_bytes().as_ref());
+        let affine = other::normalize(&[q * t, q]);
+        assert_eq!(affine[0].to_compressed(), compress(&(p * s)));
         if s != Scalar::ZERO {
             assert_eq!(Key::of(&s).to_bytes(), other::Key::of(&t).to_bytes());
         }
@@ -106,12 +101,16 @@ fn both_backends_produce_the_same_bytes() {
 
 #[test]
 fn both_backends_check_the_same_pairing_equation() {
-    use portable as other;
+    use guest as other;
     let secret = Scalar::random(OsRng);
     let [a, wrong] = [(); 2].map(|_| Point::random(OsRng));
     let b = a * secret;
     let key = Key::of(&secret);
-    let guest = |p: &Point| other::Point::from_compressed(&compress(p)).unwrap();
+    let guest = |p: &Point| {
+        bls12_381::G1Affine::from_compressed(&compress(p))
+            .unwrap()
+            .into()
+    };
     let guest_key = other::Key::from_bytes(&key.to_bytes()).unwrap();
     for (a, b, expected) in [(a, b, true), (a, wrong, false), (a, -b, false)] {
         assert_eq!(key.pairs(&a, &b), expected);
@@ -121,10 +120,10 @@ fn both_backends_check_the_same_pairing_equation() {
 
 #[test]
 fn encodings_outside_the_group_or_field_are_refused_by_both_backends() {
-    use portable as other;
+    use guest as other;
     let point = |bytes: &[u8; 48]| {
         let own = decompress(bytes).is_some();
-        let guest = bool::from(other::Point::from_compressed(bytes).is_some());
+        let guest = bool::from(bls12_381::G1Affine::from_compressed(bytes).is_some());
         assert_eq!(own, guest, "{bytes:02x?}");
         own
     };
@@ -177,4 +176,77 @@ fn json_keeps_the_published_text_form() {
         assert!(serde_json::from_str::<text::Text<Scalar>>(bad).is_err());
         assert!(serde_json::from_str::<text::Text<Point>>(bad).is_err());
     }
+}
+
+// Only the zkVM guest uses the digits of whole scalars.
+#[test]
+fn sparse_digits_add_up_to_the_scalar() {
+    let two = Scalar::from(2u64);
+    for s in samples() {
+        let digits = sparse_digits(words(&s));
+        let sum = digits.iter().map(|&(position, digit)| {
+            let size = Scalar::from(u64::from(digit.unsigned_abs())) * two.pow([position as u64]);
+            if digit < 0 {
+                -size
+            } else {
+                size
+            }
+        });
+        assert_eq!(sum.sum::<Scalar>(), s);
+        assert!(digits.iter().all(|(_, d)| d % 2 != 0 && d.abs() < 16));
+        assert!(digits.windows(2).all(|pair| pair[1].0 >= pair[0].0 + 5));
+    }
+}
+
+// The test below runs this one under callgrind, once for each scalar.
+#[test]
+#[ignore = "a part of the next test"]
+fn secret_products_of_one_scalar() {
+    let bytes = std::env::var("ZKRDF_TEST_SCALAR").expect("a scalar");
+    let scalar = hex::decode(bytes).unwrap().try_into().unwrap();
+    let scalar = scalar_from_bytes(&scalar).unwrap();
+    let fixed = Fixed::new(Point::generator());
+    LazyLock::force(&fixed.secret);
+    let term = Term::new(Point::generator().double());
+    counted_secret_products(&fixed, &term, &scalar);
+}
+
+#[inline(never)]
+fn counted_secret_products(fixed: &Fixed, term: &Term, scalar: &Scalar) {
+    std::hint::black_box(fixed.mul_secret(scalar));
+    std::hint::black_box(sum_secret([(term, scalar), (term, scalar)].into_iter()));
+}
+
+#[test]
+#[ignore = "needs valgrind"]
+fn secret_products_take_the_same_instructions_for_every_scalar() {
+    let count = |scalar: &Scalar| -> u64 {
+        let run = std::process::Command::new("valgrind")
+            .args(["--tool=callgrind", "--callgrind-out-file=/dev/null"])
+            .args([
+                "--collect-atstart=no",
+                "--toggle-collect=*counted_secret_products*",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--test-threads=1"])
+            .arg("curve::tests::secret_products_of_one_scalar")
+            .env("ZKRDF_TEST_SCALAR", hex::encode(scalar_bytes(scalar)))
+            .output()
+            .unwrap();
+        let log = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success(), "{log}");
+        let (_, count) = log.split_once("Collected :").expect("a count");
+        count.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    let small = |n: u64| Scalar::from(n);
+    let all = [
+        Scalar::ZERO,
+        small(28),
+        small(31),
+        -small(5),
+        Scalar::random(OsRng),
+    ];
+    let counts = all.each_ref().map(count);
+    assert!(counts[0] > 100_000, "{counts:?}");
+    assert!(counts.iter().all(|n| *n == counts[0]), "{counts:?}");
 }

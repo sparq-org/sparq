@@ -8,8 +8,9 @@ description: Issue ground RDF credentials and present or verify an open-world SP
 Research grade and externally unaudited.
 
 The [V5 evaluator](../../zk/sparql-evaluator/README.md#issuer-authenticated-rdf-model)
-uses the BBS byte API with accelerated pairings in its guest build. Its
-`bbs-2023` credential layout is distinct from zkRDF's term slots.
+uses the BBS byte API with accelerated curve arithmetic in its guest build. Its
+`bbs-2023` credential layout is distinct from zkRDF's term slots. Native builds
+use `blst` and need a C compiler.
 
 Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
 a disclosed view. The verifier sees the issuer indices, statement positions,
