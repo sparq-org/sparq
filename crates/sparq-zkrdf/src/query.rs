@@ -10,7 +10,7 @@ use spargebra::algebra::GraphPattern as Pattern;
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
-use sparq_engine::{query_prepared_with_budget, PreparedQuery, QueryBudget};
+use sparq_engine::{query_prepared_with_budget_detailed, PreparedQuery, QueryBudget, QueryFailure};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -143,7 +143,7 @@ impl Plan {
             for part in triples.iter().flat_map(|p| [&p.subject, &p.object]) {
                 match part {
                     TermPattern::Variable(_) | TermPattern::NamedNode(_) => {}
-                    TermPattern::Literal(lit) if v1 || lit.direction().is_none() => {}
+                    TermPattern::Literal(lit) if profile.permits(lit) => {}
                     _ => return Err(Error::UnsupportedQuery),
                 }
             }
@@ -175,14 +175,12 @@ impl Plan {
             let mut parts = Vec::new();
             for triple in template {
                 let fact = [triple.subject, triple.predicate.into(), triple.object];
-                if fact.iter().any(|p| {
-                    !matches!(
-                        p,
-                        TermPattern::NamedNode(_)
-                            | TermPattern::Literal(_)
-                            | TermPattern::Variable(_)
-                            | TermPattern::BlankNode(_)
-                    )
+                if fact.iter().any(|part| match part {
+                    TermPattern::Literal(lit) => !profile.permits(lit),
+                    TermPattern::NamedNode(_)
+                    | TermPattern::Variable(_)
+                    | TermPattern::BlankNode(_) => false,
+                    _ => true,
                 }) {
                     return Err(Error::UnsupportedQuery);
                 }
@@ -314,8 +312,12 @@ impl Plan {
             .as_ref()
             .filter(|_| mode == Evaluation::StrictWallet)
             .unwrap_or(&self.prepared);
-        let result =
-            query_prepared_with_budget(&graph, query, &budget).map_err(|_| Error::Evaluation)?;
+        let result = query_prepared_with_budget_detailed(&graph, query, &budget).map_err(
+            |error| match error {
+                QueryFailure::Budget(_) | QueryFailure::Capacity(_) => Error::Capacity,
+                QueryFailure::Evaluation(_) => Error::Evaluation,
+            },
+        )?;
         let mut rows = vec![];
         let mut unsupported = false;
         'solution: for terms in result.rows {
@@ -683,19 +685,27 @@ impl Plan {
         }
     }
 
-    // The solutions over a masked view that an answer has to match.
+    // The solutions over a masked view that an answer has to match. Solutions
+    // of equal rank follow the inline choices and view positions they use.
+    // Neither the engine's order nor a random placeholder can decide a tie.
     pub(crate) fn signed_rows(&self, view: &[View], claims: &Claims) -> Result<Vec<Row>> {
-        let facts = view
-            .iter()
-            .flat_map(|g| g.statements.iter().flatten().cloned())
-            .collect();
+        let mut positions = HashMap::new();
+        let mut facts = Vec::new();
+        for fact in view.iter().flat_map(|g| g.statements.iter().flatten()) {
+            positions.entry(fact).or_insert(facts.len());
+            facts.push(fact.clone());
+        }
+        let order = |row: &Row| {
+            let used: Vec<_> = self
+                .patterns
+                .triples(row)
+                .map(|p| positions.get(&substitute(p, row)).copied())
+                .collect();
+            (self.view_rank(row), self.patterns.choice_order(row), used)
+        };
+        let rows = self.evaluate(facts, claims, Evaluation::SignedView)?;
         Ok(self
-            .by_keys(
-                self.evaluate(facts, claims, Evaluation::SignedView)?,
-                self.witness_keys(),
-                |row| self.view_rank(row),
-                || 0,
-            )
+            .by_keys(rows, self.witness_keys(), order, || 0)
             .take_first())
     }
 

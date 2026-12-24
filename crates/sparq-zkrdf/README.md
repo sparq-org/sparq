@@ -32,7 +32,7 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
   JSON lengths vary. This profile permits a zero result limit.
 - `Profile::AskV3` uses `ask_v3_iri()`, `zkrdf-bbs-sha256-v2` and
   `Profile::AskV3.issue`. It skips unsupported operands, proves one witness,
-  needs a positive result limit and refuses directional query literals. The
+  needs a positive result limit. The
   spec reserves `zkrdf:v2` for listed issuer keys. The PR #7604 header
   fails under v3. Reissue, authorize `Key::BbsAskV3`, replace offers and
   regenerate requests and presentations, including mixed offers.
@@ -42,7 +42,10 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
   Pin `typed_matches_iri()` and `zkrdf-matches-bbs-sha256-typed-v1`.
   This declaration names the hidden signature mode. The others name disclosed.
 
-Both return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
+Only `Profile::Ask` accepts a literal with a base direction. The others refuse
+one at issuance, in the query and in a proof.
+
+Both matches profiles return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
 CONSTRUCT. Only SELECT supports GROUP BY, with bound keys. CONSTRUCT shows
 all named bindings, with unique triples and fresh nodes per solution.
 
@@ -62,7 +65,8 @@ prioritizes complete witnesses. Prefer the wallet answer, then issuer and
 document hash order. Rank by views, bytes, then facts. Exclude priced
 choices from the draw and its weight. Bounded search can bias ties.
 Use up to four views from distinct issuers, two hundred and fifty-six
-statements per view and one hundred thousand working rows.
+statements per view and one hundred thousand working rows. A larger join
+returns `Error::Capacity`.
 
 Conjunctive FILTERs compare variables with constants (`<`, `<=`, `=`, `>=`, `>`)
 on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`. Matches

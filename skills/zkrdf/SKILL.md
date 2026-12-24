@@ -75,11 +75,12 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   `request.profile.declaration().admit(&request.query)?`. This pins
   `ask_v3_iri()`, `urn:sparq:vcq:method:zkrdf:v3` and `zkrdf-bbs-sha256-v2`.
   Require a positive result limit. Both endpoints skip unsupported
-  operands and require a complete witness. Directional literals in the
-  query are refused. For this profile and matches, `encode_presentation`
+  operands and require a complete witness. For this profile and matches, `encode_presentation`
   also gives a containing JSON envelope fixed-width digest byte fields.
 - Supply fresh random challenge bytes. The calling service must check expiry
   and atomically consume the challenge once before relying on an answer.
+- Only `Profile::Ask` accepts a literal with a base direction. The other
+  profiles refuse one at issuance, in the query and in a proof.
 - Use ground N-Triples, canonical signed 64-bit `xsd:integer` or timezone-free
   `xsd:date` in four-digit positive years. ASK needs a basic graph pattern
   without query blank nodes, sequence paths, VALUES or modifiers.
@@ -185,7 +186,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   of `max_result_size` rows. Larger checks return `Error::Capacity`
   even when repeated triples collapse to a small graph.
   The verifier slices its signed view by the same projected cells.
-  Tied keys may use different witnesses at each endpoint.
+  Tied keys may use different witnesses at each endpoint. The verifier takes
+  solutions of equal rank in a fixed order: first the arm or row used at each
+  UNION and VALUES, then the view position of each matched statement.
   At the slice boundary the holder can try other witnesses with the same
   projected cells. Each occurrence can be selected only once.
   A plain engine can choose a different slice. Aggregate functions are refused.
@@ -341,4 +344,5 @@ A failed holder self-check can instead yield `ResultNotProvable`.
 For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
 Original ASK retains the adapter's generic query restrictions and detailed
-errors. For example, `-1` is admissible and `- 1` is refused. Keep details local.
+errors. For example, the adapter admits `-1` and refuses `- 1` and `+ 1`. The
+native API and the other profiles admit all three. Keep details local.

@@ -272,7 +272,7 @@ for original credentials. For one witness issue with
 `sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
 `Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
 and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
-unsupported operands, refuses directional query literals and returns
+unsupported operands, refuses literals with a base direction and returns
 `ResultKind::Contained`. The signing domains are separate.
 Single-witness credentials from PR #7604 used an earlier header and
 cannot verify under ASK v3. Reissue them with `Profile::AskV3.issue`,

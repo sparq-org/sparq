@@ -5,7 +5,7 @@ use crate::{Error, Fact, Profile, Result};
 use bls12_381_plus::Scalar;
 use oxrdf::{
     vocab::{rdf, xsd},
-    BlankNode, Term,
+    BlankNode, Literal, Term,
 };
 use oxttl::NTriplesParser;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,7 @@ fn line([s, p, o]: &Fact) -> String {
 
 fn encode(profile: Profile, t: &Term) -> Result<Scalar> {
     match t {
+        Term::Literal(l) if !profile.permits(l) => Err(Error::UnsupportedRdf),
         Term::Literal(l)
             if !profile.is_matches()
                 && (l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE) =>
@@ -115,6 +116,12 @@ pub fn issue(key: &SecretKey, triples: &str) -> Result<Credential> {
 }
 
 impl Profile {
+    // Published original ASK proofs can contain a literal with a base
+    // direction. No other profile signs, queries or returns one.
+    pub(crate) fn permits(self, literal: &Literal) -> bool {
+        self == Profile::Ask || literal.direction().is_none()
+    }
+
     /// Sign deduplicated ground N-Triples for this profile only. The original
     /// ASK profile uses lexical order. The others order by a keyed digest.
     pub fn issue(self, key: &SecretKey, triples: &str) -> Result<Credential> {

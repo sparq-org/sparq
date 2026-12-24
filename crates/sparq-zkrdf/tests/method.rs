@@ -2036,12 +2036,39 @@ fn ask_rejects_extended_comparison_domains_and_directional_query_literals() {
         prove(&req, &[doc]).unwrap_err(),
         Error::UnsupportedComparison
     );
+    let ask = r#"ASK { ?s <urn:p> "word"@en--ltr }"#;
+    assert_eq!(Profile::Ask.declaration().admit(ask), Ok(()));
     assert_eq!(
-        Profile::AskV3
-            .declaration()
-            .admit(r#"ASK { ?s <urn:p> "word"@en--ltr }"#),
+        Profile::AskV3.declaration().admit(ask),
         Err(Error::UnsupportedQuery)
     );
+}
+
+#[test]
+fn a_literal_with_a_base_direction_needs_the_original_ask() {
+    let key = SecretKey::generate();
+    let text = document(0, r#"<urn:a> <urn:p> "word"@en--ltr ."#);
+    assert!(Profile::Ask.issue(&key, &text).is_ok());
+    for profile in [Profile::AskV3, Profile::Matches, Profile::TypedMatches] {
+        let refused = profile.issue(&key, &text).err();
+        assert_eq!(refused, Some(Error::UnsupportedRdf));
+    }
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        for query in [
+            "SELECT ?s { ?s <urn:p> WORD }",
+            "SELECT ?s ?o { ?s <urn:p> ?o VALUES ?o { WORD } }",
+            "SELECT ?s ?x { ?s <urn:p> ?o BIND(WORD AS ?x) }",
+            "CONSTRUCT { ?s <urn:q> WORD } WHERE { ?s <urn:p> ?o }",
+        ] {
+            let admit = |word| {
+                let query = query.replace("WORD", word);
+                profile.declaration().admit(&query)
+            };
+            assert_eq!(admit(r#""word"@en"#), Ok(()), "{query}");
+            let refused = admit(r#""word"@en--ltr"#);
+            assert_eq!(refused, Err(Error::UnsupportedQuery), "{query}");
+        }
+    }
 }
 
 #[test]

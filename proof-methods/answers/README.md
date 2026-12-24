@@ -296,7 +296,7 @@ for original credentials. For one witness issue with
 `sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
 `Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
 and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
-unsupported operands, refuses directional query literals and returns
+unsupported operands, refuses literals with a base direction and returns
 `ResultKind::Contained`. The signing domains are separate.
 Single-witness credentials from PR #7604 used an earlier header and
 cannot verify under ASK v3. Reissue them with `Profile::AskV3.issue`,
@@ -364,8 +364,10 @@ Original ASK retains detailed errors and the generic query restrictions.
 Original ASK, VM, circuit and disclosure verifiers reject a CONSTRUCT
 result or `authenticatedMatches` kind as `Rejection::Malformed` before
 validating the digest.
-SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER,
-`-1` is admissible while `- 1` and `+ 7` give `Rejection::UnsupportedQuery`.
+SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER
+of an original ASK request, this adapter admits `-1`, while `- 1` and `+ 7` give
+`Rejection::UnsupportedQuery`. The native API and the other zkRDF methods
+admit all three.
 Keep refusal details local. Verify the received envelope against the
 original request. Native `Presentation::decode` also needs that request
 to recover the correct encoding from cached JSON.

@@ -115,13 +115,10 @@ impl Patterns {
                                 .or_insert_with(|| self.fresh());
                             *part = TermPattern::Variable(var.clone());
                         }
-                        if !matches!(
-                            part,
-                            TermPattern::Variable(_)
-                                | TermPattern::NamedNode(_)
-                                | TermPattern::Literal(_)
-                        ) {
-                            return Err(Error::UnsupportedQuery);
+                        match part {
+                            TermPattern::Variable(_) | TermPattern::NamedNode(_) => {}
+                            TermPattern::Literal(l) if self.profile.permits(l) => {}
+                            _ => return Err(Error::UnsupportedQuery),
                         }
                     }
                     self.scopes[scope].patterns.push([
@@ -199,7 +196,7 @@ impl Patterns {
                 let inner = Box::new(self.lower(*inner, scope)?);
                 let value = match &expression {
                     Expr::NamedNode(n) => Term::NamedNode(n.clone()),
-                    Expr::Literal(l) => Term::Literal(l.clone()),
+                    Expr::Literal(l) if self.profile.permits(l) => Term::Literal(l.clone()),
                     _ => return Err(Error::UnsupportedQuery),
                 };
                 self.scopes[scope].required.push((variable.clone(), value));
@@ -220,8 +217,10 @@ impl Patterns {
                     for (var, value) in variables.iter().zip(&*cells) {
                         if let Some(value) = value {
                             let t = Term::from(value.clone());
-                            if !matches!(t, Term::NamedNode(_) | Term::Literal(_)) {
-                                return Err(Error::UnsupportedQuery);
+                            match &t {
+                                Term::NamedNode(_) => {}
+                                Term::Literal(l) if self.profile.permits(l) => {}
+                                _ => return Err(Error::UnsupportedQuery),
                             }
                             provided.push((var.clone(), t));
                         }
@@ -256,6 +255,22 @@ impl Patterns {
 
     pub fn triples<'a>(&'a self, row: &'a Row) -> impl Iterator<Item = &'a [TermPattern; 3]> {
         self.active(row).flat_map(|(_, s)| &s.patterns)
+    }
+
+    // The UNION arm or VALUES row used at each choice in query order. The
+    // left arm precedes the right, and an unused choice precedes both.
+    pub fn choice_order(&self, row: &Row) -> Vec<Option<i64>> {
+        self.choices
+            .iter()
+            .map(|v| match row.get(v) {
+                Some(Term::Literal(l)) => Some(match l.value() {
+                    "true" => 0,
+                    "false" => 1,
+                    index => index.parse().expect("generated VALUES row marker"),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     // An absent marker distinguishes a left-only solution even when a

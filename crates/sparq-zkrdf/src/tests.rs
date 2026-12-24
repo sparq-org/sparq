@@ -1,6 +1,6 @@
 use super::*;
 use bbs::SecretKey;
-use oxrdf::NamedNode;
+use oxrdf::{Literal, NamedNode};
 use range::{Bounds, Kind};
 
 thread_local! {
@@ -2995,5 +2995,114 @@ fn exhaustive_masks_keep_a_supplier_unique_to_a_competing_arm() {
                 }
             }
         }
+    }
+}
+
+// The first of several solutions of equal rank, as the statement it uses.
+fn first_solution(query: &str, statements: &[[&str; 3]]) -> Fact {
+    let term = |text: &&str| match text.strip_prefix("_:") {
+        Some(label) => BlankNode::new(label).unwrap().into(),
+        None => iri_term(text),
+    };
+    let statements: Vec<_> = statements
+        .iter()
+        .map(|fact| Some(std::array::from_fn(|i| term(&fact[i]))))
+        .collect();
+    let view = [View {
+        issuer: 0,
+        statements,
+    }];
+    let plan = Plan::parse(query, Profile::Matches).unwrap();
+    let rows = plan.signed_rows(&view, &Claims::new()).unwrap();
+    assert_eq!(rows.len(), 1);
+    plan.origins(&rows).into_iter().next().unwrap()
+}
+
+#[test]
+fn solutions_of_equal_rank_follow_the_query_and_the_view_positions() {
+    let query = "SELECT ?o { ?s <urn:p> ?o } LIMIT 1";
+    let labels = ["_:b", "_:c", "_:a", "_:e", "_:d"];
+    for turn in 0..labels.len() {
+        let mut order = labels;
+        order.rotate_left(turn);
+        let view = order.map(|label| [label, "urn:p", "urn:o"]);
+        let first = first_solution(query, &view);
+        assert_eq!(first[0].to_string(), order[0]);
+    }
+    // An unrelated statement that names the terms in the other order first
+    // changes how the engine enumerates them, but not which one is used.
+    for [a, b] in [["_:a", "_:b"], ["_:b", "_:a"]] {
+        let [first, second] = [[b, "urn:p", "urn:o"], [a, "urn:p", "urn:o"]];
+        let view = [[a, "urn:r", b], first, second];
+        assert_eq!(first_solution(query, &view)[0].to_string(), b);
+    }
+    // The left arm comes first even if its statement comes later.
+    let union = "SELECT ?o { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } } LIMIT 1";
+    let [p, q] = [["_:a", "urn:p", "urn:o"], ["_:b", "urn:q", "urn:o"]];
+    for view in [[p, q], [q, p]] {
+        assert_eq!(first_solution(union, &view)[1], iri_term("urn:p"));
+    }
+    // An inline row keeps its written position, also past the tenth.
+    let rows: String = (0..12).map(|i| format!(" <urn:{}>", 90 - i)).collect();
+    let values = format!("SELECT ?o {{ ?s <urn:p> ?o VALUES ?s {{{rows} }} }} LIMIT 1");
+    let subjects: Vec<_> = (79..=90).map(|i| format!("urn:{i}")).collect();
+    let view: Vec<_> = subjects.iter().map(|s| [s, "urn:p", "urn:o"]).collect();
+    assert_eq!(first_solution(&values, &view)[0], iri_term("urn:90"));
+}
+
+#[test]
+fn an_oversized_join_is_a_capacity_refusal() {
+    let side = |predicate: &str| -> Vec<Fact> {
+        (0..320)
+            .map(|i| {
+                [
+                    iri_term(&format!("urn:{i}")),
+                    iri_term(predicate),
+                    iri_term("urn:o"),
+                ]
+            })
+            .collect()
+    };
+    let facts = [side("urn:p"), side("urn:q")].concat();
+    let plan = Plan::parse(
+        "SELECT ?s ?t { ?s <urn:p> ?o . ?t <urn:q> ?u }",
+        Profile::Matches,
+    )
+    .unwrap();
+    for policy in [Selection::Strict, Selection::Available] {
+        let rows = plan.wallet_rows(facts.clone(), policy);
+        assert_eq!(rows.unwrap_err(), Error::Capacity);
+    }
+}
+
+#[test]
+fn only_the_original_ask_can_prove_a_directional_literal() {
+    let key = SecretKey::generate();
+    let word = Literal::new_directional_language_tagged_literal_unchecked(
+        "word",
+        "en",
+        oxrdf::BaseDirection::Ltr,
+    );
+    for profile in [
+        Profile::Ask,
+        Profile::AskV3,
+        Profile::Matches,
+        Profile::TypedMatches,
+    ] {
+        let view = View {
+            issuer: 0,
+            statements: vec![Some([
+                iri_term("urn:s"),
+                iri_term("urn:p"),
+                word.clone().into(),
+            ])],
+        };
+        let layout = view.layout(profile, key.public_key()).map(|_| ());
+        let expected = if profile == Profile::Ask {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedRdf)
+        };
+        assert_eq!(layout, expected);
     }
 }
