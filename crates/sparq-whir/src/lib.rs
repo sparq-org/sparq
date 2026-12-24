@@ -1,0 +1,514 @@
+// Derived from ProveKit 1.2.1 (MIT), https://github.com/worldfnd/provekit, in part:
+// the WHIR scheme sizing (`provekit-r1cs-compiler/src/whir_r1cs.rs`) and
+// `register_ntt` (`provekit-common/src/lib.rs`). See LICENSE-PROVEKIT.
+
+//! Transparent, post-quantum, zero-knowledge proofs for R1CS over BN254 `Fr`.
+//!
+//! A Spartan-style zero-knowledge sumcheck reduces `Az ∘ Bz = Cz` to three linear
+//! openings of the committed assignment, which a hiding WHIR multilinear commitment
+//! (Johnson-bound decoding regime, 128-bit target, `Mode::ZeroKnowledge`) proves
+//! together with a binding of the public inputs and the sumcheck blinding
+//! polynomial. No trusted setup; security rests on hashing only.
+//!
+//! This is a vendored, trimmed copy of the R1CS layer of ProveKit 1.2.1 (MIT,
+//! <https://github.com/worldfnd/provekit>) on top of the crates.io `provekit-whir`
+//! crate, without any Noir/ACIR machinery and with a single witness commitment.
+//!
+//! **Zero knowledge for arbitrary R1CS.** The sumcheck reveals `Az(α)`, `Bz(α)`,
+//! `Cz(α)`. ProveKit's Noir compiler appends three random "opening mask" witnesses
+//! and gates so these values are uniformly random; [`Circuit::from_rows`] appends
+//! the same gates to every circuit and [`Key::prove`] fills the mask columns with
+//! fresh randomness. Callers see only their own rows and columns.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use sparq_whir::{Circuit, Fr, Key, Params};
+//!
+//! // x · x = y, with y public: columns [1, y, x].
+//! let one = Fr::from(1u64);
+//! let a = vec![vec![(one, 2)]];
+//! let b = vec![vec![(one, 2)]];
+//! let c = vec![vec![(one, 1)]];
+//! let circuit = Arc::new(Circuit::from_rows(&a, &b, &c, 3, 1)?);
+//! let key = Key::new(circuit, Params::default())?;
+//! let z = [one, Fr::from(9u64), Fr::from(3u64)];
+//! let proof = key.prove(&z, b"context")?;
+//! key.verify(&[Fr::from(9u64)], b"context", &proof)?;
+//! # Ok::<(), sparq_whir::Error>(())
+//! ```
+#![forbid(unsafe_code)]
+
+mod covector;
+mod prover;
+mod r1cs;
+mod size;
+mod sumcheck;
+mod verifier;
+
+use std::{
+    fmt,
+    sync::{Arc, Once},
+    time::{Duration, Instant},
+};
+
+pub use ark_bn254::Fr;
+use ark_ff::One;
+use sha2::{Digest, Sha256};
+use whir::{
+    algebra::embedding::Identity,
+    transcript::{DomainSeparator, Proof},
+    DecodingRegime, KneeWeight, Mode, RateSchedule,
+};
+
+pub use crate::r1cs::Circuit;
+use crate::{
+    r1cs::{fr_bytes, MergedTranspose},
+    sumcheck::log2_ceil,
+};
+
+type WhirConfig = whir::ProtocolConfig<Identity<Fr>>;
+
+/// SHA-256 duplex sponge for Fiat–Shamir (the instantiation ProveKit uses).
+type TranscriptSponge = spongefish::instantiations::Hash<sha2::Sha256>;
+
+/// Version label bound into every key digest and transcript.
+const VERSION_LABEL: &str = concat!(
+    "sparq-whir/",
+    env!("CARGO_PKG_VERSION"),
+    "/provekit-r1cs-1.2.1/provekit-whir-0.3.0"
+);
+
+/// Smallest WHIR witness size (log2), as in ProveKit's scheme builder.
+const MIN_WHIR_NUM_VARIABLES: usize = 14;
+/// Largest WHIR witness size (log2) attempted.
+const MAX_WHIR_NUM_VARIABLES: usize = 28;
+
+/// Merkle-tree hash used inside WHIR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hash {
+    Sha2,
+    Blake3,
+}
+
+impl Hash {
+    fn engine(self) -> whir::engines::EngineId {
+        match self {
+            Self::Sha2 => whir::hash::SHA2,
+            Self::Blake3 => whir::hash::BLAKE3,
+        }
+    }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Sha2 => 1,
+            Self::Blake3 => 2,
+        }
+    }
+}
+
+/// WHIR layout parameters. Zero knowledge, the Johnson decoding regime and the
+/// 128-bit security target are fixed; these only trade prover time, verifier
+/// time and proof size against each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Params {
+    /// Starting log2 inverse code rate.
+    pub rate: u32,
+    /// Log2 folding factors for the first round and for all later rounds.
+    pub folds: [usize; 2],
+    /// Adaptive rate-schedule knee: 0 favours proof size, 1 favours encoding work.
+    pub knee: f64,
+    /// Merkle hash.
+    pub hash: Hash,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            rate: 3,
+            folds: [3, 3],
+            knee: 0.5,
+            hash: Hash::Blake3,
+        }
+    }
+}
+
+impl Params {
+    fn whir_params(&self, size: usize) -> whir::Params {
+        whir::Params {
+            mode: Mode::ZeroKnowledge,
+            regime: DecodingRegime::Johnson,
+            bits: 128,
+            pow: 0,
+            hash: self.hash.engine(),
+            size,
+            rate: self.rate,
+            folds: self.folds,
+            schedule: RateSchedule::Adaptive(KneeWeight::from(self.knee)),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&self.rate.to_le_bytes());
+        for f in self.folds {
+            out.extend_from_slice(&(f as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&self.knee.to_bits().to_le_bytes());
+        out.push(self.hash.tag());
+        out
+    }
+}
+
+/// Errors. Verification failures never panic, whatever the proof bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The rows or sizes passed to [`Circuit::from_rows`] are inconsistent.
+    MalformedCircuit(&'static str),
+    /// A term references a column `>= num_variables`.
+    ColumnOutOfRange { column: usize, num_variables: usize },
+    /// The circuit exceeds what the encoding or WHIR supports.
+    TooLarge,
+    /// The parameters do not derive a WHIR configuration.
+    InvalidParams(String),
+    /// `z` has the wrong length.
+    WitnessLength { expected: usize, got: usize },
+    /// `z[0]` is not `1`.
+    ConstantNotOne,
+    /// `z` does not satisfy the circuit.
+    Unsatisfied,
+    /// The number of public inputs does not match the circuit.
+    PublicInputCount { expected: usize, got: usize },
+    /// The proof is not exactly [`Key::proof_bytes`] long.
+    ProofLength { len: usize, expected: usize },
+    /// The proof framing is malformed (bad length prefixes or non-zero padding).
+    MalformedProof,
+    /// The proof does not verify.
+    Rejected,
+    /// An internal invariant failed; never expected.
+    Internal(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedCircuit(why) => write!(f, "malformed circuit: {why}"),
+            Self::ColumnOutOfRange {
+                column,
+                num_variables,
+            } => write!(
+                f,
+                "column {column} out of range for {num_variables} variables"
+            ),
+            Self::TooLarge => f.write_str("circuit too large"),
+            Self::InvalidParams(why) => write!(f, "invalid parameters: {why}"),
+            Self::WitnessLength { expected, got } => {
+                write!(f, "assignment has {got} entries, expected {expected}")
+            }
+            Self::ConstantNotOne => f.write_str("z[0] must be 1"),
+            Self::Unsatisfied => f.write_str("assignment does not satisfy the circuit"),
+            Self::PublicInputCount { expected, got } => {
+                write!(f, "{got} public inputs, expected {expected}")
+            }
+            Self::ProofLength { len, expected } => {
+                write!(f, "proof of {len} bytes, expected exactly {expected}")
+            }
+            Self::MalformedProof => f.write_str("malformed proof encoding"),
+            Self::Rejected => f.write_str("proof rejected"),
+            Self::Internal(why) => write!(f, "internal error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Register the BN254 `Fr` NTT in WHIR's global registry (idempotent).
+fn register_ntt() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let ntt: Arc<dyn whir::algebra::ntt::ReedSolomon<Fr>> =
+            Arc::new(whir::algebra::ntt::NttEngine::<Fr>::new_from_fftfield());
+        whir::algebra::ntt::NTT.insert(ntt);
+    });
+}
+
+/// Everything prover and verifier need for one circuit, precomputed once.
+pub struct Key {
+    circuit: Arc<Circuit>,
+    params: Params,
+    /// log2 of the WHIR witness size.
+    m: usize,
+    /// Number of sumcheck rounds (log2 of the padded constraint count).
+    m_0: usize,
+    whir: WhirConfig,
+    /// `Aᵀ`, `Bᵀ`, `Cᵀ` over the internal (masked) matrices, merged.
+    transposed: MergedTranspose,
+    digest: [u8; 32],
+    /// Protocol identifier (binds the label, key digest and WHIR config).
+    domain_separator: DomainSeparator<'static, ()>,
+    /// Exact NARG length of every proof.
+    narg_len: usize,
+    /// Upper bound on the hint length.
+    hints_max: usize,
+}
+
+#[allow(dead_code)]
+fn assert_send_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<Key>();
+}
+
+/// Per-phase verifier timings (see [`Key::verify_profiled`]).
+#[doc(hidden)]
+pub struct Timer {
+    last: Instant,
+    laps: Vec<(&'static str, Duration)>,
+}
+
+impl Timer {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            laps: Vec::new(),
+        }
+    }
+
+    fn lap(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.laps.push((name, now - self.last));
+        self.last = now;
+    }
+}
+
+impl Key {
+    /// Derive the WHIR configuration and precompute the transposed matrices and
+    /// the key digest.
+    pub fn new(circuit: Arc<Circuit>, params: Params) -> Result<Self, Error> {
+        register_ntt();
+        let w1_size = circuit.internal_variables();
+        let m_0 = log2_ceil(circuit.internal_constraints()).max(1);
+        let mut m = log2_ceil(w1_size).max(MIN_WHIR_NUM_VARIABLES);
+        // Room for the blinding polynomial's 4·m_0 coefficients after the witness.
+        if (1usize << m) - w1_size < 4 * m_0 {
+            m += 1;
+        }
+        if m > MAX_WHIR_NUM_VARIABLES {
+            return Err(Error::TooLarge);
+        }
+        let mut derived = Err(Error::TooLarge);
+        for size_log in m..=MAX_WHIR_NUM_VARIABLES.min(m + 3) {
+            match WhirConfig::derive(params.whir_params(1 << size_log)) {
+                Ok(config) => {
+                    derived = Ok((size_log, config));
+                    break;
+                }
+                Err(e) => derived = Err(Error::InvalidParams(e.to_string())),
+            }
+        }
+        let (m, whir) = derived?;
+        let sizes = size::proof_size(&whir)?;
+
+        let transposed = MergedTranspose::new(&circuit);
+
+        let mut h = Sha256::new();
+        h.update(b"sparq-whir/key\0");
+        h.update(VERSION_LABEL.as_bytes());
+        h.update(circuit.hash);
+        h.update(params.encode());
+        h.update((m as u64).to_le_bytes());
+        h.update((m_0 as u64).to_le_bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        let domain_separator = DomainSeparator::protocol(&(VERSION_LABEL, digest, &whir));
+
+        // R1CS part of the NARG: Σg, four coefficients per sumcheck round and the
+        // three claims Az(α), Bz(α), Cz(α); of the hints: G(α).
+        let narg_len = 32 * (1 + 4 * m_0 + 3) + sizes.whir_narg;
+        let hints_max = 32 + sizes.whir_hints_max;
+        Ok(Self {
+            circuit,
+            params,
+            m,
+            m_0,
+            whir,
+            transposed,
+            digest,
+            domain_separator,
+            narg_len,
+            hints_max,
+        })
+    }
+
+    /// SHA-256 binding the circuit matrices, the params and the crate version label.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// The fixed encoded length of every proof for this key.
+    ///
+    /// Proofs are `[u32 BE narg_len][narg][u32 BE hints_len][hints]` followed by zero
+    /// padding up to this length. The NARG length is exact for the WHIR configuration;
+    /// the hint part is padded to a worst-case bound derived from the configuration
+    /// (every Merkle opening assumed to share no siblings beyond saturated layers), so
+    /// the length never depends on the witness or the sampled queries.
+    pub fn proof_bytes(&self) -> usize {
+        8 + self.narg_len + self.hints_max
+    }
+
+    /// Alias of [`Key::proof_bytes`]: every proof has exactly this length.
+    pub fn max_proof_bytes(&self) -> usize {
+        self.proof_bytes()
+    }
+
+    /// The circuit this key proves.
+    pub fn circuit(&self) -> &Arc<Circuit> {
+        &self.circuit
+    }
+
+    /// The parameters this key was derived with.
+    pub fn params(&self) -> Params {
+        self.params
+    }
+
+    /// Prove that `z` (the full assignment, `z[0] = 1`, public inputs at
+    /// `1..=num_public`) satisfies the circuit, binding `context` into the transcript.
+    pub fn prove(&self, z: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
+        let circuit = &*self.circuit;
+        if z.len() != circuit.num_variables {
+            return Err(Error::WitnessLength {
+                expected: circuit.num_variables,
+                got: z.len(),
+            });
+        }
+        if z[0] != Fr::one() {
+            return Err(Error::ConstantNotOne);
+        }
+        if !circuit.is_satisfied(z) {
+            return Err(Error::Unsatisfied);
+        }
+        let instance = self.instance(&z[1..=circuit.num_public], context);
+        let (narg, hints) = prover::prove(self, z, &instance)?;
+        if narg.len() != self.narg_len || hints.len() > self.hints_max {
+            return Err(Error::Internal("proof length outside the derived bound"));
+        }
+        let mut out = Vec::with_capacity(self.proof_bytes());
+        out.extend_from_slice(&(narg.len() as u32).to_be_bytes());
+        out.extend_from_slice(&narg);
+        out.extend_from_slice(&(hints.len() as u32).to_be_bytes());
+        out.extend_from_slice(&hints);
+        out.resize(self.proof_bytes(), 0);
+        Ok(out)
+    }
+
+    /// Verify `proof` for the public inputs `public` (`z[1..=num_public]`) under `context`.
+    pub fn verify(&self, public: &[Fr], context: &[u8], proof: &[u8]) -> Result<(), Error> {
+        self.verify_inner(public, context, proof, &mut Timer::new())
+    }
+
+    /// [`Key::verify`] with per-phase timings (for benchmarking).
+    #[doc(hidden)]
+    pub fn verify_profiled(
+        &self,
+        public: &[Fr],
+        context: &[u8],
+        proof: &[u8],
+    ) -> Result<Vec<(&'static str, Duration)>, Error> {
+        let mut timer = Timer::new();
+        self.verify_inner(public, context, proof, &mut timer)?;
+        Ok(timer.laps)
+    }
+
+    fn verify_inner(
+        &self,
+        public: &[Fr],
+        context: &[u8],
+        proof: &[u8],
+        timer: &mut Timer,
+    ) -> Result<(), Error> {
+        let expected = self.proof_bytes();
+        if proof.len() != expected {
+            return Err(Error::ProofLength {
+                len: proof.len(),
+                expected,
+            });
+        }
+        if public.len() != self.circuit.num_public {
+            return Err(Error::PublicInputCount {
+                expected: self.circuit.num_public,
+                got: public.len(),
+            });
+        }
+        let proof = self.decode(proof)?;
+        let instance = self.instance(public, context);
+        timer.lap("decode");
+        verifier::verify(self, public, &instance, &proof, timer)
+    }
+
+    /// Split the canonical `[u32 BE len][narg][u32 BE len][hints][zero padding]` framing.
+    fn decode(&self, bytes: &[u8]) -> Result<Proof, Error> {
+        fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
+            if bytes.len() < n {
+                return Err(Error::MalformedProof);
+            }
+            let (head, tail) = bytes.split_at(n);
+            *bytes = tail;
+            Ok(head)
+        }
+        fn take_len(bytes: &mut &[u8]) -> Result<usize, Error> {
+            let raw: [u8; 4] = take(bytes, 4)?
+                .try_into()
+                .map_err(|_| Error::MalformedProof)?;
+            usize::try_from(u32::from_be_bytes(raw)).map_err(|_| Error::MalformedProof)
+        }
+        let mut rest = bytes;
+        let narg_len = take_len(&mut rest)?;
+        if narg_len != self.narg_len {
+            return Err(Error::MalformedProof);
+        }
+        let narg = take(&mut rest, narg_len)?;
+        let hints_len = take_len(&mut rest)?;
+        if hints_len > self.hints_max {
+            return Err(Error::MalformedProof);
+        }
+        let hints = take(&mut rest, hints_len)?;
+        if rest.iter().any(|&b| b != 0) {
+            return Err(Error::MalformedProof);
+        }
+        Ok(Proof {
+            narg_string: narg.to_vec(),
+            hints: hints.to_vec(),
+        })
+    }
+
+    /// Transcript instance: key digest, context and public inputs.
+    fn instance(&self, public: &[Fr], context: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"sparq-whir/instance\0");
+        h.update(self.digest);
+        h.update((context.len() as u64).to_le_bytes());
+        h.update(context);
+        h.update((public.len() as u64).to_le_bytes());
+        for p in public {
+            h.update(fr_bytes(p));
+        }
+        h.finalize().into()
+    }
+
+    /// `eq(α, ·)ᵀ (A + βB + β²C)`: the batched R1CS row at the sumcheck point.
+    fn batched_row(&self, alpha: &[Fr], beta: Fr) -> Vec<Fr> {
+        let circuit = &*self.circuit;
+        let eq = sumcheck::eq_evaluations(alpha, circuit.internal_constraints());
+        self.transposed.batched_row(&circuit.coeffs, &eq, beta)
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Key")
+            .field("params", &self.params)
+            .field("constraints", &self.circuit.constraints())
+            .field("variables", &self.circuit.variables())
+            .field("whir_size_log2", &self.m)
+            .field("sumcheck_rounds", &self.m_0)
+            .field("proof_bytes", &self.proof_bytes())
+            .finish_non_exhaustive()
+    }
+}

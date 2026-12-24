@@ -484,7 +484,8 @@ impl Table {
                 && !matches!(&q.object, Term::Literal(l)
                     if l.datatype().as_str() == "https://w3id.org/security#multibase"
                     && q.predicate.as_str() == "https://w3id.org/security#publicKeyMultibase"
-                    && super::parse_multikey(l.value()).is_ok())
+                    && (super::parse_multikey(l.value()).is_ok()
+                        || super::registry::parse_holder(l.value()).is_ok()))
             {
                 return Err(INVALID);
             }

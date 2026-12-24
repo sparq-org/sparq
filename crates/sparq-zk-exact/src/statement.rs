@@ -72,6 +72,8 @@ pub struct Statement {
     pub snapshots: [Option<Fr>; MAX_KEYS],
     pub answer: bool,
     pub commitment: Point,
+    /// Hash commitment of the post-quantum method. Unused otherwise.
+    pub pq_commitment: Fr,
 }
 impl Statement {
     pub fn blank(shape: Shape) -> Self {
@@ -95,6 +97,7 @@ impl Statement {
             snapshots: Default::default(),
             answer: false,
             commitment: Default::default(),
+            pq_commitment: Default::default(),
         }
     }
     pub fn new(
@@ -173,6 +176,7 @@ impl Statement {
             let [x, y] = match &k.key {
                 crate::IssuerKey::Hidden(pk) => [pk.0.x, pk.0.y],
                 crate::IssuerKey::Linkable(pk) => pk.words(),
+                crate::IssuerKey::Registry { key, root } => [key.word(), root.root],
             };
             let class = req
                 .issuers
@@ -218,6 +222,7 @@ impl Statement {
             }),
             answer,
             commitment,
+            pq_commitment: Default::default(),
         }
     }
     /// Fold one digest per policy row. The verifier derives these from the
@@ -267,6 +272,10 @@ impl Statement {
         }
         words.extend(&self.revealed);
         words.extend(&self.release.words);
+        if self.shape.pq {
+            words.extend([Fr::from(self.answer), self.pq_commitment]);
+            return hash(&words);
+        }
         words.extend([
             Fr::from(self.answer),
             self.commitment.y,

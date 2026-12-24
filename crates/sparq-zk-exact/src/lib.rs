@@ -4,6 +4,7 @@
 mod admission;
 mod artifacts;
 mod plan;
+pub mod pq;
 mod prover;
 mod r1cs;
 mod relation;

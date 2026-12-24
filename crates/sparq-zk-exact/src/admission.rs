@@ -20,6 +20,11 @@ pub const VERIFIED: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 pub enum IssuerKey {
     Hidden(PublicKey),
     Linkable(columns::link::Key),
+    /// Post-quantum hidden issuer: an ML-DSA-44 key and one root it signed.
+    Registry {
+        key: columns::registry::Key,
+        root: columns::registry::Root,
+    },
 }
 
 impl From<PublicKey> for IssuerKey {
@@ -118,7 +123,15 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
             || !match &k.key {
                 IssuerKey::Hidden(pk) => pk.is_prime_order(),
                 IssuerKey::Linkable(pk) => keys.len() == 1 && pk.valid(),
+                IssuerKey::Registry { key, root } => {
+                    root.method == k.method
+                        && root.schema == k.schema
+                        && key.valid()
+                        && key.verify_root(root)
+                }
             }
+            || matches!(k.key, IssuerKey::Registry { .. })
+                != matches!(keys[0].key, IssuerKey::Registry { .. })
             || keys[..i].iter().any(|x| x.method == k.method)
         {
             return Err(Error::Issuer);
@@ -181,17 +194,23 @@ pub(crate) struct Shape {
     pub linkable: bool,
     pub holder: bool,
     pub status: bool,
+    /// Registry issuers and the transparent hash-based proof system.
+    pub pq: bool,
 }
 impl Shape {
     pub fn message_domain(&self) -> u64 {
-        if self.linkable {
+        if self.pq {
+            columns::registry::MESSAGE
+        } else if self.linkable {
             columns::link::MESSAGE
         } else {
             columns::MESSAGE
         }
     }
     pub fn statement_domain(&self) -> u64 {
-        if self.linkable {
+        if self.pq {
+            crate::pq::STATEMENT
+        } else if self.linkable {
             u64::from_be_bytes(*b"LINKSTM1")
         } else {
             crate::statement::STATEMENT
@@ -206,9 +225,11 @@ impl Shape {
         program: None,
         holder: false,
         status: false,
+        pq: false,
     };
     pub fn check(self) -> Result<Self> {
         if (1..=MAX_SLOTS as u8).contains(&self.slots)
+            && !(self.pq && self.linkable)
             && columns::capacity(self.schema).is_some()
             && !(self.schema != columns::SCHEMA && self.linkable)
             && self
@@ -568,17 +589,28 @@ impl Request {
     pub fn link_key(&self) -> Option<&columns::link::Key> {
         match &self.issuers.first()?.key {
             IssuerKey::Linkable(k) => Some(k),
-            IssuerKey::Hidden(_) => None,
+            IssuerKey::Hidden(_) | IssuerKey::Registry { .. } => None,
         }
     }
+    /// Registry issuers select the post-quantum method.
+    pub fn is_pq(&self) -> bool {
+        self.issuers
+            .first()
+            .is_some_and(|i| matches!(i.key, IssuerKey::Registry { .. }))
+    }
     pub fn method(&self) -> &'static str {
-        if self.link_key().is_some() {
+        if self.is_pq() {
+            crate::pq::METHOD
+        } else if self.link_key().is_some() {
             crate::LINKABLE_METHOD
         } else {
             crate::METHOD
         }
     }
     pub fn suite(&self) -> &'static str {
+        if self.is_pq() {
+            return columns::registry::SUITE;
+        }
         self.link_key()
             .map_or(columns::SUITE, columns::link::Key::suite)
     }
@@ -590,6 +622,9 @@ impl Request {
         }
     }
     pub(crate) fn proof_len(&self) -> usize {
+        if self.is_pq() {
+            return crate::pq::PROOF_BOUND;
+        }
         128 + self.link_key().map_or(0, |k| {
             (32 + k.signature_bytes()) * self.max_credentials as usize
         })
@@ -608,6 +643,7 @@ impl Request {
             linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
             status: self.checks.status.is_some(),
+            pq: self.is_pq(),
         }
     }
     /// Analyse the entire request, including the carried presentation budget.
@@ -678,7 +714,12 @@ impl Request {
                 }
             }
         }
-        if let Some(k) = self.input_commitment {
+        if self.is_pq() {
+            // Reusable agreements are Pedersen openings.
+            if self.input_commitment.is_some() {
+                return Err(Error::UnsupportedChecks);
+            }
+        } else if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
         Ok(())
@@ -698,7 +739,10 @@ impl Request {
         let (plan, shape) = self.compile_plan(report)?;
         // The registered dimensions are fixed by the validated artifact.
         // Source spelling can change independently of structural equality.
-        report.setup_bytes = if let Some((registered, fixed)) = expected {
+        report.setup_bytes = if shape.pq {
+            // No structured reference string: both parties compile locally.
+            0
+        } else if let Some((registered, fixed)) = expected {
             if registered != &shape {
                 return Err(Error::Plan);
             }

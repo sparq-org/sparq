@@ -139,6 +139,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
                     (multikey(pk).map_err(|_| Error::Issuer)?, "Multikey")
                 }
                 crate::IssuerKey::Linkable(pk) => (mb(pk.bytes()), "NativeIssuerKey"),
+                crate::IssuerKey::Registry { key, .. } => (mb(key.bytes()), "RegistryIssuerKey"),
             };
             emit("_:r", VCQ, "trustedIssuers", node.clone());
             emit(&node, RDF, "type", format!("<{VCQ}IssuerKeys>"));
@@ -151,13 +152,36 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
                 "type",
                 format!(
                     "<{}{key_type}>",
-                    if r.link_key().is_some() { VCQ } else { SEC }
+                    if r.link_key().is_some() || r.is_pq() {
+                        VCQ
+                    } else {
+                        SEC
+                    }
                 ),
             );
             emit(&vm, SEC, "controller", format!("<{}>", k.iri));
             emit(&vm, SEC, "publicKeyMultibase", typed(&pk, SEC, "multibase"));
-            trusted.push(json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
-            "verificationMethod":[{"id":k.method,"type":key_type,"controller":k.iri,"publicKeyMultibase":pk}]}));
+            let mut entry = json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
+            "verificationMethod":[{"id":k.method,"type":key_type,"controller":k.iri,"publicKeyMultibase":pk}]});
+            if let crate::IssuerKey::Registry { root, .. } = &k.key {
+                let digest = mb(&crate::pq::encode_field(root.root));
+                emit(&node, VCQ, "registryRoot", typed(&digest, SEC, "multibase"));
+                emit(
+                    &node,
+                    VCQ,
+                    "registryEpoch",
+                    typed(&root.epoch.to_string(), XSD, "nonNegativeInteger"),
+                );
+                emit(
+                    &node,
+                    VCQ,
+                    "registrySignature",
+                    typed(&mb(&root.signature), SEC, "multibase"),
+                );
+                entry["registry"] =
+                    json!({"root":digest,"epoch":root.epoch,"signature":mb(&root.signature)});
+            }
+            trusted.push(entry);
         }
     }
     let mut doc = json!({"@context":CTX,"type":"QueryRequest","query":r.query,"trustedIssuers":trusted,
@@ -442,7 +466,7 @@ impl StoredRequest {
         if doc["type"] != "QueryRequest"
             || !matches!(
                 method["method"].as_str(),
-                Some(crate::METHOD | crate::LINKABLE_METHOD)
+                Some(crate::METHOD | crate::LINKABLE_METHOD | crate::pq::METHOD)
             )
             || method["parameters"]["profile"] != PROFILE
         {
@@ -575,6 +599,12 @@ impl StoredRequest {
             input_commitment,
             query: text(&doc["query"])?.into(),
         };
+        // The post-quantum key is a digest of locally compiled matrices.
+        let pin = if r.is_pq() {
+            crate::pq::verification_key(&r)?
+        } else {
+            pin
+        };
         r.check_fields(pin)?;
         let (canonical, digest) = request_bytes(&r)?;
         if canonical != bytes {
@@ -632,9 +662,19 @@ impl StoredRequest {
         slot: &ReleaseSlot<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
+        self.release(slot, || {
+            holder.prepare_many(&self.request, origin, wallet, inputs, select)
+        })
+    }
+
+    fn release(
+        &self,
+        slot: &ReleaseSlot<'_>,
+        prove: impl FnOnce() -> Result<Evidence>,
+    ) -> Result<Vec<u8>> {
         let r = &self.request;
         slot.window(r)?;
-        let evidence = holder.prepare_many(r, origin, wallet, inputs, select)?;
+        let evidence = prove()?;
         let bytes = presentation(r, &evidence);
         if bytes.len() > r.max_bytes as usize
             || bytes.len() > MAX_PRESENTATION
@@ -652,6 +692,76 @@ impl StoredRequest {
         bytes: &[u8],
         domain: &str,
         store: &impl AcceptOnce,
+    ) -> Result<Acceptance> {
+        if self.request.is_pq() {
+            return Err(Error::Key);
+        }
+        self.accept(bytes, domain, store, |r, e| v.verify(r, e))
+    }
+
+    /// Create a post-quantum request. Its verification key is the digest of
+    /// the locally compiled matrices; there is no setup to distribute.
+    pub fn create_pq(mut r: Request, session: Digest) -> Result<Self> {
+        if !r.is_pq() {
+            return Err(Error::Key);
+        }
+        OsRng.fill_bytes(&mut r.challenge);
+        r.verification_key = crate::pq::verification_key(&r)?;
+        r.admit(r.verification_key)?;
+        let (bytes, h) = request_bytes(&r)?;
+        r.digest = h;
+        Ok(Self {
+            session: Some(session),
+            bytes,
+            request: r,
+        })
+    }
+
+    /// Holder side of [`Self::read`] for the post-quantum method: the
+    /// carried verification key must equal the locally compiled digest.
+    pub fn read_pq(bytes: &[u8], issuers: Vec<Issuer>) -> Result<Self> {
+        let s = Self::parse(bytes, issuers, None, [0; 32]).map_err(|_| Error::Refused)?;
+        if !s.request.is_pq() {
+            return Err(Error::Refused);
+        }
+        Ok(s)
+    }
+
+    /// Post-quantum counterpart of [`Self::present_many`].
+    pub fn present_pq(
+        &self,
+        origin: &str,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        slot: ReleaseSlot<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
+        slot.run(|| {
+            self.release(&slot, || {
+                crate::pq::prove(&self.request, origin, wallet, inputs, select, |_, _| true)
+            })
+        })
+    }
+
+    /// Post-quantum counterpart of [`Self::verify`].
+    pub fn verify_pq(
+        &self,
+        bytes: &[u8],
+        domain: &str,
+        store: &impl AcceptOnce,
+    ) -> Result<Acceptance> {
+        if !self.request.is_pq() {
+            return Err(Error::Key);
+        }
+        self.accept(bytes, domain, store, crate::pq::verify)
+    }
+
+    fn accept(
+        &self,
+        bytes: &[u8],
+        domain: &str,
+        store: &impl AcceptOnce,
+        check: impl FnOnce(&Request, &Evidence) -> Result<()>,
     ) -> Result<Acceptance> {
         let session = self.session.ok_or(Error::InvalidRequest)?;
         let r = &self.request;
@@ -695,7 +805,7 @@ impl StoredRequest {
         if presentation(r, &e) != bytes {
             return Err(Error::Encoding);
         }
-        v.verify(r, &e)?;
+        check(r, &e)?;
         store.accept_once(r.challenge, r.from, r.until)?;
         Ok(Acceptance {
             session,

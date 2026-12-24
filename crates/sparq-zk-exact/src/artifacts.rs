@@ -50,7 +50,7 @@ fn encoded_bytes(shape: &Shape, variables: usize, constraints: usize) -> crate::
 impl Shape {
     // Compare all public inputs to Relation::template. Structural equality
     // alone allows the request to supply different statement parameters.
-    fn same_template(&self, other: &Self) -> bool {
+    pub(crate) fn same_template(&self, other: &Self) -> bool {
         self == other
             && match (&self.program, &other.program) {
                 (Some(a), Some(b)) => a.same_parameters(b),
@@ -266,6 +266,11 @@ pub(crate) fn local(shape: Shape) -> Arc<Template> {
 #[cfg(test)]
 pub(crate) fn raw_matrix_digest(shape: Shape) -> Digest {
     extract(compile(shape)).digest()
+}
+
+/// Locally synthesized matrices for the transparent post-quantum method.
+pub(crate) fn pq_template(shape: &Shape) -> crate::Result<Arc<Template>> {
+    local_template(shape, None)
 }
 
 fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
@@ -678,6 +683,7 @@ impl Setup {
             holder: holder != 0,
             status: flags & 1 != 0,
             linkable: flags & 2 != 0,
+            pq: false,
         }
         .check()?;
         // Every accepted body round-trips to its canonical bytes, starting

@@ -11,6 +11,7 @@ mod checks;
 pub mod directory;
 pub mod link;
 pub mod reference;
+pub mod registry;
 pub mod table;
 pub mod text;
 pub use checks::{

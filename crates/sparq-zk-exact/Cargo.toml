@@ -19,6 +19,7 @@ sparq-substrate = { path = "../sparq-substrate", default-features = false, featu
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
 sparq-zk = { path = "../sparq-zk" }
 sparq-canon = { path = "../sparq-canon" }
+sparq-whir = { path = "../sparq-whir" }
 # Exhaustive visitors need the enum variant even when the syntax is off.
 spargebra = { workspace = true, features = ["sep-0002-algebra"] }
 ark-groth16 = { version = "0.6", features = ["parallel"] }

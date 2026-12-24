@@ -1222,3 +1222,4 @@ mod bags;
 mod checks;
 
 mod linkable;
+pub(crate) mod registry;

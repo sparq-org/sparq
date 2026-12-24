@@ -142,7 +142,7 @@ impl<'a> Node<'a> {
         {
             return Err(INVALID);
         }
-        parse_multikey(key.value())
+        parse_multikey(key.value()).or_else(|_| super::registry::parse_holder(key.value()))
     }
     fn entry(&self) -> Result<Entry, Error> {
         if !self.typed(STATUS, "BitstringStatusListEntry") {
