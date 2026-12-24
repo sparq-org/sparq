@@ -27,3 +27,21 @@ index 1e3e2d5..976d3d1 100644
          }
          // bnSection: every triple on the blank must be expressible
          let idxs: Vec<usize> = self.on(t).into_iter().filter(|&i| self.free(i, txn)).collect();
+diff --git a/packages/gen-rs/src/runtime.inc.rs b/packages/gen-rs/src/runtime.inc.rs
+index 86edab4..12a29fe 100644
+--- a/packages/gen-rs/src/runtime.inc.rs
++++ b/packages/gen-rs/src/runtime.inc.rs
+@@ -154,7 +154,12 @@ fn unesc_u(s: &str) -> Result<String, BadCodePoint> {
+         } else {
+             (hex_val(b, j + 2, 8), 10)
+         };
+-        out.push(char::from_u32(v).ok_or(BadCodePoint)?);
++        // an escape cannot bring in a character IRIREF excludes
++        out.push(
++            char::from_u32(v)
++                .filter(|c| *c > ' ' && !matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'))
++                .ok_or(BadCodePoint)?,
++        );
+         i = j + w;
+     }
+     out.push_str(&s[i..]);

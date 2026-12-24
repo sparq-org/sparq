@@ -303,14 +303,22 @@ fn lex_iriref(chars: &[char], start: usize, line: usize) -> Result<(String, usiz
                 .ok()
                 .and_then(char::from_u32)
                 .ok_or_else(|| err(line, "invalid \\u escape in IRI"))?;
-            s.push(cp);
+            s.push(iri_char(cp, line)?);
             i += 2 + hexlen;
             continue;
         }
-        s.push(c);
+        s.push(iri_char(c, line)?);
         i += 1;
     }
     Err(err(line, "unterminated <IRI>"))
+}
+
+/// A character of an IRIREF, written directly or as an escape.
+fn iri_char(c: char, line: usize) -> Result<char, ScsError> {
+    if c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\') {
+        return Err(err(line, "character not allowed in an IRI"));
+    }
+    Ok(c)
 }
 
 fn lex_string(chars: &[char], start: usize, line: usize) -> Result<(String, usize), ScsError> {
@@ -1544,6 +1552,14 @@ mod tests {
             NamedOrBlankNode::NamedNode(n) => assert_eq!(n.as_str(), DEFAULT_BASE),
             other => panic!("expected named ontology subject, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn an_iri_holds_no_character_iriref_excludes() {
+        for iri in [r"http://e/\u0020", r"http://e/\U0000003E", "http://e/a b", "http://e/{x}"] {
+            assert!(parse(&format!("shape <{iri}> {{}}"), DEFAULT_BASE).is_err(), "{iri}");
+        }
+        assert!(parse(r"shape <http://e/\u00E9> {}", DEFAULT_BASE).is_ok());
     }
 
     #[test]

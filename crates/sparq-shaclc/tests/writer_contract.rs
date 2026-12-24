@@ -675,7 +675,7 @@ fn nesting_beyond_the_bound_is_an_error_never_a_crash() {
 }
 
 #[test]
-fn writer_refuses_iris_that_resolution_would_change() {
+fn writer_refuses_iris_that_would_not_parse_back() {
     let ontology = "<http://e/doc> a <http://www.w3.org/2002/07/owl#Ontology> .";
     let shape = |object: &str| {
         let ttl = format!(
@@ -703,6 +703,13 @@ fn writer_refuses_iris_that_resolution_would_change() {
         "<urn:a.b>",
     ] {
         write(&shape(object), None, &[], Profile::Strict).expect(object);
+    }
+    // not IRIs, but `NamedNode::new_unchecked` lets them in
+    for iri in ["http://e/a b", "http://e/a>b", "http://e/\\", ":b", "b"] {
+        let mut graph = shape("1");
+        graph[2].object = NamedNode::new_unchecked(iri).into();
+        let err = write(&graph, None, &[], Profile::Strict).expect_err(iri);
+        assert_eq!(err.residual, graph[2..], "{iri}");
     }
 }
 

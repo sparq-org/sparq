@@ -177,7 +177,12 @@ fn unesc_u(s: &str) -> Result<String, BadCodePoint> {
         } else {
             (hex_val(b, j + 2, 8), 10)
         };
-        out.push(char::from_u32(v).ok_or(BadCodePoint)?);
+        // an escape cannot bring in a character IRIREF excludes
+        out.push(
+            char::from_u32(v)
+                .filter(|c| *c > ' ' && !matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'))
+                .ok_or(BadCodePoint)?,
+        );
         i = j + w;
     }
     out.push_str(&s[i..]);

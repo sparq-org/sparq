@@ -1,0 +1,4 @@
+PREFIX ex: <http://example.org/test#>
+
+shape <http://example.org/a\u0020b> {
+}

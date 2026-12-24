@@ -307,7 +307,7 @@ impl std::error::Error for ShaclcWriteError {}
 /// `triples`.
 ///
 /// Refused in both profiles, besides what the profile's syntax lacks: an IRI
-/// that reference resolution would change (`http://e/a/../b`), and blank nodes
+/// that would not parse back unchanged (`http://e/a/../b`), and blank nodes
 /// or triple terms nested deeper than [`MAX_NESTING`].
 pub fn write(
     triples: &[Triple],
@@ -376,9 +376,14 @@ fn document_iri<'a>(triples: &'a [Triple], preferred: Option<&str>) -> Option<&'
     )
 }
 
-/// Whether resolving `iri` as a reference (RFC 3986, section 5.2) returns it
-/// unchanged: it has a scheme, and no path segment is `.` or `..`.
+/// Whether `iri`, written as an IRIREF, parses back to itself: every character is
+/// allowed there and resolution (RFC 3986, section 5.2) changes nothing, because
+/// it has a scheme and no path segment is `.` or `..`.
 fn iri_is_resolved(iri: &str) -> bool {
+    let excluded = |c| c <= ' ' || "<>\"{}|^`\\".contains(c);
+    if iri.contains(excluded) {
+        return false;
+    }
     let hier = &iri[..iri.find(['?', '#']).unwrap_or(iri.len())];
     let Some((scheme, rest)) = hier.split_once(':') else {
         return false;
@@ -386,7 +391,9 @@ fn iri_is_resolved(iri: &str) -> bool {
     let path = rest
         .strip_prefix("//")
         .map_or(rest, |r| r.find('/').map_or("", |i| &r[i..]));
-    !scheme.contains('/') && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+    !scheme.is_empty()
+        && !scheme.contains('/')
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 /// Whether every IRI of `t` survives resolution and `t`, printed inside a shape
