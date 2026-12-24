@@ -178,7 +178,9 @@ pub(crate) struct Topic {
     /// Sequence number of the latest entry ever made; `0` before the first.
     pub(crate) last_seq: u64,
     pub(crate) blocks: BTreeMap<BlockId, Block>,
-    pub(crate) commits: BTreeMap<CommitId, BlockId>,
+    /// Every block by the digest of its bytes, which for a commit's root block is the
+    /// commit id.
+    pub(crate) digests: BTreeMap<CommitId, BlockId>,
     pub(crate) bytes: u64,
     touched_at: u64,
 }
@@ -193,7 +195,7 @@ impl Topic {
     /// The stored announcement of a commit and its position.
     pub(crate) fn announcement(&self, commit: &CommitId) -> Option<&(u64, PublishEvent)> {
         self.blocks
-            .get(self.commits.get(commit)?)?
+            .get(self.digests.get(commit)?)?
             .announced
             .as_ref()
     }
@@ -203,10 +205,10 @@ impl Topic {
             return 0;
         };
         self.log.remove(&b.seq);
-        if let Some((seq, p)) = b.announced {
+        self.digests.remove(&b.commit);
+        if let Some((seq, _)) = b.announced {
             self.log.remove(&seq);
             self.announced.remove(&seq);
-            self.commits.remove(&p.commit);
         }
         let n = b.block.bytes().len() as u64;
         self.bytes -= n;
@@ -262,7 +264,7 @@ impl State {
                     announced: BTreeMap::new(),
                     last_seq: 0,
                     blocks: BTreeMap::new(),
-                    commits: BTreeMap::new(),
+                    digests: BTreeMap::new(),
                     bytes: 0,
                     touched_at: at,
                 });
@@ -289,6 +291,7 @@ impl State {
                     seq,
                     announced: None,
                 };
+                t.digests.insert(b.commit, id);
                 t.blocks.insert(id, b);
                 self.bytes += n;
             }
@@ -309,7 +312,6 @@ impl State {
                 }
                 let seq = t.append(Entry::Announced(p.root_block));
                 t.announced.insert(seq, p.root_block);
-                t.commits.insert(p.commit, p.root_block);
                 if let Some(b) = t.blocks.get_mut(&p.root_block) {
                     b.announced = Some((seq, p));
                 }

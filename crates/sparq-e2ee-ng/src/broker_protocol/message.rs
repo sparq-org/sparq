@@ -399,11 +399,14 @@ pub enum Request {
         /// Blocks.
         blocks: Vec<OpaqueBlock>,
     },
-    /// Fetch the root blocks of announced commits.
+    /// Fetch blocks by the digest of their bytes: the root blocks of commits, and
+    /// those of the operation and snapshot objects that a commit names. Announced
+    /// or not, every stored block is found. Asking tells the broker which blocks
+    /// are the roots of objects.
     CommitGet {
         /// Topic.
         topic: TopicId,
-        /// Commits wanted.
+        /// Digests wanted. For the root block of a commit it is the commit id.
         commits: Vec<CommitId>,
     },
     /// Announce an uploaded commit.

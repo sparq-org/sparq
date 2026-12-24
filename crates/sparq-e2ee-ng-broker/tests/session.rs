@@ -649,20 +649,27 @@ fn an_announcement_must_be_signed_by_the_admitted_key_over_an_uploaded_root() {
     );
     let mut q = w.reader(&r);
     assert_eq!(q.page(&r, None).events.len(), 1, "and announced once");
-    let absent = CommitId::random();
-    let commits = vec![root.commit_id(), absent];
+    // Any stored block is found by its digest: a commit names its objects by those.
+    let (other, absent) = (r.block(b"object"), CommitId::random());
+    p.call(r.put(std::slice::from_ref(&other))).unwrap();
+    let commits = vec![root.commit_id(), other.commit_id(), absent];
     let got = q
         .call(Request::CommitGet {
             topic: r.topic,
             commits,
         })
         .unwrap();
-    let want = Response::Commits {
-        found: vec![root],
-        missing: vec![absent],
-        deferred: vec![],
+    let Response::Commits {
+        mut found,
+        missing,
+        deferred,
+    } = got
+    else {
+        panic!("{got:?}")
     };
-    assert_eq!(got, want);
+    found.sort_by_key(|block| block.id() != root.id());
+    let want = (vec![root, other], vec![absent], vec![]);
+    assert_eq!((found, missing, deferred), want);
 }
 
 #[test]
@@ -887,6 +894,17 @@ fn unpinned_blocks_expire_after_their_last_upload() {
         page.events,
         [r.announce(&b)],
         "the announcement went with its root"
+    );
+    let commits = vec![a.commit_id(), b.commit_id()];
+    let topic = r.topic;
+    assert_eq!(
+        p.call(Request::CommitGet { topic, commits }),
+        Ok(Response::Commits {
+            found: vec![b.clone()],
+            missing: vec![a.commit_id()],
+            deferred: vec![],
+        }),
+        "and so did its digest"
     );
     let mut late = w.reader(&r);
     late.ok(r.subscribe(Some(Cursor {

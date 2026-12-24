@@ -419,7 +419,7 @@ impl Broker {
             }
             Request::CommitGet { topic, commits } => {
                 let t = self.opened(id, &topic)?;
-                let get = |c: &CommitId| Some(t.blocks.get(t.commits.get(c)?)?.block.clone());
+                let get = |c: &CommitId| Some(t.blocks.get(t.digests.get(c)?)?.block.clone());
                 let (found, missing, deferred) = self.fill(commits, get);
                 Ok(Response::Commits {
                     found,

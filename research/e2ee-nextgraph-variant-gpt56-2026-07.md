@@ -497,7 +497,10 @@ in force before it buffers the frame. The transport supplies confidentiality; th
 - `BlocksExist{topic_id, ids[]}` returns one boolean per ID;
   `BlocksGet{topic_id, ids[]}` returns envelopes, `missing` IDs and IDs `deferred` because the
   frame was full; `BlocksPut{topic_id, envelopes[]}` stores all of them or none.
-- `CommitGet{topic_id, commit_ids[]}` resolves the root blocks of announced commits.
+- `CommitGet{topic_id, commit_ids[]}` resolves stored blocks by digest: the root blocks of
+  commits, and those of the operation and snapshot objects a commit names. A client needs it
+  when it has a commit but not the block ID of such a root. It tells the broker which blocks
+  are object roots.
 - `PublishEvent{topic_id, epoch, commit_id, root_block_id, publisher_key, signature}`
   announces an uploaded commit; `Event{announcement, cursor}` is its fan-out form, with the
   publisher's signature.
