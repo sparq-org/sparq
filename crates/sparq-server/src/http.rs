@@ -27,17 +27,17 @@ use std::net::SocketAddr; // sq-o4qf: bind_posture classifies the listen address
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(feature = "tpf", feature = "change-stream"))]
+use axum::extract::RawQuery;
 use axum::{
     body::Bytes,
     error_handling::HandleErrorLayer,
-    extract::{DefaultBodyLimit, Query, RawQuery, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    extract::{DefaultBodyLimit, FromRequestParts, Query, State},
+    http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{any, get, post},
     BoxError, Router,
 };
-#[cfg(feature = "federation-descriptors")]
-use axum::http::Uri;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 #[cfg(feature = "response-compression")]
@@ -3651,7 +3651,11 @@ pub fn router(state: AppState) -> Router {
     let routes = Router::new()
         // SPARQL 1.1 Protocol — query operation. `any` so we can return a proper 405 with
         // an `Allow` header for unsupported methods (update verbs are T11b).
-        .route("/sparql", any(sparql_endpoint))
+        // The route and its State extractor can share one handle per request.
+        .route(
+            "/sparql",
+            any(sparql_endpoint).with_state(Arc::new(state.clone())),
+        )
         // Graph Store HTTP Protocol (indirect graph identification): ?graph=<uri> / ?default
         .route("/sparql/graph", any(graph_store_indirect))
         // Graph Store HTTP Protocol (direct graph identification).
@@ -5822,18 +5826,41 @@ fn with_generation_header(mut resp: Response, number: u64) -> Response {
     resp
 }
 
-async fn sparql_endpoint(
-    State(state): State<AppState>,
+// Take ownership after the other parts extractors. Only Bytes follows this
+// extractor, and its body limit lives in the untouched request extensions.
+struct SparqlHead {
     method: Method,
-    #[cfg(feature = "federation-descriptors")]
     uri: Uri,
+    headers: HeaderMap,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for SparqlHead {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            method: std::mem::take(&mut parts.method),
+            uri: std::mem::take(&mut parts.uri),
+            headers: std::mem::take(&mut parts.headers),
+        })
+    }
+}
+
+async fn sparql_endpoint(
+    State(state): State<Arc<AppState>>,
     #[cfg(all(feature = "federation-descriptors", feature = "http2"))]
     transport: Option<axum::Extension<TransportScheme>>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
+    SparqlHead {
+        method,
+        uri,
+        headers,
+    }: SparqlHead,
     body: Bytes,
 ) -> Response {
-    let raw = raw_query.as_deref().unwrap_or("");
+    let raw = uri.query().unwrap_or("");
     let url_params = parse_form(raw);
     // sq-z33x: the SPARQL 1.1 Protocol query/update dataset overrides live in the URL
     // query string for GET and the direct (`application/sparql-query` / `application/sparql-update`)
@@ -6066,12 +6093,14 @@ async fn handle_post(
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
-        let params = parse_form(s);
+        let single = single_form_query(s);
+        let fields = single.is_none().then(|| parse_form(s));
+        let params = fields.as_ref();
         // sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method is query-ONLY, so
         // an `update=` form field is rejected with an explicit 400 BEFORE any auth/work (matching
         // Oxigraph's "SPARQL updates are not compatible with the QUERY HTTP method"). A normal
         // `POST` (`is_query == false`) keeps accepting `update=` as a write below.
-        let update = params.get("update");
+        let update = params.and_then(|p| p.get("update"));
         if is_query && update.is_some() {
             return bad_request(
                 "SPARQL updates are not compatible with the QUERY HTTP method; use POST for an \
@@ -6086,8 +6115,8 @@ async fn handle_post(
         // this fixes. Only the ambiguous `query=`/generic path falls through to content
         // inspection — a `query=` whose value parses as an UPDATE is still gated as a write
         // (an UPDATE smuggled through the query parameter).
-        let query = params
-            .get("query")
+        let query_text = single.as_ref().or_else(|| params?.get("query"));
+        let query = query_text
             .filter(|_| update.is_none())
             .map(|text| ParsedQuery::parse(text));
         let op = if update.is_some() || query.as_ref().is_some_and(payload_mutates) {
@@ -6098,15 +6127,14 @@ async fn handle_post(
         };
         // sq-0bxp: audit the url-encoded form request (fingerprint the update= or
         // query= payload it carries).
+        #[cfg(any(feature = "audit-log", feature = "access-audit"))]
+        let payload = update.or(query_text).map(String::as_str);
         #[cfg(feature = "audit-log")]
         let audit = crate::audit::enabled(state.config()).then(|| {
             crate::audit::AuditRecord::begin(
                 crate::audit::AuditOp::from_sparql(op),
                 bearer_token(headers),
-                params
-                    .get("update")
-                    .or_else(|| params.get("query"))
-                    .map(String::as_str),
+                payload,
             )
         });
         // sq-gos8: structured access-audit for the url-encoded form request.
@@ -6116,10 +6144,7 @@ async fn handle_post(
             sparql_action(op),
             crate::access_audit::Resource::Dataset("/sparql".to_string()),
             headers,
-            params
-                .get("update")
-                .or_else(|| params.get("query"))
-                .map(String::as_str),
+            payload,
         );
         if let Some(resp) = auth_gate(state.config(), headers, op) {
             #[cfg(feature = "audit-log")]
@@ -6166,7 +6191,7 @@ async fn handle_post(
         }
         let resp = match query {
             Some(q) => {
-                let pin = match resolve_pin(state, url_params, Some(&params)) {
+                let pin = match resolve_pin(state, url_params, params) {
                     Ok(pin) => pin,
                     Err(resp) => {
                         #[cfg(feature = "audit-log")]
@@ -6178,7 +6203,7 @@ async fn handle_post(
                         return resp;
                     }
                 };
-                let explain = explain_mode(url_params, Some(&params), headers);
+                let explain = explain_mode(url_params, params, headers);
                 // sq-z33x: per the SPARQL 1.1 Protocol url-encoded encoding, a `POST`
                 // form carries the dataset override (`default-graph-uri` / `named-graph-uri`) in the
                 // FORM BODY. sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method
@@ -6188,7 +6213,9 @@ async fn handle_post(
                 let dataset = if is_query {
                     url_dataset
                 } else {
-                    form_dataset = query_dataset_override(s);
+                    form_dataset = params
+                        .map(|_| query_dataset_override(s))
+                        .unwrap_or_default();
                     &form_dataset
                 };
                 run_query(state, q, headers, false, explain, pin, dataset).await
@@ -6816,7 +6843,7 @@ async fn run_query_pinned(
     let config = state.config.clone();
     // sq-9xoh: the per-request SERVICE egress allowlist for this read (the static
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
-    // request headers are still in scope, then cloned into the per-form worker closure.
+    // request headers are still in scope, then moved into the per-form worker closure.
     let allow = config.resolve_service_allow(headers);
 
     match prepared.form {
@@ -6830,6 +6857,9 @@ async fn run_query_pinned(
                 Err(_) => return not_acceptable_response(head_only),
             };
             let is_ask = prepared.form == QueryForm::Ask;
+            // Only CSV / TSV / XML SELECT reparses text. Keep its preparation
+            // outside the evaluation budget, including any dataset rewrite.
+            let select = (!is_ask && fmt != Format::Json).then(|| prepared.runnable());
             // (sq-qsm5z) Register with the running-query registry (feature
             // `query-registry`). The RAII guard is boxed as `Box<dyn Any + Send>` so the
             // call site is uniform in both feature states; it is moved into the blocking
@@ -6843,48 +6873,34 @@ async fn run_query_pinned(
             #[cfg(not(feature = "query-registry"))]
             let (budget, qr_guard): (QueryBudget, Option<Box<dyn std::any::Any + Send>>) =
                 (make_budget(&config, !is_ask), None);
+            // JSON SELECT also streams for HEAD. For the rendered formats
+            // HEAD buffers the document below to compute Content-Length.
+            if !is_ask && (fmt == Format::Json || !head_only) {
+                let Some(slot) = state.try_stream_worker() else {
+                    return stream_workers_exhausted();
+                };
+                let held = StreamHeld { qr_guard, slot };
+                if let Some(select) = select {
+                    return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
+                        .await;
+                }
+                let shape = StreamShape {
+                    head_only,
+                    trailers_ok: client_accepts_trailers(headers),
+                };
+                let query = prepared.query;
+                return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
+            }
             let cfg = config.clone();
-            let allow = allow.clone();
-            // (sq-7d3dj.34.2) SELECT → SPARQL-results JSON streams its body: the
-            // engine runs on a blocking worker and feeds a bounded channel, so the results
-            // header + early solutions reach the socket before the whole result is
-            // serialised (TTFB). ASK and the XML/CSV/TSV SELECT forms keep the buffered
-            // worker path below (their serialisers are `&QueryResult`-driven).
-            // (sq-7d3dj.34.1) The floor path (JSON SELECT stream + ASK) runs the
-            // algebra already parsed in `prepare` via the engine's `*_prepared` entry points —
-            // no second parse per request.
-            if !is_ask && fmt == Format::Json {
-                // (sq-7d3dj.26) Whether THIS client negotiated HTTP trailers
-                // decides how a mid-stream truncation is signalled (trailer vs. an aborted
-                // chunked framing) — see `StreamingJsonBody`. Resolved here, while the
-                // request headers are still in scope.
-                let shape = StreamShape { head_only, trailers_ok: client_accepts_trailers(headers) };
-                let Some(slot) = state.try_stream_worker() else {
-                    return stream_workers_exhausted();
-                };
-                let held = StreamHeld { qr_guard, slot };
-                return stream_select_json(gen, prepared.query, budget, shape, allow, held, &config)
-                    .await;
-            }
-            // #5517: a GET of the CSV / TSV / XML SELECT forms streams its rendered body too,
-            // so the serialised document (which no row or byte budget prices) is never held
-            // whole. HEAD keeps the buffered path below to compute its `Content-Length`.
-            if !is_ask && !head_only {
-                let Some(slot) = state.try_stream_worker() else {
-                    return stream_workers_exhausted();
-                };
-                let held = StreamHeld { qr_guard, slot };
-                return stream_select_rendered(gen, prepared.runnable, fmt, budget, allow, held, &config)
-                    .await;
-            }
             let pquery = prepared.query;
-            let select = prepared.runnable;
             let inline = is_ask && can_inline_ask(gen.snapshot(), &pquery);
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
                 with_engine_scope_allow(&allow, || {
-                    if is_ask {
+                    if let Some(select) = select {
+                        render_select(&gen, &select, fmt, head_only, &budget, &cfg)
+                    } else {
                         match sparq_engine::ask_prepared_with_budget(
                             gen.snapshot(),
                             &pquery,
@@ -6902,8 +6918,6 @@ async fn run_query_pinned(
                             // ASK used `make_budget(_, false)` → max_results did NOT apply.
                             Err(e) => engine_error_response(&e, &cfg, false),
                         }
-                    } else {
-                        render_select(&gen, &select, fmt, head_only, &budget, &cfg)
                     }
                 })
             };
@@ -6925,7 +6939,7 @@ async fn run_query_pinned(
                 Ok(f) => f,
                 Err(_) => return not_acceptable_response(head_only),
             };
-            let query = prepared.runnable;
+            let query = prepared.runnable();
             // (sq-qsm5z) Register with the running-query registry.
             #[cfg(feature = "query-registry")]
             let (budget, qr_guard): (QueryBudget, Option<Box<dyn std::any::Any + Send>>) = {
@@ -9739,6 +9753,13 @@ fn nt_term(out: &mut String, t: &oxrdf::Term) {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// A lone `query=` needs neither a parameter map nor a search for graph fields.
+/// Check the raw separator before decoding, so `%26` stays inside the value.
+fn single_form_query(raw: &str) -> Option<String> {
+    let value = raw.strip_prefix("query=")?;
+    (!value.contains('&')).then(|| form_decode(value))
+}
+
 /// Parses an `application/x-www-form-urlencoded` string into a map (last value wins).
 fn parse_form(s: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -9811,8 +9832,15 @@ fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<St
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORM_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Decodes a single `application/x-www-form-urlencoded` component (`+` → space, `%XX`).
 fn form_decode(s: &str) -> String {
+    #[cfg(test)]
+    FORM_DECODES.set(FORM_DECODES.get() + 1);
     sparq_core::percent::decode(s, true)
 }
 
@@ -11101,6 +11129,47 @@ mod auth_tests {
     }
 
     #[test]
+    fn classification_and_preparation_use_the_saved_parse() {
+        for dataset in [
+            DatasetOverride::default(),
+            query_dataset_override("default-graph-uri=urn:g"),
+        ] {
+            let mut query = ParsedQuery::parse("VERSION '1.2' ASK {}");
+            // A second parser could bypass the ParsedQuery::parse counter.
+            query.text = "invalid SPARQL";
+            assert!(!payload_mutates(&query));
+            let prepared = prepare_parsed(query, &dataset).unwrap();
+            assert_eq!(prepared.form, QueryForm::Ask);
+            assert_eq!(prepared.query.versions(), ["1.2"]);
+        }
+    }
+
+    #[test]
+    fn single_form_query_matches_map_and_declines_other_fields() {
+        for raw in [
+            "query=",
+            "query=ASK+%7B%7D",
+            "query=a=b%26update%3Dxyz",
+            "query=é%2B%20%FF%zz%",
+        ] {
+            let decoded = single_form_query(raw).unwrap();
+            assert_eq!(parse_form(raw)["query"], decoded, "{raw}");
+        }
+        for raw in [
+            "query",
+            "%71uery=ASK",
+            "update=CLEAR+ALL",
+            "query=a&",
+            "query=a&query=b",
+            "query=a&%75pdate=b",
+            "query=a&default-graph-uri=g",
+            "explain=true&query=a",
+        ] {
+            assert_eq!(single_form_query(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
     fn classification_and_preparation_use_the_saved_algebra() {
         let ordered = "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 2 OFFSET 1";
         for (text, versions) in [("VERSION '1.2' ASK {}", &["1.2"][..]), (ordered, &[])] {
@@ -11130,9 +11199,15 @@ mod auth_tests {
         let form = format!("query=ASK+%7B%7D&query={ask}&default-graph-uri=urn:missing");
         let denied = StatusCode::UNAUTHORIZED;
         let bad = StatusCode::BAD_REQUEST;
+        let single = "query=ASK+%7B?s+?p+?o%7D%23%26update%3Dx";
+        let encoded_key = single.replacen("query=", "%71uery=", 1);
         let mixed = "query=ASK+{}&update=CLEAR+ALL";
         for (ct, body, query_method, status, parses, answer) in [
             (SPARQL_QUERY_CT, ask, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, single, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, &encoded_key, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, single, true, StatusCode::OK, 1, Some(false)),
+            (FORM_CT, &encoded_key, true, StatusCode::OK, 1, Some(false)),
             (FORM_CT, &form, false, StatusCode::OK, 1, Some(false)),
             (FORM_CT, &form, true, StatusCode::OK, 1, Some(true)),
             (FORM_CT, "query=VERSION+'9'+ASK+{}", false, bad, 1, None),
@@ -11143,19 +11218,28 @@ mod auth_tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            let url_dataset = if body == single || body == encoded_key {
+                query_dataset_override("default-graph-uri=urn:missing")
+            } else {
+                DatasetOverride::default()
+            };
+            FORM_DECODES.set(0);
             QUERY_PARSES.set(0);
             let response = handle_post(
                 &state,
                 &headers,
                 &Bytes::copy_from_slice(body.as_bytes()),
                 &HashMap::new(),
-                &DatasetOverride::default(),
+                &url_dataset,
                 &UsingOverride::default(),
                 query_method,
             )
             .await;
             assert_eq!(response.status(), status, "{body}");
             assert_eq!(QUERY_PARSES.get(), parses, "{body}");
+            if body == single {
+                assert_eq!(FORM_DECODES.get(), 1);
+            }
             if let Some(value) = answer {
                 let bytes = axum::body::to_bytes(response.into_body(), 4096)
                     .await
@@ -12431,6 +12515,122 @@ mod not_acceptable_head_tests {
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(bytes.is_empty(), "HEAD 406 must have an empty body; got: {:?}", bytes);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparql_builds_runnable_text_only_for_string_entry_points() {
+    use crate::exec::RUNNABLE_BUILDS;
+    use axum::http::HeaderValue;
+
+    let state = AppState::new(Graph::load_str("<urn:hit> <urn:p> <urn:o> .", "nt").unwrap());
+    let ask = "VERSION '1.2' ASK { <urn:hit> <urn:p> <urn:o> }";
+    let select = "VERSION '1.2' SELECT ?s WHERE { ?s ?p ?o }";
+    let construct = "CONSTRUCT WHERE { ?s ?p ?o }";
+    for (text, accept, builds, marker) in [
+        (ask, "application/json", 0, "true"),
+        (ask, "application/xml", 0, "true"),
+        (select, "application/json", 0, "urn:hit"),
+        (select, "application/xml", 1, "urn:hit"),
+        (select, "text/csv", 1, "urn:hit"),
+        (select, "text/tab-separated-values", 1, "urn:hit"),
+        (construct, "application/n-triples", 1, "urn:hit"),
+        ("DESCRIBE <urn:hit>", "text/turtle", 1, "urn:hit"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
+        for dataset in [
+            DatasetOverride::default(),
+            query_dataset_override("default-graph-uri=urn:missing"),
+        ] {
+            for head in [false, true] {
+                RUNNABLE_BUILDS.set(0);
+                let response = run_query_pinned(
+                    &state,
+                    ParsedQuery::parse(text),
+                    &headers,
+                    head,
+                    ExplainMode::Off,
+                    state.current(),
+                    &dataset,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK, "{text} {accept}");
+                assert_eq!(RUNNABLE_BUILDS.get(), builds, "{text} {accept}");
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                if head {
+                    assert!(body.is_empty());
+                } else {
+                    let result = std::str::from_utf8(&body).unwrap();
+                    assert_eq!(result.contains(marker), dataset.is_empty(), "{result}");
+                    if accept == "application/json" {
+                        let eager = crate::exec::prepare_with_dataset(text, &dataset).unwrap();
+                        let gen = state.current();
+                        let expected =
+                            sparq_engine::query_json(gen.snapshot(), &eager.runnable).unwrap();
+                        assert_eq!(result, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparql_head_moves_repeated_headers_and_preserves_extensions() {
+    let req = axum::http::Request::builder()
+        .method("QUERY")
+        .uri("/sparql?query=a%26b&query=c")
+        .header(header::ACCEPT, "text/csv")
+        .header(header::ACCEPT, "application/json")
+        .extension(42_u32)
+        .body(())
+        .unwrap();
+    let (mut parts, _) = req.into_parts();
+    let head = SparqlHead::from_request_parts(&mut parts, &())
+        .await
+        .unwrap();
+    assert_eq!(head.method.as_str(), "QUERY");
+    assert_eq!(head.uri.query(), Some("query=a%26b&query=c"));
+    let values: Vec<_> = head.headers.get_all(header::ACCEPT).iter().collect();
+    assert_eq!(values, ["text/csv", "application/json"]);
+    assert!(parts.headers.is_empty());
+    assert_eq!(parts.extensions.get::<u32>(), Some(&42));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparql_dispatch_shares_app_state_while_reading_a_limited_body() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let config = ServerConfig {
+        max_body_bytes: 6,
+        ..ServerConfig::default()
+    };
+    let state = AppState::with_config(Graph::default(), config);
+    let app = router(state.clone());
+    for (text, status) in [
+        ("ASK {}", StatusCode::OK),
+        ("ASK {} ", StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        // Each AppState clone would also retain the subscription counters.
+        let subs = state.subs.clone();
+        let before = Arc::strong_count(&subs);
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            assert_eq!(Arc::strong_count(&subs), before);
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(text.as_bytes()))
+        }));
+        let req = axum::http::Request::post("/sparql")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .body(body)
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status);
     }
 }
 

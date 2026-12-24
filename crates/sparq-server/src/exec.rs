@@ -130,7 +130,12 @@ pub fn prepare_with_dataset(
     sparql: &str,
     over: &DatasetOverride,
 ) -> Result<Prepared, PrepareError> {
-    prepare_parsed(ParsedQuery::parse(sparql), over)
+    let request = prepare_parsed(ParsedQuery::parse(sparql), over)?;
+    Ok(Prepared {
+        form: request.form,
+        runnable: request.runnable(),
+        query: request.query,
+    })
 }
 
 /// Keep the original text and its parse together for one request. POST
@@ -142,6 +147,7 @@ pub(crate) struct ParsedQuery<'a> {
 
 #[cfg(all(test, feature = "server"))]
 thread_local! {
+    pub(crate) static RUNNABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static QUERY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -161,11 +167,36 @@ impl<'a> ParsedQuery<'a> {
     }
 }
 
-pub(crate) fn prepare_parsed(
-    input: ParsedQuery<'_>,
+/// A validated request. Only string-based engine calls need an owned query.
+pub(crate) struct PreparedRequest<'a> {
+    pub(crate) form: QueryForm,
+    pub(crate) query: sparq_engine::PreparedQuery,
+    original: Option<&'a str>,
+}
+
+impl PreparedRequest<'_> {
+    pub(crate) fn runnable(&self) -> String {
+        #[cfg(all(test, feature = "server"))]
+        RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);
+        if let Some(text) = self.original {
+            return text.to_owned();
+        }
+
+        // Display includes the rewritten dataset. VERSION labels live separately.
+        use std::fmt::Write;
+        let mut text = String::new();
+        for label in self.query.versions() {
+            writeln!(text, "VERSION \"{label}\"").expect("writing to a String");
+        }
+        write!(text, "{}", self.query.query()).expect("writing to a String");
+        text
+    }
+}
+
+pub(crate) fn prepare_parsed<'a>(
+    input: ParsedQuery<'a>,
     over: &DatasetOverride,
-) -> Result<Prepared, PrepareError> {
-    let sparql = input.text;
+) -> Result<PreparedRequest<'a>, PrepareError> {
     let (mut parsed, version) = input
         .result
         .map_err(|e| PrepareError::Malformed(e.to_string()))?;
@@ -175,25 +206,18 @@ pub(crate) fn prepare_parsed(
         Query::Construct { .. } => QueryForm::Construct,
         Query::Describe { .. } => QueryForm::Describe,
     };
-    let runnable = if over.is_empty() {
-        sparql.to_string()
+    let original = if over.is_empty() {
+        Some(input.text)
     } else {
         set_query_dataset(&mut parsed, over.to_query_dataset()?);
-        // Re-serialise the rewritten algebra: spargebra's `Display` re-emits the FROM / FROM
-        // NAMED clauses, and the engine re-parses this string (the CONSTRUCT / DESCRIBE path).
-        let announcements = version.iter().map(|label| format!("VERSION \"{label}\"\n")).collect::<String>();
-        format!("{announcements}{parsed}")
+        None
     };
-    // (sq-7d3dj.34.1) Carry the algebra we JUST parsed (the original query, or — under
-    // a dataset override — the rewritten one, which `runnable` was serialised FROM, so the two
-    // denote the same query) so the SELECT / ASK floor path executes it prepared, without the
-    // engine re-parsing `runnable`.
     let query = sparq_engine::PreparedQuery::from_query_with_versions(parsed, version)
         .map_err(PrepareError::Malformed)?;
-    Ok(Prepared {
+    Ok(PreparedRequest {
         form,
-        runnable,
         query,
+        original,
     })
 }
 
