@@ -101,11 +101,10 @@ his successor, Carol. Each profile below shows what this means for the reading.
 
 == Out of scope
 
-The following are not defined here: server-side decryption, including inside trusted hardware;
-encryption at rest with keys held by the server; searchable, deterministic, order-revealing and
-homomorphic encryption (@sec-rationale gives the reasons); group key agreement; and the location
-of recipient keys in a WebID profile document. Access control composes with this document and is
-unchanged by it.
+This document does not define server-side decryption, including inside trusted hardware; encryption at
+rest with server-held keys; searchable, deterministic, order-revealing or homomorphic encryption
+(see @sec-rationale); group key agreement; or where a WebID profile lists recipient keys. Access
+control still applies and is not changed.
 
 = Conformance <sec-conformance>
 
@@ -118,7 +117,7 @@ has no implementation in this repository; other boxes name the crate that implem
   columns: 2,
   align: (left, left),
   table.header[Class][Must satisfy],
-  [#dfn[CS client]], [`CORE`, `CS` and `STMT` requirements],
+  [#dfn[CS client]], [`CORE`, `CS`, `SEC`, `PRIV` and `STMT` requirements],
   [#dfn[BR client]], [everything a CS client satisfies, `BR` and `ED` requirements, and Annex A],
   [#dfn[SE client]], [everything a CS client satisfies and `SE` requirements],
   [#dfn[Relay]], [`RL` requirements],
@@ -451,6 +450,9 @@ branch.
   operation and snapshot by its root digest, so that the signature covers their content.
 ]
 
+The transition record of an epoch lists its publishers. A client gets the publishers of epoch 0 and the
+administrator key with its first capability, through a channel that the relay does not control.
+
 #req("BR-5", "proposal")[
   #strong[Replicated data.] The content of a branch #must be one SPARQL-CRDT dataset
   #cite("SPARQL-CRDT") in the format `sparq-crdt-delta/1`, composed as @sec-delta requires. A client
@@ -461,7 +463,8 @@ branch.
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
   parents, except that a client without earlier state #may start at a commit that names a snapshot.
   A rejected or incomplete commit #mustnot change the dataset. The amount of data held back #must be
-  bounded.
+  bounded. The client #should show rejected commits to the user, since a silent rejection looks like
+  missing data.
 ]
 
 #req("BR-7", "proposal")[
@@ -470,9 +473,7 @@ branch.
   remaining members only. The signed transition record #must state one history policy:
   `forward-only`, where earlier epochs stay readable to former members, or `history-rekeyed`, where the
   transition commit names a snapshot sealed under the new epoch and old ciphertext is scheduled for
-  deletion. There
-  is no default. Neither policy is forward secrecy or recovery from compromise, and an
-  implementation #mustnot describe it as such.
+  deletion. There is no default. Neither policy is forward secrecy or recovery from compromise.
 ]
 
 #req("BR-8", "proposal")[
@@ -667,26 +668,29 @@ This holds for Carol even under `history-rekeyed`, because the snapshot must kee
 context. Skolem IRIs also contain the replica identifier, so query results and exports that contain
 such IRIs reveal it outside the branch.
 
-A new replica identifier for each epoch is not required, because it hides little: the old identifiers
-stay in every causal context, and commits still name their authors. A deployment that does replace
-identifiers #must draw the new one at random, #must start a new counter lineage with it, #mustnot use
-the old one again, and #mustnot describe the change as anonymity.
+Replacing replica identifiers at each epoch is not required, because it hides little: the old identifiers
+stay in every causal context, and commits still name their authors.
+
+#req("ED-13", "proposal")[
+  A client that replaces its replica identifier #must draw the new one at random, #must start a new
+  counter lineage with it, #mustnot use the old one again, and #mustnot describe the change as anonymity.
+]
 
 == Profile SE cannot be combined with this section
 
 SPARQL-CRDT identifies a quad by term equality. Sealed literals are random, so two replicas that add
 the same value add two different quads, and a new epoch would have to replace every sealed term,
 which rewrites replicated data. A server that merges sealed literals would also see all structure and
-causal metadata. A branch #mustnot therefore contain sealed literals as a substitute for `ED-1`.
+causal metadata. Sealed literals therefore do not replace `ED-1`.
 
 = Security considerations <sec-security>
 
 == Assumptions
 
 The design relies on the suite's primitives, on correct random numbers, on uncompromised client
-devices, and on authentic owner, administrator and recipient keys. The composition of the
-primitives has had #strong[no external cryptographic review]. Tests and test vectors show that
-implementations agree. They do not show that the design is secure.
+devices, and on authentic owner, administrator and recipient keys. Nobody outside the project has
+reviewed how the primitives are combined. Tests and golden vectors show that implementations agree, not
+that the design is secure.
 
 == What each party learns <sec-leakage>
 
@@ -728,9 +732,12 @@ graph can identify a person.
 Encryption and signatures do not make a server honest. A host or relay can delete or withhold data
 and can serve an old state. A client detects an older state than one it has already accepted
 (`CS-KEY-3`, `CS-MAN-2`). A new client has nothing to compare with. A server can also show different
-clients different valid histories. Clients detect this only if they compare manifest digests or
-frontiers through another channel, or if one of them receives commits from both histories. Clients
-#should offer a way to compare them.
+clients different valid histories, which one client alone cannot detect.
+
+#req("SEC-1", "proposal")[
+  A client #should let its user compare the digest of the accepted manifest, or the frontier, with
+  that of another client through a channel that the server does not control.
+]
 
 == Readers, writers and administrators
 
@@ -764,26 +771,26 @@ not remove that assumption.
 
 == Removal is not forward secrecy
 
-A new epoch protects content written afterwards from a removed member who gets no new key. It does
-not protect earlier content from anyone who held the keys, and a read secret that leaks later opens
-all recorded ciphertext of its epoch. This follows from the requirement that new members can read
-existing data. A user interface #mustnot say that removal takes data back.
+A new epoch protects content written afterwards from a removed member who gets no new key. A read secret
+that leaks later still opens all recorded ciphertext of its epoch. This follows from the requirement
+that new members can read existing data.
 
 == Denial of service
 
-Anyone who can publish can make clients fetch and decrypt large objects or hold incomplete
-commits. `CORE-6` and `BR-6` require limits. Clients #should make rejected commits visible to the
-user, since a silent rejection looks like missing data.
+Anyone who can publish can make clients fetch and decrypt large objects or hold incomplete commits.
+`CORE-6` and `BR-6` require limits for this reason.
 
 = Privacy considerations and disclosure statement <sec-privacy>
 
-A recipient key identifier is a hash of a public key. A host that can find a person's public key,
-for example in a WebID profile document, can test whether that person is a recipient. A client #should
-use a separate key for each device, and #may use a separate key for each collection to prevent this
-test. In Profile BR recipient-wrapped capabilities #should travel outside the relay.
+A recipient key identifier is a hash of a public key. A host that can find a person's public key, for
+example in a WebID profile document, can test whether that person is a recipient. A relay links a
+member's topics through the connection, account, administrator key and publisher key.
 
-A relay links a member's topics through the connection, account, administrator key and publisher key.
-Using a different publisher and administrator key for each branch removes the last two links only.
+#req("PRIV-1", "proposal")[
+  A client #should use a separate recipient key for each device. It #may use a separate recipient key
+  for each collection, which prevents the test above, and separate publisher and administrator keys for
+  each branch. Capabilities #should travel outside the relay, even when they are wrapped.
+]
 
 == Disclosure statement <sec-statement>
 
@@ -1042,12 +1049,11 @@ transition = {
 
 #emph[This annex is informative.]
 
-Zero-knowledge proofs and secure multi-party computation address other questions than this document: whether an
-answer is consistent with committed data, and how data owners can compute jointly without exchanging
-their data. Both start from plaintext at its owner, so neither is a form of encrypted storage. A client could
-prove an answer about its decrypted dataset with the method of #cite("ZKSPARQL"). No requirement here depends on
-that. The sparq zero-knowledge and multi-party crates are research-grade and externally unaudited, and no
-soundness claim is made, or may be made, until the external audit (`sq-qhy4`) is complete.
+A zero-knowledge proof can show that an answer is consistent with committed data. Secure multi-party
+computation lets data owners compute jointly without exchanging their data. Both start from plaintext at its
+owner, so neither is encrypted storage. A client could prove an answer about its decrypted dataset with
+the method of #cite("ZKSPARQL"). The sparq crates for both are research-grade and externally unaudited,
+and no soundness claim is made, or may be made, until the external audit (`sq-qhy4`) is complete.
 
 #set heading(numbering: none)
 

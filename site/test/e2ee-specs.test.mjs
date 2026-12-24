@@ -25,7 +25,7 @@ test("requirement ids are unique, and every id the text mentions is defined", ()
   assert.ok(ids.length > 30);
   assert.equal(new Set(ids).size, ids.length);
   const mentioned = [
-    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|SE|BR|RL|ED|STMT)-\d+)`/g),
+    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|SE|BR|RL|ED|SEC|PRIV|STMT)-\d+)`/g),
   ].map((m) => m[1]);
   assert.ok(mentioned.length > 5);
   for (const id of mentioned) assert.ok(ids.includes(id), `undefined requirement ${id}`);
