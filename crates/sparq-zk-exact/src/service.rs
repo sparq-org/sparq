@@ -761,9 +761,9 @@ fn canonical_json_request_matches_the_default_profile() {
     let (bytes, digest) = request_bytes(&req).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "7a45e5110e39c26afbbb722b0c1beb6183cd42e490f95855eb73f991d2156ca9"
+        "fe8f28e679848d3bc558bd24924ae7235fbb1fef297c732037cf7bed249c0fc3"
     );
-    assert_eq!(mb(&digest), "unZIPZIhnDJfb7Nc-GJ9AkdmwkINDJPgseOnEl-ITeIQ");
+    assert_eq!(mb(&digest), "uv325dKwztxe0pbYGa-zB6Sk_OGR4RC3ZlYQhcSrP_V0");
     StoredRequest::check_profile(&bytes).unwrap();
     let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
     let parsed = parse(&bytes).unwrap();
@@ -814,7 +814,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     let bytes = presentation(&req, &e);
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "7a03a5c1c12a8e2313a535aacff7785f1edf13d4723d69e6c060022719f73b7e"
+        "6ccf3f89afcbb7c97915e2640e720e61d65c3e31aecb0cf063f38d655592d1d5"
     );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(crate::Select::read(&doc["result"]).unwrap(), select);
@@ -831,8 +831,8 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x54a0a3f4c1eaac68bee3a0eb75f4827b_u128),
-            Fr::from(0xb63bcecf116dbc4f4f3519b6054b4f7b_u128),
+            Fr::from(0x96266b9ff42cbe1e3f359edb10b7d343_u128),
+            Fr::from(0x99f29004afd05e27007d0d24459023bf_u128),
         ]
     );
 }
@@ -844,7 +844,7 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
     assert_eq!(screen(&bytes), Ok(()));
     let valid: Value = serde_json::from_slice(&bytes).unwrap();
     let mut wrong = valid.clone();
-    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v11".into();
+    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v12".into();
     let mut wrong_type = valid.clone();
     wrong_type["type"] = "QueryResponse".into();
     let mut wrong_method = valid.clone();

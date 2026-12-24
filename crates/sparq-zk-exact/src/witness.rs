@@ -3,10 +3,10 @@ use crate::{
     statement::{commit, Statement},
     Approved, Digest, Error, IssuerKey, Plan, Request, Result, VerifierKey,
 };
-use ark_bn254::{Bn254, Fr};
-use ark_ec::AffineRepr;
+use ark_bn254::{Bn254, Fr, G1Projective};
+use ark_ec::{AffineRepr, VariableBaseMSM};
 use ark_ed_on_bn254::{EdwardsAffine, Fr as Scalar};
-use ark_ff::{BigInteger, PrimeField, UniformRand};
+use ark_ff::{BigInteger, PrimeField, UniformRand, Zero};
 use ark_groth16::{Groth16, Proof};
 use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystem, SynthesisMode};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -596,10 +596,32 @@ impl VerifierKey {
             }
             statement.bind_revealed(messages, pairs);
         }
-        let u = statement.public();
-        if !Groth16::<Bn254>::verify_proof(&self.prepared, &proof, &[u])? {
+        if !self.accepts(&proof, &statement.public())? {
             return Err(Error::Proof);
         }
         Ok(())
+    }
+
+    /// Check a proof against exactly the inputs that this key defines.
+    pub(crate) fn accepts(&self, proof: &Proof<Bn254>, inputs: &[Fr]) -> Result<bool> {
+        let [constant, points @ ..] = self.prepared.vk.gamma_abc_g1.as_slice() else {
+            return Err(Error::Key);
+        };
+        // Arkworks ignores the excess of either list.
+        if points.len() != inputs.len() {
+            return Err(Error::Plan);
+        }
+        // Public values only. Padding contributes nothing.
+        let (points, inputs): (Vec<_>, Vec<_>) = points
+            .iter()
+            .zip(inputs)
+            .filter(|(_, x)| !x.is_zero())
+            .unzip();
+        let sum = G1Projective::msm_unchecked(&points, &inputs) + constant;
+        Ok(Groth16::<Bn254>::verify_proof_with_prepared_inputs(
+            &self.prepared,
+            proof,
+            &sum,
+        )?)
     }
 }

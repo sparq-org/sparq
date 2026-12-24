@@ -89,6 +89,7 @@ fn repeated_column_moves_to_b_in_both_products() {
     let (x, y, z) = (row(2), row(3), row(4));
     let outputs = vec![row(1), row(0)];
     let mut t = Template {
+        inputs: 2,
         matrices: vec![
             vec![x.clone(), x.clone()],
             vec![y.clone(), z.clone()],
@@ -109,8 +110,8 @@ fn base_matrix_matches_the_ordered_profile() {
     assert_eq!(
         TEMPLATE.digest(),
         [
-            172, 205, 16, 119, 19, 246, 184, 56, 248, 1, 84, 163, 233, 54, 193, 134, 161, 84, 15,
-            88, 41, 244, 82, 32, 68, 17, 99, 30, 119, 135, 173, 79,
+            94, 134, 132, 167, 60, 129, 126, 190, 212, 79, 235, 194, 63, 4, 220, 210, 207, 236, 31,
+            219, 209, 129, 157, 95, 56, 88, 233, 130, 44, 112, 123, 98,
         ]
     );
 }
@@ -131,6 +132,7 @@ fn retain_original_on_either_cost_tie() {
     ] {
         let c = vec![row(&[1]); a.len()];
         let mut t = Template {
+            inputs: 2,
             matrices: vec![a, b, c],
             variables: 6,
             domain: Domain::new(4).unwrap(),

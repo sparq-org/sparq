@@ -255,6 +255,11 @@ impl Program {
             1 + self.output.len()
         }
     }
+    // The relation lines each live row up with one released row. Only a
+    // resolver or a product matches many rows with one released run.
+    fn aligned(&self) -> bool {
+        self.resolver.is_none() && self.product.is_none()
+    }
     fn tie(&self) -> Tie {
         if let Some(index) = self.object_tie {
             Tie::Object(index)
@@ -276,7 +281,8 @@ impl Program {
         }
         self.pack(select, graph)
     }
-    fn pack(&self, select: Option<Select>, graph: Option<Construct>) -> Result<Release> {
+    // The query constants lead the released words.
+    fn constants(&self) -> Vec<Fr> {
         let mut words = self
             .params
             .iter()
@@ -285,6 +291,10 @@ impl Program {
         if let Some(op) = &self.text {
             words.extend(op.parameters());
         }
+        words
+    }
+    fn pack(&self, select: Option<Select>, graph: Option<Construct>) -> Result<Release> {
+        let mut words = self.constants();
         let triples = graph.as_ref().map(Construct::rows);
         if let Some(s) = select.as_ref().or(triples.as_ref()) {
             let names = self.names.as_ref().unwrap_or(&s.variables);
@@ -307,7 +317,7 @@ impl Program {
             let end = words.len() + self.limit * self.run_width();
             let mut prior = None;
             let mut blanks = vec![];
-            for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
+            for run in s.rows.chunk_by(|a, b| !self.aligned() && a == b) {
                 if self.ordered {
                     let key = term_order(&run[0], self.tie());
                     // Public adjacent descent requires a strict hidden key change.
@@ -430,7 +440,8 @@ impl Program {
                 dictionary.insert(encode(t).expect("imported")[0], t.clone());
             }
         }
-        let rows = db.run(&Cs::None, self, &mut vec![])?;
+        let constants = self.constants().into_iter().map(Wire::Constant);
+        let rows = db.run(self, &constants.collect::<Vec<_>>())?;
         let answer = any(&rows).value()?;
         if self.names.is_none() && !self.construct() {
             return Ok((answer, self.blank()));
@@ -561,14 +572,8 @@ impl Program {
         }
         Ok((answer, release))
     }
-    pub fn enforce(
-        &self,
-        cs: &Cs,
-        db: &mut Database,
-        r: &Release,
-        words: &mut Vec<Wire>,
-    ) -> Synth<Bit> {
-        let rows = db.run(cs, self, words)?;
+    pub fn enforce(&self, cs: &Cs, db: &mut Database, r: &Release, words: &[Wire]) -> Synth<Bit> {
+        let rows = db.run(self, words)?;
         if (self.text.is_some() && db.images.len() != rows.len())
             || (self.resolver.is_some() && db.references.len() != rows.len())
         {
@@ -587,15 +592,20 @@ impl Program {
                 labels.push(wire);
             }
             let patterns = self.text.as_ref().map_or(0, |op| op.parameters().len());
-            let public = r.words[3 * self.params.len() + patterns..]
-                .iter()
-                .map(|&x| alloc(cs, x))
-                .collect::<Synth<Vec<_>>>()?;
+            let public = &words[3 * self.params.len() + patterns..];
             let total = rows
                 .iter()
                 .fold(constant(0), |n, r| n + Wire::from(r.live.clone()));
             total.enforce_equal(&public[0])?;
-            let mut used = vec![Bit::FALSE; self.label_capacity];
+            let mut used = vec![constant(0); self.label_capacity];
+            // Released labels are numbered by first occurrence, which `pack`
+            // checks, so a cell never names one past its own position. A
+            // graph keeps its canonical identifiers instead.
+            let mut seen = if self.construct() {
+                self.label_capacity
+            } else {
+                0
+            };
             let positions = if self.ordered {
                 r.positions
                     .iter()
@@ -609,6 +619,7 @@ impl Program {
                 pos.conditional_enforce_equal(&constant(0), &!active)?;
             }
             let mut previous = constant(0);
+            let mut targets = vec![];
             let operands = self
                 .product
                 .map(|op| db.products(op, &rows, self.output[0]))
@@ -632,23 +643,28 @@ impl Program {
                 }
                 let mut target = vec![];
                 for id in &run[1..] {
+                    seen += 1;
                     let mut expected = id.clone();
-                    let mut blank = Bit::FALSE;
-                    for (i, b) in labels.iter().enumerate() {
-                        let pick = id.is_eq(&constant(i as u64 + 1))?;
-                        expected = pick.select(b, &expected)?;
-                        used[i] |= &pick;
-                        blank |= pick;
+                    let mut blank = constant(0);
+                    for (i, b) in labels.iter().enumerate().take(seen) {
+                        // At most one pick is set, so sums replace the
+                        // selections and disjunctions.
+                        let pick = Wire::from(id.is_eq(&constant(i as u64 + 1))?);
+                        expected += &pick * (b - id);
+                        used[i] += &pick;
+                        blank += pick;
                     }
                     target.push((expected, blank));
+                }
+                if !self.ordered {
+                    targets.push((run[0].clone(), target));
+                    continue;
                 }
                 let mut count = constant(0);
                 let mut rank = constant(0);
                 for (j, row) in rows.iter().enumerate() {
                     let mut hit = row.live.clone();
-                    if self.ordered {
-                        hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
-                    }
+                    hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
                     for (&v, (expected, blank)) in self.output.iter().zip(&target) {
                         if self.text.is_some() {
                             hit &= db.images[j].is_eq(expected)?;
@@ -656,32 +672,153 @@ impl Program {
                         }
                         let cell = row.get(v);
                         hit &= cell.id.is_eq(expected)?
-                            & cell.kind.is_eq(&constant(BLANK))?.is_eq(blank)?;
+                            & Wire::from(cell.kind.is_eq(&constant(BLANK))?).is_eq(blank)?;
                     }
-                    if self.ordered {
-                        rank += hit.select(&row.order, &constant(0))?;
-                    }
+                    rank += hit.select(&row.order, &constant(0))?;
                     count += Wire::from(hit);
                 }
                 let active = run[0].is_neq(&constant(0))?;
-                if self.ordered {
-                    // Each position has exactly one preimage. A row has one
-                    // position and total cardinality covers the entire input.
-                    count.enforce_equal(&Wire::from(active.clone()))?;
-                    let step = Wire::from(run[0].is_eq(&constant(2))?);
-                    let delta = active.select(&(&rank - previous - step), &constant(0))?;
-                    let _ = delta.to_bits_le_with_top_bits_zero(14)?;
-                    previous = rank;
-                } else {
-                    count.conditional_enforce_equal(&run[0], &active)?;
+                // Each position has exactly one preimage. A row has one
+                // position and total cardinality covers the entire input.
+                count.enforce_equal(&Wire::from(active.clone()))?;
+                let step = Wire::from(run[0].is_eq(&constant(2))?);
+                let delta = active.select(&(&rank - previous - step), &constant(0))?;
+                let _ = delta.to_bits_le_with_top_bits_zero(14)?;
+                previous = rank;
+            }
+            if self.aligned() && !self.ordered {
+                let mut cells = vec![];
+                for (j, row) in rows.iter().enumerate() {
+                    let mut own = vec![Wire::from(row.live.clone())];
+                    if self.text.is_some() {
+                        own.extend([db.images[j].clone(), constant(0)]);
+                    } else {
+                        for &v in &self.output {
+                            let cell = row.get(v);
+                            let blank = cell.kind.is_eq(&constant(BLANK))?;
+                            own.extend([cell.id.clone(), blank.into()]);
+                        }
+                    }
+                    cells.push(own);
                 }
+                align(cs, cells, &targets)?;
             }
-            for (on, id) in used.iter().zip(labels) {
-                id.is_neq(&constant(0))?.enforce_equal(on)?;
+            for (count, id) in used.iter().zip(labels) {
+                id.is_neq(&constant(0))?
+                    .enforce_equal(&count.is_neq(&constant(0))?)?;
             }
-            words.extend(public);
         }
         Ok(any(&rows))
+    }
+}
+
+// Equality of two bags. A network of private conditional swaps permutes the
+// evaluated rows. Whatever the switches do, the outcome is a permutation, so
+// comparing it with the released list position by position proves that the
+// live rows and the released rows agree with their multiplicities. The
+// verifier writes one for each released row and zero for padding.
+fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)]) -> Synth<()> {
+    let mut order = if cs.is_in_setup_mode() {
+        vec![0; rows.len()]
+    } else {
+        route(&rows, targets)?
+    };
+    for (i, j) in network(rows.len()) {
+        let swap = order[i] > order[j];
+        if swap {
+            order.swap(i, j);
+        }
+        let swap = Wire::from(Bit::new_witness(cs.clone(), || Ok(swap))?);
+        for column in 0..rows[i].len() {
+            let shift = &swap * (&rows[j][column] - &rows[i][column]);
+            rows[i][column] += &shift;
+            rows[j][column] -= shift;
+        }
+    }
+    let unused = constant(0);
+    for i in 0..rows.len().max(targets.len()) {
+        let row = rows.get(i);
+        let target = targets.get(i);
+        let live = row.map_or(&unused, |r| &r[0]);
+        live.enforce_equal(target.map_or(&unused, |t| &t.0))?;
+        if let (Some(row), Some((live, cells))) = (row, target) {
+            for (own, (id, blank)) in row[1..].chunks_exact(2).zip(cells) {
+                (live * (&own[0] - id)).enforce_equal(&unused)?;
+                (live * (&own[1] - blank)).enforce_equal(&unused)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Give each live row the first free released position with equal cells, and
+// every other row the remaining positions in order.
+fn route(rows: &[Vec<Wire>], targets: &[(Wire, Vec<(Wire, Wire)>)]) -> Synth<Vec<usize>> {
+    let mut free = std::collections::HashMap::<Vec<Fr>, Vec<usize>>::new();
+    let mut taken = vec![false; rows.len()];
+    for (i, (live, cells)) in targets.iter().enumerate().rev() {
+        let mut key = vec![live.value()?];
+        for (id, blank) in cells {
+            key.extend([id.value()?, blank.value()?]);
+        }
+        if key[0] != Fr::from(0) && i < rows.len() {
+            free.entry(key).or_default().push(i);
+        }
+    }
+    let mut order = vec![];
+    for row in rows {
+        let key = row.iter().map(|w| w.value()).collect::<Synth<Vec<_>>>()?;
+        let position = free.get_mut(&key).and_then(Vec::pop);
+        if let Some(i) = position {
+            taken[i] = true;
+        }
+        order.push(position);
+    }
+    let mut rest = (0..rows.len()).filter(|&i| !taken[i]);
+    Ok(order
+        .into_iter()
+        .map(|p| p.unwrap_or_else(|| rest.next().expect("one position per row")))
+        .collect())
+}
+
+// Batcher's merge exchange (Knuth, volume 3, algorithm 5.2.2M). It sorts any
+// length, so suitable switches exist for every routing.
+fn network(n: usize) -> Vec<(usize, usize)> {
+    let mut pairs = vec![];
+    let top = n.next_power_of_two() / 2;
+    let mut p = top;
+    while p > 0 {
+        let (mut q, mut r, mut d) = (top, 0, p);
+        loop {
+            pairs.extend((0..n - d).filter(|i| i & p == r).map(|i| (i, i + d)));
+            if q == p {
+                break;
+            }
+            d = q - p;
+            q /= 2;
+            r = p;
+        }
+        p /= 2;
+    }
+    pairs
+}
+
+#[test]
+fn the_network_sorts_every_zero_one_input() {
+    for n in 0..=13 {
+        let pairs = network(n);
+        for input in 0..1u32 << n {
+            let mut bits = input;
+            for &(i, j) in &pairs {
+                if bits >> i & 1 > bits >> j & 1 {
+                    bits ^= 1 << i | 1 << j;
+                }
+            }
+            assert_eq!(
+                bits.count_ones(),
+                (n as u32) - bits.trailing_zeros().min(n as u32)
+            );
+        }
     }
 }
 

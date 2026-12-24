@@ -74,7 +74,7 @@ fn derive(entropy: &[u8; 64], z: &[Fr], vk: &Digest, artifact: &Digest) -> Resul
         return Err(Error::Plan);
     };
     // Hash the length-prefixed canonical private assignment without making
-    // another serialized copy. The sole public wire binds the full statement.
+    // another serialized copy. The first public wire binds the full statement.
     let mut hash = Sha256::new();
     let encoded = witness.serialize_compressed(&mut hash);
     let mut digest = Zeroizing::new([0u8; 32]);

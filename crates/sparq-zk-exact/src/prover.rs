@@ -60,7 +60,7 @@ impl Prover {
         cached: Option<&Self>,
     ) -> Result<Self> {
         let n = t.domain.size();
-        if n != pk.h_query.len() + 1 || n != (t.matrices[0].len() + 2).next_power_of_two() {
+        if n != pk.h_query.len() + 1 || n != (t.matrices[0].len() + t.inputs).next_power_of_two() {
             return Err(Error::Plan);
         }
         let transform = match cached {
@@ -121,7 +121,7 @@ impl Prover {
                     *r,
                     *s,
                     &t.matrices,
-                    2,
+                    t.inputs,
                     t.matrices[0].len(),
                     z,
                 )?)
@@ -145,7 +145,7 @@ impl Prover {
                 let b1 = plan.b.run(&pk.b_g1_query, &scalars)? + pk.beta_g1;
                 let b2 =
                     plan.b2.run(&pk.b_g2_query, &scalars)? + pk.vk.beta_g2 + pk.vk.delta_g2 * s;
-                let l = plan.l.run(&pk.l_query, &scalars[2..])?;
+                let l = plan.l.run(&pk.l_query, &scalars[t.inputs..])?;
                 let high = plan.h.run(&pk.h_query, &h)?;
                 // s*A already includes r*s*delta. Using unblinded B1 here
                 // cancels the +r*s*delta and -r*s*delta of the stock formula.

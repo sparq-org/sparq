@@ -23,7 +23,8 @@ pub(crate) fn cross_verify(
     let ordinary = relation.clone().assign_with(t.variables, false).unwrap();
     let hinted = relation.assign_with(t.variables, true).unwrap();
     assert_eq!(ordinary.len(), hinted.len());
-    assert_eq!(ordinary[..2], [Fr::ONE, public]);
+    assert_eq!(ordinary[0], Fr::ONE);
+    assert_eq!(ordinary[1..t.inputs], public);
     for (i, (a, b)) in ordinary.iter().zip(&hinted).enumerate() {
         assert_eq!(a, b, "wire {i}");
     }
@@ -43,7 +44,7 @@ pub(crate) fn cross_verify(
     let mut reference = LibsnarkReduction::witness_map_from_matrices::<
         Fr,
         GeneralEvaluationDomain<Fr>,
-    >(&t.matrices, 2, t.matrices[0].len(), &ordinary)
+    >(&t.matrices, t.inputs, t.matrices[0].len(), &ordinary)
     .unwrap();
     assert_eq!(reference.pop(), Some(Fr::ZERO));
     assert_eq!(*quotient, reference);
@@ -53,15 +54,29 @@ pub(crate) fn cross_verify(
     let actual = fast.blinded(key, &hinted, &[r, s]).unwrap();
     for proof in [&expected, &actual] {
         assert_eq!(proof.compressed_size(), 128);
-        assert!(Groth16::<Bn254>::verify_proof(&key.verifier.prepared, proof, &[public]).unwrap());
-        assert!(!Groth16::<Bn254>::verify_proof(
-            &key.verifier.prepared,
-            proof,
-            &[public + Fr::ONE]
-        )
-        .unwrap());
+        assert!(Groth16::<Bn254>::verify_proof(&key.verifier.prepared, proof, &public).unwrap());
     }
+    every_input_is_bound(&key.verifier, &expected, &public);
     assert_eq!(actual, expected);
+}
+
+// The verifier accepts exactly this list. A change of any single word, padding
+// included, and any other length must fail, with an otherwise honest proof.
+fn every_input_is_bound(key: &crate::VerifierKey, proof: &Proof<Bn254>, public: &[Fr]) {
+    assert!(key.accepts(proof, public).unwrap());
+    let mut changed = public.to_vec();
+    for i in 0..public.len() {
+        for other in [public[i] + Fr::ONE, -public[i], Fr::ZERO] {
+            if other != public[i] {
+                changed[i] = other;
+                assert!(!key.accepts(proof, &changed).unwrap(), "input {i}");
+            }
+        }
+        changed[i] = public[i];
+    }
+    assert_eq!(key.accepts(proof, &public[1..]), Err(Error::Plan));
+    changed.push(Fr::ZERO);
+    assert_eq!(key.accepts(proof, &changed), Err(Error::Plan));
 }
 
 #[test]
@@ -88,7 +103,7 @@ fn fresh_blinding_and_wrong_witness() {
     let compare = |r, s| {
         let proof = fast.blinded(&key, &z, &[r, s]).unwrap();
         assert_eq!(proof, Prover::Arkworks.blinded(&key, &z, &[r, s]).unwrap());
-        assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
+        assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &public).unwrap());
         proof
     };
     let base = compare(Fr::ZERO, Fr::ZERO);
@@ -127,12 +142,12 @@ fn fresh_blinding_and_wrong_witness() {
             Bn254::pairing(key.pk.delta_g1, a.b - b.b)
         );
         for proof in [a, b] {
-            assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
+            assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &public).unwrap());
         }
         assert_eq!(prover.prove(&key, wrong.clone()), Err(Error::Proof));
         let check = |z: &[Fr]| prover.blinded(&key, z, &[Fr::ONE, Fr::ONE]);
         assert_eq!(check(&z[1..]), Err(Error::Plan));
-        for i in [0, 1, 2, z.len() - 1] {
+        for i in [0, 2, 3, z.len() - 1] {
             z[i] += Fr::ONE;
             assert_eq!(
                 check(&z),
@@ -140,6 +155,16 @@ fn fresh_blinding_and_wrong_witness() {
             );
             z[i] -= Fr::ONE;
         }
+        // No row reads the binding of the whole statement. A proof made for
+        // another binding verifies under that binding and no other.
+        z[1] += Fr::ONE;
+        let other = check(&z).unwrap();
+        let accepts = |public: &[Fr]| {
+            Groth16::<Bn254>::verify_proof(&owner.prepared, &other, public).unwrap()
+        };
+        assert!(!accepts(&public));
+        assert!(accepts(&z[1..=public.len()]));
+        z[1] -= Fr::ONE;
     }
     // Even a locally inconsistent query plan must return an error.
     let Prover::Portable(plan) = &mut fast else {

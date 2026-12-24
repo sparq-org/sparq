@@ -49,11 +49,13 @@ fn take<'a>(input: &mut &'a [u8], size: usize) -> crate::Result<&'a [u8]> {
     Ok(bytes)
 }
 
-// The constant and the single statement input have one IC point each.
-// The prefix length is independent of the encoded vector length.
+// The constant and each public input have one point at the end of the key.
+// Bound their encoded count by the input before trusting it for a split.
 pub(super) fn split_vk(bytes: &[u8]) -> crate::Result<(&[u8], &[u8])> {
-    let size = VerifyingKey::<Bn254>::default().compressed_size() + 2 * G1_BYTES;
-    bytes.split_at_checked(size).ok_or(Error::Key)
+    let fixed = VerifyingKey::<Bn254>::default().compressed_size() - 8;
+    let mut rest = bytes.get(fixed..).ok_or(Error::Key)?;
+    vector(&mut rest, G1_BYTES)?;
+    Ok(bytes.split_at(bytes.len() - rest.len()))
 }
 
 fn vector<'a>(input: &mut &'a [u8], width: usize) -> crate::Result<&'a [u8]> {
@@ -111,7 +113,7 @@ impl Artifact {
             return Err(Error::Capacity);
         }
         let (mut vk_bytes, mut input) = split_vk(bytes)?;
-        let vk = read(&mut vk_bytes)?;
+        let vk: VerifyingKey<Bn254> = read(&mut vk_bytes)?;
         if !vk_bytes.is_empty() {
             return Err(Error::Key);
         }
@@ -128,7 +130,7 @@ impl Artifact {
         if !input.is_empty()
             || a.len() != b1.len()
             || a.len() / G1_BYTES != b2.len() / G2_BYTES
-            || a.len() != l.len() + 2 * G1_BYTES
+            || a.len() != l.len() + vk.gamma_abc_g1.len() * G1_BYTES
             || powers.len() != h.len() + 2 * G1_BYTES
         {
             return Err(Error::Key);

@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 // bounds to constants before proving and to allocated fields during synthesis.
 trait BoundedField {
     fn require_zero(&self) -> Result<()>;
+    fn require_zero_when(&self, on: &Bit) -> Result<()>;
     fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>>;
 }
 impl BoundedField for Wire {
@@ -39,6 +40,14 @@ impl BoundedField for Wire {
             return Ok(());
         }
         self.enforce_equal(&constant(0))
+    }
+    // One row for a product, instead of one for it and one for its value.
+    fn require_zero_when(&self, on: &Bit) -> Result<()> {
+        let on = Wire::from(on.clone());
+        if self.is_constant() || on.is_constant() {
+            return (on * self).require_zero();
+        }
+        on.mul_equals(self, &constant(0))
     }
     fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>> {
         let (bits, rest) = self.to_bits_le_with_top_bits_zero(width)?;
@@ -110,6 +119,10 @@ impl Cell {
         // A bounded integral multiple of the fixed unit, including the
         // rounded quotient for AVG.
         let _ = (&v + Fr::from(1u128 << 125)).bounded_bits(126)?;
+        Self::in_range(v, decimal, zero_scale)
+    }
+    // For a value that is in range by construction.
+    fn in_range(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
         Ok(Self {
             id: &v
                 + numeric_base()
@@ -379,12 +392,23 @@ impl Database {
                 let mut unique = on.clone();
                 // Each canonical credential is already a set. Only earlier
                 // credentials can duplicate a triple in the default merge.
-                for other in &rows[..prior] {
-                    let mut same = other.live.clone();
-                    for (a, b) in other.cells.iter().zip(&cells) {
-                        same &= a.id.is_eq(&b.id)?;
+                // An unused row has zero cells and never equals a live one.
+                // The schema fixes the predicate of a named page.
+                let positions: &[usize] = if schema::named(page).is_some() {
+                    &[0, 2]
+                } else {
+                    &[0, 1, 2]
+                };
+                if prior > 0 {
+                    let mut copies = constant(0);
+                    for other in &rows[..prior] {
+                        let mut same = Bit::TRUE;
+                        for &k in positions {
+                            same &= other.cells[k].id.is_eq(&cells[k].id)?;
+                        }
+                        copies += Wire::from(same);
                     }
-                    unique &= !same;
+                    unique &= copies.is_eq(&constant(0))?;
                 }
                 rows.push(Triple {
                     live: on,
@@ -454,25 +478,18 @@ impl Database {
         }
         Ok(roots)
     }
-    pub(super) fn run(&mut self, cs: &Cs, p: &Program, words: &mut Vec<Wire>) -> Result<Vec<Row>> {
-        for t in &p.params {
-            let [i, k, v] = promotion::encode(t).expect("admitted");
-            let x = Cell {
-                id: alloc(cs, i)?,
-                kind: alloc(cs, k)?,
-                value: alloc(cs, v)?,
-            };
-            words.extend([x.id.clone(), x.kind.clone(), x.value.clone()]);
-            self.params.push(x);
-        }
+    /// Evaluate over the opened tables. The public words start with the
+    /// query constants and the text parameters.
+    pub(super) fn run(&mut self, p: &Program, public: &[Wire]) -> Result<Vec<Row>> {
+        let (params, public) = public.split_at(3 * p.params.len());
+        self.params.extend(params.chunks_exact(3).map(|x| Cell {
+            id: x[0].clone(),
+            kind: x[1].clone(),
+            value: x[2].clone(),
+        }));
         if let Some(op) = &p.text {
-            let params = op
-                .parameters()
-                .into_iter()
-                .map(|v| alloc(cs, v))
-                .collect::<Result<Vec<_>>>()?;
-            self.images = text::images(op, &self.name_words, &params)?;
-            words.extend(params);
+            let params = &public[..op.parameters().len()];
+            self.images = text::images(op, &self.name_words, params)?;
         }
         for (i, key) in &self.lookup_keys {
             key.enforce_equal(&self.params[*i].id)?;
@@ -835,6 +852,27 @@ impl Database {
                     }
                     keep.push((distinct, values, errors));
                 }
+                // Rows i and j share a group when both are live and agree on
+                // the keys. The relation is symmetric, so visit each pair
+                // once. A dead row takes a first key that no term encodes to.
+                let first = keys
+                    .iter()
+                    .take(1)
+                    .flat_map(|&v| rows.iter().enumerate().map(move |(i, r)| (i, r, v)))
+                    .map(|(i, r, v)| {
+                        r.live
+                            .select(&r.get(v).id, &Wire::Constant(-Fr::from(i as u64 + 1)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut pairs = vec![];
+                for (i, key) in first.iter().enumerate() {
+                    let mut line = vec![];
+                    for j in 0..i {
+                        let rest = rows[i].same(&rows[j], keys.iter().skip(1).copied())?;
+                        line.push(key.is_eq(&first[j])? & rest);
+                    }
+                    pairs.push(line);
+                }
                 for i in 0..if keys.is_empty() { 1 } else { rows.len() } {
                     let mut row = Row::unit();
                     if !keys.is_empty() {
@@ -843,13 +881,22 @@ impl Database {
                             row.cells.insert(v, rows[i].get(v));
                         }
                     }
-                    let mut group = vec![];
-                    for (j, r) in rows.iter().enumerate() {
-                        let member = &r.live & row.same(r, keys.iter().copied())?;
-                        if j < i {
-                            row.live &= !&member;
-                        }
-                        group.push(member);
+                    let group = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, r)| {
+                            if keys.is_empty() || i == j {
+                                r.live.clone()
+                            } else {
+                                pairs[i.max(j)][i.min(j)].clone()
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    if i > 0 {
+                        let earlier = group[..i]
+                            .iter()
+                            .fold(constant(0), |n, member| n + Wire::from(member.clone()));
+                        row.live &= earlier.is_eq(&constant(0))?;
                     }
                     for (agg, (first, values, errors)) in aggs.iter().zip(&keep) {
                         let cell = self.aggregate(agg, values.as_deref(), &group, first, errors)?;
@@ -945,7 +992,8 @@ impl Database {
             count += Wire::from(on);
         }
         match agg.name {
-            F::Count => Cell::number(count * Fr::from(SCALE), Bit::FALSE, Bit::FALSE),
+            // A sum of one bit for each row needs no range check.
+            F::Count => Cell::in_range(count * Fr::from(SCALE), Bit::FALSE, Bit::FALSE),
             F::Min | F::Max => Ok(best),
             F::Sum | F::Avg => {
                 let mut v = bad.select(&constant(0), &sum)?;
