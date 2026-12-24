@@ -201,14 +201,14 @@ repository's admin key; a reused publisher key and an epoch advance show the sam
   separated authorities.
 - **`wrap`** — recipient-wrapped secrets: `wrap`/`unwrap` + `WrappedSecret`
   (X25519 ECDH → wrap key → AEAD; fresh ephemeral key + nonce per wrap; a stored
-  `key_commitment`). This is
-  ephemeral-*static* ECDH: **not forward-secret** — compromise of the recipient's
-  long-term private key exposes previously recorded wraps.
+  `key_commitment`). This is ephemeral-*static* ECDH: **not forward-secret** —
+  compromise of the recipient's long-term private key exposes previously recorded wraps.
 - **`capability`** — `PublicGrant` (deterministic encode/decode, `cap_id`,
   admin `sign`/`verify`, exercise-time `check_epoch`, and a **branch set**: `ScopedBranch` +
   `branch_scope`/`set_branch_scope`/`covers_branch`), `Capability`
   (`new_read`/`new_write`/`new_admin`, `new_read_set`/`new_write_set` for a branch set with
-  one `BranchReadSecret` each, `read_secret_for(&BranchId, Epoch)`, `validate`, `verify(&admin)`,
+  one `BranchReadSecret` each, `read_secret_for(&BranchId, Epoch)`, `publisher_key`/`admin_key`
+  (the secret fields are private), `validate`, `verify(&admin)`,
   `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret(bytes, &admin, limits)`),
   `wrap_capability(&cap, &admin, &recipient)`/`unwrap_capability(&sk, &wrapped, &admin, limits)` (the
   typed §4.2 secret-transfer path: encode-secret + recipient-wrap under the fixed
@@ -216,8 +216,8 @@ repository's admin key; a reused publisher key and an epoch advance show the sam
   (narrow-only, on a grant), and `delegate_capability` (the same on a whole capability,
   leaving out the secrets of dropped branches and authorities).
 - **`envelope`** — `BlockEnvelope` (`seal_block`/`seal_block_random`/`open_block`,
-  padded to `PAD_CLASSES`, a stored `key_commitment`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
-  `encode`/`decode`).
+  padded to `PAD_CLASSES`, a stored `key_commitment`, `digest`/`commit_id`) and `Commit`
+  (author `sign`/`verify`, `encode`/`decode`).
 - **`object`** — the object chunker for objects too large for one block:
   `seal_object`/`seal_object_with` split a plaintext into randomized leaf blocks
   and link them with internal **Merkle node** blocks whose child links
@@ -325,7 +325,7 @@ let sealed = draft.seal(&k_read, &publisher)?;
   check the repository, `validity` against the current time, and `check_epoch`.
 - **A read secret is for one epoch, the grant's own.** A grant may be exercised later
   (`check_epoch`), but `read_secret_for(&branch, epoch)` returns `None` for any other epoch.
-  Prefer it to the public secret fields, which do not say which epoch they are for.
+  No other accessor returns a read secret.
 - **Sign a grant last.** The capability constructors fill in `read_secret_digests` from the
   secrets, and `set_branch_scope` clears them; both change the signed bytes. A grant with `read`
   authority and no digests is malformed.

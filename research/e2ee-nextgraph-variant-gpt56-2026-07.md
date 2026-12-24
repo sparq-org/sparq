@@ -489,11 +489,10 @@ The decrypted root object is:
 }
 ```
 
-`CommitId = SHA-256(canonical encrypted root envelope)`. Signatures bind the plaintext
-commit fields and the root block ID. Implementations reject nonce reuse, duplicate
-`(object, chunk)` positions, a chunk index not below the chunk count, a key commitment that is
-not the reader's, wrong associated data, invalid signatures, unknown epochs, or missing causal
-parents after repair.
+`CommitId = SHA-256(canonical encrypted root envelope)`. Signatures bind the plaintext commit
+fields and the root block ID. Implementations reject nonce reuse, duplicate `(object, chunk)`
+positions, a chunk index not below the chunk count, a key commitment that is not the reader's,
+wrong associated data, invalid signatures, unknown epochs, or missing causal parents after repair.
 
 An epoch-transition commit additionally carries this record, for members only:
 

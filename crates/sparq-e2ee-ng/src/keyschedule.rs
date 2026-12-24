@@ -124,8 +124,10 @@ pub fn block_key(object_key: &[u8; 32], block: &BlockId, chunk_index: u64) -> [u
 /// [`block_key`] under another label. As `object_key` is itself derived from the
 /// read secret and its scope, it fixes those too.
 ///
-/// It depends on the block id, so no two blocks share one and it does not show
-/// which blocks have a read secret in common.
+/// It depends on the object and block ids and the index, so it does not show which
+/// blocks have a read secret in common. Two envelopes with the same commitment were
+/// sealed under the same ids, index and read secret, which honest writers do only
+/// if they seal a block again without new ids.
 pub fn block_key_commitment(
     object_key: &[u8; 32],
     block: &BlockId,

@@ -195,7 +195,7 @@ pub struct PublicGrant {
     /// a key: per §4.2 "cryptographic key possession remains necessary; the
     /// signed grant alone is not a decryption key". The matching read secrets
     /// travel only in the secret-bearing [`Capability`]
-    /// ([`Capability::extra_read_secrets`]), never here.
+    /// ([`Capability::read_secret_for`]), never here.
     pub extra_branches: Vec<ScopedBranch>,
     /// Which read secret each branch has in [`Self::epoch`] (profile field 20):
     /// for a grant with `read` authority exactly one [`read_secret_digest`] per
@@ -706,7 +706,7 @@ pub struct BranchReadSecret {
 }
 
 /// Pick the read secret of every branch in `scope`, in `scope` order: the
-/// primary branch's secret and the rest as [`Capability::extra_read_secrets`].
+/// primary branch's secret, and the rest for `Capability::extra_read_secrets`.
 /// Secrets are cloned into a buffer of the exact final size, so none is moved
 /// out of (and left behind in) an allocation that does not zeroize it.
 fn select_read_secrets<'a>(
@@ -732,6 +732,10 @@ fn select_read_secrets<'a>(
 /// case, prefer [`wrap_capability`] / [`unwrap_capability`], which do that under a
 /// fixed domain-separation AAD without exposing the plaintext to the caller.
 ///
+/// The secret fields are private: [`Self::read_secret_for`] hands out a read secret
+/// only for the epoch it belongs to, and [`Self::publisher_key`] and
+/// [`Self::admin_key`] return the signing keys.
+///
 /// Its [`Debug`](core::fmt::Debug) is hand-written and redacts every secret
 /// field — see the impl below.
 pub struct Capability {
@@ -739,17 +743,17 @@ pub struct Capability {
     pub grant: PublicGrant,
     /// Read secret `K_read` of the grant's primary branch (§8.2 field 10) —
     /// present for a read+ capability.
-    pub read_secret: Option<Secret32>,
+    read_secret: Option<Secret32>,
     /// Read secrets of the grant's additional branches (§8.2 field 19): for a
     /// read+ capability exactly one per [`PublicGrant::extra_branches`] entry, in
     /// the same (ascending) order; otherwise empty, and omitted from the wire.
     /// [`Self::new_read_set`] / [`Self::new_write_set`] establish the
     /// order and [`Self::read_secret_for`] looks a secret up by branch.
-    pub extra_read_secrets: Vec<BranchReadSecret>,
+    extra_read_secrets: Vec<BranchReadSecret>,
     /// Publisher private key seed (§8.2 field 11) — present for a write capability.
-    pub publisher_sk: Option<[u8; 32]>,
+    publisher_sk: Option<[u8; 32]>,
     /// Admin private key seed (§8.2 field 12) — present for an admin capability.
-    pub admin_sk: Option<[u8; 32]>,
+    admin_sk: Option<[u8; 32]>,
 }
 
 /// Debug stand-in for a secret field: prints `REDACTED` where the bytes would
@@ -2001,6 +2005,63 @@ mod tests {
         let cap = Capability::new_read(secret_test_grant(), Secret32([9u8; 32])).unwrap();
         let bytes: zeroize::Zeroizing<Vec<u8>> = cap.encode_secret();
         assert!(!bytes.is_empty());
+    }
+
+    /// `validate`, wrapping and delegation all refuse `cap`.
+    fn assert_inseparable(cap: &Capability) {
+        let admin = test_admin();
+        let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
+        assert!(matches!(cap.validate(), Err(Error::Separation(_))));
+        assert!(matches!(
+            wrap_capability(cap, &admin.public(), &recipient.public()),
+            Err(Error::Separation(_))
+        ));
+        let d = Delegation {
+            branches: None,
+            authority: vec![Authority::Read],
+            validity: cap.grant.validity,
+            max_epoch: None,
+        };
+        let child = delegate_capability(cap, &admin, d);
+        assert!(matches!(child, Err(Error::Separation(_))), "{child:?}");
+    }
+
+    #[test]
+    fn publisher_and_admin_keys_never_combined() {
+        let publisher = SecretSigningKey::from_seed([2u8; 32]);
+        let mut cap =
+            Capability::new_write(secret_test_grant(), Secret32([9u8; 32]), &publisher).unwrap();
+        cap.admin_sk = Some(test_admin().to_seed());
+        cap.grant.authority.push(Authority::Admin);
+        cap.grant.sign(&test_admin());
+        assert_inseparable(&cap);
+    }
+
+    /// Read secrets that no constructor lets a caller put together.
+    #[test]
+    fn inconsistent_read_secrets_are_refused() {
+        let signed = |change: &dyn Fn(&mut Capability)| {
+            let (grant, secrets) = multi_branch(3);
+            let mut cap = Capability::new_read_set(grant, secrets).unwrap();
+            change(&mut cap);
+            cap.grant.sign(&test_admin());
+            cap
+        };
+        signed(&|_| ()).verify(&test_admin().public()).unwrap();
+        assert_inseparable(&signed(&|c| c.extra_read_secrets.swap(0, 1)));
+        assert_inseparable(&signed(&|c| {
+            c.extra_read_secrets.pop();
+        }));
+        assert_inseparable(&signed(&|c| {
+            c.extra_read_secrets[1].secret = c.extra_read_secrets[0].secret.clone();
+        }));
+
+        // Secrets for additional branches only, in a capability that cannot read.
+        let (grant, secrets) = multi_branch(3);
+        let mut adm = Capability::new_admin(grant, &test_admin()).unwrap();
+        adm.extra_read_secrets = secrets[1..].to_vec();
+        adm.grant.sign(&test_admin());
+        assert_inseparable(&adm);
     }
 
     /// Every per-branch secret is held in the zeroize-on-drop [`Secret32`]: a

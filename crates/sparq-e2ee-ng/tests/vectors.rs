@@ -440,7 +440,8 @@ fn vector_secret_capability_roundtrips() {
     let decoded = Capability::decode_secret(&bytes, &admin.public(), Limits::default()).unwrap();
     assert_eq!(decoded.encode_secret(), bytes);
     decoded.grant.verify(&admin.public()).unwrap();
-    assert_eq!(decoded.read_secret.as_ref().unwrap().expose(), &[9u8; 32]);
+    let held = decoded.read_secret_for(&decoded.grant.branch, decoded.grant.epoch);
+    assert_eq!(held.unwrap().expose(), &[9u8; 32]);
 }
 
 #[test]

@@ -150,6 +150,7 @@ impl EpochTransition {
         self.check_read_secret(k_read)
     }
 
+    // preflight-allow: guard-untested — private; tested through `sign` and `verify_read_secret`
     pub(crate) fn check_read_secret(&self, k_read: &Secret32) -> Result<()> {
         let got = read_secret_digest(k_read, &self.repo, &self.branch, self.new_epoch);
         if got != self.new_read_secret_digest {
