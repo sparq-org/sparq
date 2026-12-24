@@ -1,0 +1,54 @@
+// Checks on the encryption spec and on the replication section of SPARQL-CRDT: requirement ids are
+// unique and resolvable, "implemented" labels name real crates, and the statements that keep the
+// documents honest stay in them.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { specBySlug } from "../src/data/specs.ts";
+
+const SITE = dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
+const read = (name) => readFileSync(join(SITE, "specs", name), "utf8").replace(/\s+/g, " ");
+const e2ee = read("e2ee-sparql.typ");
+const crdt = read("sparql-crdt.typ");
+
+test("the encryption spec is registered as an unofficial proposal", () => {
+  const spec = specBySlug("e2ee-sparql");
+  assert.equal(spec.source, "e2ee-sparql.typ");
+  assert.equal(spec.status, "unofficial");
+});
+
+test("requirement ids are unique, and every id the text mentions is defined", () => {
+  const ids = [...e2ee.matchAll(/#req\("([A-Z0-9-]+)"/g)].map((m) => m[1]);
+  assert.ok(ids.length > 30);
+  assert.equal(new Set(ids).size, ids.length);
+  const mentioned = [
+    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|SE|BR|RL|ED|STMT)-\d+)`/g),
+  ].map((m) => m[1]);
+  assert.ok(mentioned.length > 5);
+  for (const id of mentioned) assert.ok(ids.includes(id), `undefined requirement ${id}`);
+});
+
+test("an implemented requirement names an existing crate", () => {
+  assert.match(e2ee, /#let ng = "sparq-e2ee-ng"/);
+  assert.ok(existsSync(join(SITE, "..", "crates", "sparq-e2ee-ng", "Cargo.toml")));
+  const states = [...e2ee.matchAll(/#req\("[A-Z0-9-]+", ([^)]+)\)\[/g)].map((m) => m[1]);
+  for (const s of states) assert.ok(s === '"proposal"' || s === "ng", `unknown state ${s}`);
+});
+
+test("the encryption spec states its limits", () => {
+  assert.match(e2ee, /No external cryptographic review of this design or of its implementation exists/);
+  assert.match(e2ee, /No known construction evaluates general SPARQL on a server/);
+  assert.match(e2ee, /Neither policy is forward secrecy or recovery from compromise/);
+  assert.match(e2ee, /can see a persistent pseudonym for every replica/);
+  assert.match(e2ee, /`WHERE` clause again/);
+  assert.match(e2ee, /are one counter/);
+});
+
+test("replication is an optional feature of a SPARQL service", () => {
+  const section = crdt.slice(crdt.indexOf("<sec-service>"));
+  assert.match(section, /CRDT-SVC-1/);
+  assert.match(section, /E2EE-SPARQL/);
+});

@@ -295,6 +295,17 @@ export const SPECS: Spec[] = [
       "A greenfield, implementation-ready proposal for named-graph-aware replicated RDF datasets: dotted add-wins observed-remove state, mandatory origin skolemisation, evaluate-at-origin SPARQL Update compilation, a canonical out-of-band delta journal, precisely scoped dataset convergence, and separate replica, delta-relay, and origin-evaluator conformance classes.",
   },
   {
+    slug: "e2ee-sparql",
+    source: "e2ee-sparql.typ",
+    title: "E2EE-SPARQL: Querying End-to-End Encrypted RDF on the Client",
+    shortName: "e2ee-sparql",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "End-to-end encrypted RDF that clients decrypt and query locally: a mandatory profile for encrypted files on ordinary storage, an optional relay profile for several writers, an optional profile that seals literals only, the encryption of SPARQL-CRDT deltas, and a table of what each party learns. No external cryptographic review exists, and no server evaluates SPARQL over ciphertext.",
+  },
+  {
     slug: "trust-expression",
     source: "trust-expression.typ",
     title:
