@@ -17,13 +17,15 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i128 {
         (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month),
         "invalid civil date {year}-{month}-{day}"
     );
-    let y = i128::from(year) - i128::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let mp = i128::from(if month > 2 { month - 3 } else { month + 9 }); // [0, 11]
-    let doy = (153 * mp + 2) / 5 + i128::from(day) - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
+    // Years start in March here, so January and February belong to the year before. The year
+    // is counted from the start of the era before its own, which keeps it positive. Only the
+    // last step needs `i128`.
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400) as u32 + 400 - u32::from(month <= 2); // [399, 799]
+    let mp = if month > 2 { month - 3 } else { month + 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + day - 1; // [0, 365]
+    let days = yoe * 365 + yoe / 4 - yoe / 100 + yoe / 400 + doy;
+    i128::from(era) * 146_097 + i128::from(i64::from(days) - 719_468 - 146_097)
 }
 
 /// The number of days in `month` (1–12) of proleptic-Gregorian `year`.
@@ -50,18 +52,18 @@ pub fn format_utc(epoch_secs: i64) -> String {
 
 /// Days-from-epoch (1970-01-01 = 0) → `(year, month, day)`. The inverse of
 /// [`days_from_civil`]; from Howard Hinnant's `chrono`-compatible algorithms. Exact for
-/// every `i64` (the arithmetic runs in `i128`; the year always fits an `i64`).
+/// every `i64`.
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = i128::from(z) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
+    // Take out whole eras before shifting the epoch, so the shift cannot overflow.
+    let shifted = z.rem_euclid(146_097) as u32 + 719_468;
+    let era = z.div_euclid(146_097) + i64::from(shifted / 146_097);
+    let doe = shifted % 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
-    ((if m <= 2 { y + 1 } else { y }) as i64, m, d)
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (i64::from(yoe) + era * 400 + i64::from(m <= 2), m, d)
 }
 
 #[cfg(test)]
@@ -165,6 +167,48 @@ mod tests {
         for year in [i64::MIN, i64::MAX] {
             let days = days_from_civil(year, 6, 15);
             assert_eq!(days.signum(), year.signum() as i128);
+        }
+    }
+
+    /// The plain `i64` form of the two conversions that several crates used to carry.
+    /// Exact for the years and day numbers whose arithmetic fits an `i64`.
+    fn reference_days(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    fn reference_date(days: i64) -> (i64, u32, u32) {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (yoe + era * 400 + i64::from(m <= 2), m as u32, d as u32)
+    }
+
+    /// Every date of years -1000 to 3000, and every date of a whole 400-year cycle at both
+    /// ends of the range the plain form can compute, agree with that form in both directions.
+    #[test]
+    fn conversions_match_the_plain_i64_form() {
+        let far = i64::MAX / 146_097 * 400 - 5_000;
+        for years in [-1_000..=3_000, far..=far + 400, -far - 400..=-far] {
+            for y in years {
+                for m in 1..=12 {
+                    for d in 1..=days_in_month(y, m) {
+                        let want = reference_days(y, i64::from(m), i64::from(d));
+                        assert_eq!(days_from_civil(y, m, d), i128::from(want), "{y}-{m}-{d}");
+                        assert_eq!(civil_from_days(want), (y, m, d), "day {want}");
+                        assert_eq!(reference_date(want), (y, m, d), "day {want}");
+                    }
+                }
+            }
         }
     }
 

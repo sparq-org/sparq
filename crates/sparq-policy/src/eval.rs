@@ -1989,23 +1989,15 @@ fn parse_fixed<T: std::str::FromStr>(s: &str, width: usize) -> Option<T> {
     s.parse().ok()
 }
 
-/// Days from 1970-01-01 to `year-month-day` (proleptic Gregorian). Adapted from
-/// Howard Hinnant's `days_from_civil` (public-domain `date` algorithms): a
-/// branch-free civil-to-days conversion valid for the full `i64` year range.
+/// Days from 1970-01-01 to `year-month-day` (proleptic Gregorian), or `None` for a date
+/// the calendar does not have.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     // Reject obviously-out-of-range days-of-month for the given month.
     let dim = days_in_month(year, month)?;
     if day < 1 || day > dim {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let d = day as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe - 719_468)
+    Some(sparq_core::civil::days_from_civil(year, month, day) as i64)
 }
 
 /// Days in `month` of `year` (Gregorian leap rules).

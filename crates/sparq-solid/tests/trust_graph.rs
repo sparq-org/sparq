@@ -12,7 +12,7 @@
 #![cfg(feature = "trust-graph")]
 
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use sparq_core::Graph;
+use sparq_core::{civil::format_utc as at, Graph};
 use sparq_solid::{Mode, PodStore, Session};
 use sparq_trust::admit::{PresentedCredential, Session as TrustSession};
 use sparq_trust::policy::{parse_policy, ControlGate, TrustRule};
@@ -232,25 +232,6 @@ fn age_16_admitted_but_no_grant_through_podstore() {
 }
 
 // --- the static/dynamic admission split (sq-xc4y) ---------------------------
-
-/// `now` as an `xsd:dateTime` lexical, for a per-request `Session.now`.
-fn at(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    // Hinnant civil_from_days, inline for the test (matches trust_wire's formatter).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let (yy, mm) = if m <= 2 { (y + 1, m) } else { (y, m) };
-    format!("{yy:04}-{mm:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
 
 fn read_at(store: &mut PodStore, agent: &str, now: &str) -> bool {
     let s = Session {

@@ -943,7 +943,7 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         None => (s, None),
     };
     let (year, month, dom) = parse_ymd(date)?;
-    let epoch_day = days_from_civil(year, month, dom)?;
+    let epoch_day = sparq_core::civil::days_from_civil(year, month, dom) as i64;
     let Some(rest) = rest else {
         return Some(UtcInstant { day: epoch_day, nanos_in_day: 0 });
     };
@@ -1051,18 +1051,6 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
         2 => 28,
         _ => return None,
     })
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's proleptic-Gregorian `days_from_civil`).
-#[cfg(any(not(feature = "odrl-bridge"), test))]
-fn days_from_civil(year: i64, month: u32, dom: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dom as i64 - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(test)]
