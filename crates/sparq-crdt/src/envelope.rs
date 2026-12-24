@@ -14,11 +14,6 @@
 //!  "sequence":"<dec>"}
 //! ```
 //!
-//! The `epoch` (membership epoch) field follows research §6.1; the proposal
-//! draft's envelope sketch does not show it yet (freezing it is decision 5 of
-//! research §11) and this implementation bead requires wrong-epoch rejection,
-//! so it is part of the version-1 surface here.
-//!
 //! Decode order is: byte bound → strict JSON parse → structural + semantic
 //! validation under [`Limits`] and [`Admission`] → re-encode → byte-compare.
 //! The final comparison makes the codec reject *any* second byte form of an
@@ -161,8 +156,9 @@ pub struct DeltaEnvelope {
 impl DeltaEnvelope {
     /// Builds a well-formed envelope, sorting `adds`/`removes`/`dots` into
     /// canonical order and enforcing the `CRDT-WIRE-4` invariants: non-zero
-    /// sequence; dot uniqueness across all adds; no add dot inside the remove
-    /// set; at most one remove entry per quad; non-empty dot sets per remove.
+    /// sequence; every add dot minted by the origin; dot uniqueness across all
+    /// adds and all removes; no add dot inside the remove set; at most one
+    /// remove entry per quad; non-empty dot sets per remove.
     ///
     /// An envelope with empty `adds` **and** empty `removes` is permitted: it
     /// is the idempotency record of a semantic no-op (`CRDT-WIRE-2`).
@@ -215,11 +211,23 @@ impl DeltaEnvelope {
                 }
             }
         }
-        for remove in &removes {
-            removed_dots.extend(remove.dots.iter());
+        for dot in removes.iter().flat_map(|remove| &remove.dots) {
+            // One dot asserts one quad, so it cannot be observed under two.
+            if !removed_dots.insert(dot) {
+                return Err(CrdtError::DuplicateDot {
+                    replica: dot.replica().to_base64url(),
+                    counter: dot.counter(),
+                });
+            }
         }
         let mut add_dots: BTreeSet<&Dot> = BTreeSet::new();
         for add in &adds {
+            if add.dot.replica() != &origin {
+                return Err(CrdtError::Invalid {
+                    what: "envelope add",
+                    reason: "an origin mints dots only in its own counter lineage".into(),
+                });
+            }
             if !add_dots.insert(&add.dot) || removed_dots.contains(&add.dot) {
                 return Err(CrdtError::DuplicateDot {
                     replica: add.dot.replica().to_base64url(),
@@ -553,6 +561,38 @@ mod tests {
             vec![ObservedRemove { quad: q.clone(), dots: vec![dot(b"peer-a", 2)] }]
         )
         .is_err());
+        // One dot observed under two quads.
+        assert!(matches!(
+            DeltaEnvelope::new(
+                admission().dataset,
+                3,
+                rid(b"peer-a"),
+                1,
+                CausalSummary::new(),
+                Vec::new(),
+                vec![
+                    ObservedRemove { quad: q.clone(), dots: vec![dot(b"peer-a", 2)] },
+                    ObservedRemove {
+                        quad: quad("<https://ex/t> <https://ex/p> \"y\" ."),
+                        dots: vec![dot(b"peer-a", 2)],
+                    },
+                ]
+            ),
+            Err(CrdtError::DuplicateDot { counter: 2, .. })
+        ));
+        // An add dot minted in another replica's lineage.
+        assert!(matches!(
+            DeltaEnvelope::new(
+                admission().dataset,
+                3,
+                rid(b"peer-a"),
+                1,
+                CausalSummary::new(),
+                vec![DottedAdd { quad: q.clone(), dot: dot(b"peer-b", 2) }],
+                Vec::new()
+            ),
+            Err(CrdtError::Invalid { what: "envelope add", .. })
+        ));
         // Empty observed dot set.
         assert!(DeltaEnvelope::new(
             admission().dataset,

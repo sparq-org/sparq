@@ -13,11 +13,12 @@
 use crate::CrdtError;
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use oxttl::NQuadsParser;
+use std::sync::Arc;
 
 /// One validated, canonical, blank-node-free N-Quads line (no trailing
-/// newline): `<s> <p> <o> .` or `<s> <p> <o> <g> .`.
+/// newline): `<s> <p> <o> .` or `<s> <p> <o> <g> .`. Cloning shares the text.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CanonicalQuad(String);
+pub struct CanonicalQuad(Arc<str>);
 
 impl CanonicalQuad {
     /// Validates one canonical N-Quads line of at most `max_bytes` bytes.
@@ -65,7 +66,22 @@ impl CanonicalQuad {
                 ),
             });
         }
-        Ok(CanonicalQuad(canonical))
+        Ok(CanonicalQuad(canonical.into()))
+    }
+
+    /// Serialises one RDF quad under the same rules (and with the same
+    /// rejections) as [`CanonicalQuad::parse`].
+    pub fn from_quad(quad: &Quad, max_bytes: usize) -> Result<Self, CrdtError> {
+        CanonicalQuad::parse(&serialize_quad(quad), max_bytes)
+    }
+
+    /// The RDF quad this line denotes.
+    pub fn to_quad(&self) -> Quad {
+        NQuadsParser::new()
+            .for_slice(self.0.as_bytes())
+            .next()
+            .expect("a canonical line holds one quad")
+            .expect("a canonical line was parsed at construction")
     }
 
     /// The canonical N-Quads line (no trailing newline).
@@ -186,5 +202,39 @@ mod tests {
     fn as_str_returns_the_canonical_line() {
         let line = "<https://ex/s> <https://ex/p> <https://ex/o> .";
         assert_eq!(CanonicalQuad::parse(line, MAX).unwrap().as_str(), line);
+    }
+    #[test]
+    fn rdf_quads_round_trip_and_blank_nodes_do_not_serialise() {
+        use oxrdf::{BlankNode, Literal, NamedNode, NamedNodeRef, vocab::xsd};
+        let iri = |s: &str| NamedNode::new(s).unwrap();
+        let objects: [Term; 6] = [
+            iri("https://ex/o").into(),
+            Literal::new_simple_literal("line\nbreak \"q\" \\ \u{0}\u{1F600}").into(),
+            Literal::new_typed_literal("x", xsd::STRING).into(),
+            Literal::new_typed_literal("01", xsd::INTEGER).into(),
+            Literal::new_language_tagged_literal("hi", "en-GB").unwrap().into(),
+            Literal::new_typed_literal("", NamedNodeRef::new("https://ex/dt").unwrap()).into(),
+        ];
+        for object in objects {
+            for graph in [GraphName::DefaultGraph, iri("https://ex/g").into()] {
+                let quad = Quad::new(iri("https://ex/s"), iri("https://ex/p"), object.clone(), graph);
+                let line = CanonicalQuad::from_quad(&quad, MAX).unwrap();
+                assert_eq!(line.to_quad(), quad);
+            }
+        }
+        let blank = Quad::new(
+            BlankNode::new("b").unwrap(),
+            iri("https://ex/p"),
+            iri("https://ex/o"),
+            GraphName::DefaultGraph,
+        );
+        assert!(CanonicalQuad::from_quad(&blank, MAX).is_err());
+        assert!(matches!(
+            CanonicalQuad::from_quad(
+                &Quad::new(iri("https://ex/s"), iri("https://ex/p"), iri("https://ex/o"), GraphName::DefaultGraph),
+                8
+            ),
+            Err(CrdtError::Oversized { .. })
+        ));
     }
 }

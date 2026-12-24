@@ -578,7 +578,9 @@ delta.context = union(all adds[i].dot, all removes[i].dots)
   identifier, membership epoch, origin/sequence identity, canonical encoding, quad grammar,
   blank-node absence, dot uniqueness, and all state invariants. An envelope whose `epoch` is
   not the receiver's current membership epoch #strong[MUST] be rejected. An add dot
-  #strong[MUST NOT] also occur in that envelope's remove set. If a received dot is already
+  #strong[MUST NOT] also occur in that envelope's remove set, and its replica component
+  #strong[MUST] equal the envelope's `origin`: an origin mints dots only in its own counter
+  lineage. One dot #strong[MUST NOT] occur under two quads of the remove set. If a received dot is already
   known under another quad, the envelope #strong[MUST] be rejected. Authentication and replica
   authorisation are deployment responsibilities outside the CRDT algebra; unauthorised
   envelopes #strong[MUST] be rejected before this validation path.

@@ -73,13 +73,57 @@ impl CausalSummary {
             || self.cloud.contains(dot)
     }
 
-    /// Observes one dot, re-normalising afterwards. Idempotent.
+    /// Observes one dot, keeping the normal form. Idempotent. Costs only the
+    /// dots it touches, never a pass over the whole cloud.
     pub fn insert(&mut self, dot: Dot) {
         if self.contains(&dot) {
             return;
         }
-        self.cloud.insert(dot);
-        self.normalise();
+        let prefix = self.clock.get(dot.replica()).copied().unwrap_or(0);
+        if dot.counter() != prefix + 1 {
+            self.cloud.insert(dot);
+            return;
+        }
+        // The dot extends the prefix: absorb the cloud run it now reaches.
+        let run = self
+            .replica_cloud(dot.replica())
+            .zip(dot.counter()..)
+            .take_while(|(next, end)| next.counter() - 1 == *end)
+            .map(|(next, _)| next.clone())
+            .collect::<Vec<_>>();
+        for absorbed in &run {
+            self.cloud.remove(absorbed);
+        }
+        let end = run.last().unwrap_or(&dot).counter();
+        self.clock.insert(dot.replica().clone(), end);
+    }
+
+    /// The highest counter this summary has observed for `replica` (0 when it
+    /// has observed none), gaps included. A lineage that allocates only above
+    /// this value can never reuse a counter the summary knows (`CRDT-DOT-1`).
+    pub fn max_counter(&self, replica: &ReplicaId) -> u64 {
+        self.replica_cloud(replica)
+            .next_back()
+            .map(Dot::counter)
+            .or_else(|| self.clock.get(replica).copied())
+            .unwrap_or(0)
+    }
+
+    /// True iff every dot `other` denotes is denoted by this summary.
+    pub fn includes(&self, other: &CausalSummary) -> bool {
+        // In normal form no cloud dot extends a clock prefix, so a clock range
+        // is covered only by a clock range at least as long.
+        other
+            .clock
+            .iter()
+            .all(|(replica, n)| self.clock.get(replica).is_some_and(|mine| mine >= n))
+            && other.cloud.iter().all(|dot| self.contains(dot))
+    }
+
+    /// The cloud dots of one replica, in counter order.
+    fn replica_cloud(&self, replica: &ReplicaId) -> impl DoubleEndedIterator<Item = &Dot> + '_ {
+        let bound = |counter| Dot::new(replica.clone(), counter).expect("non-zero counter");
+        self.cloud.range(bound(1)..=bound(u64::MAX))
     }
 
     /// Set-unions another summary into this one (denotation union followed by
@@ -171,6 +215,62 @@ mod tests {
         let before = s.clone();
         s.insert(dot(b"a", 1));
         assert_eq!(s, before);
+    }
+
+    #[test]
+    fn insert_absorbs_only_the_contiguous_run_of_its_own_replica() {
+        let mut s = CausalSummary::new();
+        for d in [dot(b"a", 2), dot(b"a", 3), dot(b"a", 5), dot(b"b", 2)] {
+            s.insert(d);
+        }
+        s.insert(dot(b"a", 1));
+        assert_eq!(s.clock(), &BTreeMap::from([(rid(b"a"), 3)]));
+        assert_eq!(s.cloud(), &BTreeSet::from([dot(b"a", 5), dot(b"b", 2)]));
+    }
+
+    #[test]
+    fn insert_handles_the_largest_counter() {
+        let near = CausalSummary::from_parts(
+            BTreeMap::from([(rid(b"a"), u64::MAX - 2)]),
+            vec![dot(b"a", u64::MAX)],
+        );
+        let mut s = near.unwrap();
+        s.insert(dot(b"a", u64::MAX - 1));
+        assert_eq!(s.clock().get(&rid(b"a")), Some(&u64::MAX));
+        assert!(s.cloud().is_empty());
+        s.insert(dot(b"a", u64::MAX));
+        assert!(s.cloud().is_empty());
+    }
+
+    #[test]
+    fn max_counter_sees_past_gaps_and_other_replicas() {
+        let mut s = CausalSummary::new();
+        assert_eq!(s.max_counter(&rid(b"a")), 0);
+        s.insert(dot(b"a", 1));
+        s.insert(dot(b"b", 9));
+        assert_eq!(s.max_counter(&rid(b"a")), 1);
+        s.insert(dot(b"a", 4));
+        assert_eq!(s.max_counter(&rid(b"a")), 4);
+        assert_eq!(s.max_counter(&rid(b"b")), 9);
+    }
+
+    #[test]
+    fn includes_is_the_superset_test_on_denotations() {
+        let build = |dots: &[(&[u8], u64)]| {
+            let mut s = CausalSummary::new();
+            for &(r, c) in dots {
+                s.insert(dot(r, c));
+            }
+            s
+        };
+        let big = build(&[(b"a", 1), (b"a", 2), (b"a", 5), (b"b", 3)]);
+        assert!(big.includes(&big));
+        assert!(big.includes(&CausalSummary::new()));
+        assert!(big.includes(&build(&[(b"a", 2), (b"b", 3)])));
+        assert!(!big.includes(&build(&[(b"a", 1), (b"a", 2), (b"a", 3)])));
+        assert!(!big.includes(&build(&[(b"a", 4)])));
+        assert!(!big.includes(&build(&[(b"c", 1)])));
+        assert!(!CausalSummary::new().includes(&big));
     }
 
     #[test]

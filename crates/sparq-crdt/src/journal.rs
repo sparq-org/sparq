@@ -337,9 +337,9 @@ pub enum AppendOutcome {
 /// ∪ indexed records) and serves peers the envelopes a remote frontier is
 /// missing. Cross-envelope semantic checks that need replica *state* (e.g.
 /// "this dot is already live under another quad", `CRDT-WIRE-4`'s last
-/// clause) belong to the state/merge layer, which is a sibling bead — the
-/// journal validates each envelope's own canonical form, dataset, epoch, and
-/// bounds, and the identity/byte-identity discipline across envelopes.
+/// clause) belong to [`crate::Replica`] — the journal validates each
+/// envelope's own canonical form, dataset, epoch, and bounds, and the
+/// identity/byte-identity discipline across envelopes.
 #[derive(Debug)]
 pub struct Journal {
     file: File,
@@ -354,6 +354,10 @@ pub struct Journal {
     frontier: CausalSummary,
     /// End-of-log offset (where the next record starts).
     end: u64,
+    /// Set when a write or sync failed, so what reached the disk is unknown.
+    /// Only reopening, which re-reads the log, can settle that; until then the
+    /// journal serves what it has but takes no more writes.
+    failed: bool,
 }
 
 impl Journal {
@@ -366,6 +370,17 @@ impl Journal {
     /// bounded by the largest single record and the resident index, not by
     /// the size of the log.
     pub fn open(path: &Path, admission: Admission, limits: Limits) -> Result<Self, CrdtError> {
+        Journal::replay(path, admission, limits, |_| Ok(()))
+    }
+
+    /// [`Journal::open`], handing every retained envelope to `visit` in the
+    /// order it was appended.
+    pub(crate) fn replay(
+        path: &Path,
+        admission: Admission,
+        limits: Limits,
+        mut visit: impl FnMut(DeltaEnvelope) -> Result<(), CrdtError>,
+    ) -> Result<Self, CrdtError> {
         if !path.exists() {
             let mut file = OpenOptions::new()
                 .read(true)
@@ -385,6 +400,7 @@ impl Journal {
                 pruned: CausalSummary::new(),
                 frontier: CausalSummary::new(),
                 end: header.len() as u64,
+                failed: false,
             });
         }
         let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -425,6 +441,7 @@ impl Journal {
                 });
             }
             frontier.insert(id);
+            visit(envelope)?;
         }
         let (valid_end, torn) = (scan.offset, scan.torn);
         if torn {
@@ -440,6 +457,7 @@ impl Journal {
             pruned,
             frontier,
             end: valid_end,
+            failed: false,
         })
     }
 
@@ -454,7 +472,16 @@ impl Journal {
     /// re-verification is impossible by construction.
     pub fn append(&mut self, canonical_bytes: &[u8]) -> Result<AppendOutcome, CrdtError> {
         let envelope = DeltaEnvelope::decode(canonical_bytes, &self.admission, &self.limits)?;
-        let id = envelope.id();
+        self.append_decoded(envelope.id(), canonical_bytes)
+    }
+
+    /// [`Journal::append`] for bytes the caller has already decoded under this
+    /// journal's admission and limits, `id` being the decoded identity.
+    pub(crate) fn append_decoded(
+        &mut self,
+        id: EnvelopeId,
+        canonical_bytes: &[u8],
+    ) -> Result<AppendOutcome, CrdtError> {
         if let Some(&(offset, len)) = self.index.get(&id) {
             let existing = self.read_payload(offset, len)?;
             if existing == canonical_bytes {
@@ -469,9 +496,11 @@ impl Journal {
             return Ok(AppendOutcome::Duplicate);
         }
         let record = frame(REC_ENVELOPE, canonical_bytes);
+        self.begin_write()?;
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.write_all(&record)?;
         self.file.sync_data()?;
+        self.failed = false;
         self.index.insert(
             id.clone(),
             (self.end + FRAME_OVERHEAD, canonical_bytes.len() as u32),
@@ -479,6 +508,16 @@ impl Journal {
         self.end += record.len() as u64;
         self.frontier.insert(id);
         Ok(AppendOutcome::Appended)
+    }
+
+    /// Marks the journal failed until the caller's write is known durable.
+    fn begin_write(&mut self) -> Result<(), CrdtError> {
+        if std::mem::replace(&mut self.failed, true) {
+            return Err(CrdtError::Io(std::io::Error::other(
+                "an earlier journal write failed; reopen the journal to recover",
+            )));
+        }
+        Ok(())
     }
 
     /// True iff the identity is in the frontier (present or pruned).
@@ -540,14 +579,14 @@ impl Journal {
     /// `covered` (normally a durable snapshot's journal frontier), folding
     /// the dropped identities into the header frontier so the total frontier
     /// is unchanged (`CRDT-JOURNAL-2`: pruning must not discard frontier
-    /// knowledge). The log is rewritten atomically (temp file + rename +
+    /// knowledge). Kept records stay in the order they were appended. The log is rewritten atomically (temp file + rename +
     /// directory sync). Returns the number of records dropped.
     ///
     /// The caller is responsible for the retention rule: prune only what a
     /// durable snapshot incorporates and peers can re-obtain via that
     /// snapshot.
     pub fn compact(&mut self, covered: &CausalSummary) -> Result<usize, CrdtError> {
-        let (keep, dropped): (Vec<_>, Vec<_>) = self
+        let (mut keep, dropped): (Vec<_>, Vec<_>) = self
             .index
             .iter()
             .map(|(id, &loc)| (id.clone(), loc))
@@ -555,6 +594,7 @@ impl Journal {
         if dropped.is_empty() {
             return Ok(0);
         }
+        keep.sort_by_key(|&(_, (offset, _))| offset);
         let mut pruned = self.pruned.clone();
         for (id, _) in &dropped {
             pruned.insert(id.clone());
@@ -578,15 +618,22 @@ impl Journal {
             end += record.len() as u64;
         }
         tmp.sync_data()?;
+        self.begin_write()?;
         std::fs::rename(&tmp_path, &self.path)?;
-        sync_parent_dir(&self.path)?;
         self.file = tmp;
         self.index = new_index;
         self.pruned = pruned;
         self.end = end;
+        sync_parent_dir(&self.path)?;
+        self.failed = false;
         // The frontier is unchanged by construction: dropped identities moved
         // from the index into `pruned`.
         Ok(dropped.len())
+    }
+
+    /// Identities folded into the header by [`Journal::compact`].
+    pub(crate) fn pruned(&self) -> &CausalSummary {
+        &self.pruned
     }
 
     fn read_payload(&mut self, offset: u64, len: u32) -> Result<Vec<u8>, CrdtError> {
@@ -1287,6 +1334,45 @@ mod tests {
         let journal = Journal::open(&path, admission(), Limits::default()).unwrap();
         assert_eq!(journal.frontier(), &before);
         assert_eq!(journal.len(), 1);
+    }
+
+    #[test]
+    fn compact_keeps_the_append_order_of_retained_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.log");
+        let mut journal = Journal::open(&path, admission(), Limits::default()).unwrap();
+        for sequence in [4, 1, 3, 2] {
+            journal.append(&envelope(sequence)).unwrap();
+        }
+        let mut covered = CausalSummary::new();
+        covered.insert(dot(b"peer-a", 1));
+        assert_eq!(journal.compact(&covered).unwrap(), 1);
+        drop(journal);
+        let mut order = Vec::new();
+        Journal::replay(&path, admission(), Limits::default(), |envelope| {
+            order.push(envelope.sequence());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(order, [4, 3, 2]);
+    }
+
+    #[test]
+    fn a_failed_write_blocks_appends_until_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.log");
+        let mut journal = Journal::open(&path, admission(), Limits::default()).unwrap();
+        journal.append(&envelope(1)).unwrap();
+        // A read-only handle stands in for a device that refuses the write.
+        let writable = std::mem::replace(&mut journal.file, File::open(&path).unwrap());
+        assert!(matches!(journal.append(&envelope(2)), Err(CrdtError::Io(_))));
+        journal.file = writable;
+        assert!(matches!(journal.append(&envelope(2)), Err(CrdtError::Io(_))));
+        assert!(!journal.contains(&dot(b"peer-a", 2)));
+        assert_eq!(journal.append(&envelope(1)).unwrap(), AppendOutcome::Duplicate);
+        drop(journal);
+        let mut journal = Journal::open(&path, admission(), Limits::default()).unwrap();
+        assert_eq!(journal.append(&envelope(2)).unwrap(), AppendOutcome::Appended);
     }
 
     #[test]

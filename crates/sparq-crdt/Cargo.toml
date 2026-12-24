@@ -4,22 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Opt-in SPARQL-CRDT replication primitives for the sparq RDF engine: canonical delta-envelope codec, causal summaries, durable append/recovery journal, snapshots, and sync/stability primitives"
+description = "Opt-in SPARQL-CRDT replication for the sparq RDF engine: add-wins replicated dataset state, canonical delta-envelope codec, durable crash-recovering replica, snapshots, and sync/stability primitives"
 repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-# sq-tag1q.7.2: intentional partial surface — this bead lands the canonical
-# codec + durable journal layer of the SPARQL-CRDT design
-# (research/sparql-crdt-gpt56-2026-07.md §6/§8). The replicated dot-store state +
-# merge algebra and the evaluate-at-origin SPARQL Update compiler are sibling beads
-# of epic sq-tag1q.7; the crate stays `publish = false` (and README a stub) until
-# that surface is complete enough to claim a conformance class from
-# site/specs/sparql-crdt.typ. Opt-in by construction: nothing in the workspace
-# depends on this crate, so core builds and bundles carry zero CRDT code. No cargo
-# features — the whole crate is the opt-in unit (cf. sparq-shaclc/sparq-algos), so
-# the default workspace lane exercises the entire surface.
+# Unpublished until the evaluate-at-origin SPARQL Update compiler lands and a
+# conformance class from site/specs/sparql-crdt.typ can be claimed. Opt-in by
+# construction: nothing in the workspace depends on this crate, so core builds and
+# bundles carry zero CRDT code. No cargo features — the whole crate is the opt-in
+# unit (cf. sparq-shaclc/sparq-algos), so the default workspace lane exercises the
+# entire surface.
 publish = false
 
 [dependencies]
