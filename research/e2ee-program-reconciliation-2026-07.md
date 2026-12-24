@@ -143,7 +143,8 @@ sq-tag1q.4. The binding is:
 - **B6 — Routing must not carry CRDT identifiers.** The CRDT `dataset` field is an
   IRI-shaped stable identifier that sits **inside** the ciphertext. It **MUST NOT** be used
   as, or derived into, a clear routing key: doing so would re-link epoch-rotated topics to
-  one stable dataset and undo the unlinkability #2001 §5 claims for `RepoId`/`BranchId`.
+  one stable dataset. (#2001 §5 hides the values of `RepoId`/`BranchId`, not that topics
+  belong together: a relay can group a repository's topics by the admin key.)
 - **B7 — Full-payload encryption.** The entire delta — adds, removes, causal context,
   origin id, sequence — is inside the AEAD envelope (#2002 §9). Only the routing fields the
   relay strictly needs stay clear, and those are enumerated by #2001 §5, not chosen ad hoc.

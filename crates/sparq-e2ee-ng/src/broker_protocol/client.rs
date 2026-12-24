@@ -31,7 +31,8 @@ pub enum Incoming {
         /// that never arrives.
         cursor: Cursor,
     },
-    /// An open topic was retired.
+    /// The broker says that an open topic was retired. Nothing signed backs this:
+    /// stop publishing, but change epoch only on a verified transition.
     TopicRetired {
         /// The topic.
         topic: TopicId,
@@ -50,7 +51,7 @@ enum Expect {
     Hello,
     Ok,
     PinStatus,
-    Sync(TopicId),
+    Sync(TopicId, Option<Cursor>),
     Exist(usize),
     Blocks(BTreeSet<BlockId>),
     Stored(u64),
@@ -66,7 +67,8 @@ enum Expect {
 /// The broker is not trusted. Blocks are only returned if they were asked for,
 /// commit roots only if their hash is the commit id, and announcements only if
 /// their signature verifies. Opening blocks and checking grants, parents and
-/// completeness stay with the caller.
+/// completeness stay with the caller. So does bounding a sync: a broker can invent
+/// block ids and pages without end.
 ///
 /// To recover from a lost frame, call [`Self::abandon`] and send the request
 /// again: requests are idempotent. After a lost connection start a new client.
@@ -150,7 +152,7 @@ impl BrokerClient {
             | Request::TopicUnsub { .. }
             | Request::EpochAdvance(_) => Expect::Ok,
             Request::RepoPinStatus { .. } => Expect::PinStatus,
-            Request::TopicSyncReq { topic, .. } => Expect::Sync(*topic),
+            Request::TopicSyncReq { topic, after } => Expect::Sync(*topic, *after),
             Request::BlocksExist { ids, .. } => {
                 items = ids.len();
                 Expect::Exist(items)
@@ -279,14 +281,19 @@ impl BrokerClient {
             }
             (Expect::Ok, Response::Ok) | (Expect::PinStatus, Response::PinStatus { .. }) => Ok(()),
             (
-                Expect::Sync(topic),
+                Expect::Sync(topic, after),
                 Response::SyncResp {
                     events,
                     block_ids,
+                    cursor,
                     more,
                     ..
                 },
             ) => {
+                let stuck = |a: &Cursor| a.log == cursor.log && cursor.seq <= a.seq;
+                if *more && after.as_ref().is_some_and(stuck) {
+                    return Err(Error::Schema("page promises more but does not advance"));
+                }
                 if *more && events.is_empty() && block_ids.is_empty() {
                     return Err(Error::Schema("empty page promises more"));
                 }

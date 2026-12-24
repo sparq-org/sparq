@@ -140,9 +140,15 @@ call(&mut link, &mut client, publish)?;
   an event. `more: false` means the broker has nothing further, not that you have everything.
 - Ask again for the `deferred` ids of a `Blocks` or `Commits` answer; they did not fit.
 - `BrokerClient` checks answers against requests, block and commit ids, and announcement
-  signatures. Checking grants, opening blocks and following parents stay with you.
+  signatures. Checking grants, opening blocks, following parents and bounding a sync stay with you.
+- Pin a topic when you create it (`Request::PinRepo`). A topic that was never pinned is
+  forgotten once its blocks expire, and whoever opens it next becomes its admin. Anyone who
+  ever knew the topic id can do that.
+- The announcer of a commit need not be its author. Judge the author by the commit's signature.
 - To rotate, send `Request::EpochAdvance`. Subscribers of the old topic get `TopicRetired`
-  without the new topic, which they must learn from their new capability.
+  without the new topic, which they must learn from their new capability. The notice is unsigned:
+  stop publishing, but verify the transition commit before you act on it. If the old topic may
+  have expired, open it with an admin grant first, or a removed publisher can bring it back.
 
 Run the daemon (needs a TLS proxy in front; `--help` lists the limits):
 
@@ -152,11 +158,20 @@ cargo run -p sparq-e2ee-ng-broker -- --listen 127.0.0.1:9425 \
 ```
 
 Without `--journal` it stores in memory only, and without `--admin-key` anyone who can connect
-can create topics. The journal is one append-only file: a change is acknowledged after it is
-synced to disk, and damage other than an incomplete last record stops the start. All blocks
-are also held in memory. Unpinned blocks expire after `--unpinned-ttl-secs`; full quotas refuse
-uploads and never evict. The log has no topic, key, block or commit id. The broker itself still
-sees them, with sizes, timing and which topic replaces which.
+can create topics. The journal is one append-only file; a change is acknowledged after it is
+synced to disk. The daemon writes the file anew at every start, before it serves anything, and
+again when most of it is history, so it needs room for a second copy; between rewrites the file
+can grow to several times the stored bytes and still holds expired blocks. A last record that is
+incomplete or fails its checksum is dropped with a message; other damage stops the start.
+
+All blocks are also held in memory. Bookkeeping adds to `--max-total-bytes`: with the smallest
+blocks, plan for three times as much. Unpinned blocks expire after `--unpinned-ttl-secs`; full
+quotas refuse uploads and never evict. One client can take all `--max-connections`, so limit
+connections per address in the proxy.
+
+The log has no topic, key, block or commit id. The broker itself still sees them, with sizes and
+timing. It can tell which topics belong to one repository, because every grant carries the
+repository's admin key; a reused publisher key and an epoch advance show the same.
 
 ## Features / public API surface
 

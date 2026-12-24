@@ -8,7 +8,8 @@ passes signed announcements on. Internal to the sparq workspace and opt-in
 
 - **Does:** speaks `sparq_e2ee_ng::broker_protocol`; checks admission grants,
   announcements and epoch advances; enforces frame, request-rate, topic and
-  storage limits; expires unpinned blocks; optionally keeps an append-only
+  storage limits; expires unpinned blocks (owners should pin, or a topic can be
+  taken over once it has expired); optionally keeps an append-only
   journal. `Broker` has no IO, `MemoryTransport` connects a client in the same
   process, `sparq-e2ee-ng-brokerd` serves TCP.
 - **Does not:** receive keys, repository ids or query text; provide TLS (use a

@@ -18,9 +18,11 @@
 //! and [`crate::epoch::EpochTransition`] name the repository, so neither is ever
 //! sent: [`AdmissionGrant`] and [`EpochAdvance`] are separately signed statements
 //! over the topic-scoped subset. A broker still sees topics, public keys, opaque
-//! ids, ciphertext, sizes, timing, and which connection does what, and an
-//! [`EpochAdvance`] tells it that two topics belong together (§5). Hiding those is
-//! not a goal of this protocol.
+//! ids, ciphertext, sizes, timing, and which connection does what. It can also
+//! tell which topics belong to one repository: every grant carries the
+//! repository's admin key, which is the same for all branches and epochs, a reused
+//! publisher key does the same, and an [`EpochAdvance`] names two topics (§5).
+//! Hiding those is not a goal of this protocol.
 //!
 //! A topic id is itself the permission to read a topic's ciphertext: any
 //! connection that names a known topic can fetch from it. Uploading, publishing

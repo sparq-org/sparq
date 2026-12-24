@@ -13,17 +13,24 @@ const USAGE: &str = "\
 sparq-e2ee-ng-brokerd: opaque broker of the sparq E2EE-NG profile
 
   --listen ADDR              address to bind (default 127.0.0.1:9425)
-  --journal FILE             keep data across restarts; without it, memory only
-  --admin-key HEX            accept only topics of this admin public key (repeatable);
-                             without it, anyone who can connect can create topics
-  --max-connections N        connections at once
-  --max-topics N             topics, including retired ones
+  --journal FILE             keep data across restarts; without it, memory only.
+                             The file can grow to several times the stored bytes,
+                             and starting needs room for a second copy
+  --admin-key HEX            accept grants of this admin public key only (repeatable),
+                             also for topics that exist already. Without it, anyone
+                             who can connect can create topics
+  --max-connections N        connections at once; one client may take all of them
+  --max-topics N             topics; retired and ever pinned ones count for ever
   --max-topic-bytes N        stored bytes per topic
-  --max-total-bytes N        stored bytes overall; all of it is held in memory
+  --max-total-bytes N        stored bytes overall. All blocks are held in memory;
+                             with the smallest blocks, plan for three times this
   --max-message-bytes N      largest frame
-  --max-block-bytes N        largest encoded block
+  --max-block-bytes N        largest encoded block; the broker does not start with a
+                             journal that has a larger one
   --max-ids-per-request N    longest id list
-  --unpinned-ttl-secs N      age at which an unpinned block is dropped
+  --unpinned-ttl-secs N      age at which an unpinned block is dropped. After that,
+                             whoever opens a topic that was never pinned becomes its
+                             admin: owners should pin their topics
   --idle-timeout-secs N      close a connection that sends nothing for this long
   --write-timeout-secs N     disconnect a client that does not take a frame in time
   --quiet                    do not log requests to stderr
@@ -111,6 +118,13 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("cannot open journal {}: {e}", path.display()))?,
         None => Broker::new(a.broker).map_err(|e| e.to_string())?,
     };
+    if broker.dropped_on_open() > 0 {
+        let n = broker.dropped_on_open();
+        let _ = writeln!(
+            std::io::stderr(),
+            "journal: dropped an unusable last record of {n} bytes"
+        );
+    }
     if !a.quiet {
         // A closed stderr must not stop the broker, so no `eprintln!`.
         broker = broker.with_log(|r| {

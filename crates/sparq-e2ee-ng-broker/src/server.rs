@@ -12,8 +12,14 @@ use crate::broker::{Broker, ConnectionId};
 use crate::memory::lock;
 
 /// How a [`Server`] treats slow and silent clients.
+///
+/// One client may hold every connection the broker allows: the server does not
+/// limit connections per address. A proxy in front of it can.
 #[derive(Debug, Clone, Copy)]
 pub struct ServerConfig {
+    /// A connection that has not completed a `Hello` within this time is closed,
+    /// whatever else it sent.
+    pub handshake_timeout: Duration,
     /// A connection that completes no frame for this long is closed. Subscribers
     /// keep theirs open with any request, such as a pin status.
     pub idle_timeout: Duration,
@@ -28,6 +34,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
+            handshake_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
             write_timeout: Duration::from_secs(30),
             poll_interval: Duration::from_millis(100),
@@ -107,7 +114,8 @@ fn serve(
     stream.set_nodelay(true)?;
     let mut frames = FrameBuffer::default();
     let mut chunk = vec![0; 64 * 1024];
-    let mut last_frame = Instant::now();
+    let connected = Instant::now();
+    let mut last_frame = connected;
     loop {
         // Frames are handled before more is read, so at most one frame and one
         // chunk are buffered.
@@ -135,7 +143,9 @@ fn serve(
         if let Some(p) = push {
             write_frame(&mut stream, &p, cfg.write_timeout)?;
         }
-        if last_frame.elapsed() >= cfg.idle_timeout {
+        let idle = last_frame.elapsed() >= cfg.idle_timeout;
+        let late = connected.elapsed() >= cfg.handshake_timeout;
+        if idle || late && !lock(broker).is_negotiated(id) {
             return Ok(());
         }
         if pushed {
