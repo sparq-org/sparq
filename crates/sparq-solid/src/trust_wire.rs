@@ -267,7 +267,7 @@ impl PodStore {
     ///
     /// The derived grants are installed as [`PodStore::admit_trust_credential_static`]
     /// installs them, holder and freshness re-checked per request, and are limited to
-    /// `target` whatever else `abac_rule_n3` names. Presenting the same credential again
+    /// `target`. Presenting the same credential again
     /// answers from the remembered verdict ([`TrustStaticOutcome::cached`]) until something
     /// it rests on changes; see the module docs for what retracts one.
     ///

@@ -316,6 +316,8 @@ fn membership_and_clock_are_read_per_request() {
         !reads(&s, &anyone, N1),
         "n1 joined the collection: denied without materializing"
     );
+    s.remove_odrl_asset_membership(N1, NOTES);
+    assert!(reads(&s, &anyone, N1), "n1 left it again");
 
     let window = "odrl:leftOperand odrl:dateTime ; odrl:operator odrl:lt ; \
                   odrl:rightOperand \"2030-01-01T00:00:00Z\"^^xsd:dateTime";
@@ -334,6 +336,55 @@ fn membership_and_clock_are_read_per_request() {
         !reads(&s, &session(Some(ALICE), None), N2),
         "no clock: the constraint is Unknown, so the prohibition applies"
     );
+}
+
+/// A rule about a party collection follows the recorded membership from one decision to the
+/// next, with nothing to refresh. A membership nobody recorded is unknown: it never grants,
+/// and it never spares an agent a prohibition.
+#[test]
+fn party_membership_is_read_per_request() {
+    const EVE: &str = "https://eve.ex/card#me";
+    let recipient = |op: &str| {
+        format!("odrl:leftOperand odrl:recipient ; odrl:operator odrl:{op} ; odrl:rightOperand <{TEAM}>")
+    };
+    let bob = session(Some(BOB), None);
+    let eve = session(Some(EVE), None);
+    for (constraint, assignee) in
+        [(recipient("isPartOf"), None), (recipient("eq"), None), (String::new(), Some(TEAM))]
+    {
+        let mut s = store();
+        s.attach_odrl_policy(
+            policy("permission", "read", &constraint, assignee, Some(N2)).expect("policy"),
+        )
+        .expect("attach");
+        assert!(!reads(&s, &bob, N2), "membership unknown: {constraint}");
+        s.add_odrl_party_membership(BOB, TEAM);
+        assert!(reads(&s, &bob, N2), "bob joined: {constraint}");
+        assert!(s.decide(&bob, N2, Mode::Read).allow);
+        assert!(!reads(&s, &eve, N2), "eve did not: {constraint}");
+        s.remove_odrl_party_membership(BOB, TEAM);
+        assert!(!reads(&s, &bob, N2), "bob left: {constraint}");
+    }
+
+    // Everyone but the team is prohibited: only a recorded member is spared.
+    let mut s = store();
+    s.attach_odrl_policy(
+        policy("prohibition", "read", &recipient("neq"), None, Some(N1)).expect("policy"),
+    )
+    .expect("attach");
+    s.add_odrl_party_membership(BOB, TEAM);
+    assert!(reads(&s, &bob, N1) && !reads(&s, &eve, N1));
+    s.remove_odrl_party_membership(BOB, TEAM);
+    assert!(!reads(&s, &bob, N1));
+
+    // A permission for everyone but the team grants nobody: a non-member is never evidenced.
+    let mut s = store();
+    s.attach_odrl_policy(
+        policy("permission", "read", &recipient("neq"), None, Some(N2)).expect("policy"),
+    )
+    .expect("attach");
+    s.add_odrl_party_membership(BOB, TEAM);
+    assert!(!reads(&s, &bob, N2) && !reads(&s, &eve, N2));
 }
 
 /// A policy whose conflict strategy `decide` cannot honour is refused at attach time.
@@ -1180,7 +1231,7 @@ fn session_fns(text: &str) -> Vec<String> {
     out
 }
 
-/// A request carries no party-membership evidence, so a prohibition on a party
+/// A membership nobody recorded is unknown, so a prohibition on a party
 /// collection applies to every authenticated agent (a member could be any of them), and
 /// one excluding the collection still applies to them (any of them could be outside it).
 #[test]

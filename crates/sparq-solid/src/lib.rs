@@ -177,6 +177,10 @@ pub const AUTH_GRAPH: &str = "urn:sparq:auth";
 /// holds, never touching a static grant, and (b) re-apply still-valid bridged grants
 /// after a wholesale static re-materialization rebuilds [`AUTH_GRAPH`].
 ///
+/// It also holds one record per statement naming the ODRL rule and policy behind it
+/// (`auth:odrlRule`, `auth:odrlPolicy`, over the reified statement). Those records are only
+/// here, never in [`AUTH_GRAPH`].
+///
 /// It lives in the reserved `urn:sparq:` space, so a loaded dataset cannot smuggle a
 /// forged provenance record in (it is stripped by [`PodStore::new`] like the auth view).
 pub const AUTH_BRIDGED_GRAPH: &str = "urn:sparq:auth-bridged";
@@ -2899,7 +2903,27 @@ impl PodStore {
     /// policies evaluate, so a rule targeting the collection covers the asset.
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
-        self.odrl.add_asset_membership(asset.into(), collection.into());
+        self.odrl.set_asset_membership(asset.into(), collection.into(), true);
+    }
+
+    /// Withdraw the evidence [`PodStore::add_odrl_asset_membership`] recorded.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
+        self.odrl.set_asset_membership(asset.into(), collection.into(), false);
+    }
+
+    /// Record `party odrl:partOf collection` as evidence on every request `party` makes, so
+    /// a permission for the collection's members covers it and one excluding them does not.
+    /// A membership that is not recorded counts as unknown, not as false.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn add_odrl_party_membership(&mut self, party: impl Into<String>, collection: impl Into<String>) {
+        self.odrl.set_party_membership(party.into(), collection.into(), true);
+    }
+
+    /// Withdraw the evidence [`PodStore::add_odrl_party_membership`] recorded.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_party_membership(&mut self, party: impl Into<String>, collection: impl Into<String>) {
+        self.odrl.set_party_membership(party.into(), collection.into(), false);
     }
 
     /// Detach every attached ODRL policy and its membership evidence.
