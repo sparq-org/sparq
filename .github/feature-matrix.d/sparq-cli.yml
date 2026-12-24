@@ -122,3 +122,9 @@
   crate: "sparq-cli"
   features: "datalog"
   test: true
+
+# Executor for tests/emit_format_v2.rs. Kept out of the `hdt` leg so each format fails alone.
+- name: "sparq-cli (spqcprm2 — v2 on-disk format)"
+  crate: "sparq-cli"
+  features: "spqcprm2"
+  test: true

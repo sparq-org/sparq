@@ -108,7 +108,7 @@ jobs:
       # one-time workspace reformat has not landed — see rustfmt.toml and ci.yml's lint
       # job). Flip to gating (drop continue-on-error) once that reformat merges.
       - name: rustfmt (non-blocking until the workspace reformat lands)
-        continue-on-error: true
+        continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
         run: |
           cargo fmt --version
           cargo fmt --all -- --check

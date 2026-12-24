@@ -80,3 +80,9 @@
   crate: "sparq-serve"
   features: "params"
   test: true
+
+# Executor for src/backup.rs, src/backup_delta.rs, src/canon.rs and tests/result_cache.rs.
+- name: "sparq-serve (backup, result-cache)"
+  crate: "sparq-serve"
+  features: "backup,result-cache"
+  test: true

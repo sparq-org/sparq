@@ -21,6 +21,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
@@ -933,6 +936,25 @@ class ExitCodeContract(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+class IssueReferencesAtLineStart(unittest.TestCase):
+    """markdownlint MD018 reads a wrapped `#1234` as a malformed heading."""
+
+    def test_only_an_unfenced_line_initial_reference_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            t = _Tree(td)
+            t.write("docs/a.md", "# Title\n\nfixed by PR\n#1768): text, see #12\n"
+                                 "```sh\n#1 a comment\n```\n")
+            t.write("docs/a.txt", "#1768\n")
+            changed = ["docs/a.md", "docs/a.txt", "docs/deleted.md"]
+            findings = pf.check_issue_ref_headings(changed, t.root)
+            self.assertEqual([f.path for f in findings], ["docs/a.md:4"])
+            cf = Path(td) / "changed.txt"
+            cf.write_text("docs/a.md\n")
+            with mock.patch.object(pf, "DELEGATES", []):
+                rc = pf.main(["--root", str(t.root), "--changed-files", str(cf), "--quiet"])
+            self.assertEqual(rc, 1)
+
+
 class NonMechanicalObligationsAreStated(unittest.TestCase):
     """The script must never imply it has checked what it cannot check."""
 
@@ -1016,10 +1038,12 @@ class TheYamlSeamIsGating(unittest.TestCase):
         "python3 scripts/tests/test_preflight.py",
     )
 
-    def _job_hosting(self, run_cmd: str):
-        import yaml
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.yaml = yaml_or_local_skip(whole_file=False)
 
-        doc = yaml.safe_load((REPO_ROOT / self.WORKFLOW).read_text())
+    def _job_hosting(self, run_cmd: str):
+        doc = self.yaml.safe_load((REPO_ROOT / self.WORKFLOW).read_text())
         for jid, job in doc["jobs"].items():
             for step in job.get("steps", []):
                 if run_cmd in str(step.get("run", "")):

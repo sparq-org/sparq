@@ -449,6 +449,7 @@ jobs:
             echo "::warning::shard '${{ matrix.name }}' attempt $attempt failed (exit $rc) — reclaiming disk and retrying once (sq-c76x transient self-heal)."
             # Reclaim disk again in case the first attempt was a `No space left` race
             # that left partial extraction/diagnostics behind; the script is best-effort.
+            # swallow-ok: the retry below decides the shard.
             ./scripts/ci-free-disk.sh || true
             attempt=$((attempt + 1))
           done
@@ -888,7 +889,7 @@ jobs:
         run: |
           cargo fmt --version
           cargo fmt --all --check
-        continue-on-error: true
+        continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
 
   msrv:
     # sq-ucwf: ENFORCE the declared MSRV. The workspace pins
@@ -2465,6 +2466,13 @@ jobs:
           echo "OWL 2 DL profile-identification pass: ${PROFILE_PASS:-unknown} (pinned: $PROFILE_FLOOR); direct pass: ${DIRECT_PASS:-unknown} (pinned: $DIRECT_FLOOR)"
           [ -n "$PROFILE_PASS" ] && [ "$PROFILE_PASS" -ge "$PROFILE_FLOOR" ] || { echo "::error::OWL 2 DL profile-identification regressed below the pinned floor ($PROFILE_PASS < $PROFILE_FLOOR)"; exit 1; }
           [ -n "$DIRECT_PASS" ] && [ "$DIRECT_PASS" -ge "$DIRECT_FLOOR" ] || { echo "::error::OWL 2 DL direct lane regressed below the pinned floor ($DIRECT_PASS < $DIRECT_FLOOR)"; exit 1; }
+      - name: Unit tests behind the conformance crate's opt-in features
+        # The lanes above and in the other conformance jobs select `--test` targets, so none of
+        # them runs the `#[cfg(test)]` modules in src/ or the EL-gated opacity test.
+        run: >-
+          cargo test -p sparq-conformance
+          --features jsonld-suite,federation-descriptors,ql-experimental,dl-direct,el-suite
+          --lib --test quoted_triple_opacity
       - name: Upload report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -2779,9 +2787,8 @@ jobs:
       - name: Fetch W3C fixtures (engine tests need them)
         # Mirror coverage.sh's fixture fetch: some engine tests reference the pinned SPARQL
         # fixtures; fetch idempotently so no engine test SKIPS for absence (which would drop
-        # its lines from the merged number). Best-effort — a fetch WARN is non-fatal.
-        run: |
-          ./scripts/fetch-conformance.sh      || echo "WARN: SPARQL fixture fetch failed"
+        # its lines from the merged number). A failed fetch therefore fails the lane.
+        run: ./scripts/fetch-conformance.sh
       - name: Compile + run partition ${{ matrix.part }}/3 (--no-report, emit .profraw)
         run: ./scripts/coverage-engine-shard.sh run ${{ matrix.part }} 3
       - name: Upload partition ${{ matrix.part }} .profraw

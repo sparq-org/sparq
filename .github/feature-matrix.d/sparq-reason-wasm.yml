@@ -1,0 +1,9 @@
+# Feature-matrix fragment for `sparq-reason-wasm`. Fields, naming rules and the two-file scope rule:
+# see README.md in this directory. Adding, renaming or dropping a leg also changes
+# scripts/tests/feature-matrix-legnames.golden.txt.
+
+# Executor for the unit tests in src/explain.rs (native; the wasm build has its own lane).
+- name: "sparq-reason-wasm (explain)"
+  crate: "sparq-reason-wasm"
+  features: "explain"
+  test: true

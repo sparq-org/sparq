@@ -1,0 +1,9 @@
+# Feature-matrix fragment for `sparq-prov`. Fields, naming rules and the two-file scope rule:
+# see README.md in this directory. Adding, renaming or dropping a leg also changes
+# scripts/tests/feature-matrix-legnames.golden.txt.
+
+# Executor for the unit tests in src/why_not.rs.
+- name: "sparq-prov (why-not)"
+  crate: "sparq-prov"
+  features: "why-not"
+  test: true

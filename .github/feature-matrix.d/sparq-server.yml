@@ -267,3 +267,9 @@
   # Also executes the restore-lineage cache regressions against WAC, ACP and ODRL.
   features: "odrl-authz,solid-authz-trust,backup"
   test: true
+
+# Executor for src/n3_patch.rs, tests/gsp_patch.rs and tests/shacl_validate.rs.
+- name: "sparq-server (n3-patch, shacl)"
+  crate: "sparq-server"
+  features: "n3-patch,shacl"
+  test: true

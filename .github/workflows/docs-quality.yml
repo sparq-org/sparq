@@ -184,7 +184,10 @@ jobs:
         # sha256 against .github/requirements/docs-quality.txt before use. PyYAML has no
         # runtime deps, so that file is the full closure. See its header to bump/regenerate.
         # Consumers here: skill-frontmatter + the ci-scripts selection-wiring inspection.
-        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
+        # tomlkit (publish-strip.txt, pinned the same way) is for test_publish_strip.py.
+        run: >-
+          python3 -m pip install --require-hashes
+          -r .github/requirements/docs-quality.txt -r .github/requirements/publish-strip.txt
       - name: Install typos
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
@@ -246,6 +249,7 @@ jobs:
             --no-progress
             README.md AGENTS.md ASSURANCE.md CONTRIBUTING.md SECURITY.md CHANGELOG.md CLAUDE.md
             './skills/**/*.md' './docs/**/*.md' './crates/**/*.md' './book/**/*.md'
+            './metrics/**/*.md' './scripts/agent-telemetry/**/*.md'
           fail: true
           # Don't post a tracking issue (read-only token; gating is enough).
           jobSummary: true
@@ -491,7 +495,7 @@ jobs:
       # Rust-gated, so it is validated HERE rather than only when Rust changes).
       - name: shellcheck ci-free-disk.sh + its self-test
         run: shellcheck scripts/ci-free-disk.sh scripts/tests/test_ci_free_disk.sh
-      - name: Self-test ci-free-disk.sh (set -u safety + existence guards + #462 fold)
+      - name: "Self-test ci-free-disk.sh (set -u safety + existence guards + #462 fold)"
         run: bash scripts/tests/test_ci_free_disk.sh
       # sq-c9q4r: the vacuous-replay guard for fuzz.yml's per-PR corpus-replay
       # leg. That leg is BLOCKING, and `-runs=0` over an empty corpus exits 0 — so a
@@ -583,6 +587,12 @@ jobs:
       # self-test in differential.yml).
       - name: Self-test demoted-lane failure filer (id/dedupe/append/log-tail logic)
         run: python3 scripts/ci-file-demoted-lane-failure.py --self-test
+      # The same reasoning for the other filers, whose lanes run only nightly or on dispatch.
+      - name: Self-test bench-triage.py + the differential and metamorph failure filers
+        run: |
+          python3 scripts/bench-triage.py --self-test
+          python3 scripts/ci-file-differential-failure.py --self-test
+          python3 scripts/ci-file-metamorph-failure.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's
       # "Hard zone" step, which is guarded `github.event_name != 'schedule' && github.ref ==
@@ -936,7 +946,7 @@ jobs:
       # CI stays green while silently re-coupling to a third party's uptime. This runs
       # the REAL bash `fetch_pinned_file` against a stub curl to prove the offline-on-hit
       # property, pins the ci.yml wiring, and pins that the ratchet was NOT weakened.
-      - name: Inference corpus cache posture (offline-on-hit + ratchet intact — #4935)
+      - name: "Inference corpus cache posture (offline-on-hit + ratchet intact — #4935)"
         run: python3 scripts/tests/test_inference_corpus_cache.py
       # sq-khm3f: lanes install wasm-pack as a PREBUILT, SHA-pinned, exactly-versioned
       # binary; reverting to `cargo install wasm-pack` re-exposes them to a transient
@@ -1005,8 +1015,8 @@ jobs:
         run: python3 scripts/tests/test_coverage_rustflags.py
       # sq-qcnn.32 / #3773: the advisory-job registry + gate-intent
       # placement check. Since #3773 the registry is LOAD-BEARING (it is the ONLY thing
-      # that makes a check-run non-gating), so this is its integrity gate. THREE
-      # directions, all diff-visible instead of review-catch-dependent:
+      # that makes a check-run non-gating), so this is its integrity gate. All
+      # directions are diff-visible instead of review-catch-dependent:
       #   C2 — every job whose NAME matches \b(advisory|informational)\b must have
       #        a registry entry in .github/advisory-registry.json with all five of
       #        {owner_bead, promotion_criteria, registered, workflow, job_id}.
@@ -1020,14 +1030,37 @@ jobs:
       #        name is exactly the key, must carry both identity halves, and must have a
       #        literal anchor outside any ${{ … }} expression. This is what makes a
       #        rename unable to silently flip gating status.
+      #   C5 — an undeclared job may not discard a failure (`continue-on-error`,
+      #        `|| true`, an unread `set +e`) without a `swallow-ok: <reason>` comment.
+      #   C6 — an unquoted step or job name may not contain ` #`, where YAML cuts it.
       # Self-test pins the gate's own classification logic; the enforce step applies
       # it over the live workflows — including this PR's own consolidated advisory job
       # + registry edit (sq-6vshe.20), so the consolidation self-validates.
       # Stdlib-only, no deps — placed here with the other structural workflow-lint steps.
-      - name: Self-test the advisory-registry checker (C2/C3/C4 logic — sq-qcnn.32, #3773)
+      - name: "Self-test the advisory-registry checker (C2 to C6 logic — sq-qcnn.32, #3773)"
         run: python3 scripts/check-advisory-registry.py --self-test
-      - name: "Enforce advisory-job registry + gate-intent placement (C2/C3/C4) — GATING"
+      - name: "Enforce advisory-job registry + gate-intent placement + no silent swallow (C2 to C6) — GATING"
         run: python3 scripts/check-advisory-registry.py
+      # The guard that every test has a CI executor: feature-gated Rust tests, scripts/
+      # suites and npm test scripts. The suite also runs the check over the live tree.
+      - name: Every test has a CI executor (check-feature-test-execution.py) — GATING
+        run: python3 scripts/tests/test_check_feature_test_execution.py
+      - name: Suites for the pre-submit gates and shared script helpers
+        run: |
+          python3 scripts/tests/test_gates.py
+          python3 scripts/tests/test_check_new_bench_registered.py
+          python3 scripts/tests/test_ratchet.py
+          python3 scripts/tests/test_yaml_seam.py
+          python3 scripts/tests/test_publish_strip.py
+          python3 scripts/tests/test_export_kb_dump_rdflib_required.py
+          python3 scripts/tests/test_wasm_deps_guard_loud.py
+          python3 scripts/tests/test_xpath_parser_pin.py
+          python3 scripts/bench-adapters/test_adapters.py
+          python3 scripts/agent-telemetry/tests/test_metrics_row.py
+      - name: shellcheck the reason-dl same-box key self-test
+        run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
+      - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
+        run: bash scripts/tests/test_reason_dl_same_box_keys.sh
       # sq-w1dxx: release.yml's container contract was pinned by a test that NOTHING
       # ran, so every assertion in it was decorative. Wire it in beside its sibling tests.
       # sq-fvzi6 pins the multi-arch push; sq-n6rv + sq-p9xq pin sparq-server's trigger-gated

@@ -547,6 +547,7 @@ jobs:
           fi
           # Build the normalized comparison from THIS run's results + the previously-published point
           # (prev-data.js fetched by the "Fetch previous benchmark series" step; absent on first run).
+          # swallow-ok: triage only reports; the threshold steps above own the verdict.
           python3 scripts/bench-triage.py --mode build-comparison \
             --results bench-results.json \
             --prev-data-js prev-data.js \
@@ -554,6 +555,7 @@ jobs:
             --out bench-comparison.json || { echo "::warning::comparison build failed (non-fatal)"; exit 0; }
           # Thresholds MUST match the github-action-benchmark step above (derived by
           # scripts/bench-thresholds.py from the benchmark-data history).
+          # swallow-ok: as above.
           python3 scripts/bench-triage.py --mode soft \
             --comparison bench-comparison.json \
             --hardzone-report bench-hardzone-report.json \

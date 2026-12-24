@@ -110,7 +110,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.v.outputs.version }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG"
-      - name: Publish-cadence guard (fail-closed minimum release interval, #2552)
+      - name: "Publish-cadence guard (fail-closed minimum release interval, #2552)"
         env:
           # Via env, never string-interpolated into the shell: a tag name is attacker-
           # controlled text and `run:` interpolation would splice it into the command.
@@ -472,6 +472,7 @@ jobs:
     # still ships every working bundle + its SLSA attestation, and `release`'s `pattern: pkg-*`
     # download tolerates the missing artifact. Any deferred platform is tracked HONESTLY in
     # sq-gl3cf (documented-WIP, NOT hidden). Flip a row's `soft` to `false` once it is proven green.
+    # swallow-ok: only the soft macOS/Windows rows described above.
     continue-on-error: ${{ matrix.soft }}
     # SLSA build-provenance attestation over the produced bundles needs the OIDC token +
     # attestation write; read-only on the repo otherwise (uploads a workflow artifact, the

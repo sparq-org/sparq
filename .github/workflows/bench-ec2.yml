@@ -299,12 +299,15 @@ jobs:
             echo "no last-green-nightly baseline — skipping attribution (first nightly)."; exit 0
           fi
           # Deepen history so git log baseline..HEAD resolves (checkout was shallow).
+          # swallow-ok: attribution over a shallow range is still worth filing.
           git fetch --unshallow origin 2>/dev/null || git fetch --deepen=200 origin 2>/dev/null || true
+          # swallow-ok: triage only reports; the bench steps above own this job's verdict.
           python3 scripts/bench-triage.py --mode build-comparison \
             --results nightly-bench-results.json \
             --prev-data-js prev-nightly-data.js \
             --suite 'sparq engine (nightly full suite)' \
             --out nightly-comparison.json || { echo "::warning::comparison build failed (non-fatal)"; exit 0; }
+          # swallow-ok: as above.
           python3 scripts/bench-triage.py --mode nightly \
             --comparison nightly-comparison.json \
             --soft 175 --hard 200 \
@@ -329,6 +332,7 @@ jobs:
         run: |
           set -uo pipefail
           echo "nightly full-suite benchmark failed — see run ${{ github.run_id }}" > nightly-bench-fail.log
+          # swallow-ok: this step runs only when the job has already failed.
           python3 scripts/ci-file-demoted-lane-failure.py \
             --lane bench-nightly-full-suite \
             --full-form "full ci-bench.sh timing suite at 200k on nightly EC2 (bench-ec2.yml nightly-full-bench)" \

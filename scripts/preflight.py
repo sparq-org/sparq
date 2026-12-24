@@ -72,6 +72,9 @@
 #   therefore an OBLIGATION TO LOOK, not a proof of absence. The 39 current
 #   firings are filed as bead sq-sz0wh, which carries the per-symbol triage.
 #
+#   md018-issue-ref — an issue reference wrapped to the start of a markdown line, which
+#   the markdownlint gate (npx, so not run here) rejects as a malformed heading.
+#
 # NOT MECHANICAL, and this script does not pretend otherwise: the other slice of
 # GUARD-NOT-PINNED (a test EXISTS but cannot discriminate — it asserts a bound, a
 # type, or a marker string rather than the behaviour) is only decidable by MUTATING
@@ -716,6 +719,30 @@ def check_guard_untested(added_lines: dict[str, list[str]], root: Path) -> list[
     return findings
 
 
+def check_issue_ref_headings(changed: list[str], root: Path) -> list[Finding]:
+    """A `#1234` that wrapped to column 0, which markdownlint reads as a heading (MD018)."""
+    findings: list[Finding] = []
+    for rel in changed:
+        path = root / rel
+        if path.suffix != ".md" or not path.is_file():
+            continue
+        in_fence = False
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith(("```", "~~~")):
+                in_fence = not in_fence
+            elif not in_fence and re.match(r"#+\d", line):
+                findings.append(
+                    Finding(
+                        check="md018-issue-ref",
+                        path=f"{rel}:{number}",
+                        detail=f"line starts with `{line.split()[0]}`, which markdownlint "
+                               "reports as a malformed heading (MD018)",
+                        fix="reflow the paragraph so the issue reference is not first on its line",
+                    )
+                )
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Delegated gates: the scripts the repo already owns and the briefs never name.
 # ---------------------------------------------------------------------------
@@ -908,6 +935,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.only != "delegates":
         res.findings += check_guard_untested(added, root)
     if args.only != "guard-untested":
+        res.findings += check_issue_ref_headings(changed, root)
+        res.ran.append("md018-issue-ref")
         sub = run_delegates(changed, root, changed_files_path)
         res.findings += sub.findings
         res.ran += sub.ran

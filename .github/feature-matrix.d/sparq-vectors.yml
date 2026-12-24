@@ -119,3 +119,10 @@
   crate: "sparq-vectors"
   features: "metadata-sidecar,spqv-provenance"
   test: true
+
+# Executor for src/delta.rs and tests/delta*.rs, and for the vec_predicate.rs tests that need
+# `spqv-provenance` as well.
+- name: "sparq-vectors (delta, spqv-provenance + predicate filters)"
+  crate: "sparq-vectors"
+  features: "delta,filtered-ann,vec-predicate,spqv-provenance"
+  test: true

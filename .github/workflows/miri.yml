@@ -244,12 +244,13 @@ jobs:
       - name: cargo miri nextest run (shard ${{ matrix.shard }}/24)
         env:
           NEXTEST_EXPERIMENTAL_LIBTEST_JSON: "1"
-        run: >-
-          cargo +nightly-2026-06-11 miri nextest run -p sparq-core
-          --partition count:${{ matrix.shard }}/24 --no-fail-fast
-          --message-format libtest-json-plus --message-format-version 0.1
-          > "miri-shard-${{ matrix.shard }}.jsonl" 2> "miri-shard-${{ matrix.shard }}.stderr"
-          || true
+        run: |
+          # swallow-ok: the next step's classifier turns the event stream into the verdict.
+          cargo +nightly-2026-06-11 miri nextest run -p sparq-core \
+            --partition count:${{ matrix.shard }}/24 --no-fail-fast \
+            --message-format libtest-json-plus --message-format-version 0.1 \
+            > "miri-shard-${{ matrix.shard }}.jsonl" 2> "miri-shard-${{ matrix.shard }}.stderr" \
+            || true
       # Classify: a genuine UB/assertion failure reds the shard (exit 1); timeout-only debt is
       # tolerated (exit 0). This step's exit code IS the shard verdict, so a real UB regression
       # still reds the workflow and re-fires the no-verdict alarm.

@@ -35,9 +35,8 @@
 # on the hand-rolled `inline_num_binop` replica of `Num::binop`. With `overhead` absent from
 # this leg NO required check compiled that module, so a whole-hunk revert of the replica's
 # float tier left the gating set at 143 passed / 0 failed. This is precisely the sq-vya1
-# guard's own rule (feature-matrix.yml lines 56-73) applied to a `src/`-inline test module —
-# a shape `scripts/check-feature-test-execution.py` documents that it does NOT detect (it
-# scans `crates/*/tests/**` and Cargo `required-features` only), so the gap was silent.
+# guard's own rule (feature-matrix.yml lines 56-73) applied to a `src/`-inline test module,
+# which `scripts/check-feature-test-execution.py` now detects as well.
 # `overhead = ["join", "numeric", "compare"]`, so this set is now the crate's MAXIMAL one and
 # also builds the `substrate_overhead` example (`required-features = ["overhead"]`).
 - name: "sparq-substrate (rows, numeric, join, compare, overhead — shared eval-substrate correctness core)"
