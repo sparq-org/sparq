@@ -196,7 +196,12 @@ fn validate_attaches_results_with_suggested_repairs() {
         .as_array()
         .expect("the name violates sh:in")
         .iter()
-        .find(|hint| hint["source_component"].as_str().unwrap().ends_with("#InConstraintComponent"))
+        .find(|hint| {
+            hint["source_component"]
+                .as_str()
+                .unwrap()
+                .ends_with("#InConstraintComponent")
+        })
         .expect("an sh:in result")["suggestions"][0];
     assert_eq!(suggestion["kind"], "closest-value");
     assert_eq!(suggestion["changes"]["added"][0]["object"]["value"], "1");

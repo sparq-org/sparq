@@ -77,9 +77,11 @@ impl HostOptions {
             Some(labels) => match labels.as_str() {
                 Some("renamed") => BlankNodeLabels::Renamed,
                 Some("source") => BlankNodeLabels::Source,
-                _ => return Err(format!(
+                _ => {
+                    return Err(format!(
                     "Unsupported blank_nodes option {labels}; expected \"renamed\" or \"source\"."
-                )),
+                ))
+                }
             },
         };
         Ok(HostOptions {

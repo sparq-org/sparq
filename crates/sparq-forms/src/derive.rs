@@ -177,7 +177,10 @@ fn normalize_validation(
     }
 }
 
-fn normalize_form(form: &mut FormDescription, names: &mut std::collections::HashMap<String, String>) {
+fn normalize_form(
+    form: &mut FormDescription,
+    names: &mut std::collections::HashMap<String, String>,
+) {
     normalize_ref(&mut form.focus, names);
     for c in &mut form.shapes {
         normalize_ref(&mut c.shape, names);

@@ -693,6 +693,7 @@ fn a_working_copy_survives_a_round_trip_without_asserting_anything() {
             &FormEdit::default(),
             &draft_options(true),
         )
+        .map_err(|refusal| refusal.message)
     };
     let opened = open(&saved).unwrap();
     assert_eq!(opened.changes, saving.changes);

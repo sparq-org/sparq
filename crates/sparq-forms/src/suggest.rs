@@ -37,6 +37,9 @@ pub(crate) struct Suggester<'a> {
     model: &'a ShapesModel,
     offered: usize,
     generator_runs: usize,
+    /// Shared by all generator runs of one form. wasm32 has no clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    deadline: std::time::Instant,
 }
 
 /// A repair before its changes are checked against the data.
@@ -56,6 +59,8 @@ impl<'a> Suggester<'a> {
             model,
             offered: 0,
             generator_runs: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
         }
     }
 
@@ -292,7 +297,7 @@ impl<'a> Suggester<'a> {
             generator,
             &text,
             &bound,
-            &budget(),
+            &self.budget(),
         )
         .ok()?;
         let message = literal_object(&self.shapes, generator, &sh("message"))
@@ -311,6 +316,16 @@ impl<'a> Suggester<'a> {
             added: changes.added,
             removed: changes.removed,
         })
+    }
+
+    fn budget(&self) -> QueryBudget {
+        QueryBudget {
+            max_rows: Some(10_000),
+            max_bytes: Some(8 << 20),
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: Some(self.deadline),
+            ..QueryBudget::default()
+        }
     }
 
     /// `$focusNode`, `$value`, `$predicate` and `$path` (the same IRI, for a
@@ -370,16 +385,6 @@ impl<'a> Suggester<'a> {
             }
         }
         out
-    }
-}
-
-fn budget() -> QueryBudget {
-    QueryBudget {
-        max_rows: Some(10_000),
-        max_bytes: Some(8 << 20),
-        #[cfg(not(target_arch = "wasm32"))]
-        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(500)),
-        ..QueryBudget::default()
     }
 }
 

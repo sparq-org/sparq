@@ -411,6 +411,27 @@ export class Store {
      */
     queryQuadsChunks(sparql: string, batch_size: number): QuadChunks;
     /**
+     * Reviews an edit to a derived form on a copy-on-write overlay, without
+     * changing this store: validates the edited values, optionally checks the whole
+     * result against all shapes (guard mode), and returns the one SPARQL update
+     * that commits exactly what was reviewed, to run with
+     * [`updateInPlace`](Self::update_in_place).
+     *
+     * `request_json` is
+     * `{"focus": node, "form"?: options, "edit"?: {"before"?, "edited"?, "patch"?},
+     * "options"?: {"guard"?, "rederive"?, "working_copy"?, "load_working_copy"?},
+     * "data"?, "shapes"?, "format"?}`. `form` takes the [`deriveForm`](Self::derive_form)
+     * options and `edit` the descriptions it returned with `"blank_nodes": "source"`.
+     * Unlike `deriveForm`, a request without `data` is about THIS store's triples, so
+     * the live workspace need not be serialized for each edit; `shapes` defaults to
+     * the data graph. Returns the `sparq_forms::Review` serde JSON verbatim: an edit
+     * that cannot be written has `refusals`, which is not the same as one with
+     * nothing to write.
+     *
+     * Available only with the OPT-IN `forms` feature.
+     */
+    reviewForm(request_json: string): string;
+    /**
      * sq-fe1s / sq-ixc3.5: serialises the store's contents to a **Turtle**,
      * **TriG**, or **JSON-LD** document string.
      *
@@ -624,6 +645,7 @@ export interface InitOutput {
     readonly store_queryCursor: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly store_queryQuads: (a: number, b: number, c: number) => [number, number, number, number];
     readonly store_queryQuadsChunks: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly store_reviewForm: (a: number, b: number, c: number) => [number, number, number, number];
     readonly store_serialize: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly store_serializeCompact: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly store_size: (a: number) => number;

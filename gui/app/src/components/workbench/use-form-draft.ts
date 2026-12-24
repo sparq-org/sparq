@@ -248,9 +248,11 @@ export function useFormDraft(stored: StoredForm | null) {
     const stored = { ...current.baseline, description: review.description };
     setSession(startSession(stored));
     const { added, removed } = review.changes;
+    const unchecked = review.guard?.unchecked?.length ?? 0;
     return {
       kind: "done",
-      message: `Committed: ${added.length} added, ${removed.length} removed.`,
+      message: `Committed: ${added.length} added, ${removed.length} removed.` +
+        (unchecked ? ` ${unchecked} constraint(s) could not be checked.` : ""),
     };
   });
 
