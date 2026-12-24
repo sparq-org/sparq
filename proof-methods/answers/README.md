@@ -325,6 +325,14 @@ columns distinguishes all the tuples. Each such column must use one
 common credential or fully visible facts throughout the group.
 Exceeding the allowance returns `Capacity` at verification.
 A failed holder self-check can instead yield `ResultNotProvable`.
+
+Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the
+query and the view positions instead of the engine's order. If a LIMIT or a
+repeated row leaves a choice between them, an endpoint without this rule can
+reject a proof that the other accepts. Terms with a base direction are refused,
+also by ASK v3. Upgrade both endpoints together, regenerate stored proofs with
+such rows, and reissue credentials that contain directional literals.
+
 Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Strict selection checks proof support after the engine applies the original
 scoped FILTERs. The verifier applies visible comparisons in the same scope.
@@ -340,7 +348,7 @@ For a large set of equivalent answers, the holder can check up to two
 extra combinations per cover. It keeps the forward choice and revisits
 choices once in reverse order to estimate shared costs. Both compete on
 actual frame size. Each distinct witness bag gets one trial per provider
-assignment across mask orders. Previously priced choices are excluded
+assignment. Previously priced choices are excluded
 from both the draw and the count of remaining alternatives.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI

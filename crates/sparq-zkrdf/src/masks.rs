@@ -19,12 +19,17 @@
 //! Each layer is exhaustive until the work allowance runs out. After that the
 //! holder keeps the best candidate found so far.
 use super::*;
+use std::collections::hash_map::Entry;
 
-/// Option visits in one call of the solver, and in one proof.
+/// Steps of the solver in one call, and of the whole search in one proof.
 const CALL_WORK: usize = 1 << 21;
-const PROOF_WORK: usize = 1 << 27;
+const PROOF_WORK: usize = 1 << 25;
+/// Options listed for the interchangeable places of one tuple.
+const MAX_OPTIONS: usize = 1 << 20;
 /// Masked views evaluated with the original query in one proof.
 const MAX_CHECKS: usize = 512;
+/// Equal rows compared pairwise after a failed check.
+const MAX_PAIRED: usize = 128;
 /// Document sets considered for one answer and one number of views.
 const MAX_SETS: usize = 4096;
 
@@ -37,17 +42,30 @@ const UNBOUNDED: Cost = Cost::MAX / 4;
 /// A signed position group with the bits of its visible terms.
 type Need = (usize, usize);
 
-struct Interval {
-    range: usize,
+/// Hidden positions that a match requires to be equal, with the range proofs
+/// that it needs for their value. A position is three times its slot plus the
+/// index of the term.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Class {
     positions: Vec<usize>,
-    cost: Cost,
+    ranges: Vec<usize>,
 }
 
 struct Match {
     row: Row,
     facts: Vec<usize>,
     needs: Vec<Need>,
-    intervals: Vec<Interval>,
+    /// Only classes that link two positions or need a range proof.
+    classes: Vec<Class>,
+}
+
+/// Part of a view that reproduces a wrong answer: visible and hidden terms,
+/// equal placeholders, and range proofs for a position.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Barrier {
+    needs: Vec<Need>,
+    links: Vec<(usize, usize)>,
+    claims: Vec<(usize, usize)>,
 }
 
 /// Matches that can fill one place in the answer.
@@ -74,7 +92,21 @@ struct Model<'a> {
     /// Slot of each fact. The mandatory statements share their root subject.
     slots: Vec<usize>,
     prices: Vec<[Option<Cost>; 8]>,
+    /// Cost of one proof of each range.
+    ranges: Vec<Cost>,
+    /// Representative of each position under the links of all matches. Two
+    /// positions with different ones never share a placeholder.
+    linkable: Vec<usize>,
+    /// Whether a match needs a range proof in the set of this representative.
+    ranged: Vec<bool>,
     documents: Vec<Document<'a>>,
+}
+
+fn root(parent: &[usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        i = parent[i];
+    }
+    i
 }
 
 fn statement_cost(fact: &Fact, mask: usize) -> Cost {
@@ -115,6 +147,9 @@ impl<'a> Model<'a> {
             facts: HashMap::new(),
             slots: Vec::new(),
             prices: Vec::new(),
+            ranges: Vec::new(),
+            linkable: Vec::new(),
+            ranged: Vec::new(),
             documents: Vec::new(),
         };
         let mut roots = HashMap::new();
@@ -154,25 +189,33 @@ impl<'a> Model<'a> {
                 ids.push(id);
                 needs.push((slot, mask));
             }
-            let intervals = local
-                .ranges
-                .iter()
-                .map(|(class, var, scope)| {
-                    let next = ranges.len();
-                    let (range, cost) = *ranges
-                        .entry((*scope, var.clone()))
-                        .or_insert_with(|| (next, plan.range_bytes(*scope, var) as Cost * BYTE));
-                    let positions = (0..local.classes.len())
-                        .filter(|&p| local.classes[p] == Some(*class))
-                        .map(|p| 3 * model.slots[ids[p / 3]] + p % 3)
-                        .collect();
-                    Interval {
-                        range,
-                        positions,
-                        cost,
-                    }
-                })
-                .collect();
+            let mut classes = BTreeMap::<usize, Class>::new();
+            for (p, class) in local.classes.iter().enumerate() {
+                if let Some(class) = class {
+                    let class = classes.entry(*class).or_insert(Class {
+                        positions: Vec::new(),
+                        ranges: Vec::new(),
+                    });
+                    class.positions.push(3 * model.slots[ids[p / 3]] + p % 3);
+                }
+            }
+            for (class, var, scope) in &local.ranges {
+                let range = *ranges.entry((*scope, var.clone())).or_insert_with(|| {
+                    let cost = plan.range_bytes(*scope, var) as Cost * BYTE;
+                    model.ranges.push(cost);
+                    model.ranges.len() - 1
+                });
+                let class = classes.get_mut(class).expect("a hidden operand");
+                class.ranges.push(range);
+            }
+            let mut classes: Vec<_> = classes.into_values().collect();
+            for class in &mut classes {
+                class.positions.sort_unstable();
+                class.positions.dedup();
+                class.ranges.sort_unstable();
+            }
+            classes.retain(|c| c.positions.len() > 1 || !c.ranges.is_empty());
+            classes.sort_unstable();
             needs.sort_unstable();
             needs.dedup();
             let next = units.len();
@@ -194,9 +237,10 @@ impl<'a> Model<'a> {
                 row,
                 facts: ids,
                 needs,
-                intervals,
+                classes,
             });
         }
+        model.link();
         for unit in &mut units {
             model.prune(&mut unit.matches);
         }
@@ -249,26 +293,44 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    fn link(&mut self) {
+        let mut parent: Vec<_> = (0..3 * self.prices.len()).collect();
+        for class in self.matches.iter().flat_map(|m| &m.classes) {
+            for &p in &class.positions {
+                let (a, b) = (root(&parent, class.positions[0]), root(&parent, p));
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+        // The smaller index is the parent, so one pass flattens the trees.
+        for i in 0..parent.len() {
+            parent[i] = parent[parent[i]];
+        }
+        self.ranged = vec![false; parent.len()];
+        for class in self.matches.iter().flat_map(|m| &m.classes) {
+            self.ranged[parent[class.positions[0]]] |= !class.ranges.is_empty();
+        }
+        self.linkable = parent;
+    }
+
     // A match that needs more than another one for the same place can only
     // cost more and conflict more. Keep it if an extra statement could shrink
-    // the frame. Put the rest in a random order, which decides exact ties.
+    // the frame, or an extra link could join two range proofs. Put the rest in
+    // a random order, which decides exact ties.
     fn prune(&self, matches: &mut Vec<usize>) {
         if matches.len() < 2 {
             return;
         }
-        matches.sort_by_key(|&m| self.matches[m].needs.len());
+        matches.sort_by_key(|&m| {
+            let m = &self.matches[m];
+            let links: usize = m.classes.iter().map(|c| c.positions.len()).sum();
+            (m.needs.len(), links)
+        });
         let mut seen = HashSet::new();
         matches.retain(|&m| {
-            let Match {
-                facts,
-                needs,
-                intervals,
-                ..
-            } = &self.matches[m];
-            let mut facts = facts.clone();
+            let m = &self.matches[m];
+            let mut facts = m.facts.clone();
             facts.sort_unstable();
-            let ranges: Vec<_> = intervals.iter().map(|i| (i.range, &i.positions)).collect();
-            seen.insert((facts, needs, ranges))
+            seen.insert((facts, &m.needs, &m.classes))
         });
         if matches.len() <= 1024 {
             let mut kept: Vec<usize> = Vec::new();
@@ -284,16 +346,26 @@ impl<'a> Model<'a> {
 
     fn dominates(&self, a: usize, b: usize) -> bool {
         let (a, b) = (&self.matches[a], &self.matches[b]);
+        let within = |x: &Class, y: &Class| {
+            x.positions
+                .iter()
+                .all(|p| y.positions.binary_search(p).is_ok())
+        };
         a.needs.iter().all(|n| b.needs.binary_search(n).is_ok())
             && a.facts.iter().all(|f| b.facts.contains(f))
             && b.needs
                 .iter()
                 .filter(|n| a.needs.binary_search(n).is_err())
                 .all(|&(slot, mask)| self.prices[slot][mask].is_some_and(|cost| cost >= 0))
-            && a.intervals.iter().all(|x| {
-                b.intervals.iter().any(|y| {
-                    x.range == y.range && x.positions.iter().all(|p| y.positions.contains(p))
-                })
+            && a.classes.iter().all(|x| {
+                b.classes
+                    .iter()
+                    .any(|y| within(x, y) && x.ranges.iter().all(|r| y.ranges.contains(r)))
+            })
+            && b.classes.iter().all(|y| {
+                y.positions.len() == 1
+                    || !self.ranged[self.linkable[y.positions[0]]]
+                    || a.classes.iter().any(|x| within(y, x))
             })
     }
 
@@ -303,26 +375,36 @@ impl<'a> Model<'a> {
         let statements = m.needs.iter();
         statements
             .map(|&(slot, mask)| self.prices[slot][mask].unwrap_or(0))
-            .chain(m.intervals.iter().map(|i| i.cost))
+            .chain(
+                m.classes
+                    .iter()
+                    .flat_map(|c| &c.ranges)
+                    .map(|&r| self.ranges[r]),
+            )
             .sum()
     }
 }
 
-/// A match with its rank among the units of its tuple.
+/// A match with the rank of its unit.
 type Pick = (usize, usize);
 
-/// One place to fill. Interchangeable places take units of increasing rank.
-struct Seat {
+/// Places that need matches of different units. The options are sorted by the
+/// rank of their unit, and cheap units come first.
+struct Demand {
     options: Vec<Pick>,
-    group: Option<(usize, usize)>,
+    count: usize,
 }
+
+/// A place to fill. Interchangeable places take units of increasing rank. They
+/// share the number of a group and count their places in it.
+type Seat = Option<(usize, usize)>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Goal {
     /// Any compatible witnesses.
     Compatible,
     /// Any witnesses within the limit, counting the best case for every
-    /// statement that a longer answer could still show.
+    /// statement or link that a longer answer could still show.
     Within,
     /// The smallest frame.
     Smallest,
@@ -333,12 +415,20 @@ type Solution = (Cost, Vec<(usize, Pick)>);
 
 struct Solver<'m> {
     model: &'m Model<'m>,
-    seats: &'m [Seat],
+    seats: Vec<Seat>,
     goal: Goal,
     roots: HashMap<usize, Cost>,
-    excluded: Vec<Vec<Need>>,
+    excluded: Vec<Barrier>,
+    /// Sets of linkable positions in which links or ranges matter.
+    relevant: Vec<bool>,
     shown: Vec<Option<usize>>,
-    covered: HashSet<(usize, usize)>,
+    /// Links between hidden positions, as a forest.
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    /// Ranges proved for the value of each root.
+    claims: Vec<Vec<usize>>,
+    /// Proofs of a range in each set of linkable positions.
+    proofs: HashMap<(usize, usize), Cost>,
     ranks: HashMap<usize, Vec<(usize, usize)>>,
     trail: Vec<Step>,
     work: usize,
@@ -346,7 +436,8 @@ struct Solver<'m> {
 
 enum Step {
     Slot(usize),
-    Range((usize, usize)),
+    Link { child: usize, added: usize },
+    Claim(usize),
     Rank(usize),
 }
 
@@ -354,6 +445,7 @@ enum Step {
 enum Shared {
     Slot(usize),
     Range(usize, usize),
+    Links(usize),
     Group(usize),
 }
 
@@ -365,24 +457,46 @@ struct Use {
 }
 
 impl<'m> Solver<'m> {
-    fn new(model: &'m Model<'m>, seats: &'m [Seat], documents: &[usize], goal: Goal) -> Self {
+    fn new(model: &'m Model<'m>, seats: Vec<Seat>, documents: &[usize], goal: Goal) -> Self {
         let mut roots = HashMap::new();
         for (slot, cost) in documents.iter().filter_map(|&d| model.documents[d].root) {
             let entry = roots.entry(slot).or_insert(cost);
             *entry = cost.min(*entry);
         }
+        let positions = model.linkable.len();
         Self {
             model,
             seats,
             goal,
             roots,
             excluded: Vec::new(),
+            relevant: match goal {
+                Goal::Compatible => vec![false; positions],
+                _ => model.ranged.clone(),
+            },
             shown: vec![None; model.prices.len()],
-            covered: HashSet::new(),
+            // A longer answer could join any two linkable positions.
+            parent: match goal {
+                Goal::Within => model.linkable.clone(),
+                _ => (0..positions).collect(),
+            },
+            size: vec![1; positions],
+            claims: vec![Vec::new(); positions],
+            proofs: HashMap::new(),
             ranks: HashMap::new(),
             trail: Vec::new(),
             work: 0,
         }
+    }
+
+    fn exclude(&mut self, excluded: Vec<Barrier>) {
+        for barrier in &excluded {
+            let links = barrier.links.iter().chain(&barrier.claims);
+            for &(position, _) in links {
+                self.relevant[self.model.linkable[position]] = true;
+            }
+        }
+        self.excluded = excluded;
     }
 
     // The least that showing this slot can cost, if that is a saving.
@@ -412,29 +526,57 @@ impl<'m> Solver<'m> {
         needs.filter(|&(slot, _)| self.shown[slot].is_none())
     }
 
-    // A range proof covers every position linked to one already proved.
-    fn unproved<'s>(&'s self, m: usize) -> impl Iterator<Item = &'s Interval> + 's {
-        let intervals = self.model.matches[m].intervals.iter();
-        intervals.filter(|i| {
-            self.goal != Goal::Compatible
-                && !i
-                    .positions
-                    .iter()
-                    .any(|&p| self.covered.contains(&(i.range, p)))
+    fn set_of(&self, class: &Class) -> usize {
+        self.model.linkable[class.positions[0]]
+    }
+
+    // Classes that would add a relevant link or range proof.
+    fn pending<'s>(&'s self, m: usize) -> impl Iterator<Item = &'m Class> + 's {
+        let model = self.model;
+        model.matches[m].classes.iter().filter(|class| {
+            self.relevant[self.set_of(class)] && {
+                let first = root(&self.parent, class.positions[0]);
+                class.ranges.iter().any(|r| !self.claims[first].contains(r))
+                    || class.positions[1..]
+                        .iter()
+                        .any(|&p| root(&self.parent, p) != first)
+            }
         })
     }
 
-    fn marginal(&self, m: usize) -> Cost {
-        self.fresh(m).map(|need| self.price(need)).sum::<Cost>()
-            + self.unproved(m).map(|i| i.cost).sum::<Cost>()
+    // Ranges without a proof in any position linkable to their operand.
+    fn unproved(&self, m: usize) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for class in self.pending(m) {
+            let set = self.set_of(class);
+            let ranges = class.ranges.iter().map(|&r| (r, set));
+            found.extend(ranges.filter(|key| self.proofs.get(key).is_none_or(|&n| n == 0)));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
-    fn fits(&self, seat: usize, (m, rank): Pick) -> bool {
+    fn marginal(&mut self, m: usize) -> Cost {
+        if self.pending(m).next().is_none() {
+            return self.fresh(m).map(|need| self.price(need)).sum();
+        }
+        let mark = self.trail.len();
+        let cost = self.show(m);
+        self.undo(mark);
+        cost
+    }
+
+    fn agrees(&self, m: usize) -> bool {
         let needs = &self.model.matches[m].needs;
         needs
             .iter()
             .all(|&(slot, mask)| self.shown[slot].is_none_or(|old| old == mask))
-            && self.seats[seat].group.is_none_or(|(group, place)| {
+    }
+
+    fn fits(&self, seat: usize, (m, rank): Pick) -> bool {
+        self.agrees(m)
+            && self.seats[seat].is_none_or(|(group, place)| {
                 self.ranks.get(&group).is_none_or(|taken| {
                     taken.iter().all(|&(other, used)| {
                         if other < place {
@@ -447,22 +589,65 @@ impl<'m> Solver<'m> {
             })
     }
 
-    fn assign(&mut self, seat: usize, (m, rank): Pick) -> Cost {
-        let cost = self.marginal(m);
+    // Show the statements of a match with its links and range proofs. Linking
+    // two operands of the same range leaves one of their proofs.
+    fn show(&mut self, m: usize) -> Cost {
+        let mut cost = 0;
         let model = self.model;
-        for &(slot, mask) in &model.matches[m].needs {
-            if self.shown[slot].replace(mask).is_none() {
-                self.trail.push(Step::Slot(slot));
+        for &need in &model.matches[m].needs {
+            if self.shown[need.0].is_none() {
+                cost += self.price(need);
+                self.shown[need.0] = Some(need.1);
+                self.trail.push(Step::Slot(need.0));
             }
         }
-        for interval in &model.matches[m].intervals {
-            for &p in &interval.positions {
-                if self.covered.insert((interval.range, p)) {
-                    self.trail.push(Step::Range((interval.range, p)));
+        for class in &model.matches[m].classes {
+            let set = self.set_of(class);
+            if !self.relevant[set] {
+                continue;
+            }
+            let mut top = root(&self.parent, class.positions[0]);
+            for &p in &class.positions[1..] {
+                let other = root(&self.parent, p);
+                if other == top {
+                    continue;
+                }
+                let (child, next) = if self.size[other] > self.size[top] {
+                    (top, other)
+                } else {
+                    (other, top)
+                };
+                top = next;
+                self.parent[child] = top;
+                self.size[top] += self.size[child];
+                let mut added = 0;
+                for i in 0..self.claims[child].len() {
+                    let range = self.claims[child][i];
+                    if self.claims[top].contains(&range) {
+                        cost -= model.ranges[range];
+                        *self.proofs.get_mut(&(range, set)).expect("two proofs") -= 1;
+                    } else {
+                        self.claims[top].push(range);
+                        added += 1;
+                    }
+                }
+                self.trail.push(Step::Link { child, added });
+            }
+            for &range in &class.ranges {
+                if !self.claims[top].contains(&range) {
+                    self.claims[top].push(range);
+                    *self.proofs.entry((range, set)).or_default() += 1;
+                    cost += model.ranges[range];
+                    self.trail.push(Step::Claim(top));
                 }
             }
         }
-        if let Some((group, place)) = self.seats[seat].group {
+        cost
+    }
+
+    fn assign(&mut self, seat: usize, (m, rank): Pick) -> Cost {
+        let cost = self.show(m);
+        if let Some((group, place)) = self.seats[seat] {
             self.ranks.entry(group).or_default().push((place, rank));
             self.trail.push(Step::Rank(group));
         }
@@ -470,11 +655,25 @@ impl<'m> Solver<'m> {
     }
 
     fn undo(&mut self, mark: usize) {
-        for step in self.trail.drain(mark..).rev() {
-            match step {
+        while self.trail.len() > mark {
+            match self.trail.pop().expect("a step") {
                 Step::Slot(slot) => self.shown[slot] = None,
-                Step::Range(key) => {
-                    self.covered.remove(&key);
+                Step::Link { child, added } => {
+                    let top = std::mem::replace(&mut self.parent[child], child);
+                    self.size[top] -= self.size[child];
+                    let kept = self.claims[top].len() - added;
+                    self.claims[top].truncate(kept);
+                    let set = self.model.linkable[child];
+                    for range in &self.claims[child] {
+                        if self.claims[top].contains(range) {
+                            *self.proofs.get_mut(&(*range, set)).expect("a proof") += 1;
+                        }
+                    }
+                }
+                Step::Claim(top) => {
+                    let range = self.claims[top].pop().expect("a range");
+                    let set = self.model.linkable[top];
+                    *self.proofs.get_mut(&(range, set)).expect("a proof") -= 1;
                 }
                 Step::Rank(group) => {
                     self.ranks.get_mut(&group).and_then(Vec::pop);
@@ -484,10 +683,17 @@ impl<'m> Solver<'m> {
     }
 
     fn is_excluded(&self) -> bool {
-        self.excluded.iter().any(|needs| {
-            needs
+        self.excluded.iter().any(|barrier| {
+            let top = |p: usize| root(&self.parent, p);
+            barrier
+                .needs
                 .iter()
                 .all(|&(slot, mask)| self.shown[slot] == Some(mask))
+                && barrier.links.iter().all(|&(a, b)| top(a) == top(b))
+                && barrier
+                    .claims
+                    .iter()
+                    .all(|&(p, range)| self.claims[top(p)].contains(&range))
         })
     }
 
@@ -499,20 +705,25 @@ impl<'m> Solver<'m> {
         found
     }
 
+    // Whether this match could make some later choice cheaper.
+    fn saves(&self, m: usize) -> bool {
+        self.fresh(m).any(|need| self.price(need) < 0)
+            || self
+                .pending(m)
+                .any(|c| c.positions.len() > 1 && self.model.ranged[self.set_of(c)])
+    }
+
     // Nothing left to pay for one option, and no option that saves bytes.
     fn free(&self, seat: usize, options: &[Pick]) -> Option<Pick> {
-        if self.seats[seat].group.is_some()
-            || (self.goal == Goal::Smallest
-                && options
-                    .iter()
-                    .any(|&(m, _)| self.fresh(m).any(|need| self.price(need) < 0)))
+        if self.seats[seat].is_some()
+            || (self.goal == Goal::Smallest && options.iter().any(|&(m, _)| self.saves(m)))
         {
             return None;
         }
         options
             .iter()
             .copied()
-            .find(|&(m, _)| self.fresh(m).next().is_none() && self.unproved(m).next().is_none())
+            .find(|&(m, _)| self.fresh(m).next().is_none() && self.pending(m).next().is_none())
     }
 
     fn solve_from(&mut self, mut open: Vec<Open>, limit: Cost) -> Option<Solution> {
@@ -558,9 +769,9 @@ impl<'m> Solver<'m> {
         Some((cost, picks))
     }
 
-    // Places interact only through positions that both could show, through
-    // the order of a group or through an excluded combination.
-    fn split(&self, open: Vec<Open>) -> Vec<Part> {
+    // Places interact only through positions that both could show or link,
+    // through the order of a group or through an excluded combination.
+    fn split(&mut self, open: Vec<Open>) -> Vec<Part> {
         let mut uses = HashMap::<Shared, Use>::new();
         let mut parent: Vec<_> = (0..open.len()).collect();
         fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -574,8 +785,17 @@ impl<'m> Solver<'m> {
             let (a, b) = (root(&mut parent, a), root(&mut parent, b));
             parent[a.max(b)] = a.min(b);
         };
+        // At most one proof of each range can remain in a linkable set.
+        let mut refunds = HashMap::<usize, Cost>::new();
+        for (&(range, set), &proofs) in &self.proofs {
+            if proofs > 1 {
+                *refunds.entry(set).or_default() -= (proofs - 1) * self.model.ranges[range];
+            }
+        }
+        let mut work = 0;
         for (i, (seat, options)) in open.iter().enumerate() {
             let mut add = |key: Shared, low: Cost| {
+                work += 1;
                 let entry = uses.entry(key).or_insert(Use {
                     first: i,
                     last: usize::MAX,
@@ -589,52 +809,54 @@ impl<'m> Solver<'m> {
                     join(entry.first, i);
                 }
             };
-            if let Some((group, _)) = self.seats[*seat].group {
+            if let Some((group, _)) = self.seats[*seat] {
                 add(Shared::Group(group), 0);
             }
             for &(m, _) in options {
                 for need in self.fresh(m) {
                     add(Shared::Slot(need.0), self.price(need));
                 }
-                for interval in self.unproved(m) {
-                    for &p in &interval.positions {
-                        add(Shared::Range(interval.range, p), 0);
+                if self.goal == Goal::Smallest {
+                    for class in self.pending(m) {
+                        let set = self.set_of(class);
+                        add(
+                            Shared::Links(set),
+                            refunds.get(&set).copied().unwrap_or_default(),
+                        );
                     }
+                }
+                for (range, set) in self.unproved(m) {
+                    add(Shared::Range(range, set), 0);
                 }
             }
         }
-        for needs in &self.excluded {
-            let open = |&&(slot, mask): &&Need| match self.shown[slot] {
-                Some(old) => old != mask,
-                None => false,
-            };
-            if needs.iter().any(|need| open(&need)) {
+        for barrier in &self.excluded {
+            if barrier
+                .needs
+                .iter()
+                .any(|&(slot, mask)| self.shown[slot].is_some_and(|old| old != mask))
+            {
                 continue;
             }
-            let mut seats = needs
-                .iter()
-                .filter_map(|&(slot, _)| uses.get(&Shared::Slot(slot)))
-                .map(|u| u.first);
+            let slots = barrier.needs.iter().map(|&(slot, _)| Shared::Slot(slot));
+            let links = barrier.links.iter().chain(&barrier.claims);
+            let links = links.map(|&(p, _)| Shared::Links(self.model.linkable[p]));
+            let mut seats = slots.chain(links).filter_map(|key| uses.get(&key));
             if let Some(first) = seats.next() {
-                seats.for_each(|other| join(first, other));
+                seats.for_each(|other| join(first.first, other.first));
             }
         }
         // Split each cost evenly between the places that might need it. The
         // sum of the cheapest shares never exceeds the cost of an assignment.
         let share = |m: usize| {
-            self.fresh(m)
-                .map(|need| self.price(need).max(0) / uses[&Shared::Slot(need.0)].seats)
-                .sum::<Cost>()
-                + self
-                    .unproved(m)
-                    .map(|i| {
-                        let users = i.positions.iter();
-                        i.cost
-                            / users
-                                .map(|&p| uses[&Shared::Range(i.range, p)].seats)
-                                .sum::<Cost>()
-                    })
-                    .sum::<Cost>()
+            let statements = self
+                .fresh(m)
+                .map(|need| self.price(need).max(0) / uses[&Shared::Slot(need.0)].seats);
+            let ranges = self.unproved(m).into_iter();
+            let ranges = ranges.map(|(range, set)| {
+                self.model.ranges[range] / uses[&Shared::Range(range, set)].seats
+            });
+            statements.chain(ranges).sum::<Cost>()
         };
         let mut parts = BTreeMap::<usize, Part>::new();
         let mut sorted = Vec::with_capacity(open.len());
@@ -653,6 +875,7 @@ impl<'m> Solver<'m> {
             part.low += low;
             part.open.push(open);
         }
+        self.work += work;
         parts.into_values().collect()
     }
 
@@ -688,6 +911,102 @@ impl<'m> Solver<'m> {
         }
         best
     }
+
+    // Fill the places one by one with the cheapest match left. This takes
+    // little work, but it can miss a cheaper assignment or the only one.
+    fn greedy(&mut self, open: &[Open], limit: Cost) -> Option<Solution> {
+        // The places of a group have the same options but for the ranks at
+        // both ends, so list each option once.
+        let mut items = Vec::new();
+        let mut left = HashMap::<usize, usize>::new();
+        let mut last = HashMap::<usize, usize>::new();
+        for &(seat, ref options) in open {
+            // Seats and groups have separate numbers.
+            let key = self.seats[seat].map_or(2 * seat, |(group, _)| 2 * group + 1);
+            *left.entry(key).or_default() += 1;
+            let end = last.entry(key).or_insert(usize::MAX);
+            let new = options.iter().rev();
+            items.extend(
+                new.take_while(|&&(_, rank)| *end == usize::MAX || rank > *end)
+                    .map(|&pick| (key, pick)),
+            );
+            *end = options.iter().map(|&(_, rank)| rank).max()?;
+        }
+        shuffle(&mut items);
+        let mut touching = HashMap::<usize, Vec<usize>>::new();
+        for (i, &(_, (m, _))) in items.iter().enumerate() {
+            for &(slot, _) in &self.model.matches[m].needs {
+                touching.entry(slot).or_default().push(i);
+            }
+        }
+        let mark = self.trail.len();
+        let mut heap = std::collections::BinaryHeap::new();
+        for (i, &(_, (m, _))) in items.iter().enumerate() {
+            heap.push(std::cmp::Reverse((self.marginal(m), i)));
+        }
+        self.work += 2 * items.len();
+        let mut chosen: HashMap<usize, Vec<Pick>> = HashMap::new();
+        let mut taken = HashSet::new();
+        let mut total = 0;
+        let mut missing = open.len();
+        while missing > 0 {
+            let Some(std::cmp::Reverse((price, i))) = heap.pop() else {
+                break;
+            };
+            let (key, (m, rank)) = items[i];
+            self.work += 1;
+            if left[&key] == 0 || (key % 2 == 1 && taken.contains(&(key, rank))) || !self.agrees(m)
+            {
+                continue;
+            }
+            let step = self.trail.len();
+            let cost = self.show(m);
+            if cost > price {
+                self.undo(step);
+                heap.push(std::cmp::Reverse((cost, i)));
+                continue;
+            }
+            if self.is_excluded() {
+                self.undo(step);
+                continue;
+            }
+            total += cost;
+            missing -= 1;
+            *left.get_mut(&key).expect("a counted place") -= 1;
+            taken.insert((key, rank));
+            chosen.entry(key).or_default().push((m, rank));
+            // Statements shown now are free for the other matches.
+            let shown: Vec<_> = self.trail[step..]
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Slot(slot) => touching.get(slot),
+                    _ => None,
+                })
+                .flatten()
+                .copied()
+                .collect();
+            for i in shown {
+                let (key, (m, _)) = items[i];
+                self.work += 1;
+                if left[&key] > 0 && self.agrees(m) {
+                    heap.push(std::cmp::Reverse((self.marginal(m), i)));
+                }
+            }
+        }
+        self.undo(mark);
+        if missing > 0 || total >= limit {
+            return None;
+        }
+        for picks in chosen.values_mut() {
+            picks.sort_unstable_by_key(|&(_, rank)| std::cmp::Reverse(rank));
+        }
+        let picks = open.iter().map(|&(seat, _)| {
+            let key = self.seats[seat].map_or(2 * seat, |(group, _)| 2 * group + 1);
+            let picks = chosen.get_mut(&key).expect("a filled place");
+            (seat, picks.pop().expect("a match for each place"))
+        });
+        Some((total, picks.collect()))
+    }
 }
 
 #[derive(Default)]
@@ -699,6 +1018,71 @@ struct Part {
 /// Number of places for each tuple, in projection order.
 type Target = Vec<(usize, usize)>;
 
+/// The parts of a view that shows some matches.
+struct Parts<'m> {
+    model: &'m Model<'m>,
+    shown: BTreeMap<usize, usize>,
+    parent: Vec<usize>,
+    /// Range proofs with one position of each operand.
+    claims: Vec<(usize, usize)>,
+}
+
+impl<'m> Parts<'m> {
+    fn new(model: &'m Model<'m>, matches: &[usize]) -> Self {
+        let mut shown = BTreeMap::new();
+        let mut parent: Vec<_> = (0..model.linkable.len()).collect();
+        let mut claims = Vec::new();
+        for m in matches.iter().map(|&m| &model.matches[m]) {
+            shown.extend(m.needs.iter().copied());
+            for class in &m.classes {
+                for &p in &class.positions {
+                    let (a, b) = (root(&parent, class.positions[0]), root(&parent, p));
+                    parent[a.max(b)] = a.min(b);
+                }
+                claims.extend(class.ranges.iter().map(|&r| (class.positions[0], r)));
+            }
+        }
+        Self {
+            model,
+            shown,
+            parent,
+            claims,
+        }
+    }
+
+    // What the view shows of these facts, or of all. A root that no row uses
+    // stays hidden in every view and excludes nothing.
+    fn barrier(&self, facts: Option<&HashSet<usize>>) -> Barrier {
+        let slots: Option<HashSet<_>> =
+            facts.map(|facts| facts.iter().map(|&f| self.model.slots[f]).collect());
+        let shown = self.shown.iter().map(|(&slot, &mask)| (slot, mask));
+        let needs: Vec<_> = shown
+            .filter(|(slot, _)| slots.as_ref().is_none_or(|slots| slots.contains(slot)))
+            .collect();
+        let mut first = HashMap::new();
+        let mut links = Vec::new();
+        for p in needs.iter().flat_map(|&(slot, _)| 3 * slot..3 * slot + 3) {
+            match first.entry(root(&self.parent, p)) {
+                Entry::Occupied(entry) => links.push((*entry.get(), p)),
+                Entry::Vacant(entry) => {
+                    entry.insert(p);
+                }
+            }
+        }
+        let claims = self.claims.iter();
+        let mut claims: Vec<_> = claims
+            .filter_map(|&(p, range)| Some((*first.get(&root(&self.parent, p))?, range)))
+            .collect();
+        claims.sort_unstable();
+        claims.dedup();
+        Barrier {
+            needs,
+            links,
+            claims,
+        }
+    }
+}
+
 struct Search<'a, 'h> {
     request: &'a QueryRequest,
     holder: Holder<'h>,
@@ -707,6 +1091,8 @@ struct Search<'a, 'h> {
     relevant: Vec<usize>,
     work: usize,
     checks: usize,
+    /// Whether some alternatives were left out for their number.
+    cut: bool,
     /// The documents that most recently supported a partial answer.
     recent: Vec<usize>,
 }
@@ -735,24 +1121,36 @@ pub(super) fn select<'a>(
     let mut seen = HashSet::new();
     relevant.retain(|&d| seen.insert((model.documents[d].issuer, &model.documents[d].holds)));
     drop(seen);
-    let search = Search {
+    let mut search = Search {
         request,
         holder,
         model,
         relevant,
         work: 0,
         checks: 0,
+        cut: false,
         recent: Vec::new(),
     };
-    if let Some(limit) = plan.limit {
-        return search.slice(&units, limit, wallet, &used);
-    }
-    search.select(units, wallet, &used)
+    let found = match plan.limit {
+        Some(limit) => search.slice(&units, limit, wallet, &used),
+        None => search.select(units, wallet, &used),
+    };
+    found.map_err(|error| match error {
+        // An incomplete search says nothing about the answer.
+        Error::ResultNotProvable if search.cut || search.spent() => Error::Capacity,
+        other => other,
+    })
 }
 
 impl<'a> Search<'a, '_> {
-    fn exhausted(&self) -> bool {
+    fn spent(&self) -> bool {
         self.work >= PROOF_WORK || self.checks >= MAX_CHECKS
+    }
+
+    // The last part of the allowance is for the quick choice of witnesses, so
+    // that a long search for the best answer can still end with one.
+    fn exhausted(&self) -> bool {
+        self.work >= PROOF_WORK / 4 * 5 || self.checks >= MAX_CHECKS
     }
 
     fn choices(
@@ -776,7 +1174,7 @@ impl<'a> Search<'a, '_> {
     // prove it. Otherwise take the answer of the first choice of documents
     // that works. Only then leave out duplicates of a bag.
     fn select(
-        mut self,
+        &mut self,
         units: Vec<Unit>,
         wallet: &[&'a Credential],
         used: &HashSet<Fact>,
@@ -877,18 +1275,18 @@ impl<'a> Search<'a, '_> {
                     }
                     ready.is_none()
                 });
-                if count == most || self.exhausted() {
+                if count == most || self.spent() {
                     break;
                 }
                 // Look for other witnesses with room for one more unit.
                 target.push((tuple, count + 1));
-                let seats = self.row_seats(units, &target);
+                let demands = self.row_demands(units, &target);
                 target.pop();
-                let Some(options) = self.available(&seats, &held) else {
+                let Some((seats, open_seats)) = self.available(&demands, &held) else {
                     break;
                 };
-                let mut solver = Solver::new(&self.model, &seats, &[], Goal::Compatible);
-                let found = solver.solve(options, UNBOUNDED);
+                let mut solver = Solver::new(&self.model, seats, &[], Goal::Compatible);
+                let found = solver.solve(open_seats, UNBOUNDED);
                 self.work += solver.work;
                 let Some((_, picks)) = found else {
                     break;
@@ -921,67 +1319,100 @@ impl<'a> Search<'a, '_> {
 
     // Each triple of the graph needs one solution that adds it. A solution can
     // only take part if it adds nothing else.
-    fn graph_seats(&self, units: &[Unit], target: &Target) -> Option<Vec<Seat>> {
+    fn graph_demands(&self, units: &[Unit], target: &Target) -> Option<Vec<Demand>> {
         let model = &self.model;
         let lines = |tuple: usize| model.plan.output(&model.tuples[tuple]);
         let mut graph = HashSet::new();
         for &(tuple, _) in target {
             graph.extend(lines(tuple)?);
         }
-        let mut suppliers = BTreeMap::<String, Vec<Pick>>::new();
+        let mut chosen = Vec::new();
         for unit in units {
             let lines = lines(unit.tuple)?;
             if lines.iter().all(|line| graph.contains(line)) {
-                for line in lines {
-                    let options = suppliers.entry(line).or_default();
-                    options.extend(unit.matches.iter().map(|&m| (m, 0)));
-                }
+                chosen.push((unit, lines));
+            }
+        }
+        Some(Self::suppliers(&chosen))
+    }
+
+    // One place for each triple, without places that have the same options.
+    fn suppliers(units: &[(&Unit, Vec<String>)]) -> Vec<Demand> {
+        let mut suppliers = BTreeMap::<&String, Vec<Pick>>::new();
+        for (unit, lines) in units {
+            for line in lines {
+                let options = suppliers.entry(line).or_default();
+                options.extend(unit.matches.iter().map(|&m| (m, 0)));
             }
         }
         let distinct: HashSet<_> = suppliers.into_values().collect();
-        let seats = distinct.into_iter().map(|options| Seat {
-            options,
-            group: None,
-        });
-        Some(seats.collect())
+        let demand = |options| Demand { options, count: 1 };
+        distinct.into_iter().map(demand).collect()
     }
 
-    fn row_seats(&self, units: &[Unit], target: &Target) -> Vec<Seat> {
-        let chosen: HashMap<_, _> = target.iter().copied().collect();
-        let mut by_tuple = BTreeMap::<usize, Vec<&Unit>>::new();
-        for unit in units {
-            by_tuple.entry(unit.tuple).or_default().push(unit);
+    // The solutions of another slice can add up to the same graph. Take any
+    // of them that add nothing else. With fresh nodes keep as many solutions
+    // of each kind, since every solution adds its own nodes.
+    fn slice_demands(&self, units: &[Unit], target: &Target) -> Option<Vec<Demand>> {
+        let plan = self.model.plan;
+        let limit = plan.limit?;
+        let lines = |tuple: usize| plan.lines(&self.model.tuples[tuple]);
+        let mut wanted = BTreeMap::<Vec<String>, usize>::new();
+        for &(tuple, count) in target {
+            *wanted.entry(lines(tuple)?).or_default() += count;
         }
-        let mut seats = Vec::new();
-        for (tuple, units) in by_tuple {
-            let Some(&count) = chosen.get(&tuple) else {
+        let graph: HashSet<_> = wanted.keys().flatten().cloned().collect();
+        let mut chosen = Vec::new();
+        for unit in units {
+            chosen.push((unit, lines(unit.tuple)?));
+        }
+        if plan.has_fresh_nodes() {
+            let demand = |(lines, &count): (&Vec<String>, &usize)| Demand {
+                options: self.ranked(chosen.iter().filter(|(_, l)| l == lines).map(|c| c.0)),
+                count,
+            };
+            return Some(wanted.iter().map(demand).collect());
+        }
+        chosen.retain(|(_, lines)| lines.iter().all(|line| graph.contains(line)));
+        let mut demands = Self::suppliers(&chosen);
+        demands.push(Demand {
+            options: self.ranked(chosen.iter().map(|c| c.0)),
+            count: limit,
+        });
+        Some(demands)
+    }
+
+    // Rank the cheap units first so that each place starts there.
+    fn ranked<'u>(&self, units: impl Iterator<Item = &'u Unit>) -> Vec<Pick> {
+        let mut ranked: Vec<_> = units.collect();
+        ranked.sort_by_cached_key(|unit| {
+            let prices = unit.matches.iter().map(|&m| self.model.estimate(m));
+            prices.min()
+        });
+        let ranked = ranked.into_iter().enumerate();
+        ranked
+            .flat_map(|(rank, unit)| unit.matches.iter().map(move |&m| (m, rank)))
+            .collect()
+    }
+
+    fn row_demands(&self, units: &[Unit], target: &Target) -> Vec<Demand> {
+        let chosen: HashMap<_, _> = target.iter().copied().collect();
+        let mut demands = Vec::new();
+        for units in units.chunk_by(|a, b| a.tuple == b.tuple) {
+            let Some(&count) = chosen.get(&units[0].tuple) else {
                 continue;
             };
-            if count == units.len() {
-                seats.extend(units.iter().map(|unit| Seat {
-                    options: unit.matches.iter().map(|&m| (m, 0)).collect(),
-                    group: None,
-                }));
+            if count < units.len() {
+                let options = self.ranked(units.iter());
+                demands.push(Demand { options, count });
                 continue;
             }
-            // Rank the cheap units first so that each place starts there.
-            let mut ranked = units.clone();
-            ranked.sort_by_cached_key(|unit| {
-                let prices = unit.matches.iter().map(|&m| self.model.estimate(m));
-                prices.min()
-            });
-            for place in 0..count {
-                let last = ranked.len() - count + place;
-                let options = (place..=last)
-                    .flat_map(|rank| ranked[rank].matches.iter().map(move |&m| (m, rank)))
-                    .collect();
-                seats.push(Seat {
-                    options,
-                    group: Some((tuple, place)),
-                });
-            }
+            demands.extend(units.iter().map(|unit| Demand {
+                options: unit.matches.iter().map(|&m| (m, 0)).collect(),
+                count: 1,
+            }));
         }
-        seats
+        demands
     }
 
     fn answer(&self, units: &[Unit], target: &Target) -> Result<Answer> {
@@ -1004,34 +1435,44 @@ impl<'a> Search<'a, '_> {
     // fit, show a solution for each row as well.
     fn cover(&mut self, units: &[Unit], target: &Target) -> Result<Feasible<'a>> {
         let answer = self.answer(units, target)?;
-        let Some(seats) = self.graph_seats(units, target) else {
-            return self.fewest_views(&self.row_seats(units, target), target, &answer);
-        };
-        match self.fewest_views(&seats, target, &answer) {
-            Err(Error::Capacity) => {
-                self.fewest_views(&self.row_seats(units, target), target, &answer)
+        if let Some(demands) = self.graph_demands(units, target) {
+            match self.fewest_views(&demands, Some(target), &answer, MAX_CREDENTIALS) {
+                Err(Error::Capacity) => (),
+                outcome => return outcome,
             }
-            outcome => outcome,
+        }
+        let demands = self.row_demands(units, target);
+        let own = self.fewest_views(&demands, Some(target), &answer, MAX_CREDENTIALS);
+        let Some(demands) = self.slice_demands(units, target) else {
+            return own;
+        };
+        let most = own.as_ref().map_or(MAX_CREDENTIALS, |own| own.view.len());
+        match (own, self.fewest_views(&demands, None, &answer, most)) {
+            (Ok(own), Ok(other)) if own.cost() <= other.cost() => Ok(own),
+            (_, Ok(other)) => Ok(other),
+            (own, Err(_)) => own,
         }
     }
 
-    // Find the fewest views that fill the seats, then the smallest frame.
+    // Find the fewest views that fill the places, then the smallest frame. The
+    // target is unknown if other solutions can take the place of its rows.
     fn fewest_views(
         &mut self,
-        seats: &[Seat],
-        target: &Target,
+        demands: &[Demand],
+        target: Option<&Target>,
         answer: &Answer,
+        most: usize,
     ) -> Result<Feasible<'a>> {
         let mut error = None;
-        for size in 1..=MAX_CREDENTIALS {
+        for size in 1..=most {
             let mut best: Option<(Cost, Feasible<'a>)> = None;
-            for documents in self.document_sets(seats, size) {
+            for documents in self.document_sets(demands, size) {
                 if self.exhausted() {
                     break;
                 }
                 let frame = self.frame(&documents);
                 let limit = best.as_ref().map_or(UNBOUNDED, |(cost, _)| *cost) - frame;
-                match self.witnesses(seats, target, answer, &documents, limit) {
+                match self.witnesses(demands, target, answer, &documents, limit) {
                     Ok(Some((cost, candidate))) => best = Some((cost + frame, candidate)),
                     Ok(None) => (),
                     Err(e) => {
@@ -1044,7 +1485,7 @@ impl<'a> Search<'a, '_> {
             }
         }
         // More issuers than a presentation can hold is a matter of size.
-        if error.is_none() && self.any_documents(seats) {
+        if error.is_none() && self.any_documents(demands) {
             error = Some(Error::Capacity);
         }
         Err(error.unwrap_or(Error::ResultNotProvable))
@@ -1061,32 +1502,54 @@ impl<'a> Search<'a, '_> {
             .collect()
     }
 
-    fn available(&mut self, seats: &[Seat], held: &[bool]) -> Option<Vec<Open>> {
-        let mut open = Vec::with_capacity(seats.len());
-        for (i, seat) in seats.iter().enumerate() {
-            self.work += seat.options.len();
-            let options: Vec<_> = seat
-                .options
-                .iter()
-                .copied()
-                .filter(|&(m, _)| self.model.matches[m].facts.iter().all(|&f| held[f]))
+    fn is_held(&self, m: usize, held: &[bool]) -> bool {
+        self.model.matches[m].facts.iter().all(|&f| held[f])
+    }
+
+    // The places to fill with their matches in the documents. Rank only the
+    // units that have one.
+    fn available(&mut self, demands: &[Demand], held: &[bool]) -> Option<(Vec<Seat>, Vec<Open>)> {
+        let mut seats = Vec::new();
+        let mut open: Vec<Open> = Vec::new();
+        for (group, demand) in demands.iter().enumerate() {
+            self.work += demand.options.len();
+            let usable = demand.options.iter();
+            let usable: Vec<_> = usable.filter(|&&(m, _)| self.is_held(m, held)).collect();
+            let units: Vec<Vec<Pick>> = usable
+                .chunk_by(|a, b| a.1 == b.1)
+                .enumerate()
+                .map(|(rank, unit)| unit.iter().map(|&&(m, _)| (m, rank)).collect())
                 .collect();
-            if options.is_empty() {
-                return None;
+            let spare = units.len().checked_sub(demand.count)?;
+            if spare == 0 {
+                for options in units {
+                    open.push((seats.len(), options));
+                    seats.push(None);
+                }
+                continue;
             }
-            open.push((i, options));
+            // Keep the cheapest units if there are too many combinations.
+            let average = usable.len() / units.len();
+            let most = MAX_OPTIONS / (demand.count * average);
+            self.cut |= most < spare;
+            for place in 0..demand.count {
+                let options = &units[place..=place + spare.min(most)];
+                self.work += options.len();
+                open.push((seats.len(), options.concat()));
+                seats.push((demand.count > 1).then_some((group, place)));
+            }
         }
-        Some(open)
+        Some((seats, open))
     }
 
     // Sets of one document per issuer, of exactly this size, with a match for
     // each place. Branch on the documents that supply the first missing
     // statement of each option of the first unfilled place. A smaller set
     // that fills every place has already failed, so extend it as well.
-    fn document_sets(&mut self, seats: &[Seat], size: usize) -> Vec<Vec<usize>> {
+    fn document_sets(&mut self, demands: &[Demand], size: usize) -> Vec<Vec<usize>> {
         let mut sets = Vec::new();
         self.extend_set(
-            seats,
+            demands,
             &mut Vec::new(),
             &mut HashSet::new(),
             &mut |set| {
@@ -1098,14 +1561,15 @@ impl<'a> Search<'a, '_> {
             },
             size,
         );
+        self.cut |= sets.len() >= MAX_SETS;
         sets.sort_by_cached_key(|set| self.frame(set));
         sets
     }
 
-    fn any_documents(&mut self, seats: &[Seat]) -> bool {
+    fn any_documents(&mut self, demands: &[Demand]) -> bool {
         let mut found = false;
         self.extend_set(
-            seats,
+            demands,
             &mut Vec::new(),
             &mut HashSet::new(),
             &mut |_| {
@@ -1117,11 +1581,11 @@ impl<'a> Search<'a, '_> {
         found
     }
 
-    // Return true to stop. The visitor sees every set that fills the seats
+    // Return true to stop. The visitor sees every set that fills the places
     // and says whether to extend it and whether to stop.
     fn extend_set(
         &mut self,
-        seats: &[Seat],
+        demands: &[Demand],
         set: &mut Vec<usize>,
         seen: &mut HashSet<Vec<usize>>,
         visit: &mut dyn FnMut(&[usize]) -> (bool, bool),
@@ -1130,6 +1594,7 @@ impl<'a> Search<'a, '_> {
         let mut key = set.clone();
         key.sort_unstable();
         if self.exhausted() || seen.len() > 4 * MAX_SETS {
+            self.cut = true;
             return true;
         }
         if !seen.insert(key) {
@@ -1137,12 +1602,20 @@ impl<'a> Search<'a, '_> {
         }
         let held = self.held(set);
         let mut unfilled = None;
-        for (i, seat) in seats.iter().enumerate() {
-            let mut options = seat.options.iter();
-            let filled =
-                options.position(|&(m, _)| self.model.matches[m].facts.iter().all(|&f| held[f]));
-            self.work += filled.unwrap_or(seat.options.len()) + 1;
-            if filled.is_none() {
+        for (i, demand) in demands.iter().enumerate() {
+            let mut units = 0;
+            let mut last = None;
+            for &(m, rank) in &demand.options {
+                self.work += 1;
+                if last != Some(rank) && self.is_held(m, &held) {
+                    units += 1;
+                    last = Some(rank);
+                }
+                if units == demand.count {
+                    break;
+                }
+            }
+            if units < demand.count {
                 unfilled = Some(i);
                 break;
             }
@@ -1150,7 +1623,7 @@ impl<'a> Search<'a, '_> {
         let mut wanted = HashSet::new();
         match unfilled {
             Some(i) => {
-                for &(m, _) in &seats[i].options {
+                for &(m, _) in &demands[i].options {
                     let facts = &self.model.matches[m].facts;
                     wanted.extend(facts.iter().copied().find(|&f| !held[f]));
                 }
@@ -1160,7 +1633,7 @@ impl<'a> Search<'a, '_> {
                 if !extend || stop {
                     return stop;
                 }
-                for &(m, _) in seats.iter().flat_map(|s| &s.options) {
+                for &(m, _) in demands.iter().flat_map(|d| &d.options) {
                     let facts = &self.model.matches[m].facts;
                     wanted.extend(facts.iter().copied().filter(|&f| !held[f]));
                 }
@@ -1182,7 +1655,7 @@ impl<'a> Search<'a, '_> {
             .collect();
         for d in next {
             set.push(d);
-            let stop = self.extend_set(seats, set, seen, visit, size);
+            let stop = self.extend_set(demands, set, seen, visit, size);
             set.pop();
             if stop {
                 return true;
@@ -1195,21 +1668,27 @@ impl<'a> Search<'a, '_> {
     // answer. `None` means that nothing beats the limit.
     fn witnesses(
         &mut self,
-        seats: &[Seat],
-        target: &Target,
+        demands: &[Demand],
+        target: Option<&Target>,
         answer: &Answer,
         documents: &[usize],
         limit: Cost,
     ) -> Result<Option<(Cost, Feasible<'a>)>> {
         let held = self.held(documents);
-        let open = self
-            .available(seats, &held)
+        let (seats, open) = self
+            .available(demands, &held)
             .ok_or(Error::ResultNotProvable)?;
         let mut excluded = Vec::new();
         while !self.exhausted() {
-            let mut solver = Solver::new(&self.model, seats, documents, Goal::Smallest);
-            solver.excluded = std::mem::take(&mut excluded);
-            let found = solver.solve(open.clone(), limit);
+            let mut solver = Solver::new(&self.model, seats.clone(), documents, Goal::Smallest);
+            solver.exclude(std::mem::take(&mut excluded));
+            let quick = solver.greedy(&open, limit);
+            let found = if self.work < PROOF_WORK {
+                let bound = quick.as_ref().map_or(limit, |(cost, _)| *cost);
+                solver.solve(open.clone(), bound).or(quick)
+            } else {
+                quick
+            };
             excluded = std::mem::take(&mut solver.excluded);
             self.work += solver.work;
             let Some((cost, picks)) = found else {
@@ -1222,6 +1701,13 @@ impl<'a> Search<'a, '_> {
             let mut matches: Vec<_> = picks.into_iter().map(|(_, (m, _))| m).collect();
             matches.sort_unstable();
             matches.dedup();
+            // The places of a graph and of its slice can take different
+            // solutions. Each match is one solution under a LIMIT.
+            let limit = self.model.plan.limit.filter(|_| target.is_none());
+            if limit.is_some_and(|limit| matches.len() > limit) {
+                excluded.push(Parts::new(&self.model, &matches).barrier(None));
+                continue;
+            }
             match self.check(&matches, target, answer, documents)? {
                 Ok(candidate) => return Ok(Some((cost, candidate))),
                 Err(more) => excluded.extend(more),
@@ -1231,14 +1717,14 @@ impl<'a> Search<'a, '_> {
     }
 
     // Build the view and evaluate the query as the verifier does. A failure
-    // returns the combinations of positions that caused it.
+    // returns the parts of the view that caused it.
     fn check(
         &mut self,
         matches: &[usize],
-        target: &Target,
+        target: Option<&Target>,
         answer: &Answer,
         documents: &[usize],
-    ) -> Result<std::result::Result<Feasible<'a>, Vec<Vec<Need>>>> {
+    ) -> Result<std::result::Result<Feasible<'a>, Vec<Barrier>>> {
         let plan = self.model.plan;
         let rows: Vec<_> = matches
             .iter()
@@ -1274,22 +1760,29 @@ impl<'a> Search<'a, '_> {
             }
         }
         let draft = failed.expect("at least one assignment");
-        Ok(Err(self.obstacles(&draft, matches, target, answer)))
+        let single = counts.iter().all(|&count| count == 1);
+        Ok(Err(self.obstacles(&draft, matches, target, answer, single)))
     }
 
+    // The slice of the view can change with every further solution if the
+    // target is unknown. Exclude only views that contain this one then. If
+    // another document could supply a statement, two rows that look the same
+    // here might not do so there.
     fn obstacles(
         &self,
         draft: &Draft<'_>,
         matches: &[usize],
-        target: &Target,
+        target: Option<&Target>,
         answer: &Answer,
-    ) -> Vec<Vec<Need>> {
+        single: bool,
+    ) -> Vec<Barrier> {
         let model = &self.model;
-        let mut shown = HashMap::new();
+        let parts = Parts::new(model, matches);
+        let Some(target) = target else {
+            return vec![parts.barrier(None)];
+        };
         let mut chosen = HashMap::<Vec<Term>, Vec<&Match>>::new();
-        for &m in matches {
-            let m = &model.matches[m];
-            shown.extend(m.needs.iter().copied());
+        for m in matches.iter().map(|&m| &model.matches[m]) {
             chosen.entry(model.plan.tuple(&m.row)).or_default().push(m);
         }
         let mut signed = HashMap::new();
@@ -1308,20 +1801,8 @@ impl<'a> Search<'a, '_> {
             .iter()
             .map(|&(t, count)| (&model.tuples[t], count))
             .collect();
-        // Every need of a set of facts, as this view shows them. A root that
-        // no row uses stays hidden in every view and excludes nothing.
-        let needs = |facts: &HashSet<usize>| {
-            let mut needs: Vec<Need> = facts
-                .iter()
-                .filter_map(|&f| shown.get_key_value(&model.slots[f]))
-                .map(|(&slot, &mask)| (slot, mask))
-                .collect();
-            needs.sort_unstable();
-            needs.dedup();
-            needs
-        };
         let mut found = Vec::new();
-        let mut occurrences = HashMap::<Vec<Term>, Vec<HashSet<usize>>>::new();
+        let mut occurrences = HashMap::<Vec<Term>, Vec<(Row, HashSet<usize>)>>::new();
         for row in model
             .plan
             .signed_rows(&draft.view, &draft.claims)
@@ -1339,9 +1820,9 @@ impl<'a> Search<'a, '_> {
                 None => !counts.contains_key(&tuple),
             };
             if foreign || tuple.iter().any(Term::is_blank_node) {
-                found.push(needs(&facts));
+                found.push(parts.barrier(Some(&facts)));
             } else {
-                occurrences.entry(tuple).or_default().push(facts);
+                occurrences.entry(tuple).or_default().push((row, facts));
             }
         }
         for (tuple, rows) in &occurrences {
@@ -1354,22 +1835,33 @@ impl<'a> Search<'a, '_> {
                     .map(|m| m.facts.iter().copied().collect())
                     .collect();
                 let all: HashSet<_> = own.iter().flatten().copied().collect();
-                for row in rows.iter().filter(|row| !own.contains(row)) {
-                    found.push(needs(&all.union(row).copied().collect()));
+                for (_, facts) in rows.iter().filter(|(_, facts)| !own.contains(facts)) {
+                    found.push(parts.barrier(Some(&all.union(facts).copied().collect())));
+                }
+            }
+        }
+        if found.is_empty() && single {
+            // Two equal tuples that the view cannot tell apart.
+            for rows in occurrences.values().filter(|rows| rows.len() <= MAX_PAIRED) {
+                for (i, (a, facts)) in rows.iter().enumerate() {
+                    for (b, more) in &rows[..i] {
+                        if !model.plan.can_distinguish([a, b], &draft.view) {
+                            let pair = facts.union(more).copied().collect();
+                            found.push(parts.barrier(Some(&pair)));
+                        }
+                    }
                 }
             }
         }
         if found.is_empty() {
-            // Equal tuples that the view cannot tell apart.
+            // Equal tuples in general.
             let repeated = chosen.values().filter(|own| own.len() > 1).flatten();
             let facts = repeated.flat_map(|m| m.facts.iter().copied()).collect();
-            found.push(needs(&facts));
+            found.push(parts.barrier(Some(&facts)));
         }
-        found.retain(|needs| !needs.is_empty());
+        found.retain(|barrier| !barrier.needs.is_empty());
         if found.is_empty() {
-            let mut all: Vec<_> = shown.into_iter().collect();
-            all.sort_unstable();
-            found.push(all);
+            found.push(parts.barrier(None));
         }
         found.sort_unstable();
         found.dedup();
@@ -1378,7 +1870,7 @@ impl<'a> Search<'a, '_> {
 
     // With LIMIT, prove the first slice in projection order that fits.
     fn slice(
-        mut self,
+        &mut self,
         units: &[Unit],
         limit: usize,
         wallet: &[&'a Credential],
@@ -1405,8 +1897,9 @@ impl<'a> Search<'a, '_> {
         if let Some(candidate) = found {
             return Ok(candidate);
         }
-        if self.exhausted() || tried.len() >= MAX_SELECTIONS {
+        if self.spent() || tried.len() >= MAX_SELECTIONS {
             self.choices(wallet, used).1?;
+            self.cut = true;
         }
         Err(error.unwrap_or(Error::ResultNotProvable))
     }
@@ -1450,7 +1943,7 @@ impl<'a> Search<'a, '_> {
         }
         let mut room: usize = open.iter().map(|&(_, count)| count).sum();
         for i in 0..open.len() {
-            if room < left || self.exhausted() || tried.len() >= MAX_SELECTIONS {
+            if room < left || self.spent() || tried.len() >= MAX_SELECTIONS {
                 return None;
             }
             let (tuple, count) = open[i];
@@ -1469,7 +1962,7 @@ impl<'a> Search<'a, '_> {
     // Whether some documents hold compatible witnesses for these tuples and
     // leave room for them. The bound holds for every longer slice.
     fn supports(&mut self, units: &[Unit], target: &Target) -> bool {
-        let seats = self.row_seats(units, target);
+        let demands = self.row_demands(units, target);
         let rows = target
             .iter()
             .flat_map(|&(t, count)| std::iter::repeat_n(self.model.tuples[t].clone(), count))
@@ -1486,13 +1979,16 @@ impl<'a> Search<'a, '_> {
             room.saturating_mul(BYTE).min(UNBOUNDED / 2)
         });
         let recent = std::mem::take(&mut self.recent);
-        if !recent.is_empty() && self.supported_by(&seats, &recent, room) {
+        if !recent.is_empty() && self.supported_by(&demands, &recent, room) {
             self.recent = recent;
             return true;
         }
         for size in 1..=MAX_CREDENTIALS {
-            for documents in self.document_sets(&seats, size) {
-                if self.supported_by(&seats, &documents, room) {
+            for documents in self.document_sets(&demands, size) {
+                if self.spent() {
+                    break;
+                }
+                if self.supported_by(&demands, &documents, room) {
                     self.recent = documents;
                     return true;
                 }
@@ -1502,9 +1998,9 @@ impl<'a> Search<'a, '_> {
         false
     }
 
-    fn supported_by(&mut self, seats: &[Seat], documents: &[usize], room: Cost) -> bool {
+    fn supported_by(&mut self, demands: &[Demand], documents: &[usize], room: Cost) -> bool {
         let held = self.held(documents);
-        let Some(open) = self.available(seats, &held) else {
+        let Some((seats, open)) = self.available(demands, &held) else {
             return false;
         };
         let mut solver = Solver::new(&self.model, seats, documents, Goal::Within);
@@ -1514,7 +2010,7 @@ impl<'a> Search<'a, '_> {
             .collect();
         let credit: Cost = slots.into_iter().map(|slot| solver.credit(slot)).sum();
         let limit = room - self.frame(documents) - credit;
-        let found = solver.solve(open, limit).is_some();
+        let found = solver.greedy(&open, limit).is_some() || solver.solve(open, limit).is_some();
         self.work += solver.work;
         found
     }

@@ -64,9 +64,8 @@ issuer choices. Original ASK rejects excess choices. Single-issuer ASK v3
 prioritizes complete witnesses. Prefer the wallet answer, then issuer and
 document hash order. Rank by views, bytes, then facts. Exclude priced
 choices from the draw and its weight. Bounded search can bias ties.
-Use up to four views from distinct issuers, two hundred and fifty-six
-statements per view and one hundred thousand working rows. A larger join
-returns `Error::Capacity`.
+Use up to four views from distinct issuers and 256 statements per view.
+A join over 100,000 working rows returns `Error::Capacity`.
 
 Conjunctive FILTERs compare variables with constants (`<`, `<=`, `=`, `>=`, `>`)
 on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`. Matches
@@ -76,9 +75,8 @@ Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
 can skip them. `prove_with_separate_masks` gives each signed position one
-visibility and separates hidden bindings. It searches exactly for the
-smallest view of the chosen answer within its
-[limits](../../skills/zkrdf/SKILL.md).
+visibility and separates hidden bindings. It finds the smallest view of the
+chosen answer within its [limits](../../skills/zkrdf/SKILL.md).
 Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
 `xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
 Signed terms must round-trip. Query blanks and expanded paths are existential.
@@ -108,12 +106,10 @@ Show exactly one `rdf:type cred:VerifiableCredential` and one `cred:issuer` per 
 with the listed issuer and a shared subject IRI or placeholder. Show every type
 object. The verifier rejects `vcq:verifiedIssuer` in any filled entry.
 
-Use `Presentation::decode(&request, bytes)`. Upgrade ordered verifiers for
-OPTIONAL, FILTER and visible columns exempt from pair checks across issuers.
-Upgrade both `typed-v1` endpoints together. Changed public timestamp or integer
-counts can cause `WrongAnswer` either way. Regenerate affected presentations.
-Reissue `zkrdf-matches:v1` with `Key::BbsMatches`.
-Enforce expiry, consume challenges once and keep refusal details local.
+Use `Presentation::decode(&request, bytes)`. Upgrade both endpoints together and
+follow the [upgrade notes](../../skills/zkrdf/SKILL.md) for stored proofs.
+Reissue `zkrdf-matches:v1` with `Key::BbsMatches`. Enforce expiry,
+consume challenges once and keep refusal details local.
 
 ## 📚 Learn more
 

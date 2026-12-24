@@ -99,6 +99,7 @@ fn refusal(error: Error) -> Rejection {
         Error::InvalidKey | Error::UntrustedIssuer => Rejection::Issuer,
         Error::InvalidSignature | Error::UnsupportedRdf => Rejection::Credential,
         Error::InvalidRequest => Rejection::InvalidRequest,
+        // The specification's RESOURCE_LIMIT_ERROR.
         Error::Capacity => Rejection::Capacity,
         Error::WrongAnswer => Rejection::ResultMismatch,
         Error::InvalidProof | Error::Evaluation => Rejection::InvalidProof,

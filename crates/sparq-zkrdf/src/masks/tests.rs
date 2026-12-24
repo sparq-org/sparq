@@ -2,7 +2,7 @@
 //! The oracle shares only the final check of a view with the search.
 use super::*;
 use crate::bbs::SecretKey;
-use crate::tests::{cover_document, cover_request};
+use crate::tests::{cover_document, cover_document_at, cover_request};
 
 type Mask = Vec<bool>;
 
@@ -131,7 +131,7 @@ impl<'a> Oracle<'a> {
             .plan
             .wallet_rows(facts(wallet), Selection::Available)
             .unwrap();
-        let mut counts = BTreeMap::<Vec<String>, (Vec<Term>, HashSet<Vec<Term>>)>::new();
+        let mut counts = BTreeMap::<Vec<String>, HashMap<Vec<Term>, &Row>>::new();
         for (i, row) in rows.iter().enumerate() {
             let tuple = self.plan.tuple(row);
             let name = tuple.iter().map(ToString::to_string).collect();
@@ -139,21 +139,16 @@ impl<'a> Oracle<'a> {
                 Some(vars) => vars.iter().map(|v| row[v].clone()).collect(),
                 None => vec![oxrdf::Literal::from(i as i64).into()],
             };
-            let entry = counts.entry(name).or_insert((tuple, HashSet::new()));
-            entry.1.insert(key);
+            counts.entry(name).or_default().insert(key, row);
         }
-        let mut places = Vec::new();
-        for (tuple, keys) in counts.into_values() {
-            places.extend(std::iter::repeat_n(tuple, keys.len()));
-        }
+        let places: Vec<_> = counts.values().flat_map(HashMap::values).collect();
         let mut found = Vec::new();
         let mut indices: Vec<_> = (0..limit).collect();
         while limit <= places.len() {
-            let rows = indices.iter().map(|&i| places[i].clone()).collect();
-            let slice = self.plan.partial(rows);
-            if !found.contains(&slice) {
-                found.push(slice);
-            }
+            let rows: Vec<_> = indices.iter().map(|&i| (*places[i]).clone()).collect();
+            // A graph can be empty if its template needs other terms.
+            let slice = self.plan.answer(&rows, None, self.req.max_result_size);
+            found.extend(slice.ok().filter(|slice| !found.contains(slice)));
             if !query::next_combination(&mut indices, places.len()) {
                 break;
             }
@@ -237,7 +232,7 @@ impl Random {
     }
 }
 
-fn random_wallet(random: &mut Random, keys: &[SecretKey]) -> Vec<Credential> {
+fn random_wallet(random: &mut Random, keys: &[SecretKey], one_root: bool) -> Vec<Credential> {
     // Sometimes more issuers than one presentation can hold.
     let count = [2, 3, 4, 6][random.draw(4)];
     let mut bodies = vec![String::new(); count];
@@ -263,7 +258,11 @@ fn random_wallet(random: &mut Random, keys: &[SecretKey]) -> Vec<Credential> {
         .iter()
         .enumerate()
         .filter(|(_, body)| !body.is_empty())
-        .map(|(i, body)| cover_document(keys, i % if count == 6 { 5 } else { 3 }, body))
+        .map(|(i, body)| (i, i % if count == 6 { 5 } else { 3 }, body))
+        .map(|(i, issuer, body)| match one_root {
+            true => cover_document(keys, issuer, body),
+            false => cover_document_at(&format!("urn:r{i}"), keys, issuer, body),
+        })
         .collect();
     wallet.sort_by_key(|c| (c.issuer.to_bytes(), c.document_hash()));
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
@@ -316,12 +315,59 @@ struct Tally {
     wider: usize,
 }
 
+// Shapes in which rows differ only in what they link: joined operands of a
+// range, repeated keys, sliced graphs and optional parts.
+fn linking_query(random: &mut Random) -> String {
+    let mut arms = Vec::new();
+    for _ in 0..1 + random.draw(4) {
+        let g = random.draw(3);
+        arms.push(match random.draw(8) {
+            0 => format!("{{ VALUES ?s {{ :g{g} }} ?x :p ?y . ?z :p ?y }}"),
+            1 => format!("{{ VALUES ?s {{ :g{g} }} ?x :p ?y . ?z :p ?w }}"),
+            2 => format!("{{ VALUES ?s {{ :g{g} }} ?x :n ?m . ?z :n ?m FILTER(?m >= 1) }}"),
+            3 => format!("{{ VALUES ?s {{ :g{g} }} ?x :n ?m . :g{g} :p ?z FILTER(?m >= 1) }}"),
+            4 => "{ ?s :n ?m . ?x :n ?m FILTER(?m >= 1) }".to_owned(),
+            5 => format!("{{ VALUES ?s {{ :g{g} }} ?x :p ?x }}"),
+            6 => "{ ?s :p ?x OPTIONAL { ?s :q ?w } }".to_owned(),
+            _ => "{ ?s a ?t . ?s cred:issuer ?i }".to_owned(),
+        });
+    }
+    let arms = arms.join(" UNION ");
+    let limit = 1 + random.draw(3);
+    let query = match random.draw(8) {
+        0 => format!("SELECT DISTINCT ?s {{ {arms} }}"),
+        1 => format!("SELECT ?s {{ {arms} }}"),
+        2 => "SELECT ?s { ?s ?p ?o . ?x ?p ?o } GROUP BY ?s ?p".to_owned(),
+        3 => format!("SELECT ?p {{ ?s ?p ?o }} GROUP BY ?p ?s LIMIT {limit}"),
+        4 | 5 => {
+            let template = [
+                ":y :is ?o",
+                "_:b :is ?o",
+                "?s :is :y . :y :is ?o",
+                "_:b :is ?o . ?s :is :y",
+            ][random.draw(4)];
+            let body = ["?s :p ?o", "?s :n ?o", "?s :q ?o . ?s :p ?x"][random.draw(3)];
+            format!("CONSTRUCT {{ {template} }} {{ {body} }} LIMIT {limit}")
+        }
+        _ => format!("SELECT DISTINCT ?s {{ {arms} }} LIMIT {limit}"),
+    };
+    format!("PREFIX : <urn:> PREFIX cred: <https://www.w3.org/2018/credentials#> {query}")
+}
+
 fn compare(cases: std::ops::Range<u32>) -> Tally {
+    compare_queries(cases, random_query, true)
+}
+
+fn compare_queries(
+    cases: std::ops::Range<u32>,
+    random_query: fn(&mut Random) -> String,
+    one_root: bool,
+) -> Tally {
     let keys = [1, 2, 3, 4, 5].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
     let mut tally = Tally::default();
     for case in cases {
         let mut random = Random(0x9e37_79b9_u32.wrapping_mul(case + 1) | 1);
-        let wallet = random_wallet(&mut random, &keys);
+        let wallet = random_wallet(&mut random, &keys, one_root);
         let wallet: Vec<_> = wallet.iter().collect();
         let query = random_query(&mut random);
         let mut req = cover_request(&query, &keys);
@@ -360,12 +406,16 @@ fn compare(cases: std::ops::Range<u32>) -> Tally {
             match (&found, expected) {
                 (Ok(candidate), Some((answer, cost))) => {
                     assert_eq!(&candidate.result, answer, "{}", context());
-                    assert_eq!(
-                        (candidate.cost().0, candidate.cost().1),
-                        cost,
-                        "{}",
-                        context()
-                    );
+                    let found = (candidate.cost().0, candidate.cost().1);
+                    // The oracle leaves out sets of solutions with one that
+                    // adds nothing to the graph.
+                    let least = match answer {
+                        Answer::Construct { .. } if found < cost => {
+                            oracle.cheapest(answer, true).unwrap()
+                        }
+                        _ => cost,
+                    };
+                    assert_eq!(found, least, "{}", context());
                 }
                 (Ok(candidate), None) => {
                     assert!(plan.limit.is_none(), "{}", context());
@@ -432,6 +482,18 @@ fn search_matches_the_oracle_on_random_wallets_2() {
 #[test]
 fn search_matches_the_oracle_on_random_wallets_3() {
     check_cases(2);
+}
+
+#[test]
+fn search_matches_the_oracle_on_rows_that_differ_in_links_1() {
+    let tally = compare_queries(0..120, linking_query, false);
+    assert!(tally.proved > 20 && tally.refused > 5, "{tally:?}");
+}
+
+#[test]
+fn search_matches_the_oracle_on_rows_that_differ_in_links_2() {
+    let tally = compare_queries(120..240, linking_query, false);
+    assert!(tally.proved > 20 && tally.refused > 5, "{tally:?}");
 }
 
 #[test]
@@ -519,6 +581,147 @@ fn many_documents_and_conflicts_stay_within_the_work_allowance() {
                 assert_eq!((found.cost().0, rows.len()), (1, 61), "{query}");
             }
             Err(e) => assert_eq!((e, cap), (Error::Capacity, 50_000), "{query}"),
+        }
+    }
+}
+
+fn find<'a>(req: &'a QueryRequest, wallet: &[&'a Credential]) -> Result<(Answer, usize, usize)> {
+    let plan = req.plan().unwrap();
+    select(req, &plan, wallet, HOLDER, Error::ResultNotProvable).map(|found| {
+        let (views, bytes, _) = found.cost();
+        (found.result.clone(), views, bytes)
+    })
+}
+
+#[test]
+fn witnesses_with_equal_statements_can_differ_in_their_links() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let long = "w".repeat(600);
+    let body = format!(
+        "<urn:x1> <urn:p> <urn:h1> .\n<urn:y1> <urn:q> <urn:h1> .\n\
+         <urn:z1> <urn:r> <urn:o> .\n<urn:{long}> <urn:v> <urn:k> .\n"
+    );
+    let wallet = [cover_document(&keys, 0, &body)];
+    let wallet: Vec<_> = wallet.iter().collect();
+    let a = "{ VALUES ?s { :a } :z1 :r :o }";
+    // This arm conflicts with the first one, so `:t` is left out. Any view
+    // that links the two objects would prove it.
+    let t = "{ VALUES ?s { :t } ?x :p ?h . ?y :q ?h . ?z :r :o }";
+    let linked = "{ VALUES ?s { :b } ?x :p ?h . ?y :q ?h }";
+    let apart = "{ VALUES ?s { :b } ?x :p ?i . ?y :q ?j }";
+    let longer = format!("{{ VALUES ?s {{ :b }} ?x :p ?i . ?y :q ?j . :{long} :v :k }}");
+    let other = format!("{{ VALUES ?s {{ :b }} ?x :p ?i . :{long} :v :k }}");
+    let half = "{ VALUES ?s { :c } ?y :q ?j }";
+    for (arms, count) in [
+        (vec![a, t, apart], 2),
+        (vec![a, t, linked, apart], 2),
+        (vec![a, t, apart, linked], 2),
+        (vec![a, t, linked, &longer], 2),
+        (vec![a, t, half, &other], 3),
+        (vec![a, t, half, linked, &other], 3),
+    ] {
+        let query = format!(
+            "PREFIX : <urn:> SELECT DISTINCT ?s {{ {} }}",
+            arms.join(" UNION ")
+        );
+        let req = cover_request(&query, &keys);
+        let (Answer::Select { rows, .. }, ..) = find(&req, &wallet).expect(&query) else {
+            unreachable!()
+        };
+        assert_eq!(rows.len(), count, "{query}");
+    }
+}
+
+#[test]
+fn a_later_row_can_join_two_range_proofs() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let mut body = format!("<urn:a> <urn:n> {five} .\n<urn:b> <urn:n> {five} .\n");
+    let long = "0".repeat(30_000);
+    for (i, (x, y)) in [("a", "a"), ("a", "a"), ("b", "b"), ("a", "b")]
+        .into_iter()
+        .enumerate()
+    {
+        let key = [long.as_str(), "k1", "k2", "k3"][i];
+        body += &format!(
+            "<urn:z{i}> <urn:k> <urn:{key}> .\n<urn:z{i}> <urn:x> <urn:{x}> .\n<urn:z{i}> <urn:y> <urn:{y}> .\n"
+        );
+    }
+    let wallet = [cover_document(&keys, 0, &body)];
+    let wallet: Vec<_> = wallet.iter().collect();
+    let query = "PREFIX : <urn:> SELECT DISTINCT ?k {
+        ?z :k ?k . ?z :x ?x . ?z :y ?y . ?x :n ?m . ?y :n ?m FILTER(?m >= 1) } LIMIT 3";
+    let mut req = cover_request(query, &keys);
+    // Reduce the cap until only the three short names fit. One proof covers
+    // the joined operands of these rows, but the first two alone need two.
+    req.max_presentation_bytes = 200_000;
+    let mut sizes = vec![];
+    let last = loop {
+        match find(&req, &wallet) {
+            Ok((answer, _, size)) => {
+                req.max_presentation_bytes = size - 1;
+                sizes.push((answer, size));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(last, Error::Capacity);
+    let (answer, size) = sizes.last().unwrap();
+    let Answer::Select { rows, .. } = answer else {
+        unreachable!()
+    };
+    let names: Vec<_> = rows.iter().map(|row| row[0].to_string()).collect();
+    assert_eq!(names, ["<urn:k1>", "<urn:k2>", "<urn:k3>"]);
+    for cap in [*size, size + 1_000, size + 20_000] {
+        req.max_presentation_bytes = cap;
+        assert_eq!(find(&req, &wallet).unwrap(), (answer.clone(), 1, *size));
+    }
+}
+
+#[test]
+fn a_sliced_construct_takes_the_solutions_with_the_smallest_view() {
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let wallet = [
+        cover_document(
+            &keys,
+            0,
+            "<urn:x1> <urn:p> <urn:o> .\n<urn:x3> <urn:p> <urn:o> .\n",
+        ),
+        cover_document(&keys, 1, "<urn:x2> <urn:p> <urn:o> .\n"),
+    ];
+    let wallet: Vec<_> = wallet.iter().collect();
+    for template in [":y :is ?o", "_:b :is ?o", ":y :is ?o . _:b :is ?o"] {
+        let query = format!("PREFIX : <urn:> CONSTRUCT {{ {template} }} {{ ?x :p ?o }} LIMIT 2");
+        let req = cover_request(&query, &keys);
+        assert_eq!(find(&req, &wallet).unwrap().1, 1, "{query}");
+    }
+}
+
+#[test]
+fn many_equal_rows_leave_a_quick_choice() {
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let body = |name: &str, n: usize| -> String {
+        (0..n)
+            .map(|i| format!("<urn:{name}{i}> <urn:p> <urn:o{name}{i}> .\n"))
+            .collect()
+    };
+    let one = [cover_document(&keys, 0, &body("s", 250))];
+    let two = [
+        cover_document(&keys, 0, &body("s", 100)),
+        cover_document(&keys, 1, &body("t", 100)),
+    ];
+    let join = "SELECT ?p { ?s ?p ?o . ?s :p ?o . ?t :p ?u }";
+    for (query, wallet, limits, found) in [
+        (join, &one[..], &[20, 40, 70, 300, 600][..], true),
+        // Hidden statements of two issuers could be the same one.
+        ("SELECT ?p { ?s ?p ?o }", &two[..], &[110], false),
+    ] {
+        let wallet: Vec<_> = wallet.iter().collect();
+        for limit in limits {
+            let mut req = cover_request(&format!("PREFIX : <urn:> {query} LIMIT {limit}"), &keys);
+            req.max_result_size = 1000;
+            let outcome = find(&req, &wallet);
+            assert_eq!(outcome.is_ok(), found, "{query} {limit}");
         }
     }
 }

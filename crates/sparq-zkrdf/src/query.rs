@@ -422,20 +422,22 @@ impl Plan {
         self.by_keys(rows, self.witness_keys(), |r| self.witness_cost(r), tie)
     }
 
+    pub(crate) fn has_fresh_nodes(&self) -> bool {
+        let Form::Construct { template, .. } = &self.form else {
+            return false;
+        };
+        let mut terms = template.iter().flatten();
+        terms.any(|t| matches!(t, TermPattern::BlankNode(_)))
+    }
+
     pub(crate) fn witness_keys(&self) -> Option<&[Variable]> {
         match &self.form {
             Form::Ask => Some(&[][..]),
             // Equal named bindings produce the same graph triples. Retain
             // multiplicity if each solution can allocate fresh template
             // nodes, or if the verifier needs evidence of a filled slice.
-            Form::Construct {
-                variables,
-                template,
-            } if self.limit.is_none()
-                && !template
-                    .iter()
-                    .flatten()
-                    .any(|t| matches!(t, TermPattern::BlankNode(_))) =>
+            Form::Construct { variables, .. }
+                if self.limit.is_none() && !self.has_fresh_nodes() =>
             {
                 Some(variables.as_slice())
             }
@@ -524,6 +526,12 @@ impl Plan {
     // The triples that one solution adds to the graph of a CONSTRUCT whose
     // solutions are a set. No other form can vary its rows for one answer.
     pub(crate) fn output(&self, tuple: &[Term]) -> Option<Vec<String>> {
+        self.witness_keys()?;
+        self.lines(tuple)
+    }
+
+    // The triples of one solution, numbering its fresh nodes from the start.
+    pub(crate) fn lines(&self, tuple: &[Term]) -> Option<Vec<String>> {
         let Form::Construct {
             variables,
             template,
@@ -531,7 +539,6 @@ impl Plan {
         else {
             return None;
         };
-        self.witness_keys()?;
         let rows = [tuple.to_vec()];
         let graph = construct(template, variables, &rows, template.len());
         Some(match graph {
@@ -782,6 +789,12 @@ impl Plan {
             variables: variables.iter().map(|v| v.as_str().to_owned()).collect(),
             rows: projected,
         }))
+    }
+
+    pub(crate) fn can_distinguish(&self, rows: [&Row; 2], view: &[View]) -> bool {
+        let rows = rows.map(Row::clone);
+        self.check_multiplicity(&rows, view, self.form.projection(), 2)
+            .is_ok()
     }
 
     // A duplicate projected tuple needs a distinction for each pair of

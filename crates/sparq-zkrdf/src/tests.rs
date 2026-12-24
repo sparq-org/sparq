@@ -2167,9 +2167,28 @@ pub(crate) fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Creden
 }
 
 fn cover_document_for(profile: Profile, keys: &[SecretKey], i: usize, body: &str) -> Credential {
+    document_at(profile, "urn:r", keys, i, body)
+}
+
+pub(crate) fn cover_document_at(
+    root: &str,
+    keys: &[SecretKey],
+    i: usize,
+    body: &str,
+) -> Credential {
+    document_at(Profile::Matches, root, keys, i, body)
+}
+
+fn document_at(
+    profile: Profile,
+    root: &str,
+    keys: &[SecretKey],
+    i: usize,
+    body: &str,
+) -> Credential {
     profile.issue(&keys[i], &format!(
-        "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
-         <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"
+        "<{root}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <{root}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"
     )).unwrap()
 }
 

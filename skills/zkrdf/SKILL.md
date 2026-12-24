@@ -135,8 +135,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   and exact cost. Each visited provider assignment has one vote. A
   previously priced choice contributes no weight to the remaining group.
   A sample from that group uses its first providers and carries
-  the estimated group size, capped at `u64::MAX`. Shuffled masks are an
-  exception described below. Estimated ties can differ in cost or feasibility.
+  the estimated group size, capped at `u64::MAX`. Estimated ties can differ in
+  cost or feasibility. Separate masks use the search described below.
   Sampling need not be uniform across all feasible combinations.
   Ranking can signal no preferred proof was found. Search time depends
   on the wallet. Consider asynchronous delivery to reduce exposure.
@@ -213,11 +213,16 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
     then the shown statements. Ties are drawn at random but not uniformly.
   - A CONSTRUCT shows one solution for each triple. Public statements can
     take fewer bytes than hidden ones, so if that view exceeds the cap the
-    holder tries every solution of the answer as well.
+    holder tries every solution of the answer as well. Under a LIMIT it
+    also tries other slices with the same graph.
   - The search is exact within a fixed work allowance and tries at most
     `MAX_SELECTIONS` answers. Past either limit the holder uses the best
-    candidate so far or refuses with `Error::Capacity`. It never retries
-    with shared masks.
+    candidate so far or refuses with `Error::Capacity`. If one document per
+    issuer allows more than `MAX_SELECTIONS` choices, it can refuse with
+    `Error::SelectionLimit`. It never retries with shared masks.
+  - Give each credential its own root IRI. Credentials with the same root
+    IRI get one visibility for all their roots. The holder can then leave
+    out a row or miss the smallest view.
   Signed facts can recombine into a left-only OPTIONAL row. The verifier
   skips such rows. They cannot contribute to the answer or fill a limit.
 - For matches combine triples with joins, UNION, VALUES, a static term in
@@ -341,6 +346,17 @@ columns distinguishes all the tuples. Each such column must use one
 common credential or fully visible facts throughout the group.
 Exceeding the allowance returns `Capacity` at verification.
 A failed holder self-check can instead yield `ResultNotProvable`.
+
+Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the
+query and the view positions instead of the engine's order. If a LIMIT or a
+repeated row leaves a choice between them, an endpoint without this rule can
+reject a proof that the other accepts. Terms with a base direction are refused,
+also by ASK v3. Upgrade both endpoints together, regenerate stored proofs with
+such rows, and reissue credentials that contain directional literals.
+
+A join over more working rows than the engine allows returns `Capacity` in
+every profile. Original ASK returned `Evaluation` before.
+
 For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
 Original ASK retains the adapter's generic query restrictions and detailed
