@@ -353,7 +353,9 @@ adapted to Shamir-over-`F_p`:
    free, §2.3). It equals `Σ_j χ_j·(m_j − α·v_j)`, which is `0` in an honest run.
 5. Open `s·σ` for a fresh random nonzero `[s]`. **`s·σ ≠ 0` ⇒ ABORT** (`MpcError::MacCheckFailed`):
    nothing is opened, and the session refuses all further use.
-6. Only after the check passes, open `y_1..y_k` and return them.
+6. Only after the check passes, open `y_1..y_k` and return them. A wrong share at this open also
+   aborts and returns nothing, but a corrupted party that waits for the honest shares has already
+   learned the values. Security with abort allows that; it is not fairness.
 
 Every open is **strict**: a share off the degree-`t` polynomial aborts. The error-correcting open
 is unsafe here. At `n = 2t+1` with `t ≥ 2`, `t` coordinated wrong shares can steer it to a value of
@@ -526,9 +528,9 @@ sq-tg6b — so these are *predictions the harness will confirm*, not claims):
   specifically: one product → one MAC-mult, so `secure_equal` roughly doubles its `multiplications`
   and per-pair `field_elements_opened` (the masked product *and* its participation in the batched
   MAC open).
-- **Output: one batched MAC-check.** §2.5 is **one extra open of `σ`** for an entire batch of
-  results (amortised — the all-pairs join's `|L|·|R|` equality opens share *one* batched check,
-  not one each), plus the local `Σχ_j·[m_{y_j}] − y·[α]` (free). So the marginal `round_count`
+- **Output: one batched MAC-check.** §2.5 is **one coin toss, two masked opens and one reduce**
+  for an entire batch of gates and results (amortised — the all-pairs join's `|L|·|R|` equality
+  opens would share *one* batched check, not one each), plus local linear work. So the marginal `round_count`
   cost is **O(1) per opened batch**, not O(per-value) — cheap relative to the per-pair opens
   themselves.
 

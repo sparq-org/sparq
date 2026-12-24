@@ -40,8 +40,10 @@
 //! guess at a favourable `χ` costs one live, visible abort; there is no offline search.
 //!
 //! The context (party count, threshold, check index, batch length) and the committing
-//! party's index are hashed in, so a commitment copied from another party or replayed from
-//! another check does not verify.
+//! party's index are hashed in, so a commitment copied from another party, or replayed from
+//! another check of the same session, does not verify. The context does not name the
+//! session: a commitment and its seed replayed from another session of the same shape do
+//! verify. That gains nothing, because one honest party's fresh seed still randomises `χ`.
 //!
 //! The messages must travel over an **authenticated broadcast** channel: if a corrupted
 //! party can show different honest parties different commitments, they derive different
@@ -342,14 +344,10 @@ mod tests {
     /// parties cannot fix the coin between them.
     #[test]
     fn a_single_partys_seed_moves_every_coefficient() {
-        let toss_with_last_seed = |last: u64| {
+        let toss_with = |changed: Option<usize>| {
             let (parties, commitments): (Vec<_>, Vec<_>) = (0..CONTEXT.parties)
                 .map(|i| {
-                    let seed = if i + 1 == CONTEXT.parties {
-                        last
-                    } else {
-                        i as u64
-                    };
+                    let seed = i as u64 + if changed == Some(i) { 100 } else { 0 };
                     CoinParty::new(CONTEXT, i, &mut InsecureTestRng::new(seed)).commit()
                 })
                 .unzip();
@@ -360,8 +358,36 @@ mod tests {
                 .unzip();
             parties.remove(0).derive(&reveals).unwrap().coefficients()
         };
-        let (a, b) = (toss_with_last_seed(100), toss_with_last_seed(101));
-        assert!(a.iter().zip(&b).all(|(x, y)| x != y));
+        let before = toss_with(None);
+        for party in 0..CONTEXT.parties {
+            let after = toss_with(Some(party));
+            assert!(
+                before.iter().zip(&after).all(|(x, y)| x != y),
+                "party {}'s seed must move the coin",
+                party + 1
+            );
+        }
+    }
+
+    /// A short seed could be searched offline from its commitment, and short coefficients
+    /// would weaken the check, so both must use their full width.
+    #[test]
+    fn seeds_and_coefficients_use_their_full_width() {
+        let mut rng = InsecureTestRng::new(5);
+        let [a, b] = [0, 1].map(|i| CoinParty::new(CONTEXT, i, &mut rng));
+        for (word, (x, y)) in a.seed.chunks(8).zip(b.seed.chunks(8)).enumerate() {
+            assert_ne!(x, y, "seed word {word} is not random");
+        }
+        let wide = CoinContext {
+            batch_len: 64,
+            ..CONTEXT
+        };
+        let bits = toss(wide, &mut rng)
+            .unwrap()
+            .coefficients()
+            .iter()
+            .fold(0, |acc, chi| acc | chi.value());
+        assert_eq!(bits, (1 << 61) - 1, "some bit is never set in 64 draws");
     }
 
     /// A party that changes its seed after seeing the others' is caught by every verifier.

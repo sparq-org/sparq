@@ -170,7 +170,7 @@ pub enum MpcError {
     /// secret-shared `α` no party knows. The check covers both operands of every
     /// multiplication since the last check and the values about to be opened. It failed, so
     /// at least one of them no longer matches its MAC (a wrong `degree_reduce` re-sharing,
-    /// a tampered value or MAC), and nothing was opened. The guarantee, its error
+    /// a tampered value or MAC), and none of the values about to be opened was. The guarantee, its error
     /// probability and its model are on
     /// [`MacSession::mac_check_and_open`](crate::shamir::MacSession::mac_check_and_open).
     ///

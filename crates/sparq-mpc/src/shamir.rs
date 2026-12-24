@@ -675,6 +675,8 @@ impl ShamirDealer {
             aborted: false,
             #[cfg(test)]
             transcript: Vec::new(),
+            #[cfg(test)]
+            lie: None,
         }
     }
 }
@@ -725,7 +727,8 @@ pub struct MacSession<'a> {
     /// next [`Self::mac_check_and_open`] verifies all of them. Secret shares: scrubbed by
     /// [`crate::authenticated::AuthenticatedShare`]'s own `Drop`.
     pending: Vec<crate::authenticated::AuthenticatedShare>,
-    /// How many batched checks have run, so no two checks share a coin context.
+    /// How many batched checks have run, so no two checks of this session share a coin
+    /// context.
     checks: u64,
     /// Set when a batched check did not pass. A dead session refuses every further
     /// multiplication, check and open, so a caller cannot retry past an abort.
@@ -733,6 +736,25 @@ pub struct MacSession<'a> {
     /// **Test-only.** What each batched check made public, in order.
     #[cfg(test)]
     transcript: Vec<CheckTranscript>,
+    /// **Test-only.** The shares the parties report at one kind of open, computed from the
+    /// true ones (a rushing adversary sees those first).
+    #[cfg(test)]
+    lie: Option<(OpenSite, Lie)>,
+}
+
+/// **Test-only.** Maps the true shares of one open to the shares the parties report.
+#[cfg(test)]
+type Lie = fn(&[Share]) -> Vec<Share>;
+
+/// The three opens of [`MacSession::mac_check_and_open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenSite {
+    /// `W = Σ_j χ_j·v_j + ρ`.
+    MaskedCombination,
+    /// `s·σ`.
+    MaskedSigma,
+    /// One of the caller's values, after the check has passed.
+    Value,
 }
 
 /// **Test-only.** The public values of one batched check: the coin and the two opens.
@@ -740,6 +762,8 @@ pub struct MacSession<'a> {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct CheckTranscript {
+    /// The check index the coin was bound to.
+    pub(crate) check_index: u64,
     /// The challenge coefficients, operands first, then the caller's values.
     pub(crate) chis: Vec<Fp>,
     /// The opened masked combination `W = Σ_j χ_j·v_j + ρ`.
@@ -984,7 +1008,7 @@ impl MacSession<'_> {
         crate::authenticated::AuthenticatedShare::new(z, mac)
     }
 
-    /// [OPUS-4.8] sq-ka8m — a degree-`t` AUTHENTICATED sharing of a PUBLIC constant
+    /// sq-ka8m — a degree-`t` AUTHENTICATED sharing of a PUBLIC constant
     /// `c`: value sharing `[c]` (the trivial constant sharing on `x = 1..=n`) paired
     /// with the MAC `[α·c]` (= `c·[α]` via `crate::authenticated::MacKey::scaled_constant_mac`).
     /// This is the authenticated analogue of `const_sharing` — it lets the
@@ -1047,7 +1071,7 @@ impl MacSession<'_> {
     // `auth_disclose::auth_verify_sum_in_range` over AUTHENTICATED shares, which uses
     // only the existing session API (`auth_mul` / `mac_check` / `authenticated_share`).
 
-    /// **Verify, then open, then release** (design §2.5). Check every multiplication
+    /// **Verify, then open, then return** (design §2.5). Check every multiplication
     /// operand recorded since the last check together with `values`, and only if that
     /// passes open `values` and return them, positionally aligned with the input.
     ///
@@ -1083,9 +1107,17 @@ impl MacSession<'_> {
     /// and a trusted dealer for the inputs, `[[ρ]]`, `[s]`, `[α]` and the re-sharings that
     /// [`ShamirDealer`] simulates. In that model a corrupted party's power inside a gate is
     /// to add a value of its choice, independent of the secrets, to the two reduced products
-    /// (Genkin et al., STOC'14). **Any such deviation in any gate whose output reaches an
-    /// opened value, and any inconsistent share at an open, aborts before `values` are
-    /// opened**, except with probability at most `3/p` per check, about `2^-59`:
+    /// (Genkin et al., STOC'14). Two things follow:
+    ///
+    /// - **A deviation in any gate whose output reaches an opened value, or a wrong share at
+    ///   either open of the check, aborts before any of `values` is opened**, except with
+    ///   probability at most `3/p` per check, about `2^-59` (below).
+    /// - **A wrong share at the final open of `values` always aborts too, and nothing is
+    ///   returned.** But that abort comes during the open: a corrupted party that waits for
+    ///   the honest shares has already learned the values, and the honest parties get
+    ///   nothing. Security with abort allows this; it is not fairness.
+    ///
+    /// The `3/p` is the sum of:
     ///
     /// - `1/p`: the first operand with a nonzero error satisfies `m = α·v` anyway, which
     ///   means the adversary guessed `α`;
@@ -1114,19 +1146,12 @@ impl MacSession<'_> {
         values: &[crate::authenticated::AuthenticatedShare],
     ) -> Result<Vec<Fp>, MpcError> {
         self.mac_check(values)?;
-        self.release(values)
-    }
-
-    /// Step 6 of the check: open values that have just passed it. A party that lies only
-    /// now is still caught, because the strict open rejects its share. That is an abort
-    /// too, so it kills the session; otherwise the caller could just open again.
-    fn release(
-        &mut self,
-        values: &[crate::authenticated::AuthenticatedShare],
-    ) -> Result<Vec<Fp>, MpcError> {
+        // A party that lies only now is still caught, because the strict open rejects its
+        // share. That is an abort too, so it kills the session; otherwise the caller could
+        // just open again.
         let opened: Result<Vec<Fp>, MpcError> = values
             .iter()
-            .map(|v| self.open_strict(v.value_shares()))
+            .map(|v| self.open_strict(OpenSite::Value, v.value_shares()))
             .collect();
         self.aborted = opened.is_err();
         opened
@@ -1184,7 +1209,7 @@ impl MacSession<'_> {
             masked = add_shares(&masked, &scale(av.value_shares(), *chi))?;
             macs = add_shares(&macs, &scale(av.mac_shares(), *chi))?;
         }
-        let w = self.open_strict(&masked)?;
+        let w = self.open_strict(OpenSite::MaskedCombination, &masked)?;
 
         // 4. [σ] = Σ χ_j·[m_j] + [m_ρ] − W·[α].
         let sigma = sub_shares(&macs, &scale(self.key.alpha_shares(), w))?;
@@ -1195,9 +1220,10 @@ impl MacSession<'_> {
         let masked_sigma = self
             .dealer
             .degree_reduce(&mul_shares_raw(&s_shares, &sigma)?)?;
-        let masked_sigma = self.open_strict(&masked_sigma)?;
+        let masked_sigma = self.open_strict(OpenSite::MaskedSigma, &masked_sigma)?;
         #[cfg(test)]
         self.transcript.push(CheckTranscript {
+            check_index: context.check_index,
             chis,
             masked_combination: w,
             masked_sigma,
@@ -1208,8 +1234,8 @@ impl MacSession<'_> {
                 detail: format!(
                     "batched IT-MAC check over {} multiplication operand(s) and {} value(s) \
                      opened a non-zero masked σ: a value, a MAC or a degree-reduce re-sharing on the authenticated \
-                     path was tampered with (n = {n}, t = {t}); nothing was opened and the \
-                     session is dead",
+                     path was tampered with (n = {n}, t = {t}); none of these \
+                     values was opened and the session is dead",
                     operands.len(),
                     values.len()
                 ),
@@ -1218,8 +1244,18 @@ impl MacSession<'_> {
         Ok(())
     }
 
-    /// Open a degree-`t` sharing, aborting on any inconsistent share.
-    fn open_strict(&self, shares: &[Share]) -> Result<Fp, MpcError> {
+    /// Open a degree-`t` sharing, aborting on any inconsistent share. `site` only tells the
+    /// tests which open this is, so they can make parties lie at exactly that one.
+    fn open_strict(&self, site: OpenSite, shares: &[Share]) -> Result<Fp, MpcError> {
+        #[cfg(test)]
+        let lied = match self.lie {
+            Some((at, lie)) if at == site => lie(shares),
+            _ => shares.to_vec(),
+        };
+        #[cfg(test)]
+        let shares = &lied[..];
+        #[cfg(not(test))]
+        let _ = site;
         crate::robust::reconstruct_strict(shares, self.dealer.threshold())
     }
 
@@ -3188,28 +3224,71 @@ mod tests {
         assert_mac_abort(session.mac_check(&[]), "gate-only check");
     }
 
-    /// A party can follow the protocol through the check and send a wrong share only at the
-    /// final open. In process, one vector serves both, so the open is called directly.
+    /// Parties 1 and 2 of 5 (`t = 2`) shift their shares by a multiple of
+    /// `(x − 4)(x − 5)`, which vanishes at parties 4 and 5, so that the error-correcting open
+    /// accepts `target` and blames honest party 3.
+    fn steer_to(shares: &[Share], target: Fp) -> Vec<Share> {
+        let truth = crate::robust::reconstruct_strict(shares, 2).unwrap();
+        let c = target.sub(truth).mul(Fp::new(20).inv());
+        let mut lying = shares.to_vec();
+        lying[0].y = lying[0].y.add(c.mul(Fp::new(12)));
+        lying[1].y = lying[1].y.add(c.mul(Fp::new(6)));
+        assert_eq!(
+            crate::robust::reconstruct_robust(&lying, 2).unwrap(),
+            target,
+            "the correcting open is steered"
+        );
+        lying
+    }
+
+    /// The check fails, and two parties lie so that `s·σ` would open as zero.
+    #[test]
+    fn lies_about_the_masked_sigma_cannot_pass_a_failing_check() {
+        let backend = ShamirBackend::new_seeded(5, 0x4153_5160).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let bad = shifted(&session.authenticated_share(Fp::new(4)), Fp::one());
+        session.lie = Some((OpenSite::MaskedSigma, |s| steer_to(s, Fp::zero())));
+        assert!(matches!(
+            session.mac_check_and_open(&[bad]),
+            Err(MpcError::Tampered { .. })
+        ));
+    }
+
+    /// The check passes, and two parties lie only at the open that follows, to flip a `0`
+    /// to a `1`. The value is not returned, and the session is dead.
     #[test]
     fn a_lie_at_the_final_open_kills_the_session() {
         let backend = ShamirBackend::new_seeded(5, 0x4153_000F).unwrap();
         let mut dealer = backend.dealer();
         let mut session = dealer.new_mac_session();
-        let good = session.authenticated_share(Fp::new(7));
-        session.mac_check(std::slice::from_ref(&good)).unwrap();
-
-        let mut lying = good.value_shares().to_vec();
-        lying[4].y = lying[4].y.add(Fp::one());
-        let lying =
-            crate::authenticated::AuthenticatedShare::new(lying, good.mac_shares().to_vec())
-                .unwrap();
-        assert!(session.release(&[lying]).is_err());
+        let verdict = session.authenticated_share(Fp::zero());
+        session.lie = Some((OpenSite::Value, |s| steer_to(s, Fp::one())));
+        assert!(matches!(
+            session.mac_check_and_open(std::slice::from_ref(&verdict)),
+            Err(MpcError::Tampered { .. })
+        ));
+        session.lie = None;
         assert!(
-            session
-                .mac_check_and_open(std::slice::from_ref(&good))
-                .is_err(),
-            "the honest value must not open after the abort"
+            matches!(
+                session.mac_check_and_open(&[verdict]),
+                Err(MpcError::Protocol(m)) if m.contains("aborted")
+            ),
+            "an honest retry must be refused"
         );
+    }
+
+    /// Each check of a session binds its coin to a fresh index.
+    #[test]
+    fn successive_checks_bind_successive_indices() {
+        let backend = ShamirBackend::new_seeded(3, 0x1DE).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let x = session.authenticated_share(Fp::new(3));
+        for index in 0..3 {
+            session.mac_check(std::slice::from_ref(&x)).unwrap();
+            assert_eq!(session.last_check_for_test().check_index, index);
+        }
     }
 
     /// An abort is final. Otherwise a caller could drop the bad gate and check again.

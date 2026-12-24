@@ -219,12 +219,14 @@ impl MacKey {
         scale(&self.shares, c)
     }
 
-    /// The raw `[α]` shares — **`pub(crate)`, NEVER public** — for the ONE crate-
-    /// internal consumer that genuinely needs the SECRET-SHARED key itself (not a
-    /// derived `α·c`): the §2.5 batched MAC-check
-    /// ([`MacSession::mac_check`](crate::shamir::MacSession::mac_check)), whose `σ`
-    /// term `−y·[α]` scales `[α]` by the PUBLIC opened value `y` (a free local
-    /// [`scale`]).
+    /// The raw `[α]` shares — **`pub(crate)`, NEVER public** — for the two crate-internal
+    /// consumers that need the SECRET-SHARED key itself (not a derived `α·c`):
+    ///
+    /// - the §2.5 batched check ([`MacSession::mac_check`](crate::shamir::MacSession::mac_check)),
+    ///   whose term `−W·[α]` scales `[α]` by the opened masked combination `W` (a free local
+    ///   [`scale`]);
+    /// - [`MacSession::authenticate_existing`](crate::shamir::MacSession::authenticate_existing),
+    ///   which computes `reduce([α]·[v])`.
     ///
     /// **NOT the §2.4 MAC-carrying multiplication.** [`MacSession::auth_mul`](crate::shamir::MacSession::auth_mul)
     /// does **not** read `[α]` at all: it carries the MAC forward as the INDEPENDENT
@@ -238,9 +240,7 @@ impl MacKey {
     /// [`MacSession::auth_mul`](crate::shamir::MacSession::auth_mul) for the full
     /// argument.
     ///
-    /// The single consumer *consumes* `[α]` inside a sharing computation; it never
-    /// opens it — the shares flow into [`scale`] and only the (leakage-free) `σ` is
-    /// opened, never `[α]`. Kept crate-private exactly as
+    /// Both use `[α]` inside a sharing computation and never open it. Kept crate-private exactly as
     /// [`AuthenticatedShare::mac_shares`] is, so no public surface can pull `[α]` out
     /// and reconstruct `α`.
     pub(crate) fn alpha_shares(&self) -> &[Share] {

@@ -94,7 +94,7 @@
 //! is the result trusted. `O(n^3)` Gaussian elimination is fine at the intended
 //! party counts (`n` = 3..9).
 
-use crate::field::Fp;
+use crate::field::{Fp, P};
 use crate::partial::MpcError;
 use crate::shamir::Share;
 
@@ -426,8 +426,16 @@ fn disagreeing_points(shares: &[Share], q: &[Fp]) -> Vec<usize> {
         .collect()
 }
 
-/// Reject repeated evaluation points (RS decoding assumes distinct `x_i`).
+/// Reject repeated evaluation points (RS decoding assumes distinct `x_i`), and points
+/// outside `1..p`: `x` and `x + p` are the same field element, and a share at `x = 0` would
+/// be the secret itself.
 fn check_distinct_points(shares: &[Share]) -> Result<(), MpcError> {
+    if let Some(bad) = shares.iter().find(|s| s.x == 0 || s.x >= P) {
+        return Err(MpcError::Protocol(format!(
+            "robust reconstruction: evaluation point x={} is not in 1..p",
+            bad.x
+        )));
+    }
     for i in 0..shares.len() {
         for j in (i + 1)..shares.len() {
             if shares[i].x == shares[j].x {
@@ -1437,6 +1445,8 @@ mod tests {
         for bad in [
             vec![share(1), share(2)],
             vec![share(1), share(2), share(2)],
+            vec![share(0), share(1), share(2)],
+            vec![share(1), share(2), share(P + 1)],
             (1..=MAX_ROBUST_SHARES as u64 + 1).map(share).collect(),
         ] {
             assert!(matches!(

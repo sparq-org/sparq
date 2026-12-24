@@ -209,11 +209,16 @@ pub fn malicious_greater_than(backend: &ShamirBackend, a: Fp, b: Fp) -> Result<b
 
     let mut dealer = backend.dealer();
     let mut session = dealer.new_mac_session();
-    let key = session.mac_key();
+    greater_than_in_session(&mut session, a, b)
+}
 
-    let a_bits = share_auth_bits(&mut session, a);
-    let b_bits = share_auth_bits(&mut session, b);
-    let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key)?;
+/// The protocol steps of [`malicious_greater_than`], on a session the caller owns so that a
+/// test can count the MAC checks they spend. The caller has already bounded the inputs.
+fn greater_than_in_session(session: &mut MacSession, a: Fp, b: Fp) -> Result<bool, MpcError> {
+    let key = session.mac_key();
+    let a_bits = share_auth_bits(session, a);
+    let b_bits = share_auth_bits(session, b);
+    let verdict = auth_greater_than_bits(session, &a_bits, &b_bits, &key)?;
 
     // MAC-CHECK BEFORE OPEN (design §2.5): this verifies both operands of every gate above
     // as well as the verdict, then opens the verdict, and hands back the very bit the
@@ -240,10 +245,18 @@ pub fn malicious_threshold(
 
     let mut dealer = backend.dealer();
     let mut session = dealer.new_mac_session();
-    let key = session.mac_key();
+    threshold_in_session(&mut session, secret, threshold)
+}
 
-    let a_bits = share_auth_bits(&mut session, secret);
-    let verdict = auth_greater_than_public_bits(&mut session, &a_bits, threshold.value(), &key)?;
+/// The protocol steps of [`malicious_threshold`]; see [`greater_than_in_session`].
+fn threshold_in_session(
+    session: &mut MacSession,
+    secret: Fp,
+    threshold: Fp,
+) -> Result<bool, MpcError> {
+    let key = session.mac_key();
+    let a_bits = share_auth_bits(session, secret);
+    let verdict = auth_greater_than_public_bits(session, &a_bits, threshold.value(), &key)?;
     let opened = session.mac_check_and_open(std::slice::from_ref(&verdict))?;
     verdict_bit(opened[0])
 }
@@ -284,9 +297,9 @@ fn auth_greater_than_public_bits(
 
 /// Open ONLY the verdict bit of an authenticated comparison result — the value
 /// sharing `[verdict]` (the MAC is consumed by the check, never opened). The result is
-/// a degree-`t` sharing of a 0/1; this reconstructs it (robust where redundancy
-/// exists, like every other open) and returns the boolean. A non-boolean
-/// reconstruction is refused rather than coerced.
+/// a degree-`t` sharing of a 0/1. The open is strict
+/// ([`crate::robust::reconstruct_strict`]): any share off the polynomial is refused, never
+/// corrected. A non-boolean value is refused rather than coerced.
 ///
 /// **This runs no MAC check.** Call it only on a verdict that
 /// [`MacSession::mac_check`] has already passed in the same session. The entry points of
@@ -295,7 +308,10 @@ pub fn open_auth_verdict(
     backend: &ShamirBackend,
     verdict: &AuthenticatedShare,
 ) -> Result<bool, MpcError> {
-    verdict_bit(backend.reconstruct(verdict.value_shares())?)
+    verdict_bit(crate::robust::reconstruct_strict(
+        verdict.value_shares(),
+        backend.threshold(),
+    )?)
 }
 
 /// Coerce an ALREADY-OPENED verdict field element to a boolean, refusing anything that
@@ -422,6 +438,44 @@ mod tests {
             matches!(outcome, Err(MpcError::MacCheckFailed { .. })),
             "a tampered deciding operand bit must abort at the MAC check, got {outcome:?}"
         );
+    }
+
+    /// Each production entry point runs one MAC check, and it covers the gate operands as
+    /// well as the verdict.
+    #[test]
+    fn the_entry_points_mac_check_before_they_open() {
+        let backend = ShamirBackend::new_seeded(3, 0x4153).unwrap();
+        type Entry = fn(&mut MacSession, Fp, Fp) -> Result<bool, MpcError>;
+        for entry in [greater_than_in_session as Entry, threshold_in_session] {
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            assert!(entry(&mut session, Fp::new(6), Fp::new(5)).unwrap());
+            assert_eq!(session.sigma_opens_for_test(), 1);
+            assert!(session.last_check_for_test().chis.len() > COMPARE_BITS);
+        }
+    }
+
+    /// Parties 1 and 2 of 5 shift their shares by the multiple of `(x − 4)(x − 5)` that
+    /// makes an error-correcting open read a `0` as a `1`.
+    #[test]
+    fn opening_a_checked_verdict_never_corrects_shares() {
+        let backend = ShamirBackend::new_seeded(5, 0x0BE4).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let verdict = session.authenticated_share(Fp::zero());
+        session.mac_check(std::slice::from_ref(&verdict)).unwrap();
+        assert!(!open_auth_verdict(&backend, &verdict).unwrap());
+
+        let c = Fp::new(20).inv();
+        let mut lying = verdict.value_shares().to_vec();
+        lying[0].y = lying[0].y.add(c.mul(Fp::new(12)));
+        lying[1].y = lying[1].y.add(c.mul(Fp::new(6)));
+        assert_eq!(backend.reconstruct(&lying).unwrap(), Fp::one());
+        let lying = AuthenticatedShare::new(lying, verdict.mac_shares().to_vec()).unwrap();
+        assert!(matches!(
+            open_auth_verdict(&backend, &lying),
+            Err(MpcError::Tampered { .. })
+        ));
     }
 
     /// ACCEPTANCE (#4190): bit 0 of `b` is lowered from `1` to `0`, so `1 > 1` becomes
