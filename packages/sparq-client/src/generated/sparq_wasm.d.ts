@@ -112,6 +112,24 @@ export class Store {
      */
     askWithMaxRows(sparql: string, max_rows: number): boolean;
     /**
+     * Rebuilds the store in place without the space that deleted triples still take.
+     *
+     * `updateInPlace` and `applyDelta` mask deleted triples and never remove a term, so a
+     * store under steady writes grows until it is rebuilt. `compact()` merges the pending
+     * changes into fresh indexes and drops every term that no triple uses, in the default
+     * graph and in each named graph. All query results stay the same, blank node labels
+     * included, and a store loaded with `loadCompressed` stays compressed. A store with
+     * nothing to reclaim is left as it is.
+     *
+     * **WebAssembly memory never shrinks.** The freed space goes back to this module's
+     * allocator, so later writes reuse it and `heapBytes()` falls, but the tab keeps the
+     * pages it has already grown to. To return those, drop the whole wasm instance.
+     *
+     * The rebuild is O(store) and holds the old and new forms of one graph at a time, so
+     * call it when a batch of deletes is done rather than after each write.
+     */
+    compact(): void;
+    /**
      * Counts the solutions of a SELECT query *without* materialising them — for a
      * single-pattern scan or a two-pattern join the count is read straight from
      * the index (no result rows built). Ideal for "how many?" UI queries on a
@@ -492,6 +510,27 @@ export class Store {
      */
     serializeCompact(context: string, pretty: boolean, indent?: string | null): string;
     /**
+     * Serialises the store as a **framed** JSON-LD 1.1 document: the nodes that match
+     * `frame`, nested in the shape the frame gives and compacted against its `@context`.
+     *
+     * `frame` is the frame's JSON text, an object such as
+     * `{"@context":{"@vocab":"http://ex/"},"@type":"Book"}`. The whole dataset is framed as
+     * the JSON-LD specification defines it: a frame without a top-level `@graph` sees all
+     * graphs merged. `pretty` and `indent` work as in
+     * [`serializeCompact`](Self::serialize_compact).
+     *
+     * A frame or context the processor rejects throws an error that starts with the
+     * specification's error code, such as `invalid frame`. No other form is returned instead.
+     *
+     * **Remote contexts.** This module never fetches. A frame that names a context by URL
+     * throws unless `documentLoader` is given: a **synchronous** function that takes the URL
+     * and returns the document text, or a jsonld.js-style object `{ document, documentUrl?,
+     * contentType?, contextUrl? }` whose `document` is text or parsed JSON. It decides which
+     * URLs to answer, so fetch the contexts you trust first and look them up in it. An error
+     * it throws refuses the URL.
+     */
+    serializeFramed(frame: string, pretty: boolean, indent?: string | null, documentLoader?: Function | null): string;
+    /**
      * Applies a SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `CLEAR`,
      * `DELETE/INSERT … WHERE` on the default graph) and returns the **new** store —
      * the receiver is immutable and remains valid. Mirrors `sparq_engine::update`'s
@@ -573,6 +612,47 @@ export class Store {
 }
 
 /**
+ * Builds a [`Store`] from the chunks of one RDF document.
+ *
+ * ```js
+ * const loader = new StoreLoader("turtle", response.url);
+ * for await (const chunk of response.body) loader.push(chunk); // Uint8Array
+ * const store = loader.finish();
+ * ```
+ *
+ * A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
+ * `Store.load` builds from the whole document.
+ */
+export class StoreLoader {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Ends the document and returns its store.
+     *
+     * Throws if the document stops in the middle of a statement or a UTF-8 character, if an
+     * earlier `push` threw, or if the loader has already finished.
+     */
+    finish(): Store;
+    /**
+     * Starts a document of `format`: `"turtle"` | `"trig"` | `"ntriples"` | `"nquads"`, or
+     * one of the aliases `Store.load` takes. JSON-LD needs its whole document, so it is
+     * refused here.
+     *
+     * `base` is the IRI that relative IRIs resolve against, usually the document's URL (see
+     * `Store.loadWithBase`). With `dataset` true, named graphs are kept as `Store.loadDataset`
+     * keeps them; otherwise their triples go into the default graph.
+     */
+    constructor(format: string, base?: string | null, dataset?: boolean | null);
+    /**
+     * Parses the next chunk of the document.
+     *
+     * Throws on a syntax error or invalid UTF-8. The loader is then spent: every later call
+     * throws the same error, so a partial document never becomes a store.
+     */
+    push(chunk: Uint8Array): void;
+}
+
+/**
  * Canonicalizes an **N-Quads document** and returns its RDFC-1.0 canonical
  * N-Quads (canonically sorted, one quad per line, blank nodes relabelled to
  * `_:c14nN`, each line `\n`-terminated). Two N-Quads documents that denote
@@ -594,6 +674,7 @@ export interface InitOutput {
     readonly __wbg_quadchunks_free: (a: number, b: number) => void;
     readonly __wbg_solutioncursor_free: (a: number, b: number) => void;
     readonly __wbg_store_free: (a: number, b: number) => void;
+    readonly __wbg_storeloader_free: (a: number, b: number) => void;
     readonly canonicalizeNQuads: (a: number, b: number) => [number, number, number, number];
     readonly quadchunks_next: (a: number) => [number, number];
     readonly solutioncursor_batchSize: (a: number) => number;
@@ -603,6 +684,7 @@ export interface InitOutput {
     readonly store_applyDelta: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly store_ask: (a: number, b: number, c: number) => [number, number, number];
     readonly store_askWithMaxRows: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly store_compact: (a: number) => [number, number];
     readonly store_count: (a: number, b: number, c: number) => [number, number, number];
     readonly store_deriveForm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly store_explain: (a: number, b: number, c: number) => [number, number, number, number];
@@ -626,11 +708,15 @@ export interface InitOutput {
     readonly store_queryQuadsChunks: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly store_serialize: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly store_serializeCompact: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly store_serializeFramed: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly store_size: (a: number) => number;
     readonly store_update: (a: number, b: number, c: number) => [number, number, number];
     readonly store_updateInPlace: (a: number, b: number, c: number) => [number, number];
     readonly store_validate: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly store_validateStore: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly storeloader_finish: (a: number) => [number, number, number];
+    readonly storeloader_new: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly storeloader_push: (a: number, b: number, c: number) => [number, number];
     readonly querychunks_next: (a: number) => [number, number];
     readonly __wbg_querychunks_free: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

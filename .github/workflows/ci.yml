@@ -504,6 +504,12 @@ jobs:
         run: cargo build -p sparq-wasm --target wasm32-unknown-unknown --features jsonld-contexts
       - name: clippy (wasm32 target, jsonld-contexts feature, deny warnings)
         run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features jsonld-contexts -- -D warnings
+      # #3353 and #3083: each new opt-in feature on its own. The published feature set below
+      # covers them together.
+      - name: clippy (wasm32 target, compact feature, deny warnings)
+        run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features compact -- -D warnings
+      - name: clippy (wasm32 target, stream-ingest feature, deny warnings)
+        run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features stream-ingest -- -D warnings
       # sq-586sh: also build + clippy WITH the opt-in `policy` feature (the
       # sparq-policy ODRL-evaluator wasm32 probe, #890 ask A) so the wasm32 compat this
       # probe established is gate-protected. NOT in the published bundle (build:wasm) —
@@ -677,6 +683,13 @@ jobs:
       - name: Headless wasm tests (wasm-pack test --node, jsonld-contexts feature)
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node --features jsonld-contexts
+      # #3083, #3353 and #2806: `StoreLoader`, `Store.compact()` and
+      # `Store.serializeFramed` in a real wasm runtime. The native tests cannot reach the
+      # `JsError` arms or the JS `documentLoader` calls, and wasm32 stores only three index
+      # permutations.
+      - name: Headless wasm tests (wasm-pack test --node, compact + stream-ingest + serialize-rdf features)
+        working-directory: crates/sparq-wasm
+        run: wasm-pack test --node --features compact,stream-ingest,serialize-rdf
       # sq-6qw3 (W-reason): drive the REAL #[wasm_bindgen] Reasoner exports
       # (crates/sparq-reason-wasm/tests/web.rs) in a genuine wasm runtime, in BOTH feature
       # states — the default suite, then with the opt-in `explain` feature so the `why()`

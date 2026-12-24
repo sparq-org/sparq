@@ -6380,6 +6380,7 @@ dependencies = [
  "js-sys",
  "oxjsonld",
  "oxrdf 0.3.3",
+ "oxttl 0.2.3",
  "serde_json",
  "sparq-canon",
  "sparq-core",

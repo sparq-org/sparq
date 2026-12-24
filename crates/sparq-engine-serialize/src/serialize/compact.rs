@@ -495,6 +495,12 @@ mod tests {
             (r#"[ rdf:value 5 ; rdf:direction "rtl" ]"#, "#value"),
             (r#"[ rdf:value "q" ; rdf:direction "up" ]"#, "#direction"),
             (r#"[ rdf:value "q" ; rdf:direction "rtl", "ltr" ]"#, "#direction"),
+            (
+                r#"[ rdf:value "q" ; rdf:direction "rtl" ; rdf:language e:ar ]"#,
+                "http://ex/ar",
+            ),
+            (r#"[ rdf:value "q" ; rdf:direction "rtl" ; rdf:language true ]"#, "#language"),
+            (r#"[ rdf:value "q" ; rdf:direction "rtl"@en ]"#, "#direction"),
             (r#""a"^^i:ar_up"#, "i18n#ar_up"),
             (r#""a"^^i:toolonglanguage_rtl"#, "i18n#toolonglanguage_rtl"),
         ] {

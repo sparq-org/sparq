@@ -54,9 +54,9 @@
 //!   mutations through the engine's delta overlay: the permutation indexes and the dictionary
 //!   grow **append-only** (existing term ids stay valid — never renumbered), and deletes are
 //!   masked rather than reclaimed. Steady-state writing therefore **monotonically grows** the
-//!   footprint until a rebuild — re-`load`, or use the immutable-rebuild [`Store::update`]
-//!   (which returns a fresh compacted store), to fold the overlay back down and reclaim
-//!   deleted space. The wasm tier is read-replica-shaped (load → query), not a long-lived
+//!   footprint until a rebuild — `Store.compact()` (feature `compact`), a re-`load`, or
+//!   [`Store::update`] (which returns a fresh compacted store) — folds the overlay down and
+//!   reclaims deleted space. The wasm tier is read-replica-shaped (load → query), not a long-lived
 //!   mutable primary.
 //! - **32-bit linear-memory ceiling.** `wasm32` linear memory is **4 GiB** addressable, and a
 //!   real browser tab is happier well under ~2 GiB. That — not CPU — is the binding scale
@@ -1152,3 +1152,12 @@ mod explain_plan;
 // size-identical (the cfg-gated-token line-drift trap).
 #[cfg(feature = "bytes-ingest")]
 mod bytes;
+
+// #3353 and #3083: the opt-in `Store.compact()` method and `StoreLoader` class. Declared at
+// the END of the file, as above, so the lean bundle stays byte-identical.
+#[cfg(feature = "compact")]
+mod compact;
+#[cfg(feature = "stream-ingest")]
+mod stream;
+#[cfg(feature = "stream-ingest")]
+pub use stream::StoreLoader;

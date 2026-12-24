@@ -749,8 +749,8 @@ let doc = graph_to_jsonld_compact(&g, &ctx); // term defs + @vocab + @type:@id c
 // graph_to_jsonld_compact_pretty(&g, &ctx, &JsonLdPrettyOptions::default()).
 ```
 
-Exposed on the wasm `Store` as `serializeCompact(context, pretty, indent?)` (the JSON-LD
-SKILL note) and on the CLI as the `jsonld-compact[-pretty]` `dump` out-format (sq-oy1f.5).
+Exposed on the wasm `Store` as `serializeCompact(context, pretty, indent?)` and
+`serializeFramed(frame, pretty, indent?, documentLoader?)` (the JSON-LD SKILL note) and on the CLI as the `jsonld-compact[-pretty]` `dump` out-format (sq-oy1f.5).
 
 `graph_to_jsonld_compact` and `graph_to_jsonld_framed` fall back to the expanded document when the
 context or frame is rejected. To get the error, set processor options or load remote contexts, call

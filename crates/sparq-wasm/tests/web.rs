@@ -681,6 +681,55 @@ mod serialize {
             assert_eq!(reparsed.len(), store.size(), "compaction round-trips to the same triples");
         }
     }
+
+    /// The `Err` text of a call, as JS reads it from the thrown error.
+    fn thrown<T>(result: Result<T, wasm_bindgen::JsError>) -> String {
+        let error = wasm_bindgen::JsValue::from(result.err().expect("must throw"));
+        String::from(js_sys::Error::from(error).message())
+    }
+
+    #[wasm_bindgen_test]
+    fn serialize_framed_nests_and_reports_rejected_frames() {
+        let store = Store::load(DATA, "turtle").unwrap();
+        let frame = r#"{"@context":{"@vocab":"http://ex/"},"age":30}"#;
+        let doc = store.serialize_framed(frame, false, None, None).unwrap();
+        assert!(doc.contains(r#""knows":{"@id":"http://ex/bob""#), "{doc}");
+        assert!(thrown(store.serialize_framed("[]", false, None, None)).contains("JSON object"));
+        let remote = r#"{"@context":"http://ex/ctx"}"#;
+        let error = thrown(store.serialize_framed(remote, false, None, None));
+        assert!(error.starts_with("loading remote context failed"), "{error}");
+    }
+
+    /// Every shape a JS `documentLoader` may return, and the ones that are refused.
+    #[wasm_bindgen_test]
+    fn serialize_framed_calls_the_document_loader() {
+        let store = Store::load(DATA, "turtle").unwrap();
+        let frame = r#"{"@context":"http://ex/ctx","age":30}"#;
+        let with = |body: &str| {
+            let loader = js_sys::Function::new_with_args("url", body);
+            store.serialize_framed(frame, false, None, Some(loader))
+        };
+        let context = r#"{"@context":{"@vocab":"http://ex/"}}"#;
+        for body in [
+            format!("if (url !== 'http://ex/ctx') throw 1; return '{context}'"),
+            format!("return {{ document: '{context}', documentUrl: url }}"),
+            format!("return {{ document: {context}, contentType: 'application/ld+json' }}"),
+        ] {
+            let doc = with(&body).expect(&body);
+            assert!(doc.contains(r#""name":"Alice""#), "{body}: {doc}");
+        }
+        for (body, expected) in [
+            ("throw new Error('not on the list')", "http://ex/ctx: not on the list"),
+            ("return Promise.resolve('{}')", "must be synchronous"),
+            ("return {}", "must return the document text"),
+            ("return", "must return the document text"),
+            ("return { document: 5 }", "must return the document text"),
+        ] {
+            let error = thrown(with(body));
+            assert!(error.starts_with("loading remote context failed"), "{body}: {error}");
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+    }
 }
 
 // ---- sq-yqi1 (#162): the opt-in SHACL `validate` binding, in real wasm ----
@@ -1326,5 +1375,152 @@ mod jsonld_contexts {
                       "@id":"http://example.org/alice","name":"Alice"}"#;
         let store = Store::load_jsonld_with_contexts(doc, js_sys::Array::new()).unwrap();
         assert_eq!(store.size(), 1);
+    }
+}
+
+// ---- #3353: the opt-in `Store.compact()` ----
+#[cfg(feature = "compact")]
+mod compact {
+    use super::*;
+
+    #[wasm_bindgen_test]
+    fn compact_keeps_answers_and_lowers_heap_bytes() {
+        let row = |i: usize| {
+            format!(
+                "<http://ex/s{i}> <http://ex/n> \"{i}.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n\
+                 <http://ex/s{i}> <http://ex/label> \"a label for row {i}\" .\n\
+                 <http://ex/s{i}> <http://ex/in> <http://ex/o{i}> <http://ex/g> .\n"
+            )
+        };
+        let all: String = (0..300).map(row).collect();
+        let gone: String = (0..300).filter(|i| i % 10 != 0).map(row).collect();
+        for mut store in [
+            Store::load(DATA, "turtle").unwrap(),
+            Store::load_compressed(DATA, "turtle").unwrap(),
+        ] {
+            store.apply_delta(&all, "").unwrap();
+            store.apply_delta("", &gone).unwrap();
+            let answers = |store: &Store| {
+                (
+                    store.query("SELECT * WHERE { ?s ?p ?o }").unwrap(),
+                    store.query("SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }").unwrap(),
+                    store.query("SELECT ?s WHERE { ?s <http://ex/n> ?n FILTER(?n > 100) }").unwrap(),
+                    store.ask("ASK { <http://ex/s10> ?p ?o }").unwrap(),
+                    store.ask("ASK { <http://ex/s11> ?p ?o }").unwrap(),
+                    store.count("SELECT * WHERE { ?s ?p ?o }").unwrap(),
+                    store.query_quads("CONSTRUCT WHERE { ?s ?p ?o }").unwrap(),
+                )
+            };
+            let (before, heap) = (answers(&store), store.heap_bytes());
+            store.compact().unwrap();
+            assert_eq!(answers(&store), before);
+            assert!(store.heap_bytes() < heap, "{} is not below {heap}", store.heap_bytes());
+        }
+        let mut empty = Store::new().unwrap();
+        empty.compact().unwrap();
+        assert_eq!(empty.size(), 0);
+    }
+}
+
+// ---- #3083: the opt-in `StoreLoader` ----
+//
+// The native tests in src/stream.rs compare many more chunkings by canonical form. Here the
+// same property runs on wasm32, where `Store.load` is the serial path, with the error arms.
+#[cfg(feature = "stream-ingest")]
+mod stream_ingest {
+    use super::*;
+    use sparq_wasm::StoreLoader;
+
+    fn load(chunks: &[&[u8]], format: &str) -> Result<Store, String> {
+        let text = |e: wasm_bindgen::JsError| {
+            format!("{:?}", wasm_bindgen::JsValue::from(e)).lines().next().unwrap().to_owned()
+        };
+        let mut loader = StoreLoader::new(format, None, None).map_err(text)?;
+        for chunk in chunks {
+            loader.push(chunk).map_err(text)?;
+        }
+        loader.finish().map_err(text)
+    }
+
+    /// 60 seeded random splits per document, then one byte at a time.
+    fn chunkings(doc: &str) -> Vec<Vec<&[u8]>> {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let bytes = doc.as_bytes();
+        let mut all: Vec<Vec<&[u8]>> = (0..60)
+            .map(|_| {
+                let mut cuts: Vec<usize> = (0..8).map(|_| below(bytes.len() + 1)).collect();
+                cuts.extend([0, bytes.len()]);
+                cuts.sort_unstable();
+                cuts.windows(2).map(|w| &bytes[w[0]..w[1]]).collect()
+            })
+            .collect();
+        all.push(bytes.chunks(1).collect());
+        all
+    }
+
+    #[wasm_bindgen_test]
+    fn any_chunking_equals_the_whole_load() {
+        let long = "日本語 🦀 é ".repeat(200);
+        let turtle = format!(
+            "@prefix ex: <http://ex/> . # é\n_:x ex:name \"Ámélie\"@fr ; ex:knows _:y .\r\n\
+             _:y ex:text \"\"\"{long}\n\"quoted\" \\u00e9\"\"\" ; ex:n 1.5 , 7 .\n\
+             ex:a ex:in [ ex:list ( ex:b \"c\" ) ] ."
+        );
+        let ntriples = format!(
+            "_:x <http://ex/name> \"Ámélie\"@fr .\r\n# é\n_:x <http://ex/text> \"{long}\" .\n\
+             _:y <http://ex/n> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+        );
+        // Anonymous nodes get fresh labels per parse, so the probes do not return them.
+        let probes = [
+            "SELECT ?p ?o WHERE { ?s ?p ?o FILTER(!isBlank(?o)) } ORDER BY ?p ?o",
+            "SELECT ?n ?t WHERE { ?x <http://ex/name> ?n . OPTIONAL { ?x <http://ex/knows>/<http://ex/text> ?t } }",
+            "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
+        ];
+        for (doc, format) in [(turtle, "turtle"), (ntriples, "ntriples")] {
+            let whole = Store::load(&doc, format).unwrap();
+            for chunks in chunkings(&doc) {
+                let got = load(&chunks, format).unwrap();
+                assert_eq!(got.size(), whole.size());
+                for probe in probes {
+                    assert_eq!(got.query(probe).unwrap(), whole.query(probe).unwrap());
+                }
+            }
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn malformed_input_throws_as_the_whole_load_does() {
+        for (doc, format) in [
+            ("<http://ex/a> <http://ex/p> \"é\" .\nex:a ex:b ex:c .", "turtle"),
+            ("<http://ex/a> <http://ex/p> \"é\" .\n<http://ex/a> <rel> 1", "ntriples"),
+            ("<http://ex/g> { <http://ex/a> <http://ex/p> \"é\"", "trig"),
+            ("<http://ex/a> <http://ex/p> \"é", "nquads"),
+        ] {
+            let whole = load(&[doc.as_bytes()], format).err().unwrap();
+            assert!(Store::load(doc, format).is_err());
+            for chunks in chunkings(doc) {
+                assert_eq!(load(&chunks, format).err().unwrap(), whole, "{format}");
+            }
+        }
+        assert!(load(&[&[0xff]], "turtle").err().unwrap().contains("not valid UTF-8"));
+        assert!(StoreLoader::new("jsonld", None, None).is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn base_dataset_and_reuse() {
+        let base = Some("http://ex/dir/".to_owned());
+        let mut loader = StoreLoader::new("trig", base, Some(true)).unwrap();
+        loader.push(b"<g> { <a> <p> 1 } <b> <p").unwrap();
+        loader.push(b"> 2 .").unwrap();
+        let store = loader.finish().unwrap();
+        assert!(store.ask("ASK { GRAPH <http://ex/dir/g> { <http://ex/dir/a> ?p 1 } }").unwrap());
+        assert_eq!(store.size(), 1, "the default graph holds the other triple");
+        assert!(loader.push(b"").is_err() && loader.finish().is_err());
     }
 }

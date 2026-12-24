@@ -71,6 +71,14 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   runs the **full W3C JSON-LD 1.1 Compaction Algorithm** against a caller `@context` JSON
   string (term defs / `@vocab` / coercion / `@reverse`) — richer than the prefix-only
   `jsonld-compacted` form, and lossless; a non-object `context` throws.
+  `Store.serializeFramed(frame, pretty, indent?, documentLoader?)` (same feature) emits the
+  nodes a JSON-LD 1.1 frame selects, nested. A rejected frame throws with the
+  specification's error code, and remote contexts are answered only by the caller's
+  synchronous `documentLoader`.
+- **Opt-in streaming ingest.** The `stream-ingest` feature (OFF by default) exposes
+  `StoreLoader`: `new StoreLoader(format, base?, dataset?)`, `push(chunk)`, `finish()`. It
+  parses Turtle, TriG, N-Triples or N-Quads from byte chunks cut anywhere, and holds the
+  unfinished token or line instead of the document.
 - **Opt-in SHACL Compact Syntax parse.** The `scs` feature (OFF by default; implies
   `shacl` + `serialize-rdf`) exposes `Store.parseShaclCompact(text, base?)` — parses a
   [SHACL Compact Syntax](https://www.w3.org/TR/shacl12-compact-syntax/) document into the
@@ -91,8 +99,10 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
 - **Single-threaded, append-only growth, 32-bit ceiling.** No `rayon` (wasm has no
   threads here). `updateInPlace` / `applyDelta` grow the indexes and dictionary
   **append-only** (deletes are masked, not reclaimed), so steady writing
-  monotonically grows the footprint until a rebuild (`update` returns a fresh
-  compacted store). `wasm32` linear memory caps at 4 GiB (a real tab is happier
+  monotonically grows the footprint until a rebuild. `update` returns a fresh
+  compacted store; `Store.compact()` (feature `compact`, OFF by default) rebuilds in
+  place with the same query results. The freed space is reused by later writes, but
+  wasm linear memory never shrinks. `wasm32` linear memory caps at 4 GiB (a real tab is happier
   under ~2 GiB) — that, not CPU, is the binding scale limit.
 - **`compact-index` for the memory-constrained target.** The wasm build keeps only
   three permutations (SPO, POS, OSP) instead of six; `loadCompressed` block-compresses

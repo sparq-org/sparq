@@ -16,7 +16,11 @@
 // at compile time that this shipped artifact type is structurally identical to the shared
 // `@sparq/client` surface, so the single-source-of-truth relationship is CI-guarded from the
 // `js/` side too and the two copies cannot silently diverge.
-import initWasm, { Store as WasmStore, canonicalizeNQuads } from '../wasm/sparq_wasm.js';
+import initWasm, {
+  Store as WasmStore,
+  StoreLoader as WasmStoreLoader,
+  canonicalizeNQuads,
+} from '../wasm/sparq_wasm.js';
 
 let ready: Promise<void> | undefined;
 
@@ -46,4 +50,4 @@ export function init(): Promise<void> {
 // because the published `@sparq-org/sparq` wasm bundle (js `build:wasm`) enables the `canon`
 // Cargo feature; the engine must be `init()`-ed before calling it (it is, by the time a
 // `Dataset` instance exists — the async factories await `init()`).
-export { WasmStore, canonicalizeNQuads };
+export { WasmStore, WasmStoreLoader, canonicalizeNQuads };

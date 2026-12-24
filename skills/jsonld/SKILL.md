@@ -315,8 +315,10 @@ The lean wasm bundle keeps JSON-LD **opt-in** (the `jsonld` / `serialize-rdf` ca
 features on `sparq-wasm`) so the default browser byte-floor stays small. When built with
 it, the wasm `Store` exposes `serializeCompact(context, pretty, indent?)` — byte-identical
 to the engine's `graph_to_jsonld_compact`. The expanded / flattened / compacted forms
-come from the engine writer via the store's serialize methods; a wasm `serializeFramed`
-is **not** implemented (`sq-oy1f.44`). See `skills/javascript-wasm/SKILL.md`.
+come from the engine writer via the store's serialize methods.
+`serializeFramed(frame, pretty, indent?, documentLoader?)` frames the store and throws the
+specification's error for a rejected frame. Remote contexts are answered only by the
+caller's synchronous `documentLoader`. See `skills/javascript-wasm/SKILL.md`.
 
 ### Python (`sparq-rdf`, JSON-LD default-on)
 

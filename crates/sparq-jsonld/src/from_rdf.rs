@@ -968,22 +968,19 @@ pub(crate) fn well_formed_language(tag: &str) -> bool {
 /// The `rdf:value` of a compound literal that converts to a value object without loss: one
 /// plain string, one `ltr` / `rtl` direction, at most one language, and nothing else.
 fn compound_value(node: &Node) -> Option<&Json> {
-    let single = |property| node.values(property).is_some_and(|v| v.len() == 1);
-    let expected = 2 + usize::from(single(RDF_LANGUAGE));
-    let direction = first_item_value(node, RDF_DIRECTION)?.as_str()?;
-    if !node.types.is_empty()
-        || node.props.len() != expected
-        || !single(RDF_DIRECTION)
-        || Direction::parse(direction).is_none()
-    {
-        return None;
-    }
-    match node.values(RDF_VALUE)? {
+    // The property's only value, if that is a string without a language or datatype.
+    let plain = |property| match node.values(property)? {
         [Json::Obj(members)] if members.len() == 1 => {
-            first_item_value(node, RDF_VALUE).filter(|v| v.as_str().is_some())
+            first_item_value(node, property).filter(|v| v.as_str().is_some())
         }
         _ => None,
+    };
+    Direction::parse(plain(RDF_DIRECTION)?.as_str()?)?;
+    let expected = 2 + usize::from(plain(RDF_LANGUAGE).is_some());
+    if !node.types.is_empty() || node.props.len() != expected {
+        return None;
     }
+    plain(RDF_VALUE)
 }
 
 /// The first item's `@value` under `property`, if any.
