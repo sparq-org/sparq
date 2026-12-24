@@ -542,13 +542,17 @@ impl Corpus {
         if let Some(grant) = &self.grant {
             let path = grant.strip_prefix(&f.base).unwrap();
             assert_eq!(f.snapshot(path).await.status, 200);
+            // Read the body to its end: callers stop the server next without yielding to this
+            // client, and a response it has not finished sending would hold the server open.
+            let response = f
+                .request_as(Method::GET, "/corpus/large.bin", Some(READER))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
             assert_eq!(
-                f.request_as(Method::GET, "/corpus/large.bin", Some(READER))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                200
+                response.bytes().await.unwrap(),
+                self.snapshots["/corpus/large.bin"].body
             );
         }
     }
