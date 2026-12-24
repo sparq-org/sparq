@@ -13,10 +13,16 @@ readme = "README.md"
 # Unpublished until the evaluate-at-origin SPARQL Update compiler lands and a
 # conformance class from site/specs/sparql-crdt.typ can be claimed. Opt-in by
 # construction: nothing in the workspace depends on this crate, so core builds and
-# bundles carry zero CRDT code. No cargo features — the whole crate is the opt-in
-# unit (cf. sparq-shaclc/sparq-algos), so the default workspace lane exercises the
-# entire surface.
+# bundles carry zero CRDT code.
 publish = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# SPARQL Update at the origin (`OriginEvaluator`). Default OFF: a replica or a relay
+# only joins quads and dots, so the lean default links no store and no query engine.
+origin-update = ["dep:sparq-core", "dep:sparq-engine", "dep:spargebra"]
 
 [dependencies]
 # Term model + N-Quads parser for validating the canonical (blank-node-free)
@@ -31,6 +37,11 @@ serde_json = "1"
 # Record checksums (journal framing, snapshot content hash) and the
 # domain-separated envelope content hash. Version matches the workspace majority.
 sha2 = "0.10"
+# The store behind the query view, the engine that evaluates `WHERE`, and the algebra
+# it takes. With the engine's default features, so that every SPARQL 1.1 builtin works.
+sparq-core = { path = "../sparq-core", version = "0.1.9", optional = true }
+sparq-engine = { path = "../sparq-engine", version = "0.1.9", optional = true }
+spargebra = { workspace = true, optional = true }
 
 # The exclusive lock on a replica directory. There is no file system to lock on
 # wasm32-unknown-unknown, where fs4 does not build.
@@ -40,3 +51,7 @@ fs4.workspace = true
 [dev-dependencies]
 # Crash-recovery / atomic-rename journal tests need real files; already in-tree.
 tempfile = "3"
+
+[[test]]
+name = "origin_update"
+required-features = ["origin-update"]

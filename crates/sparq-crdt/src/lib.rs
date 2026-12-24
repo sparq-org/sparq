@@ -68,6 +68,8 @@ pub mod codec;
 pub mod envelope;
 pub mod id;
 pub mod journal;
+#[cfg(feature = "origin-update")]
+pub mod origin;
 pub mod quad;
 pub mod replica;
 pub mod skolem;
@@ -80,6 +82,8 @@ pub use id::{DatasetId, Dot, EnvelopeId, ReplicaId};
 pub use journal::{
     AppendOutcome, Journal, Snapshot, read_snapshot_file, write_snapshot_file,
 };
+#[cfg(feature = "origin-update")]
+pub use origin::{OriginEvaluator, UpdateError};
 pub use quad::CanonicalQuad;
 pub use replica::Replica;
 pub use skolem::{SkolemBase, SkolemId};
