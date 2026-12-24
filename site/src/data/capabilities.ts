@@ -11,9 +11,6 @@
 //     to /capabilities#<theme> (static export cannot 301).
 //   * a NATIVE row — a built opt-in Rust crate with one API snippet + crate/SKILL deep links;
 //     it has no dense site page and adds no browser implementation to the static bundle.
-//   * a SOON row — a surface with no built page yet (cli, python); a plain "coming soon" row
-//     that links out to GitHub. Its old /surface/<slug> route is a placeholder today and is
-//     redirected too.
 //
 // Keeping this derived from GROUPS means a regroup in surfaces.ts restructures the gallery,
 // the sidebar history, the Home theme grid, and Cmd-K in one edit.
@@ -35,7 +32,7 @@ export const DEEP_PAGE_SLUGS = new Set([
   "inference",
 ]);
 
-export type CapabilityKind = "deep" | "demo" | "native" | "soon";
+export type CapabilityKind = "deep" | "demo" | "native";
 
 export interface CapabilityRow {
   surface: Surface;
@@ -44,16 +41,11 @@ export interface CapabilityRow {
   kind: CapabilityKind;
 }
 
-/** Classify one surface for the gallery. `built === false` (cli/python) → "soon". */
+/** Classify one surface for the gallery. */
 export function classify(surface: Surface): CapabilityKind {
   if (DEEP_PAGE_SLUGS.has(surface.slug)) return "deep";
   // [GPT-5.6] sq-vw3ax.15 — native metadata is the explicit built-without-a-site-demo seam.
-  if (surface.native) return "native";
-  if (surface.built === false || surface.built === undefined) {
-    // cli / python have no `built: true` flag and no page → honest "coming soon" row.
-    return surface.slug === "cli" || surface.slug === "python" ? "soon" : "demo";
-  }
-  return "demo";
+  return surface.native ? "native" : "demo";
 }
 
 /** The /capabilities anchor for a surface (e.g. "/capabilities/#privacy").
@@ -72,8 +64,8 @@ export function capabilityAnchor(themeId: string): string {
 }
 
 /**
- * Every surface that previously had a /surface/<slug> route which is now REMOVED (a demo or
- * soon row) — used to generate the client-side redirect stubs. The 5 deep pages are excluded
+ * Every surface that previously had a /surface/<slug> route which is now REMOVED (a demo
+ * row) — used to generate the client-side redirect stubs. The 5 deep pages are excluded
  * (they keep their own route). The map value is the /capabilities anchor the stub redirects to.
  */
 export function removedSurfaceRoutes(): { slug: string; anchor: string }[] {

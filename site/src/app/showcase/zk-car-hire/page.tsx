@@ -93,7 +93,7 @@ export default function ZkCarHirePage() {
             </a>
             <a
               className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
-              href={`${REPO_URL}/blob/main/skills/zk/SKILL.md`}
+              href={`${REPO_URL}/blob/main/skills/zk-query-proofs/SKILL.md`}
               target="_blank"
               rel="noopener noreferrer"
             >

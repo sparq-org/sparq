@@ -245,7 +245,7 @@ test("state-B: latest-404 + list-empty — all controls degrade to 'No release y
   await expect(packages.locator("pre[tabindex='0'][aria-label$='install commands']")).toHaveCount(5);
   const registryLinks = [
     ["sparq-cli on crates.io", "https://crates.io/crates/sparq-cli"],
-    ["Browse the sparq crate family", "https://crates.io/search?q=sparq-"],
+    ["What each published crate does", "/guide/getting-started/rust-crates.html"],
     ["sparq-rdf on PyPI", "https://pypi.org/project/sparq-rdf/"],
     ["@sparq-org/sparq on npm", "https://www.npmjs.com/package/@sparq-org/sparq"],
     ["@sparq-org/solid-server on npm", "https://www.npmjs.com/package/@sparq-org/solid-server"],

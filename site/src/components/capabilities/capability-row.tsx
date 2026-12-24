@@ -11,7 +11,6 @@
 //             tile (sq-67qji — issue #1675). The lane grid (capability-lane-grid.tsx) owns the
 //             open/mounted state and pairs each button with its body by slug.
 //   * native → a static built-crate row with a one-line API snippet + crate/SKILL deep links.
-//   * soon  → a non-interactive "Coming soon" row that links out to GitHub.
 //
 // [OPUS-4.8] sq-vw3ax — BOLD redesign: each affordance renders as a depth TILE (the approved
 // web-capabilities.html lane layout) instead of a flat 64px row, with a per-theme accent line
@@ -59,19 +58,19 @@ const META: Record<LazyDemoSlug, RowMeta> = {
     caveat:
       "Runs live via the optional W-text wasm bundle, lazy-loaded on expand; BM25 over the sample graph, not a tuned production index.",
     readme: `${REPO_URL}/tree/main/crates/sparq-text`,
-    skill: `${REPO_URL}/blob/main/skills/full-text/SKILL.md`,
+    skill: `${REPO_URL}/blob/main/skills/full-text-search/SKILL.md`,
   },
   vector: {
     caveat:
       "Captured-output walkthrough: sparq-vectors is an opt-in native crate, so the real label-embedding run and vec: result tables are replayed verbatim, not executed in the tab.",
     readme: `${REPO_URL}/tree/main/crates/sparq-vectors`,
-    skill: `${REPO_URL}/blob/main/skills/vector/SKILL.md`,
+    skill: `${REPO_URL}/blob/main/skills/vector-search/SKILL.md`,
   },
   genai: {
     caveat:
       "Captured-output walkthrough: the schema card and executed result tables are real engine output; the model step is a scripted fixture (sparq-nlq is an opt-in native crate).",
     readme: `${REPO_URL}/tree/main/crates/sparq-nlq`,
-    skill: `${REPO_URL}/blob/main/skills/genai/SKILL.md`,
+    skill: `${REPO_URL}/blob/main/skills/genai-retrieval/SKILL.md`,
   },
   "http-server": {
     caveat:
@@ -91,11 +90,23 @@ const META: Record<LazyDemoSlug, RowMeta> = {
     readme: `${REPO_URL}/tree/main/crates/sparq-fedplan`,
     skill: `${REPO_URL}/blob/main/skills/federated-planning/SKILL.md`,
   },
+  cli: {
+    caveat:
+      "Recorded output of the native sparq-cli binary, re-run and compared by a crate test. Nothing runs in your tab.",
+    readme: `${REPO_URL}/tree/main/crates/sparq-cli`,
+    skill: `${REPO_URL}/blob/main/skills/cli/SKILL.md`,
+  },
+  python: {
+    caveat:
+      "Recorded output of the native Python module (install sparq-rdf, import sparq), re-run and compared by the package's tests. Nothing runs in your tab.",
+    readme: `${REPO_URL}/tree/main/crates/sparq-py`,
+    skill: `${REPO_URL}/blob/main/skills/python/SKILL.md`,
+  },
   zk: {
     caveat:
       "Research-grade: the v1 ZK verifier is NOT externally audited — sound as landed under its stated threat model, pending re-review. Indicative engineering, not an audited cryptographic guarantee. Proving runs in-tab via 3rd-party bb.js UltraHonk (the ~MB prover chunk loads only on expand).",
     readme: `${REPO_URL}/tree/main/crates/sparq-zk`,
-    skill: `${REPO_URL}/blob/main/skills/zk/SKILL.md`,
+    skill: `${REPO_URL}/blob/main/skills/zk-query-proofs/SKILL.md`,
   },
   mpc: {
     caveat:
@@ -243,29 +254,6 @@ function DeepTile({ surface, accent }: { surface: Surface; accent: string }) {
         }
       />
     </Link>
-  );
-}
-
-/** "Coming soon" tile — no demo yet; links out to source. */
-function SoonTile({ surface, accent }: { surface: Surface; accent: string }) {
-  return (
-    <a
-      href={REPO_URL}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="group block rounded-[var(--radius-lg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-    >
-      <TileShell
-        surface={surface}
-        accent={accent}
-        cta={
-          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-muted-foreground">
-            Source
-            <ExternalLink className="size-3" />
-          </span>
-        }
-      />
-    </a>
   );
 }
 
@@ -430,7 +418,6 @@ export function CapabilityRowItem({
   if (!surface) return null; // data drift — a row for an unknown surface; render nothing.
   if (kind === "deep") return <DeepTile surface={surface} accent={accent} />;
   if (kind === "native") return <NativeTile surface={surface} accent={accent} />;
-  if (kind === "soon") return <SoonTile surface={surface} accent={accent} />;
   // demo — guard against a data drift where a "demo" surface lacks a registered demo.
   if (hasLazyDemo(surface.slug)) {
     return (
@@ -442,5 +429,5 @@ export function CapabilityRowItem({
       />
     );
   }
-  return <SoonTile surface={surface} accent={accent} />;
+  return null;
 }

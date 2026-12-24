@@ -355,6 +355,12 @@ crates = ["sparq-zk-compose"]
 pattern = "site/scripts/capture-zk-manifest.mjs"
 crates = ["sparq-zk-compose"]
 
+# The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
+# re-runs them. Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/src/data/terminal-walkthroughs.json"
+crates = ["sparq-cli"]
+
 # sparq-conformance's JSON-LD conversion suite (tests/jsonld_suite/fixtures.rs)
 # reads these repository JSON-LD documents. Matched before the site/** safe entry
 # (first match wins).
@@ -481,9 +487,8 @@ pattern = "docs/**"
 safe = true
 
 # The marketing/explanatory website (Next.js). Owns its own CI lane (pages.yml).
-# EXCEPTION (first-match-wins): the two zk-anchor files attributed to
-# sparq-zk-compose above (sq-1s2.4) are matched before this entry; NO other Rust
-# crate reads site/ (the out-of-crate-input audit re-verifies every run).
+# EXCEPTIONS (first-match-wins): the site/ files attributed to a crate above are
+# matched before this entry; NO other Rust crate input is under site/ (the out-of-crate-input audit re-verifies every run).
 [[map]]
 pattern = "site/**"
 safe = true

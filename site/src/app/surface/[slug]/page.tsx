@@ -11,7 +11,7 @@ import { notFound } from "next/navigation";
 // generateStaticParams collision). The other surfaces that had their OWN hand-built folder
 // (geosparql, full-text, vector, genai, http-server, streaming-rsp, zk, mpc) ship their own
 // per-folder stub; this catch-all covers the remaining removed slugs that never had a folder
-// (cli, python — the not-yet-built placeholders), so every inbound /surface/* link resolves.
+// (cli, python, policy), so every inbound /surface/* link resolves.
 import { RedirectStub } from "@/components/redirect-stub";
 import { GROUPS } from "@/data/surfaces";
 import { DEEP_PAGE_SLUGS, capabilityAnchor } from "@/data/capabilities";

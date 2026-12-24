@@ -26,6 +26,7 @@ mount). -->
 
 - [Install & build from source](./getting-started/install.md) — get a working build.
 - [Capabilities at a glance](./getting-started/capabilities.md) — what each opt-in surface does.
+- [Rust crates](./getting-started/rust-crates.md) — which published crate to depend on.
 
 Per-surface how-to guides live in the
 [usage skills](https://github.com/sparq-org/sparq/blob/main/skills/SKILL.md) router, and the full crate

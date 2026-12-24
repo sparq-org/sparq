@@ -634,6 +634,11 @@ jobs:
           python3 scripts/tests/test_release_publish_guard.py
           python3 scripts/tests/test_release_source.py
           python3 scripts/tests/test_release_gui_staging.py
+      # Also fails when a crate starts publishing without a row in the guide's crate table.
+      - name: Self-test publish-strip + published-crate documentation
+        run: |
+          python3 -m pip install --quiet --require-hashes -r .github/requirements/publish-strip.txt
+          python3 scripts/tests/test_publish_strip.py
       # sq-ur7o: every SHA-pinned `taiki-e/install-action` step MUST carry an
       # explicit `with: tool:`. install-action picks the tool from its @<tool> git ref; the
       # code-scanning=0 SHA-pin policy DROPS that selector, so without `with: tool:` the
