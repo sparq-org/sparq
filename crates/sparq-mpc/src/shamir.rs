@@ -1611,7 +1611,8 @@ impl MpcBackend for ShamirBackend {
     /// column in one row; otherwise it is a protocol error, not a guess.)
     ///
     /// An input above `⌊(p − 1) / n⌋` is refused, so the sum of one input per party
-    /// cannot wrap the field.
+    /// cannot wrap the field. The refusal discloses that this holder's own input is
+    /// above the bound, and never its value.
     ///
     /// The sharing is drawn through the [`DistributedRandomness`] seam
     /// ([`DistributedRandomness::vss_own_input`] on a fresh dealer); for the
@@ -1631,15 +1632,17 @@ impl MpcBackend for ShamirBackend {
     /// private contribution. The holder evaluates `fragment` (which MUST project
     /// exactly one integer-valued column) over its OWN data and we share EVERY row
     /// it returns — generalising [`Self::share_private_input`] (the single-row
-    /// special case using the fixed `PRIVATE_SALARY_FRAGMENT`) to a per-row
-    /// hidden-value / salary vector / per-graph commitment column.
+    /// special case using the fixed `PRIVATE_SALARY_FRAGMENT`) to a column of
+    /// values to be added, such as a salary vector. Join keys and commitments fill
+    /// the whole field, so most of them exceed the input bound below: share those with
+    /// [`ShamirDealer::share_batch`].
     ///
     /// **Row-binding (POSITIONAL, value-sorted).** The values are extracted and
     /// then sorted ascending (`extract_integer_vector` returns them in the
     /// holder's local row order; we sort here) so two holders running the same
     /// fragment produce batches whose index `i` refers to the same logical row
     /// position regardless of each holder's local row ordering — exactly the
-    /// contract a per-row secure aggregate / hidden join relies on. The cleartext
+    /// contract a per-row secure aggregate relies on. The cleartext
     /// values NEVER leave; only their `n·k` shares do, and any `≤ t` parties'
     /// shares of the whole batch are jointly independent of all the values.
     ///

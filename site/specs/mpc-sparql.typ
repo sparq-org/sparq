@@ -642,7 +642,8 @@ merely unaccessed). An implementation that supports only a bounded range #strong
 when the shared aggregate lies outside it. That abort is a second observable, because it tells
 the recipient that the aggregate was out of range, and the implementation #strong[MUST]
 document the range. The shared aggregate is known only modulo `p`, so each holder
-#strong[MUST] also refuse an input so large that the sum of all inputs could reach `p`.
+#strong[MUST] also refuse an input so large that the sum of all inputs could reach `p`. That
+refusal reveals that the holder's own input exceeds the bound.
 
 #impl-status("implemented")[Zero-round share addition, the verdict-bit-only threshold
 comparison with its range abort, the input bound, and a structural assertion that the exact sum does not cross the API boundary are

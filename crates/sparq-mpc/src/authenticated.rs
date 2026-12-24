@@ -486,7 +486,8 @@ pub fn auth_add_constant(
 /// accredited-cryptographer sign-off is PENDING `sq-qhy4`.
 ///
 /// All addends must be authenticated under the SAME session key `α` and shared on
-/// the identical party-point set (as [`auth_add`] requires). An empty input is a
+/// the identical party-point set (as [`auth_add`] requires). The sum is taken in the
+/// field: the caller keeps the true sum below `p`. An empty input is a
 /// protocol error — like `run_secure`, there is no meaningful sum of zero addends
 /// to disclose, and we never invent one.
 pub fn auth_sum(shares: &[AuthenticatedShare]) -> Result<AuthenticatedShare, MpcError> {

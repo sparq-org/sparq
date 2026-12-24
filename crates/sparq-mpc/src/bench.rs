@@ -483,10 +483,11 @@ fn model_bounded_path(n: usize, scale: usize) -> Result<CommCounter, MpcError> {
 // wrong cost cell is caught). Needs a seeded backend (caller supplies it).
 // =============================================================================
 
-/// Run the REAL cumulative-sum aggregate over `n` holders' private values and
-/// assert it reconstructs the plaintext sum — the correctness gate for the
-/// aggregate cost cell (design record §5.4: differential correctness alongside
-/// every cost cell). Returns the reconstructed sum.
+/// Run the REAL cumulative-sum aggregate over `n` holders' private values and return
+/// the reconstructed sum, for the caller to compare with the plaintext sum — the
+/// correctness gate for the aggregate cost cell (design record §5.4: differential
+/// correctness alongside every cost cell). The sum is taken in the field: the caller
+/// keeps the true sum of `values` below `p`.
 pub fn check_aggregate(backend: &ShamirBackend, values: &[u64]) -> Result<u64, MpcError> {
     use crate::backend::MpcBackend;
     let mut dealer = backend.dealer();
