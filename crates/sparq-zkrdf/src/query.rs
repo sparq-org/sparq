@@ -10,11 +10,15 @@ use spargebra::algebra::{Expression, GraphPattern as Pattern};
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
-use sparq_engine::{query_prepared_with_budget_detailed, PreparedQuery, QueryBudget, QueryFailure};
+use sparq_engine::{
+    query_prepared_with_budget_detailed, EbvSemantics, PreparedQuery, QueryBudget, QueryFailure,
+};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_ROWS: usize = 100_000;
+/// Working rows with their computed terms, if a query has visible expressions.
+const MAX_BYTES: usize = 1 << 28;
 
 pub(crate) type Row = HashMap<Variable, Term>;
 pub(crate) type Claims = HashSet<(BlankNode, Variable, usize)>;
@@ -232,11 +236,11 @@ impl Plan {
         if !group.is_empty() && form.projection().iter().any(|v| !group.contains(v)) {
             return Err(Error::UnsupportedQuery);
         }
-        let mut required = form.projection().to_vec();
-        required.extend_from_slice(&group);
-        required.extend(legacy.keys().cloned());
+        let projection = form.projection();
+        let mut keys = group.clone();
+        keys.extend(legacy.keys().cloned());
         let (mut patterns, deferred) =
-            Patterns::prepare(pattern.clone(), &required, profile, false)?;
+            Patterns::prepare(pattern.clone(), projection, &keys, profile, false)?;
         if ask {
             patterns.scopes[0].ranges = legacy;
         }
@@ -257,12 +261,18 @@ impl Plan {
             || (!ask && patterns.scopes.iter().any(|s| !s.ranges.is_empty()))
         {
             Some(prepare(
-                Patterns::prepare(pattern, &required, profile, true)?.1,
+                Patterns::prepare(pattern, projection, &keys, profile, true)?.1,
             )?)
         } else {
             None
         };
         let prepared = prepare(deferred)?;
+        if patterns.expressions {
+            // A VERSION can ask for other boolean values.
+            prepared
+                .resolve_ebv_semantics(Some(EbvSemantics::Draft20260912))
+                .map_err(|_| Error::UnsupportedQuery)?;
+        }
         Ok(Self {
             form,
             group,
@@ -320,10 +330,18 @@ impl Plan {
             .apply_delta(&facts, &[])
             .map_err(|_| Error::Evaluation)?;
         let signed: HashSet<_> = facts.into_iter().collect();
-        let budget = QueryBudget {
+        let mut budget = QueryBudget {
             max_rows: Some(MAX_ROWS),
             ..QueryBudget::unlimited()
         };
+        if self.patterns.expressions {
+            // The specification has no boolean value for an ill-typed or a
+            // tagged literal. A number beyond the engine's range must not
+            // become a double, so it refuses the whole evaluation.
+            budget.ebv_semantics = Some(EbvSemantics::Draft20260912);
+            budget.strict_numeric_capacity = true;
+            budget.max_bytes = Some(MAX_BYTES);
+        }
         // Keep the plaintext engine's original scope for a strict holder.
         // A subsequent VALUES cannot revive a mapping already filtered out.
         // For signed views evaluate bounds using the authenticated claims.
@@ -354,6 +372,15 @@ impl Plan {
                 if mode == Evaluation::StrictWallet {
                     return Err(Error::ResultNotProvable);
                 }
+                continue;
+            }
+            // The verifier can skip such a row too, for example one that has
+            // a placeholder where another row shows its term.
+            if let Err(error) = self.patterns.check_expressions(&row) {
+                if mode == Evaluation::StrictWallet {
+                    return Err(error);
+                }
+                unsupported |= error == Error::UnsupportedComparison;
                 continue;
             }
             // Validate at most once per row. A comparison can consult

@@ -4,6 +4,7 @@
 use crate::filters::filters;
 use crate::query::Row;
 use crate::range::Bounds;
+use crate::visible::{is_canonical_integer, meets, Need, Reads, MAX_WORK, SPELLED, TYPED};
 use crate::{Error, Profile, Result};
 use oxrdf::{Literal, Term, Variable};
 use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
@@ -17,12 +18,24 @@ struct Table {
     rows: HashMap<Term, Bindings>,
 }
 
+/// A BIND of an expression over visible terms.
+struct Computed {
+    variable: Variable,
+    // Bound to the value only here, so it is unbound exactly after an error.
+    marker: Variable,
+    // Whether the value is an integer that the engine computed.
+    integer: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Scope {
     arm: Option<(Variable, Term)>,
     required: Bindings,
     right_matches: Bindings,
     tables: Vec<Table>,
+    // Terms that a visible expression reads, with the conditions on them.
+    reads: BTreeMap<Variable, Need>,
+    computed: Vec<Computed>,
     pub patterns: Vec<[TermPattern; 3]>,
     pub ranges: BTreeMap<Variable, Bounds>,
 }
@@ -40,12 +53,22 @@ pub(crate) struct Patterns {
     pub profile: Profile,
     keep_filters: bool,
     pub optional: bool,
+    /// Whether the engine evaluates an expression over visible terms.
+    pub expressions: bool,
+    projection: Vec<Variable>,
+    keys: Vec<Variable>,
+    // Bounds on the evaluated parts and on the growth of a text by BINDs.
+    work: usize,
+    growth: usize,
 }
 
 impl Patterns {
+    /// Every result binds the projection and the keys. Only the projection
+    /// is shown in any case.
     pub fn prepare(
         pattern: Pattern,
-        required: &[Variable],
+        projection: &[Variable],
+        keys: &[Variable],
         profile: Profile,
         keep_filters: bool,
     ) -> Result<(Self, Pattern)> {
@@ -55,7 +78,11 @@ impl Patterns {
                 variables.push(v.clone());
             }
         });
-        if required.iter().any(|v| !variables.contains(v)) {
+        if projection
+            .iter()
+            .chain(keys)
+            .any(|v| !variables.contains(v))
+        {
             return Err(Error::UnsupportedQuery);
         }
         let mut traces = Self {
@@ -65,8 +92,16 @@ impl Patterns {
             profile,
             keep_filters,
             variables,
+            expressions: false,
+            projection: projection.to_vec(),
+            keys: keys.to_vec(),
+            work: 0,
+            growth: 1,
         };
         let inner = traces.lower(pattern, 0)?;
+        if traces.work.saturating_mul(traces.growth) > MAX_WORK {
+            return Err(Error::Capacity);
+        }
         if traces.scopes.iter().all(|s| s.patterns.is_empty()) {
             return Err(Error::UnsupportedQuery);
         }
@@ -151,13 +186,9 @@ impl Patterns {
                 self.optional = true;
                 let expression = expression
                     .map(|expr| {
-                        lower_filter(
-                            &mut self.scopes[scope],
-                            expr,
-                            &|v| binds(&left, v) || binds(&right, v),
-                            self.profile,
-                            self.keep_filters,
-                        )
+                        self.filter(scope, expr, &|v, signed| {
+                            binds(&left, v, signed) || binds(&right, v, signed)
+                        })
                     })
                     .transpose()?;
                 let marker = self.fresh();
@@ -176,13 +207,7 @@ impl Patterns {
                 }
             }
             Pattern::Filter { expr, inner } => {
-                let expr = lower_filter(
-                    &mut self.scopes[scope],
-                    expr,
-                    &|v| binds(&inner, v),
-                    self.profile,
-                    self.keep_filters,
-                )?;
+                let expr = self.filter(scope, expr, &|v, signed| binds(&inner, v, signed))?;
                 Pattern::Filter {
                     expr,
                     inner: Box::new(self.lower(*inner, scope)?),
@@ -193,11 +218,35 @@ impl Patterns {
                 variable,
                 expression,
             } => {
-                let inner = Box::new(self.lower(*inner, scope)?);
+                let bound = |v: &Variable, signed| binds(&inner, v, signed);
+                // Without a condition on the spelling the value is a number.
+                let read = |need| Some((self.read(&expression, need, &bound)?, need == 0));
+                let read = read(SPELLED).or_else(|| read(0));
+                let mut inner = Box::new(self.lower(*inner, scope)?);
                 let value = match &expression {
                     Expr::NamedNode(n) => Term::NamedNode(n.clone()),
                     Expr::Literal(l) if self.profile.permits(l) => Term::Literal(l.clone()),
-                    _ => return Err(Error::UnsupportedQuery),
+                    _ => {
+                        let (read, integer) = read.ok_or(Error::UnsupportedQuery)?;
+                        self.growth = self.growth.saturating_mul(read.size);
+                        self.record(scope, read);
+                        let marker = self.fresh();
+                        self.scopes[scope].computed.push(Computed {
+                            variable: variable.clone(),
+                            marker: marker.clone(),
+                            integer,
+                        });
+                        inner = Box::new(Pattern::Extend {
+                            inner,
+                            variable: marker.clone(),
+                            expression,
+                        });
+                        return Ok(Pattern::Extend {
+                            inner,
+                            variable,
+                            expression: Expr::Variable(marker),
+                        });
+                    }
                 };
                 self.scopes[scope].required.push((variable.clone(), value));
                 Pattern::Extend {
@@ -246,6 +295,80 @@ impl Patterns {
         })
     }
 
+    // Evaluate a conjunct over visible terms directly. A key outside the
+    // projection is not shown yet, so prefer a range proof for it.
+    fn filter(&mut self, scope: usize, expr: Expr, binds: &Binds<'_>) -> Result<Expr> {
+        if let Expr::And(a, b) = expr {
+            return Ok(Expr::And(
+                Box::new(self.filter(scope, *a, binds)?),
+                Box::new(self.filter(scope, *b, binds)?),
+            ));
+        }
+        let read = self.read(&expr, TYPED, binds);
+        let shown = |v: &Variable| self.projection.contains(v) || binds(v, false);
+        if !read.as_ref().is_some_and(|r| r.terms.keys().all(shown)) {
+            match self.range(scope, &expr, binds) {
+                Ok(_) if self.keep_filters => return Ok(expr),
+                Ok(var) => {
+                    // Preserve each public comparison in its original scope,
+                    // even if another operand in the conjunction is hidden.
+                    // Only a placeholder can defer the engine test. Evaluation
+                    // still requires an authenticated claim for it.
+                    let hidden = Expr::FunctionCall(Function::IsBlank, vec![Expr::Variable(var)]);
+                    return Ok(Expr::Or(Box::new(hidden), Box::new(expr)));
+                }
+                Err(error) if read.is_none() => return Err(error),
+                Err(_) => (),
+            }
+        }
+        self.record(scope, read.expect("a visible expression"));
+        Ok(expr)
+    }
+
+    // The operand of a comparison with a constant, whose bounds join those of
+    // the scope.
+    fn range(&mut self, scope: usize, expr: &Expr, binds: &Binds<'_>) -> Result<Variable> {
+        let mut local = BTreeMap::new();
+        filters(expr, self.profile, &mut local)?;
+        // A later join must not supply a value missing at the FILTER.
+        let mut vars = local.into_keys();
+        let var = vars.next().ok_or(Error::UnsupportedComparison)?;
+        if vars.next().is_some() || !binds(&var, true) {
+            return Err(Error::UnsupportedQuery);
+        }
+        let mut ranges = self.scopes[scope].ranges.clone();
+        filters(expr, self.profile, &mut ranges)?;
+        self.scopes[scope].ranges = ranges;
+        Ok(var)
+    }
+
+    // Each variable must have a value here, before any later join, and that
+    // value must be shown or follow from the query and from shown terms.
+    fn read(&self, expr: &Expr, need: Need, binds: &Binds<'_>) -> Option<Read> {
+        if !self.profile.has_visible_expressions() {
+            return None;
+        }
+        let readable = |v: &Variable| {
+            let shown = self.projection.contains(v) || self.keys.contains(v);
+            shown && binds(v, true) || binds(v, false)
+        };
+        let mut reads = Reads::new(self.profile, &readable);
+        let size = reads.admit(expr, need)?;
+        Some(Read {
+            terms: reads.terms,
+            work: reads.work,
+            size,
+        })
+    }
+
+    fn record(&mut self, scope: usize, read: Read) {
+        self.expressions = true;
+        self.work = self.work.saturating_add(read.work);
+        for (var, need) in read.terms {
+            *self.scopes[scope].reads.entry(var).or_default() |= need;
+        }
+    }
+
     pub fn active<'a>(&'a self, row: &'a Row) -> impl Iterator<Item = (usize, &'a Scope)> {
         self.scopes
             .iter()
@@ -285,6 +408,26 @@ impl Patterns {
             })
     }
 
+    // Check the terms behind the visible expressions of a row. An error in a
+    // BIND leaves its marker unbound. Such a row has no provable value, and
+    // like a left-only row it cannot contribute to an answer.
+    pub fn check_expressions(&self, row: &Row) -> Result<()> {
+        for (_, scope) in self.active(row).filter(|_| self.expressions) {
+            for computed in &scope.computed {
+                let value = row.get(&computed.marker).ok_or(Error::ResultNotProvable)?;
+                if computed.integer && !is_canonical_integer(value) {
+                    return Err(Error::UnsupportedComparison);
+                }
+            }
+            for (var, need) in &scope.reads {
+                if !row.get(var).is_some_and(|term| meets(term, *need)) {
+                    return Err(Error::UnsupportedComparison);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn signed_variables<'a>(&'a self, row: &'a Row) -> HashSet<&'a Variable> {
         #[cfg(test)]
         crate::tests::SIGNED_SCANS.set(crate::tests::SIGNED_SCANS.get() + 1);
@@ -322,58 +465,40 @@ impl Patterns {
                     .ok_or(Error::Evaluation)?;
                 check(values)?;
             }
+            // Show what the verifier needs to evaluate an expression, and
+            // each signed position that joins with a computed value.
+            public.extend(scope.reads.keys());
+            public.extend(scope.computed.iter().map(|c| &c.variable));
         }
         Ok(public)
     }
 }
 
-// Preserve each public comparison in its original scope, even if another
-// operand in the conjunction is hidden. Only a placeholder can defer the
-// engine test. Evaluation still requires an authenticated claim for it.
-fn lower_filter(
-    scope: &mut Scope,
-    expr: Expr,
-    bound: &impl Fn(&Variable) -> bool,
-    profile: Profile,
-    keep_filters: bool,
-) -> Result<Expr> {
-    if let Expr::And(a, b) = expr {
-        return Ok(Expr::And(
-            Box::new(lower_filter(scope, *a, bound, profile, keep_filters)?),
-            Box::new(lower_filter(scope, *b, bound, profile, keep_filters)?),
-        ));
-    }
-    let mut local = BTreeMap::new();
-    filters(&expr, profile, &mut local)?;
-    // A later join must not supply a value missing at the FILTER.
-    let mut vars = local.into_keys();
-    let var = vars.next().ok_or(Error::UnsupportedComparison)?;
-    if vars.next().is_some() || !bound(&var) {
-        return Err(Error::UnsupportedQuery);
-    }
-    filters(&expr, profile, &mut scope.ranges)?;
-    if keep_filters {
-        return Ok(expr);
-    }
-    let hidden = Expr::FunctionCall(Function::IsBlank, vec![Expr::Variable(var)]);
-    Ok(Expr::Or(Box::new(hidden), Box::new(expr)))
+// Whether a pattern binds a variable in every solution. If triples do not
+// count, the value follows from the query and from shown terms.
+type Binds<'a> = dyn Fn(&Variable, bool) -> bool + 'a;
+
+struct Read {
+    terms: BTreeMap<Variable, Need>,
+    work: usize,
+    size: usize,
 }
 
-fn binds(p: &Pattern, v: &Variable) -> bool {
+fn binds(p: &Pattern, v: &Variable, signed: bool) -> bool {
     match p {
         Pattern::Bgp { .. } => {
             let mut found = false;
             p.on_in_scope_variable(|var| found |= v == var);
-            found
+            signed && found
         }
         Pattern::Join { left, right } | Pattern::LeftJoin { left, right, .. } => {
-            binds(left, v) || binds(right, v)
+            binds(left, v, signed) || binds(right, v, signed)
         }
-        Pattern::Union { left, right } => binds(left, v) && binds(right, v),
+        Pattern::Union { left, right } => binds(left, v, signed) && binds(right, v, signed),
         Pattern::Extend {
             inner, variable, ..
-        } => variable == v || binds(inner, v),
-        Pattern::Filter { inner, .. } => binds(inner, v),
+        } => variable == v || binds(inner, v, signed),
+        Pattern::Filter { inner, .. } => binds(inner, v, signed),
         Pattern::Values {
             variables,
             bindings,

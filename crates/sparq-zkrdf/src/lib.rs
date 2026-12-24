@@ -43,6 +43,7 @@ mod patterns;
 mod query;
 mod range;
 mod rdf;
+mod visible;
 
 use bbs::{Proof, PublicKey};
 use curve::Scalar;
