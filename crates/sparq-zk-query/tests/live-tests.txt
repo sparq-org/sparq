@@ -60,6 +60,13 @@ live tests/coverage.rs::expression_corpus_private_branches
 live tests/coverage.rs::expression_corpus_private_branches_capture
 live tests/coverage.rs::expression_corpus_private_signedlist
 live tests/coverage.rs::expression_corpus_private_exacteq
+live tests/coverage.rs::expression_corpus_private_unequal
+live tests/coverage.rs::expression_corpus_private_nested
+live tests/coverage.rs::expression_corpus_private_public
+live tests/coverage.rs::expression_corpus_private_sign
+live tests/coverage.rs::expression_corpus_private_right
+live tests/coverage.rs::expression_corpus_private_schema
+live tests/coverage.rs::expression_corpus_private_tagged
 live tests/coverage.rs::expression_corpus_private_math
 live tests/coverage.rs::expression_corpus_private_numeric
 live tests/coverage.rs::expression_corpus_private_casts

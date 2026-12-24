@@ -141,6 +141,16 @@ an instant finer than milliseconds pins the spellings in the plan,
 including numeric members with unary signs.
 A stamp requires a timezone. A failed value comparison remains an error
 under negation. `sameTerm` still compares RDF identity.
+
+Some values have no complete comparison key: stamps, instants outside the key's
+range or precision, long decimals and types such as `xsd:time`. Lowering uses the
+query, its public values and the plan shape to find every comparison that could
+meet one. This covers nested terms, `EXISTS`, `OPTIONAL`, `MINUS`, `HAVING` and the
+effective Boolean value of a language-tagged string. It gives each comparison
+an authenticated spelling, usually in a hidden column, or decides it over public
+constants. Otherwise `lower` returns `Error::Unsupported`. The interpreter and
+the generator repeat this check before reading data or emitting source, so a
+private value never causes the refusal.
 When a public `VALUES` term widens a lexical read, even through an alias,
 the planner binds the term in the version 18 encoding. Unrelated scan
 constants can vary without changing the opening widths. Filtered

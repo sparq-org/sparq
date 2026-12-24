@@ -142,6 +142,7 @@ pub(crate) fn lower_with_table_rows(
     }
     builder.plan.check_lexical_sources()?;
     builder.plan.split_disclosure();
+    builder.plan.check_openings()?;
     // Existential variables can disappear from the answer even when many
     // distinct source triples match. Their private scans cover the dataset.
     if !builder.blanks.is_empty() {

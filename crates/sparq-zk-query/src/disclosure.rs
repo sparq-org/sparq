@@ -181,7 +181,7 @@ impl Plan {
                         plan: self,
                         terms: Some(terms),
                     }
-                    .boolean::<true>(predicate, 0, &vars, &row)?,
+                    .boolean(predicate, 0, &vars, &row)?,
                 ),
                 _ => unreachable!("projection binding"),
             };
@@ -301,7 +301,7 @@ pub(crate) fn fold_closed(p: &mut Predicate, plan: &mut Plan) {
                 plan,
                 terms: None,
             };
-            if let Ok((value, false)) = values.value::<false>(p, 0, &[], &[]) {
+            if let Ok((value, false)) = values.value(p, 0, &[], &[]) {
                 *p = Predicate::Expression(folded_boolean(plan, value));
             }
         }

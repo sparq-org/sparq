@@ -692,6 +692,13 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-branches-") => "private_branches",
             name if name.starts_with("signed-signedlist-") => "private_signedlist",
             name if name.starts_with("signed-exacteq-") => "private_exacteq",
+            name if name.starts_with("signed-unequal-") => "private_unequal",
+            name if name.starts_with("signed-nested-") => "private_nested",
+            name if name.starts_with("signed-public-") => "private_public",
+            name if name.starts_with("signed-sign-") => "private_sign",
+            name if name.starts_with("signed-right-") => "private_right",
+            name if name.starts_with("signed-schema-") => "private_schema",
+            name if name.starts_with("signed-tagged-") => "private_tagged",
             "signed-lexical" => "private_text",
             "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
             "signed-date" | "signed-date-cast" => "private_calendar",
@@ -1167,6 +1174,76 @@ fn expression_corpus_private_exacteq() {
         return;
     };
     execute_expression_family("private_exacteq");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_unequal() {
+    let Some(gate) = support::gate("expression_corpus_private_unequal", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_unequal");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_nested() {
+    let Some(gate) = support::gate("expression_corpus_private_nested", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_nested");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_public() {
+    let Some(gate) = support::gate("expression_corpus_private_public", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_public");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_sign() {
+    let Some(gate) = support::gate("expression_corpus_private_sign", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_sign");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_right() {
+    let Some(gate) = support::gate("expression_corpus_private_right", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_right");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_schema() {
+    let Some(gate) = support::gate("expression_corpus_private_schema", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_schema");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_tagged() {
+    let Some(gate) = support::gate("expression_corpus_private_tagged", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_tagged");
     support::complete(gate);
 }
 

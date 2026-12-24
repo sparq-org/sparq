@@ -8,7 +8,8 @@ use super::{
     Builder,
 };
 use crate::{
-    plan::{Compare, Expr, NodeId, Operator, Parameter, ParameterId, Slot, TermOp, Var},
+    openings::{Access, Families, Family},
+    plan::{Compare, Expr, Node, NodeId, Operator, Parameter, ParameterId, Slot, TermOp, Var},
     plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
@@ -298,10 +299,20 @@ pub(super) enum AggregateEvaluation {
 type Domain = Vec<Vec<Option<ParameterId>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Consumer {
+pub(super) enum Consumer {
     Term,
     Boolean,
     Arithmetic,
+}
+
+/// Whether a filter tree orders a pair of columns of which one is `is_text`.
+fn uses_text(e: &E, is_text: &impl Fn(&Variable) -> bool) -> bool {
+    match e {
+        E::Not(a) => uses_text(a, is_text),
+        E::And(a, b) | E::Or(a, b) => uses_text(a, is_text) || uses_text(b, is_text),
+        _ => matches!(comparison(e), Some((op, E::Variable(a), E::Variable(b)))
+            if op != Compare::Equal && (is_text(a) || is_text(b))),
+    }
 }
 
 impl Builder {
@@ -645,15 +656,70 @@ impl Builder {
         compact
     }
 
+    /// Whether `e` has a comparison that its operands' keys cannot decide on
+    /// rows of `input`, below an optional substitution. Uses only the query
+    /// and the plan built so far, and leaves the builder unchanged.
+    fn undecided(
+        &mut self,
+        e: &E,
+        usage: Consumer,
+        access: Access,
+        row: impl Fn(&Families, Var) -> Family,
+    ) -> bool {
+        let sizes = (
+            self.plan.parameters.len(),
+            self.plan.folded_terms.len(),
+            self.plan.variable_names.len(),
+            self.plan.scalar_program,
+        );
+        // An unsupported expression is reported where it is lowered.
+        let result = self.expression(e).is_ok_and(|expr| {
+            let families = Families::of(&self.plan);
+            let lookup = |v| row(&families, v);
+            if usage == Consumer::Term {
+                families.exposed_term(&expr, &lookup, access)
+            } else {
+                families.exposed_boolean(&expr, &lookup, access)
+            }
+        });
+        self.plan.parameters.truncate(sizes.0);
+        self.plan.folded_terms.truncate(sizes.1);
+        self.plan.variable_names.truncate(sizes.2);
+        self.plan.scalar_program = sizes.3;
+        result
+    }
+
+    /// The same test for the condition of an OPTIONAL, which sees a
+    /// compatible merge and no opening of either side.
+    pub(super) fn undecided_condition(
+        &mut self,
+        e: &E,
+        left: NodeId,
+        right: NodeId,
+        context: Option<NodeId>,
+    ) -> bool {
+        self.undecided(e, Consumer::Boolean, Access::Keys, |f, v| {
+            f.condition(left, right, context, v)
+        })
+    }
+
     fn captured_predicate(
         &mut self,
         mut input: NodeId,
         context: NodeId,
         expr: &E,
+        usage: Consumer,
     ) -> Result<Option<(NodeId, Expr)>, Error> {
-        let compound = compound_comparison(expr) && !numeric_predicate(expr);
-        if (!compound && !numeric_predicate(expr) && !parameter_comparison(expr))
-            || self.compact_overlay(input, context, expr)
+        // A Boolean tree is split first, so each leaf is judged on its own.
+        let undecided = !matches!(expr, E::And(..) | E::Or(..) | E::Not(..))
+            && self.undecided(expr, usage, Access::Keys, |f, v| {
+                f.overlay(input, Some(context), v)
+            });
+        let numeric = numeric_predicate(expr);
+        let compound =
+            !numeric && (compound_comparison(expr) || (undecided && !parameter_comparison(expr)));
+        if (!compound && !numeric && !parameter_comparison(expr))
+            || (!undecided && self.compact_overlay(input, context, expr))
         {
             return Ok(None);
         }
@@ -662,7 +728,11 @@ impl Builder {
         reads.sort();
         reads.dedup();
         if reads.is_empty() {
-            return Ok(None);
+            if !undecided {
+                return Ok(None);
+            }
+            let value = self.scalar_expression(expr, input, usage)?;
+            return Ok(Some((input, value)));
         }
         let mut aliases = std::collections::BTreeMap::new();
         for name in reads {
@@ -677,7 +747,8 @@ impl Builder {
                 let id = aliases[&self.variable(v.as_str())];
                 *v = Variable::new_unchecked(&self.plan.variable_names[id as usize]);
             });
-            let value = self.scalar(&local, &mut input, Consumer::Term)?;
+            let usage = if undecided { usage } else { Consumer::Term };
+            let value = self.scalar(&local, &mut input, usage)?;
             return Ok(Some((input, value)));
         }
         let tree = self.numeric_tree(expr, &|v| aliases[&v]);
@@ -705,8 +776,9 @@ impl Builder {
         input: NodeId,
         context: Option<NodeId>,
         e: &E,
+        usage: Consumer,
     ) -> Result<(NodeId, E), Error> {
-        self.prepare_columns(input, context, e, false)
+        self.prepare_columns(input, context, e, false, usage)
     }
 
     pub(super) fn prepare_columns(
@@ -715,6 +787,7 @@ impl Builder {
         context: Option<NodeId>,
         e: &E,
         merged: bool,
+        usage: Consumer,
     ) -> Result<(NodeId, E), Error> {
         let mut prepared;
         let e = if (comparison(e).is_some() || matches!(e, E::In(..)))
@@ -728,11 +801,14 @@ impl Builder {
             e
         };
         let numeric = match context {
-            Some(outer) => self.captured_predicate(input, outer, e)?,
+            Some(outer) => self.captured_predicate(input, outer, e, usage)?,
             None if merged && parameter_comparison(e) => {
                 self.value_predicate(e, input).map(|v| (input, v))
             }
-            None => self.filter_leaf(&mut input, e)?.map(|expr| (input, expr)),
+            None => match self.filter_leaf(&mut input, e)? {
+                Some(expr) => Some((input, expr)),
+                None => self.opened_leaf(&mut input, e, usage)?.map(|v| (input, v)),
+            },
         };
         if let Some((table, expr)) = numeric {
             // User variables cannot contain '#'. The name is used solely
@@ -758,7 +834,8 @@ impl Builder {
             return Ok((input, E::Variable(Variable::new_unchecked(name))));
         }
         let mut child = |arg: &E| -> Result<Box<E>, Error> {
-            let (table, expr) = self.prepare_columns(input, context, arg, merged)?;
+            let (table, expr) =
+                self.prepare_columns(input, context, arg, merged, Consumer::Boolean)?;
             input = table;
             Ok(Box::new(expr))
         };
@@ -1012,8 +1089,83 @@ impl Builder {
                     Expr::Or(a, b)
                 })
             }
-            _ => self.scalar_expression(e, *input, usage),
+            _ => {
+                let table = *input;
+                if !matches!(e, E::In(..))
+                    && comparison(e).is_none()
+                    && self.open_operand(table, e)
+                    && self.undecided(e, Consumer::Term, Access::Keys, |f, v| {
+                        f.overlay(table, None, v)
+                    })
+                {
+                    let lifted = self.lift(e, input)?;
+                    return self.scalar_expression(&lifted, *input, usage);
+                }
+                self.scalar_expression(e, *input, usage)
+            }
         }
+    }
+
+    /// A leaf that a filter cannot decide from the spelling of its plain
+    /// operands. Compute it as a column of the same rows instead.
+    fn opened_leaf(
+        &mut self,
+        table: &mut NodeId,
+        e: &E,
+        usage: Consumer,
+    ) -> Result<Option<Expr>, Error> {
+        let input = *table;
+        if matches!(e, E::And(..) | E::Or(..) | E::Not(..))
+            || closed::has_exists(e)
+            || !self.open_operand(input, e)
+            || !self.undecided(e, usage, Access::Columns, |f, v| f.overlay(input, None, v))
+        {
+            return Ok(None);
+        }
+        // The filter opens both operands of a comparison of concatenations.
+        let (concatenated, _) = self.text_columns(input)?;
+        if uses_text(e, &|v| self.names(&concatenated, v)) {
+            return Ok(None);
+        }
+        self.scalar(e, table, usage).map(Some)
+    }
+
+    // Replace every comparison and conditional below a term function by a
+    // column that already holds its checked result. A failed evaluation
+    // leaves the column unbound, which the function reports as an error.
+    fn lift(&mut self, e: &E, input: &mut NodeId) -> Result<E, Error> {
+        let mut child = |arg: &E| -> Result<Box<E>, Error> { self.lift(arg, input).map(Box::new) };
+        Ok(match e {
+            E::SameTerm(a, b) => E::SameTerm(child(a)?, child(b)?),
+            E::Add(a, b) => E::Add(child(a)?, child(b)?),
+            E::Subtract(a, b) => E::Subtract(child(a)?, child(b)?),
+            E::Multiply(a, b) => E::Multiply(child(a)?, child(b)?),
+            E::Divide(a, b) => E::Divide(child(a)?, child(b)?),
+            E::UnaryPlus(a) => E::UnaryPlus(child(a)?),
+            E::UnaryMinus(a) => E::UnaryMinus(child(a)?),
+            E::FunctionCall(f, args) => E::FunctionCall(
+                f.clone(),
+                args.iter()
+                    .map(|a| child(a).map(|a| *a))
+                    .collect::<Result<_, _>>()?,
+            ),
+            E::Variable(_) | E::Literal(_) | E::NamedNode(_) | E::Bound(_) | E::Exists(_) => {
+                e.clone()
+            }
+            _ => {
+                let value = self.scalar(e, input, Consumer::Term)?;
+                let value = match value {
+                    Expr::Term(Slot::Variable(v)) if self.schema(*input).contains(&v) => value,
+                    _ => self.materialize(input, value)?,
+                };
+                let Expr::Term(Slot::Variable(v)) = value else {
+                    unreachable!("materialized operand")
+                };
+                E::Variable(Variable::new_unchecked(
+                    &self.plan.variable_names[v as usize],
+                ))
+            }
+        })
     }
 
     pub(super) fn filter_expression(&mut self, e: &E, input: NodeId) -> Result<Expr, Error> {
@@ -1093,41 +1245,38 @@ impl Builder {
 
     // Bind lexical leaves before assembling a Boolean tree. No hidden
     // projection may affect the visible columns or an EXISTS capture.
+    /// Columns that hold only concatenated strings, and those that hold them
+    /// among other values.
+    fn text_columns(&self, table: NodeId) -> Result<(Vec<Var>, Vec<Var>), Error> {
+        let concat = |n: &Node| matches!(n.operator, Operator::Concat { .. });
+        if !self.plan.nodes.iter().any(concat) {
+            return Ok(Default::default());
+        }
+        let shape = self.plan.read_capacities()?.swap_remove(table as usize);
+        Ok((shape.concatenated, shape.mixed_concat))
+    }
+
+    fn names(&self, columns: &[Var], v: &Variable) -> bool {
+        columns
+            .iter()
+            .any(|&id| self.plan.variable_names[id as usize] == v.as_str())
+    }
+
     fn filter_leaf(&mut self, table: &mut NodeId, e: &E) -> Result<Option<Expr>, Error> {
         // Preserve an entire logical subtree containing a comparison
         // of concatenated strings for the filter's shared read-site map.
         // Otherwise NOT can materialize an independent numeric predicate
         // before the recursive descent reaches its string operands.
-        if (numeric_predicate(e) || ordered_variable(e).is_some())
-            && self
-                .plan
-                .nodes
-                .iter()
-                .any(|n| matches!(n.operator, Operator::Concat { .. }))
-        {
-            fn uses_text(e: &E, is_text: &impl Fn(&Variable) -> bool) -> bool {
-                match e {
-                    E::Not(a) => uses_text(a, is_text),
-                    E::And(a, b) | E::Or(a, b) => uses_text(a, is_text) || uses_text(b, is_text),
-                    _ => matches!(comparison(e), Some((op, E::Variable(a), E::Variable(b)))
-                        if op != Compare::Equal && (is_text(a) || is_text(b))),
-                }
-            }
-            let reads = self.plan.read_capacities()?;
-            let shape = &reads[*table as usize];
-            let contains = |columns: &[Var], v: &Variable| {
-                columns
-                    .iter()
-                    .any(|&id| self.plan.variable_names[id as usize] == v.as_str())
-            };
+        if numeric_predicate(e) || ordered_variable(e).is_some() {
+            let (concatenated, mixed) = self.text_columns(*table)?;
             // A second producer can bind a number, a date or another
             // literal in the same column as a concatenation. Compare the
             // checked RDF operands per row, including the entire spelling.
             // Variable pairs already take this path via private_predicate.
-            if ordered_variable(e).is_some_and(|v| contains(&shape.mixed_concat, v)) {
+            if ordered_variable(e).is_some_and(|v| self.names(&mixed, v)) {
                 return Ok(self.value_predicate(e, *table));
             }
-            if uses_text(e, &|v| contains(&shape.concatenated, v)) {
+            if uses_text(e, &|v| self.names(&concatenated, v)) {
                 return Ok(None);
             }
         }
@@ -1157,12 +1306,16 @@ impl Builder {
     ) -> Result<Option<NodeId>, Error> {
         let schema = self.schema(input);
         let mut table = input;
-        let predicate = if let Some(value) = self.filter_leaf(&mut table, e)? {
+        let leaf = match self.filter_leaf(&mut table, e)? {
+            Some(value) => Some(value),
+            None => self.opened_leaf(&mut table, e, Consumer::Boolean)?,
+        };
+        let predicate = if let Some(value) = leaf {
             self.materialize(&mut table, value)?
         } else if matches!(e, E::And(..) | E::Or(..) | E::Not(..))
             && !super::closed_arith::has_arithmetic(e)
         {
-            let (next, prepared) = self.predicate_columns(table, None, e)?;
+            let (next, prepared) = self.predicate_columns(table, None, e, Consumer::Boolean)?;
             if self.schema(next) == schema {
                 return Ok(None);
             }
@@ -1202,7 +1355,17 @@ impl Builder {
             Consumer::Arithmetic => self.closed_arithmetic(e).map(Predicate::Arithmetic),
             _ => self.expression(e).map(Predicate::Expression),
         };
-        if !pure(e) || (usage == Consumer::Term && direct.is_ok()) {
+        // The engine decides a public comparison that needs more than keys.
+        let access = match usage {
+            Consumer::Term => Some(Access::Keys),
+            Consumer::Boolean => Some(Access::Columns),
+            // Every candidate is compared with the engine below.
+            Consumer::Arithmetic => None,
+        };
+        let undecided = access.is_some_and(|access| {
+            self.undecided(e, usage, access, |f, v| f.overlay(input, None, v))
+        });
+        if !pure(e) || (usage == Consumer::Term && direct.is_ok() && !undecided) {
             return direct;
         }
         let mut reads = Vec::new();
@@ -1217,7 +1380,9 @@ impl Builder {
         // can express the result. Check all public candidates before choosing
         // the small direct evaluator, including values removed by a private join.
         match &direct {
-            Ok(predicate) if self.predicate_fits(predicate, e, &reads, &vars, &cases)? => {
+            Ok(predicate)
+                if !undecided && self.predicate_fits(predicate, e, &reads, &vars, &cases)? =>
+            {
                 return direct
             }
             Ok(_) | Err(Error::Unsupported(_)) => (),
@@ -1261,7 +1426,7 @@ impl Builder {
                 plan: &self.plan,
                 terms: None,
             };
-            match values.value::<false>(predicate, 0, vars, &row) {
+            match values.value(predicate, 0, vars, &row) {
                 Ok((value, error)) => {
                     // Even when a key fits, overflow can change the XSD
                     // tier. Keep the parameterized path only if the engine

@@ -1,6 +1,6 @@
 //! Closed-world lowering; correlated scans implement substitution before evaluation.
 
-use super::Builder;
+use super::{scalar::Consumer, Builder};
 use crate::{
     plan::*,
     plan_closed::{ClosedOperator as C, Predicate},
@@ -332,7 +332,7 @@ impl Builder {
             }
         }
         let output = self.schema(input);
-        let (input, expr) = self.predicate_columns(input, context, expr)?;
+        let (input, expr) = self.predicate_columns(input, context, expr, Consumer::Boolean)?;
         let schema = self.schema(input);
         let hidden = schema != output;
         let filter = if hidden && matches!(expr, Expression::Variable(_)) {
@@ -374,6 +374,16 @@ impl Builder {
         )
     }
 
+    fn right_only(&self, e: &Expression, left: NodeId, context: Option<NodeId>) -> bool {
+        let mut reads = Vec::new();
+        expression_variables(e, &mut reads)
+            && [Some(left), context].into_iter().flatten().all(|id| {
+                self.schema(id)
+                    .iter()
+                    .all(|&v| !reads.contains(&self.plan.variable_names[v as usize]))
+            })
+    }
+
     fn union_branch(&mut self, previous: Option<NodeId>, right: NodeId) -> Result<NodeId, Error> {
         let Some(left) = previous else {
             return Ok(right);
@@ -397,14 +407,16 @@ impl Builder {
         // so evaluate shared reads on the actual compatible merge below.
         let mut reads = Vec::new();
         if expression_variables(expr, &mut reads)
-            && super::scalar::needs_merge(expr)
+            && (super::scalar::needs_merge(expr)
+                || self.undecided_condition(expr, left, right, context))
             && reads.iter().all(|name| {
                 self.schema(right)
                     .iter()
                     .all(|&v| self.plan.variable_names[v as usize] != *name)
             })
         {
-            let (prepared, condition) = self.prepare_columns(left, context, expr, true)?;
+            let (prepared, condition) =
+                self.prepare_columns(left, context, expr, true, Consumer::Boolean)?;
             if matches!(condition, Expression::Variable(_)) {
                 let flag = self.expression(&condition)?;
                 let joined = self.left_join(prepared, right, Some(flag), context)?;
@@ -538,10 +550,19 @@ impl Builder {
                         let passing = self.closed_filter(b, e, context, graph)?;
                         return self.left_join(a, passing, None, context);
                     }
-                    if has_exists(e)
+                    let merge = has_exists(e)
                         || super::scalar::needs_merge(e)
                         || super::closed_arith::has_arithmetic(e)
-                    {
+                        || self.undecided_condition(e, a, b, context);
+                    // Only the right side can bind these variables. Test
+                    // each right row once instead of once per left row.
+                    if merge && !has_exists(e) && self.right_only(e, a, context) {
+                        self.bound_public_rows(a)?;
+                        self.bound_public_rows(b)?;
+                        let passing = self.closed_filter(b, e, context, graph)?;
+                        return self.left_join(a, passing, None, context);
+                    }
+                    if merge {
                         return self.optional_filter(a, b, e, context, graph);
                     }
                 }
@@ -598,7 +619,7 @@ impl Builder {
                 let (input, prepared) = if matches!(expression, Expression::Variable(_)) {
                     (input, expression.clone())
                 } else {
-                    self.predicate_columns(input, context, expression)?
+                    self.predicate_columns(input, context, expression, Consumer::Term)?
                 };
                 let mut predicate = match &prepared {
                     // An alias copies the term, including numeric values for

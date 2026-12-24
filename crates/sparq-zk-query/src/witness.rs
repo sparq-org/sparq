@@ -925,8 +925,8 @@ fn render_slots(
 
 // The signed object, its padding and any later value read share the request's
 // public dimensions. Proof metadata has its own fixed ABI.
-// Equality with a public cell establishes the key. Neither a class 0x7f
-// key nor a dateTimeStamp carries an order, so retain its lexical bytes.
+// Equality with a public cell establishes the key. A literal without a
+// compact key still needs its lexical bytes to be compared.
 pub(crate) fn needs_opening(
     cell: Cell,
     parameters: &[Cell],
@@ -935,9 +935,7 @@ pub(crate) fn needs_opening(
 ) -> bool {
     cell.bound
         && cell.kind == 3
-        && (cell.key_class == 0x7f
-            || cell.dt == *crate::interp::STAMP_DATATYPE
-            || !parameters.contains(&cell))
+        && (matches!(cell.key_class, 0 | 0x7f) || !parameters.contains(&cell))
         && !(identity_strings && cell.dt == string_datatype)
 }
 

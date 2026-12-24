@@ -582,10 +582,14 @@ fn released_comparisons_use_lexical_fallback_for_opaque_terms() {
     let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
     let answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
     assert_eq!(answer.encode_for_plan(&plan).unwrap(), trace.result);
-    let query = "SELECT ?k (?k > 'a'@en AS ?later) WHERE { VALUES ?k { 'b'@en } }";
-    let plan = lower(query, B).unwrap();
-    assert!(matches!(evaluate(&plan, &[], &SuiteEncoder),
-        Err(Error::Unsupported(reason)) if reason.contains("language-tagged")));
+    for later in ["'a'@en", "'c'@en", "'a'@fr", "'a'"] {
+        let query =
+            format!("SELECT ?k (?k > {later} AS ?later) WHERE {{ VALUES ?k {{ 'b'@en }} }}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        let answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
+        fixture::assert_engine_sequence(&query, "", &answer);
+    }
 }
 
 #[test]

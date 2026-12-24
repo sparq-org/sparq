@@ -399,8 +399,15 @@ fn expression_compare_case(a: TermCell, b: TermCell, comparison: u8) {
     let _result=crate::ops_core_expr::evaluate(Table {rows:[[a]],len:1},[b],
         [expr_step(0,0,0,0,0),expr_step(1,0,0,0,0),expr_step(2,0,1,0,comparison)]);
 }
-#[test(should_fail_with = "literal comparison range")]
-fn expression_comparison_refuses_unrepresentable_keys() { expression_compare_case(expression_cell(0x7f,0,1),expression_cell(1,2,2),0); }
+// The generator opens every comparison that needs such a value. Any other
+// pairing is an ordinary type error on the row, not a failed witness.
+#[test]
+fn expression_comparison_reports_unrepresentable_keys_as_errors() {
+    for op in 0..5 {
+        let result = compare_result(expression_cell(0x7f,0,1), expression_cell(1,2,2), op as u8);
+        assert(!result.value & result.is_error);
+    }
+}
 fn checked_float(bits: u64, single: bool) -> TermCell {
     let nan = (bits & 0x7fffffffffffffff) > 0x7ff0000000000000;
     let (class, key) = crate::term_key::float_key(true, nan, bits);
@@ -484,9 +491,10 @@ fn expression_string_prefix_class_has_exact_identity_equality() {
     let result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(7,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
     assert(result[0].value & !result[0].is_error);
 }
-#[test(should_fail_with = "literal value range")]
-fn expression_ebv_refuses_unrepresentable_values() {
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(0x7f,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+#[test]
+fn expression_ebv_reports_unrepresentable_nonnumeric_values_as_errors() {
+    let result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(0x7f,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)])[0];
+    assert(!result.value & result.is_error);
 }
 #[test]
 fn expression_ebv_checks_signed_zero_and_nan() {

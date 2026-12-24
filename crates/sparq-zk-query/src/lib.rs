@@ -25,6 +25,7 @@ pub mod issuer_policy;
 mod lexical;
 pub mod lower;
 mod numeric;
+mod openings;
 mod pattern;
 pub mod plan;
 pub mod plan_closed;

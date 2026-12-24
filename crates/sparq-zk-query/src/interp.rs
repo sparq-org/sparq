@@ -167,7 +167,7 @@ impl Cell {
         u64::from_be_bytes(self.key[2..10].try_into().unwrap())
     }
 
-    fn ieee(self) -> bool {
+    pub(crate) fn ieee(self) -> bool {
         FLOAT_BOOLEAN_DATATYPES[..2].contains(&self.dt)
     }
 
@@ -194,8 +194,22 @@ impl Cell {
         }
     }
 
-    fn temporal(self) -> bool {
-        matches!(self.key_class, 3 | 4 | 8)
+    /// A `date` or `dateTime`, valid or not. A `dateTimeStamp` has no key
+    /// that would separate the two.
+    fn calendar(self) -> bool {
+        self.dt == *DATE_DATATYPE || self.dt == *DATE_TIME_DATATYPE
+    }
+
+    fn number(self) -> bool {
+        self.ieee() || self.dt == *DECIMAL_DATATYPE || INTEGER_DATATYPES.contains(&self.dt)
+    }
+
+    /// Belongs to a datatype for which the suite defines a key.
+    pub(crate) fn typed(self) -> bool {
+        self.number()
+            || self.calendar()
+            || self.dt == FLOAT_BOOLEAN_DATATYPES[2]
+            || self.dt == *STRING_DATATYPE
     }
 
     pub fn same_term(self, other: Self) -> bool {
@@ -391,6 +405,7 @@ pub fn evaluate_dataset(
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
     plan.check_credential_counts(&input_dataset.counts)?;
+    plan.check_openings()?;
     let reads = plan.read_capacities()?;
     let params = parameter_cells(&plan.parameters, encoder)?;
     let mut lexical = crate::lexical::Terms::new(plan, &input_dataset.vocabulary, encoder)?;
@@ -468,7 +483,7 @@ pub fn evaluate_dataset(
             Operator::Filter(a, e) => {
                 let mut rows = vec![];
                 for row in input(*a) {
-                    let (value, error) = eval_opened::<false>(
+                    let (value, error) = eval_opened(
                         e,
                         schema(*a),
                         row,
@@ -699,7 +714,7 @@ pub(crate) fn parameter_cells(
 
 pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(bool, bool), Error> {
     let cells = parameter_cells(parameters, &crate::credential::SuiteEncoder)?;
-    eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
+    eval(expr, &[], &[], &cells, parameters)?.ebv()
 }
 
 fn scan_rows(
@@ -851,7 +866,8 @@ impl Value<'_> {
                 7 => (true, false),
                 2 => (c.scalar_word() != 1 << 63, false),
                 0x7f if c.ieee() => (false, false),
-                0x7f => return Err(Error::Capacity("literal value range".into())),
+                // An exact value without a compact key is never zero.
+                0x7f if c.number() => (true, false),
                 _ => (false, true),
             },
         })
@@ -867,13 +883,12 @@ fn datatype_id(iri: &[u8]) -> Word {
 static STRING_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("string"));
 pub(crate) static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
     LazyLock::new(|| datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"));
-fn plain_string(c: Cell) -> bool {
-    c.lang == [0; 32] || c.dt == *STRING_DATATYPE
-}
 fn xsd_datatype(name: &str) -> Word {
     datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
 }
 pub(crate) static DECIMAL_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("decimal"));
+pub(crate) static DATE_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("date"));
+static DATE_TIME_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("dateTime"));
 pub(crate) static STAMP_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("dateTimeStamp"));
 pub(crate) static INTEGER_DATATYPES: LazyLock<[Word; 13]> = LazyLock::new(|| {
     [
@@ -899,13 +914,16 @@ fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
 
-fn compare<const RELEASED: bool>(
+// A member of a list uses exactly the same value relation as a binary
+// comparison. Lowering supplies the spelling of every term whose key cannot
+// decide the result, so a missing dictionary is a fault in the plan.
+fn compare(
     op: Compare,
     a: Value<'_>,
     b: Value<'_>,
     terms: Option<&crate::lexical::Terms>,
 ) -> Result<Value<'static>, Error> {
-    let (mut a, mut b) = match (a, b) {
+    let (a, b) = match (a, b) {
         (Value::Term(a), Value::Term(b)) => (*a, *b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
             return Ok(Value::Boolean(
@@ -924,108 +942,85 @@ fn compare<const RELEASED: bool>(
     if !a.bound || !b.bound {
         return Ok(Value::Boolean(false, true));
     }
-    if op == Compare::Equal
-        && (a.kind != 3 || b.kind != 3 || (a.dt == *STRING_DATATYPE && b.dt == *STRING_DATATYPE))
-    {
-        return Ok(Value::Boolean(a.same_term(b), false));
+    if a.kind != 3 || b.kind != 3 {
+        let equal = op == Compare::Equal;
+        return Ok(Value::Boolean(equal && a.same_term(b), !equal));
     }
-    // An IN member uses exactly the same value relation as a binary
-    // comparison. A public-domain trial has no dictionary and must use
-    // specialization if this pair needs more than the checked keys.
-    if [a, b]
-        .iter()
-        .any(|c| (c.key_class == 0x7f && !c.ieee()) || c.dt == *STAMP_DATATYPE)
-    {
-        if op == Compare::Equal && a.dt == *STAMP_DATATYPE && a.same_term(b) {
-            return Ok(Value::Boolean(true, false));
-        }
-        let terms = terms.ok_or_else(|| Error::Unsupported("lexical comparison".into()))?;
+    let nan = |c: Cell| c.key_class == 0x7f && c.ieee();
+    if op == Compare::Equal && a.same_term(b) {
+        return Ok(Value::Boolean(!nan(a), false));
+    }
+    // Plain strings are equal exactly when the terms are, whatever the key.
+    if op == Compare::Equal && a.dt == *STRING_DATATYPE && b.dt == *STRING_DATATYPE {
+        return Ok(Value::Boolean(false, false));
+    }
+    if crate::openings::cells_need_lexical(op, &a, &b) {
+        let Some(terms) = terms else {
+            // Without openings, the plan admits a keyless pair of one
+            // datatype only outside the schema namespace. Such a pair has no
+            // comparison, whatever its spelling.
+            let foreign = |c: Cell| c.key_class == 0 && !c.typed();
+            return if foreign(a) && a.dt != *LANGUAGE_STRING_DATATYPE && a.dt != *STAMP_DATATYPE {
+                Ok(Value::Boolean(false, true))
+            } else {
+                Err(Error::Unsupported("lexical comparison".into()))
+            };
+        };
         let result =
             crate::numeric::direct(op, terms.required_source(a)?, terms.required_source(b)?);
         return Ok(Value::Boolean(result.unwrap_or(false), result.is_none()));
     }
-    if op == Compare::Equal {
-        for c in [&mut a, &mut b] {
-            if c.kind == 3 && (c.dt == *STRING_DATATYPE || c.dt == *LANGUAGE_STRING_DATATYPE) {
-                c.key_class = 6;
-                c.key = [0; 32];
-                c.key[1] = 6;
-            }
-        }
-    }
-    let nan = |c: Cell| c.key_class == 0x7f && c.ieee();
-    if nan(a) || nan(b) {
-        let other = if nan(a) { b } else { a };
-        let valid = nan(other)
-            || matches!(other.key_class, 1 | 2)
-            || (op == Compare::Equal && other.identity_only());
-        return Ok(Value::Boolean(false, !valid));
-    }
-    if matches!((a.key_class, b.key_class), (1, 2) | (2, 1)) {
-        let single = (if a.key_class == 2 { a } else { b }).dt == FLOAT_BOOLEAN_DATATYPES[1];
-        let order = a.promoted(single)?.partial_cmp(&b.promoted(single)?);
-        return Ok(Value::Boolean(
-            order.is_some_and(|o| crate::numeric::relation(op, o)),
-            false,
-        ));
-    }
-    if a.kind == 3 && b.kind == 3 {
-        if op != Compare::Equal
-            && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
-                || (RELEASED
-                    && a.dt == *LANGUAGE_STRING_DATATYPE
-                    && a.dt == b.dt
-                    && a.lang == b.lang))
-        {
-            return Err(Error::Unsupported("language-tagged string ordering".into()));
-        }
-        if matches!((a.key_class, b.key_class), (3, 4) | (4, 3)) {
-            let (x, y) = (a.scalar_word(), b.scalar_word());
-            let ambiguous = x.abs_diff(y) <= 14 * 60 * 60 * 1000;
-            return Ok(Value::Boolean(
-                !ambiguous && crate::numeric::relation(op, x.cmp(&y)),
-                ambiguous,
-            ));
-        }
-        if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
-            return Ok(identity_equality(a, b));
-        }
-        if string_cell(a) && string_cell(b) {
-            if a.key_class == 7 && b.key_class == 7 {
-                return Err(Error::Unsupported("string comparison capacity".into()));
-            }
-            // On equal payloads a prefix necessarily continues beyond
-            // the short string, including when the next byte is NUL.
-            let order = a.key[2..]
-                .cmp(&b.key[2..])
-                .then(a.key_class.cmp(&b.key_class));
-            return Ok(Value::Boolean(crate::numeric::relation(op, order), false));
-        }
-    }
-    if a.kind == 3 && b.kind == 3 && a.key_class == b.key_class && matches!(a.key_class, 1..=6 | 8)
-    {
-        return Ok(Value::Boolean(
-            crate::numeric::relation(op, a.key.cmp(&b.key)),
-            false,
-        ));
-    }
-    if op == Compare::Equal {
-        return Ok(identity_equality(a, b));
-    }
-    Ok(Value::Boolean(false, true))
+    Ok(compare_keys(op, a, b)?.map_or(Value::Boolean(false, true), |v| Value::Boolean(v, false)))
 }
 
-// A failed value comparison must stay an error under negation and IN.
-// The equality view normalizes both short and long string classes.
-fn identity_equality(a: Cell, b: Cell) -> Value<'static> {
-    let same = a.same_term(b);
-    let unknown = a.key_class == 0 || b.key_class == 0;
-    let incompatible = a.key_class != b.key_class
-        && !(a.temporal() && b.temporal())
-        && !a.identity_only()
-        && !b.identity_only();
-    let literals = a.kind == 3 && b.kind == 3;
-    Value::Boolean(same, !same && literals && (unknown || incompatible))
+// Distinct literals whose families are decided by the checked cells. `None`
+// is a type error. Unequal families are false only where the value spaces are
+// known to be disjoint: language-tagged strings, and dates against instants.
+fn compare_keys(op: Compare, a: Cell, b: Cell) -> Result<Option<bool>, Error> {
+    let equal = op == Compare::Equal;
+    if string_cell(a) && string_cell(b) {
+        // On equal payloads a prefix necessarily continues beyond the
+        // short string, including when the next byte is NUL.
+        let order = a.key[2..]
+            .cmp(&b.key[2..])
+            .then(a.key_class.cmp(&b.key_class));
+        return Ok(Some(!equal && crate::numeric::relation(op, order)));
+    }
+    let tagged = |c: Cell| c.dt == *LANGUAGE_STRING_DATATYPE;
+    if tagged(a) || tagged(b) {
+        let ill_typed = |c: Cell| c.key_class == 0 && c.calendar();
+        return Ok((equal && !ill_typed(a) && !ill_typed(b)).then_some(false));
+    }
+    if a.calendar() && b.calendar() {
+        if a.key_class == 0 || b.key_class == 0 {
+            return Ok(None);
+        }
+        if (a.dt == *DATE_DATATYPE) != (b.dt == *DATE_DATATYPE) {
+            return Ok(equal.then_some(false));
+        }
+        if a.key_class != b.key_class {
+            let (x, y) = (a.scalar_word(), b.scalar_word());
+            let ambiguous = x.abs_diff(y) <= 14 * 60 * 60 * 1000;
+            return Ok((!ambiguous).then(|| crate::numeric::relation(op, x.cmp(&y))));
+        }
+        return Ok(Some(crate::numeric::relation(op, a.key.cmp(&b.key))));
+    }
+    let numeric = |c: Cell| c.key_class != 0 && c.number();
+    if numeric(a) && numeric(b) {
+        if a.key_class == 0x7f || b.key_class == 0x7f {
+            // A NaN is unordered. A distinct exact value without a compact
+            // key differs from every compact one.
+            return Ok(Some(false));
+        }
+        if a.key_class != b.key_class {
+            let single = (if a.key_class == 2 { a } else { b }).dt == FLOAT_BOOLEAN_DATATYPES[1];
+            let order = a.promoted(single)?.partial_cmp(&b.promoted(single)?);
+            return Ok(Some(order.is_some_and(|o| crate::numeric::relation(op, o))));
+        }
+        return Ok(Some(crate::numeric::relation(op, a.key.cmp(&b.key))));
+    }
+    Ok((a.key_class == 5 && b.key_class == 5)
+        .then(|| crate::numeric::relation(op, a.key.cmp(&b.key))))
 }
 
 impl crate::plan_reads::TextFilter {
@@ -1053,7 +1048,7 @@ impl crate::plan_reads::TextFilter {
                         plan,
                         terms: Some(computed),
                     }
-                    .value::<false>(p, index, schema, row)?,
+                    .value(p, index, schema, row)?,
                     S::Not(a) => (!values[a].0, values[a].1),
                     S::And(a, b) | S::Or(a, b) => {
                         logical(values[a], values[b], matches!(step, S::And(..)))
@@ -1091,17 +1086,17 @@ fn logical((a, ae): (bool, bool), (b, be): (bool, bool), and: bool) -> (bool, bo
     }
 }
 
-fn eval<'a, const RELEASED: bool>(
+fn eval<'a>(
     e: &Expr,
     schema: &[Var],
     row: &'a [Cell],
     params: &'a [Option<Cell>],
     public: &[Parameter],
 ) -> Result<Value<'a>, Error> {
-    eval_opened::<RELEASED>(e, schema, row, params, public, None)
+    eval_opened(e, schema, row, params, public, None)
 }
 
-fn eval_opened<'a, const RELEASED: bool>(
+fn eval_opened<'a>(
     e: &Expr,
     schema: &[Var],
     row: &'a [Cell],
@@ -1109,8 +1104,8 @@ fn eval_opened<'a, const RELEASED: bool>(
     public: &[Parameter],
     terms: Option<&crate::lexical::Terms>,
 ) -> Result<Value<'a>, Error> {
-    let operand = |e| eval_opened::<RELEASED>(e, schema, row, params, public, terms);
-    let compare = |op, a, b| compare::<RELEASED>(op, a, b, terms);
+    let operand = |e| eval_opened(e, schema, row, params, public, terms);
+    let compare = |op, a, b| compare(op, a, b, terms);
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
             Slot::Variable(v) => lookup_ref(schema, row, *v),

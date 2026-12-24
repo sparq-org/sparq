@@ -86,11 +86,6 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
         & numeric_or_boolean(cell.dt);
     if cell.bound & (cell.kind == 3) {
         let nan = crate::ops_key_number::nan(cell);
-        if effective_boolean {
-            assert((cell.key_class != 0x7f) | nan, "literal value range");
-        } else {
-            assert((cell.key_class != 0x7f) | nan, "literal comparison range");
-        }
         let prefix: Field = cell.key_class as Field * 0x1000000000000000000000000000000000000000000000000000000000000;
         if invalid_ebv & effective_boolean {
             value.tag = if cell.dt == DT_BOOLEAN { BOOLEAN } else { NUMERIC };
@@ -101,6 +96,10 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
             value.tag = NUMERIC;
             let zero = prefix + crate::ops_closed_numeric::OFFSET;
             value.number.magnitude = (cell.key != zero) as Field * expr_core::SCALE;
+        } else if effective_boolean & keyless_exact(cell) {
+            // Zero always has a compact key.
+            value.tag = NUMERIC;
+            value.number.magnitude = expr_core::SCALE;
         } else if (cell.key_class == 2) | nan {
             value.tag = NUMERIC;
             if effective_boolean & !nan {
@@ -217,6 +216,25 @@ fn keyless_time(cell: TermCell) -> bool {
             | (cell.dt == crate::suite_constants::DT_DATETIME)))
 }
 
+fn calendar_type(cell: TermCell) -> bool {
+    (cell.dt == crate::suite_constants::DT_DATE)
+        | (cell.dt == crate::suite_constants::DT_DATETIME)
+        | (cell.dt == crate::suite_constants::DT_DATETIMESTAMP)
+}
+
+// No key places this value on the timeline, if it has a place at all.
+fn unplaced(cell: TermCell) -> bool {
+    calendar_type(cell) & ((cell.key_class == 0) | (cell.key_class == 0x7f))
+}
+
+// Distinct literals of one datatype without a key. Such a pair is unequal
+// for a schema datatype and a type error for every other datatype.
+fn untyped_pair(a: TermCell, b: TermCell) -> bool {
+    a.bound & b.bound & (a.kind == 3) & (b.kind == 3) & (a.key_class == 0)
+        & (b.key_class == 0) & (a.dt == b.dt) & (a.dt != DT_LANGSTRING)
+        & !numeric_or_boolean(a.dt) & !calendar_type(a) & !crate::table::same_term(a, b)
+}
+
 fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
     assert(op <= 4, "comparison instruction");
     assert(!membership | (op == 0), "membership comparison instruction");
@@ -262,14 +280,20 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
             let eq = (x == y) & (a.key_class == b.key_class);
             let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
             truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
+        } else if (op == 0) & ((a.dt == DT_LANGSTRING) | (b.dt == DT_LANGSTRING)) {
+            // A tagged string is unequal to every other literal, except that an
+            // ill-typed calendar value is an error. A keyless one that may be
+            // valid uses the opened path.
+            truth(crate::table::same_term(a, b), unplaced(a) | unplaced(b))
         } else if (op == 0) & (keyless_time(a) | keyless_time(b)) {
-            // Comparable temporal operands use the opened path. A Boolean,
+            // Another calendar operand uses the opened path. A Boolean,
             // numeric or plain string parameter is a type error.
-            truth(false, true)
+            let same = crate::table::same_term(a, b);
+            truth(same, !same)
         } else if (op == 0) & (keyless_exact(a) | keyless_exact(b)) {
             // Compatible noncompact pairs and IEEE promotion use openings.
             let other = if keyless_exact(a) { b } else { a };
-            truth(false, (other.key_class != 1) & (other.dt != DT_LANGSTRING))
+            truth(false, other.key_class != 1)
         } else if (op == 0) & same_string_type {
             expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
                 (Lane {value:term_contract(b),capacity:false},false))
@@ -434,6 +458,18 @@ pub fn evaluate_opened<
     flags(opened_rows(input, parameters, indices, steps, raw, reads, images))
 }
 
+// The read checker binds these bytes to the datatype of the row's cell.
+fn schema_datatype<let L: u32, let D: u32, let G: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> bool {
+    let prefix = "http://www.w3.org/2001/XMLSchema#".as_bytes();
+    let mut matches = true;
+    for i in 0..33 {
+        matches = matches & if i < D { raw.datatype[i] == prefix[i] } else { false };
+    }
+    matches
+}
+
 fn opened_rows<
     let R: u32, let V: u32, let P: u32, let I: u32, let E: u32,
     let K: u32, let L: u32, let D: u32, let G: u32,
@@ -446,8 +482,19 @@ fn opened_rows<
     std::static_assert(E > 0, "expression root");
     check_steps::<P,I,E>(steps,indices);
     let mut results = [error(); R];
+    let mut equalities = [false; K];
+    for s in 0..E {
+        let (family, column, _) = reads[s];
+        for k in 0..K {
+            equalities[k] = equalities[k] | ((column == k) & ((family == 1) | (family == 7)));
+        }
+    }
     for r in 0..R {
         if r < input.len {
+        let mut schema = [false; K];
+        for k in 0..K {
+            if equalities[k] { schema[k] = schema_datatype(raw[r][k]); }
+        }
         let mut values = [error(); E];
         for s in 0..E {
             let step = steps[s];
@@ -494,6 +541,7 @@ fn opened_rows<
                         let item = parameters[step.parameter + i];
                         let equal = if temporal { crate::ops_value::time_parameter(time, item, 0) }
                             else if decimal { crate::ops_value::decimal_parameter(images[r][column], item) }
+                            else if (opened != 0) & untyped_pair(needle.term, item) { truth(false, !schema[column]) }
                             else { compare(0, needle, term(item), true) };
                         result = expr_core::logical_or(result, equal);
                     }
@@ -538,6 +586,12 @@ fn opened_rows<
                             crate::ops_value::decimal_parameter(image, other)
                         };
                         values[s] = boolean(equal);
+                    } else if columns & untyped_pair(a.term, b.term) {
+                        assert(i < K);
+                        values[s] = boolean(truth(false, !schema[i]));
+                    } else if (family == 7) & (step.comparison == 0) & untyped_pair(a.term, b.term) {
+                        assert(column < K);
+                        values[s] = boolean(truth(false, !schema[column]));
                     } else if (family == 7) & keyless_exact(cell) & (step.comparison == 0) {
                         assert(column < K);
                         let other = if reverse { a.term } else { b.term };
@@ -708,4 +762,113 @@ fn opened_decimal_equality_lists_and_columns() {
     let (single, single_error) = crate::ops_value::decimal_parameter(images, parameters[1]);
     assert(single.value & !single_error);
     assert(!double.value & !double_error);
+}
+
+// A pair whose datatypes settle the result needs no spelling. Negation
+// keeps a type error, so an error cannot stand in for an unequal value.
+#[test]
+fn keyless_values_differ_from_tagged_strings_without_an_error() {
+    let mut tagged = unbound();
+    tagged.bound = true;
+    tagged.kind = 3;
+    tagged.enc = 1;
+    tagged.dt = DT_LANGSTRING;
+    tagged.lang = 7;
+    let mut other = tagged;
+    other.enc = 2;
+    let step = |op: u8, a: u32, b: u32| Step { op, a, b, parameter: 0, comparison: 0 };
+    let steps = [step(0, 0, 0), step(1, 0, 0), step(2, 0, 1), step(5, 2, 2)];
+    let reversed = [step(0, 0, 0), step(1, 0, 0), step(2, 1, 0), step(5, 2, 2)];
+    let check = |cell: TermCell, unequal: bool| {
+        let input = Table { len: 1, rows: [[cell]] };
+        for program in [steps, reversed] {
+            let result = evaluate(input, [tagged], program)[0];
+            assert_eq(result.value, unequal);
+            assert_eq(result.is_error, !unequal);
+        }
+    };
+    // Any schema or foreign datatype, ill-typed numbers and Booleans, a wide
+    // number, another tagged string and a resource.
+    other.dt = 99;
+    check(other, true);
+    for dt in [DT_INTEGER, DT_DECIMAL, DT_BOOLEAN, DT_DOUBLE] {
+        other.dt = dt;
+        check(other, true);
+    }
+    other.dt = DT_DECIMAL;
+    other.key_class = 0x7f;
+    check(other, true);
+    other.key_class = 0;
+    other.dt = DT_LANGSTRING;
+    check(other, true);
+    other.kind = 1;
+    other.dt = 0;
+    check(other, true);
+    other.kind = 3;
+    // An ill-typed date has no value to differ from the string.
+    other.dt = crate::suite_constants::DT_DATE;
+    check(other, false);
+    other.key_class = 8;
+    other.key = 8 * crate::ops_closed_numeric::PREFIX;
+    check(other, true);
+}
+
+#[test]
+fn schema_literals_without_a_key_are_unequal_only_with_their_datatype_opened() {
+    let mut time = unbound();
+    time.bound = true;
+    time.kind = 3;
+    time.enc = 1;
+    time.dt = 99;
+    let mut later = time;
+    later.enc = 2;
+    let mut raw = crate::ops_core_profile::empty::<8>();
+    let schema = "http://www.w3.org/2001/XMLSchema#time".as_bytes();
+    raw.datatype_len = schema.len();
+    for i in 0..schema.len() { raw.datatype[i] = schema[i]; }
+    let mut foreign = raw;
+    foreign.datatype[0] = 120;
+    let step = |op: u8, a: u32, b: u32, parameter: u32|
+        Step { op, a, b, parameter, comparison: 0 };
+    let none = (0, 0, false);
+    let pair = [step(0, 0, 0, 0), step(1, 0, 0, 0), step(2, 0, 1, 0)];
+    let list = [step(0, 0, 0, 0), step(8, 0, 0, 0)];
+    let columns = [step(0, 0, 0, 0), step(0, 0, 0, 1), step(2, 0, 1, 0)];
+    let one = Table { len: 1, rows: [[time]] };
+    let two = Table { len: 1, rows: [[time, later]] };
+    for known in [true, false] {
+        let raw = if known { raw } else { foreign };
+        let parameter = evaluate_opened(one, [later], [0], pair, [[raw]], [none, none, (7, 0, false)])[0];
+        let member = evaluate_opened(one, [later; 16], [1], list, [[raw]], [none, (1, 0, false)])[0];
+        let column = evaluate_opened(
+            two, [later], [0], columns, [[raw, raw]], [(1, 0, false), (1, 1, false), none],
+        )[0];
+        for result in [parameter, member, column] {
+            assert(!result.value);
+            assert_eq(result.is_error, !known);
+        }
+        let same = evaluate_opened(one, [time], [0], pair, [[raw]], [none, none, (7, 0, false)])[0];
+        assert(same.value & !same.is_error);
+        // Another datatype is a type error for every pair.
+        later.dt = 98;
+        let mixed = evaluate_opened(one, [later], [0], pair, [[raw]], [none, none, (7, 0, false)])[0];
+        assert(!mixed.value & mixed.is_error);
+        later.dt = 99;
+    }
+}
+
+#[test]
+fn wide_exact_numbers_are_true_and_calendar_values_have_no_boolean() {
+    let mut cell = unbound();
+    cell.bound = true;
+    cell.kind = 3;
+    cell.enc = 1;
+    cell.key_class = 0x7f;
+    cell.dt = DT_DECIMAL;
+    let load = [Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 }];
+    let wide = evaluate(Table { len: 1, rows: [[cell]] }, [unbound()], load)[0];
+    assert(wide.value & !wide.is_error);
+    cell.dt = crate::suite_constants::DT_DATETIME;
+    let time = evaluate(Table { len: 1, rows: [[cell]] }, [unbound()], load)[0];
+    assert(!time.value & time.is_error);
 }

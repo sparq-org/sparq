@@ -230,15 +230,9 @@ pub(super) fn evaluate(
                         .collect();
                     if compatible {
                         let (eval_vars, eval_row) = context_row(*context, vars, &merged);
-                        let (pass, error) = eval_opened::<false>(
-                            condition,
-                            &eval_vars,
-                            &eval_row,
-                            params,
-                            &plan.parameters,
-                            Some(lexical),
-                        )?
-                        .ebv()?;
+                        let (pass, error) =
+                            eval(condition, &eval_vars, &eval_row, params, &plan.parameters)?
+                                .ebv()?;
                         if pass && !error {
                             matched = true;
                             output.push(merged);
@@ -267,15 +261,7 @@ pub(super) fn evaluate(
                             |v| lookup(source, row, v),
                         )?
                     } else {
-                        eval_opened::<false>(
-                            expr,
-                            source,
-                            row,
-                            params,
-                            &plan.parameters,
-                            Some(lexical),
-                        )?
-                        .cell()?
+                        eval(expr, source, row, params, &plan.parameters)?.cell()?
                     };
                 }
                 output.push(result);
@@ -431,9 +417,10 @@ pub(super) fn evaluate(
                     params,
                     tables,
                     plan,
-                    terms: Some(lexical),
+                    // A substituted row has no opening of its own.
+                    terms: context.is_none().then_some(&*lexical),
                 }
-                .boolean::<false>(predicate, i, &eval_vars, &eval_row)?;
+                .boolean(predicate, i, &eval_vars, &eval_row)?;
                 output.push(
                     vars.iter()
                         .map(|v| {
@@ -460,9 +447,10 @@ pub(super) fn evaluate(
                     params,
                     tables,
                     plan,
-                    terms: Some(lexical),
+                    // A substituted row has no opening of its own.
+                    terms: context.is_none().then_some(&*lexical),
                 }
-                .value::<false>(predicate, i, &vars, &row)?;
+                .value(predicate, i, &vars, &row)?;
                 if v && !e {
                     output.push(r.clone());
                 }
@@ -480,14 +468,14 @@ pub(crate) struct Predicates<'a> {
 }
 
 impl Predicates<'_> {
-    pub(crate) fn boolean<const RELEASED: bool>(
+    pub(crate) fn boolean(
         &self,
         p: &Predicate,
         index: usize,
         vars: &[Var],
         row: &[Cell],
     ) -> Result<Cell, Error> {
-        let (value, error) = self.value::<RELEASED>(p, index, vars, row)?;
+        let (value, error) = self.value(p, index, vars, row)?;
         if error {
             Ok(Cell::default())
         } else {
@@ -495,7 +483,7 @@ impl Predicates<'_> {
         }
     }
 
-    pub(crate) fn value<const RELEASED: bool>(
+    pub(crate) fn value(
         &self,
         p: &Predicate,
         index: usize,
@@ -511,7 +499,7 @@ impl Predicates<'_> {
         Ok(match p {
             Predicate::Arithmetic(e) => e.evaluate(vars, row, params)?,
             Predicate::Expression(e) => {
-                eval_opened::<RELEASED>(e, vars, row, params, &plan.parameters, terms)?.ebv()?
+                eval_opened(e, vars, row, params, &plan.parameters, terms)?.ebv()?
             }
             Predicate::Exists(ids) => (!tables[ids[index] as usize].rows.is_empty(), false),
             Predicate::Membership {
@@ -544,12 +532,12 @@ impl Predicates<'_> {
                 (found, false)
             }
             Predicate::Not(a) => {
-                let (v, e) = self.value::<RELEASED>(a, index, vars, row)?;
+                let (v, e) = self.value(a, index, vars, row)?;
                 (!v, e)
             }
             Predicate::And(a, b) | Predicate::Or(a, b) => {
-                let (a, ae) = self.value::<RELEASED>(a, index, vars, row)?;
-                let (b, be) = self.value::<RELEASED>(b, index, vars, row)?;
+                let (a, ae) = self.value(a, index, vars, row)?;
+                let (b, be) = self.value(b, index, vars, row)?;
                 if matches!(p, Predicate::And(..)) {
                     (a && b, (ae || be) && !(!a && !ae || !b && !be))
                 } else {

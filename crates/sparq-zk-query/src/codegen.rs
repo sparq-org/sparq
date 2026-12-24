@@ -62,6 +62,8 @@ impl Wiring<'_> {
 
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     plan.check_final_shape()?;
+    // No emitted comparison may depend on a spelling that it cannot read.
+    plan.check_openings()?;
     let authenticated = mode != GenerationMode::Operator;
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
     let fixture_issuers = crate::credential_graphs::is_profile(plan);
