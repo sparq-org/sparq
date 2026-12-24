@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { SPECS, specBySlug, STATUS_LABEL } from "../src/data/specs.ts";
 import { injectTocAndIds, mergeHeadingAnchors } from "../scripts/build-specs.mjs";
+import { makeScrollersFocusable } from "../scripts/scrollable-html.mjs";
 
 const SITE = dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 
@@ -189,4 +190,25 @@ test("injectTocAndIds never generates a slug that an existing id already uses", 
   const out = injectTocAndIds('<h2>1. Intro</h2><h3 id="intro">1.1. Later</h3>');
   assert.equal(out.split('id="intro"').length - 1, 1);
   assert.match(out, /<h2 id="intro-2">1\. Intro<\/h2>/);
+});
+
+test("code blocks and tables take the keyboard focus under unique names from their section", () => {
+  const out = makeScrollersFocusable(
+    "<pre>before any heading</pre>" +
+      '<h2 id="x">1. Requests &amp; "answers"</h2><pre><code>a</code></pre>' +
+      '<ol><li><pre class="wide">b</pre></li></ol>' +
+      "<table><tr><td><table></table></td></tr></table>" +
+      "<h4>1.1. <code>ASK</code>\n form</h4><table class=\"t\"></table>",
+  );
+  assert.equal(
+    out,
+    '<pre tabindex="0" role="region" aria-label="Code">before any heading</pre>' +
+      '<h2 id="x">1. Requests &amp; "answers"</h2>' +
+      '<pre tabindex="0" role="region" aria-label="Code in 1. Requests &amp; &quot;answers&quot;"><code>a</code></pre>' +
+      '<ol><li><pre class="wide" tabindex="0" role="region" aria-label="Code in 1. Requests &amp; &quot;answers&quot; (2)">b</pre></li></ol>' +
+      '<div class="table-scroll" tabindex="0" role="group" aria-label="Table in 1. Requests &amp; &quot;answers&quot;">' +
+      "<table><tr><td><table></table></td></tr></table></div>" +
+      "<h4>1.1. <code>ASK</code>\n form</h4>" +
+      '<div class="table-scroll" tabindex="0" role="group" aria-label="Table in 1.1. ASK form"><table class="t"></table></div>',
+  );
 });

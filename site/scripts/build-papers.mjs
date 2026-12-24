@@ -21,6 +21,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 
+import { makeScrollersFocusable } from "./scrollable-html.mjs";
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SITE = resolve(__dirname, "..");
 const REPO_ROOT = resolve(SITE, ".."); // [OPUS-4.8] sq-mraf: to invoke the shared gates.
@@ -241,7 +243,7 @@ function compilePaper(typst, paper, evidenceJson) {
   // Extract just the <body> inner HTML so the React route can inject it as a fragment.
   const full = readFileSync(htmlOut, "utf8");
   const body = full.match(/<body[^>]*>([\s\S]*)<\/body>/i);
-  const fragment = body ? body[1] : full;
+  const fragment = makeScrollersFocusable(body ? body[1] : full);
   // [OPUS-4.8] sq-d8or — stamp the build-time provenance header (invisible HTML comment).
   writeFileSync(htmlOut, generatedHeader(paper.source) + fragment, "utf8");
 

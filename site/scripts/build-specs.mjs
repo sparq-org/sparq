@@ -9,7 +9,8 @@
 //      /specs index card, then
 //   3. POST-PROCESSES the exported HTML into ReSpec/TR conventions: it slugs every NUMBERED
 //      heading into a stable `id` (so cross-references + the ToC resolve, and lychee's fragment
-//      check passes) and builds a linked Table of Contents from them.
+//      check passes) and builds a linked Table of Contents from them. Code blocks and tables,
+//      which scroll sideways when they do not fit, become focusable (scrollable-html.mjs).
 //
 // It is wired into `prebuild` (after build-papers) so `next build` always regenerates the
 // specs, and into `dev`. The typst binary is resolved from PATH / ~/.local/bin / ~/.cargo/bin;
@@ -28,6 +29,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
+
+import { makeScrollersFocusable } from "./scrollable-html.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SITE = resolve(__dirname, "..");
@@ -304,7 +307,7 @@ function compileSpec(typst, spec) {
   const full = readFileSync(htmlOut, "utf8");
   const bodyMatch = full.match(/<body[^>]*>([\s\S]*)<\/body>/i);
   const body = bodyMatch ? bodyMatch[1] : full;
-  const fragment = injectTocAndIds(mergeHeadingAnchors(body));
+  const fragment = injectTocAndIds(makeScrollersFocusable(mergeHeadingAnchors(body)));
   writeFileSync(htmlOut, generatedHeader(spec.source) + fragment, "utf8");
 
   console.log(`[spec-factory] built ${spec.slug}: ${pdfOut} + ${htmlOut}`);

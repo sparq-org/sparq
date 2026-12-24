@@ -24,7 +24,7 @@ import { PanelsTopLeft, X, Layers, Upload, Download, AlertTriangle, FileUp } fro
 import { LeftRail } from "@/components/workbench/left-rail";
 import { TitleBar } from "@/components/workbench/title-bar";
 import { TopBar } from "@/components/workbench/top-bar";
-import { TabStrip } from "@/components/workbench/tab-strip";
+import { TabStrip, tabElementId } from "@/components/workbench/tab-strip";
 import { StatusBar } from "@/components/workbench/status-bar";
 import { ToolPanel } from "@/components/workbench/tool-panel";
 import { TOOLS, toolById } from "@/data/tools";
@@ -154,6 +154,8 @@ export function Workbench() {
                 {tabs.map((tab) => (
                   <div
                     key={tab.id}
+                    role="tabpanel"
+                    aria-labelledby={tabElementId(tab.id)}
                     hidden={tab.id !== activeId}
                     className="h-full"
                     data-tab={tab.id}

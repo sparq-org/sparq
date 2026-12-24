@@ -32,6 +32,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useTheme } from "next-themes";
+import { selectedOptionStore } from "@sparq/client";
 
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/base-path";
@@ -243,10 +244,34 @@ function PaletteItem({
   );
 }
 
+/**
+ * cmdk's search input, with `aria-activedescendant` always naming the highlighted option. cmdk
+ * itself sets it only after an arrow key; `asChild` lets our attribute replace that one.
+ */
+function PaletteInput({
+  optionList,
+  ...props
+}: React.ComponentProps<typeof Command.Input> & {
+  optionList: HTMLDivElement | null;
+}) {
+  const store = React.useMemo(() => selectedOptionStore(optionList), [optionList]);
+  const activeId = React.useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    () => undefined,
+  );
+  return (
+    <Command.Input {...props} asChild>
+      <input aria-activedescendant={activeId} />
+    </Command.Input>
+  );
+}
+
 export function CommandPalette({ children }: { children: React.ReactNode }) {
   const [open, setOpenState] = React.useState(false);
   const router = useRouter();
   const { theme, setTheme, resolvedTheme } = useTheme();
+  const [optionList, setOptionList] = React.useState<HTMLDivElement | null>(null);
 
   // [FABLE-5] sq-ymr2e.9 — ESC must RESTORE focus to the INVOKER (WAI-ARIA dialog focus
   // contract; asserted by e2e/a11y-keyboard.spec.ts). The palette has no Radix
@@ -371,7 +396,8 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
           >
             <div className="flex items-center gap-2 border-b px-3">
               <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-              <Command.Input
+              <PaletteInput
+                optionList={optionList}
                 autoFocus
                 placeholder="Search surfaces, pages, actions…"
                 className="h-12 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
@@ -381,7 +407,7 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
               </kbd>
             </div>
 
-            <Command.List className="max-h-[min(60vh,28rem)] overflow-y-auto p-2">
+            <Command.List ref={setOptionList} className="max-h-[min(60vh,28rem)] overflow-y-auto p-2">
               <Command.Empty className="px-3 py-6 text-center text-sm text-muted-foreground">
                 No matches. Try a surface name, &ldquo;benchmarks&rdquo;, or &ldquo;theme&rdquo;.
               </Command.Empty>

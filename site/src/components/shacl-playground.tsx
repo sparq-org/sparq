@@ -16,6 +16,7 @@ import {
   FileCode2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -437,10 +438,13 @@ function ViewTabs({
       ? ([{ value: "compact", label: "Compact syntax" }] as const)
       : []),
   ];
+  // After a failed run the current view has no tab. The first tab is then the Tab stop.
+  const tabStop = tabs.some((t) => t.value === view) ? view : tabs[0]?.value;
   return (
     <div
       role="tablist"
       aria-label="Report view"
+      onKeyDown={onTablistKeyDown}
       className="inline-flex rounded-lg border bg-muted/40 p-0.5"
     >
       {tabs.map((t) => (
@@ -449,6 +453,7 @@ function ViewTabs({
           type="button"
           role="tab"
           aria-selected={view === t.value}
+          tabIndex={rovingTabIndex(tabStop === t.value)}
           onClick={() => onChange(t.value)}
           className={cn(
             "rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",

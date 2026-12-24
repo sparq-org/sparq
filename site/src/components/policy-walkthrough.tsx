@@ -20,6 +20,7 @@ import {
   XCircle,
 } from "lucide-react";
 import Link from "next/link";
+import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -162,6 +163,7 @@ function ScenarioCard({ scenario }: { scenario: PolicyScenario }) {
             <div
               role="tablist"
               aria-label={`Requests for ${scenario.title}`}
+              onKeyDown={onTablistKeyDown}
               className="flex flex-wrap gap-1.5"
             >
               {scenario.variants.map((v, i) => (
@@ -170,6 +172,7 @@ function ScenarioCard({ scenario }: { scenario: PolicyScenario }) {
                   role="tab"
                   type="button"
                   aria-selected={i === active}
+                  tabIndex={rovingTabIndex(i === active)}
                   onClick={() => setActive(i)}
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12.5px] font-medium ring-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",

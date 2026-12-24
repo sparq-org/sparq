@@ -14,11 +14,9 @@
 //       selection-follows-focus (automatic activation). This is the regression class of the real
 //       ARIA tab/panel bug found by hand.
 //   (c) The ⌘K/Ctrl-K COMMAND PALETTE (a GLOBAL app-shell affordance, driven here from the home
-//       page): focus lands in the combobox input on open with exactly one active option; from the
-//       first arrow key on, the active option is communicated via aria-activedescendant while DOM
-//       focus never leaves the input (the APG combobox/listbox mechanism cmdk implements —
-//       upstream cmdk 1.1.1 emits no aria-activedescendant for the mount-time initial selection,
-//       bead sq-pa15k); Tab cannot escape the dialog while open; ESC closes it AND RESTORES focus
+//       page): focus lands in the combobox input on open with exactly one active option, which
+//       aria-activedescendant names at once, after typing and after an arrow key, while DOM focus
+//       never leaves the input (the APG combobox/listbox mechanism); Tab cannot escape the dialog while open; ESC closes it AND RESTORES focus
 //       to the invoker.
 //
 // NON-VACUITY. a11y suites rot silently: assertions that keep passing on broken markup are
@@ -27,11 +25,18 @@
 // REJECTS — a green run therefore proves the assertions are live, mirroring the injected
 // unlabelled-button probe in a11y.spec.ts.
 //
-// Every test here is wasm-FREE and runs on the light site-e2e CI lane. Locally:
+// Every test here but the SHACL one is wasm-FREE and runs on the light site-e2e CI lane. Locally:
 //   npx playwright install chromium \
 //     && npx playwright test a11y-keyboard.spec.ts --repeat-each=5 --retries=0
 import { type Locator, type Page } from "@playwright/test";
-import { test, expect, BasePage } from "./support";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { test, expect, BasePage, gotoAppReady } from "./support";
+
+const WASM_BUNDLE = fileURLToPath(new URL("../public/wasm/sparq_wasm_bg.wasm", import.meta.url));
+const SPEC_FRAGMENT = fileURLToPath(
+  new URL("../src/generated/specs/zksparql-answers.html", import.meta.url),
+);
 
 // ── Shared contract helpers ──────────────────────────────────────────────────────────────────
 
@@ -145,6 +150,65 @@ test.describe("WAI-ARIA tabs contract", () => {
     await page.keyboard.press("Tab");
     await expect(page.getByRole("textbox", { name: "Sample data (Turtle)" })).toBeFocused();
   });
+
+  for (const { route, name } of [
+    { route: "surface/data-formats/", name: "RDF text format" },
+    { route: "surface/inference/", name: "Reasoning mode" },
+    { route: "showcase/verifiable-credentials/", name: "Import method" },
+  ]) {
+    test(`${name}: roving focus on /${route}`, async ({ page }) => {
+      await gotoAppReady(page, route);
+      const tablist = page.getByRole("tablist", { name, exact: true });
+      await expectApgTablistStatic(tablist);
+      await expectApgTablistArrows(page, tablist);
+
+      // End and Home reach the edges, and the arrows wrap around them.
+      const tabs = tablist.getByRole("tab");
+      await page.keyboard.press("End");
+      await expect(tabs.last()).toBeFocused();
+      await page.keyboard.press("ArrowRight");
+      await expect(tabs.first()).toBeFocused();
+      await page.keyboard.press("ArrowLeft");
+      await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+      await page.keyboard.press("Home");
+      await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
+      // A modified arrow belongs to the browser.
+      await page.keyboard.press("Control+ArrowRight");
+      await expect(tabs.first()).toBeFocused();
+      await expectApgTablistStatic(tablist);
+    });
+  }
+
+  test("usage-control requests: roving focus in each scenario of the walkthrough", async ({
+    page,
+  }) => {
+    await gotoAppReady(page, "capabilities/");
+    await page.getByRole("button", { name: /Usage[- ]control/i }).click();
+    const tablists = page.getByRole("tablist", { name: /^Requests for / });
+    await expect(tablists.first()).toBeVisible();
+    for (const tablist of await tablists.all()) {
+      await expectApgTablistStatic(tablist);
+      await expectApgTablistArrows(page, tablist);
+    }
+  });
+});
+
+test("SHACL report view: roving focus, and a Tab stop when no tab matches the view", async ({
+  page,
+}) => {
+  test.skip(!existsSync(WASM_BUNDLE), "the validator needs the wasm bundle (npm run sync-wasm)");
+  await gotoAppReady(page, "surface/shacl/");
+  await expect(page.getByText("Engine ready")).toBeVisible();
+  await page.getByRole("button", { name: "Validate" }).click();
+  const tablist = page.getByRole("tablist", { name: "Report view" });
+  await expectApgTablistStatic(tablist);
+  await expectApgTablistArrows(page, tablist);
+
+  // A failed compact rendering shows its error, which has no tab. The others stay reachable.
+  await page.getByRole("textbox", { name: /shapes/i }).fill("not a shapes graph");
+  await page.getByRole("button", { name: "Compact syntax" }).click();
+  await expect(tablist.locator('[aria-selected="true"]')).toHaveCount(0);
+  await expect(tablist.getByRole("tab").first()).toHaveAttribute("tabindex", "0");
 });
 
 // ── (c) The ⌘K/Ctrl-K command palette: combobox focus contract + trap + restore. ────────────────
@@ -168,20 +232,39 @@ test.describe("command palette focus contract", () => {
     const dialog = await p.openCommandPalette();
 
     // FOCUS lands in the search input, which cmdk exposes as an APG combobox, and exactly
-    // ONE option is marked active (aria-selected="true") on open. KNOWN UPSTREAM GAP: cmdk
-    // 1.1.1 does not emit aria-activedescendant until the first arrow key (its store only
-    // writes selectedItemId on a value CHANGE, never for the mount-time initial selection) —
-    // bead sq-pa15k tracks it — so the activedescendant contract is asserted on the ARROW
-    // interaction below, where the app satisfies it today.
+    // ONE option is marked active (aria-selected="true") on open.
     const input = dialog.getByRole("combobox");
     await expect(input).toBeFocused();
-    await expect(dialog.locator('[role="option"][aria-selected="true"]')).toHaveCount(1);
+    const active = dialog.locator('[role="option"][aria-selected="true"]');
+    await expect(active).toHaveCount(1);
+    const openId = (await active.getAttribute("id")) ?? "";
+    expect(openId).not.toBe("");
+    await expect(input).toHaveAttribute("aria-activedescendant", openId);
+
+    // Typing highlights the best match, and that option is the one announced.
+    await input.fill("benchmarks");
+    await expect(active).toContainText("Benchmarks");
+    const typedId = (await active.getAttribute("id")) ?? "";
+    expect(typedId).not.toBe(openId);
+    await expect(input).toHaveAttribute("aria-activedescendant", typedId);
+    // Without a match there is no active option to name.
+    await input.fill("no such destination");
+    await expect(active).toHaveCount(0);
+    await expect(input).not.toHaveAttribute("aria-activedescendant");
+    await input.fill("");
+    await expect(active).toHaveCount(1);
+    await expect(input).toHaveAttribute(
+      "aria-activedescendant",
+      (await active.getAttribute("id")) ?? "",
+    );
+    const beforeArrow = (await active.getAttribute("id")) ?? "";
 
     // ArrowDown: the active option is communicated via aria-activedescendant — it must
     // reference a REAL element that is the selected option (a dangling id would pass any
     // attribute-presence check but be silent to AT) — while DOM focus STAYS on the input
     // (the APG combobox/listbox mechanism cmdk implements).
     await page.keyboard.press("ArrowDown");
+    await expect(input).not.toHaveAttribute("aria-activedescendant", beforeArrow);
     await expect(input).toHaveAttribute("aria-activedescendant", /.+/);
     const firstActive = await input.getAttribute("aria-activedescendant");
     await expect(page.locator(`[id="${firstActive}"][role="option"]`)).toHaveAttribute(
@@ -214,6 +297,56 @@ test.describe("command palette focus contract", () => {
     await p.closeCommandPalette();
     await expect(editor).toBeFocused();
   });
+});
+
+// ── Controls whose visible area is larger than their text. ──────────────────────────────────────
+test.describe("whole-area controls", () => {
+  test("the credential drop zone opens the file picker by keyboard and by a click on its edge", async ({
+    page,
+  }) => {
+    await gotoAppReady(page, "showcase/verifiable-credentials/");
+    const button = page.getByRole("button", { name: "Drop a VC file here, or click to choose", exact: true });
+    await expect(button).toHaveAccessibleDescription(/JSON-LD VC, Turtle.*@context/);
+
+    await button.focus();
+    for (const key of ["Enter", "Space"]) {
+      const chooser = page.waitForEvent("filechooser");
+      await page.keyboard.press(key);
+      expect((await chooser).isMultiple()).toBe(true);
+    }
+    const chooser = page.waitForEvent("filechooser");
+    await page.locator("[data-vc-dropzone]").click({ position: { x: 8, y: 8 } });
+    await chooser;
+  });
+
+  test("an example card is one link, named by its title and described by its outcome", async ({
+    page,
+  }) => {
+    await gotoAppReady(page, "examples/");
+    const link = page.getByRole("link", { name: "Live SPARQL workbench", exact: true });
+    await expect(link).toHaveAccessibleDescription(/^Run real SPARQL/);
+  });
+});
+
+// ── Scrolling code in the generated specifications. ─────────────────────────────────────────────
+test("a code block in a specification takes the focus, shows it and scrolls by keyboard", async ({
+  page,
+}) => {
+  test.skip(!existsSync(SPEC_FRAGMENT), "the specifications are not built (npm run build-specs)");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await gotoAppReady(page, "specs/zksparql-answers/");
+  const block = page.locator(".spec-prose pre[data-wide]");
+  await page.locator(".spec-prose").evaluate((prose) => {
+    const wide = [...prose.querySelectorAll("pre")].find((p) => p.scrollWidth > p.clientWidth + 40);
+    wide?.setAttribute("data-wide", "");
+  });
+  await expect(block).toHaveRole("region");
+  await expect(block).toHaveAccessibleName(/^Code in /);
+  await block.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(block).toBeFocused();
+  await expect(block).toHaveCSS("outline-style", "solid");
+  await expect.poll(() => block.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
 });
 
 // ── Non-vacuity: stripping the ARIA contract off live markup must FAIL the helper. ──────────────

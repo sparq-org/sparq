@@ -486,6 +486,28 @@
     font-weight: 600;
   }
 
+  /* Code blocks and tables scroll by themselves, so a wide one does not widen the page on a
+     phone. scripts/scrollable-html.mjs adds the wrapper and makes both focusable. */
+  .paper-prose pre,
+  .table-scroll {
+    overflow-x: auto;
+  }
+  .table-scroll {
+    margin: 1rem 0;
+  }
+  .table-scroll > table {
+    margin: 0;
+  }
+  .spec-prose pre:focus-visible,
+  .paper-prose pre:focus-visible,
+  .table-scroll:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  :is(.spec-prose, .paper-prose) :is(p, li, dd) code {
+    overflow-wrap: anywhere;
+  }
+
   /* The document header: status line + title + metadata. */
   .spec-prose .spec-head {
     margin-bottom: 1.5rem;

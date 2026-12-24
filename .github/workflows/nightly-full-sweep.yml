@@ -312,9 +312,11 @@ jobs:
             ${{ github.workspace }}/target
           key: site-e2e-hero-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: site-e2e-hero-wasm-${{ runner.os }}-
-      - name: Build lean wasm bundle
+      # The bundle that pages.yml deploys. The lean one cannot parse JSON-LD, so with it the
+      # verifiable-credentials page would show an error in place of its sample credential.
+      - name: Build full-featured wasm bundle
         if: needs.config.outputs.mode == 'full'
-        run: cd ../js && npm run build:wasm:lean
+        run: cd ../js && npm run build:wasm
       # /surface/inference loads the tier-b reasoner bundle (crates/sparq-reason-wasm) on its own;
       # sync-wasm treats it as optional, so without this step the page captures "Reasoner failed
       # to load". pages.yml builds it the same way (#6891).

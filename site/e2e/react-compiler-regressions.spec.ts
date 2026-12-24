@@ -248,7 +248,7 @@ test.describe("hydrated site navigation", () => {
       contentType: "text/html", body: "<!doctype html><html><body><h1>Workbench fixture</h1></body></html>",
     }));
     await gotoAppReady(page, "examples/");
-    const cards = page.getByRole("link", { name: /^Open demo:/ });
+    const cards = page.locator("main [data-slot=card] a");
     await expect(cards).toHaveCount(5);
     expect((await cards.evaluateAll((links) => links.map((link) => link.getAttribute("href")))).sort()).toEqual([
       "/sparq/app/",
@@ -257,10 +257,11 @@ test.describe("hydrated site navigation", () => {
       "/sparq/showcase/verifiable-credentials/",
       "/sparq/showcase/zk-car-hire/",
     ]);
-    await cards.filter({ hasText: "One query, one Pod" }).click();
+    // A click anywhere on the card opens the demo, not only one on its title.
+    await page.locator("main [data-slot=card]").filter({ hasText: "One query, one Pod" }).click();
     await expect(page).toHaveURL(/\/sparq\/showcase\/solid-pairs\/$/);
     await gotoAppReady(page, "examples/");
-    await page.getByRole("link", { name: "Open demo: Live SPARQL workbench", exact: true }).click();
+    await page.getByRole("link", { name: "Live SPARQL workbench", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Workbench fixture", exact: true })).toBeVisible();
     expect(appRequests).toEqual([{ path: "/sparq/app/", resource: "document" }]);
   });

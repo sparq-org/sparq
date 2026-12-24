@@ -1193,3 +1193,11 @@ export function formatTerm(t: SparqlTerm | undefined): string {
   }
   return `"${t.value}"`;
 }
+
+// Keyboard and screen-reader behaviour of the two frontends' tab lists and command palettes.
+export {
+  onTablistKeyDown,
+  rovingTabIndex,
+  selectedOptionStore,
+  type TablistKeyEvent,
+} from "./a11y.js";

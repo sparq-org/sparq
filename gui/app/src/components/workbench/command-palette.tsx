@@ -20,6 +20,7 @@ import * as React from "react";
 import { Command } from "cmdk";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { Search, CornerDownLeft } from "lucide-react";
+import { selectedOptionStore } from "@sparq/client";
 
 import { cn } from "@/lib/utils";
 import {
@@ -171,6 +172,29 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
   );
 }
 
+/**
+ * cmdk's search input, with `aria-activedescendant` always naming the highlighted option. cmdk
+ * itself sets it only after an arrow key; `asChild` lets our attribute replace that one.
+ */
+function PaletteInput({
+  optionList,
+  ...props
+}: React.ComponentProps<typeof Command.Input> & {
+  optionList: HTMLDivElement | null;
+}) {
+  const store = React.useMemo(() => selectedOptionStore(optionList), [optionList]);
+  const activeId = React.useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    () => undefined,
+  );
+  return (
+    <Command.Input {...props} asChild>
+      <input aria-activedescendant={activeId} />
+    </Command.Input>
+  );
+}
+
 function CommandPaletteDialog({
   open,
   onOpenChange,
@@ -179,6 +203,7 @@ function CommandPaletteDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const commands = usePaletteCommands();
+  const [optionList, setOptionList] = React.useState<HTMLDivElement | null>(null);
   const groups = React.useMemo(() => groupPaletteCommands(commands), [commands]);
 
   // Run a command, then close. The command's own handler does the work.
@@ -215,7 +240,8 @@ function CommandPaletteDialog({
           <Command label="Search tools, actions, recent queries and graphs" className="flex flex-col" filter={scoreItem}>
             <div className="flex items-center gap-2 border-b px-3">
               <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-              <Command.Input
+              <PaletteInput
+                optionList={optionList}
                 autoFocus
                 placeholder="Run a tool, action, recent query, or jump to a graph…"
                 className="h-12 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
@@ -225,7 +251,7 @@ function CommandPaletteDialog({
               </kbd>
             </div>
 
-            <Command.List className="max-h-[min(60vh,28rem)] overflow-y-auto p-2">
+            <Command.List ref={setOptionList} className="max-h-[min(60vh,28rem)] overflow-y-auto p-2">
               <Command.Empty className="px-3 py-6 text-center text-sm text-muted-foreground">
                 No matches. Try a tool name, &ldquo;run&rdquo;, or &ldquo;explain&rdquo;.
               </Command.Empty>

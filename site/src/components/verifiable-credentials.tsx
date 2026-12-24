@@ -34,6 +34,7 @@ import {
   FilePlus2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -303,7 +304,8 @@ export function VerifiableCredentials() {
 
   return (
     <div className="space-y-6">
-      <div className="grid gap-6 lg:grid-cols-2">
+      {/* grid-cols-1 lets the cards shrink below a long, truncated issuer IRI on a phone. */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <ImportPanel onAdd={addDocument} />
         <CredentialsList
           creds={creds}
@@ -417,7 +419,7 @@ function ImportPanel({
         <Badge variant="success">Live · in your tab</Badge>
       </CardHeader>
       <CardContent className="space-y-3">
-        <div className="flex border-b text-xs" role="tablist" aria-label="Import method">
+        <div className="flex border-b text-xs" role="tablist" aria-label="Import method" onKeyDown={onTablistKeyDown}>
           <ImportTabButton id="drop" current={tab} onSelect={setTab} icon={FilePlus2} label="Drag-drop / file" />
           <ImportTabButton id="paste" current={tab} onSelect={setTab} icon={ClipboardPaste} label="Paste" />
           <ImportTabButton id="url" current={tab} onSelect={setTab} icon={Link2} label="URL" />
@@ -433,39 +435,34 @@ function ImportPanel({
               }}
               onDragLeave={() => setDragOver(false)}
               onDrop={onDrop}
-              onClick={() => fileInputRef.current?.click()}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  fileInputRef.current?.click();
-                }
-              }}
-              aria-label="Drop a credential file here or click to choose one"
               className={cn(
-                "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed p-8 text-center transition-colors",
+                "relative flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed p-8 text-center transition-colors has-[button:focus-visible]:ring-3 has-[button:focus-visible]:ring-ring/50",
                 dragOver
                   ? "border-primary bg-primary/5 text-foreground"
                   : "border-foreground/15 text-muted-foreground hover:border-primary/50 hover:text-foreground",
               )}
             >
               <Upload className="size-6" aria-hidden />
-              <p className="text-sm font-medium">
+              {/* The button's box covers the whole zone, so a click anywhere opens the picker. */}
+              <button
+                type="button"
+                aria-describedby="vc-dropzone-formats vc-dropzone-context"
+                onClick={() => fileInputRef.current?.click()}
+                className="cursor-pointer text-sm font-medium outline-none after:absolute after:inset-0"
+              >
                 Drop a VC file here, or click to choose
-              </p>
-              <p className="text-xs">
+              </button>
+              <p id="vc-dropzone-formats" className="text-xs">
                 JSON-LD VC, Turtle, N-Quads, TriG or N-Triples — parsed in your browser.
               </p>
-              <p className="text-[11px] text-muted-foreground/80">
+              <p id="vc-dropzone-context" className="text-[11px] text-muted-foreground/80">
                 In-tab JSON-LD needs an inline <code className="font-mono">@context</code> (no
                 remote context fetch); or import the VC as Turtle / N-Quads.
               </p>
             </div>
             {/* [FABLE-5] sq-mcsbp — the sr-only file input is a real focusable form
                 element, so axe's `label` rule (critical) requires it to carry its own
-                accessible name; the aria-label on the visible dropzone div does not name
-                this input. Give the input an explicit aria-label. */}
+                accessible name; the visible dropzone button does not name this input. Give the input an explicit aria-label. */}
             <input
               ref={fileInputRef}
               type="file"
@@ -568,6 +565,7 @@ function ImportTabButton({
     <button
       role="tab"
       aria-selected={active}
+      tabIndex={rovingTabIndex(active)}
       data-vc-import-tab={id}
       onClick={() => onSelect(id)}
       className={cn(

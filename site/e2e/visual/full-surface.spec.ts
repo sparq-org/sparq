@@ -151,6 +151,11 @@ for (const slug of ["sparql", "data-formats", "javascript-wasm", "shacl", "infer
   test(`surface deep page — /surface/${slug}`, async ({ page }) => {
     await gotoAppReady(page, `surface/${slug}/`);
     await expect(page.getByRole("heading", { level: 1 }).first()).toBeVisible();
+    // The playgrounds load their engine when the page opens. Until then the state badge, the
+    // width of its mask and the buttons differ, so a capture has to wait for the ready state.
+    if (slug !== "sparql") {
+      await expect(page.getByText(/^(Engine|Reasoner) ready$/)).toBeVisible();
+    }
     await fontsReady(page);
     await expect(page).toHaveScreenshot(`surface-${slug}.png`, { mask: vrMasks(page) });
   });
@@ -172,10 +177,11 @@ test("showcase — solid-pairs (pre-interaction idle state)", async ({ page }) =
 });
 
 test("showcase — verifiable-credentials (pre-interaction idle state)", async ({ page }) => {
-  // The VC import-and-query workbench starts in idle state (awaiting drag/drop). The initial
-  // render (header, import area, query panel) is static.
+  // The workbench parses its two sample credentials when the page opens. One is JSON-LD, which
+  // only the published bundle (js `build:wasm`) can parse: the lean one shows an error instead.
   await gotoAppReady(page, "showcase/verifiable-credentials/");
   await expect(page.getByRole("heading", { level: 1 }).first()).toBeVisible();
+  await expect(page.locator("[data-vc-cred]").getByText(/^sample · [1-9]\d* triples$/)).toHaveCount(2);
   await fontsReady(page);
   await expect(page).toHaveScreenshot(
     "showcase-verifiable-credentials.png",

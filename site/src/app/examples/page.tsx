@@ -56,19 +56,27 @@ export default function ExamplesPage() {
 
 // External cards target the separate /app build, so they need a full-page anchor:
 // Next soft navigation would fetch /app/index.txt as a site RSC payload.
-function ExampleCardLink({ card, children }: { card: ExampleCard; children: React.ReactNode }) {
-  const className = "group block focus-visible:outline-none";
-  const label = `Open demo: ${card.title}`;
+function ExampleCardLink({
+  card,
+  descriptionId,
+  children,
+}: {
+  card: ExampleCard;
+  descriptionId: string;
+  children: React.ReactNode;
+}) {
+  // The link's box covers the whole card, so its name stays short: the title.
+  const className = "after:absolute after:inset-0 focus-visible:outline-none";
   return card.external ? (
     <a
       href={withBasePath(card.href.endsWith("/") ? card.href : `${card.href}/`)}
       className={className}
-      aria-label={label}
+      aria-describedby={descriptionId}
     >
       {children}
     </a>
   ) : (
-    <Link href={card.href} className={className} aria-label={label}>
+    <Link href={card.href} className={className} aria-describedby={descriptionId}>
       {children}
     </Link>
   );
@@ -77,39 +85,46 @@ function ExampleCardLink({ card, children }: { card: ExampleCard; children: Reac
 /** A large demo card: a decorative still over title · outcome · tier badge · [Open demo]. */
 function ExampleCardItem({ card }: { card: ExampleCard }) {
   const Icon = card.icon;
+  const descriptionId = React.useId();
   return (
-    <ExampleCardLink card={card}>
-      <Card className="h-full overflow-hidden pt-0 transition-colors group-hover:ring-primary/40 group-focus-visible:ring-3 group-focus-visible:ring-ring/50">
-        {/* The "still" — a dependency-free token gradient with the surface icon. */}
-        <div
-          className="relative flex h-32 items-center justify-center bg-gradient-to-br from-primary/15 via-primary/5 to-transparent"
+    <Card className="group relative h-full overflow-hidden pt-0 transition-colors hover:ring-primary/40 has-[a:focus-visible]:ring-3 has-[a:focus-visible]:ring-ring/50">
+      {/* The "still" — a dependency-free token gradient with the surface icon. */}
+      <div
+        className="relative flex h-32 items-center justify-center bg-gradient-to-br from-primary/15 via-primary/5 to-transparent"
+        aria-hidden
+      >
+        <span className="flex size-14 items-center justify-center rounded-2xl bg-background/70 text-primary shadow-sm ring-1 ring-foreground/10 backdrop-blur">
+          <Icon className="size-7" />
+        </span>
+        <span className="absolute right-3 top-3">
+          <Badge variant={TIER_VARIANT[card.tier]}>{TIER_LABEL[card.tier]}</Badge>
+        </span>
+      </div>
+      <CardHeader className="gap-2">
+        <CardTitle className="flex items-center gap-1.5 text-lg">
+          {card.flagship && (
+            <span className="text-[var(--warning)]" aria-hidden>
+              ★
+            </span>
+          )}
+          <ExampleCardLink card={card} descriptionId={descriptionId}>
+            {card.title}
+          </ExampleCardLink>
+        </CardTitle>
+        <CardDescription id={descriptionId} className="leading-relaxed">
+          {card.outcome}
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {/* A visual cue only: the title is the link. */}
+        <span
+          className="inline-flex items-center gap-1 text-sm font-medium text-primary"
           aria-hidden
         >
-          <span className="flex size-14 items-center justify-center rounded-2xl bg-background/70 text-primary shadow-sm ring-1 ring-foreground/10 backdrop-blur">
-            <Icon className="size-7" />
-          </span>
-          <span className="absolute right-3 top-3">
-            <Badge variant={TIER_VARIANT[card.tier]}>{TIER_LABEL[card.tier]}</Badge>
-          </span>
-        </div>
-        <CardHeader className="gap-2">
-          <CardTitle className="flex items-center gap-1.5 text-lg">
-            {card.flagship && (
-              <span className="text-[var(--warning)]" aria-hidden>
-                ★
-              </span>
-            )}
-            {card.title}
-          </CardTitle>
-          <CardDescription className="leading-relaxed">{card.outcome}</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <span className="inline-flex items-center gap-1 text-sm font-medium text-primary">
-            Open demo
-            <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
-          </span>
-        </CardContent>
-      </Card>
-    </ExampleCardLink>
+          Open demo
+          <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
+        </span>
+      </CardContent>
+    </Card>
   );
 }

@@ -312,7 +312,6 @@ export function WorkspaceSwitcher() {
                         data-workspace-item={ws.id}
                         onClick={() => void handleSwitch(ws.id)}
                         className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                        aria-label={`Switch to workspace ${ws.name}`}
                       >
                         {isActive ? (
                           <Check className="size-3 shrink-0 text-primary" />
@@ -321,6 +320,7 @@ export function WorkspaceSwitcher() {
                         )}
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-xs font-medium">
+                            <span className="sr-only">Switch to workspace </span>
                             {ws.name}
                           </span>
                           <span className="block truncate text-[10px] text-muted-foreground">

@@ -12,8 +12,9 @@
 # browser builds); the DIGEST pins the exact rasterizer/OS layer. Verified at runtime below.
 #
 # PREREQS (host): `npm ci` at the repo root (linux-x64 node_modules are reused in-container) and
-# the lean wasm bundle synced into site/public/wasm (js: `npm run build:wasm:lean`, then site:
-# `npm run sync-wasm`) — the /try workbench capture waits on the real engine-ready state.
+# the wasm bundles synced into site/public/wasm (js: `npm run build:wasm` and `npm run
+# build:reason-wasm`, then site: `npm run sync-wasm`) — the captures wait for the engine-ready
+# state. The lean bundle is enough for the per-PR key layouts, but not for SPARQ_NIGHTLY_VR=1.
 #
 # Usage:  npm run vr            # compare against the committed baselines
 #         npm run vr:update     # regenerate baselines (forces a rewrite of every snapshot)
@@ -37,8 +38,8 @@ if [ "${LOCKED}" != "${PLAYWRIGHT_VERSION}" ]; then
 fi
 
 if [ ! -f "${SITE_DIR}/public/wasm/sparq_wasm_bg.wasm" ]; then
-  echo "vr.sh: site/public/wasm/sparq_wasm_bg.wasm missing — the /try capture needs the engine." >&2
-  echo "vr.sh: build it:  (cd ../js && npm run build:wasm:lean) && npm run sync-wasm" >&2
+  echo "vr.sh: site/public/wasm/sparq_wasm_bg.wasm missing — the captures need the engine." >&2
+  echo "vr.sh: build it:  (cd ../js && npm run build:wasm) && npm run sync-wasm" >&2
   exit 1
 fi
 

@@ -52,8 +52,79 @@ test.describe("keyboard-spine", () => {
     // The accessible title text is present (even though it is visually hidden).
     await expect(page.getByText("Command palette", { exact: true })).toBeAttached();
 
+    // The highlighted command is announced at once, and again after typing.
+    const input = dialog.getByRole("combobox");
+    const active = dialog.locator('[role="option"][aria-selected="true"]');
+    await expect(active).toHaveCount(1);
+    const openId = (await active.getAttribute("id")) ?? "";
+    expect(openId).not.toBe("");
+    await expect(input).toHaveAttribute("aria-activedescendant", openId);
+    await input.fill("import");
+    await expect(active).toContainText(/import/i);
+    const typedId = (await active.getAttribute("id")) ?? "";
+    expect(typedId).not.toBe(openId);
+    await expect(input).toHaveAttribute("aria-activedescendant", typedId);
+
     // Pressing Escape closes the palette (Radix UI handles this natively).
     await page.keyboard.press("Escape");
     await expect(dialog).not.toBeVisible();
+  });
+
+  test("the open-tool tabs: arrow keys select, Delete closes, one Tab stop", async ({ page }) => {
+    const strip = page.getByRole("tablist", { name: "Open tools" });
+    const tabs = strip.getByRole("tab");
+    const selected = strip.getByRole("tab", { selected: true });
+    const tabStops = strip.locator('[tabindex="0"]');
+    await expect(tabs).toHaveCount(1);
+    const first = ((await tabs.textContent()) ?? "").trim();
+
+    // Delete never closes the last tab.
+    await selected.focus();
+    await page.keyboard.press("Delete");
+    await expect(tabs).toHaveCount(1);
+
+    for (const tool of ["SHACL", "Server"]) {
+      await page.keyboard.press("Control+k");
+      await page.getByRole("combobox").fill(tool);
+      await page.keyboard.press("Enter");
+      await expect(selected).toContainText(tool);
+    }
+    await expect(tabs).toHaveCount(3);
+    await expect(tabStops).toHaveCount(1);
+
+    await selected.focus();
+    await page.keyboard.press("ArrowRight"); // wraps from the last tab to the first
+    await expect(selected).toBeFocused();
+    await expect(selected).toHaveText(first);
+    await expect(page.getByRole("tabpanel", { name: first })).toBeVisible();
+    await page.keyboard.press("End");
+    await expect(selected).toContainText("Server");
+    await page.keyboard.press("ArrowLeft");
+    await expect(selected).toBeFocused();
+    await expect(selected).toContainText("SHACL");
+    await expect(tabStops).toHaveCount(1);
+
+    // Closing the focused tab hands the focus to the tab that is selected next.
+    await page.keyboard.press("Delete");
+    await expect(tabs).toHaveCount(2);
+    await expect(selected).toBeFocused();
+
+    // The pointer still has its close button.
+    await strip.locator("[data-close-tab]").last().click();
+    await expect(tabs).toHaveCount(1);
+    await expect(strip.locator("[data-close-tab]")).toHaveCount(0);
+  });
+
+  test("the import drawer's method tabs follow the arrow keys", async ({ page }) => {
+    await page.locator('[data-import-trigger="topbar"]').click();
+    const strip = page.getByRole("tablist", { name: "Import method" });
+    const selected = strip.getByRole("tab", { selected: true });
+    await selected.focus();
+    await page.keyboard.press("ArrowLeft");
+    await expect(selected).toHaveText("Paste");
+    await expect(selected).toBeFocused();
+    await expect(strip.locator('[tabindex="0"]')).toHaveCount(1);
+    await page.keyboard.press("Home");
+    await expect(selected).toHaveText("File");
   });
 });
