@@ -6656,7 +6656,7 @@ pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
 /// `time-travel` feature.
 ///
 /// All engine calls use a cooperative [`QueryBudget`] (deadline + SELECT row cap).
-/// Only bounded point lookups and empty-star checks run on the request thread.
+/// Only point lookups and joins with a hard cost cap run on the request thread.
 /// The wait for a worker is hard-capped at `timeout + TIMEOUT_GRACE` so even an
 /// uninstrumented stretch gets a 503 on time.
 async fn run_query(
@@ -6704,118 +6704,8 @@ fn can_inline_ask(graph: &Graph, query: &sparq_engine::PreparedQuery) -> bool {
     else {
         return false;
     };
-    [s, p, o].iter().all(|iri| iri.as_str().len() <= 1024) && can_probe_inline(graph, query)
-}
-
-fn can_probe_inline(graph: &Graph, query: &sparq_engine::PreparedQuery) -> bool {
-    query.versions().is_empty()
-        // The worker would not inherit a caller's thread-local empty default.
-        && !sparq_engine::view_empties_default_graph()
-        && !graph.store().has_overlay()
-        && graph.has_raw_memory_indexes()
-}
-
-/// A constant subject and predicate can fix the centre of a required
-/// star. Only prove misses here. Never expand a posting or run a join
-/// on the request thread, even when a predicate has many matches.
-#[inline(never)]
-fn empty_star_json(
-    graph: &Graph,
-    query: &sparq_engine::PreparedQuery,
-    budget: &QueryBudget,
-) -> Option<String> {
-    use spargebra::algebra::GraphPattern;
-    use spargebra::term::{NamedNodePattern, TermPattern};
-
-    let spargebra::Query::Select {
-        dataset: None,
-        pattern: GraphPattern::Project { inner, variables },
-        base_iri: None,
-    } = query.query()
-    else {
-        return None;
-    };
-    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
-        return None;
-    };
-    // Working-set limits can refuse intermediate results even when
-    // nothing survives the join. Leave cancellation to the worker too.
-    if !(2..=8).contains(&patterns.len())
-        || variables.len() > 8
-        || budget.max_rows.is_some()
-        || budget.max_bytes.is_some()
-        || budget.cancel.is_some()
-    {
-        return None;
-    }
-    let mut seed = None;
-    let mut key = None;
-    for triple in patterns {
-        let (NamedNodePattern::NamedNode(p), TermPattern::Variable(o)) =
-            (&triple.predicate, &triple.object)
-        else {
-            return None;
-        };
-        if p.as_str().len() > 1024 || o.as_str().len() > 256 {
-            return None;
-        }
-        // The anchor's object must be the subject of every other triple.
-        let centre = match &triple.subject {
-            TermPattern::NamedNode(s) if seed.is_none() && s.as_str().len() <= 1024 => {
-                seed = Some((s, p));
-                o
-            }
-            TermPattern::Variable(v) if v.as_str().len() <= 256 => v,
-            _ => return None,
-        };
-        if key
-            .replace(centre)
-            .is_some_and(|previous| previous != centre)
-        {
-            return None;
-        }
-    }
-    let (s, p) = seed?;
-    if !can_probe_inline(graph, query) || variables.iter().any(|v| v.as_str().len() > 256) {
-        return None;
-    }
-    let id = |iri: &oxrdf::NamedNode| graph.id_of(&oxrdf::Term::NamedNode(iri.clone()));
-    // With raw indexes and no overlay these are exact borrowed SPO slices.
-    let scan = |subject, predicate: &oxrdf::NamedNode| {
-        graph.store().scan_perm(
-            &[Some(subject), Some(id(predicate)?), None],
-            sparq_core::store::Perm::Spo,
-        )
-    };
-    match scan(id(s)?, p)?.rows.as_ref() {
-        [] => {}
-        [[_, _, k]] if *k != sparq_core::dict::NO_ID => {
-            let mut miss = false;
-            for triple in patterns {
-                if let (TermPattern::Variable(_), NamedNodePattern::NamedNode(p)) =
-                    (&triple.subject, &triple.predicate)
-                {
-                    if scan(*k, p)?.rows.is_empty() {
-                        miss = true;
-                        break;
-                    }
-                }
-            }
-            if !miss {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    let body = sparq_engine::json::to_sparql_json_rows(variables, &[]);
-    // A late result must go through the normal budget error mapping.
-    if budget
-        .deadline
-        .is_some_and(|end| std::time::Instant::now() >= end)
-    {
-        return None;
-    }
-    Some(body)
+    [s, p, o].iter().all(|iri| iri.as_str().len() <= 1024)
+        && crate::small_query::can_probe_inline(graph, query)
 }
 
 // Keep the synchronous engine call out of the shared request future.
@@ -7006,7 +6896,9 @@ async fn run_query_pinned(
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
-                if let Some(body) = empty_star_json(gen.snapshot(), &prepared.query, &budget) {
+                if let Some(body) =
+                    crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
+                {
                     return text_response(StatusCode::OK, fmt.select_content_type(), body, head_only);
                 }
                 let shape = StreamShape {
@@ -7018,7 +6910,12 @@ async fn run_query_pinned(
             }
             let cfg = config.clone();
             let pquery = prepared.query;
-            let inline = is_ask && can_inline_ask(gen.snapshot(), &pquery);
+            let small = if is_ask {
+                crate::small_query::ask(gen.snapshot(), &pquery, &budget)
+            } else {
+                None
+            };
+            let inline = small.is_some() || (is_ask && can_inline_ask(gen.snapshot(), &pquery));
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
@@ -7026,11 +6923,15 @@ async fn run_query_pinned(
                     if let Some(select) = select {
                         render_select(&gen, &select, fmt, head_only, &budget, &cfg)
                     } else {
-                        match sparq_engine::ask_prepared_with_budget(
-                            gen.snapshot(),
-                            &pquery,
-                            &budget,
-                        ) {
+                        let answer = match small {
+                            Some(value) => Ok(value),
+                            None => sparq_engine::ask_prepared_with_budget(
+                                gen.snapshot(),
+                                &pquery,
+                                &budget,
+                            ),
+                        };
+                        match answer {
                             Ok(value) => {
                                 let (body, ct) = match fmt {
                                     Format::Xml => {
@@ -12219,19 +12120,30 @@ mod inline_probe_tests {
     const HIT: &str = "PREFIX ex: <urn:> ASK { ex:s ex:p ex:o }";
 
     // The query registry installs a cancellation token, forcing the worker.
-    async fn check_star_dispatch(
-        request: impl std::future::Future<Output = Response>,
-        proven_empty: bool,
-    ) -> Response {
-        if proven_empty && !cfg!(feature = "query-registry") {
-            request.now_or_never().expect("admitted empty star yielded")
-        } else {
+    async fn check_inline(request: impl std::future::Future<Output = Response>) -> Response {
+        if cfg!(feature = "query-registry") {
             request.await
+        } else {
+            request.now_or_never().expect("admitted small join yielded")
         }
     }
 
+    /// The document with its rows sorted. A join without ORDER BY may return
+    /// them in any order.
+    async fn rows_sorted(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(rows) = document["results"]["bindings"].as_array_mut() {
+            rows.sort_by_key(|row| row.to_string());
+        }
+        document.to_string()
+    }
+
     #[tokio::test]
-    async fn empty_star_matches_worker_for_misses_and_declines_live_joins() {
+    async fn small_joins_answer_on_first_poll_and_match_the_worker() {
         let mut ttl = String::from("@prefix : <urn:> . :other :p :x ; :q :y ; :r :z .");
         // Exercise every combination of empty, singleton and larger ranges.
         for n in 0..27 {
@@ -12267,20 +12179,12 @@ mod inline_probe_tests {
         for n in 0..27 {
             let seed = format!(":s{n} :p ?c .");
             let edges = "?c :q ?a . ?c :r ?b .";
-            let empty = n % 3 == 0 || (n % 3 == 1 && (n / 3 % 3 == 0 || n / 9 == 0));
             for body in [
                 format!("{seed} {edges}"),
                 format!("{edges} {seed}"),
                 format!("?c :q {} . {seed} ?c :r {} .", variable(), variable()),
             ] {
                 let text = format!("PREFIX : <urn:> SELECT ?b ?missing ?c ?a WHERE {{ {body} }}");
-                let query = crate::exec::prepare(&text).unwrap().query;
-                let budget = make_budget(&raw.config, true);
-                assert_eq!(
-                    empty_star_json(raw.current().snapshot(), &query, &budget).is_some(),
-                    empty,
-                    "{text}"
-                );
                 for head_only in [false, true] {
                     let run = run_query_pinned(
                         &raw,
@@ -12291,7 +12195,7 @@ mod inline_probe_tests {
                         raw.current(),
                         &dataset,
                     );
-                    let got = check_star_dispatch(run, empty).await;
+                    let got = check_inline(run).await;
                     // Invoke the regular worker directly on the same snapshot and budget.
                     let expected = stream_select_json(
                         raw.current(),
@@ -12312,19 +12216,16 @@ mod inline_probe_tests {
                     assert_eq!(expected.status(), StatusCode::OK);
                     assert_eq!(got.status(), expected.status());
                     assert_eq!(got.headers(), expected.headers());
-                    let bytes = |r: Response| axum::body::to_bytes(r.into_body(), 4096);
-                    assert_eq!(
-                        bytes(got).await.unwrap(),
-                        bytes(expected).await.unwrap(),
-                        "{text}"
-                    );
+                    let got = rows_sorted(got).await;
+                    assert_eq!(got.is_empty(), head_only);
+                    assert_eq!(got, rows_sorted(expected).await, "{text}");
                 }
             }
         }
     }
 
     #[tokio::test]
-    async fn empty_star_still_requires_admission_and_a_live_budget() {
+    async fn small_joins_still_require_admission_and_a_live_budget() {
         let graph = Graph::load_str(DATA, "nt").unwrap();
         let config = ServerConfig {
             max_concurrent: 1,
@@ -12356,74 +12257,58 @@ mod inline_probe_tests {
         let slot = state.try_stream_worker().unwrap();
         assert_eq!(run(&state).await.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(slot);
-        let response = check_star_dispatch(run(&state), true).await;
+        let response = check_inline(run(&state)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(run(&expired).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    #[test]
-    fn empty_star_respects_limits_and_dataset_scope() {
-        let mut graph = Graph::load_str(DATA, "nt").unwrap();
-        let star = "<urn:o> <urn:p> ?k . ?k <urn:p> ?v";
-        let prepare = |text: &str| crate::exec::prepare(text).unwrap().query;
-        let query = prepare(&format!("SELECT * WHERE {{ {star} }}"));
-        let unlimited = QueryBudget::default();
-        assert!(empty_star_json(&graph, &query, &unlimited).is_some());
-        let compressed = graph.fork().into_compressed();
-        assert!(empty_star_json(&compressed, &query, &unlimited).is_none());
-        for budget in [
-            QueryBudget {
-                max_rows: Some(1),
-                ..Default::default()
-            },
-            QueryBudget {
-                max_bytes: Some(1),
-                ..Default::default()
-            },
-            QueryBudget {
-                deadline: Some(std::time::Instant::now()),
-                ..Default::default()
-            },
-            QueryBudget::cancelled_by(Default::default()),
+    #[tokio::test]
+    async fn small_join_asks_match_worker_responses() {
+        let ttl = "@prefix : <urn:> . :s :p :o, :q ; :r 1 . :o :p :s . :q :r 2 .";
+        let graph = Graph::load_str(ttl, "turtle").unwrap();
+        let worker = AppState::new(graph.fork().into_compressed());
+        let raw = AppState::new(graph);
+        let dataset = DatasetOverride::default();
+        for (body, value) in [
+            ("?s :p :o", true),
+            ("?s :p ?o . ?o :p ?s", true),
+            (":s :p ?o . ?o :r 2", true),
+            (":s :p ?o . ?o :r 1", false),
+            (":s :absent ?o", false),
         ] {
-            assert!(empty_star_json(&graph, &query, &budget).is_none());
+            let text = format!("PREFIX : <urn:> ASK {{ {body} }}");
+            for (accept, head) in [
+                ("application/sparql-results+json", false),
+                ("application/sparql-results+xml", false),
+                ("application/sparql-results+json", true),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::ACCEPT, accept.parse().unwrap());
+                let run = |state| {
+                    run_query(
+                        state,
+                        ParsedQuery::parse(&text),
+                        &headers,
+                        head,
+                        ExplainMode::Off,
+                        state.current(),
+                        &dataset,
+                    )
+                };
+                let got = check_inline(run(&raw)).await;
+                let expected = run(&worker).await;
+                assert_eq!(got.status(), StatusCode::OK);
+                assert_eq!(got.headers(), expected.headers());
+                let bytes = |r: Response| axum::body::to_bytes(r.into_body(), 4096);
+                let got = bytes(got).await.unwrap();
+                assert_eq!(got, bytes(expected).await.unwrap(), "{text}");
+                assert_eq!(got.is_empty(), head);
+                if !head {
+                    let text = std::str::from_utf8(&got).unwrap();
+                    assert!(text.contains(&value.to_string()));
+                }
+            }
         }
-        for text in [
-            format!("SELECT * FROM <urn:g> WHERE {{ {star} }}"),
-            format!("SELECT * WHERE {{ {star} }} LIMIT 1"),
-            format!("SELECT * WHERE {{ {{ {star} }} UNION {{ ?s ?p ?o }} }}"),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k . ?other <urn:p> ?v }".into(),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k . ?k ?p ?v }".into(),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k OPTIONAL { ?k <urn:p> ?v } }".into(),
-            format!("SELECT ?{} WHERE {{ {star} }}", "x".repeat(257)),
-            format!(
-                "SELECT * WHERE {{ {star} . {} }}",
-                "?k <urn:p> ?v . ".repeat(7)
-            ),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k . <urn:s> <urn:p> ?k }".into(),
-            "SELECT * WHERE { <urn:s> <urn:p> ?k . ?x <urn:p> ?v }".into(),
-        ] {
-            assert!(
-                empty_star_json(&graph, &prepare(&text), &unlimited).is_none(),
-                "{text}"
-            );
-        }
-        let view = sparq_engine::DatasetView {
-            base: &graph,
-            named: Default::default(),
-            default: sparq_engine::DefaultGraphMode::Empty,
-        };
-        assert!(
-            sparq_engine::with_view(&view, || empty_star_json(&graph, &query, &unlimited))
-                .is_none()
-        );
-        let [s, p, o] = graph
-            .iter_ids()
-            .next()
-            .unwrap()
-            .map(|id| graph.dict().term(id));
-        graph.remove_triple(s, p, o).unwrap();
-        assert!(empty_star_json(&graph, &query, &unlimited).is_none());
     }
 
     #[tokio::test]

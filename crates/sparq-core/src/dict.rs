@@ -1675,6 +1675,14 @@ impl Dict {
         self.find_term(hash, term).unwrap_or(NO_ID)
     }
 
+    /// Returns the id of an IRI, else `NO_ID`: `lookup` without a `Term`.
+    #[inline]
+    pub fn lookup_iri(&self, iri: &str) -> Id {
+        let (prefix, suffix) = split_iri(iri);
+        let hash = hash_iri_parts(prefix, suffix);
+        self.find_iri_parts(hash, prefix, suffix).unwrap_or(NO_ID)
+    }
+
     /// Returns the id for a literal given its components, else `NO_ID` — `lookup`
     /// without constructing an `oxrdf::Term` (the fast path for resolving computed
     /// BIND/aggregate values against the dictionary). Canonical small `xsd:integer`s
@@ -3467,6 +3475,8 @@ mod tests {
                 assert_eq!(base.intern_iri(&iri), id);
                 assert_eq!(base.term(id), term);
                 assert_eq!(base.lookup(&term), id);
+                assert_eq!(base.lookup_iri(&iri), id);
+                assert_eq!(base.lookup_iri(&format!("{iri}x")), NO_ID);
                 assert_eq!(base.len(), 1);
             }
         }
