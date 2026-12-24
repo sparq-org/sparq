@@ -543,7 +543,8 @@ std::thread_local! {
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static LAST_COLUMN_SEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
-    pub(super) static KEYED_STAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static KEYED_STAR_STEPS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static MERGED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1482,12 +1483,12 @@ fn keyed_star_matches_materialized_joins_in_order() {
         ("?s ?u", shared, false),
     ] {
         let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
-        KEYED_STAR.take();
+        KEYED_STAR_STEPS.take();
         let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
-        assert!(!KEYED_STAR.take());
+        assert!(KEYED_STAR_STEPS.take().is_none());
         assert_eq!(expected.rows.is_empty(), body == disjoint);
         let got = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(KEYED_STAR.take(), eligible && pso, "{q}");
+        assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
         assert_eq!(got.vars, expected.vars);
         assert!(got.rows == expected.rows, "{q}");
     }
@@ -1497,9 +1498,49 @@ fn keyed_star_matches_materialized_joins_in_order() {
         let err = bind_join_run_grouping::cancel_at(1024..4096, 0, |budget| {
             crate::query_with_budget(&g, &q, budget).unwrap_err()
         });
-        assert!(KEYED_STAR.take());
+        assert!(KEYED_STAR_STEPS.take().is_some());
         assert_eq!(err, "query budget exceeded (cancelled)");
     }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn keyed_star_skips_gaps_in_the_second_payload() {
+    let keys: Vec<_> = (1..=1024).map(|i| [1, 2, i * 64]).collect();
+    // Initially both payloads trail the first key. Every seek in x misses
+    // until the first match, so y must advance even on a miss. After that
+    // match y leads and x contains every key in the second gap.
+    let x: Vec<_> = (1..=65_536)
+        .filter(|k| *k >= 32_768 || k % 64 != 0)
+        .map(|k| [3, k, 4])
+        .collect();
+    let y: Vec<_> = [1, 32_768]
+        .into_iter()
+        .chain(65_536..=131_072)
+        .map(|k| [5, k, 6])
+        .collect();
+    let rows = merge_keyed_star(&keys, &keys, &x, Some(&y));
+    assert_eq!(
+        rows,
+        [
+            Row::from_slice(&[32_768, 4, 6]),
+            Row::from_slice(&[65_536, 4, 6])
+        ]
+    );
+    // Neither gap should require visiting each candidate key.
+    let steps = KEYED_STAR_STEPS.take().unwrap();
+    assert!(steps <= 12, "{steps} merge steps");
+
+    // A denser second subject range starts a sparse batch. A gap may
+    // discard the rest of that batch but must skip subsequent batches.
+    let dense: Vec<_> = (1..=65_536).map(|i| [1, 2, i]).collect();
+    assert_eq!(merge_keyed_star(&keys, &dense, &x, Some(&y)), rows);
+    let steps = KEYED_STAR_STEPS.take().unwrap();
+    assert!(steps <= 12 + 2 * 8, "{steps} batched merge steps");
 }
 
 #[cfg(all(
@@ -1546,9 +1587,13 @@ fn keyed_star_incoming_probe_matches_both_hash_orders() {
         budget::with_budget(&live, || {
             let general = || eval_join_tree(&g, &prepared, &tree, &[], None);
             let expected = general();
-            KEYED_STAR.take();
+            KEYED_STAR_STEPS.take();
             let actual = try_keyed_star(&g, &prepared, &tree).unwrap_or_else(general);
-            assert_eq!(KEYED_STAR.take(), direct && pso, "{common} {edges}");
+            assert_eq!(
+                KEYED_STAR_STEPS.take().is_some(),
+                direct && pso,
+                "{common} {edges}"
+            );
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.sorted_by, expected.sorted_by);
             assert_eq!(actual.rows, expected.rows);

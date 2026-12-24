@@ -4025,7 +4025,7 @@ pub(super) fn try_keyed_star(
             }
             let vars = vec![key.clone(), source];
             #[cfg(test)]
-            wcoj_tests::KEYED_STAR.set(true);
+            wcoj_tests::KEYED_STAR_STEPS.set(Some(0)); // Direct probe, no merge steps.
             if keys.rows.is_empty() {
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
@@ -4052,9 +4052,6 @@ pub(super) fn try_keyed_star(
         Some(y) => Some(range(y, Perm::Pso)?),
         None => None,
     };
-    #[cfg(test)]
-    wcoj_tests::KEYED_STAR.set(true);
-
     let rows = merge_keyed_star(left, right, payload, second);
     Some(Bindings::new(vars, rows, sorted_by))
 }
@@ -4074,9 +4071,9 @@ fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
     &rows[equal_run_len(rows, below)..]
 }
 
-/// Intersect the two unique subject ranges and one payload on the same
-/// ID. With two payloads, seek the second only for surviving subjects and
-/// expand in the original left-major order.
+/// Intersect the two unique subject ranges and all required payloads.
+/// Seek the payloads when both subject ranges agree and expand in the
+/// original left-major order.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
@@ -4122,13 +4119,16 @@ fn merge_star<'a, const SPARSE: bool>(
         if stop(rows.len()) {
             break;
         }
+        // Either payload can rule out a gap, including the remaining
+        // probes in a batch that was started before the last seek.
+        let payload_key = match second {
+            Some([q, ..]) => p[1].max(q[1]),
+            Some([]) => break,
+            None => p[1],
+        };
         let probe: Option<(&[Id; 3], bool)> = batch.as_mut().and_then(Iterator::next);
         let key = if let Some((&[_, _, key], found)) = probe {
-            if !found {
-                continue;
-            }
-            payload = &payload[bind_seek(payload, 1, key)..];
-            if payload.first().is_none_or(|row| row[1] != key) {
+            if !found || key < payload_key {
                 continue;
             }
             key
@@ -4136,7 +4136,7 @@ fn merge_star<'a, const SPARSE: bool>(
             let (Some(u), Some(v)) = (left.first(), right.first()) else {
                 break;
             };
-            let key = u[2].max(v[2]).max(p[1]);
+            let key = u[2].max(v[2]).max(payload_key);
             // Incoming edges are the shortest range. Let them skip
             // gaps before advancing either subject list.
             if second.is_none() && p[1] < key {
@@ -4159,23 +4159,26 @@ fn merge_star<'a, const SPARSE: bool>(
                 right = skip_below(right, 2, key);
                 continue;
             }
-            if p[1] < key {
-                payload = &payload[bind_seek(payload, 1, key)..];
-                continue;
-            }
             left = &left[1..];
             right = &right[1..];
             key
         };
 
+        // Seek both payloads before testing either hit. Even when the
+        // first misses, the second can skip a whole gap of candidate keys.
+        let seek = |range: &mut &[[Id; 3]]| {
+            *range = &range[bind_seek(range, 1, key)..];
+            range.first().is_some_and(|row| row[1] == key)
+        };
+        let first_hit = seek(&mut payload);
+        let second_hit = second.as_mut().is_none_or(seek);
+        if !first_hit || !second_hit {
+            continue;
+        }
+
         let (matches, rest) = payload.split_at(equal_run_len(payload, |r| r[1] == key));
         payload = rest;
         if let Some(rhs) = &mut second {
-            *rhs = &rhs[bind_seek(rhs, 1, key)..];
-            let Some(first) = rhs.first() else { break };
-            if first[1] != key {
-                continue;
-            }
             let n = equal_run_len(rhs, |r| r[1] == key);
             for x in matches {
                 for y in &rhs[..n] {
@@ -4195,6 +4198,8 @@ fn merge_star<'a, const SPARSE: bool>(
             }
         }
     }
+    #[cfg(test)]
+    wcoj_tests::KEYED_STAR_STEPS.set(Some(steps));
     rows
 }
 

@@ -129,6 +129,106 @@ fn select_bindings(
     eval_query_root(graph, local, pattern)
 }
 
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+fn select_deadline() -> crate::QueryBudget {
+    crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn empty_range_leaves_wide_projection_to_select() {
+    // All terms exist, but the last predicate never has :s as its object.
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :s :p :t . :t :q :u . :u :r :v .",
+        "turtle",
+    )
+    .unwrap();
+    let extra = (0..256).map(|i| format!(" ?v{i}")).collect::<String>();
+    let q = crate::PreparedQuery::parse(&format!(
+        "PREFIX : <urn:> SELECT ?s{extra} WHERE {{ ?s :p ?t . ?t :q ?u . ?u :r :s }}"
+    ))
+    .unwrap();
+    let spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = q.query()
+    else {
+        panic!()
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        panic!()
+    };
+    let deadline = select_deadline();
+    let input = budget::with_budget(&deadline, || {
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+    })
+    .unwrap();
+    assert!(input.rows.is_empty());
+    assert!(
+        input.vars.is_empty(),
+        "projection would search these columns"
+    );
+    let result = crate::query_prepared_with_budget(&g, &q, &deadline).unwrap();
+    assert_eq!(&result.vars, variables);
+    assert!(result.is_empty());
+    assert_eq!(
+        crate::count_prepared_with_budget(&g, &q, &deadline).unwrap(),
+        0
+    );
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join",
+    not(target_arch = "wasm32"),
+    not(feature = "yannakakis")
+))]
+#[test]
+fn deadline_keeps_single_pattern_scans_and_ask_probes() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a a :T ; :p :b . :b :p :c . :x :member :a, :b .",
+        "turtle",
+    )
+    .unwrap();
+    let deadline = select_deadline();
+    let prepare = |q: &str| prepare_without_rewrite(&format!("PREFIX : <urn:> {q}"));
+    // A missing term, a missing combination of known terms and a hit.
+    for (subject, hit) in [(":missing", false), (":b", false), (":a", true)] {
+        let ask = prepare(&format!("ASK {{ {subject} a :T }}"));
+        let select = prepare(&format!("SELECT ?t WHERE {{ {subject} a ?t }}"));
+        BGP_PREPARATIONS.set(0);
+        filter_probe::ROOT_CHECKED.set(false);
+        let answer = crate::ask_prepared_with_budget(&g, &ask, &deadline).unwrap();
+        assert_eq!(answer, hit, "{subject}");
+        let json = crate::query_json_prepared_with_budget(&g, &select, &deadline).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(result["head"]["vars"], serde_json::json!(["t"]));
+        let expected = if hit {
+            serde_json::json!([{"t": {"type": "uri", "value": "urn:T"}}])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(result["results"]["bindings"], expected, "{subject}");
+        // The index count and direct JSON scan need no join preparation.
+        assert_eq!(BGP_PREPARATIONS.take(), 0, "{subject}");
+        assert!(!filter_probe::ROOT_CHECKED.take(), "{subject}");
+    }
+
+    let union = prepare(
+        "ASK { ?s a :T ; :p :b .
+           { ?x :member ?s, ?o . ?o a ?t FILTER(?o != ?s) } UNION
+           { ?x :member ?s, ?o . ?o :p ?v FILTER(?o != ?s) } }",
+    );
+    assert!(crate::ask_prepared_with_budget(&g, &union, &deadline).unwrap());
+    assert!(filter_probe::ROOT_CHECKED.take());
+    assert_eq!(BGP_PREPARATIONS.take(), 3, "prefix and both arms");
+}
+
 #[cfg(all(test, feature = "dp-planner"))]
 #[test]
 fn cancelled_merge_stops_before_projection() {
@@ -1489,6 +1589,23 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.len(), n);
             assert_eq!(actual.rows, expected.rows, "{q}");
+
+            // The server supplies the original predicate FILTER and a live deadline.
+            #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+            {
+                IRI_FILTER_USED.set(false);
+                wcoj_tests::KEYED_STAR_STEPS.take();
+                BGP_PREPARATIONS.set(0);
+                let live =
+                    crate::query_prepared_with_budget(&g, &prepared, &select_deadline()).unwrap();
+                assert!(IRI_FILTER_USED.take(), "{q}");
+                if indexed {
+                    assert_eq!(BGP_PREPARATIONS.take(), 1, "{q}");
+                }
+                assert!(wcoj_tests::KEYED_STAR_STEPS.take().is_none(), "{q}");
+                assert_eq!(live.vars, expected.vars);
+                assert_eq!(live.rows, expected.rows, "{q}");
+            }
         }
     }
 }

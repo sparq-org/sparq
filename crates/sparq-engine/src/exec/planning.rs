@@ -480,23 +480,23 @@ pub(super) fn eval_bgp_dp(
     output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
     let plain_select = match output {
-        BgpOutput::PlainSelect(vars) => Some(vars),
+        BgpOutput::PlainSelect(vars) => {
+            // Only this root has all required ranges and restores the header
+            // itself. Reuse their counts without building input columns.
+            if budget::active() {
+                #[cfg(test)]
+                bind_join_run_grouping::RANGE_CHECKED.set(true);
+                let empty = prepared.iter().any(|p| p.est == 0);
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                let empty = empty || singleton_misses(graph, prepared);
+                if empty {
+                    return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
+                }
+            }
+            Some(vars)
+        }
         BgpOutput::General(_) => None,
     };
-    // Plain SELECT has no optional or seeded inputs. A zero range count
-    // from the store rules out every solution before tree enumeration.
-    if plain_select.is_some() && budget::active() {
-        #[cfg(test)]
-        bind_join_run_grouping::RANGE_CHECKED.set(true);
-        let empty = prepared.iter().any(|p| p.est == 0);
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        let empty = empty || singleton_misses(graph, prepared);
-        if empty {
-            // SELECT supplies the final columns. Leave it no input
-            // columns to search for each projected variable.
-            return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
-        }
-    }
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
     let result = if let DpAccess::Indexed(cost) = access {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
