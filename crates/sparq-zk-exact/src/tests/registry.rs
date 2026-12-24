@@ -462,12 +462,12 @@ fn replay(
     for k in &mut twin.issuers {
         let sk = authority_for(&k.method);
         let mut leaves: Vec<Fr> = vec![Fr::from(7u64)];
-        leaves.extend(
-            issued
-                .iter()
-                .filter(|(c, _)| c.method == k.method)
-                .map(|(_, m)| *m),
-        );
+        // Some selections repeat a credential on purpose. A registry lists it once.
+        for (c, m) in &issued {
+            if c.method == k.method && !leaves.contains(m) {
+                leaves.push(*m);
+            }
+        }
         let reg = Registry::new(leaves).unwrap();
         let root = reg.sign(&sk, &k.method, k.schema, 1);
         k.key = IssuerKey::Registry {
