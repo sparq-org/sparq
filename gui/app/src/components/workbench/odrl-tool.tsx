@@ -25,6 +25,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { toolById, TIER_META } from "@/data/tools";
+import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
+import { WorkbenchTurtleEditor } from "@/components/workbench/turtle-editor";
 import { useEngine } from "@/lib/engine-context";
 import { isTauriRuntime, nativeOdrlPreview } from "@/lib/tauri-ipc";
 import {
@@ -73,30 +75,36 @@ function parseSelect(json: string): SparqlResults | null {
 // Small render helpers.
 // ---------------------------------------------------------------------------
 
-function LabeledTextarea({
+/** A highlighting editor sized as one resizable field of the form. */
+function LabeledEditor({
+  editor: Editor,
   label,
   value,
   onChange,
   hook,
-  rows,
+  height,
 }: {
+  editor: typeof WorkbenchTurtleEditor | typeof WorkbenchSparqlEditor;
   label: string;
   value: string;
   onChange: (v: string) => void;
-  hook: string;
-  rows: number;
+  hook: `data-${string}`;
+  /** Tailwind height class for the initial size. */
+  height: string;
 }) {
   return (
     <div className="flex flex-col gap-1">
       <span className="text-xs font-medium text-muted-foreground">{label}</span>
-      <textarea
-        {...{ [hook]: "" }}
+      <Editor
         value={value}
-        onChange={(e) => onChange(e.target.value)}
-        rows={rows}
-        spellCheck={false}
-        aria-label={label}
-        className="w-full resize-y rounded-md border bg-background p-2 font-mono text-xs outline-none focus:ring-2 focus:ring-ring"
+        onChange={onChange}
+        ariaLabel={label}
+        textareaData={{ [hook]: "" }}
+        tabIndents={false}
+        className={cn(
+          "min-h-16 flex-none resize-y overflow-hidden rounded-md border focus-within:ring-2 focus-within:ring-ring",
+          height,
+        )}
       />
     </div>
   );
@@ -307,12 +315,13 @@ export function OdrlTool() {
 
       {/* Authoring: policy + dataset. */}
       <div className="grid gap-3 p-3 md:grid-cols-2">
-        <LabeledTextarea
+        <LabeledEditor
+          editor={WorkbenchTurtleEditor}
           label="ODRL policy (Turtle)"
           value={policy}
           onChange={setPolicy}
           hook="data-odrl-policy"
-          rows={12}
+          height="h-72"
         />
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-3 text-xs">
@@ -339,12 +348,13 @@ export function OdrlTool() {
             </label>
           </div>
           {datasetSource === "sample" ? (
-            <LabeledTextarea
+            <LabeledEditor
+              editor={WorkbenchTurtleEditor}
               label="Sample dataset (TriG)"
               value={sampleDataset}
               onChange={setSampleDataset}
               hook="data-odrl-dataset"
-              rows={9}
+              height="h-60"
             />
           ) : (
             <p className="rounded-md border bg-card p-2 text-xs text-muted-foreground">
@@ -399,12 +409,13 @@ export function OdrlTool() {
 
       {/* The SAME query every pane runs. */}
       <div className="px-3 pb-3">
-        <LabeledTextarea
+        <LabeledEditor
+          editor={WorkbenchSparqlEditor}
           label="SPARQL query (run ungated + per requester through the gated view)"
           value={query}
           onChange={setQuery}
           hook="data-odrl-query"
-          rows={4}
+          height="h-28"
         />
       </div>
 

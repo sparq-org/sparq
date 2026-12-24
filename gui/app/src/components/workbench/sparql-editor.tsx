@@ -57,6 +57,13 @@ export interface SparqlEditorProps {
   /** id for the textarea (so the e2e harness + an external `<label htmlFor>` can target it). */
   id?: string;
   className?: string;
+  /** `data-*` hooks for the textarea (the outer `className` sizes the editor). */
+  textareaData?: Record<`data-${string}`, string>;
+  /**
+   * Whether Tab / Shift+Tab indent. Turn it off where the editor is one field of a form, so the
+   * keyboard can still move past it. Defaults to true.
+   */
+  tabIndents?: boolean;
 }
 
 /**
@@ -71,6 +78,8 @@ export function WorkbenchSparqlEditor({
   ariaLabel = "SPARQL query editor",
   id,
   className,
+  textareaData,
+  tabIndents = true,
 }: SparqlEditorProps) {
   const preRef = React.useRef<HTMLPreElement>(null);
 
@@ -88,10 +97,10 @@ export function WorkbenchSparqlEditor({
   // Ctrl+Enter → run query) is always called after so its own keys still fire.
   const mergedKeyDown = React.useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      handleEditorKeyDown(e, "#", onChange);
+      if (tabIndents || e.key !== "Tab") handleEditorKeyDown(e, "#", onChange);
       onKeyDown?.(e);
     },
-    [onChange, onKeyDown],
+    [onChange, onKeyDown, tabIndents],
   );
 
   const tokens = React.useMemo(() => tokenizeSparql(value), [value]);
@@ -113,6 +122,8 @@ export function WorkbenchSparqlEditor({
         <pre
           ref={preRef}
           aria-hidden="true"
+          // Overflowing scrollers become Tab stops in Chromium; the textarea is the one control.
+          tabIndex={-1}
           className={cn(
             "pointer-events-none absolute inset-0 m-0 overflow-auto",
             EDITOR_PAD_CLASS,
@@ -136,6 +147,7 @@ export function WorkbenchSparqlEditor({
             `spellCheck` off — SPARQL is not prose. The id stays `repl-query` so the existing
             tauri-driver e2e (gui/e2e/run-e2e.mjs) keeps finding the editor. */}
         <textarea
+          {...textareaData}
           id={id}
           aria-label={ariaLabel}
           value={value}

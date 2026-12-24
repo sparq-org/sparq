@@ -56,6 +56,13 @@ export interface TurtleEditorProps {
   /** Placeholder text shown when the textarea is empty. */
   placeholder?: string;
   className?: string;
+  /** `data-*` hooks for the textarea (the outer `className` sizes the editor). */
+  textareaData?: Record<`data-${string}`, string>;
+  /**
+   * Whether Tab / Shift+Tab indent. Turn it off where the editor is one field of a form, so the
+   * keyboard can still move past it. Defaults to true.
+   */
+  tabIndents?: boolean;
 }
 
 /**
@@ -75,6 +82,8 @@ export function WorkbenchTurtleEditor({
   id,
   placeholder,
   className,
+  textareaData,
+  tabIndents = true,
 }: TurtleEditorProps) {
   const preRef = React.useRef<HTMLPreElement>(null);
 
@@ -92,10 +101,10 @@ export function WorkbenchTurtleEditor({
   // always called after so its own keys still fire.
   const mergedKeyDown = React.useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      handleEditorKeyDown(e, "#", onChange);
+      if (tabIndents || e.key !== "Tab") handleEditorKeyDown(e, "#", onChange);
       onKeyDown?.(e);
     },
-    [onChange, onKeyDown],
+    [onChange, onKeyDown, tabIndents],
   );
 
   const tokens = React.useMemo(() => tokenizeTurtle(value), [value]);
@@ -108,6 +117,8 @@ export function WorkbenchTurtleEditor({
         <pre
           ref={preRef}
           aria-hidden="true"
+          // Overflowing scrollers become Tab stops in Chromium; the textarea is the one control.
+          tabIndex={-1}
           className={cn(
             "pointer-events-none absolute inset-0 m-0 overflow-auto",
             EDITOR_PAD_CLASS,
@@ -130,6 +141,7 @@ export function WorkbenchTurtleEditor({
         {/* Editing layer: transparent text (so the highlight shows through) but a visible caret.
             `spellCheck` off — Turtle is not prose. */}
         <textarea
+          {...textareaData}
           id={id}
           aria-label={ariaLabel}
           value={value}
