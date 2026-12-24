@@ -1562,10 +1562,10 @@ jobs:
     # the pinned suite, runs the runner with --nocapture, and re-checks the printed
     # `ODRL suite scenarios pass N / fail M / not-implemented K (floor F)` line as
     # the same belt-and-braces `>= floor` gate the other ratchet jobs use. The
-    # runner's own `assert!(pass >= ODRL_SUITE_FLOOR)` is the primary gate. Honest
-    # baseline: 59/68 pass; the 9 remaining are a documented not-implemented bucket
-    # (LogicalConstraint/odrl:and, party/asset collections, the odrl:use
-    # umbrella-action divergence, duty-unknown) that never fails the gate. Never
+    # runner's own `assert!(pass >= ODRL_SUITE_FLOOR)` is the primary gate. The one
+    # case short of the suite is a documented divergence (a duty nobody has reported
+    # on) that never fails the gate; the runner also requires all 68 under the opt-in
+    # DutyMode::UnlessViolated. Never
     # lower the ratchet (raise ODRL_SUITE_FLOOR as the fragment grows).
     name: SolidLab ODRL conformance (ratchet — pass >= 59)
     runs-on: ubuntu-latest

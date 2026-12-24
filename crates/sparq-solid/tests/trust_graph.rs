@@ -442,6 +442,11 @@ fn a_lapsed_credential_is_neither_installed_nor_kept() {
     assert_eq!(present(&mut store, &cred, deadline + 1), (0, false));
     // Not even a session whose clock is behind finds the grant.
     assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+
+    // Nor is one issued after the time it is presented at.
+    let issued = cred.issued_at_unix_secs;
+    assert_eq!(present(&mut store, &cred, issued - 1), (0, false));
+    assert_eq!(present(&mut store, &cred, issued), (1, false));
 }
 
 /// A static re-materialization rebuilds the view without trust grants, so a verdict from

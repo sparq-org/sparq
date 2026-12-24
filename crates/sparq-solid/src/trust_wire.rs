@@ -272,7 +272,7 @@ impl PodStore {
     /// it rests on changes; see the module docs for what retracts one.
     ///
     /// `now_unix_secs` is the trusted current time. It decides which certification windows
-    /// are open, and a grant already past its deadline is not installed.
+    /// are open, and only a grant in its validity period at that time is installed.
     ///
     /// # Errors
     ///
@@ -411,10 +411,10 @@ impl PodStore {
         let mut grants =
             derive_conditional_grants(&admit_static(credential, &rules, target), abac_rule_n3)?;
         if let Some(now) = now {
-            // The policy was consulted for `target` alone, so a rule naming other resources
-            // grants nothing on them here; and a lapsed grant could never apply.
+            // Only grants on `target` that are in their validity period at `now`.
             grants.retain(|g| {
-                g.not_after_unix_secs >= now
+                credential.issued_at_unix_secs <= now
+                    && g.not_after_unix_secs >= now
                     && matches!(&g.grant.object, Term::NamedNode(o) if o == target)
             });
         }

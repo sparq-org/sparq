@@ -60,7 +60,7 @@ CRATES_DIR = REPO_ROOT / "crates"
 WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
 
 
-def _load_execution_guard():
+def _import_sibling():
     """The C1 guard's module: the executor model and the written-reason allowlist are
     its, and this script asks the same questions of them per feature."""
     path = Path(__file__).resolve().parent / "check-feature-test-execution.py"
@@ -70,7 +70,7 @@ def _load_execution_guard():
     return module
 
 
-_cfte = _load_execution_guard()
+_cfte = _import_sibling()
 COVERAGE_SH = _cfte.COVERAGE_SH
 REASONS_PATH = _cfte.ALLOWLIST_PATH
 
