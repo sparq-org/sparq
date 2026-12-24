@@ -1959,7 +1959,7 @@ pub(crate) async fn restore_history<S: Store + 'static>(
                         uri,
                         relation: Some(("target", container)),
                     },
-                    CommitSnapshot::Ready(snapshot.clone()),
+                    CommitSnapshot::Ready(Box::new(snapshot.clone())),
                 )),
             )
         } else {
@@ -2734,7 +2734,7 @@ where
             (container, event) => {
                 let pending = match event {
                     Some((event, CommitSnapshot::Ready(snapshot))) => {
-                        state.notify.commit(&state, event, snapshot)
+                        state.notify.commit(&state, event, *snapshot)
                     }
                     Some((event, CommitSnapshot::Patch(format))) => {
                         state.notify.commit_patch(&state, event, format).await
@@ -2756,12 +2756,12 @@ where
 }
 
 enum CommitSnapshot {
-    Ready(access::Snapshot),
+    Ready(Box<access::Snapshot>),
     Patch(Option<String>),
 }
 
 enum ContentMetadata {
-    Replace(ResourceMeta, Option<ResourceMeta>),
+    Replace(Box<ResourceMeta>, Option<ResourceMeta>),
     Unchanged(Option<ResourceMeta>),
 }
 
@@ -2813,8 +2813,9 @@ async fn write_with_meta<S: Store + 'static, L: Send + 'static>(
     let (snapshot_meta, changed) = match meta {
         ContentMetadata::Replace(mut new, old) => {
             new.pending = false;
-            let changed = (old.clone().unwrap_or_default() != new).then(|| (new.clone(), old));
-            (Some(new), changed)
+            let changed =
+                (old.clone().unwrap_or_default() != *new).then(|| (ResourceMeta::clone(&new), old));
+            (Some(*new), changed)
         }
         ContentMetadata::Unchanged(meta) => (meta, None),
     };
@@ -2830,7 +2831,9 @@ async fn write_with_meta<S: Store + 'static, L: Send + 'static>(
             .to_string(),
         );
         let snapshot = match snapshot_meta {
-            Some(meta) => CommitSnapshot::Ready(access::Snapshot::from_parts(meta, format)),
+            Some(meta) => {
+                CommitSnapshot::Ready(Box::new(access::Snapshot::from_parts(meta, format)))
+            }
             None => CommitSnapshot::Patch(format),
         };
         let uri = uri.to_string();
@@ -3012,7 +3015,7 @@ async fn update<S: Store + 'static>(
         uri,
         req.body.clone(),
         &content_type,
-        ContentMetadata::Replace(rmeta, old_rmeta),
+        ContentMetadata::Replace(Box::new(rmeta), old_rmeta),
         req.admission.clone(),
     )
     .await;
@@ -5728,7 +5731,7 @@ where
         (
             parent.filter(|_| landed),
             w.is_ok()
-                .then_some((event, CommitSnapshot::Ready(snapshot))),
+                .then_some((event, CommitSnapshot::Ready(Box::new(snapshot)))),
         )
     };
     match hold_locks(state, locks, req.admission.clone(), after, write).await {

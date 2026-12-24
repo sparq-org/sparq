@@ -540,7 +540,7 @@ fn radix_chunks<T: Send>(
 
 /// Queue jobs as siblings to bound stack depth. Run the last chunk here so
 /// the caller participates without allocating another job or waiting for a handoff.
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", not(miri)))]
 fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T) + Sync) {
     let n = jobs.len();
     rayon::in_place_scope(|scope| {
@@ -552,6 +552,24 @@ fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T)
                 scope.spawn(move |_| visit(job));
             }
         }
+    });
+}
+
+/// Miri rejects any program that spawns into a Rayon scope: under Tree Borrows a
+/// worker is still inside the call that took `&Scope` when the owner frees it
+/// (rayon-core 1.13.0, `ScopeBase::execute_job_closure`). There, share the queued
+/// jobs through `join` from a helper thread. The last one still runs on the caller.
+#[cfg(all(feature = "parallel", miri))]
+fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T) + Sync) {
+    use rayon::prelude::*;
+    let mut jobs: Vec<_> = jobs.collect();
+    let Some(last) = jobs.pop() else { return };
+    let visit = &visit;
+    std::thread::scope(|scope| {
+        if !jobs.is_empty() {
+            scope.spawn(move || jobs.into_par_iter().with_max_len(1).for_each(visit));
+        }
+        visit(last);
     });
 }
 
@@ -2132,13 +2150,14 @@ mod tests {
         // The second column records input order. Equal leading keys must
         // retain that order even when a worker owns only part of a tie.
         let mut state = 0x1234_abcd_u32;
+        let many = if cfg!(miri) { 515 } else { 4099 }; // Still three chunks.
         for (n, mask) in [
             (0, 0),
             (1, 7),
-            (4099, 0),
-            (4099, 7),
-            (4099, 0xff00_00ff),
-            (4099, u32::MAX),
+            (many, 0),
+            (many, 7),
+            (many, 0xff00_00ff),
+            (many, u32::MAX),
         ] {
             let mut rows: Vec<_> = (0..n)
                 .map(|i| {
@@ -2256,7 +2275,8 @@ mod tests {
         // Full IDs order differently from their low bits. Exercise every
         // rank, including zero, and repeat keys across uneven chunks.
         let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
-        check((0..4099).map(|i| id(i % 256)).collect(), 513, true);
+        let many = if cfg!(miri) { 1027 } else { 4099 };
+        check((0..many).map(|i| id(i % 256)).collect(), 513, true);
         check(vec![Id::MAX, 0, 1, Id::MAX, 0], 2, true);
         check(vec![1, 3, 7], 2, false);
         check(vec![9; 5], 2, false);
@@ -2286,7 +2306,12 @@ mod tests {
             assert_eq!(input, expected);
             assert_eq!(input.as_ptr(), if copy { target } else { original });
         };
-        for len in [1, 2, 7, 12, 37, 38] {
+        let lens: &[usize] = if cfg!(miri) {
+            &[2, 12]
+        } else {
+            &[1, 2, 7, 12, 37, 38]
+        };
+        for &len in lens {
             check(rows.clone(), len);
             check(vec![rows[0]; rows.len()], len);
             let mut long_run = rows.clone();
@@ -2302,6 +2327,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn grouped_permutations_match_waves_and_decline_skew() {
         let (narrow, wide) = radix_test_pools();
         let n = 275_103; // A fixed sampling stride would miss the interleaved subject.
@@ -2391,6 +2417,9 @@ mod tests {
             }
         }
 
+        if cfg!(miri) {
+            return; // The last check needs too many rows to interpret.
+        }
         // The first chunk fits. A dense tail must discard all partial counts.
         let many: Vec<_> = (0u32..262_144)
             .map(|i| [i, i.saturating_sub(261_120), i])
@@ -2432,6 +2461,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn large_build_matches_wave_build_including_dedup_and_fallback() {
         let (narrow, wide) = radix_test_pools();
         let n = 262_147;
@@ -2464,6 +2494,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
         let (narrow, wide) = radix_test_pools();
         // Exercise both dispatches: the SPO sort sees the full input,
@@ -2550,6 +2581,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn concurrent_builds_use_waves_when_all_workers_are_busy() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
@@ -2593,6 +2625,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn large_build_on_small_worker_stacks() {
         check_concurrent_builds(4, 262_147);
         check_concurrent_builds(22, 750_001);
