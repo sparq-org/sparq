@@ -1756,6 +1756,8 @@ fn a_structural_typing_on_its_own_is_not_entailed() {
     }
     // Beside what it describes, the typing adds nothing.
     let conclusion = ":p a rdf:Property , owl:ObjectProperty . \
+         :d a rdf:Property , owl:DatatypeProperty . \
+         :n a rdf:Property , owl:AnnotationProperty . \
          :A rdfs:subClassOf [ a owl:Class ; owl:unionOf _:l ] . \
          _:l a rdf:List ; rdf:first :A ; rdf:rest rdf:nil . rdf:nil a rdf:List .";
     assert_eq!(verdict(premise, conclusion), EntailmentVerdict::Entailed);

@@ -158,7 +158,7 @@ fn decide(
     match unknown {
         None => Ok(true),
         // An inconsistent premise entails even what no refutation expresses.
-        Some(e) => match r.try_premise().map(|()| r.settled()) {
+        Some(e) => match r.try_premise(r.left.get()).map(|()| r.settled()) {
             Ok(Some(Ok(true))) => Ok(true),
             _ => Err(e),
         },
@@ -510,8 +510,9 @@ impl<'a> Refuter<'a> {
     /// Whether the premise and `extra` have a common model.
     fn sat(&self, extra: Vec<Axiom>) -> Result<bool, EntailmentUnknown> {
         // A call with one refutation is spared the check of the premise alone.
-        if self.asked.replace(true) {
-            self.try_premise()?;
+        // It gets a part of the budget, as a refutation can be decided where the premise is not.
+        if self.asked.replace(true) && !self.premise_tried.replace(true) {
+            self.try_premise(self.left.get() / 8)?;
         }
         if let Some(entailed) = self.settled() {
             return entailed.map(|entailed| !entailed);
@@ -527,14 +528,9 @@ impl<'a> Refuter<'a> {
     }
 
     /// Settles every claim if the premise has no model, or is one the reasoner refuses: it
-    /// would refuse the premise with any axioms added too. It gets a part of the budget only,
-    /// since a refutation can be decided where the premise alone is not.
-    fn try_premise(&self) -> Result<(), EntailmentUnknown> {
-        if self.premise_tried.replace(true) {
-            return Ok(());
-        }
-        let part = self.left.get() / 8;
-        let settled = match self.consistency(Vec::new(), part)? {
+    /// would refuse the premise with any axioms added too.
+    fn try_premise(&self, steps: u64) -> Result<(), EntailmentUnknown> {
+        let settled = match self.consistency(Vec::new(), steps)? {
             Ok(Consistency::Inconsistent) => Ok(true),
             Err(UnknownReason::ResourceBudget) => return Ok(()),
             Err(why) => Err(EntailmentUnknown::Reasoner(why)),
