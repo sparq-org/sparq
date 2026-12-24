@@ -107,8 +107,8 @@ wkt = "0.15"
 # Geometry algorithms: DE-9IM relate, convex hull, bounding rect, distances.
 geo = "0.33"
 geo-types = "0.7"
-# Polygon set operations on a 64-bit grid, and the string-line clip that `geo`
-# does not provide. `geo 0.33` pins i_overlay 4.5.x for its own `BooleanOps`.
+# Polygon set operations on a lattice sized to the operands (`geo`'s `BooleanOps`
+# fixes a coarser 32-bit grid), and the string-line clip.
 i_overlay = { version = "7.0.0", default-features = false }
 # R-tree (bulk-loaded STR) over geometry bounding boxes.
 rstar = "0.13"

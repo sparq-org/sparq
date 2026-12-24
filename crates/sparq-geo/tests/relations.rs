@@ -482,6 +482,111 @@ fn polygon_overlay_returns_operand_ordinates_unchanged() {
     }
 }
 
+/// The overlay `POLYGON`s of `a` and `b` for all four operations, each checked
+/// for validity and for shells counter-clockwise and holes clockwise.
+fn valid_overlays(a: &str, b: &str) -> Vec<(String, geo_types::MultiPolygon<f64>)> {
+    use geo::{Validation, Winding};
+    use geo_types::{Geometry, MultiPolygon};
+
+    [lex::intersection, lex::union, lex::difference, lex::sym_difference]
+        .into_iter()
+        .map(|operation| {
+            let result = operation(a, b).unwrap();
+            let polygons = match parse_wkt_literal(&result).unwrap().geometry {
+                Geometry::Polygon(polygon) => MultiPolygon(vec![polygon]),
+                Geometry::MultiPolygon(polygons) => polygons,
+                _ => panic!("expected polygons, got {result}"),
+            };
+            if let Err(error) = polygons.check_validation() {
+                panic!("{error}: {a} {b} {result}");
+            }
+            for polygon in &polygons {
+                assert!(polygon.exterior().is_ccw(), "{result}");
+                assert!(polygon.interiors().iter().all(Winding::is_cw), "{result}");
+            }
+            (result, polygons)
+        })
+        .collect()
+}
+
+#[test]
+fn rectangle_overlays_return_only_operand_ordinates() {
+    use geo::CoordsIter;
+    use rand::prelude::*;
+
+    let mut rng = StdRng::seed_from_u64(7338);
+    let mut check = |centre: f64, extent: f64, decimals: usize| {
+        let mut ordinates = Vec::new();
+        let mut rectangle = || {
+            let mut side = || {
+                let [low, high] = [(); 2].map(|()| {
+                    let offset = rng.random_range(-extent..extent);
+                    format!("{:.decimals$}", centre + offset)
+                });
+                ordinates.extend([&low, &high].map(|v| v.parse::<f64>().unwrap()));
+                (low, high)
+            };
+            let ((x0, x1), (y0, y1)) = (side(), side());
+            format!("POLYGON(({x0} {y0},{x1} {y0},{x1} {y1},{x0} {y1},{x0} {y0}))")
+        };
+        let (a, b) = (rectangle(), rectangle());
+        for (result, polygons) in valid_overlays(&a, &b) {
+            for c in polygons.coords_iter() {
+                assert!(ordinates.contains(&c.x) && ordinates.contains(&c.y), "{a} {b} {result}");
+            }
+        }
+    };
+    for _ in 0..50 {
+        for decimals in [2, 4, 6] {
+            check(5.0, 5.0, decimals);
+            check(0.0, 180.0, decimals);
+            check(500_000.0, 1000.0, decimals);
+        }
+        check(0.0, 9.0, 11);
+    }
+}
+
+#[test]
+fn overlays_of_touching_polygons_are_valid() {
+    for (a, b) in [
+        // A vertex on the other operand's sloping edge, exact in decimal only.
+        ("POLYGON((1 0.7,0.4 1.6,1.3 -0.2,1 0.7))", "POLYGON((0.8 0.8,-0.1 1.3,-0.3 -1,0.8 0.8))"),
+        // The union's hole touches its shell at a vertex.
+        (
+            "POLYGON((1 1.1,0 0.7,0 0.3,-0.4 0.1,0 -0.1,1.5 -0.4,0.8 0.1,1 1.1))",
+            "POLYGON((-0.1 0.5,0.3 1.3,-1.3 0,-0.2 0,0.4 -0.4,0.3 0.1,0.6 0,-0.1 0.5))",
+        ),
+        // Vertices on the other operand's edges up to `f64` rounding.
+        (
+            "POLYGON((0.66 0.97,-0.08 -0.03,0.29 -0.17,0.1 -0.97,0.66 0.97))",
+            "POLYGON((0.4133333333333334 0.6366666666666667,0.04333333333333332 -0.07666666666666666,0.22666666666666666 -0.43666666666666665,0.4133333333333334 0.6366666666666667))",
+        ),
+    ] {
+        valid_overlays(a, b);
+    }
+}
+
+#[test]
+fn overlay_of_operands_with_full_precision_stays_within_rounding() {
+    let (_, union) = &valid_overlays(
+        "POLYGON((0.12345678901234567 0,1 0,1 1,0.12345678901234567 1,0.12345678901234567 0))",
+        "POLYGON((99 99,100 99,100 100,99 100,99 99))",
+    )[1];
+    let x = union.0.iter().flat_map(|p| &p.exterior().0).map(|c| c.x).fold(f64::MAX, f64::min);
+    assert!((x - 0.12345678901234567).abs() <= 100.0 * f64::EPSILON, "{x}");
+}
+
+#[test]
+fn overlay_handles_extreme_ordinates() {
+    let square = |side: &str| format!("POLYGON((0 0,{side} 0,{side} {side},0 {side},0 0))");
+    assert_geo_eq(&lex::union(&square("1e300"), &square("1e300")).unwrap(), &square("1e300"));
+    assert!(lex::union(&square("1e-300"), &square("1e-300")).unwrap().starts_with("POLYGON(("));
+    // Infinite once parsed.
+    let infinite = lex::union(&square("1e999"), &square("1")).unwrap();
+    assert_eq!(infinite, "MULTIPOLYGON EMPTY");
+    assert_eq!(lex::union("POLYGON EMPTY", "POLYGON EMPTY").unwrap(), "MULTIPOLYGON EMPTY");
+}
+
 #[test]
 fn overlay_keeps_a_hole_that_touches_the_shell_at_one_point() {
     use geo::Validation;
