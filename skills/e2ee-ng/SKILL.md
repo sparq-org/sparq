@@ -137,8 +137,9 @@ call(&mut link, &mut client, publish)?;
 - The announcer of a commit need not be its author. Judge the author by the commit's signature.
 - To rotate, send `Request::EpochAdvance`. Subscribers of the old topic get `TopicRetired`
   without the new topic, which they must learn from their new capability. The notice is unsigned:
-  stop publishing, but verify the transition commit before you act on it. If the old topic may
-  have expired, open it with an admin grant first, or a removed publisher can bring it back.
+  stop publishing, but verify the transition commit before you act on it. It is in the new topic,
+  so you need the new capability for that. The new topic is pinned only if the old one is pinned
+  at that moment; otherwise pin it. If the old topic may have expired, open it with an admin grant first, or a removed publisher can bring it back.
 
 Run the daemon (needs a TLS proxy in front; `--help` lists the limits):
 
@@ -150,14 +151,19 @@ cargo run -p sparq-e2ee-ng-broker -- --listen 127.0.0.1:9425 \
 Without `--journal` it stores in memory only, and without `--admin-key` anyone who can connect
 can create topics. The journal is one append-only file; a change is acknowledged after it is
 synced to disk. The daemon writes the file anew at every start, before it serves anything, and
-again when most of it is history, so it needs room for a second copy; between rewrites the file
-can grow to several times the stored bytes and still holds expired blocks. A last record that is
-incomplete or fails its checksum is dropped with a message; other damage stops the start.
+again when most of it is history, so it needs room for a second copy. It checks for that once a
+minute. Until then the file grows with every change, also with repeated uploads and pin changes that
+add no stored bytes, and it still holds expired blocks. After a failed write the daemon refuses
+changes until that pass has written a new file. A last record that is incomplete or fails its
+checksum is dropped with a message; other damage stops the start.
 
 All blocks are also held in memory. Bookkeeping adds to `--max-total-bytes`: with the smallest
-blocks, plan for three times as much. Unpinned blocks expire after `--unpinned-ttl-secs`; full
+blocks, plan for three times as much. Messages come on top. Unsent answers with blocks take at
+most `--max-unsent-bytes` over all connections; when that is full, requests for blocks wait, and
+after `--write-timeout-secs` their connection is closed. Each connection can add about 512 bytes
+times `--max-ids-per-request`, and one that may publish also one `--max-message-bytes`. Unpinned blocks expire after `--unpinned-ttl-secs`; full
 quotas refuse uploads and never evict. One client can take all `--max-connections`, so limit
-connections per address in the proxy.
+connections per address in the proxy. A connection must finish its `Hello` within ten seconds.
 
 The log has no topic, key, block or commit id. The broker itself still sees them, with sizes and
 timing. It can tell which topics belong to one repository, because every grant carries the

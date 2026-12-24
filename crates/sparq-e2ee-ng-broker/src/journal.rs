@@ -239,4 +239,29 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+
+    /// After the rename, a crash may still bring back the old file.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_appended_until_a_rewritten_journal_has_its_directory_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let mut j = Journal::read(&path, |_| Ok(())).unwrap();
+        j.rewrite(std::iter::empty()).unwrap();
+        j.append(b"a").unwrap();
+        fail_sync_after(1);
+        assert!(j.rewrite([b"a".to_vec()].into_iter()).is_err());
+        assert!(j.append(b"b").is_err());
+        assert!(j.needs_rewrite());
+        j.rewrite([b"a".to_vec()].into_iter()).unwrap();
+        j.append(b"b").unwrap();
+        drop(j);
+        let mut seen = Vec::new();
+        Journal::read(&path, |p| {
+            seen.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [b"a", b"b"]);
+    }
 }

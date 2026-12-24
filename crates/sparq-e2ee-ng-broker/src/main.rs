@@ -14,17 +14,27 @@ sparq-e2ee-ng-brokerd: opaque broker of the sparq E2EE-NG profile
 
   --listen ADDR              address to bind (default 127.0.0.1:9425)
   --journal FILE             keep data across restarts; without it, memory only.
-                             The file can grow to several times the stored bytes,
-                             and starting needs room for a second copy
+                             The file grows with every change, also repeated uploads
+                             and pin changes, until a pass once a minute shrinks it if
+                             most of it is history. That and every start need room for
+                             a second copy. After a failed write, changes are refused
+                             until that pass has written a new file
   --admin-key HEX            accept grants of this admin public key only (repeatable),
                              also for topics that exist already. Without it, anyone
                              who can connect can create topics
-  --max-connections N        connections at once; one client may take all of them
+  --max-connections N        connections at once; one client may take all of them. A
+                             connection must finish its Hello within ten seconds
   --max-topics N             topics; retired and ever pinned ones count for ever
   --max-topic-bytes N        stored bytes per topic
   --max-total-bytes N        stored bytes overall. All blocks are held in memory;
                              with the smallest blocks, plan for three times this
   --max-message-bytes N      largest frame
+  --max-unsent-bytes N       unsent answers with blocks, all connections together;
+                             at least one message. Further requests for blocks wait,
+                             and their connection is closed after the write timeout.
+                             Memory for messages is at most this, plus about 512 bytes
+                             times --max-ids-per-request for each connection, plus one
+                             --max-message-bytes for each that may publish
   --max-block-bytes N        largest encoded block; the broker does not start with a
                              journal that has a larger one
   --max-ids-per-request N    longest id list
@@ -101,6 +111,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "--max-topic-bytes" => a.broker.max_topic_bytes = number()?,
             "--max-total-bytes" => a.broker.max_total_bytes = number()?,
             "--max-message-bytes" => a.broker.limits.max_message_bytes = number()?,
+            "--max-unsent-bytes" => a.server.max_unsent_bytes = number()?,
             "--max-block-bytes" => a.broker.limits.max_block_bytes = number()?,
             "--max-ids-per-request" => a.broker.limits.max_ids_per_request = number()?,
             "--unpinned-ttl-secs" => a.broker.unpinned_ttl_secs = number()?,

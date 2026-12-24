@@ -411,10 +411,12 @@ author of a commit is whoever signed the commit.
 its subscribers receive `TopicRetired{topic_id, transition_commit_id}`. The broker MUST NOT
 tell them the new topic, since a removed member may be among them; members get it with their new
 capability. `TopicRetired` is the broker's unsigned word: a client stops publishing, but MUST
-verify the transition commit before it acts on a new epoch. The broker does not check that this
-commit was uploaded; it belongs to the new topic. The broker does tell anyone who opens the old topic that it is retired. It learns
-no publisher set from the advance: each publisher presents its own grant. The new topic
-inherits the pin. `release_old` unpins the old one, for `history-rekeyed`; otherwise it keeps
+verify the transition commit before it acts on a new epoch. That commit is uploaded to the new
+topic, so a client can fetch and verify it only with its new capability. The broker does not check
+that it was uploaded. The broker does tell anyone who opens the old topic that it is retired. It
+learns no publisher set from the advance: each publisher presents its own grant. If the old topic
+is pinned at that moment, the new one is pinned too; a pin removed earlier does not carry over, and
+the new topic then counts as never pinned. `release_old` unpins the old one, for `history-rekeyed`; otherwise it keeps
 its pin, for `forward-only`. After that only an admin can change it. The old topic must be known
 to the broker: the admin of an expired one opens it first, or a removed publisher's old grant
 could bring it back.

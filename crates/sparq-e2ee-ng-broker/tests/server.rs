@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use sparq_e2ee_ng::broker_protocol::*;
+use sparq_e2ee_ng::ids::BlockId;
 use sparq_e2ee_ng_broker::{Broker, BrokerConfig, Server, ServerConfig};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -142,6 +143,65 @@ fn a_client_that_does_not_read_is_disconnected() {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
     assert!(matches!(error, BrokenPipe | ConnectionReset), "{error:?}");
     p.ok(r.pin(true)); // others are served
+}
+
+/// A connection that asks for blocks many times and never reads an answer.
+fn deaf(addr: SocketAddr, r: &Repo, ids: &[BlockId], requests: usize) -> TcpStream {
+    let s = dial(addr);
+    let mut p = Peer::new(Box::new(StreamTransport::new(
+        s.try_clone().unwrap(),
+        1 << 24,
+    )));
+    p.ok(r.open());
+    s.set_write_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    for _ in 0..requests {
+        let (_, get) = p.client.request(&r.get(ids)).unwrap();
+        if p.link.send(&get).is_err() {
+            break;
+        }
+    }
+    s
+}
+
+/// Without a shared bound, each of these would cost the largest answer.
+#[cfg(target_os = "linux")]
+#[test]
+fn many_clients_that_do_not_read_share_one_bound() {
+    let d = Daemon::start(&["--max-unsent-bytes", "16000000"]);
+    let rss = || {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", d.0.id())).unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        let kib = line.split_whitespace().nth(1).unwrap();
+        kib.parse::<u64>().unwrap() * 1024
+    };
+    let r = Repo::new();
+    let mut p = peer(d.1);
+    p.open(r.grant(), &r.publisher).unwrap();
+    let blocks: Vec<_> = (0..7).map(|_| r.block(&vec![7; 1_000_000])).collect();
+    for b in &blocks {
+        p.call(r.put(std::slice::from_ref(b))).unwrap();
+    }
+    let ids: Vec<_> = blocks.iter().map(OpaqueBlock::id).collect();
+    assert_eq!(p.fetch(&r, &ids).len(), 7, "one answer has them all");
+    let before = rss();
+    let deaf: Vec<_> = (0..40).map(|_| deaf(d.1, &r, &ids, 8)).collect();
+    let mut most = 0;
+    for _ in 0..20 {
+        most = most.max(rss());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let grown = most.saturating_sub(before);
+    // 16 MB for the answers, once and not twice, and a little per connection.
+    assert!(grown < 26_000_000, "{grown} bytes for messages");
+
+    // Requests that need no room go on, and blocks can be fetched again once the
+    // others are gone.
+    let start = Instant::now();
+    assert_eq!(p.page(&r, None).block_ids.len(), 7);
+    drop(deaf);
+    assert_eq!(p.fetch(&r, &ids).len(), 7);
+    assert!(start.elapsed() < PATIENCE);
 }
 
 #[test]
