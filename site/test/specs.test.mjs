@@ -107,6 +107,30 @@ test("sparql-crdt: registered with the required convergence and origin-evaluatio
   );
 });
 
+// The requirement ids of solid-vector-api are its conformance surface: each is defined once,
+// every reference resolves (in this document and in the vector extension it builds on), and each
+// is covered by the conformance-test table or named as an exception below it.
+test("solid-vector-api: requirement ids are unique, resolvable and covered by a test", () => {
+  const read = (slug) => readFileSync(join(SITE, "specs", specBySlug(slug).source), "utf8");
+  const src = read("solid-vector-api");
+  const ids = (text, fn) => [...text.matchAll(new RegExp(`#${fn}\\("([^"]+)"\\)`, "g"))].map((m) => m[1]);
+
+  const defined = ids(src, "rid");
+  assert.ok(defined.length > 0);
+  assert.deepEqual(defined, [...new Set(defined)], "a requirement id is defined twice");
+  for (const id of ids(src, "rref")) assert.ok(defined.includes(id), `dangling reference: ${id}`);
+
+  const inherited = ids(read("sparql-vector-genai"), "rid");
+  for (const id of ids(src, "vg")) assert.ok(inherited.includes(id), `no such requirement: ${id}`);
+
+  const tests = src.slice(src.indexOf("= Conformance tests"), src.indexOf("= Open questions"));
+  const covered = new Set([...tests.matchAll(/`(SV-[A-Z]+-\d+)`/g)].map((m) => m[1]));
+  for (const [, group, from, to] of tests.matchAll(/`(SV-[A-Z]+)-(\d+)` to `SV-[A-Z]+-(\d+)`/g)) {
+    for (let n = Number(from); n <= Number(to); n++) covered.add(`${group}-${n}`);
+  }
+  assert.deepEqual([...covered].sort(), [...defined].sort());
+});
+
 test("injectTocAndIds slugs numbered headings and builds a linked ToC", () => {
   const body =
     '<section class="introductory" id="abstract"><h2>Abstract</h2><p>a</p></section>' +

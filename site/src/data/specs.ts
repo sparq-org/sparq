@@ -271,6 +271,17 @@ export const SPECS: Spec[] = [
       "The vec: vector-search extension to SPARQL — magic-predicate k-NN patterns with score bindings, answer-exact vs approximate modes, filtered-search answer-safety, the persisted store format and its staleness contract, embedding acquisition, and grounded-generation obligations — plus a normative embedding-provenance record (model, version, metric, normalisation, dimension) with a MUST-reject compatibility rule and a deterministic tie-break. Every normative assertion carries a testable ID; an informative report states which requirements the sparq build satisfies today.",
   },
   {
+    slug: "solid-vector-api",
+    source: "solid-vector-api.typ",
+    title: "Solid Vector Search API",
+    shortName: "solid-vector-api",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "An optional extension of the Solid SPARQL query specification: vector indexes as Solid resources, an HTTP interface for embeddings computed outside the server, and the vec: patterns evaluated only over entries the requester can read. Exact top-k is mandatory; approximate search is requested per query and carries a recall disclosure. A proposal: the end-to-end design is not implemented in sparq.",
+  },
+  {
     slug: "trust-graph-authz",
     source: "trust-graph-authz.typ",
     title:
