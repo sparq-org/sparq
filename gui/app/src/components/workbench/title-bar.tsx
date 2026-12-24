@@ -15,9 +15,10 @@
 // the workbench has the direct native-engine ingest link, on the web it is the in-tab WASM engine
 // — read from the engine context's resolved `nativeLoaderAvailable`, never hard-coded.
 
+import { ReportProblem } from "@/components/workbench/report-problem";
 import { useEngine } from "@/lib/engine-context";
 
-export function TitleBar() {
+export function TitleBar({ activeTool }: { activeTool: string }) {
   const { nativeLoaderAvailable } = useEngine();
   // The badge is an honest CAPABILITY statement (which engine path is wired), not a perf claim.
   const runtimeLabel = nativeLoaderAvailable ? "native engine" : "in-tab WASM";
@@ -35,7 +36,8 @@ export function TitleBar() {
       <div className="text-center text-[12.5px] tracking-tight text-muted-foreground">
         <span className="font-semibold text-foreground">sparq</span> — RDF + SPARQL workbench
       </div>
-      <div className="flex items-center justify-end">
+      <div className="flex items-center justify-end gap-2">
+        <ReportProblem activeTool={activeTool} />
         <span
           className="rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] tracking-wide text-muted-foreground"
           title={

@@ -133,6 +133,14 @@ the parser's verbatim reason — and an `odrl:prohibition` visibly flips a previ
 graph to hidden in that requester's pane. The browser build labels the tool **native-only** (the ODRL stack is not
 in the wasm bundle) instead of pretending.
 
+For **problem reports**, the title bar's "Report a problem" (also in Cmd-K) shows the exact text
+that would be shared, for the user to edit, copy, or open as a prefilled GitHub issue form. The app
+sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory only, and keeps
+just the words and positions it knows are the app's own, so an error message cannot carry the
+user's data into a report: a new error text reads as `[removed]` until its words are added to the
+vocabulary there. On desktop, `open_project_page` hands the link to the system browser and refuses
+any address but this repository's issue form and `SECURITY.md`.
+
 ## File ingest library (`lib/file-ingest.ts`, sq-vnh1v)
 
 The **file ingest library** is a shared zero-server multi-file upload harness for the RDF import (sq-eydh9), SHACL shapes (sq-txrui), and N3 rules (sq-glo5r) surfaces. It operates on a single `IngestResult` contract: every file is `accepted[]` (name, text, bytes) or `rejected[]` (name, reason) — **no silent drops**. 

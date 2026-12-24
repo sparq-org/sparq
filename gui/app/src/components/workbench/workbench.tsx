@@ -139,7 +139,7 @@ export function Workbench() {
             }}
           />
           <div className="relative z-10 flex min-h-0 flex-1 flex-col">
-          <TitleBar />
+          <TitleBar activeTool={activeId} />
           <TopBar />
           <div className="flex min-h-0 flex-1">
             <LeftRail tools={TOOLS} activeId={activeId} onOpenTool={openTool} />

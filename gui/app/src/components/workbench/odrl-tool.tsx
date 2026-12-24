@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { toolById, TIER_META } from "@/data/tools";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
 import { WorkbenchTurtleEditor } from "@/components/workbench/turtle-editor";
+import { recordAppError } from "@/lib/app-errors";
 import { useEngine } from "@/lib/engine-context";
 import { isTauriRuntime, nativeOdrlPreview } from "@/lib/tauri-ipc";
 import {
@@ -258,11 +259,13 @@ export function OdrlTool() {
         if (preview === null) setRun({ kind: "error", message: WEB_ODRL_MESSAGE });
         else setRun({ kind: "result", preview });
       },
-      (err) =>
+      (err) => {
+        recordAppError("policy", err);
         setRun({
           kind: "error",
           message: err instanceof Error ? err.message : String(err),
-        }),
+        });
+      },
     );
   }, [
     datasetSource,

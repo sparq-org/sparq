@@ -33,6 +33,7 @@ import {
 } from "@sparq/client";
 
 import { basePath } from "@/lib/base-path";
+import { recordAppError } from "@/lib/app-errors";
 import { SAMPLE_TURTLE, SAMPLE_FORMAT } from "@/data/sample-graph";
 import { type ExportFormat } from "@/lib/rdf-format";
 import {
@@ -1212,6 +1213,9 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       setIngest({ label: req.label, startedAt: performance.now() });
       try {
         return await runImport(req, Store);
+      } catch (err) {
+        recordAppError("import", err);
+        throw err;
       } finally {
         setIngest(null);
       }
@@ -1407,6 +1411,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             : { kind: "error", message: describeServiceRefusal(raw) ?? raw };
       }
       const latencyMs = performance.now() - t0;
+      if (outcome.kind === "error") recordAppError("query", outcome.message);
       setLastLatencyMs(latencyMs);
       setLastRowCount(
         outcome.kind === "select"

@@ -287,3 +287,14 @@ export async function nativeDiskUsage(): Promise<DiskUsage | null> {
     return null;
   }
 }
+
+/**
+ * Have the desktop shell hand one of the project's GitHub pages to the system browser
+ * (`open_project_page`, gui/src-tauri/src/links.rs, which refuses every other address). Rejects
+ * when no browser could be started, or outside the desktop shell.
+ */
+export async function nativeOpenProjectPage(url: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) throw new Error("There is no desktop shell to open a browser.");
+  await invoke<void>("open_project_page", { url });
+}
