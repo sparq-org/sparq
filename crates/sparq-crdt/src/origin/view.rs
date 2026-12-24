@@ -118,7 +118,6 @@ impl QueryView {
             envelope_bytes,
             skolems: HashMap::new(),
             minted: HashSet::new(),
-            searched: HashSet::new(),
             budget,
         };
         let (deletes, inserts) = evaluation.run(&request::parse(request)?)?;
@@ -135,8 +134,6 @@ struct Evaluation<'a, F> {
     skolems: HashMap<BlankNode, NamedNode>,
     /// IRIs under the skolem base that are known to be minted.
     minted: HashSet<String>,
-    /// Envelopes whose minted IRIs are in `minted`.
-    searched: HashSet<EnvelopeId>,
     budget: &'a QueryBudget,
 }
 
@@ -259,7 +256,7 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
             return Ok(());
         }
         if let Some(id) = self.context.skolem.parse(iri) {
-            self.search(id.envelope)?;
+            self.search(&id.envelope)?;
         }
         if self.minted.contains(iri) {
             return Ok(());
@@ -292,13 +289,11 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
                 .any(|(name, graph)| *name == term || occurs(graph))
     }
 
-    /// Remembers all IRIs that the envelope `id` minted, if it is still at hand.
-    /// A request may name many of them.
-    fn search(&mut self, id: EnvelopeId) -> Result<(), CrdtError> {
-        if self.searched.contains(&id) {
-            return Ok(());
-        }
-        if let Some(bytes) = (self.envelope_bytes)(&id)? {
+    /// Remembers all IRIs that the envelope `id` minted, if it is still at hand,
+    /// because a request may name many of them. An IRI that is not among them ends
+    /// the evaluation, so this runs once for an envelope.
+    fn search(&mut self, id: &EnvelopeId) -> Result<(), CrdtError> {
+        if let Some(bytes) = (self.envelope_bytes)(id)? {
             let envelope = decode_recorded(&bytes, self.context.admission, self.context.limits)?;
             let skolem = self.context.skolem;
             for add in envelope.adds() {
@@ -306,14 +301,13 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
                 for iri in iris(&quad) {
                     if skolem
                         .parse(iri)
-                        .is_some_and(|minted| minted.envelope == id)
+                        .is_some_and(|minted| minted.envelope == *id)
                     {
                         self.minted.insert(iri.to_owned());
                     }
                 }
             }
         }
-        self.searched.insert(id);
         Ok(())
     }
 }

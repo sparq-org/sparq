@@ -70,7 +70,7 @@ let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
 - `CrdtError::Oversized`: the effect does not fit an envelope under `Limits`. Split the request, or
   raise `Limits` at every replica and relay.
 - `CrdtError::AtCapacity`: the request is fine, but the replica's state would outgrow `Limits`.
-  Nothing changed. Remove quads or raise `Limits`, then try again.
+  Nothing changed. Remove quads or raise `Limits` everywhere, then try again.
 
 Use `origin.receive` and the other methods of `OriginEvaluator` for everything that changes the
 replica: they keep `graph()` in step.
@@ -110,8 +110,12 @@ earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::de
 
 - `CrdtError::AtCapacity` from `receive` or `join_snapshot` means "not now". Do not drop the envelope
   or blame the sender: nothing changed, it is not in `frontier()`, and it can be offered again.
-  Deliver envelopes that fill gaps first, since they free room in the causal context. A replica keeps
-  that context below `Limits::max_basis_bytes`, so that its own commits still fit.
+  What makes room: the missing envelopes for everything to do with gaps, removals for visible quads,
+  or higher `Limits`. If the missing envelopes cannot be had, join a peer's snapshot.
+  Deliver each origin's envelopes in sequence order, as `serve_missing` does: a replica takes them only
+  up to `MAX_SEQUENCE_GAP` past the origin's unbroken run.
+- Use the **same `Limits` at every replica**. One with higher limits may build envelopes that its peers
+  reject for good. To raise a limit, stop committing, raise it everywhere, then go on.
 - Any other error is a rejection of that input, except `CrdtError::Io`, after which the replica has to
   be reopened.
 - Authenticate and authorise the sender **before** `receive`. The crate checks form and causality, and

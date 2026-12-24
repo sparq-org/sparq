@@ -77,6 +77,7 @@ pub mod codec;
 pub mod envelope;
 pub mod id;
 pub mod journal;
+mod load;
 #[cfg(feature = "origin-update")]
 pub mod origin;
 pub mod quad;
@@ -87,8 +88,8 @@ pub mod summary;
 pub mod sync;
 
 pub use envelope::{
-    Admission, DATA_RESERVE_DIVISOR, DeltaEnvelope, DottedAdd, Limits, ObservedRemove,
-    envelope_hash,
+    Admission, DATA_RESERVE_DIVISOR, DeltaEnvelope, DottedAdd, Limits, MAX_SEQUENCE_GAP,
+    ObservedRemove, envelope_hash,
 };
 pub use id::{DatasetId, Dot, EnvelopeId, ReplicaId};
 pub use journal::{
@@ -127,11 +128,36 @@ pub enum CrdtError {
         max: usize,
     },
     /// The change is valid, but applying it now would take this replica or
-    /// journal past a size it must keep to, mostly one of its [`Limits`].
-    /// Nothing was changed. This is a "not now", not a verdict on the data: keep
-    /// it and offer it again once envelopes that fill gaps, or removals, have
-    /// made room. Raising the limit helps too, and is the only way past a full
-    /// causal clock, which never shrinks.
+    /// journal past a size it must keep to. Nothing was changed. This is a "not
+    /// now", not a verdict on the data: keep it and offer it again once there is
+    /// room. What makes room:
+    ///
+    /// * **The missing envelopes**, for everything to do with gaps. If they
+    ///   cannot be had, because they are of an earlier epoch or of a replica not
+    ///   yet known here, join a [`Snapshot`] of a peer that has them: it closes
+    ///   the gaps at once.
+    /// * **Removals**, for visible quads and live dots.
+    /// * **Higher [`Limits`]**, for everything except [`MAX_SEQUENCE_GAP`]. Raise
+    ///   them on every replica: one that raises them alone may build envelopes
+    ///   its peers reject for good as [`CrdtError::Oversized`]. This is the only
+    ///   way past a full causal clock, which never shrinks.
+    ///
+    /// One faulty or hostile origin cannot fill the frontier or the causal
+    /// context for the others. With skipped sequences it blocks only its own
+    /// envelopes. With removals of dots nobody has minted it also blocks
+    /// envelopes that arrive before those they depend on, but only until these
+    /// have arrived. Two limits to that:
+    ///
+    /// * **Several origins together**, each skipping sequences up to its bound,
+    ///   can fill the frontier. Replicas already known go on, but no new one can
+    ///   join, and evicting the origins does not free the room. After evicting
+    ///   them, raise [`Limits::max_hello_bytes`], and
+    ///   [`Limits::max_cloud_dots`] if it is that which is full, on every
+    ///   replica.
+    /// * **Different forged removals** sent to different replicas can keep two of
+    ///   them from joining each other's snapshots. Raise
+    ///   [`Limits::max_envelope_bytes`] on every replica, or
+    ///   [`Limits::max_clock_entries`] if the removals name unknown replicas.
     AtCapacity {
         /// What would grow too large (e.g. `"causal cloud dots"`).
         what: &'static str,
