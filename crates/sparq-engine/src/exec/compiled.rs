@@ -643,10 +643,18 @@ pub(super) fn eval_approx_temporal(graph: &Graph, local: &LocalVocab, b: &Bindin
     }
 }
 
+/// Whether two distinct exact values can share the cached image `x`. Cached decimals have at
+/// most [`f64::DIGITS`] significant digits (`sparq_core::numeric_cache_value`), so their images
+/// are distinct, as are those of integers below 2^53. Only larger integers can collide.
+#[inline]
+fn tie_needs_exact_recheck(x: f64) -> bool {
+    x.abs() >= (1_u64 << f64::MANTISSA_DIGITS) as f64
+}
+
 /// The lexical form of an expression IF it is an exact-valued numeric operand (an
 /// integer subtype or xsd:decimal — NOT float/double). Used to re-check comparisons that
-/// the f64 fast path collapsed (integers > 2^53, high-precision decimals). Only reached
-/// when the f64 comparison was equal, so the allocation is rare.
+/// the f64 fast path collapsed. Only reached when [`tie_needs_exact_recheck`] holds, so the
+/// allocation is rare.
 pub(super) fn eval_exact_lexical(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<String> {
     use Expression::*;
     match e {
@@ -870,9 +878,9 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // f64 rounding is monotonic — it only ever COLLAPSES distinct values to equal,
-        // never flips an ordering. So re-check exactly ONLY when f64 says equal (catches
-        // integers > 2^53 and high-precision decimals that share an f64).
-        if x == y {
+        // never flips an ordering. So re-check exactly ONLY when f64 says equal and distinct
+        // values can share that f64 (integers from 2^53).
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (eval_exact_lexical(graph, local, b, row, a), eval_exact_lexical(graph, local, b, row, c)) {
                 if let Some(ord) = cmp_decimal_str(&la, &lb) {
                     return Ok(Value::Bool(f(ord)));
@@ -945,9 +953,9 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
     // Fast path: both numeric (NaN == NaN is false, matching op:numeric-equal).
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
-        // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers > 2^53
-        // or high-precision decimals can share an f64 and must not be reported equal.
-        if x == y {
+        // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers from 2^53
+        // can share an f64 and must not be reported equal.
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (eval_exact_lexical(graph, local, b, row, a), eval_exact_lexical(graph, local, b, row, c)) {
                 if let Some(ord) = cmp_decimal_str(&la, &lb) {
                     return Ok(Value::Bool(ord == Ordering::Equal));
@@ -1992,7 +2000,7 @@ pub(super) fn cmp_compiled(
         eval_compiled_numeric(graph, local, row, a).zip(eval_compiled_numeric(graph, local, row, c))
     };
     if let Some((x, y)) = fast {
-        if x == y {
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (
                 eval_compiled_exact_lexical(graph, local, row, a),
                 eval_compiled_exact_lexical(graph, local, row, c),
@@ -2108,7 +2116,7 @@ pub(super) fn equal_compiled(
         eval_compiled_numeric(graph, local, row, a).zip(eval_compiled_numeric(graph, local, row, c))
     };
     if let Some((x, y)) = fast {
-        if x == y {
+        if x == y && tie_needs_exact_recheck(x) {
             if let (Some(la), Some(lb)) = (
                 eval_compiled_exact_lexical(graph, local, row, a),
                 eval_compiled_exact_lexical(graph, local, row, c),
