@@ -155,6 +155,14 @@
 //!                             its client (by default a placeholder), wherever warnings are
 //!                             logged (--verbose, or --audit-log). [env SPARQ_LOG_FULL_REQUESTS=1]
 //!
+//! Slow-query log (feature `explain-json`, on in the default build):
+//!   --slow-query-ms N         record queries and updates that take at least N ms, with their
+//!                             plan, at the write-gated `GET /admin/slow-queries`. Text and full
+//!                             plan labels only with --log-full-requests. 0 off
+//!                                                                        [off, env SPARQ_SLOW_QUERY_MS]
+//!   --slow-query-ring N       how many to retain, slowest first (1 to 1024)
+//!                                                                        [32, env SPARQ_SLOW_QUERY_RING]
+//!
 //! Access audit log (opt-in `audit-log` cargo feature — see skills/http-server/SKILL.md
 //! "Access audit log"; CDMC CD-2 / ISO 27001 A.8.15 / EU CRA logging):
 //!   --audit-log               emit a structured per-query access-audit `tracing` record under
@@ -359,6 +367,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // SPARQ_LOG_FULL_REQUESTS. Also logs error details drawn from the request or the data
             // in full, wherever warnings are logged (--verbose, or --audit-log).
             "--log-full-requests" => config.redact_logs = false,
+            // The slow-query log behind GET /admin/slow-queries (0 = off).
+            #[cfg(feature = "explain-json")]
+            "--slow-query-ms" => {
+                let ms: u64 = parse_flag(&mut args, "--slow-query-ms")?;
+                config.slow_query_threshold = (ms > 0).then(|| Duration::from_millis(ms));
+            }
+            #[cfg(feature = "explain-json")]
+            "--slow-query-ring" => {
+                config.slow_query_ring = parse_flag(&mut args, "--slow-query-ring")?;
+            }
             // sq-0bxp: opt in to the per-query access audit log (CDMC CD-2). Emits a
             // structured `tracing` record per request under target `sparq_server::audit` (route
             // it with RUST_LOG). Only present with the `audit-log` cargo feature.
@@ -606,6 +624,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let slow_query = if cfg!(feature = "explain-json") {
+                    " [--slow-query-ms N] [--slow-query-ring N]"
+                } else {
+                    ""
+                };
                 // sq-hj4n: surface the OPT-IN N3-Patch PATCH dialect flag (feature n3-patch).
                 let n3_patch = if cfg!(feature = "n3-patch") {
                     " [--n3-patch]"
@@ -651,7 +674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-subscriptions N] \
                      [--max-subscriptions-per-conn N]{time_travel}{service}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
-                     [--log-full-requests]{http3} [DATA_FILE]\n  \
+                     [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
@@ -990,6 +1013,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dir.display()
         ),
         None => eprintln!("persistence: OFF — in-memory only (updates are LOST on restart; pass --persist DIR to enable)"),
+    }
+    #[cfg(feature = "explain-json")]
+    if let Some(threshold) = config.slow_query_threshold {
+        eprintln!(
+            "slow-query log: ON (GET /admin/slow-queries, write-gated): threshold={}ms text={}",
+            threshold.as_millis(),
+            if config.redact_logs { "redacted" } else { "full" },
+        );
     }
     // sq-o5bi / sq-ft7u: surface the online backup/restore posture at startup, including
     // whether the restore (on-start or via /admin/restore?persist=true) writes THROUGH to the

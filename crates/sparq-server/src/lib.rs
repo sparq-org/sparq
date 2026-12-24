@@ -48,6 +48,9 @@ pub mod http;
 #[cfg(feature = "server")]
 mod small_query;
 
+#[cfg(feature = "server")]
+mod slow_query;
+
 /// (sq-r5bv, gh-50) **Stable HTTP error/status contract** — the consumer-facing
 /// transient-vs-permanent classification a client should encode (which status codes/messages
 /// sparq emits for timeout / row-cap / malformed query / auth failure / etc., and which are

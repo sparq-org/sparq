@@ -405,6 +405,8 @@ pub struct SlowQuery {
     pub total_nanos: u64,
     /// The result row count.
     pub total_rows: usize,
+    /// When the query finished, in milliseconds since the Unix epoch (0 on `wasm32`).
+    pub finished_unix_ms: u64,
 }
 
 /// A bounded ring buffer of the N slowest-by-wall-time recently analyzed queries.
@@ -443,14 +445,19 @@ impl SlowQueryRing {
         let plan = explain_plan_analyze(graph, sparql)?;
         #[cfg(not(target_arch = "wasm32"))]
         let total_nanos = start.elapsed().as_nanos() as u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let finished_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_millis() as u64);
         #[cfg(target_arch = "wasm32")]
-        let total_nanos = 0u64;
+        let (total_nanos, finished_unix_ms) = (0u64, 0u64);
         let total_rows = plan.actual.unwrap_or(0);
         let q = SlowQuery {
             sparql: sparql.to_string(),
             plan,
             total_nanos,
             total_rows,
+            finished_unix_ms,
         };
         self.push(q.clone());
         Ok(q)
@@ -495,7 +502,8 @@ impl SlowQueryRing {
     }
 
     /// A hand-written JSON array of the retained queries, slowest first, each as
-    /// `{"sparql":…,"totalNanos":…,"totalRows":…,"plan":{…}}` (NO serde dependency).
+    /// `{"sparql":…,"totalNanos":…,"totalRows":…,"finishedUnixMs":…,"plan":{…}}`
+    /// (NO serde dependency).
     pub fn to_json(&self) -> String {
         let mut s = String::from("[");
         for (i, q) in self.slowest().into_iter().enumerate() {
@@ -504,7 +512,7 @@ impl SlowQueryRing {
             }
             s.push_str("{\"sparql\":");
             write_json_string(&mut s, &q.sparql);
-            let _ = write!(s, ",\"totalNanos\":{},\"totalRows\":{},\"plan\":", q.total_nanos, q.total_rows);
+            let _ = write!(s, ",\"totalNanos\":{},\"totalRows\":{},\"finishedUnixMs\":{},\"plan\":", q.total_nanos, q.total_rows, q.finished_unix_ms);
             q.plan.write_json(&mut s);
             s.push('}');
         }
@@ -888,6 +896,7 @@ mod tests {
             },
             total_nanos: nanos,
             total_rows: 1,
+            finished_unix_ms: 0,
         };
         ring.push(mk("fast", 10));
         ring.push(mk("slow", 100));
@@ -909,6 +918,7 @@ mod tests {
             .record(&g(), "PREFIX ex: <http://ex/> SELECT ?a ?b WHERE { ?a ex:knows ?b }")
             .unwrap();
         assert_eq!(q.total_rows, 2);
+        assert!(q.finished_unix_ms > 0);
         assert_eq!(ring.len(), 1);
         // The recorded plan has real per-operator actuals (it executed the query).
         let bgp = find(&q.plan, |n| n.operator.contains("BGP")).unwrap();

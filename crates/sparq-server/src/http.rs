@@ -63,6 +63,7 @@ use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
+use crate::slow_query::{Queued, SlowQueryLog, Timer};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -413,6 +414,21 @@ pub struct ServerConfig {
     /// withholds from its client when that detail is drawn from the request or the data, wherever
     /// warnings are logged. See [`crate::redact`].
     pub redact_logs: bool,
+    /// Record every query and update that takes at least this long, for the write-gated
+    /// `GET /admin/slow-queries` and the `sparq_slow_queries_total` metric. The time is
+    /// evaluation and serialisation: it leaves out the wait for a worker or for the write queue,
+    /// and the time a streamed response waits for its client. `None` (the default): off, and the
+    /// route is a 404. Set by `--slow-query-ms` / `SPARQ_SLOW_QUERY_MS` (0 = off).
+    ///
+    /// An entry holds the query text and full plan labels only with
+    /// [`redact_logs`](Self::redact_logs) off; otherwise a length and fingerprint, and operator
+    /// names.
+    #[cfg(feature = "explain-json")]
+    pub slow_query_threshold: Option<Duration>,
+    /// How many operations the slow-query log retains: the slowest since it was last cleared
+    /// (clamped to 1 ..= 1024). Set by `--slow-query-ring` / `SPARQ_SLOW_QUERY_RING`.
+    #[cfg(feature = "explain-json")]
+    pub slow_query_ring: usize,
     /// (sq-0bxp) **Per-query access audit log** runtime switch (CDMC CD-2 / ISO
     /// 27001 A.8.15 / EU CRA logging). When `true`, every query / update / Graph-Store request
     /// emits a structured `tracing` record under the dedicated `target: "sparq_server::audit"`
@@ -918,6 +934,10 @@ impl Default for ServerConfig {
             // start writing query text (possibly PII) into operator logs. Opt out with
             // --log-full-requests / SPARQ_LOG_FULL_REQUESTS=1. Inert unless `verbose` is also set.
             redact_logs: true,
+            #[cfg(feature = "explain-json")]
+            slow_query_threshold: None,
+            #[cfg(feature = "explain-json")]
+            slow_query_ring: 32,
             // sq-0bxp: audit log OFF by default even when the feature is compiled in
             // (the operator opts in deliberately via --audit-log / SPARQ_AUDIT_LOG=1).
             #[cfg(feature = "audit-log")]
@@ -1182,6 +1202,15 @@ impl ServerConfig {
         // redaction ON — the privacy-respecting posture. Only meaningful together with --verbose.
         if let Ok(v) = std::env::var("SPARQ_LOG_FULL_REQUESTS") {
             cfg.redact_logs = !env_truthy(&v);
+        }
+        #[cfg(feature = "explain-json")]
+        {
+            if let Some(ms) = env_parse::<u64>("SPARQ_SLOW_QUERY_MS") {
+                cfg.slow_query_threshold = (ms > 0).then(|| Duration::from_millis(ms));
+            }
+            if let Some(n) = env_parse::<usize>("SPARQ_SLOW_QUERY_RING") {
+                cfg.slow_query_ring = n;
+            }
         }
         // sq-gos8: SPARQ_ACCESS_AUDIT=<file|stderr> installs the structured
         // access-audit sink (only when the `access-audit` feature is compiled in). An empty /
@@ -2054,6 +2083,8 @@ struct ServerApplier {
     /// applier has no extra field and the write path is byte-identical to before.
     #[cfg(feature = "query-registry")]
     running_queries: Arc<QueryRegistry>,
+    /// The [`AppState`]'s slow-query log, if it is on.
+    slow_queries: Option<Arc<SlowQueryLog>>,
 }
 
 /// (sq-7cxr, gh-44) The writer-thread-owned durable store: the on-disk [`Graph`]
@@ -2152,6 +2183,7 @@ impl ServerApplier {
             durable: None,
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: None,
         }
     }
 
@@ -2165,6 +2197,11 @@ impl ServerApplier {
         self
     }
 
+    fn with_slow_queries(mut self, log: Option<Arc<SlowQueryLog>>) -> Self {
+        self.slow_queries = log;
+        self
+    }
+
     /// (sq-7cxr, gh-44) An applier whose committed batches are also mirrored to
     /// `graph` — a directory-backed [`Graph`] opened/created at `--persist <DIR>`. Every
     /// committed batch is re-applied to it WAL-durably in [`seal`] before publish.
@@ -2175,6 +2212,7 @@ impl ServerApplier {
             durable: Some(DurableStore::new(graph)),
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: None,
         }
     }
 }
@@ -2222,6 +2260,8 @@ impl ApplyUpdates for ServerApplier {
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
+        // Dropped on every exit path. A batch replayed after a failure is timed again.
+        let _slow = self.slow_queries.as_ref().map(|log| log.time_update(update));
         // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
         // the in-memory application so the durable graph can replay the EXACT committed delta —
         // never re-executing the (possibly non-deterministic / side-effecting) update text. With
@@ -2579,6 +2619,8 @@ pub struct AppState {
     pub(crate) subs: Arc<crate::subscriptions::SubscriptionCounters>,
     /// Prometheus metrics (T22), exposed at `GET /metrics`.
     metrics: Arc<crate::metrics::Metrics>,
+    /// `Some` only with [`ServerConfig::slow_query_threshold`] set.
+    slow_queries: Option<Arc<SlowQueryLog>>,
     /// (sq-lsp7k.9.3) Lazily-built prefix-completion index, paired with the immutable
     /// graph generation it represents. A matching generation reuses the index; a newer pinned
     /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
@@ -2994,6 +3036,8 @@ impl AppState {
         // (sq-m9prn) Share the one registry with the writer thread.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&running_queries));
+        let slow_queries = SlowQueryLog::from_config(&config);
+        let applier = applier.with_slow_queries(slow_queries.clone());
         // (sq-kqofk) Open the CDC state before spawning the writer so the append log can
         // be consumed into its commit hook. A corrupt log remains a clean startup failure.
         #[cfg(feature = "change-stream")]
@@ -3051,6 +3095,7 @@ impl AppState {
             commits: Arc::new(tokio::sync::watch::channel(0).0),
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
+            slow_queries,
             #[cfg(feature = "complete")]
             completion_index: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(feature = "access-audit")]
@@ -3092,6 +3137,11 @@ impl AppState {
     /// The server's Prometheus metrics (T22).
     pub(crate) fn metrics(&self) -> &crate::metrics::Metrics {
         &self.metrics
+    }
+
+    #[cfg(feature = "explain-json")]
+    pub(crate) fn slow_queries(&self) -> Option<&SlowQueryLog> {
+        self.slow_queries.as_deref()
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -3481,6 +3531,7 @@ impl AppState {
         // registry the HTTP handlers read, so an update on a restored core is still visible.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&self.running_queries));
+        let applier = applier.with_slow_queries(self.slow_queries.clone());
         // (sq-kqofk) A restored writer retains the same single CDC hook. The hook's
         // same-lineage guard reports the documented restore discontinuity instead of diffing it.
         let writer = spawn_server_writer(
@@ -3681,6 +3732,12 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/compact", post(admin_compact))
         // Prometheus metrics (T22).
         .route("/metrics", get(metrics_endpoint));
+    // The slow-query log. 404 unless a threshold is configured.
+    #[cfg(feature = "explain-json")]
+    let routes = routes.route(
+        "/admin/slow-queries",
+        get(crate::slow_query::list).delete(crate::slow_query::clear),
+    );
     // sq-o5bi: OPT-IN online consistent-snapshot backup/restore admin routes.
     // Compiled only with the `backup` feature; both are POST-only + WRITE/admin-gated.
     // `/admin/backup` streams a self-describing artifact of the live store WITHOUT stopping
@@ -3849,7 +3906,10 @@ async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> 
     }
     let triples = state.current().snapshot().len();
     let subs = state.subs.active_count();
-    let body = state.metrics().render(subs, triples);
+    let mut body = state.metrics().render(subs, triples);
+    if let Some(log) = &state.slow_queries {
+        log.render_metrics(&mut body);
+    }
     text_response(
         StatusCode::OK,
         "text/plain; version=0.0.4; charset=utf-8",
@@ -6857,6 +6917,11 @@ async fn run_query_pinned(
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
     // request headers are still in scope, then moved into the per-form worker closure.
     let allow = config.resolve_service_allow(headers);
+    // Records on drop, so it also covers an answer returned below without a worker.
+    let mut slow = state
+        .slow_queries
+        .as_ref()
+        .map(|log| log.time_query(sparql, prepared.rewritten(), &gen));
 
     match prepared.form {
         QueryForm::Select | QueryForm::Ask => {
@@ -6891,8 +6956,9 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
+                let mut held = StreamHeld { qr_guard, slot, slow: None };
                 if let Some(select) = select {
+                    held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
@@ -6906,6 +6972,7 @@ async fn run_query_pinned(
                     trailers_ok: client_accepts_trailers(headers),
                 };
                 let query = prepared.query;
+                held.slow = slow.map(Timer::hand_off);
                 return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
             }
             let cfg = config.clone();
@@ -6916,9 +6983,12 @@ async fn run_query_pinned(
                 None
             };
             let inline = small.is_some() || (is_ask && can_inline_ask(gen.snapshot(), &pquery));
+            // The inline case stays on the request's own timer.
+            let queued = if inline { None } else { slow.take().map(Timer::hand_off) };
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 with_engine_scope_allow(&allow, || {
                     if let Some(select) = select {
                         render_select(&gen, &select, fmt, head_only, &budget, &cfg)
@@ -6989,13 +7059,15 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
+                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off) };
                 return stream_graph_result(gen, query, gfmt, budget, allow, held, &config)
                     .await;
             }
             let cfg = config.clone();
+            let queued = slow.map(Timer::hand_off);
             let task = tokio::task::spawn_blocking(move || {
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 // sq-rt6v: produce the triple list once, then serialise it in the
                 // negotiated graph syntax — N-Triples (default), prefix-compacting Turtle, or
                 // RDF/XML — rather than always emitting N-Triples.
@@ -7336,11 +7408,18 @@ impl StreamOutcome {
 struct SendLimits {
     deadline: Option<std::time::Instant>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// With the slow-query log on: the nanoseconds spent in [`SendLimits::send`], which is
+    /// time the client took, not the query.
+    stalled: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl SendLimits {
     fn for_budget(budget: &QueryBudget) -> Self {
-        Self { deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE), cancel: budget.cancel.clone() }
+        Self {
+            deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE),
+            cancel: budget.cancel.clone(),
+            stalled: None,
+        }
     }
 
     /// The stop that applies right now, if any: the query was cancelled, or the deadline has
@@ -7372,6 +7451,16 @@ impl SendLimits {
     /// works: with no cancel flag either it is a plain `blocking_send`; with a cancel flag it
     /// polls `try_reserve` with a short `std::thread::sleep` backoff.
     fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
+        let Some(stalled) = &self.stalled else {
+            return self.send_untimed(tx, item);
+        };
+        let start = std::time::Instant::now();
+        let sent = self.send_untimed(tx, item);
+        stalled.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        sent
+    }
+
+    fn send_untimed<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
         use tokio::sync::mpsc::error::TrySendError;
         if self.deadline.is_none() && self.cancel.is_none() {
             return tx.blocking_send(item).map_err(|_| SendStop::Closed);
@@ -7720,6 +7809,8 @@ struct StreamHeld {
     qr_guard: Option<Box<dyn std::any::Any + Send>>,
     #[allow(dead_code)] // held for its Drop only
     slot: tokio::sync::OwnedSemaphorePermit,
+    /// The slow-query timer, started when the worker runs.
+    slow: Option<Queued>,
 }
 
 /// Every query-worker slot is still held: shed the request exactly as the
@@ -7768,7 +7859,7 @@ async fn stream_select_json(
     config: &ServerConfig,
 ) -> Response {
     let StreamShape { head_only, trailers_ok } = shape;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -7776,7 +7867,9 @@ async fn stream_select_json(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_CHANNEL_CAP);
     tokio::task::spawn_blocking(move || {
         // Hold the registry guard and the worker slot for the entire streaming evaluation.
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
             let graph = gen.snapshot();
             let mut stopped = false;
@@ -8135,7 +8228,7 @@ where
     W: FnOnce(&R, &mut ChunkSink) -> std::io::Result<()> + Send + 'static,
 {
     let MaterialisedStream { ct, eval, render } = job;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(STREAM_CHANNEL_CAP);
     // Set by the worker only once the whole document has been handed over. The channel closes
@@ -8144,7 +8237,9 @@ where
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
     tokio::task::spawn_blocking(move || {
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
             match eval(gen.snapshot(), &budget) {
                 // Nothing has been rendered yet, so this still maps to the right status.
@@ -8365,6 +8460,7 @@ mod chunk_sink_tests {
         let limits = SendLimits {
             deadline: Some(std::time::Instant::now() + Duration::from_millis(30)),
             cancel: None,
+            ..SendLimits::default()
         };
         let started = std::time::Instant::now();
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
@@ -8377,7 +8473,7 @@ mod chunk_sink_tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(1);
         tx.try_send(0).unwrap();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
     }
 
@@ -8387,7 +8483,7 @@ mod chunk_sink_tests {
     fn a_cancelled_query_stops_a_send_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
         assert!(rx.try_recv().is_err(), "nothing may be handed over after the cancel");
     }
@@ -8396,7 +8492,7 @@ mod chunk_sink_tests {
     #[test]
     fn a_send_past_the_deadline_fails_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
-        let limits = SendLimits { deadline: Some(std::time::Instant::now()), cancel: None };
+        let limits = SendLimits { deadline: Some(std::time::Instant::now()), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
         assert!(rx.try_recv().is_err(), "nothing may be handed over past the deadline");
     }
@@ -12209,6 +12305,7 @@ mod inline_probe_tests {
                         StreamHeld {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
+                            slow: None,
                         },
                         &raw.config,
                     )
@@ -13788,6 +13885,22 @@ mod from_env_tests {
         let cfg = result.expect("SPARQ_LOG_FULL_REQUESTS must succeed");
         // SPARQ_LOG_FULL_REQUESTS=1 opts out of redaction → redact_logs becomes false.
         assert!(!cfg.redact_logs, "SPARQ_LOG_FULL_REQUESTS=1 must disable redact_logs");
+    }
+
+    #[cfg(feature = "explain-json")]
+    #[test]
+    fn from_env_reads_the_slow_query_options() {
+        let _env = env_guard();
+        std::env::set_var("SPARQ_SLOW_QUERY_MS", "250");
+        std::env::set_var("SPARQ_SLOW_QUERY_RING", "7");
+        let on = ServerConfig::from_env().unwrap();
+        std::env::set_var("SPARQ_SLOW_QUERY_MS", "0");
+        let off = ServerConfig::from_env().unwrap();
+        std::env::remove_var("SPARQ_SLOW_QUERY_MS");
+        std::env::remove_var("SPARQ_SLOW_QUERY_RING");
+        assert_eq!(on.slow_query_threshold, Some(std::time::Duration::from_millis(250)));
+        assert_eq!(on.slow_query_ring, 7);
+        assert_eq!(off.slow_query_threshold, None);
     }
 
     // sq-lsp7k.5.2: direct config tests for the public facets runtime flag.

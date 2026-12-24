@@ -230,7 +230,7 @@ Served today, **NOT covered by the v1 freeze** — may change or disappear in an
 - `/subscriptions` (WebSocket) and `/subscriptions/sse` — the whole subscription protocol,
   including the `Sec-WebSocket-Protocol: bearer.<token>` auth form
   (`crates/sparq-server/SUBSCRIPTIONS.md`).
-- `/admin/compact`, and the `backup`-feature routes `/admin/backup`, `/admin/backup/delta`,
+- `/admin/compact`, `/admin/slow-queries`, and the `backup`-feature routes `/admin/backup`, `/admin/backup/delta`,
   `/admin/restore` (and their `409` semantics).
 - All opt-in-feature routes and parameters: `/complete`, `/tpf` (+`brtpf`),
   `/shacl/validate`, `/terse/transpile`, `/streams`, `/.well-known/void`, the Service-Description response on a
