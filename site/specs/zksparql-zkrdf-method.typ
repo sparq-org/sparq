@@ -1079,11 +1079,10 @@ The identifier SA4 is retired.
 
 == Soundness and completeness <sec-zkrdf-soundness>
 
-Let n be the number of key records, qH the number of distinct inputs to `hash_to_scalar` and εDL
+Let n be the number of key records with honest keys, qH the number of distinct inputs to `hash_to_scalar` and εDL
 the probability of finding the discrete logarithm of H to base BP1. #sadef("SA7") is the resulting bound. A classical
-adversary without issuer keys obtains a false acceptance with probability at most
-`ε1+n·ε2+εDL+qH²/r+qH·2^67/r`. Here `r>2^254`, so `2^67/r<2^−187`. Except with this probability, a witness C satisfies S1–S4 of
-#msec("sec-statement") for the stated result kind.
+adversary, which may own key records, obtains credentials from honest keys and achieves a false acceptance (#msec("sec-statement"), Definition 7, with the rewinding extractor of SA1) with probability at most
+`ε1+n·ε2+εDL+qH²/r+qH·2^67/r`. Here `r>2^254`, so `2^67/r<2^−187`. Except with this probability, the extracted witness satisfies S1–S4 for the stated result kind and is genuine. #mreq("VCQ-STM-1") is unmet for all four methods against quantum adversaries (Table 15).
 
 If Answer View succeeds on a C returned by `Order` and Table 6 and #rref("ZKRDF-44") are met, `Prove` returns a proof that every V
 accepts, unless a value tested in its step 5 is zero.

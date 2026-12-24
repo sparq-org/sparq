@@ -573,13 +573,13 @@ This section is non-normative.
 
 == Trust assumptions <sec-disc-sec-trust>
 
-Issuer authentication requires correctly listed keys, correct verification, EUF-CMA for issuer and proof-scoped keys, destruction of proof-scoped private keys after signing, BBS proof soundness where applicable and collision resistance for SHA-256 and the selected hash #cite("ZKSPARQL-SECURITY").
+Issuer authentication requires correctly listed keys, correct verification, EUF-CMA for issuer and proof-scoped keys, destruction of proof-scoped private keys after signing, knowledge soundness of BBS proofs where applicable and collision resistance for SHA-256 and the selected hash #cite("ZKSPARQL-SECURITY").
 
 DA4 assumes correct software. DA5 assumes the cryptographic claims in @tab-security under their stated conditions. DA6 assumes conforming holder output and independent randomness for the salt and BBS proofs #cite("ZKSPARQL-SECURITY").
 
 == Soundness and completeness <sec-disc-sec-soundness>
 
-For each stored request and entry with one to four credentials, the probability of acceptance without a witness satisfying S1–S4 (#msec("sec-statement"), Definition 6) is zero under DA4 and, for `ecdsa-sd-2023`, DA2 (@tab-security, #mreq("VCQ-STM-1"), #cite("ZKSPARQL-SECURITY")).
+Let E be false acceptance (#msec("sec-statement"), Definition 7, #mreq("VCQ-STM-1")) for a stored request and entry with one to four credentials and n accepted issuer keys. For full disclosure and `ecdsa-sd-2023`, Verify reads w, and E#sub[ℛ] has probability zero under DA4 and, for `ecdsa-sd-2023`, DA2. For `bbs-2023`, w is the output of the extractor X#sub[Bb], and Pr[E#sub[ℛ]] ≤ ε#sub[Bb], its knowledge error, under DA4 and DA5. E#sub[gen] has probability at most n·εEUF + εcom under DA5, where εEUF bounds forgery of a credential or view under one key, including collisions of the suite’s hashes, and εcom bounds two openings of one agreed k under the effective hash (@tab-security, #cite("ZKSPARQL-SECURITY")). #mreq("VCQ-STM-1") is unmet for every configuration against quantum adversaries (@tab-security, Q).
 
 Under #mreq("VCQ-STM-2") and DA4, a witness meeting the configuration and limits yields an accepted proof outside the two SD exclusions (@sec-disc-queries, #cite("ZKSPARQL-SECURITY")).
 
@@ -620,7 +620,7 @@ DL, CR and RF denote discrete logarithm hardness, collision resistance and rando
   [B/Bq],[See @sec-disc-sec-binding with H/Hq respectively.],
   [Ed],[Strict Ed25519 unforgeability assumes DLE and MA1 of #cite("ZK-MERKLE-CRYPTOSUITE") (DA5).],
   [Ec, Sd],[P-256 unforgeability assumes DL-P256 and the signing hypotheses for issuer and applicable proof-scoped keys. Sd also assumes the security of the complete `ecdsa-sd-2023` construction (DA5).],
-  [Bb],[For the specified BBS suite, signature unforgeability and non-interactive proof soundness assume DL-BLS12 and DA5.],
+  [Bb],[For the specified BBS suite, signature unforgeability and knowledge soundness of the non-interactive proof with extractor X#sub[Bb] and knowledge error ε#sub[Bb] assume DL-BLS12 and DA5.],
   [Q],[Quantum key recovery defeats each indicated property.],
   [H/Hq, P/Pq],[The binding claims assume CR-SHA256 and CR-P2 respectively at the classical and quantum bounds in #msec("sec-premises").],
   [C/Cq, Cp/Cpq],[Computational hiding from parties without the proof assumes RF-SHA256 or RF-P2 respectively, the concrete Poseidon2 construction where applicable and a secret, independent, high-entropy salt even for agreed commitments (DA5, DA6).],

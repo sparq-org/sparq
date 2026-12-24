@@ -831,7 +831,7 @@ Under listed keys, an #dfn[accepted issuer] is the issuer of a resolved policy r
   [SA5],[Assume the service challenge store meets STORE (#msec("sec-premises")).],
   [SA6],[Assume B1 for 3.0.6 with the selected parameters, including recursion. This assumption covers both backends against classical adversaries and succinct receipts alone against quantum adversaries. No property depends on quantum Groth16 knowledge soundness.],
   [SA7],[Assume B2 for one 3.0.6 Groth16 proof under the Table~6 setup against either adversary. No B2 assumption covers succinct receipts. No analysis of the pinned version is known.],
-  [SA8],[For #mreq("VCQ-STM-1"), a classical adversary without accepted issuer secrets obtains signatures on chosen credentials and submits a presentation for a stored request selecting this method. Before the run, fix bounds n on distinct accepted keys (listed row count or service decision bound for open issuers) and q on signatures obtained across those keys and all IRIs. Let E mean the service returns `verified` true without a witness w satisfying ℛ(x,w) (#msec("sec-statement")). Assume `Pr[E] ≤ ε_KS + ε_CR + n·ε_SIG`. The knowledge error `ε_KS` includes both layers for Groth16. For the adversary combined with the B1 extractor, `ε_CR` is the SHA-256 collision probability and `ε_SIG` bounds forgery per key given all accepted keys and at most q signatures.],
+  [SA8],[For #mreq("VCQ-STM-1"), a classical adversary, which may own accepted keys, obtains signatures from honest keys (#msec("sec-statement"), Definition 7) on chosen credentials and submits a presentation for a stored request selecting this method. Before the run, fix bounds n on distinct honest accepted keys (listed row count or service decision bound for open issuers) and q on signatures obtained across those keys and all IRIs. Let E be false acceptance (#msec("sec-statement"), Definition 7) with the B1 extractor. Assume `Pr[E] ≤ ε_KS + ε_CR + n·ε_SIG`. The knowledge error `ε_KS` includes both layers for Groth16. For the adversary combined with the B1 extractor, `ε_CR` is the SHA-256 collision probability and `ε_SIG` bounds forgery per key given all accepted keys and at most q signatures.],
   [SA9],[Assume Groth16 VerifyReceipt requires the default 3.0.6 parameter digest in the inner receipt and metadata and the normal-end claim digest for the supplied image and journal. Evidence is source inspection without external review or testing.],
 )
 
@@ -855,19 +855,19 @@ Under B3, SA1 and SHA-256 collision resistance (CR-SHA256), an accepted receipt 
 
 Accept consumes the challenge once under STORE for freshness, with h associating the request (assumed, SA5, #msec("sec-sec-replay"), #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm-binding")).
 
-A recipient can forward a presentation. Acceptance establishes that a witness exists and, in hidden mode, implies access to issuer signatures subject to B1 error. It identifies no presenter and proves no possession after the request #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
+A recipient can forward a presentation. Acceptance establishes an extracted witness within the SA8 bound and, in hidden mode, implies access to issuer signatures subject to B1 error. It identifies no presenter and proves no possession after the request #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
 == Resource exhaustion <sec-zkvm-limits>
 
-Per-input limits allow at most one receipt check per Verify. Operators need separate controls for repeated requests #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
+Per-input limits allow at most one receipt check per Verify. Operators need separate controls for repeated requests.
 
 == Key and parameter handling <sec-zkvm-keys>
 
-Both operators need trusted builds and approvals and can disable development mode in production builds where supported #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
+Both operators need trusted builds and approvals, and both use one approved file, because different builds of one source can yield different image IDs. Development mode admits placeholders, and operators can disable it in production builds where supported.
 
 == Cryptographic agility and lifetime <sec-zkvm-agility>
 
-A replacement guest needs a new approval and entry, and operators should record verification time separately because receipts attest only to execution #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
+A replacement guest needs a new approval and entry, and operators should record verification time separately because receipts attest only to execution.
 
 == Security against classical and quantum adversaries <sec-zkvm-pq>
 
@@ -905,7 +905,7 @@ Table~13 uses SHA-256, the Table~4 suite numbers and the adversaries in #msec("s
 ]
 
 #table(columns:(auto,1fr,auto,1fr),
-  [a,b],[SA6 for succinct receipts],[c],[No B2 argument covers succinct receipts.],
+  [a,b],[SA6 for succinct receipts, resting on conjectured soundness],[c],[No B2 argument covers succinct receipts.],
   [d],[EUF-CMA, SA2 for revealed suite 0],[e],[DL-Ed25519, DL-P256],
   [f],[m contains the unsalted d.],[g, h],[SA4 governs g. The registered suite 2 assessment excludes the host’s revealed extension, which exposes d as in f.],
   [i,j],[SA1, B3, CR-SHA256],[k,l],[SA4, RF-SHA256],

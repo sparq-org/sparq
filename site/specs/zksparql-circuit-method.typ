@@ -1321,7 +1321,8 @@ This section is non-normative.
 A1–A6 and A8–A11 are assumptions about the method. A7 concerns the verifier's policy.
 
 *A1.* All five configurations satisfy the backend properties of #rref("CIRC-35")
-with an honestly generated reference string.
+with an honestly generated reference string. X#sub[B] denotes the KS extractor of B
+and εKS its knowledge error.
 
 *A2.* SHA-256, BLAKE3 (#cite("BLAKE3")), `D.Digest` and P at every used arity resist collisions.
 Effective-salt commitment collisions are infeasible. Issuer and applicable
@@ -1385,19 +1386,13 @@ requiring a favourable step 14 decision before Accept (#security("sec-sec-circui
 The circuit covers the commitment, proved columns and checks, while service
 verification completes result and size validation (#security("sec-sec-circuit-soundness")).
 
-The classical false-acceptance bound sums knowledge, collision, commitment and
+The classical bound on false acceptance (Definition 7 in #msec("sec-statement")) sums knowledge, collision, commitment and
 signature errors, and no registered configuration meets #mreq("VCQ-STM-1") against quantum
 adversaries (#security("sec-sec-circuit-soundness")).
 
-Table 11 identifies component tests, with full C1, C2–C3 and untested C4–C8
-cases assumed under A3 and A8 (#security("sec-sec-circuit-evidence")).
-
-#cite("ZKSPARQL-LEAN") proves operator results and restricted query lowering
-for a separate model, with program correspondence and full-fragment
-preservation assumed under A3 and A8 (#security("sec-sec-circuit-evidence")).
-
-C9–C11 have limited test coverage, leaving the release function, full credential
-checks and untested combinations assumed (#security("sec-sec-circuit-evidence")).
+Circuit correctness rests on A3 and A8. Table 11 lists component tests, and
+#cite("ZKSPARQL-LEAN") proves the table checks, given sorting networks or ordered input, and restricted query lowering
+for a separate model (#cite("ZKSPARQL-IMPL")).
 
 Given #mreq("VCQ-STM-2") premises, shared admission, a qualifying evaluation and
 witness, every possible proof within #rref("CIRC-12") and available backend runs,

@@ -352,7 +352,7 @@ A #dfn[proof method entry] fixes the method, parameters and public #dfn[verifica
 
 #rid("VCQ-REQ-14") Each method IRI MUST occur at most once per QR. M defines `verificationKey` and `parameters`. #dfn[Request limits] are the method’s exact limits for QR. `parameters` MUST be a JSON object naming accepted configurations and supplying limits the version leaves open. It is `{}` when the version fixes both.
 
-#rid("VCQ-REQ-15") V MUST run Validate (@sec-alg-validate) successfully before sending QR bytes. V MUST list an entry only if Admit (@sec-alg-admit) succeeds for it and V’s verifier component supports every combination the method permits for that entry and QR. Combinations cover configuration, query form, policy form, requested checks, listed mode and accepted profile.
+#rid("VCQ-REQ-15") V MUST run Validate (@sec-alg-validate) successfully before sending QR bytes. V MUST list an entry only if Admit (@sec-alg-admit) succeeds for it and V’s verifier component supports every combination the method permits for that entry and QR. Combinations cover configuration, query form, policy form, requested checks, listed mode and accepted profile. V MUST NOT list an entry whose method makes no claim under, or declares unmet, #rref("VCQ-STM-1"), #rref("VCQ-STM-2") or #rref("VCQ-STM-4") for a combination the entry permits within V’s limits and an adversary class (@sec-adversaries) that V’s policy considers, unless V’s policy names that method for use without those requirements.
 
 === Bounds <sec-bounds>
 
@@ -638,7 +638,16 @@ Compare statements field by field, using h for `request`. The witness w contains
 - *S3 Answered.* `result` canonically encodes some R of the stated kind. Exact answers satisfy Definition 3. Contained results require secured views throughout C and satisfy Definition 4 and #rref("VCQ-ANS-2"). Authenticated matches require secured views throughout C and satisfy Definition 4a.
 - *S4 Checked.* R fits `maxResultSize`, C and D fit request limits and every requested check passes.
 
-#rid("VCQ-STM-1") M MUST argue service soundness. Fix the stored QR and let a named adversary (@sec-adversaries) choose AP freely. M MUST bound the probability under its assumptions that V accepts without any w satisfying ℛ(x,w). For assumed steps, the security table (#rref("VCQ-MTH-7")) MUST cite an inequality naming the adversary, event, parameters and each assumed error term, possibly symbolic. Without a bound M MUST declare this requirement unmet and disclaim soundness per configuration and adversary.
+*Definition 7.* Fix a stored QR and its selected entry. A key is #dfn[honest] if an oracle generates it, keeps it secret and, on the adversary’s inputs, issues credentials and its suite’s registry states (issuer keys) or signs (holder keys). The adversary (@sec-adversaries) owns the other keys, may present for other stored requests and outputs AP. The #dfn[extractor] X of the method’s soundness premise gets x and the adversary’s code, randomness and oracle replies, and may rewind the adversary, answering new oracle queries through the oracles. X returns the witness (for attested evaluation, the attested run’s input) or ⊥ on failure. Its output w is #dfn[genuine] if, in the run that output AP:
+
+- (a) each credential or view that S1 attributes to an honest issuer key has the proof instants and, up to isomorphism, the graph or (for a view) a subgraph of a credential that the key’s oracle issued;
+- (b) holder signatures over h (#rref("VCQ-CHK-3")) under honest keys sign inputs that their oracles signed, and w holds no honest holder key’s secret;
+- (c) V approved AP’s trust list and w’s status snapshots under their digests;
+- (d) with `inputCommitment`, the witness of each earlier accepted presentation with the same k is ⊥ or has the committed data of w up to blank-node renaming.
+
+#dfn[False acceptance] (E) occurs when V accepts x, and ℛ(x,w) fails or w = ⊥ (E#sub[ℛ]), or w is not genuine (E#sub[gen]).
+
+#rid("VCQ-STM-1") M MUST argue service soundness. Fix the stored QR and let a named adversary (@sec-adversaries) choose AP freely. M MUST bound the probability of E (Definition 7) under its assumptions. For assumed steps, the security table (#rref("VCQ-MTH-7")) MUST cite an inequality naming the adversary, event, parameters and each assumed error term, possibly symbolic. Without a bound M MUST declare this requirement unmet, or state that it makes no claim under it, per configuration and adversary.
 
 #rid("VCQ-STM-2") M MUST establish both completeness outcomes for every x and w meeting these premises.
 
@@ -701,7 +710,7 @@ Every operation takes the request and entry first. A #dfn[plan] selects credenti
 
 #rid("VCQ-MTH-2") M MUST define each applicable operation as an algorithm with named inputs, output and errors. Supports MUST return ok exactly when the method supports Q, the policy form, bounds and requested checks with at least one listed mode and one named profile. At H success also requires the declared inputs to meet admission conditions. Derive or Order failure MUST raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-#rid("VCQ-MTH-3") Method Verify MUST return ok only when the proof and preceding service checks establish ℛ for some w under declared assumptions and error probability, independently of the later issuer decision.
+#rid("VCQ-MTH-3") Method Verify MUST return ok only when the proof and preceding service checks establish ℛ(x,w) for the extractor output w of Definition 7, under declared assumptions and except with the error bounded under #rref("VCQ-STM-1"), independently of the later issuer decision. Where M makes no claim under, or declares unmet, #rref("VCQ-STM-1"), the error is that of the bound M assumes.
 
 #rid("VCQ-MTH-4") Methods MAY exchange messages during proving and verification. M MUST then define the channel, messages, extra session state for Prove and Verify, and `proofValue` contents. The #dfn[transcript] (ordered messages) MUST bind h.
 
@@ -1022,7 +1031,7 @@ A discrete logarithm is the scalar that generates an element from a known base. 
   [#prem("DL-BN254")],[BN254 groups, no quantum KS guarantee from #cite("KZG") or #cite("GROTH16")],
 )
 
-#prem("ZK") permits simulation without w. Only perfect and statistical zero knowledge here protect stored proofs against later quantum analysis.
+#prem("ZK") permits simulation without w. Stored proofs stay private against later quantum analysis under perfect or statistical zero knowledge, or under computational zero knowledge whose assumptions hold against quantum adversaries.
 
 #prem("STORE") assumes single acceptance across instances and restarts (#rref("VCQ-ALG-13")), separately from request binding.
 

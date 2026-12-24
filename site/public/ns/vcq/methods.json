@@ -413,7 +413,7 @@
       "iri": "urn:sparq:vcq:method:exact-g16-linkable:compact:v2",
       "label": "Exact Proof Method, linkable (provisional)",
       "status": "provisional",
-      "specification": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-compatibility",
+      "specification": "https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link",
       "resultKinds": ["exact"],
       "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
       "reuseModes": ["freshProof"],
@@ -439,7 +439,7 @@
       "commitmentSalt": true,
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-linkable-compact-v2.schema.json",
-      "assurance": "https://sparq.jeswr.org/specs/zksparql-security/#sec-sec-columnar",
+      "assurance": "https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link",
       "vectors": "none"
     },
     {

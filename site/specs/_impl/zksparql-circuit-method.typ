@@ -57,6 +57,10 @@ See #context link(if target() == "html" { "#impl-circ-open" } else { <impl-circ-
 
 Table 11: existing tests.
 
+Coverage by condition, at sparq commit `18700d3bb`: K1 V10 also expects rejection of named graphs, and the opt-in K3 test `rdfc_admission_in_generated_program` covers credential root restrictions in both modes (C4). K1 and K2 V12 and the K3 controls expect rejection of duplicate credentials and acceptance of distinct content in both modes (C5). K1 V11 compares operator assignments with sparq and expects rejection in negative cases. V10 covers three graph types and four issuer scans, K3 V17 ASK and scans, K2P V12 an empty-pattern ASK and a SELECT join, and K4 V16 result checks (C9–C10). K2 V12 expects refusal for invalid holder, status and validity evidence (C11).
+
+The #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model] at `93c687c` proves exact scan, pair, unary and binary tables, given sorting networks or ordered input for the unary and binary checks. `Query.checked_answer` composes the table checks. Lowering covers default and GRAPH patterns, joins, local filters, MINUS and independent `FILTER NOT EXISTS`. `Network.sound` proves only that a network permutes its input. Lowering assumes exact slots, injective codes, faithful class order including ENC-7 ties, columns, capacities and flags. Parsing, correlation, paths, slicing, general expressions and aggregation lie outside lowering, and correspondence with the Noir and Rust code rests on inspection.
+
 === From Appendix A (Test vectors) of the circuit method: Table 12, vector plan
 
 In Table 12, $r$ is the field order and D is the configuration’s in-proof hash

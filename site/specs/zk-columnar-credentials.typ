@@ -848,7 +848,7 @@ alone, while digests and roots confirm guesses and some cells reveal terms. Only
 ML-DSA-44 issuer signature is post-quantum.
 
 Sharing Schnorr keys across suites such as #cite("ZK-MERKLE-CRYPTOSUITE")
-relies on domain separation and collision resistance #cite("ZKSPARQL-SECURITY").
+relies on domain separation and on P as a random oracle (RF-P2) #cite("ZKSPARQL-SECURITY").
 
 = Privacy considerations <sec-col-privacy>
 

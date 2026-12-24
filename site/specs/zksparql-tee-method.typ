@@ -1190,13 +1190,13 @@ Nitro adds CR-SHA384 for PCR0 and DL-P384. Google adds unforgeable RS256 signatu
   #cite("ZKSPARQL-SECURITY") (TEE proof method) hold for each covered run.
 - *A11 (assumed).* For #mreq("VCQ-STM-1"), fix a Table 9 configuration, an adversary
   under #msec("sec-adversaries") and a stored request with m authorization rows.
-  The adversary freely chooses the presentation. Let Bad denote outer verification
-  returning `verified` true for this method without any witness w satisfying
-  ℛ(x,w) (#msec("sec-statement")). Given A2, A3, A5, A6, A9 and the issuer and
-  measurement premises, assume the following bound. The first four terms are
-  probabilities in this experiment.
+  The adversary freely chooses the presentation. Let E be false acceptance
+  (#msec("sec-statement"), Definition 7) for outer verification of this method,
+  where the extractor returns the input of the attested run. Given A2, A3, A5, A6,
+  A9 and the issuer and measurement premises, assume the following bound. The
+  first four terms are probabilities in this experiment.
 
-  $ Pr["Bad"] <= epsilon_"att" + epsilon_"iso" + epsilon_"key" + epsilon_"CR" + m dot epsilon_"EUF". $
+  $ Pr[E] <= epsilon_"att" + epsilon_"iso" + epsilon_"key" + epsilon_"CR" + m dot epsilon_"EUF". $
 
   #table(
     columns: (auto, 1fr),
@@ -1208,8 +1208,7 @@ Nitro adds CR-SHA384 for PCR0 and DL-P384. Google adds unforgeable RS256 signatu
     [ε#sub[EUF]], [The adversary’s advantage in forging a suite signature under one issuer key (EUF-CMA)],
   )
 
-  #cite("ZKSPARQL-SECURITY") (TEE proof method) denotes the event Bad by E and uses
-  ε#sub[att] for the sum of the first three terms. No term has a numerical estimate.
+  No term has a numerical estimate.
 
 == Soundness and completeness <sec-tee-soundness>
 
@@ -1287,7 +1286,7 @@ on later verification #cite("ZKSPARQL-SECURITY") (Attestation binding, possessio
 
 The length check precedes journal construction, which even an invalid proof can
 trigger. Only the holder and enclave apply the full result-limits test
-#cite("ZKSPARQL-SECURITY") (TEE verdicts and operational trust).
+(Table 1 row 8e, #zreq("ZKVM-12")).
 
 == Key and image handling <sec-tee-keys>
 
