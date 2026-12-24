@@ -9,6 +9,8 @@ use ark_relations::gr1cs::{ConstraintSystemRef, Result};
 mod curve;
 pub(crate) mod hints;
 
+#[cfg(test)]
+pub(crate) use curve::tests::each_witness_is_bound;
 pub use curve::{fixed, representative, variable};
 
 pub type Cs = ConstraintSystemRef<Fr>;

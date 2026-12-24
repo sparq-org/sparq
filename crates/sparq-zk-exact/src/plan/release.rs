@@ -330,7 +330,7 @@ impl Program {
                 } else {
                     words.push(Fr::from(run.len() as u64));
                 }
-                for cell in &run[0] {
+                for (column, cell) in run[0].iter().enumerate() {
                     if let Some(resolver) = &self.resolver {
                         words.extend(resolver.candidates(cell.as_ref()).ok_or(Error::Encoding)?);
                         continue;
@@ -351,6 +351,9 @@ impl Program {
                     words.push(match cell {
                         None => Fr::from(0),
                         Some(Term::BlankNode(b)) => {
+                            if !self.blanks[column] {
+                                return Err(Error::Encoding);
+                            }
                             let i = if self.construct() {
                                 b.as_str()
                                     .strip_prefix("c14n")
@@ -402,7 +405,13 @@ impl Program {
         )
         .expect("empty bag")
     }
-    pub fn evaluate(&self, slots: &[Slot]) -> Result<(bool, Release)> {
+    /// The result of a query that reads no signed input. The factor only has
+    /// to differ from zero then.
+    pub fn evaluate_public(&self) -> Result<(bool, Release)> {
+        self.evaluate(&[], Fr::from(1))
+    }
+    /// `factor` is the dataset digest, as in [`Self::enforce`].
+    pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
         let mut db = Database::default();
         let mut dictionary = BTreeMap::new();
         use oxrdf::vocab::{rdf, xsd};
@@ -441,7 +450,11 @@ impl Program {
             }
         }
         let constants = self.constants().into_iter().map(Wire::Constant);
-        let rows = db.run(self, &constants.collect::<Vec<_>>())?;
+        let rows = db.run(
+            self,
+            &constants.collect::<Vec<_>>(),
+            &Wire::Constant(factor),
+        )?;
         let answer = any(&rows).value()?;
         if self.names.is_none() && !self.construct() {
             return Ok((answer, self.blank()));
@@ -473,7 +486,7 @@ impl Program {
             let mut binding = vec![];
             for &v in &self.output {
                 let c = row.get(v);
-                let id = c.id.value()?;
+                let id = db.encoded(&c)?.value()?;
                 let k = c.kind.value()?;
                 binding.push(if id == Fr::from(0) {
                     None
@@ -572,8 +585,15 @@ impl Program {
         }
         Ok((answer, release))
     }
-    pub fn enforce(&self, cs: &Cs, db: &mut Database, r: &Release, words: &[Wire]) -> Synth<Bit> {
-        let rows = db.run(self, words)?;
+    pub fn enforce(
+        &self,
+        cs: &Cs,
+        db: &mut Database,
+        r: &Release,
+        words: &[Wire],
+        factor: &Wire,
+    ) -> Synth<Bit> {
+        let rows = db.run(self, words, factor)?;
         if (self.text.is_some() && db.images.len() != rows.len())
             || (self.resolver.is_some() && db.references.len() != rows.len())
         {
@@ -599,7 +619,8 @@ impl Program {
             total.enforce_equal(&public[0])?;
             let mut used = vec![constant(0); self.label_capacity];
             // Released labels are numbered by first occurrence, which `pack`
-            // checks, so a cell never names one past its own position. A
+            // checks, so a cell never names one past its own position among
+            // the cells that can hold a blank node. A
             // graph keeps its canonical identifiers instead.
             let mut seen = if self.construct() {
                 self.label_capacity
@@ -624,6 +645,29 @@ impl Program {
                 .product
                 .map(|op| db.products(op, &rows, self.output[0]))
                 .transpose()?;
+            // The released identity and the blank flag of each output cell.
+            let mut own = vec![];
+            if self.aligned() {
+                for (j, row) in rows.iter().enumerate() {
+                    let mut cells = vec![];
+                    if self.text.is_some() {
+                        cells.push((db.images[j].clone(), constant(0)));
+                    } else {
+                        for &v in &self.output {
+                            let cell = row.get(v);
+                            // Without blank nodes in a column, no released
+                            // word equals a scoped identity.
+                            let blank = if self.blanks[cells.len()] {
+                                Wire::from(cell.is(BLANK)?)
+                            } else {
+                                constant(0)
+                            };
+                            cells.push((db.encoded(&cell)?, blank));
+                        }
+                    }
+                    own.push(cells);
+                }
+            }
             for (i, run) in public[1..].chunks_exact(self.run_width()).enumerate() {
                 if self.resolver.is_some() {
                     let mut count = constant(0);
@@ -642,7 +686,11 @@ impl Program {
                     continue;
                 }
                 let mut target = vec![];
-                for id in &run[1..] {
+                for (column, id) in run[1..].iter().enumerate() {
+                    if self.text.is_some() || !self.blanks[column] {
+                        target.push((id.clone(), constant(0)));
+                        continue;
+                    }
                     seen += 1;
                     let mut expected = id.clone();
                     let mut blank = constant(0);
@@ -665,14 +713,8 @@ impl Program {
                 for (j, row) in rows.iter().enumerate() {
                     let mut hit = row.live.clone();
                     hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
-                    for (&v, (expected, blank)) in self.output.iter().zip(&target) {
-                        if self.text.is_some() {
-                            hit &= db.images[j].is_eq(expected)?;
-                            continue;
-                        }
-                        let cell = row.get(v);
-                        hit &= cell.id.is_eq(expected)?
-                            & Wire::from(cell.kind.is_eq(&constant(BLANK))?).is_eq(blank)?;
+                    for ((id, own_blank), (expected, blank)) in own[j].iter().zip(&target) {
+                        hit &= id.is_eq(expected)? & own_blank.is_eq(blank)?;
                     }
                     rank += hit.select(&row.order, &constant(0))?;
                     count += Wire::from(hit);
@@ -687,20 +729,16 @@ impl Program {
                 previous = rank;
             }
             if self.aligned() && !self.ordered {
-                let mut cells = vec![];
-                for (j, row) in rows.iter().enumerate() {
-                    let mut own = vec![Wire::from(row.live.clone())];
-                    if self.text.is_some() {
-                        own.extend([db.images[j].clone(), constant(0)]);
-                    } else {
-                        for &v in &self.output {
-                            let cell = row.get(v);
-                            let blank = cell.kind.is_eq(&constant(BLANK))?;
-                            own.extend([cell.id.clone(), blank.into()]);
-                        }
-                    }
-                    cells.push(own);
-                }
+                let cells = rows
+                    .iter()
+                    .zip(own)
+                    .map(|(row, cells)| {
+                        let live = Wire::from(row.live.clone());
+                        std::iter::once(live)
+                            .chain(cells.into_iter().flat_map(|(id, blank)| [id, blank]))
+                            .collect()
+                    })
+                    .collect();
                 align(cs, cells, &targets)?;
             }
             for (count, id) in used.iter().zip(labels) {
@@ -730,6 +768,11 @@ fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)
         }
         let swap = Wire::from(Bit::new_witness(cs.clone(), || Ok(swap))?);
         for column in 0..rows[i].len() {
+            if let (Wire::Constant(a), Wire::Constant(b)) = (&rows[i][column], &rows[j][column]) {
+                if a == b {
+                    continue;
+                }
+            }
             let shift = &swap * (&rows[j][column] - &rows[i][column]);
             rows[i][column] += &shift;
             rows[j][column] -= shift;
@@ -744,7 +787,9 @@ fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)
         if let (Some(row), Some((live, cells))) = (row, target) {
             for (own, (id, blank)) in row[1..].chunks_exact(2).zip(cells) {
                 (live * (&own[0] - id)).enforce_equal(&unused)?;
-                (live * (&own[1] - blank)).enforce_equal(&unused)?;
+                if !(own[1].is_constant() && blank.is_constant()) {
+                    (live * (&own[1] - blank)).enforce_equal(&unused)?;
+                }
             }
         }
     }

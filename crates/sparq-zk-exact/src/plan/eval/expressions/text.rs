@@ -48,7 +48,7 @@ fn compact(groups: &[(Bit, Wire)], on: &Bit) -> Result<Wire> {
     small_lt(&len, &constant(13))?.conditional_enforce_equal(&Bit::TRUE, on)?;
     Ok(pack(&data))
 }
-fn datatype(x: &Cell, live: &Bit) -> Result<Cell> {
+fn datatype(x: &Cell, live: &Bit, scope: &Wire) -> Result<Cell> {
     use oxrdf::vocab::{rdf, xsd};
     x.is(OTHER)?.conditional_enforce_equal(&Bit::FALSE, live)?;
     let mut out = Cell::empty();
@@ -63,15 +63,17 @@ fn datatype(x: &Cell, live: &Bit) -> Result<Cell> {
         (x.is(STRING)? | x.is(LONG)?, xsd::STRING),
         (x.short_language()? | x.is(LANG_LONG)?, rdf::LANG_STRING),
     ] {
-        out = Cell::choose(&cond, &fixed(iri.into_owned().into()), &out)?;
+        let mut name = fixed(iri.into_owned().into());
+        name.id += scope;
+        out = Cell::choose(&cond, &name, &out)?;
     }
     Ok(out)
 }
-pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
+pub(super) fn call(f: &Function, args: &[Cell], live: &Bit, scope: &Wire) -> Result<Cell> {
     use Function::*;
     let x = &args[0];
     if matches!(f, Datatype) {
-        return datatype(x, live);
+        return datatype(x, live, scope);
     }
     let lang = tag(x)?;
     if matches!(f, Lang) {
@@ -154,7 +156,7 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
         }
         Str => {
             let iri = x.is(IRI)?;
-            let raw = (live & &iri).select(&(&x.id - iri_base()), &constant(0))?;
+            let raw = (live & &iri).select(&(&x.id - scope - iri_base()), &constant(0))?;
             let bits = raw.bounded_bits(240)?;
             Bit::le_bits_to_fp(&bits[..144])?.require_zero()?;
             let mut bytes = vec![];

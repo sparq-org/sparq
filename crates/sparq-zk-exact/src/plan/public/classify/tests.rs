@@ -216,7 +216,7 @@ fn versioned_native_answers_are_independent_of_wallet() {
         if count == 1 {
             assert_eq!(empty.rows[0][0], Some(oxrdf::Literal::from("Ax").into()));
             let plan = Plan::with_schema(&text, 1, 64, columns::WIDE_SCHEMA).unwrap();
-            let actual = plan.program.unwrap().evaluate(&[]).unwrap().1;
+            let actual = plan.program.unwrap().evaluate_public().unwrap().1;
             assert_eq!(actual.select.unwrap().rows, expected);
             assert_eq!(
                 Plan::bounded(&text, 1, 64).is_ok(),
@@ -552,7 +552,7 @@ fn order_keys_and_group_aliases_match_independent_typed_answers() {
         let actual = query_prepared_with_budget_detailed(&Graph::new(),&prepared,&profile.engine_budget()).unwrap();
         assert_eq!(actual.rows,expected, "{text}");
         let plan = Plan::with_schema(text,1,64,columns::WIDE_SCHEMA).unwrap_or_else(|e| panic!("{text} {e:?}"));
-        assert_eq!(plan.program.unwrap().evaluate(&[]).unwrap().1.select.unwrap().rows, expected, "{text}");
+        assert_eq!(plan.program.unwrap().evaluate_public().unwrap().1.select.unwrap().rows, expected, "{text}");
     }
     for text in [
         "SELECT ?v {VALUES ?v {1 1.0} BIND(1 AS ?z)} ORDER BY ?v",
@@ -684,7 +684,7 @@ fn table_layouts_are_independent_of_the_native_screen() {
             assert_eq!(report.public_projection, folded, "{text}");
             assert!(program.requires_selection);
             assert_eq!(
-                program.evaluate(&[]).unwrap().1.select.unwrap().rows,
+                program.evaluate_public().unwrap().1.select.unwrap().rows,
                 expected,
                 "{text}"
             );

@@ -43,7 +43,7 @@ fn residue(k: Fr) -> Scalar {
 // leaves its unused inverse free) must break some row. Rows are read
 // from the finalized matrices, so cached linear-combination values play
 // no part.
-fn each_witness_is_bound(cs: &Cs, from: usize) {
+pub(crate) fn each_witness_is_bound(cs: &Cs, from: usize) {
     use ark_relations::gr1cs::R1CS_PREDICATE_LABEL;
     assert!(cs.is_satisfied().unwrap());
     cs.finalize();

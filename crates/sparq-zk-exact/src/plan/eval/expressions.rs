@@ -286,7 +286,7 @@ impl Database {
                     Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
                         return temporal(f, x, &row.live)
                     }
-                    _ => return text::call(f, &cells, &row.live),
+                    _ => return text::call(f, &cells, &row.live, &self.iri_scope()),
                 };
                 boolean(Truth(x.bound()?, b))
             }

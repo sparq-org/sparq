@@ -172,12 +172,10 @@ pub(crate) fn scan(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wire, Bit)>
     Ok((sponge(&packed)?, hit))
 }
 
-/// The digest of the selected messages, equal to [`commit`]'s hash of the
+/// The digest of the selected messages, equal to the native hash of the
 /// exact-length list. The length sits in the capacity and is linear in the
 /// count, and absorbing zero equals absorbing nothing. One pass over the
 /// maximum therefore visits the state of every shorter list.
-///
-/// [`commit`]: crate::statement::commit
 fn dataset(domain: u64, n: &Wire, live: &[Bit], messages: &[Wire]) -> Result<Wire> {
     let head = 3;
     let mut state = start((n + constant(head)) * Fr::from(1u128 << 64));
@@ -478,15 +476,16 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 holder,
             });
         }
-        if let Some(plan) = &x.shape.program {
-            answer = plan.enforce(&cs, &mut db, &x.release, &public.release)?;
-        }
         let _ = (&n - &public.minimum).to_bits_le_with_top_bits_zero(3)?;
         let live = prior.iter().map(|p| p.live.clone()).collect::<Vec<_>>();
         let d = dataset(x.shape.message_domain(), &n, &live, &messages)?;
+        if let Some(plan) = &x.shape.program {
+            // The digest covers every signed table that `open` read.
+            answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
+        }
         let bits = d.to_bits_le()?;
         // Any integer representative of the blinder commits to the same K.
-        let k = fixed(BASES[0], &representative(cs, self.blinder)?)?
+        let k = fixed(BASES[0], &representative(cs.clone(), self.blinder)?)?
             + fixed(BASES[1], &bits[128..])?
             + fixed(BASES[2], &bits[..128])?;
         // The verifier decoded this point canonically and checked its

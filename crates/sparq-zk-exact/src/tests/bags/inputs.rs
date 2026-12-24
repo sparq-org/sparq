@@ -1,6 +1,9 @@
 //! The public input list: its fixed order, its length and the folded layout.
 use super::*;
-use crate::statement::{Statement, MAX_INPUTS};
+use crate::{
+    admission::Shape,
+    statement::{Statement, MAX_INPUTS},
+};
 
 const WIDE: &str = "SELECT ?s ?g ?v { ?s :category ?g . ?s :amount ?v }";
 
@@ -106,5 +109,49 @@ fn a_wide_result_proves_against_one_folded_input() {
         bad[i] += Fr::from(1);
         assert!(t.check(&bad).is_err(), "word {i}");
         bad[i] = z[i];
+    }
+}
+
+// Report rows, public inputs and domain of one circuit for each family of
+// query. Run with --nocapture to read them.
+#[test]
+fn fixture_rows_and_domains() {
+    let snapshot = checks::snapshot();
+    let checked = age(|_| ())
+        .subject_age("2009-05-23", 1, vec![snapshot.digest()])
+        .unwrap();
+    let join = "SELECT ?a ?v { ?s :account ?a . ?s :amount ?v }";
+    let ordered = "SELECT ?s ?v { ?s :amount ?v } ORDER BY ?v ?s LIMIT 4";
+    let numeric = |slots| {
+        let mut r = req(ordered, slots);
+        for issuer in &mut r.issuers {
+            issuer.schema = columns::NUMERIC_SCHEMA;
+        }
+        r
+    };
+    let linked = |r: Request| Shape {
+        linkable: true,
+        ..r.shape().unwrap()
+    };
+    for (name, shape) in [
+        ("age", age(|_| ()).shape().unwrap()),
+        ("age-4", age(|r| r.max_credentials = 4).shape().unwrap()),
+        ("checked age", checked.shape().unwrap()),
+        ("checked scan", checks::policy(&snapshot).shape().unwrap()),
+        ("linkable age", linked(age(|_| ()))),
+        ("ask", req(B, 1).shape().unwrap()),
+        ("ask-4", req(B, 4).shape().unwrap()),
+        ("bag", req(C, 1).shape().unwrap()),
+        ("bag-4", req(C, 4).shape().unwrap()),
+        ("group", req(D, 1).shape().unwrap()),
+        ("group-4", req(D, 4).shape().unwrap()),
+        ("join", req(join, 1).shape().unwrap()),
+        ("ordered", numeric(1).shape().unwrap()),
+        ("ordered-4", numeric(4).shape().unwrap()),
+        ("wide result", req(WIDE, 1).shape().unwrap()),
+    ] {
+        let (rows, inputs, domain) = crate::artifacts::dimensions(shape.check().unwrap());
+        println!("{name:14} rows {rows:7} inputs {inputs:4} domain {domain}");
+        assert!(rows + inputs < domain && 2 * (rows + inputs + 1) > domain);
     }
 }

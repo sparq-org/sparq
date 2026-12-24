@@ -243,6 +243,15 @@ fn template(cs: ConstraintSystemRef<Fr>) -> Template {
     t
 }
 
+/// Rows, public inputs without the constant, and the resulting domain.
+#[cfg(test)]
+pub(crate) fn dimensions(shape: Shape) -> (usize, usize, usize) {
+    let cs = compile(shape);
+    let (rows, inputs) = (cs.num_constraints(), cs.num_instance_variables());
+    let domain = Domain::<Fr>::new(rows + inputs).expect("bounded domain");
+    (rows, inputs - 1, domain.size())
+}
+
 // Independent reference for the raw rows before factor ordering.
 #[cfg(test)]
 fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
@@ -986,59 +995,6 @@ mod tests {
     use super::*;
     use crate::witness::encode;
     use ark_relations::lc;
-
-    // Report rows and domains of the fixtures that carry signatures or the
-    // dataset commitment. Run with --nocapture to read them.
-    #[test]
-    fn fixture_rows_and_domains() {
-        let program = |q: &str| {
-            Some(Arc::new(
-                crate::plan::Program::compile(q, 1, 1, Shape::BASE.schema, &mut Default::default())
-                    .unwrap(),
-            ))
-        };
-        let shapes = [
-            ("age", Shape::BASE),
-            (
-                "checked age",
-                Shape {
-                    subject: true,
-                    holder: true,
-                    status: true,
-                    ..Shape::BASE
-                },
-            ),
-            (
-                "multi-credential",
-                Shape {
-                    slots: 4,
-                    holder: true,
-                    ..Shape::BASE
-                },
-            ),
-            (
-                "bag",
-                Shape {
-                    program: program("ASK { ?s <urn:payments:amount> ?v }"),
-                    ..Shape::BASE
-                },
-            ),
-            (
-                "linkable",
-                Shape {
-                    linkable: true,
-                    ..Shape::BASE
-                },
-            ),
-        ];
-        for (name, shape) in shapes {
-            let cs = compile(shape.check().unwrap());
-            let rows = cs.num_constraints();
-            let domain = Domain::<Fr>::new(rows + 2).unwrap().size();
-            println!("fixture {name}: rows {rows} domain {domain}");
-            assert!(rows + 2 <= domain);
-        }
-    }
 
     #[test]
     fn template_identity_includes_source_and_parameters() {

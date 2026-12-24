@@ -96,11 +96,14 @@ impl Cell {
     fn bound(&self) -> Result<Bit> {
         self.id.is_neq(&constant(0))
     }
-    fn is(&self, kind: u64) -> Result<Bit> {
+    pub(super) fn is(&self, kind: u64) -> Result<Bit> {
         self.kind.is_eq(&constant(kind))
     }
     fn numeric(&self) -> Result<Bit> {
         Ok(self.is(INT)? | self.is(DEC)? | self.is(DEC_ZERO)? | self.is(promotion::DOUBLE)?)
+    }
+    fn textual(&self) -> Result<Bit> {
+        Ok(self.is(STRING)? | self.is(LONG)? | self.is(LANG_LONG)? | self.short_language()?)
     }
     fn short_language(&self) -> Result<Bit> {
         // All other families (including unbound) have consecutive codes.
@@ -185,10 +188,11 @@ impl Cell {
                 same | (valid & self.value.is_eq(&b.value)?),
             ));
         }
+        // A long string opposite another family, such as a number, is an
+        // expression error. Text against text needs a lexical key, which a
+        // long string does not carry, so such a pair has no accepted answer.
         let long = self.is(LONG)? | b.is(LONG)? | self.is(LANG_LONG)? | b.is(LANG_LONG)?;
-        // A long string opposite a numeric literal is an expression
-        // error. Only string-to-string order needs a lexical key.
-        long.conditional_enforce_equal(&Bit::FALSE, &(&active & &valid))?;
+        (long & self.textual()? & b.textual()?).conditional_enforce_equal(&Bit::FALSE, &active)?;
         let lt = self.lt(b, &active)?;
         let eq = self.value.is_eq(&b.value)?;
         Ok(Truth(
@@ -277,6 +281,10 @@ struct Triple {
 #[derive(Default)]
 pub(crate) struct Database {
     pages: BTreeMap<usize, Vec<Triple>>,
+    // The scope factor, once the data is fixed.
+    factor: Option<Wire>,
+    // The sorts of the rows that wait for the factor.
+    sorts: BTreeMap<usize, Vec<[schema::Sort; 2]>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     issuers: Vec<Triple>,
@@ -308,6 +316,10 @@ fn open_keys<const N: usize>(
     }
     Ok(())
 }
+// Multiples of the scope factor. A blank node takes its credential number,
+// from one to four, and the k-th unused row takes minus k in a group key.
+const IRI_SCOPE: u64 = 64;
+
 fn iri(s: &str) -> Cell {
     Cell::iri(Wire::Constant(
         encode(&NamedNode::new_unchecked(s).into()).expect("IRI")[0],
@@ -350,6 +362,7 @@ impl Database {
                 None
             };
             let rows = self.pages.entry(page).or_default();
+            let sorts = self.sorts.entry(page).or_default();
             let prior = rows.len();
             let mut prev = live.clone();
             let mut n = constant(0);
@@ -367,53 +380,32 @@ impl Database {
                 words.extend(w.iter().cloned());
                 let on = w[0].is_neq(&constant(0))?;
                 on.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
-                for field in &w[1..] {
-                    field.conditional_enforce_equal(&constant(0), &!&on)?;
-                }
-                schema::row(plan.profile, page, &w, &on)?;
+                sorts.push(schema::row(
+                    plan.profile,
+                    page,
+                    &w,
+                    &on,
+                    index,
+                    plan.reads_values(),
+                )?);
                 prev = on.clone();
                 n += Wire::from(on.clone());
-                let scoped = |id: &Wire, kind: &Wire| -> Result<Wire> {
-                    Ok(id + Wire::from(kind.is_eq(&constant(BLANK))?) * Fr::from(index as u64 + 1))
-                };
-                let cells = [
-                    Cell {
-                        id: scoped(&w[0], &w[1])?,
-                        kind: w[1].clone(),
-                        value: constant(0),
-                    },
-                    Cell::iri(w[2].clone()),
-                    Cell {
-                        id: scoped(&w[3], &w[4])?,
-                        kind: w[4].clone(),
-                        value: w[5].clone(),
-                    },
-                ];
-                let mut unique = on.clone();
-                // Each canonical credential is already a set. Only earlier
-                // credentials can duplicate a triple in the default merge.
-                // An unused row has zero cells and never equals a live one.
-                // The schema fixes the predicate of a named page.
-                let positions: &[usize] = if schema::named(page).is_some() {
-                    &[0, 2]
-                } else {
-                    &[0, 1, 2]
-                };
-                if prior > 0 {
-                    let mut copies = constant(0);
-                    for other in &rows[..prior] {
-                        let mut same = Bit::TRUE;
-                        for &k in positions {
-                            same &= other.cells[k].id.is_eq(&cells[k].id)?;
-                        }
-                        copies += Wire::from(same);
-                    }
-                    unique &= copies.is_eq(&constant(0))?;
-                }
                 rows.push(Triple {
-                    live: on,
-                    unique,
-                    cells,
+                    live: on.clone(),
+                    unique: on,
+                    cells: [
+                        Cell {
+                            id: w[0].clone(),
+                            kind: w[1].clone(),
+                            value: constant(0),
+                        },
+                        Cell::iri(w[2].clone()),
+                        Cell {
+                            id: w[3].clone(),
+                            kind: w[4].clone(),
+                            value: w[5].clone(),
+                        },
+                    ],
                     slot: index,
                 });
             }
@@ -478,21 +470,109 @@ impl Database {
         }
         Ok(roots)
     }
+    /// What an IRI adds to its encoded identity. The analysis of public
+    /// operands has no factor and compares plain encodings.
+    fn iri_scope(&self) -> Wire {
+        self.factor
+            .as_ref()
+            .map_or_else(|| constant(0), |r| r * Fr::from(IRI_SCOPE))
+    }
+    fn iri(&self, s: &str) -> Cell {
+        let mut cell = iri(s);
+        cell.id += self.iri_scope();
+        cell
+    }
+    /// The encoded identity of an IRI or a literal. A blank node keeps its
+    /// scoped identity.
+    pub(super) fn encoded(&self, x: &Cell) -> Result<Wire> {
+        Ok(&x.id - Wire::from(x.is(IRI)?) * self.iri_scope())
+    }
+    // Rows and joins compare identities alone. An identity that a table opens
+    // is `x + k * r` for a signed word x and the multiple k of its sort. The
+    // factor r is a hash that covers all signed tables. Equal identities with
+    // different multiples would make r a fixed linear function of words under
+    // that hash, which nobody can find. No word that an issuer signs can thus
+    // pass for an unbound cell (zero), for an unused row, for a blank node of
+    // another credential, or for a term of another sort. Within one sort it
+    // is one more term, which the issuer could have signed in regular form.
+    fn scope(&mut self, r: &Wire) -> Result<()> {
+        self.factor = Some(r.clone());
+        let iris = self.iri_scope();
+        for row in &mut self.issuers {
+            for cell in &mut row.cells[1..] {
+                cell.id += &iris;
+            }
+        }
+        for (page, sorts) in std::mem::take(&mut self.sorts) {
+            let rows = self.pages.get_mut(&page).expect("opened page");
+            for (row, sorts) in rows.iter_mut().zip(sorts) {
+                let used = Wire::from(row.live.clone()) * &iris;
+                let [subject, predicate, object] = &mut row.cells;
+                predicate.id += &used;
+                for (cell, sort) in [subject, object].into_iter().zip(sorts) {
+                    match sort {
+                        schema::Sort::Literal => (),
+                        schema::Sort::Iri => cell.id += &used,
+                        schema::Sort::Mixed(k) => cell.id += k * r,
+                    }
+                }
+            }
+            // Each canonical credential is already a set. Only earlier
+            // credentials can duplicate a triple in the default merge.
+            // An unused row has zero cells and never equals a live one.
+            // The schema fixes the predicate of a named page.
+            let positions: &[usize] = if schema::named(page).is_some() {
+                &[0, 2]
+            } else {
+                &[0, 1, 2]
+            };
+            for i in 0..rows.len() {
+                let (before, rest) = rows.split_at_mut(i);
+                let row = &mut rest[0];
+                let mut copies = None;
+                for other in before.iter().filter(|other| other.slot != row.slot) {
+                    let mut same = Bit::TRUE;
+                    for &k in positions {
+                        same &= other.cells[k].id.is_eq(&row.cells[k].id)?;
+                    }
+                    *copies.get_or_insert_with(|| constant(0)) += Wire::from(same);
+                }
+                if let Some(copies) = copies {
+                    row.unique &= copies.is_eq(&constant(0))?;
+                }
+            }
+        }
+        Ok(())
+    }
     /// Evaluate over the opened tables. The public words start with the
-    /// query constants and the text parameters.
-    pub(super) fn run(&mut self, p: &Program, public: &[Wire]) -> Result<Vec<Row>> {
+    /// query constants and the text parameters. The factor is a hash over all
+    /// data that the tables come from, see [`Self::scope`].
+    pub(super) fn run(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<Vec<Row>> {
+        self.scope(factor)?;
+        let iris = self.iri_scope();
         let (params, public) = public.split_at(3 * p.params.len());
-        self.params.extend(params.chunks_exact(3).map(|x| Cell {
-            id: x[0].clone(),
-            kind: x[1].clone(),
-            value: x[2].clone(),
-        }));
+        for (i, key) in &self.lookup_keys {
+            key.enforce_equal(&params[3 * i])?;
+        }
+        for (x, term) in params.chunks_exact(3).zip(&p.params) {
+            let mut cell = Cell {
+                id: x[0].clone(),
+                kind: x[1].clone(),
+                value: x[2].clone(),
+            };
+            if matches!(term, oxrdf::Term::NamedNode(_)) {
+                cell.id += &iris;
+            }
+            self.params.push(cell);
+        }
         if let Some(op) = &p.text {
             let params = &public[..op.parameters().len()];
             self.images = text::images(op, &self.name_words, params)?;
         }
-        for (i, key) in &self.lookup_keys {
-            key.enforce_equal(&self.params[*i].id)?;
+        if let Some(key) = p.release_scan {
+            if let Some((rows, _)) = self.refined(&p.root, key, true, &Row::unit(), None)? {
+                return Ok(rows);
+            }
         }
         let mut rows = self.eval(&p.root, &Row::unit(), None)?;
         if let Some(key) = p.release_scan {
@@ -605,6 +685,20 @@ impl Database {
         }
         rows
     }
+    // A subquery only sees whether the outer row is live. Its result then
+    // joins the outer bindings.
+    fn inner(outer: &Row) -> Row {
+        let mut local = Row::unit();
+        local.live = outer.live.clone();
+        local
+    }
+    fn project(mut rows: Vec<Row>, n: &Node, outer: &Row) -> Result<Vec<Row>> {
+        for row in &mut rows {
+            row.cells.retain(|v, _| n.schema.contains(v));
+            row.live = row.merge(outer)?.live;
+        }
+        Ok(rows)
+    }
     fn eval(&self, n: &Node, outer: &Row, graph: Option<usize>) -> Result<Vec<Row>> {
         let mut out = vec![];
         match &n.op {
@@ -637,7 +731,7 @@ impl Database {
                     let (live, x) = if let Some(slot) = self.issuers.get(i) {
                         (slot.live.clone(), Cell::graph(i))
                     } else {
-                        (Bit::TRUE, iri(ISSUERS))
+                        (Bit::TRUE, self.iri(ISSUERS))
                     };
                     for mut row in self.eval(child, outer, Some(i))? {
                         row.live &= &live;
@@ -702,16 +796,35 @@ impl Database {
                 self.order(&mut out, keys, child, outer, graph)?;
             }
             Op::Slice(start, end, quantity_page, child) => {
-                out = self.eval(child, outer, graph)?;
-                if matches!(
+                let counted = matches!(
                     n.multiplicity,
                     super::Multiplicity::Window {
                         count_only: true,
                         ..
                     }
-                ) {
+                );
+                // Fuse the slice with the sort below it.
+                let fused = match quantity_page {
+                    _ if counted || start >= end => None,
+                    scan if (*start, *end) == (0, 1) => self.first(child, *scan, outer, graph)?,
+                    Some(scan) if *start != 0 || *end < child.bound => self
+                        .refined(child, *scan, scan.refine, outer, graph)?
+                        .map(|(mut rows, ranks)| {
+                            for (row, rank) in rows.iter_mut().zip(ranks) {
+                                order::window(row, &rank, *start, *end)?;
+                            }
+                            Ok(rows)
+                        })
+                        .transpose()?,
+                    _ => None,
+                };
+                if let Some(rows) = fused {
+                    out = rows;
+                } else if counted {
+                    out = self.eval(child, outer, graph)?;
                     order::count_slice(&mut out, *start, *end)?;
                 } else {
+                    out = self.eval(child, outer, graph)?;
                     // For inline input or identical tuples the rank pass
                     // already keeps the earlier occurrence. No term id
                     // supplies an ordering witness.
@@ -796,13 +909,7 @@ impl Database {
                 }
             }
             Op::Project(child) => {
-                let mut local = Row::unit();
-                local.live = outer.live.clone();
-                out = self.eval(child, &local, graph)?;
-                for row in &mut out {
-                    row.cells.retain(|v, _| n.schema.contains(v));
-                    row.live = row.merge(outer)?.live;
-                }
+                out = Self::project(self.eval(child, &Self::inner(outer), graph)?, n, outer)?;
             }
             Op::Extend(v, a, child) => {
                 out = self.eval(child, outer, graph)?;
@@ -854,14 +961,15 @@ impl Database {
                 }
                 // Rows i and j share a group when both are live and agree on
                 // the keys. The relation is symmetric, so visit each pair
-                // once. A dead row takes a first key that no term encodes to.
+                // once. A dead row takes a first key that no cell can have.
+                let factor = self.factor.clone().unwrap_or_else(|| constant(1));
                 let first = keys
                     .iter()
                     .take(1)
                     .flat_map(|&v| rows.iter().enumerate().map(move |(i, r)| (i, r, v)))
                     .map(|(i, r, v)| {
                         r.live
-                            .select(&r.get(v).id, &Wire::Constant(-Fr::from(i as u64 + 1)))
+                            .select(&r.get(v).id, &(&factor * -Fr::from(i as u64 + 1)))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let mut pairs = vec![];
@@ -954,8 +1062,8 @@ impl Database {
                     F::Max | F::Min => {
                         let have = best.bound()?;
                         let better = {
-                            let a = order::key(&x, &on)?;
-                            let b = order::key(&best, &have)?;
+                            let a = order::key(&x, &on, &self.iri_scope())?;
+                            let b = order::key(&best, &have, &self.iri_scope())?;
                             let primary = order::before(&a, &b)?;
                             let equal = a.is_eq(&b)?;
                             let earlier = if let Some(keys) = keys {
@@ -963,7 +1071,11 @@ impl Database {
                             } else if agg.encounter_ties {
                                 Bit::FALSE
                             } else {
-                                order::before(&x.id, &best.id)?
+                                // Only equal keys need the tie. They have
+                                // one sort, so the scopes cancel.
+                                let gap = &x.id - &best.id;
+                                let gap = (&on & &equal).select(&gap, &constant(0))?;
+                                order::before(&gap, &constant(0))?
                             };
                             let less = primary | (equal & earlier);
                             if agg.name == F::Min {

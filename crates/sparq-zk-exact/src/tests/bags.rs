@@ -1,6 +1,7 @@
 mod choices;
 mod domains;
 mod inputs;
+mod malformed;
 mod projections;
 mod windows;
 use super::*;

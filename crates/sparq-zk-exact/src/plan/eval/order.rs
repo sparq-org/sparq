@@ -11,9 +11,9 @@ pub(crate) fn small_lt(x: &Wire, y: &Wire) -> Result<Bit> {
 
 // An injective interval per ordered family. Reversible IRI encodings
 // preserve byte order. Numeric promotion and error/unbound precede sorting.
-pub(super) fn key(x: &Cell, live: &Bit) -> Result<Wire> {
+pub(super) fn key(x: &Cell, live: &Bit, scope: &Wire) -> Result<Wire> {
     let iri = x.is(IRI)?;
-    let payload = (live & &iri).select(&(&x.id - iri_base()), &constant(0))?;
+    let payload = (live & &iri).select(&(&x.id - scope - iri_base()), &constant(0))?;
     let _ = payload.bounded_bits(240)?;
     let family = |n: u64| Fr::from(n) * Fr::from(2).pow([241]);
     let mut v =
@@ -44,6 +44,39 @@ pub(super) fn key(x: &Cell, live: &Bit) -> Result<Wire> {
     live.select(&v, &constant(0))
 }
 impl Database {
+    /// The sort tuple of every row. Descending keys are negated, so smaller
+    /// tuples always come first.
+    fn tuples(
+        &self,
+        rows: &[Row],
+        keys: &[(Expr, bool)],
+        source: &Node,
+        outer: &Row,
+        graph: Option<usize>,
+    ) -> Result<Vec<Vec<Wire>>> {
+        let mut data = vec![];
+        for (i, row) in rows.iter().enumerate() {
+            let r = row.merge(outer)?;
+            let mut tuple = vec![];
+            for (e, desc) in keys {
+                let words = if let Some(all) = source
+                    .subject_page(e)
+                    .and_then(|p| self.subject_keys.get(&p))
+                {
+                    all[i].clone()
+                } else {
+                    vec![key(&self.expr(e, &r, graph)?, &r.live, &self.iri_scope())?]
+                };
+                tuple.extend(
+                    words
+                        .into_iter()
+                        .map(|w| if *desc { constant(0) - w } else { w }),
+                );
+            }
+            data.push(tuple);
+        }
+        Ok(data)
+    }
     pub(super) fn order(
         &self,
         rows: &mut [Row],
@@ -52,62 +85,152 @@ impl Database {
         outer: &Row,
         graph: Option<usize>,
     ) -> Result<()> {
-        let mut data = vec![];
-        for (i, row) in rows.iter_mut().enumerate() {
-            row.order = constant(0);
-            let r = row.merge(outer)?;
-            data.push(
-                keys.iter()
-                    .map(|(e, _)| {
-                        if let Some(all) = source
-                            .subject_page(e)
-                            .and_then(|p| self.subject_keys.get(&p))
-                        {
-                            return Ok(all[i].clone());
-                        }
-                        Ok(vec![key(&self.expr(e, &r, graph)?, &r.live)?])
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            );
-        }
+        let data = self.tuples(rows, keys, source, outer, graph)?;
         // VALUES has a public encounter order. In an equal-key pair j
         // precedes i, including when a hidden key is later projected away.
-        let stable = source.inline_order();
-        for i in 0..rows.len() {
-            for j in 0..i {
-                let mut eq = Bit::TRUE;
-                let mut before = Bit::FALSE;
-                for (k, (_, desc)) in keys.iter().enumerate() {
-                    let (a, b) = if *desc {
-                        (&data[j][k], &data[i][k])
-                    } else {
-                        (&data[i][k], &data[j][k])
-                    };
-                    for (x, y) in a.iter().zip(b) {
-                        let bits = (x - y + Fr::from(2).pow([246])).bounded_bits(247)?;
-                        before |= &eq & !&bits[246];
-                        eq &= x.is_eq(y)?;
-                    }
-                }
-                let both = &rows[i].live & &rows[j].live;
-                rows[j].order += Wire::from(&both & &before);
-                let after = if stable { !before } else { !(before | eq) };
-                rows[i].order += Wire::from(both & after);
-            }
-        }
+        let shared = (!source.inline_order()).then_some(data.first().map_or(0, Vec::len));
+        rank(rows, &data, shared)?;
         Ok(())
     }
+    /// Sort the input of an ORDER BY and break its ties by a signed scan
+    /// order. One pass over the joined tuples gives both ranks. The complete
+    /// rank is returned, and is also the order of the rows if it `refine`s.
+    pub(super) fn refined(
+        &self,
+        ordered: &Node,
+        scan: crate::plan::ScanOrder,
+        refine: bool,
+        outer: &Row,
+        graph: Option<usize>,
+    ) -> Result<Option<(Vec<Row>, Vec<Wire>)>> {
+        let (keys, source) = match &ordered.op {
+            Op::Order(keys, source) => (keys, source),
+            // An outer binding can remove projected rows before the cut.
+            Op::Project(child) if outer.cells.is_empty() => {
+                let inner = self.refined(child, scan, refine, &Self::inner(outer), graph)?;
+                return inner
+                    .map(|(rows, ranks)| Ok((Self::project(rows, ordered, outer)?, ranks)))
+                    .transpose();
+            }
+            _ => return Ok(None),
+        };
+        let mut rows = self.eval(source, outer, graph)?;
+        let mut data = self.tuples(&rows, keys, source, outer, graph)?;
+        let shared =
+            (!refine && !source.inline_order()).then_some(data.first().map_or(0, Vec::len));
+        for (tuple, scan) in data.iter_mut().zip(self.scan_keys(scan)) {
+            tuple.extend(scan);
+        }
+        let ranks = rank(&mut rows, &data, shared)?;
+        Ok(Some((rows, ranks)))
+    }
+    /// The first row of an ORDER BY. No other row needs a rank.
+    pub(super) fn first(
+        &self,
+        ordered: &Node,
+        scan: Option<crate::plan::ScanOrder>,
+        outer: &Row,
+        graph: Option<usize>,
+    ) -> Result<Option<Vec<Row>>> {
+        let (keys, source) = match &ordered.op {
+            Op::Order(keys, source) => (keys, source),
+            // An outer binding can remove projected rows before the cut.
+            Op::Project(child) if outer.cells.is_empty() => {
+                let inner = self.first(child, scan, &Self::inner(outer), graph)?;
+                return inner
+                    .map(|rows| Self::project(rows, ordered, outer))
+                    .transpose();
+            }
+            _ => return Ok(None),
+        };
+        let mut rows = self.eval(source, outer, graph)?;
+        for row in &mut rows {
+            row.order = constant(0);
+        }
+        let mut data = self.tuples(&rows, keys, source, outer, graph)?;
+        if let Some(scan) = scan {
+            for (tuple, scan) in data.iter_mut().zip(self.scan_keys(scan)) {
+                tuple.extend(scan);
+            }
+        }
+        slice(&mut rows, 0, 1, false, &data, 250, false)?;
+        Ok(Some(rows))
+    }
+}
+
+// Count the live rows before each live row and return these ranks. Rows with
+// equal tuples keep their physical order. The rows store the same ranks, or
+// ranks that ignore everything after the first `shared` words.
+fn rank(rows: &mut [Row], data: &[Vec<Wire>], shared: Option<usize>) -> Result<Vec<Wire>> {
+    let mut ranks = vec![constant(0); rows.len()];
+    let mut orders = ranks.clone();
+    for i in 0..rows.len() {
+        for j in 0..i {
+            let words = data[i].iter().cloned().zip(data[j].iter().cloned());
+            let (before, equal) = lexicographic(&words.collect::<Vec<_>>(), 250)?;
+            let both = &rows[i].live & &rows[j].live;
+            let swapped = Wire::from(&both & before);
+            let kept = Wire::from(both) - &swapped;
+            if let Some(n) = shared {
+                let apart = constant(1) - &equal[n];
+                orders[j] += &swapped * &apart;
+                orders[i] += &kept * apart;
+            }
+            ranks[j] += swapped;
+            ranks[i] += kept;
+        }
+    }
+    let stored = if shared.is_some() { &orders } else { &ranks };
+    for (row, rank) in rows.iter_mut().zip(stored) {
+        row.order = rank.clone();
+    }
+    Ok(ranks)
 }
 
 // Signed object keys are fixed-width sequences of big-endian words.
 pub(super) fn lex_before(a: &[Wire], b: &[Wire]) -> Result<Bit> {
-    let mut less = Bit::FALSE;
-    let mut equal = Bit::TRUE;
-    for (x, y) in a.iter().zip(b) {
-        less |= &equal & before(x, y)?;
-        equal &= x.is_eq(y)?;
+    let words = a.iter().cloned().zip(b.iter().cloned()).collect::<Vec<_>>();
+    Ok(lexicographic(&words, 250)?.0)
+}
+/// Whether the first sequence sorts before the second, and for every k whether
+/// the first k words are equal. Two words differ by less than `2^(bits - 1)`.
+///
+/// The prover marks the first difference. One more bit is set without a mark,
+/// so exactly one of these bits is set. All words before the mark are equal,
+/// the marked words differ, and without a mark all words are equal. This fixes
+/// the bits. Only the marked difference then needs a sign.
+fn lexicographic(words: &[(Wire, Wire)], bits: usize) -> Result<(Bit, Vec<Wire>)> {
+    let gaps = words.iter().map(|(a, b)| a - b).collect::<Vec<_>>();
+    let cs = gaps.cs();
+    let mut equal = vec![constant(1)];
+    if gaps.len() < 2 || cs.is_none() {
+        let mut less = Bit::FALSE;
+        let mut same = Bit::TRUE;
+        for gap in &gaps {
+            less |= &same & less_at_width(gap, &constant(0), bits)?;
+            same &= gap.is_eq(&constant(0))?;
+            equal.push(same.clone().into());
+        }
+        return Ok((less, equal));
     }
-    Ok(less)
+    // Setup has no values, and only the closures below read this.
+    let zero = Fr::from(0);
+    let first = gaps
+        .iter()
+        .position(|gap| gap.value().is_ok_and(|v| v != zero));
+    let mut open = constant(1);
+    let mut gap = constant(0);
+    for (k, own) in gaps.iter().enumerate() {
+        let mark = Wire::from(Bit::new_witness(cs.clone(), || Ok(first == Some(k)))?);
+        open -= &mark;
+        open.mul_equals(own, &constant(0))?;
+        gap += mark * own;
+        equal.push(open.clone());
+    }
+    Wire::from(Bit::new_witness(cs.clone(), || Ok(first.is_none()))?).enforce_equal(&open)?;
+    let inverse = Wire::new_witness(cs, || Ok(gap.value()?.inverse().unwrap_or_default()))?;
+    gap.mul_equals(&inverse, &(constant(1) - open))?;
+    Ok((less_at_width(&gap, &constant(0), bits)?, equal))
 }
 pub(super) fn before(a: &Wire, b: &Wire) -> Result<Bit> {
     less_at_width(a, b, 250)
@@ -115,6 +238,21 @@ pub(super) fn before(a: &Wire, b: &Wire) -> Result<Bit> {
 fn less_at_width(a: &Wire, b: &Wire, bits: usize) -> Result<Bit> {
     let sign = bits - 1;
     Ok(!(a - b + Fr::from(2).pow([sign as u64])).bounded_bits(bits)?[sign].clone())
+}
+
+// Compare the ranks first, if there are any, then the signed keys.
+fn ranked_before(
+    a: (&Wire, &[Wire]),
+    b: (&Wire, &[Wire]),
+    ordered: bool,
+    bits: usize,
+) -> Result<Bit> {
+    if ordered && a.1.is_empty() {
+        return small_lt(a.0, b.0);
+    }
+    let ranks = ordered.then(|| (a.0.clone(), b.0.clone()));
+    let keys = a.1.iter().cloned().zip(b.1.iter().cloned());
+    Ok(lexicographic(&ranks.into_iter().chain(keys).collect::<Vec<_>>(), bits)?.0)
 }
 
 // A consumer restricted to count or existence observes only the
@@ -163,15 +301,7 @@ pub(super) fn slice(
         let mut rank = constant(0);
         let mut updates = vec![];
         for (row, tuple) in rows.iter().zip(keys) {
-            let (mut less, mut equal) = if ordered {
-                (small_lt(&row.order, &rank)?, row.order.is_eq(&rank)?)
-            } else {
-                (Bit::FALSE, Bit::TRUE)
-            };
-            for (v, b) in tuple.iter().zip(&best) {
-                less |= &equal & less_at_width(v, b, bits)?;
-                equal &= v.is_eq(b)?;
-            }
+            let less = ranked_before((&row.order, tuple), (&rank, &best), ordered, bits)?;
             let replace = &row.live & (!&any | less);
             any |= &row.live;
             rank = replace.select(&row.order, &rank)?;
@@ -194,9 +324,12 @@ pub(super) fn slice(
         if ordered && rank_by_scan {
             r.order = rank.clone();
         }
-        r.live &=
-            !small_lt(&rank, &constant(start as u64))? & small_lt(&rank, &constant(end as u64))?;
+        window(r, &rank, start, end)?;
     }
+    Ok(())
+}
+pub(super) fn window(row: &mut Row, rank: &Wire, start: usize, end: usize) -> Result<()> {
+    row.live &= !small_lt(rank, &constant(start as u64))? & small_lt(rank, &constant(end as u64))?;
     Ok(())
 }
 
@@ -210,21 +343,56 @@ pub(super) fn ranks(
     let mut ranks = vec![constant(0); rows.len()];
     for (i, r) in rows.iter().enumerate() {
         for (j, other) in rows[..i].iter().enumerate() {
-            let (mut less, mut eq) = if ordered {
-                (
-                    small_lt(&r.order, &other.order)?,
-                    r.order.is_eq(&other.order)?,
-                )
-            } else {
-                (Bit::FALSE, Bit::TRUE)
-            };
-            for (x, y) in keys[i].iter().zip(&keys[j]) {
-                less |= &eq & less_at_width(x, y, bits)?;
-                eq &= x.is_eq(y)?;
-            }
+            let less = ranked_before(
+                (&r.order, &keys[i]),
+                (&other.order, &keys[j]),
+                ordered,
+                bits,
+            )?;
             ranks[j] += Wire::from(&r.live & &less);
             ranks[i] += Wire::from(&other.live & !less);
         }
     }
     Ok(ranks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+
+    #[test]
+    fn the_first_difference_decides_and_is_unique() {
+        let words = |cs: &Cs, v: [u64; 3]| v.map(|v| alloc(cs, v.into()).unwrap());
+        for code in 0..729u64 {
+            let digit = |i: u32| code / 3u64.pow(i) % 3;
+            let (a, b) = ([0, 1, 2].map(digit), [3, 4, 5].map(digit));
+            for cs in [Cs::None, ConstraintSystem::new_ref()] {
+                let pairs = words(&cs, a).into_iter().zip(words(&cs, b));
+                let (less, equal) = lexicographic(&pairs.collect::<Vec<_>>(), 250).unwrap();
+                assert_eq!(less.value().unwrap(), a < b);
+                for (k, equal) in equal.iter().enumerate() {
+                    assert_eq!(equal.value().unwrap(), Fr::from(a[..k] == b[..k]));
+                }
+                if cs.is_none() {
+                    continue;
+                }
+                assert!(cs.is_satisfied().unwrap());
+                // The inverse of a zero difference is free and unused.
+                if code % 13 == 0 && a != b {
+                    crate::r1cs::each_witness_is_bound(&cs, 6);
+                }
+            }
+        }
+        // A difference beyond the width has no sign.
+        let cs = ConstraintSystem::new_ref();
+        let far = Fr::from(2).pow([249]);
+        let pairs = [(0, 0), (1, 0)].map(|(k, b)| {
+            let a = if k == 1 { far } else { Fr::from(7) };
+            let b = if k == 1 { Fr::from(b) } else { Fr::from(7) };
+            (alloc(&cs, a).unwrap(), alloc(&cs, b).unwrap())
+        });
+        let _ = lexicographic(&pairs, 250).unwrap();
+        assert!(!cs.is_satisfied().unwrap());
+    }
 }

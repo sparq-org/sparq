@@ -196,6 +196,8 @@ pub(crate) struct Program {
     text: Option<text::Transform>,
     pub limit: usize,
     label_capacity: usize,
+    // Which output columns can hold a blank node.
+    blanks: Vec<bool>,
     output: Vec<Var>,
     slots: usize,
 }
@@ -220,14 +222,100 @@ impl PartialEq for Program {
             && self.output == b.output
             && self.limit == b.limit
             && self.label_capacity == b.label_capacity
+            && self.blanks == b.blanks
             && self.slots == b.slots
             && self.names.is_some() == b.names.is_some()
+            // The relation scopes IRI constants, so their positions count.
             && self.params.len() == b.params.len()
+            && self
+                .params
+                .iter()
+                .zip(&b.params)
+                .all(|(a, b)| a.is_named_node() == b.is_named_node())
     }
 }
 impl Eq for Program {}
 
+impl Test {
+    fn reads_values(&self) -> bool {
+        match self {
+            Self::Exists(n) => n.reads_values(),
+            Self::Not(t) => t.reads_values(),
+            Self::And(a, b) | Self::Or(a, b) => a.reads_values() || b.reads_values(),
+            Self::Bound(_) | Self::Compare(Comparison::Same, Expr::Term(_), Expr::Term(_)) => false,
+            Self::In(..) | Self::Ebv(_) | Self::Compare(..) => true,
+        }
+    }
+}
+impl Node {
+    // Everything not listed as reading identities alone may read a value.
+    fn reads_values(&self) -> bool {
+        match &self.op {
+            Op::Values(_) | Op::Scan(..) => false,
+            Op::Binary(op, a, b) => {
+                matches!(op, Binary::Optional(Some(t)) if t.reads_values())
+                    || a.reads_values()
+                    || b.reads_values()
+            }
+            Op::Filter(t, a) => t.reads_values() || a.reads_values(),
+            Op::Extend(_, e, a) => !matches!(e, Expr::Term(_)) || a.reads_values(),
+            Op::Group(_, aggs, a) => {
+                aggs.iter().any(|agg| {
+                    agg.name != F::Count || !matches!(agg.arg, None | Some(Expr::Term(_)))
+                }) || a.reads_values()
+            }
+            // Signed order keys replace the values in these two.
+            Op::Distinct(_, a) | Op::Slice(_, _, _, a) => a.reads_values(),
+            Op::Project(a)
+            | Op::Hide(_, _, a)
+            | Op::Closure(.., a)
+            | Op::Construct(_, a)
+            | Op::Graph(_, a) => a.reads_values(),
+            Op::Order(..) => true,
+        }
+    }
+}
+
+impl Node {
+    // How many different terms a variable can take, at most. A join keeps
+    // the terms that occur on both sides.
+    fn distinct(&self, v: Var) -> usize {
+        let count = match &self.op {
+            _ if !self.schema.contains(&v) => 0,
+            Op::Binary(Binary::Semi | Binary::Minus, a, _) => a.distinct(v),
+            Op::Binary(op, a, b) => {
+                let (left, right) = (a.distinct(v), b.distinct(v));
+                let bound = |n: &Self| n.guaranteed().contains(&v);
+                match op {
+                    Binary::Join if bound(a) && bound(b) => left.min(right),
+                    Binary::Optional(_) if bound(a) => left,
+                    _ => left + right,
+                }
+            }
+            Op::Extend(w, e, a) if *w == v => match e {
+                Expr::Term(Atom::Var(source)) => a.distinct(*source),
+                _ => self.bound,
+            },
+            Op::Group(keys, _, a) if keys.contains(&v) => a.distinct(v),
+            Op::Filter(_, a)
+            | Op::Extend(_, _, a)
+            | Op::Project(a)
+            | Op::Order(_, a)
+            | Op::Distinct(_, a)
+            | Op::Slice(_, _, _, a)
+            | Op::Hide(_, _, a) => a.distinct(v),
+            _ => self.bound,
+        };
+        count.min(self.bound)
+    }
+}
+
 impl Program {
+    // Whether evaluation or release looks at the comparison value of a
+    // signed term. Otherwise the values only pass through the page hash.
+    fn reads_values(&self) -> bool {
+        self.product.is_some() || self.root.reads_values()
+    }
     // Compare the parts deliberately omitted from structural equality.
     // Even a different spelling must go through a fresh matrix check.
     pub(crate) fn same_parameters(&self, other: &Self) -> bool {
@@ -268,6 +356,7 @@ fn structurally_equal_programs_can_have_different_parameters() {
             resolver: _,
             limit: _,
             label_capacity: _,
+            blanks: _,
             output: _,
             slots: _,
             params,
@@ -2223,6 +2312,7 @@ impl Program {
             public_order,
             projection,
             label_capacity: 5,
+            blanks: vec![true; output.len()],
             requires_selection: compiler.requires_selection,
             ordered,
             release_scan,
@@ -2235,11 +2325,11 @@ impl Program {
             output,
             slots: compiler.slots,
         };
-        let (blank_columns, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
+        let (blanks, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
         program.object_tie = object_tie;
         if !is_folded && !public {
+            let blank_columns = blanks.iter().filter(|b| **b).count();
             let labels = blank_columns * program.limit;
-            compiler.report.blank_labels = labels;
             // More than one possible blank per triple can form
             // arbitrary incident blank graphs during canonicalization.
             if blank_columns > 1 {
@@ -2253,13 +2343,21 @@ impl Program {
             {
                 0
             } else {
-                labels.max(5)
+                program
+                    .output
+                    .iter()
+                    .zip(&blanks)
+                    .filter(|(_, blank)| **blank)
+                    .map(|(v, _)| program.root.distinct(*v).min(program.limit))
+                    .sum()
             };
+            compiler.report.blank_labels = program.label_capacity;
+            program.blanks = blanks;
         }
         let public_answer = if public {
             Some(
                 program
-                    .evaluate(&[])
+                    .evaluate_public()
                     .map_err(|e| match e {
                         Error::Capacity => Error::Capacity,
                         _ => NO,

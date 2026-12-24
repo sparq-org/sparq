@@ -292,4 +292,4 @@ pub fn representative(cs: Cs, s: Scalar) -> Result<Vec<Bit>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

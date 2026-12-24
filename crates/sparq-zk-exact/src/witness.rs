@@ -69,6 +69,49 @@ impl Imported {
     }
 }
 
+#[cfg(test)]
+impl Imported {
+    pub(crate) fn table(&self) -> &columns::table::Table {
+        &self.opening.table
+    }
+    pub(crate) fn commits_to(&self, other: &Self) -> bool {
+        self.message == other.message && self.table().roots == other.table().roots
+    }
+    /// Sign tables that no regular credential has.
+    pub(crate) fn forge(
+        &self,
+        key: &sig::SecretKey,
+        salt: [u8; 32],
+        edit: impl FnOnce(&mut columns::table::Table),
+    ) -> Self {
+        let mut c = self.clone();
+        let table = &mut c.opening.table;
+        edit(table);
+        for (i, page) in table.pages.iter().enumerate() {
+            let rows = page.iter().filter(|r| r[0] != Fr::from(0)).count();
+            let mut words = [columns::table::TAG, i as u64, rows as u64]
+                .map(Fr::from)
+                .to_vec();
+            words.extend(page.iter().flatten());
+            words.extend(table.subject_keys[i].iter().flatten());
+            words.extend(table.quantity_keys[i].iter().flatten());
+            table.roots[i] = sparq_zk::poseidon2::hash(&words);
+        }
+        let pk = key.public_key();
+        c.salt = columns::limbs(&salt);
+        c.message = c.opening.message(&c.method, pk, &salt).unwrap();
+        let signature = sig::columns::sign(key, &c.message);
+        let challenge = sig::columns::witness(&pk, &c.message, &signature).unwrap();
+        c.signature = Signature {
+            e: challenge.e,
+            quotient: challenge.e_k,
+            nonce: signature.r,
+            response: signature.s,
+        };
+        c
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Evidence {
     pub answer: bool,
@@ -123,7 +166,7 @@ impl Agreement {
         } else {
             columns::MESSAGE
         };
-        let commitment = encode(&commit(&messages, r, domain))
+        let commitment = encode(&commit(crate::statement::dataset(&messages, domain), r))
             .try_into()
             .map_err(|_| Error::Commitment)?;
         Ok(Self {
@@ -268,12 +311,13 @@ impl Relation {
                 slot.status_digest = columns::entries_digest(&o.entries);
             }
         }
+        let digest = crate::statement::dataset(&messages, req.shape_for(plan).message_domain());
         let blinder = match (req.input_commitment, inputs.agreement) {
             (None, None) => Scalar::rand(&mut OsRng),
             (Some(k), Some(a)) if k == a.commitment => a.scalar()?,
             _ => return Err(Error::Commitment),
         };
-        let commitment = commit(&messages, blinder, req.shape_for(plan).message_domain());
+        let commitment = commit(digest, blinder);
         if req
             .input_commitment
             .is_some_and(|k| encode(&commitment) != k)
@@ -281,7 +325,7 @@ impl Relation {
             return Err(Error::Commitment);
         }
         let release = if let Some(p) = &plan.program {
-            let (value, release) = p.evaluate(&slots)?;
+            let (value, release) = p.evaluate(&slots, digest)?;
             answer = value;
             release
         } else {

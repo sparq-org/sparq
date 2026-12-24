@@ -38,14 +38,20 @@ pub static BASES: LazyLock<[EdwardsProjective; 3]> = LazyLock::new(|| {
     })
 });
 
-pub fn commit(messages: &[Fr], r: Scalar, domain: u64) -> Point {
+/// The digest of the selected signed messages.
+pub fn dataset(messages: &[Fr], domain: u64) -> Fr {
     let mut data = vec![
         DATASET.into(),
         domain.into(),
         Fr::from(messages.len() as u64),
     ];
     data.extend(messages);
-    let d = hash(&data).into_bigint().to_bytes_be();
+    hash(&data)
+}
+
+/// A hiding commitment to a [`dataset`] digest.
+pub fn commit(digest: Fr, r: Scalar) -> Point {
+    let d = digest.into_bigint().to_bytes_be();
     (BASES[0] * r
         + BASES[1] * Scalar::from_be_bytes_mod_order(&d[..16])
         + BASES[2] * Scalar::from_be_bytes_mod_order(&d[16..]))

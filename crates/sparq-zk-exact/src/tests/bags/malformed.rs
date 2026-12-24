@@ -1,0 +1,112 @@
+//! Issuers sign arbitrary tables. Such rows may be odd terms, but they never
+//! pass for unused rows, unbound cells or terms of another credential.
+use super::*;
+use oxrdf::{Literal, NamedNode};
+use sparq_merkle_suite::columns::table::{encode, Table, BLANK, IRI, STRING};
+
+fn credential(i: u8, facts: &str) -> Credential {
+    columns::issue(
+        &(licence(i, &[], false).document + facts),
+        &issuer(i).method,
+        &keypair_from_seed(&[i; 32]),
+        [i; 32],
+    )
+    .unwrap()
+}
+fn forge(i: u8, facts: &str, edit: impl FnOnce(&mut Table)) -> Imported {
+    let regular = Imported::import(&credential(i, facts)).unwrap();
+    // The unchanged table must survive the round trip.
+    let key = keypair_from_seed(&[i; 32]);
+    let same = regular.forge(&key, [i; 32], |_| ());
+    assert!(same.commits_to(&regular));
+    regular.forge(&key, [i; 32], edit)
+}
+fn answer(q: &str, wallet: &[&Imported]) -> bool {
+    let r = req(q, wallet.len() as u8);
+    let p = evaluate(&r, wallet);
+    assert!(valid(&local(r.shape().unwrap()), p.clone()), "{q}");
+    p.statement.answer
+}
+
+const CATEGORY: usize = 4;
+const ACCOUNT: usize = 1;
+
+#[test]
+fn an_unused_row_never_joins_a_group() {
+    let fact = "<urn:s> <urn:payments:category> <urn:g> .\n";
+    let grouped = |n: u32| {
+        format!("ASK {{ {{ SELECT ?g (COUNT(*) AS ?n) {{ ?s :category ?g }} GROUP BY ?g }} FILTER(?n = {n}) }}")
+    };
+    // Small negative words are where a reserved key of an unused row could be.
+    for word in (1..=20).map(|k| -Fr::from(k as u64)).chain([Fr::from(7)]) {
+        for kind in [IRI, STRING] {
+            let c = forge(1, fact, |t| {
+                t.pages[CATEGORY][0][3] = word;
+                t.pages[CATEGORY][0][4] = kind.into();
+            });
+            assert!(answer(&grouped(1), &[&c]));
+            assert!(!answer(&grouped(2), &[&c]));
+        }
+    }
+}
+
+#[test]
+fn a_scoped_word_is_neither_unbound_nor_unused() {
+    let fact = "<urn:s> <urn:payments:account> <urn:a> .\n";
+    let regular = Imported::import(&credential(1, fact)).unwrap();
+    let count = |n: u32| {
+        format!("ASK {{ {{ SELECT (COUNT(?a) AS ?n) {{ ?s :account ?a }} }} FILTER(?n = {n}) }}")
+    };
+    for k in 1..=5u64 {
+        let c = forge(2, fact, |t| {
+            for i in [0, 3] {
+                t.pages[ACCOUNT][0][i] = -Fr::from(k);
+                t.pages[ACCOUNT][0][i + 1] = BLANK.into();
+            }
+        });
+        assert!(answer(&count(2), &[&regular, &c]));
+        assert!(!answer(&count(1), &[&regular, &c]));
+        assert!(!answer(&count(0), &[&regular, &c]));
+    }
+}
+
+#[test]
+fn a_blank_node_stays_inside_its_credential() {
+    let regular = Imported::import(&credential(
+        1,
+        "_:b <urn:payments:account> <urn:a> .\n<urn:x> <urn:payments:amount> \"5\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+    ))
+    .unwrap();
+    let blank = regular.table().pages[ACCOUNT][0][0];
+    let joined = "ASK { ?s :account ?a . ?s :next ?b }";
+    let absent = "ASK { ?s :account ?a FILTER NOT EXISTS { ?s :next ?b } }";
+    const NEXT: usize = 8;
+    for kind in [IRI, BLANK] {
+        for shift in -5..=5i64 {
+            let c = forge(2, "<urn:s> <urn:payments:next> <urn:n> .\n", |t| {
+                t.pages[NEXT][0][0] = blank + Fr::from(shift);
+                t.pages[NEXT][0][1] = kind.into();
+            });
+            assert!(!answer(joined, &[&regular, &c]));
+            assert!(answer(absent, &[&regular, &c]));
+        }
+    }
+    // An IRI whose word is that of a literal does not join the literal.
+    let five = encode(&Literal::from(5).into()).unwrap()[0];
+    let c = forge(2, "<urn:s> <urn:payments:category> <urn:n> .\n", |t| {
+        t.pages[CATEGORY][0][0] = five;
+    });
+    assert!(!answer(
+        "ASK { ?x :amount ?v . ?v :category ?c }",
+        &[&regular, &c]
+    ));
+    // A signed IRI word joins as before, whichever term it encodes.
+    let x = encode(&NamedNode::new_unchecked("urn:x").into()).unwrap()[0];
+    let c = forge(2, "<urn:s> <urn:payments:category> <urn:n> .\n", |t| {
+        t.pages[CATEGORY][0][0] = x;
+    });
+    assert!(answer(
+        "ASK { ?x :amount ?v . ?x :category ?c }",
+        &[&regular, &c]
+    ));
+}

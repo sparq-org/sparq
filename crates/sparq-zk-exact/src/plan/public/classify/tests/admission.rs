@@ -160,7 +160,7 @@ fn mixed_bound_projection_prepares_the_original_once() {
             let mut report = ResourceReport::default();
             let p = Program::compile(&q, 1, 64, columns::WIDE_SCHEMA, &mut report).unwrap();
             assert!(report.public_projection);
-            let release = p.evaluate(&[]).unwrap().1;
+            let release = p.evaluate_public().unwrap().1;
             assert_eq!(release.select.as_ref().unwrap().rows, expected.rows);
             assert_eq!(take_preparation_count(), 1);
             let parsed = ExactQuery::parse(&q).unwrap();
