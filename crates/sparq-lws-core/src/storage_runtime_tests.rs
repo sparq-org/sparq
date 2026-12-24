@@ -4,6 +4,10 @@ use super::*;
 #[path = "../tests/common/mod.rs"]
 mod auth_fixture;
 
+#[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+
 fn config(values: &[(&str, &str)]) -> io::Result<StorageConfig> {
     StorageConfig::read(|key| {
         values
@@ -548,7 +552,7 @@ mod embedded {
         }
     }
 
-    fn logs(dir: &Path) -> Vec<PathBuf> {
+    pub(super) fn logs(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -658,7 +662,7 @@ mod embedded {
         );
     }
 
-    async fn protocol_router(
+    pub(super) async fn protocol_router(
         client: EmbeddedSparqClient,
         blobs: NativeBlobs,
         lws: bool,

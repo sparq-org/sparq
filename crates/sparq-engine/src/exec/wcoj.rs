@@ -889,10 +889,13 @@ fn probe_unique_batches<T>(probe: &[T], emit: impl Fn(&[T], &mut Vec<Row>)) -> V
 /// probes cheap and avoids walking the intervening rows of a sparse index.
 pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
-    if col == 2 {
-        wcoj_tests::LAST_COLUMN_SEEKS.set(wcoj_tests::LAST_COLUMN_SEEKS.get() + 1);
-    } else {
-        wcoj_tests::PAYLOAD_SEEK.set(true);
+    {
+        let mut seeks = wcoj_tests::BIND_SEEKS.get();
+        seeks[col] += 1;
+        wcoj_tests::BIND_SEEKS.set(seeks);
+        if col != 2 {
+            wcoj_tests::PAYLOAD_SEEK.set(true);
+        }
     }
     let mut start = 0;
     let mut step = 1;
@@ -4073,6 +4076,43 @@ fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
     &rows[equal_run_len(rows, below)..]
 }
 
+/// Search the two independent PSO payloads together. Only use fixed
+/// windows for sparse probes with a bounded walk on both sides. Keep
+/// the ordinary exponential seeks for nearby keys and very wide gaps.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[inline]
+fn paired_payload_starts(x: &[[Id; 3]], y: &[[Id; 3]], key: Id) -> Option<[usize; 2]> {
+    const BLOCK: usize = 128;
+    let sparse = |rows: &[[Id; 3]]| {
+        rows.len() >= BLOCK
+            && rows[BIND_PROBE_COST - 1][1] < key
+            && rows.get(16 * BLOCK - 1).is_none_or(|r| r[1] >= key)
+    };
+    if !sparse(x) || !sparse(y) {
+        return None;
+    }
+    // The lookahead above bounds the number of block ends visited.
+    // Strict comparison keeps the start of a run spanning a boundary.
+    let [a, b] = [x, y].map(|rows| {
+        let blocks = rows
+            .as_chunks::<BLOCK>()
+            .0
+            .iter()
+            .take_while(|block| block[BLOCK - 1][1] < key)
+            .count();
+        // A partial tail can include earlier rows known to be below key.
+        (blocks * BLOCK).min(rows.len() - BLOCK)
+    });
+    let seek = |rows: &[[Id; 3]], start: usize| {
+        start + rows[start..start + BLOCK].partition_point(|row| row[1] < key)
+    };
+    Some([seek(x, a), seek(y, b)])
+}
+
 /// Intersect the two unique subject ranges and all required payloads.
 /// Seek the payloads when both subject ranges agree and expand in the
 /// original left-major order.
@@ -4168,13 +4208,20 @@ fn merge_star<'a, const SPARSE: bool>(
 
         // Seek both payloads before testing either hit. Even when the
         // first misses, the second can skip a whole gap of candidate keys.
-        let seek = |range: &mut &[[Id; 3]]| {
-            *range = &range[bind_seek(range, 1, key)..];
-            range.first().is_some_and(|row| row[1] == key)
-        };
-        let first_hit = seek(&mut payload);
-        let second_hit = second.as_mut().is_none_or(seek);
-        if !first_hit || !second_hit {
+        if let Some(rhs) = &mut second {
+            let [a, b] = if SPARSE {
+                paired_payload_starts(payload, rhs, key)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| [bind_seek(payload, 1, key), bind_seek(rhs, 1, key)]);
+            payload = &payload[a..];
+            *rhs = &rhs[b..];
+        } else {
+            payload = &payload[bind_seek(payload, 1, key)..];
+        }
+        let hit = |range: &[[Id; 3]]| range.first().is_some_and(|r| r[1] == key);
+        if !(hit(payload) && second.is_none_or(hit)) {
             continue;
         }
 
