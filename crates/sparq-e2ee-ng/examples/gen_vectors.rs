@@ -10,7 +10,7 @@ use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
     AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, RepoId, Secret32, TopicId,
 };
-use sparq_e2ee_ng::keyschedule::{block_key, object_key};
+use sparq_e2ee_ng::keyschedule::{block_key, object_key, read_secret_digest};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey};
@@ -25,6 +25,8 @@ fn main() {
     let bk = block_key(&ok, &BlockId::from_bytes([6u8; 32]), 0);
     println!("OBJECT_KEY = {}", hex::encode(ok));
     println!("BLOCK_KEY  = {}", hex::encode(bk));
+    let digest = read_secret_digest(&k, &repo, &branch, Epoch(7));
+    println!("READ_SECRET_DIGEST = {}", hex::encode(digest.as_bytes()));
 
     // capability public grant (admin-signed; ed25519 is deterministic)
     let admin = SecretSigningKey::from_seed([1u8; 32]);
@@ -37,6 +39,7 @@ fn main() {
         vec!["wss://broker.example".to_string()],
     );
     grant.authority = vec![Authority::Read];
+    grant.read_secret_digests = vec![read_secret_digest(&k, &repo, &branch, Epoch(7))];
     grant.cap_nonce = [0x11u8; 32]; // pin the otherwise-random nonce for a stable vector
     grant.sign(&admin);
     println!("GRANT_PUBLIC = {}", hex::encode(grant.encode()));
@@ -85,6 +88,12 @@ fn main() {
         new_topic: TopicId::from_bytes([4u8; 32]),
         new_publishers: vec![SecretSigningKey::from_seed([2u8; 32]).public().to_bytes()],
         history_policy: HistoryPolicy::ForwardOnly,
+        new_read_secret_digest: read_secret_digest(
+            &Secret32([10u8; 32]),
+            &repo,
+            &branch,
+            Epoch(8),
+        ),
         admin_sig: None,
     };
     t.sign(&admin).unwrap();

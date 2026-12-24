@@ -77,6 +77,13 @@ id32!(
     CapId
 );
 id32!(
+    /// Digest of one branch's read secret for one epoch, as computed by
+    /// [`crate::keyschedule::read_secret_digest`]. It names the secret inside
+    /// admin-signed records without disclosing it. For members only: it is a
+    /// stable value, so it is never put in anything a broker receives.
+    ReadSecretDigest
+);
+id32!(
     /// An author's public-key identifier (§8.3 field 6). In v0 this is the raw
     /// Ed25519 public key bytes.
     AuthorKeyId

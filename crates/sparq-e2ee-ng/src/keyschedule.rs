@@ -7,7 +7,7 @@
 //! The context fields are concatenated with an unambiguous 2-byte big-endian
 //! length prefix per field, so `("ab","c")` and `("a","bc")` never collide.
 
-use crate::ids::{BlockId, BranchId, Epoch, ObjectId, RepoId, Secret32};
+use crate::ids::{BlockId, BranchId, Epoch, ObjectId, ReadSecretDigest, RepoId, Secret32};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -17,6 +17,8 @@ type HmacSha256 = Hmac<Sha256>;
 const LABEL_OBJECT_KEY: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 object-key v0";
 const LABEL_BLOCK_KEY: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 block-key v0";
 const LABEL_WRAP_KEY: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 recipient-wrap v0";
+const LABEL_READ_SECRET_DIGEST: &[u8] =
+    b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 read-secret-digest v0";
 
 /// HKDF-Extract (RFC 5869 §2.2): `PRK = HMAC(salt, ikm)`.
 fn extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
@@ -71,6 +73,25 @@ pub fn object_key(
             object.as_bytes(),
         ],
     )
+}
+
+/// Digest `= HKDF(K_read; repo || branch || epoch)` that an admin-signed record
+/// carries to say which read secret belongs to a branch in an epoch (§8.2, §8.3).
+///
+/// It has its own label, so it is unrelated to every key derived from the same
+/// secret. It does let anyone who holds it test a guess, so `k_read` must be
+/// uniformly random ([`Secret32::random`]), as everywhere in the profile.
+pub fn read_secret_digest(
+    k_read: &Secret32,
+    repo: &RepoId,
+    branch: &BranchId,
+    epoch: Epoch,
+) -> ReadSecretDigest {
+    ReadSecretDigest(derive(
+        LABEL_READ_SECRET_DIGEST,
+        k_read.expose(),
+        &[repo.as_bytes(), branch.as_bytes(), &epoch.0.to_be_bytes()],
+    ))
 }
 
 /// Domain-separated per-block key `= HKDF(object_key; block_id || chunk_index)`
