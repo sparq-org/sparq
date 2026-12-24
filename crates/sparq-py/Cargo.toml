@@ -108,9 +108,8 @@ algebra-rewrite = ["sparq-engine/algebra-rewrite"]
 # `dp-planner` — DPccp bushy join-order planner (#1733 / sq-7d3dj.30.5); result-
 # equivalent, zero new deps, no `unsafe`.
 dp-planner = ["sparq-engine/dp-planner"]
-# `antijoin-static-decline` — static early-decline fix for bare-`!bound` OPTIONAL
-# anti-join evaluation order (sq-7d3dj.30.20); bag-result-equivalent, zero new deps,
-# no `unsafe`.
+# `antijoin-static-decline` — no effect: the check is always on in the engine. Kept so that
+# builds naming the feature still work.
 antijoin-static-decline = ["sparq-engine/antijoin-static-decline"]
 # sq-lt1ml (gh-910): `Graph.query_arrow(sparql) -> pyarrow.Table`. OFF by
 # default — the lean wheel pays nothing (no Arrow dependency, no extra code compiled).
