@@ -34,6 +34,7 @@ interface TextModule {
 }
 
 let modulePromise: Promise<TextModule> | null = null;
+let loadedModule: TextModule | null = null;
 
 /**
  * [SONNET-4.6] sq-9nwab — load + initialise the W-text bundle once; subsequent calls reuse it.
@@ -49,6 +50,7 @@ export async function loadTextSearch(): Promise<WasmTextSearch> {
       const wasmPath = `${base}/wasm/text/sparq_text_wasm_bg.wasm`;
       const mod = (await import(/* webpackIgnore: true */ gluePath)) as TextModule;
       await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
+      loadedModule = mod;
       return mod;
     })();
     modulePromise.catch(() => {
@@ -57,4 +59,9 @@ export async function loadTextSearch(): Promise<WasmTextSearch> {
   }
   const mod = await modulePromise;
   return mod.TextSearch;
+}
+
+/** The bundle if this session has already loaded it, without fetching anything. */
+export function loadedTextSearch(): WasmTextSearch | null {
+  return loadedModule?.TextSearch ?? null;
 }

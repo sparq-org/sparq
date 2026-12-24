@@ -9,6 +9,7 @@ import { Braces, FilePenLine, LoaderCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FormRenderer } from "@/components/workbench/form-renderer";
+import { useHandoff } from "@/components/workbench/workbench-context";
 import { useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
@@ -66,21 +67,31 @@ export function FormsTool() {
 
   const ready = status.kind === "ready";
 
+  // A resource opened from another tool becomes the focus. The picker lists only the first
+  // resources of the store, so it is added when it is not one of them.
+  const handoff = useHandoff("forms");
+  const handedIri = handoff?.iri;
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  if (handoff && handoff.seq !== appliedHandoff) {
+    setAppliedHandoff(handoff.seq);
+    setSelection({ focus: { kind: "iri", value: handoff.iri }, mode: selection?.mode ?? "edit" });
+  }
+
   // Every content epoch (workspace hydration, import, or update) replaces the candidate list.
   const candidates = React.useMemo(() => {
     try {
-      return {
-        storeEpoch,
-        resources: ready ? listFormResources() : [],
-        error: null,
-      };
+      const resources = ready ? listFormResources() : [];
+      if (ready && handedIri !== undefined && !resources.some((r) => r.kind === "iri" && r.value === handedIri)) {
+        resources.unshift({ kind: "iri", value: handedIri });
+      }
+      return { storeEpoch, resources, error: null };
     } catch (cause) {
       return {
         storeEpoch, resources: [],
         error: cause instanceof Error ? cause.message : String(cause),
       };
     }
-  }, [ready, storeEpoch, listFormResources]);
+  }, [ready, storeEpoch, listFormResources, handedIri]);
   const { resources } = candidates;
   const [previousCandidates, setPreviousCandidates] = React.useState<typeof candidates | null>(null);
   if (previousCandidates !== candidates) {

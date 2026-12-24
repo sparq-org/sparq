@@ -22,6 +22,7 @@ import { useEngine, type QueryOutcome } from "@/lib/engine-context";
 import { GraphView, type InferredAffordance } from "@/components/workbench/graph-view";
 import { ProofPanel, type ExplainTarget } from "@/components/workbench/proof-panel";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
+import { useHandoff } from "@/components/workbench/workbench-context";
 import { graphViewRefusal } from "@/lib/query-form";
 
 // [FABLE-5] sq-qgkwy.2 — the override lives in the sibling `.meta.ts` (eagerly bundled for the
@@ -75,6 +76,20 @@ export function GraphViewTool() {
       setRunning(false);
     }
   }, [run, query]);
+
+  // A query from another tool is shown and run at once: opening it here asks for the picture.
+  const handoff = useHandoff("graph-view");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  if (handoff && handoff.seq !== appliedHandoff) {
+    setAppliedHandoff(handoff.seq);
+    setQuery(handoff.query);
+  }
+  const ranHandoff = React.useRef(0);
+  React.useEffect(() => {
+    if (!handoff || handoff.seq === ranHandoff.current) return;
+    ranHandoff.current = handoff.seq;
+    void onRun();
+  }, [handoff, onRun]);
 
   // (sq-plqfs) [SONNET-4.6] ⌘/Ctrl-Enter fires Run from within the editor.
   const onKeyDown = React.useCallback(

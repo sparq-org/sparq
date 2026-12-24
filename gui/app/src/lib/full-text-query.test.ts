@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { buildSearchQuery } from "./full-text-query.js";
+import { buildMatchingValuesQuery, buildSearchQuery } from "./full-text-query.js";
 
 const ECHAR: Record<string, string> = { t: "\t", b: "\b", n: "\n", r: "\r", f: "\f", '"': '"', "'": "'", "\\": "\\" };
 
@@ -67,4 +67,14 @@ test("buildSearchQuery: the search term re-parses to the same value", () => {
 
 test("buildSearchQuery: a lone surrogate is refused, not written", () => {
   assert.throws(() => buildSearchQuery("bad \uD800 half"), /lone surrogate/);
+});
+
+test("buildMatchingValuesQuery: the term stays one literal", () => {
+  for (const term of TERMS) {
+    const q = buildMatchingValuesQuery(term, 7);
+    const at = q.indexOf("text:matches ") + "text:matches ".length;
+    const { value, end } = parseStringLiteral2(q, at);
+    assert.equal(value, term, JSON.stringify(term));
+    assert.equal(q.slice(end), " .\n} LIMIT 7");
+  }
 });

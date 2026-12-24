@@ -1,0 +1,85 @@
+// Unit tests for the Browse map's position reading and projection (#2701).
+//
+// Run via:   npm run test:unit   (gui/app)
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import type { SparqlBinding } from "@sparq/client";
+import {
+  collectPlaces,
+  fitView,
+  formatDegrees,
+  gridLines,
+  parseWktPoint,
+  project,
+  WORLD_VIEW,
+} from "./geo-points.js";
+
+test("parseWktPoint: longitude first by default, latitude first for EPSG:4326", () => {
+  const london = { lat: 51.5, long: -0.12 };
+  assert.deepEqual(parseWktPoint("POINT(-0.12 51.5)"), london);
+  assert.deepEqual(parseWktPoint(" point Z ( -1.2e-1  51.5 12 ) "), london);
+  assert.deepEqual(parseWktPoint("<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(-0.12 51.5)"), london);
+  assert.deepEqual(parseWktPoint("<http://www.opengis.net/def/crs/EPSG/0/4326> POINT(51.5 -0.12)"), london);
+});
+
+test("parseWktPoint: says why a value is not drawn", () => {
+  assert.equal(parseWktPoint("POLYGON((0 0, 1 0, 1 1, 0 0))"), "shape");
+  assert.equal(parseWktPoint("POINT EMPTY"), "shape");
+  assert.equal(parseWktPoint("<http://www.opengis.net/def/crs/EPSG/0/27700> POINT(530000 180000)"), "crs");
+  assert.equal(parseWktPoint("POINT(200 10)"), "invalid");
+  assert.equal(parseWktPoint("POINT(10)"), "invalid");
+  assert.equal(parseWktPoint("POINT(1 2) }"), "invalid");
+});
+
+const uri = (value: string) => ({ type: "uri" as const, value });
+const lit = (value: string) => ({ type: "literal" as const, value });
+const wgs = (s: string, lat: string, long: string): SparqlBinding => ({ s: uri(s), lat: lat ? lit(lat) : uri("x"), long: lit(long) });
+
+test("collectPlaces: groups resources by place, once each, and counts what it skips", () => {
+  const { places, skipped } = collectPlaces([
+    wgs("a", "10", "20"),
+    wgs("b", "10.0", "20"),
+    { s: uri("a"), wkt: lit("POINT(20 10)") },
+    wgs("c", "40", "-5"),
+    wgs("d", "north", "5"),
+    wgs("e", "", "5"),
+    { s: uri("f"), wkt: lit("LINESTRING(0 0, 1 1)") },
+  ]);
+  assert.deepEqual(places.map((p) => [p.lat, p.long, p.resources.map((r) => r.value)]), [
+    [40, -5, ["c"]],
+    [10, 20, ["a", "b"]],
+  ]);
+  assert.deepEqual(skipped, { shape: 1, crs: 0, invalid: 2 });
+});
+
+test("fitView: holds every place with a margin and never leaves the world", () => {
+  const cases = [
+    [{ lat: 51.5, long: -0.12 }],
+    [{ lat: 51.5, long: -0.12 }, { lat: 48.85, long: 2.35 }],
+    [{ lat: 89.99, long: 179.99 }],
+    [{ lat: -80, long: -170 }, { lat: 80, long: 170 }],
+  ];
+  for (const places of cases) {
+    const view = fitView(places, 2);
+    assert.ok(view.west >= -180 && view.east <= 180 && view.south >= -90 && view.north <= 90, JSON.stringify(view));
+    for (const place of places) {
+      const { x, y } = project(place, view, 640, 320);
+      assert.ok(x >= 0 && x <= 640 && y >= 0 && y <= 320, JSON.stringify({ place, view }));
+    }
+  }
+  assert.deepEqual(fitView([], 2), WORLD_VIEW);
+});
+
+test("project: north is up and east is right", () => {
+  assert.deepEqual(project({ lat: 90, long: -180 }, WORLD_VIEW, 640, 320), { x: 0, y: 0 });
+  assert.deepEqual(project({ lat: 0, long: 0 }, WORLD_VIEW, 640, 320), { x: 320, y: 160 });
+});
+
+test("gridLines and formatDegrees: round numbers with a hemisphere", () => {
+  assert.deepEqual(gridLines(-90, 90), [-90, -60, -30, 0, 30, 60, 90]);
+  assert.deepEqual(gridLines(0.05, 0.45), [0.1, 0.2, 0.3, 0.4]);
+  assert.equal(formatDegrees(-0.125, "long"), "0.125°W");
+  assert.equal(formatDegrees(51.5, "lat"), "51.5°N");
+  assert.equal(formatDegrees(0, "lat"), "0°");
+});

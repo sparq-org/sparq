@@ -12,3 +12,13 @@ SELECT ?s ?prop ?lit ?score WHERE {
   ?lit text:matches ${literal} ; text:score ?score .
 } ORDER BY DESC(?score) LIMIT 50`;
 }
+
+/** The distinct text values matching `term`, for a caller that looks up their resources itself. */
+export function buildMatchingValuesQuery(term: string, limit: number): string {
+  const literal = termToNTriples({ type: "literal", value: term });
+  return `PREFIX text: <http://sparq.dev/text#>
+SELECT DISTINCT ?lit WHERE {
+  ?s ?prop ?lit .
+  ?lit text:matches ${literal} .
+} LIMIT ${limit}`;
+}
