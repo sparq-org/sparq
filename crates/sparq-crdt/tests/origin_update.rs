@@ -5,11 +5,12 @@ use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::{BlankNode, Dataset, GraphName, NamedOrBlankNode, Quad, Term};
 use sparq_core::Graph;
 use sparq_crdt::{
-    Admission, AppendOutcome, CausalSummary, CrdtError, DatasetId, DeltaEnvelope, Limits,
-    OriginEvaluator, ReplicaId, SkolemBase, UpdateError,
+    Admission, AppendOutcome, CausalSummary, CrdtError, DatasetId, DatasetState, DeltaEnvelope,
+    EnvelopeId, EvaluationContext, Limits, LocalDelta, OriginEvaluator, QueryView, ReplicaId,
+    SkolemBase, UpdateError,
 };
 use sparq_engine::{query, update_in_place, QueryBudget};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tempfile::TempDir;
 
 const BASE: &str = "https://ex.test/genid/";
@@ -499,4 +500,138 @@ fn snapshots_served_envelopes_and_epochs_reach_the_query_view() {
     assert_view_matches_state(&a);
     assert_view_matches_state(&c);
     assert_eq!(quads(a.graph()).len(), 1);
+}
+
+/// One origin without a `Replica`: the caller keeps the state and the envelopes.
+struct Bare {
+    id: ReplicaId,
+    admission: Admission,
+    state: DatasetState,
+    view: QueryView,
+    envelopes: BTreeMap<EnvelopeId, Vec<u8>>,
+}
+
+impl Bare {
+    fn new(id: u8) -> Self {
+        let state = DatasetState::new();
+        Bare {
+            id: ReplicaId::new([id]).unwrap(),
+            admission: Admission::new(DatasetId::new("https://ex.test/d").unwrap(), 0),
+            view: QueryView::new(&state),
+            state,
+            envelopes: BTreeMap::new(),
+        }
+    }
+
+    fn evaluate(&self, sequence: u64, request: &str) -> Result<LocalDelta, UpdateError> {
+        self.view.evaluate(
+            &self.state,
+            &format!("{PREFIX}{request}"),
+            EvaluationContext {
+                envelope: &EnvelopeId::new(self.id.clone(), sequence).unwrap(),
+                admission: &self.admission,
+                skolem: &SkolemBase::new(BASE).unwrap(),
+                limits: &Limits::default(),
+            },
+            &QueryBudget::unlimited(),
+            |id| Ok(self.envelopes.get(id).cloned()),
+        )
+    }
+
+    fn update(&mut self, sequence: u64, last_counter: u64, request: &str) -> DeltaEnvelope {
+        let delta = self.evaluate(sequence, request).unwrap();
+        let id = EnvelopeId::new(self.id.clone(), sequence).unwrap();
+        let limits = Limits::default();
+        let envelope = delta
+            .seal(&self.state, &self.admission, &id, last_counter, &limits)
+            .unwrap();
+        self.state.apply(&envelope).unwrap();
+        self.view.follow(&self.state, &envelope);
+        self.envelopes.insert(id, envelope.encode());
+        envelope
+    }
+}
+
+#[test]
+fn the_parts_do_the_same_as_the_evaluator() {
+    for seed in 1..20u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let dir = tempfile::tempdir().unwrap();
+        let (mut whole, mut bare) = (open(&dir, 1), Bare::new(1));
+        let mut sequence = 1;
+        for _ in 0..15 {
+            let request = rng.operation();
+            let expected = try_update(&mut whole, &request, None).unwrap();
+            let Some(expected) = expected else {
+                assert!(bare.evaluate(sequence, &request).unwrap().is_empty());
+                continue;
+            };
+            assert_eq!(bare.update(sequence, 0, &request), expected, "{request}");
+            sequence += 1;
+            assert_eq!(quads(bare.view.graph()), quads(whole.graph()));
+        }
+    }
+}
+
+#[test]
+fn an_origin_whose_state_lost_an_envelope_mints_no_dot_twice() {
+    let mut a = Bare::new(1);
+    let kept = a.update(1, 0, "INSERT DATA { :s :p 1 }");
+    let lost = a.update(2, 0, "INSERT DATA { :s :p 2 , 3 }");
+    // Rebuilt without the second envelope.
+    a.state = DatasetState::new();
+    a.state.apply(&kept).unwrap();
+    a.view = QueryView::new(&a.state);
+    let last = lost.adds().iter().map(|add| add.dot.counter()).max();
+    let next = a.update(3, last.unwrap(), "INSERT DATA { :s :p 4 }");
+    assert_eq!(next.adds()[0].dot.counter(), 4);
+    // A peer that did get the lost one takes both.
+    let mut peer = DatasetState::new();
+    for envelope in [&kept, &lost, &next] {
+        peer.apply(envelope).unwrap();
+    }
+    assert_eq!(peer.len(), 4);
+}
+
+#[test]
+fn a_skolem_iri_out_of_view_is_known_from_its_envelope() {
+    let mut a = Bare::new(1);
+    let minted = a.update(1, 0, "INSERT DATA { _:x :p 1 }");
+    let line = minted.adds()[0].quad.as_str();
+    let iri = line.split(' ').next().unwrap().to_owned();
+    a.update(2, 0, "DELETE WHERE { ?s ?p ?o }");
+    let again = format!("INSERT DATA {{ {iri} :p 2 }}");
+    // Rebuilt, so that not even the terms of removed quads are left.
+    a.view = QueryView::new(&a.state);
+    assert!(a.evaluate(3, &again).is_ok());
+    a.envelopes.clear();
+    assert!(matches!(
+        a.evaluate(3, &again),
+        Err(UpdateError::Refused(_))
+    ));
+}
+
+#[test]
+fn a_delta_is_sealed_only_on_a_state_that_includes_its_basis() {
+    let mut a = Bare::new(1);
+    let empty = DatasetState::new();
+    a.update(1, 0, "INSERT DATA { :s :p 1 }");
+    let id = EnvelopeId::new(a.id.clone(), 2).unwrap();
+    let seal = |state: &DatasetState, limits: &Limits| {
+        let delta = a.evaluate(2, "DELETE DATA { :s :p 1 }").unwrap();
+        delta.seal(state, &a.admission, &id, 0, limits)
+    };
+    assert!(seal(&a.state, &Limits::default()).is_ok());
+    assert!(matches!(
+        seal(&empty, &Limits::default()),
+        Err(CrdtError::Invalid { .. })
+    ));
+    let small = Limits {
+        max_envelope_bytes: 100,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        seal(&a.state, &small),
+        Err(CrdtError::Oversized { .. })
+    ));
 }

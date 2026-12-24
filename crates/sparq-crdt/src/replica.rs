@@ -13,11 +13,11 @@
 //! earlier epoch stays valid for local recovery.
 
 use crate::codec::{basis_size_bound, MAX_DOT_SIZE_BOUND};
-use crate::envelope::{Admission, DeltaEnvelope, DottedAdd, Limits, ObservedRemove};
-use crate::id::{Dot, EnvelopeId, ReplicaId};
+use crate::envelope::{Admission, DeltaEnvelope, Limits};
+use crate::id::{next_after, Dot, EnvelopeId, ReplicaId};
 use crate::journal::{write_snapshot_file, AppendOutcome, Journal, Snapshot};
 use crate::quad::CanonicalQuad;
-use crate::state::{DatasetState, LocalDelta};
+use crate::state::{seal_parts, DatasetState, LocalDelta};
 use crate::summary::CausalSummary;
 use crate::sync::MAX_HELLO_SUMMARY_BYTES;
 use crate::CrdtError;
@@ -194,7 +194,7 @@ impl Replica {
     /// skolem IRIs can be minted before it. Receiving envelopes does not
     /// change it. Errors once the sequence space is exhausted.
     pub fn next_sequence(&self) -> Result<u64, CrdtError> {
-        self.next_after(self.frontier.max_counter(&self.id))
+        next_after(self.frontier.max_counter(&self.id))
     }
 
     /// Commits a local edit: allocates the next journal sequence and one fresh
@@ -225,20 +225,10 @@ impl Replica {
     /// next step on this replica must be [`Replica::commit_sealed`], or the
     /// envelope must be dropped.
     pub(crate) fn seal(&self, delta: LocalDelta) -> Result<DeltaEnvelope, CrdtError> {
-        if !self.state.context().includes(&delta.basis) {
-            return Err(CrdtError::Invalid {
-                what: "local delta",
-                reason: "was prepared against a state this replica has not incorporated".into(),
-            });
-        }
-        let mut counter = self.state.context().max_counter(&self.id);
-        let mut adds = Vec::with_capacity(delta.adds.len());
-        for quad in delta.adds {
-            counter = self.next_after(counter)?;
-            let dot = Dot::new(self.id.clone(), counter)?;
-            adds.push(DottedAdd { quad, dot });
-        }
-        self.seal_parts(delta.basis, adds, delta.removes)
+        let id = EnvelopeId::new(self.id.clone(), self.next_sequence()?)?;
+        let envelope = delta.seal(&self.state, self.admission(), &id, 0, &self.limits)?;
+        self.check_limits(&envelope)?;
+        Ok(envelope)
     }
 
     /// Journals and applies an envelope from [`Replica::seal`]. Everything but
@@ -248,6 +238,12 @@ impl Replica {
             .append_decoded(envelope.id(), &envelope.encode())?;
         self.incorporate(envelope);
         Ok(())
+    }
+
+    /// The state, and the journal to look envelopes up in at the same time.
+    #[cfg(feature = "origin-update")]
+    pub(crate) fn state_and_journal(&mut self) -> (&DatasetState, &mut Journal) {
+        (&self.state, &mut self.journal)
     }
 
     /// The canonical bytes of one journalled envelope, `None` if it is unknown
@@ -294,11 +290,16 @@ impl Replica {
         if original.epoch() == self.admission().epoch {
             return Err(refuse("is of the current epoch, so peers still accept it"));
         }
-        let copy = self.seal_parts(
+        let copy = seal_parts(
+            &self.state,
+            self.admission(),
+            &EnvelopeId::new(self.id.clone(), self.next_sequence()?)?,
+            &self.limits,
             original.basis().clone(),
             original.adds().to_vec(),
             original.removes().to_vec(),
         )?;
+        self.check_limits(&copy)?;
         self.commit_sealed(&copy)?;
         Ok(copy)
     }
@@ -437,24 +438,6 @@ impl Replica {
         self.journal.compact(prunable)
     }
 
-    /// Validates one envelope of this replica under the next sequence and the
-    /// current epoch.
-    fn seal_parts(
-        &self,
-        basis: CausalSummary,
-        adds: Vec<DottedAdd>,
-        removes: Vec<ObservedRemove>,
-    ) -> Result<DeltaEnvelope, CrdtError> {
-        let Admission { dataset, epoch } = self.admission().clone();
-        let sequence = self.next_sequence()?;
-        let id = self.id.clone();
-        let envelope = DeltaEnvelope::new(dataset, epoch, id, sequence, basis, adds, removes)?;
-        self.state.check(&envelope)?;
-        self.check_limits(&envelope)?;
-        // What decodes here, peers under the same limits can decode too.
-        DeltaEnvelope::decode(&envelope.encode(), self.admission(), &self.limits)
-    }
-
     fn incorporate(&mut self, envelope: &DeltaEnvelope) {
         self.state.absorb(envelope);
         self.frontier.insert(envelope.id());
@@ -486,13 +469,6 @@ impl Replica {
         Snapshot::decode(&snapshot.encode(), self.admission(), &self.limits)
             .map_err(CrdtError::or_at_capacity)?;
         write_snapshot_file(&self.snapshot_path, snapshot)
-    }
-
-    fn next_after(&self, counter: u64) -> Result<u64, CrdtError> {
-        counter.checked_add(1).ok_or_else(|| CrdtError::Invalid {
-            what: "replica id",
-            reason: "its counter space is exhausted; allocate a new replica identifier".into(),
-        })
     }
 
     fn uncertain_lineage(&self, counter: u64) -> CrdtError {
@@ -622,6 +598,7 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::{DottedAdd, ObservedRemove};
     use crate::id::DatasetId;
     use crate::journal::{steps, Step, FRAME_OVERHEAD};
     use std::collections::BTreeSet;
@@ -1657,13 +1634,5 @@ mod tests {
         drop(a);
         assert!(!dir.path().join(SNAPSHOT_FILE).exists());
         assert_eq!(view(&open_with(&dir, 1, limits).unwrap()), before);
-    }
-
-    #[test]
-    fn an_exhausted_counter_lineage_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = open(&dir, 1);
-        assert!(a.next_after(u64::MAX).is_err());
-        assert_eq!(a.next_after(u64::MAX - 1).unwrap(), u64::MAX);
     }
 }

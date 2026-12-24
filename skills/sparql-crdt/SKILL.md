@@ -29,6 +29,7 @@ The crate is `publish = false`. Without the feature it links no store and no eng
 | accept changes that you already have as quads | `Replica` with `DatasetState::prepare` and `Replica::commit` |
 | store and forward, or keep a backup | `Replica` |
 | use your own storage or transport | `DatasetState`, `DeltaEnvelope`, `Journal`, `Snapshot`, `SyncHello` |
+| evaluate SPARQL Update over such a state | `QueryView` (feature `origin-update`) and `LocalDelta::seal` |
 
 ## Open a replica
 
@@ -44,8 +45,8 @@ let mut origin = OriginEvaluator::open(
 
 **Never copy a replica directory and open both copies, and never restore one from an old backup
 under the same `ReplicaId`.** Both would mint the same dots for different quads. Take a new identifier
-and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice. It can also mean that some
-origin forged a removal; the remedy is the same.
+and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice. It
+can also mean that some origin forged a removal; the remedy is the same.
 
 ## Update and query
 
@@ -73,6 +74,27 @@ let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
 
 Use `origin.receive` and the other methods of `OriginEvaluator` for everything that changes the
 replica: they keep `graph()` in step.
+
+### Without a `Replica`
+
+If you keep the state and the envelopes yourself, use the parts that `OriginEvaluator` is made of:
+
+```rust,ignore
+let mut view = QueryView::new(&state);
+let id = EnvelopeId::new(replica_id, next_sequence)?;
+let context = EvaluationContext { envelope: &id, admission: &admission, skolem: &base, limits: &limits };
+let delta = view.evaluate(&state, request, context, &budget, |id| my_store.envelope_bytes(id))?;
+let envelope = delta.seal(&state, &admission, &id, last_counter, &limits)?;
+my_store.append(&envelope.encode())?;   // durable before anyone else sees it
+state.apply(&envelope)?;
+view.follow(&state, &envelope);
+```
+
+You then answer for what `Replica` otherwise guarantees: never use an `id` for two different
+envelopes, and never mint a dot twice. If the state can lose envelopes that were sealed before, pass
+the largest dot counter this replica has ever used as `last_counter`; otherwise pass 0. After any
+change of the state other than `apply`, build the view again. `AtCapacity` is a check of `Replica`
+only.
 
 ## Exchange envelopes
 

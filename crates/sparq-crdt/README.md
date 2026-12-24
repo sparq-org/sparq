@@ -57,6 +57,7 @@ Replicas and relays that never evaluate a request use `Replica`, without the fea
   `INSERT DATA`, `DELETE DATA` and `DELETE`/`INSERT … WHERE` become one atomic envelope per request.
   Blank nodes become skolem IRIs. A request repeated under its idempotency key returns the first
   envelope, also after a restart. `graph()` is a `sparq_core::Graph` that follows every change.
+  `QueryView` and `LocalDelta::seal` are the same without a `Replica`, for other kinds of storage.
 - **`DeltaEnvelope`** — the wire form: canonical JSON with one byte representation, and a decoder that
   checks sizes, dataset, epoch and dots, and rejects rather than repairs.
 - **The parts** — `DatasetState` (the join), `CausalSummary`, `Journal`, `Snapshot`, `SyncHello`,

@@ -18,6 +18,9 @@
 //! * `OriginEvaluator` (feature `origin-update`) — a [`Replica`] that evaluates
 //!   SPARQL Update requests once, commits each as one envelope, and keeps the
 //!   visible dataset as a queryable `sparq_core::Graph`;
+//! * `QueryView` (feature `origin-update`) — that queryable dataset and the
+//!   evaluation on their own, for a caller that keeps its own [`DatasetState`]
+//!   and envelopes and seals edits with [`LocalDelta::seal`];
 //! * [`SkolemBase`] / [`SkolemId`] — the IRIs that stand in for blank nodes
 //!   (`CRDT-BNODE-1/2`);
 //! * [`ReplicaId`] / [`DatasetId`] / [`Dot`] — the identifier contract
@@ -92,7 +95,7 @@ pub use journal::{
     AppendOutcome, Journal, Snapshot, read_snapshot_file, write_snapshot_file,
 };
 #[cfg(feature = "origin-update")]
-pub use origin::{OriginEvaluator, UpdateError};
+pub use origin::{EvaluationContext, OriginEvaluator, QueryView, UpdateError};
 pub use quad::CanonicalQuad;
 pub use replica::Replica;
 pub use skolem::{SkolemBase, SkolemId};
