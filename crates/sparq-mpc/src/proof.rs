@@ -5,7 +5,7 @@
 //! correctness AND attestation AND freshness), §4.4 (reuse of the RQ1 ZK
 //! estate), §5.1 (the HARD DEPENDENCY — gating, not optional), and the
 //! principal RESEARCH RISK **§5.2 Q1** (distributed signature/commitment-opening
-//! inside the collaborative proof — "the join nobody has built").
+//! inside the collaborative proof).
 //!
 //! ## The two halves of the guarantee (§4.3 step 5)
 //!

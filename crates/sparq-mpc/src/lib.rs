@@ -433,8 +433,9 @@ pub use pipeline::{
 };
 // #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
 pub use signed_outcome::{
-    commit_inputs, query_digest, result_digest, sign_outcome, statement_digest, HolderPublicKey,
-    HolderSigningKey, InputOpening, OutcomeSignature, RunTerms, SignedCommitment, SignedOutcome,
+    accept_commitments, commit_inputs, query_digest, result_digest, statement_digest,
+    AcceptedCommitments, HolderPublicKey, HolderSigningKey, InputOpening, OutcomeSignature,
+    RunTerms, SignedCommitment, SignedOutcome,
 };
 pub use proof::{Attestation, CollaborativeProof, ProofStatement};
 // sq-34ml: the M4-v1 out-of-circuit freshness/replay binding + the

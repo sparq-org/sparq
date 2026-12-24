@@ -87,10 +87,11 @@ use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::proof::ProofStatement;
 use crate::shamir::ShamirBackend;
 use crate::signed_outcome::{
-    commit_inputs, query_digest, result_digest, sign_outcome, statement_digest, HolderPublicKey,
-    HolderSigningKey, InputOpening, RunTerms, SignedOutcome,
+    accept_commitments, commit_inputs, query_digest, result_digest, statement_digest,
+    HolderPublicKey, HolderSigningKey, InputOpening, RunTerms, SignedOutcome,
 };
 use oxrdf::Variable;
+use zeroize::Zeroizing;
 
 /// Where ONE operator of the federated query is routed under the disclosure-
 /// minimisation rule (architecture §4.3 step 3 / RQ2a). This is the explicit,
@@ -279,15 +280,16 @@ fn require_enough_parties(
     Ok(())
 }
 
-/// Each holder's private input, evaluated locally over its own graph.
+/// Each holder's private input, evaluated locally over its own graph. Wiped on drop.
 fn private_inputs(
     backend: &ShamirBackend,
     flatmates: &[Flatmate<'_>],
-) -> Result<Vec<u64>, MpcError> {
-    flatmates
-        .iter()
-        .map(|fm| backend.private_input_value(&fm.holder))
-        .collect()
+) -> Result<Zeroizing<Vec<u64>>, MpcError> {
+    let mut inputs = Zeroizing::new(Vec::with_capacity(flatmates.len()));
+    for fm in flatmates {
+        inputs.push(backend.private_input_value(&fm.holder)?);
+    }
+    Ok(inputs)
 }
 
 /// Steps 1 to 6 of [`run_federated`], for private inputs that are already evaluated.
@@ -423,8 +425,9 @@ fn run_query_digest(query: &FederatedQuery<'_>) -> crate::FieldWord {
 
 /// [`run_federated`] with signed input commitments ([`crate::signed_outcome`]).
 ///
-/// Each holder commits to its private input and signs the commitment before anything is
-/// shared, the same value is then secret-shared, and every holder signs the outcome.
+/// Each holder commits to its private input and signs the commitment, and accepts the set of
+/// all commitments before anything is shared. The same value is then secret-shared, and every
+/// holder signs the outcome over the set that it accepted.
 /// `keys` holds one signing key per flatmate, in the same order.
 ///
 /// The signatures are evidence for an audit, not a proof: see the module docs of
@@ -454,11 +457,15 @@ pub fn run_federated_signed(
     let private_inputs = private_inputs(backend, flatmates)?;
     let (commitments, openings): (Vec<_>, Vec<_>) = holders()
         .zip(keys)
-        .zip(&private_inputs)
+        .zip(private_inputs.iter())
         .map(|((holder, key), &input)| commit_inputs(&terms, holder, key, &[input]))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .unzip();
+    let accepted = openings
+        .iter()
+        .map(|opening| accept_commitments(&terms, &commitments, opening))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut response = evaluate(backend, flatmates, &private_inputs, query)?;
     response.statement.challenge = challenge.as_word().as_be_bytes().to_vec();
@@ -466,8 +473,8 @@ pub fn run_federated_signed(
     let statement = response_digest(&response, &terms);
     let signatures = keys
         .iter()
-        .zip(&openings)
-        .map(|(key, opening)| sign_outcome(&terms, &commitments, &statement, key, opening))
+        .zip(accepted)
+        .map(|(key, accepted)| accepted.sign_outcome(&statement, key))
         .collect::<Result<_, _>>()?;
     Ok(SignedFederatedResponse {
         response,
@@ -494,9 +501,11 @@ fn response_digest(response: &FederatedResponse, terms: &RunTerms) -> crate::Fie
 ///
 /// Build `terms` with [`signed_run_terms`] from your own query, challenge and roster. The
 /// challenge is spent in `seen` before anything else, so a second call with it fails even
-/// if the first one failed too. Fields of the response that repeat a signed value must agree
-/// with it; the routing is not signed. Whether the key-set in the statement is one you trust
-/// is a separate check.
+/// if the first one failed too. A response to another challenge is
+/// [`BindingError::ChallengeMismatch`](crate::BindingError::ChallengeMismatch). Fields of the
+/// response that repeat a signed value must agree with it, and both results must name the
+/// federation as their holder. The routing is not signed, and the key-set is signed as a set,
+/// so not its order or repetitions. Whether you trust that key-set is a separate check.
 pub fn verify_signed_response(
     response: &FederatedResponse,
     outcome: &SignedOutcome,
@@ -550,9 +559,14 @@ fn require_consistent(
     terms: &RunTerms,
 ) -> Result<(), MpcError> {
     let statement = &response.statement;
+    if statement.challenge != terms.challenge().as_word().as_be_bytes() {
+        return Err(crate::BindingError::ChallengeMismatch.into());
+    }
+    let federation = federation_holder_id();
     let consistent = *terms.query() == run_query_digest(query)
         && statement.query == query.federated_query
-        && statement.challenge == terms.challenge().as_word().as_be_bytes()
+        && response.disclosed_result.holder == federation
+        && response.verdict_partial.holder == federation
         && statement.disclosed_result == response.disclosed_result
         && verdict_from_partial(&response.verdict_partial)? == response.over_threshold;
     if consistent {
@@ -945,7 +959,12 @@ mod tests {
     fn a_signed_response_cannot_be_changed() {
         use crate::{InMemorySeenChallenges, SeenChallenges};
         let (signed, terms, q) = signed_run([30_000, 28_000, 26_000, 24_000], 1);
-        let changes: [fn(&mut FederatedResponse); 8] = [
+        let changes: [fn(&mut FederatedResponse); 10] = [
+            |r| r.verdict_partial.holder = HolderId::new("mallory"),
+            |r| {
+                r.disclosed_result.holder = HolderId::new("mallory");
+                r.statement.disclosed_result.holder = HolderId::new("mallory");
+            },
             |r| r.over_threshold = false,
             |r| {
                 r.over_threshold = false;
@@ -994,9 +1013,9 @@ mod tests {
         }
         // The evidence of one run says nothing about another challenge.
         let (_, later, _) = signed_run([30_000, 28_000, 26_000, 24_000], 2);
-        assert!(
-            verify_signed_response(&signed.response, &signed.outcome, &q, &later, &mut seen)
-                .is_err()
+        assert_eq!(
+            verify_signed_response(&signed.response, &signed.outcome, &q, &later, &mut seen),
+            Err(crate::BindingError::ChallengeMismatch.into())
         );
     }
 
@@ -1012,7 +1031,8 @@ mod tests {
             .iter()
             .zip(openings)
             .map(|(key, opening)| {
-                sign_outcome(terms, &commitments, &statement, key, opening).unwrap()
+                let accepted = accept_commitments(terms, &commitments, opening).unwrap();
+                accepted.sign_outcome(&statement, key).unwrap()
             })
             .collect();
         SignedOutcome {

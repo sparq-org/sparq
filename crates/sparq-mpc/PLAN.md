@@ -341,7 +341,7 @@ credentialed host, so the measured envelope is not baked into any doc.
 
 ## Decision-point / dependency summary
 - **Q1** decided/spiked at **M4** (gates the collaborative proof + attestation) —
-  **the principal thing that remains.** Unsolved in the literature; SPIKE.
+  **the principal thing that remains.** We know of no published construction; SPIKE.
 - **Q2** ✅ DECIDED at **M3**: honest-majority Shamir for v1 (configurable behind
   the trait long-term). Done.
 - **Guarantee (D), malicious security** — **NOT delivered.** What **M3**

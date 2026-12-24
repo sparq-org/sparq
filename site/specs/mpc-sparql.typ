@@ -294,8 +294,9 @@ refuse to share a private input unless t is at least 1.
 
 A compute-only party counts towards n and t like a holder. With two holders and one
 compute-only party (`n = 3`, `t = 1`), that party and either holder can together reconstruct the
-other holder's input. A compute-only party #strong[SHOULD] therefore be independent of every
-holder. The federation #strong[MUST] give each holder the list of all compute parties, with the
+other holder's input. More than t compute-only parties can open every input among themselves,
+for example three of them with two holders (`n = 5`, `t = 2`). A compute-only party
+#strong[SHOULD] therefore be independent of every holder and of the other compute-only parties. The federation #strong[MUST] give each holder the list of all compute parties, with the
 compute-only ones marked, before that holder shares an input, and a holder #strong[MAY] refuse
 (future-implementation).
 A compute-only party #strong[MUST NOT] be able to add an input to the result.
@@ -471,8 +472,8 @@ When an RDF term serves as a #emph[hidden] join key (§7.1), it #strong[MUST] be
 encode(term) = reduce_mod_p( SHA-512( DOMAIN_TAG || ntriples(term) ) )
 ```
 
-where `ntriples(term)` is the canonical N-Triples serialisation of the term, `SHA-512` is as
-defined in #cite("FIPS-180-4"), and the domain-separation tag is the byte string
+where `ntriples(term)` is the term in the canonical form of N-Triples that
+#cite("RDF12-N-TRIPLES") defines, `SHA-512` is as defined in #cite("FIPS-180-4"), and the domain-separation tag is the byte string
 `DOMAIN_TAG = "sparq-mpc/term-join-key/v1\0"`. Implementations #strong[MUST NOT] reuse this
 tag for any other purpose and #strong[MUST] version any change to the encoding through a new
 tag.
@@ -782,11 +783,12 @@ Secret sharing hides what a holder put in, from an auditor too. To leave evidenc
 #strong[SHOULD] commit to its inputs, and all holders #strong[SHOULD] sign the outcome together
 with the commitments. A federation that claims this evidence #strong[MUST] proceed as follows.
 `H` is the digest of §9.1, and `Sign` is Ed25519 #cite("RFC8032") over the tag followed by the
-digest.
+digest. An identifier `id_i` is in UTF-8, and `pk_i` is the 32-byte key of RFC 8032. N and
+`query` are as in §9.1.
 
 ```
 terms = H( "sparq-mpc/run-terms/v1\0",
-           N, query, id_1, pk_1, ..., id_m, pk_m )        holders sorted by id
+           N, query, id_1, pk_1, ..., id_m, pk_m )        holders sorted by the bytes of id
 C_i   = H( "sparq-mpc/input-commitment/v1\0",
            terms, id_i, r_i, v_1, ..., v_k )
 s_i   = Sign( sk_i, H( "sparq-mpc/input-commitment-signature/v1\0",
@@ -801,9 +803,12 @@ o_i   = Sign( sk_i, H( "sparq-mpc/outcome-signature/v1\0",
 + Holder i draws 32 random bytes `r_i`, commits to its inputs `v_1` to `v_k` (each an unsigned
   64-bit big-endian integer), and publishes `C_i` and `s_i`. It keeps `r_i` and the inputs.
 + A holder #strong[MUST NOT] share an input before it has received a validly signed commitment
-  from every holder.
+  from every holder, its own among them. It keeps this set, and #strong[MUST NOT] accept
+  another commitment for the same `terms` afterwards.
 + After the evaluation, each holder computes `statement` (§9.1) from the outcome it saw and
-  signs `o_i`. It #strong[MUST NOT] sign unless its own commitment is in the set.
+  signs `o_i` over exactly the set it kept. It #strong[MUST NOT] sign more than one outcome for
+  the same `terms`. Otherwise a holder could share one input, see the result, and then publish
+  a commitment to another input that fits the result.
 + The verifier checks one `s_i` and one `o_i` for every holder on its own list, and refuses if
   any is missing, repeated or invalid. It #strong[MUST] refuse public keys of small order.
 
@@ -813,7 +818,8 @@ evaluate the query in the clear and compare.
 
 The evidence is #strong[not a proof]. Nothing in it shows that a holder shared the inputs it
 committed to, that the outcome is correct, or that the inputs are true or signed by an issuer.
-A failed audit does not say who deviated. An implementation #strong[MUST NOT] present these
+An audit finds a deviation only if it changed the outcome: a slightly different input that
+leaves a verdict as it was goes unnoticed. A failed audit does not say who deviated. An implementation #strong[MUST NOT] present these
 signatures as guarantee B or C.
 
 For counts, sums and thresholds on them, a stronger form exists: with homomorphic commitments and
@@ -822,7 +828,10 @@ opening an input.
 
 #impl-status("implemented")[
   The reference pipeline has a signed variant that commits, evaluates and signs as above, with a
-  check for the verifier and an audit of the threshold verdict. All parties run in one process,
+  check for the verifier and an audit of the threshold verdict. A test checks the digests and
+  signatures of this section against values from an independent script. The code signs only over
+  the set accepted earlier and signs once for each accepted set, but it keeps no record across
+  calls, so accepting one set for each run is left to the holder. All parties run in one process,
   so the order of the messages is the order of the calls. The stronger form for counts, sums and
   thresholds is a separate crate with its own protocol over additive shares
   (`sparq-verifiable-aggregate`); the Shamir operators of this section do not use it. Neither
@@ -935,8 +944,9 @@ statement = H( "sparq-mpc/proof-statement/v1\0", N, query, key_set, result )
 - Each disclosed result `R` contributes these parts: the number of variables, each variable
   name in projection order, the number of rows, and each row. Numbers are unsigned 64-bit
   big-endian integers. A row is one part, the concatenation of its slots. A slot is `0x00` if
-  unbound; otherwise it is `0x01`, the length of the term in canonical N-Triples as an unsigned
-  64-bit big-endian integer, and the term. The rows are sorted by their bytes, because a result
+  unbound; otherwise it is `0x01`, the length of the term as an unsigned 64-bit big-endian
+  integer, and the term, in the canonical form of N-Triples of #cite("RDF12-N-TRIPLES"). The
+  form of RDF 1.1 differs from it for literals with tabs or other control characters. The rows are sorted by their bytes, because a result
   is a multiset. Blank nodes count by label.
 - A run with both a result and a verdict has the result as `R_1` and the verdict, as a result
   with one row and one boolean slot, as `R_2`.
@@ -1257,6 +1267,8 @@ counters); wall-clock measurements from development machines are non-canonical a
     RFC 8439, IETF, June 2018.]),
   ("RFC8032", [Josefsson, S., Liusvaara, I. #emph[Edwards-Curve Digital Signature Algorithm
     (EdDSA)]. RFC 8032, IRTF, January 2017.]),
+  ("RDF12-N-TRIPLES", [Kellogg, G., Tomaszuk, D. #emph[RDF 1.2 N-Triples]. W3C Candidate
+    Recommendation Snapshot, 22 December 2026. (Its canonical form, §3.)]),
   ("RDF-CANON", [Longley, D., et al. #emph[RDF Dataset Canonicalization]. W3C
     Recommendation, 21 May 2024.]),
 ))

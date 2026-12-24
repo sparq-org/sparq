@@ -9,7 +9,7 @@
 # private keys via secret-shared equality (the circuit-PSI core). Q2 (trust
 # model) is resolved for v1 = honest-majority semi-honest, configurable behind
 # the MpcBackend trait. STILL deferred behind honest NotYetImplemented stubs:
-# (Q1) the unsolved distributed-signature-over-secret-shared-witness inside the
+# (Q1) the distributed signature over a secret-shared witness inside the
 # collaborative proof (M4), gated on the ZK-foundation remediation. No fake
 # crypto: every deferred path names its gate. Shamir's masking RNG is now a
 # CSPRNG (sq-1vt resolved): OS-seeded ChaCha20 by default, scrubbed on drop (sq-it50),

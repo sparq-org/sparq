@@ -134,8 +134,8 @@ entirely on internal single-model (Opus 4.8) self-audits.
   all-pairs hidden join — beads sq-ujz8/sq-t21/sq-h99 OPEN (navigator §3.1).
 
 - **In-circuit distributed signature** over secret-shared witness (source-unlinkable
-  single-proof attestation, the thesis novelty) — sq-bjl DEFERRED spike, unsolved in the
-  literature.
+  single-proof attestation, the thesis novelty) — sq-bjl DEFERRED spike, no published
+  construction known.
 
 - **Dishonest-majority (SPDZ/MASCOT/Overdrive) backend + WAN constant-round family + DP
   output-cardinality** with epsilon budget — beads sq-j5ok/sq-38zk/sq-shk5/sq-4i39 OPEN;
@@ -308,7 +308,7 @@ are designed-not-built and must not be stated as implemented:
   malicious-with-abort is only partially landed (sq-km34.* OPEN).
 
 - **In-circuit distributed signature** over a secret-shared witness (source-unlinkable
-  attestation) is UNSOLVED in the literature and correctly deferred (sq-bjl); it MUST NEVER
+  attestation) has no published construction that we know of and is deferred (sq-bjl); it MUST NEVER
   be presented with a performance number.
 
 - **The Term→Fp join-key encoder is a STATISTICAL birthday bound** (q²/2^62), not a security

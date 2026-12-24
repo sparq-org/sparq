@@ -38,7 +38,7 @@ Read these; this record extends, does not duplicate, them:
   CLOSED with code evidence).
 - **M4 feasibility** — [`mpc-m4-distributed-sig-feasibility.md`](./mpc-m4-distributed-sig-feasibility.md):
   the verifier-side-attestation interim is the buildable M4 v1; the in-circuit
-  distributed-signature-over-secret-shared-witness is the thesis-novel, unsolved, audit-gated
+  distributed-signature-over-secret-shared-witness is the thesis-novel, audit-gated
   spike.
 
 **Ground truth verified against `main` (2026-06-16), correcting stale doc claims:**
@@ -74,7 +74,7 @@ Read these; this record extends, does not duplicate, them:
 **The one true remaining frontier:** guarantee **C** (attestation) *federated* — i.e.
 binding "each source's committed graph was issuer-signed under a key in K" to a *single
 collaborative proof over secret-shared committed data*. This is "the join nobody has built"
-(architecture §5.2 Q1; M4 doc §1) — unsolved in the literature, correctly held as a
+(architecture §5.2 Q1; M4 doc §1): we know of no published construction, so it is held as a
 **DEFERRED spike** (`sq-bjl`), with a buildable verifier-side-attestation *interim* (Dutta
 authenticated-input + Artemis commit-and-prove anchor) as M4 v1.
 
@@ -176,7 +176,7 @@ behind the off-by-default `insecure-test-rng` cargo feature.
   set membership still verifier-side, then lift to in-circuit scalar-mul.
 - **Crate(s):** `sparq-mpc` + `zk/compose` (a federated `scan.nr` variant).
 - **Hard dependency:** M4 v1 (M-C) shipped + M-D coZK re-audit + the external `sq-qhy4` audit.
-  It is two research steps out and **unsolved in the literature** — budget as research risk,
+  It is two research steps out and **we know of no published construction** — budget as research risk,
   never "seconds."
 - **Opt-in:** behind the same opt-in MPC crate/feature; never default.
 - **Done-definition (spike):** a worked smallest-federated-relation prototype with a fresh
