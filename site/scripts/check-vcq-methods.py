@@ -603,6 +603,24 @@ def exact(specs):
     }
 
 
+def exact_pq(specs):
+    """The post-quantum method states its differences from the exact method, whose facts it keeps."""
+    src = specs["zksparql-exact-pq-method"]
+    base = next(exact(specs))[1]
+    entry, commit = src.requirement("PQX-10"), src.requirement("PQX-25")
+    if "MUST follow" not in entry or "`parameters.inProofHash`" not in entry:
+        raise ReadError("PQX-10 no longer takes over the result kind of EXACT-2")
+    if "the `parameters` of" not in src.requirement("PQX-11"):
+        raise ReadError("PQX-11 no longer takes over the parameters of EXACT-3")
+    checks = next(iter(base["suites"].values()))[0]
+    yield IRI.search(entry).group(), base | {
+        "suites": {k: (checks, m) for k, (_, m) in compatibility(src, yes, "Columns").items()},
+        "agreed": "For an agreed k" in commit,
+        "salt": "fresh uniform field element b" in commit,
+        "sources": [src, *base["sources"]],
+    }
+
+
 READERS = {
     "zksparql-circuit-method": circuit,
     "zksparql-zkvm-method": zkvm,
@@ -610,6 +628,7 @@ READERS = {
     "zksparql-disclosure-methods": disclosure,
     "zksparql-zkrdf-method": zkrdf,
     "zksparql-exact-method": exact,
+    "zksparql-exact-pq-method": exact_pq,
 }
 
 
@@ -879,6 +898,11 @@ def samples():
     ]
     yield "exact-g16", (
         [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1)],
+        common + [change(columns, maxCredentials=0, minCredentials=0),
+                  change(columns, maxCredentials=3, minCredentials=4)],
+    )
+    yield "exact-whir", (
+        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4)],
         common + [change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )

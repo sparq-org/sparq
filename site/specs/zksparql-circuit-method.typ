@@ -583,7 +583,7 @@ in #cite("ZKSPARQL-IMPL"). Pending identifies code outside main at the
     [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019") P-384], [No], [—], [—], [—], [No], [None], [4],
     [#bid("vcq:DataIntegrityRdfc")], [#bid("eddsa-rdfc-2022")], [No], [—], [—], [—], [No], [None], [4],
     [#bid("vcq:DataIntegrityJcs")], [#bid("eddsa-jcs-2022")], [No], [—], [—], [—], [No], [None], [5],
-    [#bid("vcq:Columns")], [#bid("schnorr-poseidon2-columns-v3")], [No], [—], [—], [—], [No], [None], [11],
+    [#bid("vcq:Columns")], [#bid("schnorr-poseidon2-columns-v3"), #bid("mldsa44-registry-columns-v1")], [No], [—], [—], [—], [No], [None], [11],
     [#bid("vcq:DataIntegritySd")], [#bid("ecdsa-sd-2023")], [No], [—], [—], [—], [No], [None], [6],
     [#bid("vcq:DataIntegritySd")], [#bid("bbs-2023")], [No], [—], [—], [—], [No], [None], [6],
     [#bid("vcq:JoseCose")], [`EdDSA`], [No], [—], [—], [—], [No], [None], [7],
@@ -605,7 +605,7 @@ in #cite("ZKSPARQL-IMPL"). Pending identifies code outside main at the
   + The profiles reserved by #mreq("VCQ-ISS-3") first need conversion and an issuance link (#mreq("VCQ-ISS-4")). The requirements in note 7 then apply.
   + The K4 issuer records one-time key usage (#sig("SIG-5")).
   + The revealed ML-DSA-44/Poseidon2 suite in #cite("ZKSPARQL-IMPL") lacks MRK registration and needs an encoding for listed keys under #msec("sec-alg-records").
-  + #cite("ZK-COLUMNAR-CREDENTIALS") needs the #link("../zk-columnar-credentials/#req-col-16")[COL-16] message authenticated under the #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge, #link("../zk-columnar-credentials/#req-col-25")[COL-25] through #link("../zk-columnar-credentials/#req-col-30")[COL-30] page openings bound to C9 and #link("../zk-columnar-credentials/#req-col-31")[COL-31] issuer/graph digest pairs for C5.
+  + #cite("ZK-COLUMNAR-CREDENTIALS") needs the #link("../zk-columnar-credentials/#req-col-16")[COL-16] message authenticated under the #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge or, for `mldsa44-registry-columns-v1`, registry membership under a listed root (#link("../zksparql-exact-pq-method/#req-pqx-24")[PQX-24]), and #link("../zk-columnar-credentials/#req-col-25")[COL-25] through #link("../zk-columnar-credentials/#req-col-30")[COL-30] page openings bound to C9 and #link("../zk-columnar-credentials/#req-col-31")[COL-31] issuer/graph digest pairs for C5.
 ]
 
 #rid("CIRC-7") Every authorization entry that an operation reads MUST have a

@@ -275,7 +275,7 @@ The first five columns of @tab-compat describe the draft. The remaining columns 
   [`lms-poseidon2-merkle-2026`],..unsupported,..unavailable,
   [`mldsa44-sha256-merkle-2026`],..unsupported,..unavailable,
   [`schnorr-poseidon2-merkle-pos-2026`],..unsupported,..unavailable,
-  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v3`],..unsupported,..unavailable,
+  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v3`, `mldsa44-registry-columns-v1`],..unsupported,..unavailable,
 ),caption:[Compatibility (#mreq("VCQ-MTH-8")). Read paired variants, results and fixtures in order. Dashes mean inapplicable.]) <tab-compat>
 ]
 
@@ -285,7 +285,7 @@ The first five columns of @tab-compat describe the draft. The remaining columns 
   [(b)],[Both signed hashes cover JSON Canonicalization Scheme (JCS) forms. FD needs a row specifying its own tag, the signed JCS inputs, their binding to the converted graph and the ordering and commitment hashes.],
   [(c)],[FD needs a row that commits to the JOSE or COSE signing input for each algorithm and envelope.],
   [(d)],[FD needs a row that hashes the signed salted message into the commitment. The Merkle profile has `whole` coverage #cite("ZK-MERKLE-CRYPTOSUITE"). SD needs a new profile or coverage extension defining a derived view and its coverage. Only `schnorr-poseidon2-merkle-pos-2026` supports path openings (#mrk("MRK-54"), #mrk("MRK-56")). The other five need a new member supporting partial openings (#mrk("MRK-57")).],
-  [(e)],[FD needs a columnar row specifying its own tag, a Baby Jubjub key encoding and a commitment hashing the signed columnar message. SD needs a profile defining authenticated views and their coverage #cite("ZK-COLUMNAR-CREDENTIALS").],
+  [(e)],[FD needs a columnar row specifying its own tag, the key encoding of the suite (Baby Jubjub, or ML-DSA-44 with a registry state for `mldsa44-registry-columns-v1`, #link("../zksparql-exact-pq-method/#req-pqx-12")[PQX-12]) and a commitment hashing the signed columnar message. SD needs a profile defining authenticated views and their coverage #cite("ZK-COLUMNAR-CREDENTIALS").],
   [(f)],[ML-DSA-44 needs an issuance profile and an FD row defining key encoding, verification and commitment inputs.],
   [(g)],[Each FD row needs whole-credential coverage and exact results.],
 )

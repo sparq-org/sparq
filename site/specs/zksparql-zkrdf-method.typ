@@ -352,7 +352,7 @@ the signed content that an adaptation to another profile has to open.
   [`vcq:DataIntegritySd`],[`bbs-2023`],[No],[One message per statement #cite("VC-DI-BBS")],
   [`vcq:JoseCose`],[`EdDSA`, `ES256`, `ES384`],[No],[Envelope bytes],
   [`vcq:MerkleRoot`],[`eddsa-sha256-merkle-2026`, `eddsa-sha256-merkle-salted-2026`, `schnorr-poseidon2-merkle-2026`, `lms-poseidon2-merkle-2026`, `mldsa44-sha256-merkle-2026`, `schnorr-poseidon2-merkle-pos-2026`],[No],[Root of a statement tree #cite("ZK-MERKLE-CRYPTOSUITE")],
-  [`vcq:Columns`],[`schnorr-poseidon2-columns-v3`],[No],[Column page roots #cite("ZK-COLUMNAR-CREDENTIALS")],
+  [`vcq:Columns`],[`schnorr-poseidon2-columns-v3`, `mldsa44-registry-columns-v1`],[No],[Column page roots #cite("ZK-COLUMNAR-CREDENTIALS")],
 )
 ]
 

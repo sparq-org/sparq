@@ -226,6 +226,17 @@ export const SPECS: Spec[] = [
       "A proof method that compiles a bounded SPARQL query over columnar credentials into one Groth16 statement, proving the exact answer while keeping the credentials hidden.",
   },
   {
+    slug: "zksparql-exact-pq-method",
+    source: "zksparql-exact-pq-method.typ",
+    title: "Post-Quantum Exact Proof Method for SPARQL Query Answers",
+    shortName: "zksparql-exact-pq-method",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "The exact method with ML-DSA-44 signed credential registries and a transparent hash-based argument in place of Schnorr signatures and Groth16.",
+  },
+  {
     slug: "zksparql-security",
     source: "zksparql-security.typ",
     title: "Security Analysis of the ZK-SPARQL Specifications",

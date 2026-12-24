@@ -266,7 +266,7 @@ For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issue
   [`vcq:MerkleRoot` `lms-poseidon2-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[G],
   [`vcq:MerkleRoot` `mldsa44-sha256-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[H],
   [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-pos-2026`],[—],[—],[—],[—],[—],[—],[—],[I],
-  [`vcq:Columns` `schnorr-poseidon2-columns-v3`],[—],[—],[—],[—],[—],[—],[—],[J],
+  [`vcq:Columns` `schnorr-poseidon2-columns-v3`, `mldsa44-registry-columns-v1`],[—],[—],[—],[—],[—],[—],[—],[J],
   [`vcq:VcSdJwt` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
   [`vcq:SdJwtVc` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
 )
@@ -288,7 +288,7 @@ The draft accepts whole credentials and returns exact answers (#rref("ZKVM-5")).
   [G],[The guest needs Poseidon2 hashing and verification of stateful signatures over Poseidon2 (#ssec("sec-sig-hbs")).],
   [H],[The guest needs the original SHA-256 leaves and root, the base key profile with #cite("XMLSCHEMA11-2") timezones and ML-DSA-44 verification. The #enc("ENC-4") legacy reading can change leaves (#esec("sec-enc-vec-keys"), first contrasting date-time).],
   [I],[The guest would compute indexed Poseidon2 hashes, verify Schnorr over Baby Jubjub (#sig("SIG-1")), rebuild both roots from all credential quads and check #mrk("MRK-53") (#mrksec("sec-mrk-index")).],
-  [J],[A column suite would derive projection and page roots from the whole credential, recompute the #link("../zk-columnar-credentials/#req-col-16")[COL-16] message and verify it with the #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge under #link("../zk-columnar-credentials/#req-col-24")[COL-24] #cite("ZK-COLUMNAR-CREDENTIALS").],
+  [J],[A column suite would derive projection and page roots from the whole credential, recompute the #link("../zk-columnar-credentials/#req-col-16")[COL-16] message and verify it with the #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge under #link("../zk-columnar-credentials/#req-col-24")[COL-24] #cite("ZK-COLUMNAR-CREDENTIALS") or, for `mldsa44-registry-columns-v1`, verify the ML-DSA-44 signature and the registry path under #link("../zksparql-exact-pq-method/#req-pqx-8")[PQX-8].],
   [K],[Both reservations need a main specification profile converting authenticated claims to a credential graph.],
 )
 

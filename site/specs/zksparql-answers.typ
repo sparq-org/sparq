@@ -266,7 +266,7 @@ In compacted JSON-LD 1.1 (#cite("JSON-LD11")), QR encodes an RDF graph (`applica
 
 #rid("VCQ-DOC-7") Receivers MUST fail on violations of #rref("VCQ-DOC-6").
 
-#rid("VCQ-DOC-8") Byte strings in properties defined here MUST use multibase `u` (unpadded base64url with zero unused bits). Their RDF datatype is `sec:multibase`. `publicKeyMultibase` retains Multikey encoding.
+#rid("VCQ-DOC-8") Byte strings in properties defined here MUST use multibase `u` (unpadded base64url with zero unused bits). Their RDF datatype is `sec:multibase`. `publicKeyMultibase` retains Multikey encoding except in #rref("VCQ-REQ-10").
 
 #rid("VCQ-DOC-9") Digests defined here MUST use SHA-256 (#cite("FIPS180-4")), yielding 32 bytes before encoding.
 
@@ -276,7 +276,7 @@ In compacted JSON-LD 1.1 (#cite("JSON-LD11")), QR encodes an RDF graph (`applica
 
 #rid("VCQ-DOC-12") The `@json` values of `parameters` and `result` MUST yield `rdf:JSON` literals in the lexical form defined by the JSON Canonicalization Scheme (JCS, #cite("RFC8785")). Literals in the result graph retain their lexical form.
 
-#rid("VCQ-DOC-13") Outside E, each property MUST occur once under its term with the representation below (@sec-shapes). Objects MUST contain only shape members and any top-level `@context`. Each MUST include its own REQUIRED members even for repeated Multikeys. Receivers MUST fail on extras, including context-defined names. Algorithms read objects as term-to-value maps. Lists MUST use arrays even for singletons. Order has no significance. Elements MUST be distinct except in `holderBinding.issuer`.
+#rid("VCQ-DOC-13") Outside E, each property MUST occur once under its term with the representation below (@sec-shapes). Objects MUST contain only shape members and any top-level `@context`. Each MUST include its own REQUIRED members even for repeated issuer keys. Receivers MUST fail on extras, including context-defined names. Algorithms read objects as term-to-value maps. Lists MUST use arrays even for singletons. Order has no significance. Elements MUST be distinct except in `holderBinding.issuer`.
 
 #table(columns: (1fr,1fr),
   table.header[Value outside E][JSON representation],
@@ -326,7 +326,7 @@ In compacted JSON-LD 1.1 (#cite("JSON-LD11")), QR encodes an RDF graph (`applica
 
 #rid("VCQ-REQ-9") With open issuers, QR MUST have one requirement and `signatureMode` equal to `["revealed"]`.
 
-#rid("VCQ-REQ-10") Each Multikey `id` MUST identify one `publicKeyMultibase` and issuer throughout QR. Listing authorizes that issuer’s key for assertions.
+#rid("VCQ-REQ-10") Each issuer key MUST be a Multikey or, if an accepted method declares that type (#rref("VCQ-MTH-5")), a `NativeIssuerKey` or `RegistryIssuerKey`. Those two encode raw key bytes in multibase `u`. Supports MUST fail for undeclared types. Each key `id` MUST identify one type, `publicKeyMultibase` and issuer throughout QR. Listing authorizes that issuer’s key for assertions.
 
 #note[A verifier that knows an issuer by its identifier retrieves the issuer’s controlled identifier document before it sends QR and lists the assertion methods that it accepts. QR then fixes one key set for both services and for the proof, even if the document changes later.]
 
@@ -462,12 +462,13 @@ Obtain and profiles MUST use the #dfn[context loader] throughout, including node
     [`vcq:JoseCose`],[`application/vc+jwt` or `application/vc+cose`, JOSE algorithm name],[JSON],[Undefined],[`whole`],[hidden, revealed],
     [`vcq:MerkleRoot`],[Merkle-root suites],[RDF],[Suite message],[`whole`],[hidden, revealed],
     [`vcq:Columns`],[`schnorr-poseidon2-columns-v3`],[RDF],[Suite message],[`whole`],[hidden, revealed],
+    [`vcq:Columns`],[`mldsa44-registry-columns-v1`],[RDF],[Suite message],[`whole`],[hidden],
   )
 }
 
 For profiles with an undefined record message, revealed mode requires direct signature checks by method Verify (#rref("VCQ-MOD-2")). Such profiles cannot be used with open issuers, which require records.
 
-#rid("VCQ-ISS-2") `vcq:JoseCose` covers JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE) envelopes (@sec-profile-jose). The other Table 4 profiles use DI proofs identified by cryptosuite names. IP MUST assign an IRI, supply all Table 4 columns and define steps per @sec-profile-algorithms returning a payload or quads satisfying Convert 4–6.
+#rid("VCQ-ISS-2") `vcq:JoseCose` covers JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE) envelopes (@sec-profile-jose). The other Table 4 profiles use DI proofs or, for `mldsa44-registry-columns-v1`, registry credentials, identified by cryptosuite names. IP MUST assign an IRI, supply all Table 4 columns and define steps per @sec-profile-algorithms returning a payload or quads satisfying Convert 4–6.
 
 == Reserved profiles <sec-profile-sdjwtvc>
 
@@ -720,7 +721,7 @@ Every operation takes the request and entry first. A #dfn[plan] selects credenti
   [6],[Which claims V sees, who evaluates Q, what V learns beyond x and all observations with their #rref("VCQ-MTH-11") classes],
   [7],[Compatibility table, issuance links, conversion context digests and, per entry in revealed mode, records or direct checks (#rref("VCQ-MOD-2"))],
   [8],[Credential order, graph names, #rref("VCQ-DAT-5") check and coverage (whole or view)],
-  [9],[Supported checks, trust-list encoding and size limit, snapshot digest definition],
+  [9],[Issuer key types, supported checks, trust-list encoding and size limit, snapshot digest definition],
   [10],[`verificationKey` encoding, parameter members and defaults, configurations, request limits fixed by the version and key establishment],
   [11],[Fixed choices among answers and canonical forms],
   [12],[Ordered public inputs, byte order, canonical forms and location of the statement digest in signed attestations],
@@ -1086,7 +1087,7 @@ The `vcq:` vocabulary defines every Table 9 term in RDF. The QR context maps the
   set text(size: 8pt)
   table(columns: (1fr,),
     table.header[Context URL and SHA-256],
-    [`https://w3id.org/sparq/vcq/v1` \ `debf0e2a82fe600f46245905b4cd52a7ca583d545c1cee6826783711ef5888c0`],
+    [`https://w3id.org/sparq/vcq/v1` \ `1f498d4286ff5698c23b6ef2d73e86a0093c031a55bc9edd7deb40953933f0c5`],
     [`https://www.w3.org/ns/credentials/v2` \ `59955ced6697d61e03f2b2556febe5308ab16842846f5b586d7f1f7adec92734`],
   )
 }
@@ -1148,12 +1149,12 @@ Retry can succeed after `BACKEND_UNAVAILABLE_ERROR` or an early `VALIDITY_WINDOW
 
 #table(columns: (auto,1fr),
   table.header[Kind][Local names],
-  [Classes],[QueryRequest, QueryAnswerPresentation, QueryAnswerProof, TrustRequirement, TrustListReference, OpenIssuers, IssuerKeys, SignatureMode, ReuseMode, IssuanceProfile, ProcessingError],
+  [Classes],[QueryRequest, QueryAnswerPresentation, QueryAnswerProof, TrustRequirement, TrustListReference, OpenIssuers, IssuerKeys, NativeIssuerKey, RegistryIssuerKey, SignatureMode, ReuseMode, IssuanceProfile, ProcessingError],
   [Signature modes],[hidden, revealed, reserved disclosed],
   [Reuse modes],[freshProof, reserved linkedReuse and unlinkedReuse],
   [Proof purpose],[queryAnswer],
   [Issuance profiles],[DataIntegrityRdfc, DataIntegrityJcs, DataIntegritySd, JoseCose, MerkleRoot, Columns, reserved VcSdJwt and SdJwtVc],
-  [Request properties],[query, trustedIssuers, securingMechanism, issuer, trustListUrl, trustListDigest, signatureMode, reuseMode, proofMethod, method, verificationKey, parameters, maxPresentationBytes, maxResultSize, inputCommitment, holderBinding, statusPolicy, acceptedSnapshot, allowMissingStatus, validityTime, earliestCreated],
+  [Request properties],[query, trustedIssuers, securingMechanism, issuer, trustListUrl, trustListDigest, registryRoot, registryEpoch, registrySize, registrySignature, signatureMode, reuseMode, proofMethod, method, verificationKey, parameters, maxPresentationBytes, maxResultSize, inputCommitment, holderBinding, statusPolicy, acceptedSnapshot, allowMissingStatus, validityTime, earliestCreated],
   [Presentation properties],[requestDigest, inputCommitment, signatureMode, reuseMode, revealedSignature, credentialIndex, securingMechanism, issuer, signedMessage, signatureValue, trustListContent, result, resultGraph, proofMethod],
   [Input dataset],[verifiedIssuers, verifiedIssuer],
   [Error types],[Table 8 except DI errors (@sec-errors)],
@@ -1231,7 +1232,7 @@ Use fixed curve lengths for coordinates and unpadded base64url for JWKs. Key typ
 
 The vocabulary and #link("https://w3id.org/sparq/vcq/shapes")[SHACL graph] are normative. A #dfn[shape] constrains RDF nodes by property counts, datatypes, node kinds and values. Closed shapes allow only listed properties. Conformance requires #cite("SHACL") §3.5 to return true for the object or document root against its shape. A #dfn[property shape] constrains values along a path (§2.3). Each Table 1 row tests QR against its property shape.
 
-For SHACL, omit QR’s root `id` to give a blank root. Retain Multikey identifiers so equal identifiers share a node. Digest and #rref("VCQ-DOC-13") use the original. For AP, union all graphs except the result graph. `vcqsh:IssuerPolicyShape` applies `vcqsh:TrustRequirementShape` per requirement. JSON rules and algorithms govern per-object Multikey limits, lexical forms, kinds, duplicates, arrays, names, context placement, request dependencies and cryptography.
+For SHACL, omit QR’s root `id` to give a blank root. Retain key identifiers so equal identifiers share a node. Digest and #rref("VCQ-DOC-13") use the original. For AP, union all graphs except the result graph. `vcqsh:IssuerPolicyShape` applies `vcqsh:TrustRequirementShape` per requirement. JSON rules and algorithms govern per-object key limits, lexical forms, kinds, duplicates, arrays, names, context placement, request dependencies and cryptography.
 
 Property tables use direct `sh:property` constraints in `sh:order` with descriptions from `sh:description`. `vcqsh:TrustListReferencePolicyShape` also constrains the URL and digest. The `id` identifies the node. Table 1 gives the `cryptosuite` condition under Level. Table 3 and the record table give presence conditions under Description. Verify handles unassigned Table 3 checks.
 
@@ -1245,7 +1246,8 @@ Property tables use direct `sh:property` constraints in `sh:order` with descript
 *Nested request shapes*
 
 #shape-table("vcqsh:IssuerKeysShape", "vcqsh:TrustListReferenceShape", "vcqsh:OpenIssuersShape",
-  "vcqsh:MultikeyShape", "vcqsh:ProofMethodEntryShape", "vcqsh:HolderBindingShape", "vcqsh:StatusPolicyShape")
+  "vcqsh:MultikeyShape", "vcqsh:NativeIssuerKeyShape", "vcqsh:RegistryIssuerKeyShape",
+  "vcqsh:ProofMethodEntryShape", "vcqsh:HolderBindingShape", "vcqsh:StatusPolicyShape")
 
 *Nested presentation shapes*
 
@@ -1454,6 +1456,7 @@ The specifications below define the methods. #cite("ZKSPARQL-IMPL") reports impl
     [#link("../zksparql-zkrdf-method/#sec-zkrdf-methods")[zkRDF Proof Methods]],[Methods and issuance (ZKRDF-15)],[#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 15]],
     [#link("../zksparql-disclosure-methods/#sec-disc-queries")[Disclosure Proof Methods (full and selective)]],[Result kind (DISC-4)],[#link("../zksparql-disclosure-methods/#sec-disc-sec-table")[Table 7]],
     [#link("../zksparql-exact-method/#sec-exact-declaration")[Exact Proof Method]],[Method declaration (EXACT-2)],[#link("../zksparql-exact-method/#sec-exact-security")[Security considerations]],
+    [#link("../zksparql-exact-pq-method/#sec-pqx-declaration")[Post-Quantum Exact Proof Method]],[Method declaration (PQX-10)],[#link("../zksparql-exact-pq-method/#sec-pqx-security")[Security considerations]],
     [#link("../zksparql-tee-method/#sec-tee-platforms")[Trusted Execution Proof Method]],[Platforms (TEE-6)],[#link("../zksparql-tee-method/#sec-tee-pq")[Table 9]],
   )
 }
@@ -1465,6 +1468,8 @@ This section is non-normative.
 The 14 December 2026 rewrite supersedes the 10 October draft and incorporates the 16 December decisions on Definition 5, #rref("VCQ-REQ-25"), #rref("VCQ-ANS-6"), #rref("VCQ-ANS-7"), #rref("VCQ-STM-1"), #rref("VCQ-STM-2"), #rref("VCQ-STM-4"), #rref("VCQ-MTH-6"), #rref("VCQ-MTH-11"), #rref("VCQ-ISS-6"), #rref("VCQ-PRE-11"), STORE and the profile labels.
 
 The 24 December 2026 revision retired the `disclosed` signature mode, allowed direct signature checks in revealed mode (#rref("VCQ-MOD-2")) and added authenticated matches (Definition 4a). The context URL stays the same because `revealed` still means that V checks the issuer signatures itself. Only methods that declare direct checks omit the records, and a request selects such a method by its IRI.
+
+It also added the issuer key types of #rref("VCQ-REQ-10") under the same context URL, since no term changed meaning and the URL is not registered before this revision. Services that pin the older context bytes refuse the new terms.
 
 = Proof of the monotonicity lemma <sec-lemma-proof>
 
@@ -1517,6 +1522,8 @@ In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link(
 + Require one COL-5 proof map. Set `verificationMethod` to `proof.verificationMethod`. Require a Baby Jubjub `publicKey` from `keyFor(verificationMethod)`.
 + Run COL-22 Verify Proof with that key and the loader. Require `result.verified` true.
 + Return @sec-profile-merkle step 3 outputs plus any `proof.expires` instant.
+
+For `mldsa44-registry-columns-v1`, run #cite("ZKSPARQL-EXACT-PQ-METHOD") Import instead.
 
 == Reserved IRIs <sec-profile-reserved>
 
@@ -1605,6 +1612,8 @@ In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link(
   ("XPATH-FUNCTIONS-31", [Kay, M. (ed). #emph[XPath and XQuery Functions and Operators 3.1].
     W3C Recommendation, 21 March 2017.
     https://www.w3.org/TR/2017/REC-xpath-functions-31-20170321/.]),
+  ("ZKSPARQL-EXACT-PQ-METHOD", [The sparq project. #link("../zksparql-exact-pq-method/")[#emph[Post-Quantum
+    Exact Proof Method for SPARQL Query Answers]].]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
     Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 24 December 2026.
     Published on this site as `zk-columnar-credentials`.]),

@@ -36,7 +36,7 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  This analysis gives classical and quantum verdicts for twelve ZK-SPARQL specifications, with their premises, evidence and limits.
+  This analysis gives classical and quantum verdicts for thirteen ZK-SPARQL specifications, with their premises, evidence and limits.
 ]
 
 #sotd()
@@ -265,6 +265,58 @@ Under #mreq("VCQ-MTH-11"), the request determines contexts, types, purpose, meth
 A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit it only when the query fixes a complete order through row values or the position in a VALUES table, so the rows and positions in R follow from Q and D. They also require a public input pattern or a sort key that the query does not fix. Soundness does not need this second condition, because the complete order already determines R. It refuses pages whose order is constant by accident, since these would release a member that storage order chooses. It does not exclude ties for the data of one holder. Admission depends on the request alone and never on wallet data. A released product or resolved IRI (EXACT-48) binds the set of operands or references that give the public result. It reveals nothing about the operand beyond membership in that set, which can have a single member.
 
 Privacy covers openings, selected rows, directory groups, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
+
+= Post-quantum exact method <sec-sec-pqx>
+
+#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the relation of the exact method (@sec-sec-exact) and replaces the issuer signature, the holder key, the commitment and the argument. All steps are assumed.
+
+== Issuer registry <sec-sec-pqx-registry>
+
+ML-DSA-44 signs each registry state over a framed digest of suite, method, schema, epoch, size and root (PQX-7). Under MLD and CR-SHA256 the accepted state comes from the holder of the listed key. The argument opens a path from the message m to the listed root. Under CR-P2 the path fixes one leaf for each index, since depth is constant. The labels `REGNODE1` and `REGMSG01` and nonzero leaves separate nodes, messages and padding. The key word binds the key halves inside m to the listed key under CR-P2 and CR-SHA256. S1 then assumes that the issuer appends only messages of credentials that it issued, in addition to CA1.
+
+*Freshness.* S1 states membership at the listed epoch. Withdrawal needs the status check. Comparison of published states exposes conflicting histories.
+
+== Argument <sec-sec-pqx-argument>
+
+*Compiled system.* The rows of PQX-30 are satisfiable for u exactly when those of PQX-15 are. Every pass keeps columns 0 and 1. In pass F, rows i and j determine the distinct columns x and y from p, and no other row than k contains x or y. Row k then holds exactly when `z=μp⁵`. In pass L the removed row `l=0` determines the substituted column from the others. In pass G the boolean rows restrict t and s to 0 and 1. The map to `t+2s` is a bijection onto {0,1,2,3}, the roots of q, and all other rows contain t and s only through `t+2s`. The rows that PQX-16 adds hold for all masks.
+
+*Interactive argument.* The Johnson regime needs mutual correlated agreement up to the Johnson bound, which #cite("MCA-JOHNSON") proves for Reed–Solomon codes. The library sets its error terms, at most 2⁻¹²⁸ for each verifier message, by a theorem that it attributes to #cite("RS-GAPS"). These terms are assumed, as is round-by-round knowledge soundness of the masked sumcheck of degree 3 or 6 with up to five batched matrix rows, three linear forms and WHIR.
+
+*Fiat–Shamir.* Under these premises #cite("IOP") proves soundness in the random oracle model, with a loss factor of about q for q queries plus Merkle collisions. #cite("QROM-ARGS") proves it against quantum queries, with a loss of about q² for search and q³/2²⁵⁶ for collisions. The margin for these parameters has not been computed. Extraction in the QROM is assumed, as are SHA-256 and BLAKE3 as random oracles. The transcript absorbs u before the first message, and u covers the request digest, context, authorization tuples, result and commitment. Protocol identifier and instance cover the matrices, the parameters and the method.
+
+*Zero knowledge.* No published proof covers the masks of PQX-19 with the hiding mode of the library. Their statistical hiding is assumed, and so is hiding of unopened, unsalted Merkle leaves by BLAKE3. The proof length depends on the shape alone, and the event that forces a new proof on the query positions.
+
+*Bound.* For classical and quantum chosen issuance with n distinct issuer keys assume
+`Pr[E] ≤ εARG + εenc + εcom + n·εMLD`.
+εARG bounds failure of extraction, εenc and εcom cover collisions under CR-SHA256 and CR-P2, truncated identities (CA2), overlaps of inputs (CA3) and two openings of one commitment, and εMLD bounds forgery of a registry state for one key.
+
+== Poseidon2 <sec-sec-pqx-p2>
+
+Quantum collision costs of about 2⁸⁴ for P (@sec-sec-hash) and 2⁸⁰ for truncated identities (CA2) lie below the argument's target.
+
+== Verdicts <sec-sec-pqx-verdicts>
+
+#table(
+  columns: (1fr,2.1fr,2.1fr),
+  table.header([Property], [C], [Q]),
+  [S1], [`+` MLD, CR-P2, CR-SHA256, CA1, honest registry and extraction (assumed)], [`+` Same premises at quantum margins, extraction in the QROM (assumed)],
+  [S2], [`+` CR-P2 binds ordered C and the extracted opening (assumed).], [`+` CR-P2 at the quantum margin, extraction in the QROM (assumed)],
+  [S3, S4], [`+` Same relation as the exact method, with extraction (assumed)], [`+` Extraction in the QROM (assumed)],
+  [Request binding], [`+` CR-SHA256, CR-P2 and the transcript], [`+` Same premises],
+  [Possession], [`+` Extraction (assumed) gives an opening of m and, for covered slots, the holder secret under PRE-P2.], [`+` Extraction in the QROM (assumed), PRE-P2 at a key search cost of 2¹²⁷],
+  [Replay], [`+` STORE with request binding], [`+` Same premises],
+  [Completeness], [`+` Identical matrices and a path under the listed root], [`+` Same functional premises],
+  [Witness privacy], [`+` RF-P2 for k, zero knowledge in the ROM (assumed) and fresh randomness], [`+` Same premises in the QROM (assumed)],
+  [Unlinkability], [`+` Witness privacy, fresh k, one fixed entry and published states, within the anonymity set], [`+` Same conditions],
+)
+
+== Recorded presentations <sec-sec-pqx-records>
+
+A recorded presentation holds the request, the result, k and the proof. The value k hides the messages by a uniform field element, and a test of guesses costs about 2¹²⁷ quantum evaluations. Under the premises of witness privacy an adversary with a later quantum computer learns only the result and the statement. This hiding rests on hash functions, whereas the exact method hides statistically. Holder keys and issuer states resist a quantum computer while MLD and the hash premises hold. Published leaves allow tests of guesses only together with the 256-bit salt.
+
+== Anonymity set <sec-sec-pqx-set>
+
+The number of honest leaves under the listed roots bounds the anonymity set. The query, the result, the choice of issuers and leaves that the issuer made itself reduce it. The holder's lowest size (PQX-23) therefore guards against small registries but not against a dishonest issuer. A refusal under one state and an acceptance under a later one place the issuance between both epochs. States that cover many issuances limit this. A state made for one request can single out its holder, which comparison with the published states detects (PQX-23).
 
 = Circuit proof method <sec-sec-circuit>
 
@@ -695,6 +747,9 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
 ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
     Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-exact-method/")[`zksparql-exact-method`].]),
+("ZKSPARQL-EXACT-PQ-METHOD", [The sparq project. #emph[Post-Quantum Exact Proof Method for SPARQL
+    Query Answers]. Unofficial Proposal Draft, 24 December 2026.
+    #link("../zksparql-exact-pq-method/")[`zksparql-exact-pq-method`].]),
 ("ZKSPARQL-TEE", [The sparq project. #emph[Trusted Execution Proof Method for SPARQL
     Query Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-tee-method/")[`zksparql-tee-method`].]),
@@ -723,11 +778,16 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
     EUROCRYPT 2016. https://eprint.iacr.org/2016/260.]),
 ("GROVER", [Grover, L. K. #emph[A fast quantum mechanical algorithm for database search].
     STOC 1996. https://doi.org/10.1145/237814.237866.]),
+("IOP", [Ben-Sasson, E.; Chiesa, A.; Spooner, N. #emph[Interactive Oracle Proofs].
+    TCC 2016-B, LNCS 9986, Springer, 2016. https://doi.org/10.1007/978-3-662-53644-5_2.]),
 ("JSON-LD11", [Kellogg, G.; Champin, P.-A.; Longley, D. (eds). #emph[JSON-LD 1.1].
     W3C Recommendation, 16 July 2020. https://www.w3.org/TR/2020/REC-json-ld11-20200716/.]),
 ("KZG", [Kate, A.; Zaverucha, G. M.; Goldberg, I. #emph[Constant-Size Commitments to
     Polynomials and Their Applications]. ASIACRYPT 2010, LNCS 6477, Springer, 2010.
     https://doi.org/10.1007/978-3-642-17373-8_11.]),
+("MCA-JOHNSON", [Bordage, S.; Chiesa, A.; Guan, Z.; Manzur, I. #emph[All Polynomial
+    Generators Preserve Distance with Mutual Correlated Agreement]. CCC 2026, LIPIcs.
+    https://doi.org/10.4230/LIPIcs.CCC.2026.24.]),
 ("NITRO-EIF", [Amazon Web Services. #emph[AWS Nitro Enclaves Image Format], section "EIF
     Measurements". https://github.com/aws/aws-nitro-enclaves-image-format.]),
 ("PEREZ-2009", [Pérez, J.; Arenas, M.; Gutierrez, C. #emph[Semantics and complexity of
@@ -759,6 +819,9 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
 ("RISC0-ZKVM", [RISC Zero.
     #link("https://github.com/risc0/risc0/tree/v3.0.6")[_RISC Zero zkVM_].
     Release v3.0.6, as distributed in `vendor/zk-sdk` of sparq revision `93c687c`.]),
+("RS-GAPS", [Ben-Sasson, E.; Carmon, D.; Haböck, U.; Kopparty, S.; Saraf, S. #emph[On
+    Proximity Gaps of Reed–Solomon Codes]. STOC 2026.
+    https://doi.org/10.1145/3798129.3800827.]),
 ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),

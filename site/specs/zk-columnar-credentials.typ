@@ -802,13 +802,10 @@ all three conditions. H/V MUST NOT fall back to the hidden method.
 
 + The request names `urn:sparq:vcq:method:exact-g16-linkable:compact:v2` and mode `revealed`.
 + It pins one issuer, one verification method IRI and one valid
-  issuer key of the provisional type `NativeIssuerKey` for that suite. The key uses
+  issuer key of type `NativeIssuerKey` (#mreq("VCQ-REQ-10")) for that suite. The key uses
   `publicKeyMultibase="u"||base64url(rawKey)` without padding.
 + It omits trust lists and sets the #exact("EXACT-3") parameters to
   satisfy `1≤minCredentials=maxCredentials≤4`.
-
-The published context and shapes do not define `NativeIssuerKey` yet, so Validate
-(#mreq("VCQ-ALG-3")) refuses such a request.
 
 #rid("COL-45") H MUST refuse a native-suite presentation unless the user
 explicitly consents to that request.

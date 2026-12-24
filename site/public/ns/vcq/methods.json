@@ -384,6 +384,32 @@
       "vectors": "none"
     },
     {
+      "iri": "urn:sparq:vcq:method:exact-whir:v1",
+      "label": "Post-Quantum Exact Proof Method",
+      "status": "provisional",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-exact-pq-method/#sec-pqx-declaration",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "Columns",
+          "cryptosuite": "mldsa44-registry-columns-v1",
+          "policies": {
+            "IssuerKeys": ["hidden"],
+            "TrustListReference": ["hidden"]
+          },
+          "credentialChecks": ["holderBinding", "statusPolicy", "validityTime", "earliestCreated"]
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-whir-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-exact-pq-method/#sec-pqx-security",
+      "vectors": "none"
+    },
+    {
       "iri": "urn:sparq:vcq:method:exact-g16-linkable:compact:v2",
       "label": "Exact Proof Method, linkable (provisional)",
       "status": "provisional",

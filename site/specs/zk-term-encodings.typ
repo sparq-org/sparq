@@ -495,17 +495,28 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-27],[Empty leaf for snapshot padding],
   [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-27],[Internal node of a status snapshot],
   [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-27],[Status snapshot header digest],
-  [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28],[Dataset digest for the commitment],
-  [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40],[Request and result context],
-  [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-41],[Issuer authorization row digest],
+  [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
+  [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
+  [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-41, PQX-26],[Issuer authorization row digest],
   [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Public input for the hidden statement],
-  [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43],[Native header digest],
+  [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43, PQX-3],[Header digest, separated by the framed suite],
   [`LINKKEY1`],[`0x4c494e4b4b455931`],[`SHA-256`],[COL-43],[Native issuer key digest],
   [`LINKMSG2`],[`0x4c494e4b4d534732`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
   [`LINKCTX1`],[`0x4c494e4b43545831`],[`SHA-256`],[COL-47],[Context with ordered digest and signature pairs],
   [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Public input for the revealed statement],
-  [Every other label that starts with `EXACT`, `LINK`, `TXT` or `IRI`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
-),caption: [Sole domain registry. The five `LINK` labels are provisional.
+  [`REGKEY01`],[`0x5245474b45593031`],[`SHA-256`],[PQX-3],[Registry issuer key digest],
+  [`REGKEYW1`],[`0x5245474b45595731`],[`P`],[PQX-3, PQX-24],[Issuer key word],
+  [`REGMSG01`],[`0x5245474d53473031`],[`P`],[PQX-3, PQX-25],[Signed message of a registry credential],
+  [`REGNODE1`],[`0x5245474e4f444531`],[`P`],[PQX-5],[Inner node of a registry],
+  [`REGROOT1`],[`0x524547524f4f5431`],[`SHA-256`],[PQX-7],[Signed registry state],
+  [`REGHSEC1`],[`0x5245474853454331`],[`SHA-256`],[PQX-9],[First half of the holder secret input],
+  [`REGHSEC2`],[`0x5245474853454332`],[`SHA-256`],[PQX-9],[Second half of the holder secret input],
+  [`REGHOLD1`],[`0x524547484f4c4431`],[`P`],[PQX-9, PQX-24],[Holder key],
+  [`PQCOMMT1`],[`0x5051434f4d4d5431`],[`P`],[PQX-25],[Commitment to the dataset digest],
+  [`PQSTMT01`],[`0x505153544d543031`],[`P`],[PQX-26],[Public input of the post-quantum statement],
+  [Every other label that starts with `EXACT`, `LINK`, `TXT`, `IRI`, `REG` or `PQ`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
+),caption: [Sole domain registry. The `LINK`, `REG` and `PQ` labels are provisional.
+PQX denotes #cite("ZKSPARQL-EXACT-PQ-METHOD").
 Circuit denotes #cite("ZKSPARQL-CIRCUIT").]) <tab-domains>
 
 #note[Column schema words are message arguments, never labels. COL-2 registers
@@ -518,6 +529,9 @@ outside this registry.]
   [`sparq/exact-g16/commit/v1`],[`SHA-256`],[Commitment bases (EXACT-28)],
   [`sparq/exact-g16/matrices/v1`],[`SHA-256`],[Matrix digest (EXACT-18)],
   [`sparq/exact-g16/blinding/v3`],[`SHAKE256`],[Prover-local randomness (EXACT-43)],
+  [`sparq-whir/circuit/v2`],[`SHA-256`],[Circuit hash (PQX-16)],
+  [`sparq-whir/key`, zero byte],[`SHA-256`],[Key digest (PQX-17)],
+  [`sparq-whir/instance`, zero byte],[`SHA-256`],[Instance value (PQX-18)],
 )
 
 = Signature Primitive Profiles <sec-enc-primitives>
@@ -782,6 +796,9 @@ remaining labels with the same prefixes.
   ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as
     `zksparql-exact-method`, #link("../zksparql-exact-method/").]),
+  ("ZKSPARQL-EXACT-PQ-METHOD", [The sparq project. #emph[Post-Quantum Exact Proof Method for SPARQL
+    Query Answers]. Proof method specification of this set. Published on this site as
+    `zksparql-exact-pq-method`, #link("../zksparql-exact-pq-method/").]),
   ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
     Proof method specification of this set. Published on this site as
     `zksparql-zkvm-method`, #link("../zksparql-zkvm-method/").]),

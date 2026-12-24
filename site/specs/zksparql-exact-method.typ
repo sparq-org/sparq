@@ -804,6 +804,7 @@ The other identifiers lack specification, implementation and vectors (#mreq("VCQ
   [`eddsa-jcs-2022`],[Signature and authenticated JCS conversion to RDF],
   [`ecdsa-sd-2023`, `bbs-2023`],[Containment evidence, for `bbs-2023` also the derived proof],
   [`application/vc+jwt`, `application/vc+cose`],[Envelope, algorithm and conversion],
+  [`mldsa44-registry-columns-v1`],[Registry membership and native verification of the state signature],
   [MerkleRoot family],[Each signature, root and complete scan],
 )
 
