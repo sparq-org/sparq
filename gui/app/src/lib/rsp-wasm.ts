@@ -27,6 +27,8 @@ export interface WasmRspQuery {
   lateDropped(): number;
   /** The registered SPARQL text (echo, for the UI). */
   sparql(): string;
+  /** Release the wasm-side query. Call exactly once: wasm-bindgen throws on a second free. */
+  free(): void;
 }
 
 /**

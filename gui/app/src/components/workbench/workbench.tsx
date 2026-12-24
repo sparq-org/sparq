@@ -56,6 +56,8 @@ import { InferenceModeBridge, N3RulesBridge } from "@/components/workbench/infer
 // [FABLE-5] sq-ixc3.14 — keeps the engine's federation egress allowlist in lockstep with the
 // active workspace's persisted setting (fail-closed until pushed), mounted once like the bridges above.
 import { FederationBridge } from "@/components/workbench/federation-control";
+// Keeps a registered stream consuming store updates while its tab is closed.
+import { StreamFeedBridge } from "@/components/workbench/stream-feed";
 // [OPUS-4.8] sq-xvj9 — the Cmd-K counterpart to the rail's "Export data…": serialise + download the
 // whole store as pretty Turtle / TriG / JSON-LD from the keyboard-first spine.
 import { downloadText } from "@/lib/download";
@@ -124,6 +126,7 @@ export function Workbench() {
         <N3RulesBridge />
         {/* [FABLE-5] sq-ixc3.14 — sync the per-workspace federation egress allowlist. */}
         <FederationBridge />
+        <StreamFeedBridge />
         {/* (sq-eydh9) [SONNET-4.6] — global RDF file drop overlay, mounted once here. */}
         <GlobalDropOverlay />
         {/* [OPUS-4.8] sq-vw3ax (#820 redesign) — a native-feeling dark workspace. The ambient teal

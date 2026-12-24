@@ -84,6 +84,14 @@ gui/
   of the app-data `workspaces/` dir in the desktop shell (a recursive native `stat()` via the
   `disk_usage` command, `sq-cno90`) and falls back to the **snapshot-bytes estimate** on the web
   target — always labelled which of the two it is (`disk` vs `≈disk`), never a fabricated figure.
+  While the Streaming tool feeds workspace updates to a registered query, a **stream chip** shows
+  how much it has read and can stop it.
+
+The **Streaming tool**'s registered query belongs to the workspace, not to the tab
+(`lib/rsp-session.ts`, held by `lib/stream-store.ts`): it keeps consuming after its tab is closed,
+until it is stopped, another workspace is opened, or the page is closed. Every workspace update is
+one tick. Large updates are pushed in slices that let the browser work in between, and updates
+that arrive meanwhile wait their turn in order.
 
 ## The direct native engine link (desktop)
 

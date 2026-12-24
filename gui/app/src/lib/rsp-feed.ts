@@ -112,33 +112,57 @@ function tripleKey(t: FeedTriple): string {
 }
 
 /**
- * Diff the current whole-dataset N-Quads snapshot against the previous snapshot's key set:
- * the triples ADDED since (folded to the default graph, deduplicated — a quad present in two
- * named graphs is ONE streamed triple), plus the new key set for the next round.
+ * The diff of one whole-dataset N-Quads snapshot against the previous snapshot's key set: the
+ * triples ADDED since (folded to the default graph, deduplicated — a quad present in two named
+ * graphs is ONE streamed triple), plus the new key set for the next round.
+ *
+ * Resumable, because comparing a very large snapshot in one go would freeze the tab: call
+ * {@link step} until it returns `true`, yielding to the browser between calls.
  *
  * Deletions are deliberately NOT reported: an RSP stream is append-only (an element, once
  * arrived, is part of history) — removing a triple from the store cannot retract its past
  * arrival. Re-adding a previously-seen-and-removed triple DOES stream again (`prevKeys` is
  * always the previous snapshot's keys, not an all-time seen set).
  */
-export function diffAddedTriples(prevKeys: ReadonlySet<string>, nquads: string): FeedDiff {
-  const keys = new Set<string>();
-  const added: FeedTriple[] = [];
-  let malformed = 0;
-  for (const rawLine of nquads.split("\n")) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    const triple = parseNQuadsLine(line);
-    if (triple === null) {
-      malformed++;
-      continue;
+export class SnapshotDiff implements FeedDiff {
+  readonly added: FeedTriple[] = [];
+  readonly keys = new Set<string>();
+  malformed = 0;
+  private at = 0;
+
+  constructor(
+    private readonly prevKeys: ReadonlySet<string>,
+    private readonly nquads: string,
+  ) {}
+
+  /** Compare up to `maxLines` more lines; `true` once the whole snapshot has been read. */
+  step(maxLines: number): boolean {
+    const { nquads, prevKeys } = this;
+    for (let n = 0; n < maxLines && this.at < nquads.length; n++) {
+      const newline = nquads.indexOf("\n", this.at);
+      const end = newline === -1 ? nquads.length : newline;
+      const line = nquads.slice(this.at, end).trim();
+      this.at = end + 1;
+      if (line === "" || line.startsWith("#")) continue;
+      const triple = parseNQuadsLine(line);
+      if (triple === null) {
+        this.malformed++;
+        continue;
+      }
+      const key = tripleKey(triple);
+      if (this.keys.has(key)) continue;
+      this.keys.add(key);
+      if (!prevKeys.has(key)) this.added.push(triple);
     }
-    const key = tripleKey(triple);
-    if (keys.has(key)) continue;
-    keys.add(key);
-    if (!prevKeys.has(key)) added.push(triple);
+    return this.at >= nquads.length;
   }
-  return { added, keys, malformed };
+}
+
+/** {@link SnapshotDiff} in one synchronous pass. */
+export function diffAddedTriples(prevKeys: ReadonlySet<string>, nquads: string): FeedDiff {
+  const diff = new SnapshotDiff(prevKeys, nquads);
+  diff.step(Infinity);
+  return diff;
 }
 
 /** The full key set of a snapshot — the baseline captured when the workspace feed is enabled. */

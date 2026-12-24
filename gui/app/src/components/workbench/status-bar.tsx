@@ -28,6 +28,7 @@
 
 import * as React from "react";
 
+import { StreamIndicator } from "@/components/workbench/stream-feed";
 import { useEngine, type IngestState } from "@/lib/engine-context";
 import { useWorkspace } from "@/lib/workspace-context";
 import { formatBytes } from "@/lib/utils";
@@ -135,6 +136,8 @@ export function StatusBar() {
 
       {/* push the #820 stats to the right edge. */}
       <span className="ml-auto" />
+
+      <StreamIndicator />
 
       <span className="tabular" title="Quads in the live store (default + every named graph)">
         {storeSize.toLocaleString()} quads
