@@ -106,7 +106,14 @@ fn a_reverse_map_and_reverse_terms_mix_in_any_order() {
     }
     // Two maps still collide.
     let alias = r#""back":{"urn:q":{"@id":"urn:c"}}"#;
-    for members in [[term, map, alias], [map, term, alias], [map, alias, term]] {
+    let empty = r#""back":{}"#;
+    for members in [
+        [term, map, alias],
+        [map, term, alias],
+        [map, alias, term],
+        [empty, map, term],
+        [term, empty, map],
+    ] {
         let doc = Json::parse(&format!("{{{context},{}}}", members.join(","))).unwrap();
         let error = to_rdf(&doc, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
         assert_eq!(

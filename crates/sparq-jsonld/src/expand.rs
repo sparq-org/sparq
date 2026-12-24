@@ -436,15 +436,14 @@ fn expand_object(
                 return Err(JsonLdError::new(E::InvalidReversePropertyMap));
             }
             // step 13.4.2: colliding keywords (except the mergeable @included / @type). A
-            // @reverse map that only reverse terms have filled so far is no collision, or the
-            // order of the members would decide.
-            let first_reverse = expanded_property == "@reverse"
-                && !std::mem::replace(&mut node_fields.explicit_reverse, true);
-            if expanded_property != "@included"
-                && expanded_property != "@type"
-                && !first_reverse
-                && obj_get(result, &expanded_property).is_some()
-            {
+            // @reverse map collides with another one only, not with entries of reverse terms, or
+            // the order of the members would decide.
+            let collides = match &*expanded_property {
+                "@included" | "@type" => false,
+                "@reverse" => std::mem::replace(&mut node_fields.explicit_reverse, true),
+                keyword => obj_get(result, keyword).is_some(),
+            };
+            if collides {
                 return Err(JsonLdError::new(E::CollidingKeywords));
             }
             let value_ctx = if expanded_property == "@set" {
