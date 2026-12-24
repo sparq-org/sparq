@@ -606,11 +606,30 @@ fn registry_proofs_verify_and_bind_everything() {
 }
 
 #[test]
+fn registry_requests_hold_sixteen_issuers() {
+    use crate::service::StoredRequest;
+    let docs: Vec<_> = (1..=16).map(|i| (i, age(i, &["2009-05-23"]))).collect();
+    let (issuers, _) = wallet(columns::SCHEMA, &docs);
+    let stored = StoredRequest::create_pq(pq_request(issuers.clone(), QUERY), [3; 32]).unwrap();
+    assert!(stored.bytes().len() > 1 << 16);
+    let local = StoredRequest::read_pq(stored.bytes(), issuers.clone()).unwrap();
+    assert_eq!(local.request(), stored.request());
+    let list = TrustList::pin("https://registry.example/issuers".into(), &issuers).unwrap();
+    assert_eq!(list.resolve().unwrap(), issuers);
+}
+
+#[test]
 fn registry_presentation_service() {
     use crate::service::StoredRequest;
     let (issuers, wallet) = wallet(columns::SCHEMA, &[(1, age(1, &["2009-05-23"]))]);
     let stored = StoredRequest::create_pq(pq_request(issuers.clone(), QUERY), [3; 32]).unwrap();
     StoredRequest::check_profile(stored.bytes()).unwrap();
+    // The registry terms are plain JSON-LD members of the issuer entry.
+    let doc: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
+    let entry = &doc["trustedIssuers"][0];
+    assert_eq!(entry["registrySize"], 4);
+    assert!(entry["registryEpoch"].is_u64());
+    assert!(entry["registryRoot"].is_string() && entry["registrySignature"].is_string());
     let local = StoredRequest::read_pq(stored.bytes(), issuers.clone()).unwrap();
     assert_eq!(local.request(), stored.request());
     let mut tampered = stored.bytes().to_vec();

@@ -21,7 +21,15 @@ const VC: &str = "https://www.w3.org/2018/credentials#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 pub(crate) const MAX_PRESENTATION: usize = 1 << 20;
-const MAX_REQUEST: usize = 65536;
+/// Request bytes and quads. A registry entry carries an ML-DSA key, a root
+/// signature and four more quads, so sixteen of them need the larger bounds.
+const fn request_bounds(pq: bool) -> (usize, usize) {
+    if pq {
+        (1 << 17, 320)
+    } else {
+        (1 << 16, 256)
+    }
+}
 
 pub(crate) fn mb(b: &[u8]) -> String {
     format!("u{}", URL_SAFE_NO_PAD.encode(b))
@@ -187,7 +195,10 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
                     "registrySignature",
                     typed(&mb(&root.signature), SEC, "multibase"),
                 );
-                entry["registry"] = json!({"root":digest,"epoch":root.epoch,"size":root.size,"signature":mb(&root.signature)});
+                entry["registryRoot"] = digest.into();
+                entry["registryEpoch"] = root.epoch.into();
+                entry["registrySize"] = root.size.into();
+                entry["registrySignature"] = mb(&root.signature).into();
             }
             trusted.push(entry);
         }
@@ -247,15 +258,16 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     }
     let bytes = crate::compact_json(&doc).into_bytes();
 
-    if bytes.len() > MAX_REQUEST {
+    let (max_bytes, max_quads) = request_bounds(r.is_pq());
+    if bytes.len() > max_bytes {
         return Err(Error::Capacity);
     }
     let canonical = canonicalize_nquads_bounded(
         &rdf,
         &CanonicalizationLimits {
-            max_input_bytes: 4 * MAX_REQUEST,
-            max_output_bytes: 4 * MAX_REQUEST,
-            max_quads: 256,
+            max_input_bytes: 4 * max_bytes,
+            max_output_bytes: 4 * max_bytes,
+            max_quads,
             max_hndq_calls: 4000,
             max_permutation_steps: 20000,
         },
@@ -470,13 +482,16 @@ impl StoredRequest {
     }
 
     fn profile_document(bytes: &[u8]) -> Result<Value> {
-        if bytes.len() > MAX_REQUEST {
+        if bytes.len() > request_bounds(true).0 {
             return Err(Error::Capacity);
         }
         let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
         let Some([method]) = doc["proofMethod"].as_array().map(Vec::as_slice) else {
             return Err(Error::Encoding);
         };
+        if bytes.len() > request_bounds(method["method"] == crate::pq::METHOD).0 {
+            return Err(Error::Capacity);
+        }
         if doc["type"] != "QueryRequest"
             || !matches!(
                 method["method"].as_str(),
@@ -1016,8 +1031,8 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
     let mut long = valid;
     long["query"] = "".into();
     let size = long.to_string().len();
-    long["query"] = "x".repeat(MAX_REQUEST - size).into();
+    long["query"] = "x".repeat(request_bounds(false).0 - size).into();
     assert_eq!(screen(long.to_string().as_bytes()), Ok(()));
-    long["query"] = "x".repeat(MAX_REQUEST + 1 - size).into();
+    long["query"] = "x".repeat(request_bounds(false).0 + 1 - size).into();
     assert_eq!(screen(long.to_string().as_bytes()), Err(Error::Refused));
 }

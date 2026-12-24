@@ -195,6 +195,8 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
                     root.method == k.method
                         && root.schema == k.schema
                         && root.size > 0
+                        // Exact as a JSON number in the request.
+                        && root.epoch < 1 << 53
                         && key.valid()
                         && key.verify_root(root)
                 }
