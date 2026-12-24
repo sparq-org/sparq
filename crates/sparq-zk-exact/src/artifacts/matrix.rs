@@ -67,7 +67,10 @@ fn expand(
         if !nested || (roots[i] && terms.clone().all(|(_, v)| !v.is_lc())) {
             let mut row = cs.get_lc(Variable::symbolic_lc(i));
             if nested {
+                // make_row may reuse this allocation on the final use.
+                // Discard the space for duplicates before caching the row.
                 row.compactify();
+                row.0.shrink_to_fit();
             }
             ready[i] = row;
             continue;

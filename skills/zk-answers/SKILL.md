@@ -417,7 +417,7 @@ using numeric bounds for [terminal products](references/exact-order.md#terminal-
 Use `Setup::generate_for(&request)?` for general queries and set the maximum credential count, check flags and `max_results` before setup. The public template query travels in the artifact. Use public example constants.
 The holder recompiles this query and compares the actual request's algebra, page selection, variable wiring and bounds with the validated template. A new challenge, policy values or different scalar constants can reuse a key if the shape matches. Never select a plan from wallet contents.
 Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
-`ReleaseSlot::receive_with_cache` permits reuse in one trust context after fetching the complete artifact. Use `receive` for isolated requests.
+`ReleaseSlot::receive_with_cache` fetches the full artifact. A new key can reuse a local matrix across verifier pins when the public synthesis inputs match. A tight deadline can reveal prior use. Budget for cold validation and keep a separate cache per trust context. `receive` disables approval retention. Only the default shape uses the process-wide base matrix. Either path initializes it on first use.
 `evict(pin)` removes all matching entries and leaves existing handles valid.
 After admission, matching the last query text, result limit, full template inputs and digest reuses only the matrix comparison. This includes a fresh challenge on a query different from the artifact.
 On a miss, budget for rehashing the approved matrices if the synthesis inputs match the artifact or compiling the incoming program afresh otherwise. The digest check precedes wallet selection.
@@ -468,8 +468,11 @@ early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
 bytes. The holder applies the local matrix checks or reuses the validated comparison as described above.
 Budget for temporary memory beyond the serialized cap. For dynamic templates,
-holder approval and owner registration synthesize the full symbolic circuit
-under the plan limits even for a small key. They check dimensions before
+owner registration and the first holder approval synthesize the full symbolic circuit
+under the plan limits even for a small key. A rotated key can reuse a resident
+local matrix in the same holder cache when all public synthesis inputs match,
+including the query source and parameters. Every new artifact undergoes full
+validation. When building a new matrix, both paths check dimensions before
 expanding symbolic rows. Only synthetic tests enable instance outlining.
 Production synthesis rejects it with `Error::Plan`.
 The fixed age template builds its matrix once per process on first use,

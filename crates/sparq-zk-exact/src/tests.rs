@@ -108,12 +108,20 @@ fn exact_bit() {
     r.statement.answer = false;
     assert!(!satisfied(r));
 }
+
+fn assert_expected_prover() {
+    if let Some(expected) = std::env::var_os("SPARQ_EXPECT_EXACT_PROVER") {
+        assert_eq!(expected, crate::PROVER, "unexpected native prover");
+    }
+}
+
 #[test]
 fn e2e() {
     use crate::witness::encode;
     use ark_bn254::{Bn254, Fq2, G2Affine};
     use ark_groth16::{Groth16, Proof};
     use ark_serialize::CanonicalDeserialize;
+    assert_expected_prover();
     let setup = Setup::generate().unwrap();
     let verifier = setup.verifier().unwrap();
     let bytes = setup.encode();

@@ -382,6 +382,7 @@ fn table_and_multiplicity() {
 
 #[test]
 fn admission_and_shape() {
+    assert_expected_prover();
     for (q, ok) in [
         ("ASK { ?s ?p ?o }", true),
         ("SELECT ?s ?p { ?s ?p ?o }", true),
@@ -683,20 +684,27 @@ fn check_result_encoding(query: &str, edits: &[(&str, &str)]) {
 
 #[test]
 fn exchange_and_layout() {
+    check_exchanges(&[
+        (B, [1, 0]),
+        (D, [7, 7]),
+        (ORDER, [7, 7]),
+        (GRAPH, [7, 7]),
+        (EMPTY_GRAPH, [7, 0]),
+        (MATH, [7, 7]),
+        (TEXT, [7, 7]),
+        (TIME, [7, 7]),
+        (PATH, [7, 7]),
+    ]);
+}
+
+#[test]
+fn duplicate_select_exchange_matches_engine() {
+    check_exchanges(&[(C, [7, 7])]);
+}
+
+fn check_exchanges(cases: &[(&str, [u8; 2])]) {
     use service::StoredRequest;
-    let cases = [
-        (B, vec![1, 0]),
-        (C, vec![7, 7]),
-        (D, vec![7, 7]),
-        (ORDER, vec![7, 7]),
-        (GRAPH, vec![7, 7]),
-        (EMPTY_GRAPH, vec![7, 0]),
-        (MATH, vec![7, 7]),
-        (TEXT, vec![7, 7]),
-        (TIME, vec![7, 7]),
-        (PATH, vec![7, 7]),
-    ];
-    for (q, masks) in cases {
+    for &(q, masks) in cases {
         let mut r = breadth_request(q);
         let setup = Setup::generate_for(&r).unwrap();
         let owner = setup.verifier().unwrap();
@@ -848,6 +856,20 @@ fn exchange_and_layout() {
                 }
                 let accepted = stored.verify(&owner, &wire, &r.domain, &store).unwrap();
                 assert_eq!(accepted.select, e.select);
+                if q == C {
+                    let graph =
+                        sparq_core::Graph::load_str(&credential.document, "ntriples").unwrap();
+                    let plain = sparq_engine::query(&graph, &r.query).unwrap();
+                    let selected = accepted.select.as_ref().unwrap();
+                    assert_eq!(selected.variables, ["v"]);
+                    assert_eq!(bag(&selected.rows), bag(&plain.rows));
+                    let expected = ["1250.00", "1250.00", "1310.50"].map(|v| {
+                        vec![Some(
+                            oxrdf::Literal::new_typed_literal(v, oxrdf::vocab::xsd::DECIMAL).into(),
+                        )]
+                    });
+                    assert_eq!(bag(&selected.rows), bag(&expected));
+                }
                 assert_eq!(accepted.graph, e.graph);
                 assert_eq!(accepted.answer, e.answer);
             } else {
