@@ -179,6 +179,12 @@ diagnostic, including when loading a scoped context. The dataset is discarded.
 Errors returned by a context loader keep the usual context error mapping
 regardless of their diagnostic text.
 
+To load a store without an intermediate `Vec<RdfQuad>`, implement `to_rdf::RdfSink`
+and call `to_rdf_sink(&input, &options, &loader, limits, &mut sink)`. The sink makes
+its own term for each IRI, blank node and literal, keeps the document's blank-node
+labels apart from fresh ones, and receives the quads in document order. It must
+tolerate a repeated quad, and must discard what it holds if the call fails.
+
 For compacted flattening, call
 `flatten::flatten_with_context(&input, Some(&context), &options, &loader)`.
 It retains the graph envelope while honoring property-level `compact_arrays`.

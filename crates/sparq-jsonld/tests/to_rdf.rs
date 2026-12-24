@@ -1,5 +1,5 @@
 use sparq_jsonld::from_rdf::RdfTerm;
-use sparq_jsonld::to_rdf::to_rdf;
+use sparq_jsonld::to_rdf::{to_rdf, to_rdf_sink, RdfSink, ToRdfLimits};
 use sparq_jsonld::{Json, JsonLdOptions, NoopLoader, RdfDirection};
 
 fn convert(text: &str) -> Vec<sparq_jsonld::from_rdf::RdfQuad> {
@@ -780,4 +780,86 @@ mod limits {
         opts.expand_context = None;
         assert_eq!(call(&opts).unwrap().len(), 1);
     }
+}
+
+/// Collects the calls [`to_rdf_sink`] makes, with labelled and fresh blank nodes told apart.
+#[derive(Default)]
+struct Recorder {
+    fresh: usize,
+    quads: Vec<String>,
+}
+
+impl RdfSink for Recorder {
+    type Term = String;
+    fn iri(&mut self, iri: &str) -> String {
+        format!("<{iri}>")
+    }
+    fn labelled_blank(&mut self, label: &str) -> String {
+        format!("_:{label}")
+    }
+    fn fresh_blank(&mut self) -> String {
+        self.fresh += 1;
+        format!("fresh{}", self.fresh)
+    }
+    fn typed_literal(&mut self, lexical: String, datatype: &str) -> String {
+        format!("'{lexical}'^^{}", datatype.rsplit('#').next().unwrap())
+    }
+    fn language_literal(&mut self, text: String, lang: String, dir: Option<&str>) -> String {
+        format!("'{text}'@{lang}--{}", dir.unwrap_or("none"))
+    }
+    fn quad(&mut self, s: &String, p: &String, o: String, g: Option<&String>) {
+        let g = g.map_or("default", String::as_str);
+        self.quads.push(format!("{s} {p} {o} {g}"));
+    }
+}
+
+fn record(doc: &str) -> Vec<String> {
+    let mut sink = Recorder::default();
+    to_rdf_sink(
+        &Json::parse(doc).unwrap(),
+        &JsonLdOptions::default(),
+        &NoopLoader,
+        ToRdfLimits::default(),
+        &mut sink,
+    )
+    .unwrap();
+    sink.quads
+}
+
+#[test]
+fn a_sink_sees_document_labels_directions_and_graphs() {
+    assert_eq!(
+        record(
+            r#"{"@id":"urn:g","@graph":{"@id":"_:b0","urn:p":[
+                 {"urn:q":1},
+                 {"@value":"x","@language":"HE","@direction":"rtl"},
+                 {"@value":"x","@language":"he"}]}}"#
+        ),
+        [
+            "fresh1 <urn:q> '1'^^integer <urn:g>",
+            "_:b0 <urn:p> fresh1 <urn:g>",
+            "_:b0 <urn:p> 'x'@he--rtl <urn:g>",
+            "_:b0 <urn:p> 'x'@he--none <urn:g>",
+        ]
+    );
+}
+
+#[test]
+fn repeated_values_and_wide_nodes_make_the_same_dataset() {
+    // More properties than are looked up by scanning, each also reached through @nest.
+    let fields = |v: &str| {
+        (0..60)
+            .map(|i| format!(r#""urn:p{i}":["{v}",{{"@id":"urn:o"}},"same"]"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let doc = format!(
+        r#"{{"@id":"urn:s",{},"@nest":{{{}}}}}"#,
+        fields("a"),
+        fields("b")
+    );
+    let quads = convert(&doc);
+    assert_eq!(quads.len(), 60 * 4);
+    let long = format!(r#"{{"urn:p":[{}]}}"#, vec!["1"; 50].join(","));
+    assert_eq!(convert(&long).len(), 1);
 }
