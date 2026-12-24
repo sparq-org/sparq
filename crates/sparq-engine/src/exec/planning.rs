@@ -428,15 +428,16 @@ pub(super) fn eval_bgp_dp(
     output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
     let plain_select = match output {
-        BgpOutput::PlainSelect(vars) => Some(vars),
+        BgpOutput::PlainSelect(vars) => {
+            // Only this root has all required ranges and restores the header
+            // itself. Reuse their counts without building input columns.
+            if budget::active() && prepared.iter().any(|p| p.est == 0) {
+                return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
+            }
+            Some(vars)
+        }
         BgpOutput::General(_) => None,
     };
-    // Plain SELECT has no optional or seeded inputs. A zero range count
-    // from the store rules out every solution before tree enumeration.
-    // The caller projects the result. Leave it no input columns to search.
-    if plain_select.is_some() && budget::active() && prepared.iter().any(|p| p.est == 0) {
-        return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
-    }
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
     let result = if let DpAccess::Indexed(cost) = access {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
