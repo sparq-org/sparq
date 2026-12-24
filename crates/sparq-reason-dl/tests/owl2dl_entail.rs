@@ -720,7 +720,7 @@ fn the_steps_of_the_reasoner_are_charged() {
     };
     let all = each(10, &|i| format!(":x{i} a :D . "));
     for (conclusion, few, many, want) in [
-        (&all[..], 2_500, 100_000, Entailment::Entailed),
+        (&all[..], 4_000, 100_000, Entailment::Entailed),
         (":x0 a :E .", 1_000, 100_000, Entailment::NotEntailed),
     ] {
         assert!(matches!(
@@ -729,6 +729,9 @@ fn the_steps_of_the_reasoner_are_charged() {
         ));
         assert_eq!(ask(conclusion, many), want);
     }
+    // Two refutations fit where a model of the premise does not.
+    let two = ":x0 a :D . :x1 a :D .";
+    assert_eq!(ask(two, 2_000), Entailment::Entailed);
 }
 
 /// Two properties below the same operand of a disjointness axiom are not disjoint by it.
