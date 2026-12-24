@@ -445,16 +445,14 @@ async fn n3_patch_agrees_with_the_solid_server() {
     for case in n3_corpus::CASES {
         for graph in ["graph=https://pod.example/alice/data", "default"] {
             if graph == "default" && case.body().contains("<>") {
-                continue; // no base IRI
+                continue; // It needs the graph's IRI as its base.
             }
             let url = format!("{}/sparql/graph?{graph}", spawn_n3().await);
-            let absolute = |doc: String| {
-                doc.replace("<#>", &format!("<{}#>", n3_corpus::TARGET))
-            };
+            let absolute = format!("<{}#>", n3_corpus::TARGET);
             let put = client()
                 .put(&url)
                 .header("content-type", "text/turtle")
-                .body(absolute(case.stored()))
+                .body(case.stored())
                 .send()
                 .await
                 .unwrap();
@@ -462,7 +460,10 @@ async fn n3_patch_agrees_with_the_solid_server() {
             let patch = client()
                 .patch(&url)
                 .header("content-type", "text/n3")
-                .body(absolute(case.body()))
+                .body(match graph {
+                    "default" => case.body().replace("<#>", &absolute),
+                    _ => case.body(),
+                })
                 .send()
                 .await
                 .unwrap()
@@ -486,7 +487,11 @@ async fn n3_patch_agrees_with_the_solid_server() {
 #[cfg(feature = "n3-patch")]
 #[tokio::test]
 async fn n3_patch_with_an_endless_where_is_422() {
-    let url = format!("{}/sparql/graph?graph={}", spawn_n3().await, n3_corpus::TARGET);
+    let url = format!(
+        "{}/sparql/graph?graph={}",
+        spawn_n3().await,
+        n3_corpus::TARGET
+    );
     let (stored, patch) = n3_corpus::too_much_work();
     let put = client()
         .put(&url)
@@ -495,7 +500,7 @@ async fn n3_patch_with_an_endless_where_is_422() {
         .send()
         .await
         .unwrap();
-    assert!(put.status().is_success());
+    assert!(put.status().is_success(), "{}", put.text().await.unwrap());
     let resp = client()
         .patch(&url)
         .header("content-type", "text/n3")

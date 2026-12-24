@@ -5,10 +5,11 @@
 use oxrdf::graph::CanonicalizationAlgorithm;
 use oxrdf::Graph;
 
-/// Where each case's graph lives, and so the base of every document here.
+/// Where each case's graph lives, and so the base of its patch.
 pub const TARGET: &str = "https://pod.example/alice/data";
 
 const PREFIXES: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#>. @prefix : <#>.";
+const STORED_PREFIX: &str = "@prefix : <https://pod.example/alice/data#>.";
 
 pub struct Case {
     pub name: &'static str,
@@ -22,7 +23,7 @@ pub struct Case {
 impl Case {
     /// The Turtle to store first.
     pub fn stored(&self) -> String {
-        format!("{PREFIXES} {}", self.before)
+        format!("{STORED_PREFIX} {}", self.before)
     }
 
     /// The `text/n3` body to send.
@@ -33,7 +34,7 @@ impl Case {
     /// Checks what a server answered and the Turtle (or N-Triples) it serves afterwards.
     pub fn check(&self, status: u16, served: &str) {
         assert_eq!(status, self.status, "{}: status", self.name);
-        let expected = format!("{PREFIXES} {}", self.after.unwrap_or(self.before));
+        let expected = format!("{STORED_PREFIX} {}", self.after.unwrap_or(self.before));
         assert_eq!(graph(served), graph(&expected), "{}: graph", self.name);
     }
 }
@@ -62,7 +63,7 @@ pub fn too_much_work() -> (String, String) {
          solid:inserts {{ :a :c 1 }}."
     );
     (
-        format!("{PREFIXES} {literals}"),
+        format!("{STORED_PREFIX} {literals}"),
         format!("{PREFIXES} {patch}"),
     )
 }

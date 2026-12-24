@@ -34,9 +34,8 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
   read and `PUT`/`POST`/`DELETE`/`PATCH` write (indirect `?graph=`/`?default` or direct request-URI).
   A `PATCH` applies an **atomic, graph-scoped in-place modify**: an always-on
   `application/sparql-update` body (executed atomically through the same writer, with its WHERE
-  dataset scoped to the addressed graph), and — behind the OPT-IN `n3-patch` feature + `--n3-patch`
-  flag — a [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch) (`text/n3`), under the
-  protocol's rules (exactly one `solid:where` solution, every delete present, else `409`).
+  dataset scoped to the addressed graph), and — behind the OPT-IN `n3-patch` feature + `--n3-patch` flag —
+  a `text/n3` [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch): one `solid:where` solution and every delete present, else `409`.
 - **Content negotiation** — q-value aware; SELECT/ASK in JSON/XML/CSV/TSV, CONSTRUCT/DESCRIBE and
   GSP read in N-Triples / prefix-Turtle / RDF-XML / **JSON-LD** (`application/ld+json` — the
   `jsonld` feature, **default-on**: both emit and accept — see "Default-on JSON-LD"); TTFB-streamed

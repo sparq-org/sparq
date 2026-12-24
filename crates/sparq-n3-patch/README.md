@@ -3,7 +3,9 @@
 The [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch) (`text/n3`) in one small
 crate: parse and validate a patch document, then resolve it against a graph the caller supplies.
 `sparq-server` (feature `n3-patch`) and `sparq-lws-core` (native and wasm) both use it, so one
-document means the same thing on both servers.
+document means the same thing on both servers. Internal: not on crates.io (`publish = false`).
+
+## 🚀 Quickstart
 
 ```rust
 use std::collections::HashSet;
@@ -29,6 +31,8 @@ assert_eq!(changes.inserts.len(), 1);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## ✨ Features
+
 - **`parse`** refuses, with a `PatchError`, every document the protocol answers with `422`: not N3,
   not exactly one patch resource typed `solid:InsertDeletePatch`, a repeated `solid:inserts` /
   `deletes` / `where`, a nested formula, or a blank node or an unbound variable in the inserts or
@@ -42,6 +46,12 @@ assert_eq!(changes.inserts.len(), 1);
 
 A blank node in `solid:where` stands for any term; the same label in one formula is the same term.
 
-> **Internal crate, not on crates.io** (`publish = false`).
+## 📚 Learn more
 
-Contributing: [`AGENTS.md`](../../AGENTS.md). License: [MIT](../../LICENSE).
+- [`skills/http-server`](../../skills/http-server/SKILL.md) and
+  [`skills/solid-lws-server`](../../skills/solid-lws-server/SKILL.md): the two servers that answer it.
+- [`AGENTS.md`](../../AGENTS.md): contributing.
+
+## License
+
+[MIT](../../LICENSE).

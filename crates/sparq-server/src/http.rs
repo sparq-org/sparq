@@ -13442,7 +13442,9 @@ mod change_stream_commit_hook_tests {
         );
         writer
             .submit(
-                WriteOp::Sparql("INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string()),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("first update commits");
@@ -13461,7 +13463,9 @@ mod change_stream_commit_hook_tests {
         );
         writer
             .submit(
-                WriteOp::Sparql("INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string()),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("the update itself commits; only the record is dropped");
@@ -13478,7 +13482,9 @@ mod change_stream_commit_hook_tests {
         // Recording resumes gapless from the restarted baseline — the recorder never stopped.
         writer
             .submit(
-                WriteOp::Sparql("INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string()),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("post-rebase update commits");

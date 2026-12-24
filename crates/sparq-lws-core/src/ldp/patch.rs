@@ -33,9 +33,9 @@ fn resolve(patch: &N3Patch, graph: &HashSet<&Triple>) -> Result<Changes, ServerE
     patch.resolve(graph, MAX_STEPS).map_err(|e| match e {
         ResolveError::Conflict(conflict) => ServerError::Conflict(conflict.to_string()),
         ResolveError::Invalid(rule) => ServerError::UnprocessablePatch(rule.into()),
-        ResolveError::TooMuchWork => {
-            ServerError::UnprocessablePatch("the solid:where clause takes too much work to solve".into())
-        }
+        ResolveError::TooMuchWork => ServerError::UnprocessablePatch(
+            "the solid:where clause takes too much work to solve".into(),
+        ),
         ResolveError::Graph(never) => match never {},
     })
 }

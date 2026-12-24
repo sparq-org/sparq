@@ -45,8 +45,8 @@ impl GraphPatch {
         target: Option<NamedNode>,
         redact: bool,
     ) -> Result<Self, Response> {
-        let patch = sparq_n3_patch::parse(body, target.as_ref().map(NamedNode::as_str)).map_err(
-            |e| {
+        let patch =
+            sparq_n3_patch::parse(body, target.as_ref().map(NamedNode::as_str)).map_err(|e| {
                 let safe = match &e {
                     PatchError::Invalid(rule) => rule,
                     PatchError::UnboundVariable(_) => {
@@ -61,8 +61,7 @@ impl GraphPatch {
                     &e.to_string(),
                     redact,
                 )
-            },
-        )?;
+            })?;
         Ok(GraphPatch {
             patch,
             target,
@@ -154,10 +153,19 @@ impl Store<'_> {
         if !reads.is_multiple_of(64) {
             return Ok(());
         }
-        if self.budget.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if self
+            .budget
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             return Err("query budget exceeded (cancelled)".into());
         }
-        if self.budget.deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        if self
+            .budget
+            .deadline
+            .is_some_and(|end| std::time::Instant::now() >= end)
+        {
             return Err("query budget exceeded (timeout)".into());
         }
         Ok(())
@@ -176,7 +184,12 @@ impl GraphView for Store<'_> {
             let scan = graph.store().scan(&ids);
             // A borrowed range costs nothing to hold. A copied one is a working set.
             let held = matches!(scan.rows, Cow::Owned(_)).then_some(scan.rows.len());
-            if self.budget.max_rows.zip(held).is_some_and(|(max, held)| held > max) {
+            if self
+                .budget
+                .max_rows
+                .zip(held)
+                .is_some_and(|(max, held)| held > max)
+            {
                 over = Some(Err("query budget exceeded (max-rows)".into()));
                 return None;
             }
