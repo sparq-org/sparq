@@ -145,25 +145,33 @@ pub struct OdrlEnforcement {
     change_policies: Vec<Option<Arc<ValidatedPolicy>>>,
     /// `asset -> collections`. A rule's target test only consults the edges of the
     /// request's own target, so a request carries exactly that asset's edges.
-    asset_memberships: Memberships,
+    pub(crate) asset_memberships: Memberships,
     /// The same for parties; a request carries the edges of its own agent.
-    party_memberships: Memberships,
+    pub(crate) party_memberships: Memberships,
 }
 
 /// `member -> collections`.
 #[derive(Debug, Clone, Default)]
-struct Memberships(HashMap<String, Vec<String>>);
+pub(crate) struct Memberships(HashMap<String, Vec<String>>);
 
 impl Memberships {
     fn of(&self, member: &str) -> &[String] {
         self.0.get(member).map_or(&[], Vec::as_slice)
     }
 
-    fn set(&mut self, member: String, collection: String, holds: bool) {
+    pub(crate) fn add(&mut self, member: String, collection: String) {
         let of = self.0.entry(member).or_default();
-        of.retain(|c| *c != collection);
-        if holds {
+        if !of.contains(&collection) {
             of.push(collection);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, member: &str, collection: &str) {
+        if let Some(of) = self.0.get_mut(member) {
+            of.retain(|c| c != collection);
+            if of.is_empty() {
+                self.0.remove(member);
+            }
         }
     }
 }
@@ -191,14 +199,6 @@ impl OdrlEnforcement {
         self.change_policies.push(named_change_policy(&policy).map(Arc::new));
         self.policies.push(Arc::new(policy));
         Ok(())
-    }
-
-    pub(crate) fn set_asset_membership(&mut self, asset: String, collection: String, holds: bool) {
-        self.asset_memberships.set(asset, collection, holds);
-    }
-
-    pub(crate) fn set_party_membership(&mut self, party: String, collection: String, holds: bool) {
-        self.party_memberships.set(party, collection, holds);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -327,10 +327,10 @@ mod tests {
     fn requests_carry_only_their_targets_memberships() {
         let mut odrl = OdrlEnforcement::default();
         for i in 0..1000 {
-            odrl.set_asset_membership(format!("https://pod.ex/other/{i}"), "urn:c:other".into(), true);
+            odrl.asset_memberships.add(format!("https://pod.ex/other/{i}"), "urn:c:other".into());
         }
         for _ in 0..3 {
-            odrl.set_asset_membership("https://pod.ex/n1".into(), "urn:c:notes".into(), true);
+            odrl.asset_memberships.add("https://pod.ex/n1".into(), "urn:c:notes".into());
         }
         let s = Session { agent: None, client: None, issuer: None, now: None };
         let req = odrl.request("read", "https://pod.ex/n1", &s);
