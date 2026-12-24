@@ -371,6 +371,7 @@ const SHARED_CRATE_FLOORS: &[&str] = &[
     "Solid ACP decision parity",
     "Solid WAC differential oracle",
     "Solid ACP differential oracle",
+    "Solid SPARQL query semantics",
     "SolidLab ODRL Test Suite",
     "text-search differential oracle",
     "RSP expressivity / SRBench correctness",
@@ -395,6 +396,7 @@ const SHARED_CRATE_EXPECTED: &[(&str, usize)] = &[
     // A divergence count, not a rising ratchet: the only acceptable value is 0.
     ("Solid WAC differential oracle", 0),
     ("Solid ACP differential oracle", 0),
+    ("Solid SPARQL query semantics", 15),
     ("SolidLab ODRL Test Suite", 67),
     ("text-search differential oracle", 18750),
     ("RSP expressivity / SRBench correctness", 317),
@@ -551,6 +553,10 @@ fn shared_crate_floors_are_pinned() {
         (
             "Solid ACP differential oracle",
             floors::solid::DIVERGENCE_FLOOR,
+        ),
+        (
+            "Solid SPARQL query semantics",
+            floors::solid::SPARQL_QUERY_FLOOR,
         ),
         ("SolidLab ODRL Test Suite", floors::policy::ODRL_SUITE_FLOOR),
         (
