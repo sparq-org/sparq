@@ -35,7 +35,7 @@ pub(super) fn eval_filter_input(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn unmatched_witness(local: &LocalVocab, filter: &Expression) -> Option<Variable> {
+pub(super) fn unmatched_witness(local: &LocalVocab, filter: &Expression) -> Option<Variable> {
     let witness = as_not_bound_var(filter)?;
     // Captured bindings override columns. Limits and traces must see
     // the entire intermediate, including solutions the filter removes.
@@ -63,6 +63,18 @@ pub(super) fn eval_optional(
     witness: Option<&Variable>,
 ) -> Result<Bindings, String> {
     let l = eval_graph_pattern(graph, local, left)?;
+    eval_optional_from(graph, local, l, right, expr, witness)
+}
+
+/// [`eval_optional`] with the left side already evaluated.
+pub(super) fn eval_optional_from(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    l: Bindings,
+    right: &GraphPattern,
+    expr: Option<&Expression>,
+    witness: Option<&Variable>,
+) -> Result<Bindings, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(w), Some(condition)) = (witness, expr) {
         return eval_conditional_unmatched(graph, local, l, right, condition, w);

@@ -1,4 +1,4 @@
-//! Reduce materialization in filtered UNION arms after ordinary SIP has
+//! Reduce materialization in filtered UNION arms after SIP has
 //! bound a single subject. ASK can stop at a verified match in a short arm.
 //! SELECT and the ASK fallback keep the DP trees and original index ranges.
 
@@ -7,12 +7,12 @@ use crate::dp::JoinTree;
 
 struct Arm<'a> {
     prepared: Vec<Prepared>,
-    tree: JoinTree,
-    expr: &'a Expression,
+    tree: Option<JoinTree>,
+    expr: Expression,
     excluded: &'a Variable,
 }
 
-/// Check both arms before evaluating the prefix. After ordinary SIP,
+/// Check both arms before evaluating the prefix. After seeding,
 /// the first pattern has only its subject free. Its sibling introduces
 /// the variable compared to the key and joins the rest of the path.
 fn eligible_arm(arm: &GraphPattern, key: &Variable) -> bool {
@@ -79,8 +79,32 @@ fn eligible_arm(arm: &GraphPattern, key: &Variable) -> bool {
     mandatory && eqjoin::eligible(patterns, std::slice::from_ref(expr))
 }
 
+fn can_defer_plan(patterns: &[TriplePattern]) -> bool {
+    // After substitution eligible_arm leaves n variables on n patterns.
+    // The anchor binds one. If every later edge touches the prefix, it
+    // must add exactly one new variable, so this is a connected tree.
+    // Assigning each pattern to either child or neither bounds both
+    // the subgraph and split counts, even with a custom DP budget.
+    crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs >= 3usize.pow(patterns.len() as u32))
+        && patterns.iter().enumerate().skip(1).all(|(i, p)| {
+            let (TermPattern::Variable(s), TermPattern::Variable(o)) = (&p.subject, &p.object)
+            else {
+                return false;
+            };
+            patterns[..i].iter().any(|prior| {
+                pattern_var_pos(prior, s).is_some() || pattern_var_pos(prior, o).is_some()
+            })
+        })
+}
+
 impl<'a> Arm<'a> {
-    fn plan(graph: &Graph, arm: &'a GraphPattern, key: Id) -> Result<Option<Self>, String> {
+    fn prepare(
+        graph: &Graph,
+        arm: &'a GraphPattern,
+        seed: (&Variable, Id),
+        sub: &FxHashMap<Variable, oxrdf::NamedNode>,
+        probe: bool,
+    ) -> Result<Option<Self>, String> {
         let GraphPattern::Filter { expr, inner } = arm else {
             return Ok(None);
         };
@@ -90,24 +114,41 @@ impl<'a> Arm<'a> {
         let TermPattern::Variable(excluded) = &patterns[1].object else {
             return Ok(None);
         };
-        if !bgp_uses_binary(patterns) {
+        // The key occurs only in the anchor, so the cycle check drops
+        // it as a degree-one variable even before seeding.
+        let defer = probe && can_defer_plan(patterns);
+        if !defer && !bgp_uses_binary(patterns) {
             return Ok(None);
         }
-        let prepared = prepare_bgp(graph, patterns)?;
-        if prepared[0].id_pat[2] != Some(key) || prepared.iter().any(|p| p.unsatisfiable) {
+        let prepared = prepare_bgp_seeded(graph, patterns, &[seed])?;
+        if prepared.iter().any(|p| p.unsatisfiable) {
             return Ok(None);
         }
-        let Some((tree, ..)) =
-            crate::dp::active().and_then(|cfg| plan_bgp_dp(graph, &prepared, cfg, None))
-        else {
+        let Some(expr) = subst_expr(expr, sub) else {
             return Ok(None);
         };
-        Ok(Some(Self {
+        let mut arm = Self {
             prepared,
-            tree,
+            tree: None,
             expr,
             excluded,
-        }))
+        };
+        if !defer {
+            let Some(tree) = arm.plan(graph) else {
+                return Ok(None);
+            };
+            arm.tree = Some(tree);
+        }
+        Ok(Some(arm))
+    }
+
+    fn plan(&mut self, graph: &Graph) -> Option<JoinTree> {
+        if let Some(tree) = self.tree.take() {
+            return Some(tree);
+        }
+        #[cfg(test)]
+        ARM_PLANS.set(ARM_PLANS.get() + 1);
+        Some(plan_bgp_dp(graph, &self.prepared, crate::dp::active()?, None)?.0)
     }
 
     // Once SIP has substituted the only shared variable with an IRI,
@@ -143,14 +184,20 @@ impl<'a> Arm<'a> {
             ],
             vec![path],
         );
-        apply_filter(graph, local, &mut b, self.expr)?;
+        apply_filter(graph, local, &mut b, &self.expr)?;
         Ok((!b.rows.is_empty()).then_some(b))
     }
 
-    fn run(self, graph: &Graph, local: &LocalVocab, key: Id) -> Result<Bindings, String> {
-        let mut b = self.eval(graph, key, &self.tree, None);
+    fn run(
+        self,
+        graph: &Graph,
+        local: &LocalVocab,
+        key: Id,
+        tree: JoinTree,
+    ) -> Result<Bindings, String> {
+        let mut b = self.eval(graph, key, &tree, None);
         budget::check(0)?;
-        apply_filter(graph, local, &mut b, self.expr)?;
+        apply_filter(graph, local, &mut b, &self.expr)?;
         Ok(b)
     }
 
@@ -206,24 +253,39 @@ impl<'a> Arm<'a> {
     }
 }
 
-pub(super) fn try_union(
+fn try_union(
     graph: &Graph,
     local: &LocalVocab,
     union: &GraphPattern,
-    key: Id,
+    seed: (&Variable, Id),
     ask: bool,
 ) -> Result<Option<Bindings>, String> {
     let GraphPattern::Union { left, right } = union else {
         return Ok(None);
     };
-    let Some(l) = Arm::plan(graph, left, key)? else {
+    // Both filters see this key in their own BGP (eligible_arm).
+    // Only the expressions need rewriting. Seed the scans by ID.
+    if local.substitute_exists_domains {
+        return Ok(None);
+    }
+    let (var, key) = seed;
+    let Some(Term::NamedNode(iri)) = term_of(graph, local, key) else {
         return Ok(None);
     };
-    let Some(r) = Arm::plan(graph, right, key)? else {
+    if graph.id_of(&Term::NamedNode(iri.clone())) != Some(key) {
+        return Ok(None);
+    }
+    let mut sub = FxHashMap::default();
+    sub.insert(var.clone(), iri);
+    let probe = ask && !graph.store().is_compressed();
+    let Some(mut l) = Arm::prepare(graph, left, seed, &sub, probe)? else {
+        return Ok(None);
+    };
+    let Some(mut r) = Arm::prepare(graph, right, seed, &sub, probe)? else {
         return Ok(None);
     };
     eqjoin::record_probe();
-    if ask && !graph.store().is_compressed() {
+    if probe {
         let mut remaining = eqjoin::ASK_PROBE_LIMIT;
         for arm in [&l, &r] {
             if let Some(b) = arm.witness(graph, local, key, &mut remaining)? {
@@ -235,14 +297,18 @@ pub(super) fn try_union(
             }
         }
     }
+    let (Some(lt), Some(rt)) = (l.plan(graph), r.plan(graph)) else {
+        return Ok(None);
+    };
     Ok(Some(union_bindings(
-        l.run(graph, local, key)?,
-        r.run(graph, local, key)?,
+        l.run(graph, local, key, lt)?,
+        r.run(graph, local, key, rt)?,
     )))
 }
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static ARM_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ROOT_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -310,9 +376,14 @@ pub(super) fn try_root(
     if prefix.rows.is_empty() {
         return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
     }
-    let joined = if let Some(b) =
-        try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })?
-    {
+    // The prefix is one row with one variable, certain in both arms.
+    // No grouping or reconstruction of the left partition is needed.
+    let seed = (key, prefix.rows[0][0]);
+    let joined = if let Some(child) = try_union(graph, local, right, seed, ask)? {
+        budget::check_with_width(child.rows.len(), child.vars.len())?;
+        sip::record(child.rows.len(), 1);
+        join_bindings(prefix, child)
+    } else if let Some(b) = try_sip_join(graph, local, &prefix, right, SipJoin::Inner)? {
         b
     } else {
         join_bindings(prefix, eval_graph_pattern(graph, local, right)?)
