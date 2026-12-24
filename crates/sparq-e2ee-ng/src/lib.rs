@@ -79,6 +79,9 @@ pub mod ids;
 pub mod keyschedule;
 pub mod object;
 pub mod repo;
+#[cfg(feature = "crdt")]
+#[cfg_attr(docsrs, doc(cfg(feature = "crdt")))]
+pub mod crdt;
 pub mod sign;
 pub mod suite;
 pub mod wrap;

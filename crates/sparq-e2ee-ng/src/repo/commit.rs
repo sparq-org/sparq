@@ -1,14 +1,13 @@
 //! Sealing commits, and opening them again as far as that needs no history.
 
-use super::fetch::{name_blocks, read_object, Digest, Missing, Opened, Read};
+use super::fetch::{name_blocks, read_object, Digest, Fetched, Missing, Opened, Read};
 use super::Snapshot;
 use crate::cbor::Limits;
 use crate::envelope::{open_block, BlockContext, BlockEnvelope, Commit, ObjectKind};
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
 use crate::ids::{
-    AuthorKeyId, BlockId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId,
-    Secret32,
+    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32,
 };
 use crate::object::{seal_object, ObjectLimits, SealedObject};
 use crate::sign::SecretSigningKey;
@@ -269,26 +268,28 @@ impl CommitHeader {
         let blocks = by_digest([object]);
         let find = |digest: &Digest| blocks.get(digest).copied();
         Self::read(k_read, scope, object.root()?, &find, &mut Opened::default())?
+            .map(|(header, _)| header)
             .map_err(|_| INCOMPLETE)
     }
 
     /// The outer error means that `k_read` does not open the root, the inner one
     /// lists the blocks that are missing.
-    pub(super) fn read(
+    pub(super) fn read<'a>(
         k_read: &Secret32,
         scope: &CommitScope,
-        root: &BlockEnvelope,
-        find: Lookup<'_, '_>,
+        root: &'a BlockEnvelope,
+        find: Lookup<'a, '_>,
         opened: &mut Opened,
-    ) -> Result<core::result::Result<Self, Vec<(BlockId, Digest)>>> {
+    ) -> Result<Fetched<(Self, SealedObject)>> {
         let ctx = scope.context(ObjectKind::Commit);
         open_block(k_read, &ctx, root)?;
-        let commit = match read_object(k_read, &ctx, root, find, RECORD_OBJECT, opened) {
-            Read::Plaintext(plaintext) => check_commit(&plaintext, scope),
-            Read::Unusable(e) => Err(Rejection::Malformed(e)),
-            Read::Incomplete(blocks) => return Ok(Err(blocks)),
+        let (commit, object) = match read_object(k_read, &ctx, root, find, RECORD_OBJECT, opened)
+        {
+            Read::Plaintext(plaintext, object) => (check_commit(&plaintext, scope), object),
+            Read::Unusable(e, object) => (Err(Rejection::Malformed(e)), object),
+            Read::Incomplete(blocks) => return Ok(Err(name_blocks(blocks))),
         };
-        Ok(Ok(CommitHeader { id: root.commit_id(), scope: *scope, commit }))
+        Ok(Ok((CommitHeader { id: root.commit_id(), scope: *scope, commit }, object)))
     }
 
     /// The commit id.
@@ -314,22 +315,28 @@ impl CommitHeader {
     pub fn attach(&self, k_read: &Secret32, operations: &[SealedObject]) -> Result<OpenedCommit> {
         let blocks = by_digest(operations);
         let find = |digest: &Digest| blocks.get(digest).copied();
-        self.read_operations(k_read, &find, &mut Opened::default()).map_err(|_| INCOMPLETE)
+        self.read_operations(k_read, &find, &mut Opened::default())
+            .map(|(opened, _)| opened)
+            .map_err(|_| INCOMPLETE)
     }
 
-    /// Like [`Self::attach`]; an error lists the blocks that are missing.
+    /// Like [`Self::attach`], also returning the objects that were read. An error
+    /// lists the blocks that are missing.
     pub(super) fn read_operations(
         &self,
         k_read: &Secret32,
         find: Lookup<'_, '_>,
         opened: &mut Opened,
-    ) -> core::result::Result<OpenedCommit, Vec<(Digest, Missing)>> {
+    ) -> Fetched<(OpenedCommit, Vec<SealedObject>)> {
         let commit = match &self.commit {
             Ok(commit) => commit,
-            Err(why) => return Ok(OpenedCommit { id: self.id, body: Err(why.clone()) }),
+            Err(why) => {
+                return Ok((OpenedCommit { id: self.id, body: Err(why.clone()) }, Vec::new()))
+            }
         };
         let ctx = self.scope.context(ObjectKind::Operation);
         let mut payloads = Vec::with_capacity(commit.operations.len());
+        let mut objects = Vec::with_capacity(commit.operations.len());
         let mut unreadable = None;
         let mut missing = Vec::new();
         for signed in &commit.operations {
@@ -338,11 +345,15 @@ impl CommitHeader {
                 continue;
             };
             match read_object(k_read, &ctx, root, find, OPERATION_OBJECT, opened) {
-                Read::Plaintext(p) => payloads.push(p),
+                Read::Plaintext(payload, object) => {
+                    payloads.push(payload);
+                    objects.push(object);
+                }
                 Read::Incomplete(blocks) => missing.extend(name_blocks(blocks)),
                 // This settles it, whatever else is missing.
-                Read::Unusable(e) => {
+                Read::Unusable(e, object) => {
                     unreadable = Some(e);
+                    objects.push(object);
                     break;
                 }
             }
@@ -357,7 +368,7 @@ impl CommitHeader {
             payloads,
             transition,
         });
-        Ok(OpenedCommit { id: self.id, body })
+        Ok((OpenedCommit { id: self.id, body }, objects))
     }
 }
 
