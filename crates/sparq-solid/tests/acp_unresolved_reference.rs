@@ -443,3 +443,37 @@ fn references_that_all_resolve_decide_unchanged() {
         "a policy set whose every reference resolves decides as before",
     );
 }
+
+/// A withheld document withholds the resources below its own along the container hierarchy,
+/// which an opaque name does not have: `urn:x/y` is not below `urn:x/`, so its own `.acr`
+/// still grants.
+#[test]
+fn withholding_follows_the_container_hierarchy() {
+    let (above, r) = ("urn:x/", "urn:x/y");
+    let (above_acr, acr) = (format!("{above}.acr"), format!("{r}.acr"));
+    let nq = format!("<{r}#it> <https://ex.dev/ns#k> \"v\" <{r}> .\n")
+        + &doc(
+            &above_acr,
+            &format!(
+                "<{above_acr}> <{ACP}accessControl> <{above_acr}#c>
+                 <{above_acr}> <{ACP}memberAccessControl> <{above_acr}#c>
+                 <{above_acr}#c> <{ACP}apply> <{ABSENT}#p>"
+            ),
+        )
+        + &doc(
+            &acr,
+            &format!(
+                "<{acr}> <{ACP}accessControl> <{acr}#c>
+                 <{acr}#c> <{ACP}apply> <{acr}#p>
+                 <{acr}#p> <{ACP}allow> <{ACL}Read>
+                 <{acr}#p> <{ACP}allOf> <{acr}#alice>
+                 <{acr}#alice> <{ACP}agent> <{ALICE}>"
+            ),
+        );
+    let s = store(&nq);
+    assert!(
+        reads(&s, Some(ALICE), r),
+        "{r} is governed by its own .acr alone"
+    );
+    assert!(!reads(&s, Some(BOB), r));
+}

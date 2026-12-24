@@ -1565,7 +1565,7 @@ mod tests {
             state.subscription_service_url(),
         );
         service.extras.insert(
-            format!("{}channelType", crate::describe::SSD),
+            format!("{}channelType", crate::describe::NOTIFY),
             json!({"@id": WEBSOCKET_CHANNEL_2023_TYPE}),
         );
         Arc::get_mut(&mut state).unwrap().catalog.service(service);

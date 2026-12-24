@@ -20792,6 +20792,11 @@ mod exact_temporal_cache_tests {
     }
 }
 
+// Re-exported here, below every registered unsafe site, so the register's line numbers hold.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use named_index::take_named_lookups;
+
 #[cfg(all(test, feature = "mmap"))]
 mod layout_tests;
 

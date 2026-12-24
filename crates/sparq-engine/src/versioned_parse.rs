@@ -6,9 +6,9 @@
 //! helpers here use only that stable upstream API, so the published crate and
 //! this repository's vendored parser run the same code. The caller's configured
 //! [`SparqlParser`] parses the unchanged source first and remains the only
-//! syntax authority. Only an accepted request's leading prologue is then
-//! scanned, and each `VERSION` label is decoded exactly as the parser decodes
-//! a short string literal.
+//! syntax authority. For accepted requests that may contain declarations,
+//! the scanner reads the prologue and decodes each `VERSION` label exactly
+//! as the parser decodes a short string literal.
 //!
 //! # Mirrored grammar
 //!
@@ -26,9 +26,9 @@
 //! exactly as in the parser. The parser has only one prologue, before the query
 //! form or the first update operation. Because no query or update form begins
 //! with `BASE`, `PREFIX` or `VERSION`, the prologue of an accepted request ends
-//! at the first position where none of those keywords starts. The query body is
-//! never inspected, so a `VERSION` token in a comment, IRI, prefixed name or
-//! literal is never mistaken for a declaration.
+//! at the first position where none of those keywords starts. A `VERSION`
+//! token in a comment, IRI, prefixed name or literal can trigger a scan,
+//! but cannot be mistaken for a declaration.
 //!
 //! # Unicode escape preprocessing
 //!
@@ -189,9 +189,20 @@ impl std::error::Error for VersionedParseError {
 /// dependency graph may enable, so it is asked rather than inferred.
 const PREPROCESSING_PROBE: &str = "\\u0041SK{}";
 
+#[cfg(test)]
+thread_local! {
+    static SCANNED_PROLOGUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Labels of an accepted request, read from the text its grammar actually saw.
 fn declared_versions(source: &str) -> Result<Vec<String>, VersionedParseError> {
     let text = grammar_input(source)?;
+    // Preprocessing can synthesize the initial letter of VERSION. Only
+    // rule out declarations on the bytes the grammar actually saw.
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'V') && !bytes.contains(&b'v') {
+        return Ok(Vec::new());
+    }
     prologue_versions(&text).map_err(VersionedParseError::prologue)
 }
 
@@ -208,8 +219,11 @@ fn grammar_input(source: &str) -> Result<Cow<'_, str>, VersionedParseError> {
 }
 
 fn contains_unicode_escape(source: &str) -> bool {
-    source
-        .as_bytes()
+    // Skip the escape-free span with a single byte search.
+    let Some(first) = source.find('\\') else {
+        return false;
+    };
+    source.as_bytes()[first..]
         .windows(2)
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'u' | b'U'))
 }
@@ -280,6 +294,8 @@ fn preprocess_unicode_escapes(input: &str) -> Option<String> {
 
 /// Every `VERSION` label of an accepted request's leading prologue.
 fn prologue_versions(text: &str) -> Result<Vec<String>, &'static str> {
+    #[cfg(test)]
+    SCANNED_PROLOGUE.set(true);
     let mut cursor = Cursor { text, position: 0 };
     let mut versions = Vec::new();
     cursor.skip_ignored();
@@ -460,7 +476,7 @@ fn is_pn_chars(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{preprocess_unicode_escapes, prologue_versions};
+    use super::{contains_unicode_escape, preprocess_unicode_escapes, prologue_versions};
 
     type Scan = Result<Vec<String>, &'static str>;
 
@@ -472,6 +488,47 @@ mod tests {
 
     fn labels(expected: &[&str]) -> Scan {
         Ok(expected.iter().map(|label| (*label).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_unicode_escape_is_found_before_or_after_another_backslash() {
+        for (text, found) in [
+            ("ASK {}", false),
+            (r"ASK { ?s ?p 'a\tb' }", false),
+            (r"\u0056ERSION '1.2' ASK { ?s ?p 'a\tb' }", true),
+            (r"ASK { ?s ?p 'a\tb\U00000056' }", true),
+        ] {
+            assert_eq!(contains_unicode_escape(text), found, "{text}");
+        }
+    }
+
+    #[test]
+    fn accepted_requests_skip_only_unnecessary_version_scans() {
+        for (text, scan) in [
+            ("PREFIX : <urn:x:> ASK { :s :p :o }", false),
+            (
+                "BASE <http://example.org/> INSERT DATA { <a> <b> <c> }",
+                false,
+            ),
+            ("# résumé\n ASK {}", false),
+            ("version '1.1' ASK {}", true),
+            ("VERSION '1.2' ASK {}", true),
+            ("ASK { ?v ?p ?o }", true),
+            ("# VERSION 'bogus'\nASK {}", true),
+            ("PREFIX : <urn:x:>VeRsIoN'1.2'ASK{}", true),
+            ("version '1.1' VERSION '1.2' INSERT DATA {}", true),
+            (
+                "# \\t comment\\u000A\\u0056ERSION '1.2'\nASK {}",
+                super::linked_parser_preprocesses_escapes(),
+            ),
+        ] {
+            let input = super::grammar_input(text).unwrap();
+            let expected = prologue_versions(&input).unwrap();
+            super::SCANNED_PROLOGUE.set(false);
+            let labels = super::declared_versions(text).unwrap();
+            assert_eq!(labels, expected, "{text}");
+            assert_eq!(super::SCANNED_PROLOGUE.get(), scan, "{text}");
+        }
     }
 
     #[test]
