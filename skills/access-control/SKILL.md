@@ -93,7 +93,7 @@ store.materialize_wac()?;                 // run the N3 rules → install <urn:s
 let q = "SELECT ?title WHERE { ?s <https://ex.dev/ns#title> ?title }";
 
 // WebID / client / issuer are all CALLER-ASSERTED — sparq-solid does NOT authenticate them.
-// `now` is the request clock (xsd:dateTime), used only by time-windowed conditional grants.
+// `now` is the request clock (xsd:dateTime), used by time-windowed grants and attached ODRL policies.
 let alice =
     Session { agent: Some("https://alice.ex/card#me"), client: None, issuer: None, now: None };
 let authorized = store.query_as(&alice, Mode::Read, q)?;            // alice's authorized graphs
@@ -527,18 +527,24 @@ materialization succeeds. Trust admission methods return view-write failures thr
 their existing `Result` and disable the view in the same way. Policy refusals remain
 successful results carrying `BridgeOutcome.refused`; they are distinct from I/O errors.
 
-- `store.materialize_odrl_permission(&Policy, &Request) -> Result<BridgeOutcome, String>` — **opt-in**
+- With `odrl-bridge`, call `store.attach_odrl_policy(policy)?` with a trusted `ValidatedPolicy`
+  to evaluate permissions and prohibitions for each session and clock. Record trusted
+  collection changes with `store.add_odrl_asset_membership(asset, collection)` and
+  `store.remove_odrl_asset_membership(asset, collection)`. Changes apply on the next request.
+  `store.detach_odrl_policies()` clears all attached policies and their membership evidence.
+  See [usage-control-policy](../usage-control-policy/SKILL.md) for eligibility and mode mapping.
+- `store.materialize_odrl_permission(&ValidatedPolicy, &Request) -> Result<BridgeOutcome, String>` — **opt-in**
   (`odrl-bridge` feature, OFF by default; sq-h3uk): run the `sparq-policy` ODRL
-  evaluator and, on a *definite Permit*, materialize the equivalent `principal auth:<mode>
+  evaluator and, on a *lasting Permit*, materialize the equivalent `principal auth:<mode>
   graph` grant into the auth view, then reindex — so this same enforcement path applies it.
   Fail-closed (Deny / unmapped action / partyless / targetless → no grant). See the
   [`usage-control-policy`](../usage-control-policy/SKILL.md) skill for the action→mode mapping.
-- `store.materialize_odrl_prohibition(&Policy, &Request)` / `materialize_odrl_policy(...)` —
+- `store.materialize_odrl_prohibition(&ValidatedPolicy, &Request)` / `materialize_odrl_policy(...)` —
   same opt-in feature (sq-w693): a matched ODRL **Prohibition** materializes the dual
   `principal auth:deny<Mode> graph` triple, honoured by this enforcement under **deny-overrides**
   (`∪ allow ∖ ∪ deny` — a deny beats any allow for the same principal+target+mode). `…_policy`
   does both sides at once. Same fail-closed rules; no new enforcement engine.
-- `store.materialize_odrl_policy_for_each(&Policy, &[Request])` — `materialize_odrl_policy` for a
+- `store.materialize_odrl_policy_for_each(&ValidatedPolicy, &[Request])` — `materialize_odrl_policy` for a
   batch of requests with one auth-view write and one index rebuild for the whole batch (outcomes
   parallel to the requests). `store.auth_generation()` counts index rebuilds.
 - **Loud refusal of an unimplementable `odrl:conflict` strategy** (sq-ihqbl): the bridge
@@ -550,12 +556,9 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   **deliberate divergence** from the ODRL 2.2 IM default of `invalid`, not a spec default the bridge is
   following (the ODRL Formal Semantics CG report supplies no conflict default either — its
   conflict-resolution machinery is explicitly pending). See the `usage-control-policy` skill.
-- `store.materialize_odrl_permission_conditional(&Policy, &Request) -> Result<BridgeOutcome, String>` —
-  **opt-in** (`odrl-bridge`): the same one-shot grant as `materialize_odrl_permission`. It
-  no longer persists recipient/assignee/`dateTime` constraints as re-checked
-  `auth:ConditionalGrant` heads, which could grant a session `decide` denies; a
-  clock-bounded permission stores nothing (per-request evaluation: #6743). See the
-  `usage-control-policy` skill.
+- `store.materialize_odrl_permission_conditional(&ValidatedPolicy, &Request)` stores the
+  same one-shot grant as `materialize_odrl_permission`. Use `attach_odrl_policy` for
+  recipient sets, time windows or grants subject to prohibitions.
 - `odrl_bridge::materialize_odrl_n3(&mut Graph, policy_ttl: &str, &Request) -> Result<BridgeOutcome, String>`
   (and `materialize_odrl_n3_with_budget(…, AuthBudget)`, the twin that takes the
   whole-decision budget its five closures are charged against instead of
@@ -606,7 +609,7 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   refusal for policy input is a source over `max_input_bytes`, reported as `InputBytes`
   before parsing.
   The existing aggregate decision-work allowance still bounds all closures.
-- `store.refresh_odrl_grant(&Policy, &Request, BridgeKind)` / `refresh_odrl_grants()` —
+- `store.refresh_odrl_grant(&ValidatedPolicy, &Request, BridgeKind)` / `refresh_odrl_grants()` —
   **opt-in** (`odrl-bridge`; sq-dpk4): re-evaluate **bridged** ODRL grants when
   the policy changes and **retract** the ones that no longer hold (a withdrawn permission, a
   lapsed time window, a re-evaluation that now Denies) while preserving static WAC/ACP grants
@@ -628,8 +631,8 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   sq-3jtd.6: the `issuer` field is the third matcher dimension (ACP only — WAC ignores it)
   and is a STRING MATCH on a caller-asserted issuer, **not** an authentication step (see
   "What this is — and is NOT"). sq-0q7n: `now` is the request clock (an
-  `xsd:dateTime` lexical string), consulted **only** by time-windowed conditional grants —
-  a windowed grant with `now == None` fails closed; set it with `Session::at(now)`.
+  `xsd:dateTime` lexical string) for time-windowed grants and attached ODRL policies.
+  Set it with `Session::at(now)`. A missing clock leaves a time constraint unknown.
   `Mode::{Read, Write, Append, Control}`; `wac_fixture()` / `acp_fixture()` (bundled demo
   pods).
 - `triple_principal(agent, client, issuer) -> String` / `pair_principal(agent, client) ->
