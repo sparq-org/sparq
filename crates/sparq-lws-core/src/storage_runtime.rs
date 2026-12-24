@@ -46,16 +46,9 @@ enum CryptKeys {
         kek_file: PathBuf,
     },
     #[cfg(feature = "crypt-aws-kms")]
-    AwsKms {
-        key_id: String,
-        region: String,
-        endpoint: Option<String>,
-    },
+    AwsKms(sparq_lws_crypt::AwsKmsOptions),
     #[cfg(feature = "crypt-azure-kv")]
-    AzureKeyVault {
-        key_url: String,
-        algorithm: sparq_lws_crypt::WrapAlgorithm,
-    },
+    AzureKeyVault(sparq_lws_crypt::AzureKeyVaultOptions),
 }
 
 #[cfg(feature = "crypt")]
@@ -84,29 +77,45 @@ impl CryptKeys {
                     .map_err(|error| invalid(format!("{ENV_CRYPT_KEK}: {error}")))?,
             )),
             #[cfg(feature = "crypt-aws-kms")]
-            Self::AwsKms {
-                key_id,
-                region,
-                endpoint,
-            } => {
-                let mut options = sparq_lws_crypt::AwsKmsOptions::new(key_id, region);
-                if let Some(endpoint) = endpoint {
-                    options.endpoint = endpoint.clone();
-                }
-                Ok(std::sync::Arc::new(
-                    sparq_lws_crypt::AwsKmsKeyProvider::from_env(options).map_err(|error| {
-                        invalid(format!("{ENV_CRYPT_AWS_KEY_ID}: {error}"))
-                    })?,
-                ))
-            }
+            Self::AwsKms(options) => Ok(std::sync::Arc::new(
+                sparq_lws_crypt::AwsKmsKeyProvider::from_env(options.clone())
+                    .map_err(|error| self.boot_error(error))?,
+            )),
             #[cfg(feature = "crypt-azure-kv")]
-            Self::AzureKeyVault { key_url, algorithm } => Ok(std::sync::Arc::new(
-                sparq_lws_crypt::AzureKeyVaultKeyProvider::from_env(
-                    sparq_lws_crypt::AzureKeyVaultOptions::new(key_url, *algorithm),
-                )
-                .map_err(|error| invalid(format!("{ENV_CRYPT_AZURE_KEY_URL}: {error}")))?,
+            Self::AzureKeyVault(options) => Ok(std::sync::Arc::new(
+                sparq_lws_crypt::AzureKeyVaultKeyProvider::from_env(options.clone())
+                    .map_err(|error| self.boot_error(error))?,
             )),
         }
+    }
+
+    /// Say which settings to check when the provider cannot be built or used. The
+    /// service's own error code is in the warning log.
+    fn boot_error(&self, error: impl std::fmt::Display) -> io::Error {
+        let (provider, settings) = match self {
+            Self::Local { .. } => ("local", ENV_CRYPT_KEK.to_owned()),
+            #[cfg(feature = "crypt-aws-kms")]
+            Self::AwsKms(_) => (
+                "aws-kms",
+                format!(
+                    "the workload credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or \
+                     AWS_CONTAINER_CREDENTIALS_FULL_URI or AWS_CONTAINER_CREDENTIALS_RELATIVE_URI \
+                     with any AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE), {ENV_CRYPT_AWS_KEY_ID}, \
+                     {ENV_CRYPT_AWS_REGION}, {ENV_CRYPT_AWS_ENDPOINT} and the key's grants"
+                ),
+            ),
+            #[cfg(feature = "crypt-azure-kv")]
+            Self::AzureKeyVault(_) => (
+                "azure-kv",
+                format!(
+                    "the managed identity (IDENTITY_ENDPOINT, IDENTITY_HEADER, AZURE_CLIENT_ID), \
+                     {ENV_CRYPT_AZURE_KEY_URL}, {ENV_CRYPT_AZURE_WRAP_ALG} and the key's grants"
+                ),
+            ),
+        };
+        io::Error::other(format!(
+            "{ENV_CRYPT_PROVIDER}={provider}: {error}; check {settings}"
+        ))
     }
 }
 
@@ -144,18 +153,29 @@ fn crypt_keys(
                         ))
                     })?,
             };
-            Ok(CryptKeys::AwsKms {
-                key_id,
-                region,
-                endpoint: var(ENV_CRYPT_AWS_ENDPOINT)
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty()),
-            })
+            // The region is part of the default endpoint's host name.
+            if !region
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return Err(invalid(format!("{ENV_CRYPT_AWS_REGION} is not a region name")));
+            }
+            let mut options = sparq_lws_crypt::AwsKmsOptions::new(key_id, region);
+            if let Some(endpoint) = var(ENV_CRYPT_AWS_ENDPOINT)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                options.endpoint = endpoint;
+            }
+            options
+                .validate()
+                .map_err(|error| invalid(format!("{ENV_CRYPT_AWS_ENDPOINT}: {error}")))?;
+            Ok(CryptKeys::AwsKms(options))
         }
         #[cfg(feature = "crypt-azure-kv")]
-        "azure-kv" => Ok(CryptKeys::AzureKeyVault {
-            key_url: required(var(ENV_CRYPT_AZURE_KEY_URL), ENV_CRYPT_AZURE_KEY_URL)?,
-            algorithm: match var(ENV_CRYPT_AZURE_WRAP_ALG)
+        "azure-kv" => {
+            let key_url = required(var(ENV_CRYPT_AZURE_KEY_URL), ENV_CRYPT_AZURE_KEY_URL)?;
+            let algorithm = match var(ENV_CRYPT_AZURE_WRAP_ALG)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
             {
@@ -165,8 +185,15 @@ fn crypt_keys(
                         "{ENV_CRYPT_AZURE_WRAP_ALG} must be RSA-OAEP-256 or A256KW"
                     ))
                 })?,
-            },
-        }),
+            };
+            let options = sparq_lws_crypt::AzureKeyVaultOptions::new(key_url, algorithm);
+            options.validate().map_err(|_| {
+                invalid(format!(
+                    "{ENV_CRYPT_AZURE_KEY_URL} must be https://<vault-host>/keys/<name>, optionally with a version"
+                ))
+            })?;
+            Ok(CryptKeys::AzureKeyVault(options))
+        }
         _ => Ok(CryptKeys::Local {
             kek_file: path(var(ENV_CRYPT_KEK)).ok_or_else(|| {
                 invalid(format!("{ENV_CRYPT_KEK} is required for provider=local"))
@@ -414,12 +441,24 @@ impl StorageConfig {
         blob: B,
     ) -> io::Result<sparq_lws_core::store::blob_crypt::EncryptingBlobStore<B, SelectedKeyProvider>>
     {
-        use sparq_lws_core::store::blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore};
         let crypt = self
             .crypt
             .as_ref()
             .ok_or_else(|| invalid("encryption is not configured"))?;
-        let provider = crypt.keys.provider()?;
+        self.encrypt_with(crypt, crypt.keys.provider()?, index, blob)
+            .await
+    }
+
+    #[cfg(feature = "crypt")]
+    async fn encrypt_with<B: sparq_lws_core::store::BlobStore>(
+        &self,
+        crypt: &CryptConfig,
+        provider: SelectedKeyProvider,
+        index: std::sync::Arc<dyn sparq_lws_core::store::SparqClient>,
+        blob: B,
+    ) -> io::Result<sparq_lws_core::store::blob_crypt::EncryptingBlobStore<B, SelectedKeyProvider>>
+    {
+        use sparq_lws_core::store::blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore};
         let mut options = CryptOptions::default();
         options.ttl = crypt.ttl;
         let scheme = if crypt.lws {
@@ -427,10 +466,12 @@ impl StorageConfig {
         } else {
             CryptScheme::Solid
         };
-        // Opening validates the KEK and current keys; other keys unwrap on first read.
+        // Opening validates the KEK and current keys, or proves a remote key usable when
+        // there are none yet; other keys unwrap on first read. The format marker, which
+        // provider `none` cannot reopen, is only upgraded after that succeeds.
         let encrypted = EncryptingBlobStore::new(blob, provider, index, scheme, options)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|error| crypt.keys.boot_error(error))?;
         #[cfg(feature = "embedded-sparq")]
         if let Some(data) = &self.data_dir {
             upgrade_blob_format(data, self.blob_url.as_deref())?;

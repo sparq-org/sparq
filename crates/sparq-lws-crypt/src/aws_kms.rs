@@ -3,6 +3,8 @@
 
 use std::{
     fmt,
+    net::{IpAddr, Ipv6Addr},
+    path::PathBuf,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use zeroize::Zeroizing;
 
 use crate::{
-    http::{HttpRequest, HttpTransport, ReqwestTransport},
+    http::{self, HttpRequest, HttpTransport, ReqwestTransport, SecretJson},
     Error, KeyContext, KeyProvider, Result, SecretKey, WrappedKey,
 };
 
@@ -26,6 +28,8 @@ const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Refresh container credentials this far before they expire.
 const CREDENTIAL_SKEW: u64 = 300;
+/// The EKS Pod Identity agent's address on an IPv6 cluster.
+const EKS_AGENT_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x23);
 
 /// Where the provider reads the workload identity's signing credentials.
 ///
@@ -33,20 +37,62 @@ const CREDENTIAL_SKEW: u64 = 300;
 /// metadata service are not implemented: the deploy recipes grant the one KMS key
 /// to a task or pod identity, which is delivered through the container credential
 /// endpoint.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AwsCredentialSource {
     /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`.
     Environment,
     /// The ECS / EKS Pod Identity container credential endpoint, already resolved
     /// to an absolute URL, with an optional authorization token. A full URI read
     /// from the environment is accepted over plaintext HTTP only towards a
-    /// loopback or link-local address, because the request carries that token.
+    /// loopback, link-local or EKS agent address, because the request carries
+    /// that token.
     Container {
         /// Absolute credential URL.
         url: String,
-        /// Value for the `authorization` header, when the runtime supplies one.
-        token: Option<String>,
+        /// Source of the `authorization` header, when the runtime supplies one.
+        token: Option<ContainerToken>,
     },
+}
+
+// The credential path and the token both identify the workload's credentials.
+impl fmt::Debug for AwsCredentialSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Environment => "Environment",
+            Self::Container { .. } => "Container([REDACTED])",
+        })
+    }
+}
+
+/// Where the container credential endpoint's `authorization` value comes from.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ContainerToken {
+    /// A fixed value, from `AWS_CONTAINER_AUTHORIZATION_TOKEN`.
+    Value(String),
+    /// A file read again on every credential fetch, from
+    /// `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`. EKS Pod Identity projects a
+    /// service-account token here and rotates it before it expires.
+    File(PathBuf),
+}
+
+impl ContainerToken {
+    fn read(&self) -> Result<String> {
+        match self {
+            Self::Value(token) => Ok(token.clone()),
+            Self::File(path) => std::fs::read_to_string(path)
+                .map(|token| token.trim().to_owned())
+                .map_err(|_| Error::CredentialsUnavailable),
+        }
+    }
+}
+
+impl fmt::Debug for ContainerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Value(_) => "Value([REDACTED])",
+            Self::File(_) => "File([REDACTED])",
+        })
+    }
 }
 
 /// One set of SigV4 signing credentials.
@@ -71,11 +117,14 @@ impl fmt::Debug for AwsCredentials {
 pub struct AwsKmsOptions {
     /// Key ARN, key id or alias passed to KMS, and recorded as the wrapped key's
     /// `kek_id`. The spelling must stay stable: a wrapped key that names another
-    /// spelling is refused before any KMS call.
+    /// spelling is refused before any KMS call. Prefer the key ARN: pointing an
+    /// alias at a new key makes KMS refuse every data key the old one wrapped.
     pub key_id: String,
     /// Signing region.
     pub region: String,
-    /// Service endpoint, defaulting to the regional public KMS endpoint.
+    /// Service endpoint, defaulting to the regional public KMS endpoint in the
+    /// `amazonaws.com` domain. A key in another partition's domain, such as
+    /// `arn:aws-cn:`, needs an explicit endpoint.
     pub endpoint: String,
     /// Per-request timeout for the service transport.
     pub timeout: Duration,
@@ -91,6 +140,13 @@ impl AwsKmsOptions {
             region,
             timeout: DEFAULT_TIMEOUT,
         }
+    }
+
+    /// Check the endpoint without contacting it: a scheme, a host and an optional
+    /// port, over HTTPS unless the host is loopback. Anything else is refused with
+    /// [`Error::InvalidEndpoint`].
+    pub fn validate(&self) -> Result<()> {
+        http::validate_endpoint(&self.endpoint)
     }
 
     /// Read the region out of `arn:<partition>:kms:<region>:…`, if the key is an ARN.
@@ -138,35 +194,37 @@ impl AwsKmsKeyProvider {
     /// credentials when `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are both
     /// set, otherwise the container credential endpoint named by
     /// `AWS_CONTAINER_CREDENTIALS_FULL_URI` or
-    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`. Absent both, every operation
-    /// fails with [`Error::ProviderUnavailable`].
+    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`. Absent both, construction fails
+    /// with [`Error::CredentialsUnavailable`].
     pub fn from_env(options: AwsKmsOptions) -> Result<Self> {
         let source = credential_source_from_env(|key| std::env::var(key).ok())?;
         let timeout = options.timeout;
-        Ok(Self::with_transports(
+        Self::with_transports(
             options,
             source,
             Box::new(ReqwestTransport::service(timeout)?),
             Box::new(ReqwestTransport::metadata(timeout)?),
-        ))
+        )
     }
 
     /// Build a provider over caller-supplied transports, for a deployment that
-    /// routes KMS through its own client, and for offline contract tests.
+    /// routes KMS through its own client, and for offline contract tests. The
+    /// options must pass [`AwsKmsOptions::validate`].
     pub fn with_transports(
         options: AwsKmsOptions,
         source: AwsCredentialSource,
         service: Box<dyn HttpTransport>,
         metadata: Box<dyn HttpTransport>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        options.validate()?;
+        Ok(Self {
             options,
             source,
             service,
             metadata,
             cached: Mutex::new(None),
             clock: None,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -196,11 +254,11 @@ impl AwsKmsKeyProvider {
             }
         }
         let AwsCredentialSource::Container { url, token } = &self.source else {
-            return Err(Error::ProviderUnavailable);
+            return Err(Error::CredentialsUnavailable);
         };
         let mut headers = vec![("accept".into(), "application/json".into())];
         if let Some(token) = token {
-            headers.push(("authorization".into(), token.clone()));
+            headers.push(("authorization".into(), token.read()?));
         }
         let response = self
             .metadata
@@ -208,21 +266,20 @@ impl AwsKmsKeyProvider {
                 method: "GET",
                 url: url.clone(),
                 headers,
-                body: Vec::new(),
+                body: Zeroizing::default(),
             })
-            .await?;
+            .await
+            .map_err(|_| Error::CredentialsUnavailable)?;
+        let json = SecretJson::parse(&response.body);
         if response.status != 200 {
-            return Err(Error::ProviderUnavailable);
+            let code = json.as_ref().ok().and_then(|json| json.text("code"));
+            http::log_refusal(PROVIDER_ID, "credentials", response.status, code);
+            return Err(Error::CredentialsUnavailable);
         }
-        let json: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|_| Error::ProviderUnavailable)?;
-        let field = |name: &str| {
-            json.get(name)
-                .and_then(|value| value.as_str())
-                .map(str::to_owned)
-        };
-        let access_key_id = field("AccessKeyId").ok_or(Error::ProviderUnavailable)?;
-        let secret_access_key = field("SecretAccessKey").ok_or(Error::ProviderUnavailable)?;
+        let json = json.map_err(|_| Error::CredentialsUnavailable)?;
+        let field = |name: &str| json.text(name).map(str::to_owned);
+        let access_key_id = field("AccessKeyId").ok_or(Error::CredentialsUnavailable)?;
+        let secret_access_key = field("SecretAccessKey").ok_or(Error::CredentialsUnavailable)?;
         let credentials = AwsCredentials {
             access_key_id,
             secret_access_key: Zeroizing::new(secret_access_key),
@@ -237,36 +294,23 @@ impl AwsKmsKeyProvider {
         Ok(credentials)
     }
 
-    async fn call(&self, target: &str, payload: Vec<u8>) -> Result<serde_json::Value> {
+    async fn call(&self, target: &str, payload: Vec<u8>) -> Result<SecretJson> {
         let credentials = self.credentials().await?;
-        let request = sign(
-            &self.options,
-            &credentials,
-            target,
-            payload,
-            self.now()?,
-        )?;
+        let request = sign(&self.options, &credentials, target, payload, self.now()?)?;
         let response = self.service.send(request).await?;
         if response.status != 200 {
-            return Err(kms_error(response.status, &response.body));
+            return Err(kms_error(target, response.status, &response.body));
         }
-        serde_json::from_slice(&response.body).map_err(|_| Error::ProviderUnavailable)
+        SecretJson::parse(&response.body)
     }
 
     fn encryption_context(context: &KeyContext) -> serde_json::Value {
         serde_json::json!({ "pod": context.pod, "scheme": context.scheme })
     }
 
-    fn data_key(json: &serde_json::Value) -> Result<SecretKey> {
-        let encoded = json
-            .get("Plaintext")
-            .and_then(|value| value.as_str())
-            .ok_or(Error::ProviderUnavailable)?;
-        let plaintext = Zeroizing::new(
-            BASE64
-                .decode(encoded)
-                .map_err(|_| Error::ProviderUnavailable)?,
-        );
+    fn data_key(json: &SecretJson) -> Result<SecretKey> {
+        let encoded = json.text("Plaintext").ok_or(Error::ProviderUnavailable)?;
+        let plaintext = http::decode(&BASE64, encoded)?;
         let mut key = SecretKey::from_bytes([0; 32]);
         if plaintext.len() != 32 {
             return Err(Error::MalformedInput);
@@ -291,8 +335,7 @@ impl KeyProvider for AwsKmsKeyProvider {
         .map_err(|_| Error::ProviderUnavailable)?;
         let json = self.call("TrentService.GenerateDataKey", payload).await?;
         let blob = json
-            .get("CiphertextBlob")
-            .and_then(|value| value.as_str())
+            .text("CiphertextBlob")
             .ok_or(Error::ProviderUnavailable)?;
         let bytes = BASE64
             .decode(blob)
@@ -337,72 +380,45 @@ pub(crate) fn credential_source_from_env(
     mut var: impl FnMut(&str) -> Option<String>,
 ) -> Result<AwsCredentialSource> {
     let present = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
-    if present(var("AWS_ACCESS_KEY_ID")).is_some() && present(var("AWS_SECRET_ACCESS_KEY")).is_some()
+    if present(var("AWS_ACCESS_KEY_ID")).is_some()
+        && present(var("AWS_SECRET_ACCESS_KEY")).is_some()
     {
         return Ok(AwsCredentialSource::Environment);
     }
     let token = match present(var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")) {
-        Some(path) => Some(
-            std::fs::read_to_string(path)
-                .map_err(|_| Error::ProviderUnavailable)?
-                .trim()
-                .to_owned(),
-        ),
-        None => present(var("AWS_CONTAINER_AUTHORIZATION_TOKEN")),
+        Some(path) => Some(ContainerToken::File(path.into())),
+        None => present(var("AWS_CONTAINER_AUTHORIZATION_TOKEN")).map(ContainerToken::Value),
     };
-    if let Some(url) = present(var("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
-        if !full_uri_is_trusted(&url) {
-            return Err(Error::ProviderUnavailable);
-        }
-        return Ok(AwsCredentialSource::Container { url, token });
-    }
-    if let Some(path) = present(var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")) {
-        return Ok(AwsCredentialSource::Container {
-            url: format!("http://169.254.170.2{}", path),
-            token,
-        });
-    }
-    Err(Error::ProviderUnavailable)
+    // Refuse at boot rather than on the first fetch; the value itself is not kept.
+    token.as_ref().map(ContainerToken::read).transpose()?;
+    let url = present(var("AWS_CONTAINER_CREDENTIALS_FULL_URI"))
+        .or_else(|| {
+            present(var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"))
+                .map(|path| format!("http://169.254.170.2{}", path))
+        })
+        .filter(|url| full_uri_is_trusted(url))
+        .ok_or(Error::CredentialsUnavailable)?;
+    Ok(AwsCredentialSource::Container { url, token })
 }
 
-/// A full container-credential URI carries the authorization token, so plaintext
-/// HTTP is accepted only towards the loopback or link-local addresses the ECS and
-/// EKS Pod Identity agents listen on. Any other host must use HTTPS.
+/// A container-credential URI carries the authorization token, so plaintext
+/// HTTP is accepted only towards the loopback, link-local and EKS-specific IPv6
+/// addresses the ECS and EKS Pod Identity agents listen on. Any other host must
+/// use HTTPS.
 fn full_uri_is_trusted(url: &str) -> bool {
-    if let Some(rest) = url.strip_prefix("https://") {
-        return !rest.is_empty();
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Some(url) = http::parse_origin(url) else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.contains('@') {
-        return false;
-    }
-    let host = match authority.strip_prefix('[') {
-        Some(bracketed) => match bracketed.split_once(']') {
-            Some((inside, _)) => inside,
-            None => return false,
-        },
-        None => authority.split(':').next().unwrap_or_default(),
+    let agent = |address| match address {
+        IpAddr::V4(address) => address.is_loopback() || address.is_link_local(),
+        IpAddr::V6(address) => address.is_loopback() || address == EKS_AGENT_IPV6,
     };
-    if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
-        return true;
-    }
-    let octets: Vec<&str> = host.split('.').collect();
-    if octets.len() != 4 || octets.iter().any(|part| part.parse::<u8>().is_err()) {
-        return false;
-    }
-    // 127.0.0.0/8 (loopback) and 169.254.0.0/16 (the link-local agents).
-    matches!(
-        (octets[0], octets[1]),
-        ("127", _) | ("169", "254")
-    )
+    url.scheme() == "https" || (url.scheme() == "http" && http::host_is(&url, agent))
 }
 
 fn environment_credentials(mut var: impl FnMut(&str) -> Option<String>) -> Result<AwsCredentials> {
-    let access_key_id = var("AWS_ACCESS_KEY_ID").ok_or(Error::ProviderUnavailable)?;
-    let secret_access_key = var("AWS_SECRET_ACCESS_KEY").ok_or(Error::ProviderUnavailable)?;
+    let access_key_id = var("AWS_ACCESS_KEY_ID").ok_or(Error::CredentialsUnavailable)?;
+    let secret_access_key = var("AWS_SECRET_ACCESS_KEY").ok_or(Error::CredentialsUnavailable)?;
     Ok(AwsCredentials {
         access_key_id,
         secret_access_key: Zeroizing::new(secret_access_key),
@@ -411,24 +427,23 @@ fn environment_credentials(mut var: impl FnMut(&str) -> Option<String>) -> Resul
 }
 
 /// KMS rejects a wrapped key whose encryption context or ciphertext does not
-/// match with `InvalidCiphertextException` or `IncorrectKeyException`. Both are
-/// authentication failures; everything else is an availability or policy fault
+/// match with `InvalidCiphertextException`, an authentication failure, and one
+/// wrapped under another key with `IncorrectKeyException`, which is what a
+/// repointed alias produces. Everything else is an availability or policy fault
 /// and must not be reported as a tampering signal.
-fn kms_error(status: u16, body: &[u8]) -> Error {
-    let kind = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|json| {
-            json.get("__type")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    if status == 400
-        && (kind.contains("InvalidCiphertextException") || kind.contains("IncorrectKeyException"))
-    {
-        return Error::AuthenticationFailed;
+fn kms_error(target: &str, status: u16, body: &[u8]) -> Error {
+    let json = SecretJson::parse(body).ok();
+    let kind = json
+        .as_ref()
+        .and_then(|json| json.text("__type"))
+        .map(|kind| kind.rsplit('#').next().unwrap_or(kind));
+    let operation = target.rsplit('.').next().unwrap_or(target);
+    http::log_refusal(PROVIDER_ID, operation, status, kind);
+    match (status, kind) {
+        (400, Some("InvalidCiphertextException")) => Error::AuthenticationFailed,
+        (400, Some("IncorrectKeyException")) => Error::WrongKek,
+        _ => Error::ProviderUnavailable,
     }
-    Error::ProviderUnavailable
 }
 
 /// Build the signed SigV4 request for one KMS JSON operation.
@@ -493,7 +508,7 @@ fn sign(
         method: "POST",
         url: options.endpoint.clone(),
         headers,
-        body: payload,
+        body: Zeroizing::new(payload),
     })
 }
 
@@ -503,7 +518,11 @@ fn signing_key(
     region: &str,
     string_to_sign: &str,
 ) -> hmac::Tag {
-    let seed = Zeroizing::new(format!("AWS4{}", credentials.secret_access_key.as_str()));
+    let secret = credentials.secret_access_key.as_str();
+    // Sized up front so that appending the secret does not reallocate.
+    let mut seed = Zeroizing::new(String::with_capacity(4 + secret.len()));
+    seed.push_str("AWS4");
+    seed.push_str(secret);
     let step = |key: &[u8], data: &[u8]| {
         hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
             .as_ref()

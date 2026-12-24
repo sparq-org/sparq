@@ -191,16 +191,26 @@ Two policy snippets accompany the templates. Substitute the placeholders:
 
 | File | Attach to | Grants |
 |---|---|---|
-| `crypt-kms-task-policy.json` | the ECS task role (the workload identity) | `GenerateDataKey`, `Decrypt`, `DescribeKey` on the one key, only with `pod`/`scheme` as the encryption-context keys |
+| `crypt-kms-task-policy.json` | the ECS task role (the workload identity) | `GenerateDataKey` and `Decrypt` on the one key, only with an encryption context whose keys are `pod`/`scheme` |
 | `crypt-kms-key-policy.json` | the KMS key itself | key administration for a named admin role, data-plane use for the task role only, and an explicit deny of `Decrypt`/`GenerateDataKey`/`ReEncrypt*`/`CreateGrant` for every other principal |
 
-The key policy's deny statement is what keeps a human principal — including a key
-administrator or an account administrator — from unwrapping a data key. Rotate the role ARN
-in both the deny condition and the allow statement together; a stale ARN in the deny
-statement locks the running service out of its own key.
+The key policy's deny statement keeps every other principal, including a key administrator
+or an account administrator, from unwrapping a data key **until the key policy is changed**.
+The key administration statement grants `kms:Put*`, which includes `PutKeyPolicy`, so that
+role can remove the deny and then grant itself `Decrypt`. CloudTrail records the policy
+change; alert on `PutKeyPolicy` for this key. Rotate the role ARN in both the deny condition
+and the allow statement together; a stale ARN in the deny statement locks the running service
+out of its own key.
 
-Enable CloudTrail data events for the key so each `Decrypt` is auditable, and keep the data
-volume and blob bucket reachable only from the task's own identity. **The sparq index
+Set `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` to the key ARN rather than an alias. Pointing an
+alias at a new key makes KMS refuse every data key the old one wrapped, and the server then
+reports `wrong KEK`. The default endpoint is in the `amazonaws.com` domain; a key in another
+partition (`arn:aws-cn:`) needs `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT`. The endpoint must be
+`https`, except towards a loopback address.
+
+CloudTrail logs KMS calls, including each `Decrypt`, as **management events**: use a trail
+that records read and write management events and does not exclude KMS. Keep the data volume
+and blob bucket reachable only from the task's own identity. **The sparq index
 directory holds the RDF graph in plaintext on disk**, so it must sit on a CMK-encrypted EBS
 volume; byte-plane encryption does not protect against a root administrator on the running
 host.

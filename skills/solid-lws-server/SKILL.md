@@ -534,11 +534,11 @@ generation. A later independent request can retry after a failed call.
 |---|---|---|
 | `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature, `aws-kms` requires `crypt-aws-kms`, `azure-kv` requires `crypt-azure-kv`. A provider this binary was not built with aborts the boot and names the missing feature. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
-| `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN, key id or alias. Recorded in each wrapped key, so the spelling must stay stable. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN (recommended), key id or alias. Recorded in each wrapped key, so the spelling must stay stable; pointing an alias at a new key makes every existing data key fail with `wrong KEK`. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region. Required when the key id is not an ARN. |
-| `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | Override for a VPC interface endpoint or a local test endpoint. |
-| `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. |
-| `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW`. Any other value aborts the boot. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com` such as `aws-cn`, or a local test endpoint (`http` only for loopback). Anything else aborts the boot. |
+| `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
 
@@ -550,11 +550,16 @@ credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a m
 identity (`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else instance metadata, with
 `AZURE_CLIENT_ID` selecting a user-assigned identity); because those operations take no
 additional authenticated data, the server seals a commitment to the pod and scheme inside
-the wrapped block and refuses a data key presented under another pod's context. Both
-providers hold the configured key reference in every wrapped-key record and refuse a record
+the wrapped block and refuses a data key it issued when presented under another pod's
+context. Both providers hold the configured key reference in every wrapped-key record and refuse a record
 naming a different key before contacting the service. `deploy/aws/crypt-kms-*.json` and
-`deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity
-alone.
+`deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity;
+their READMEs say which other principals could still obtain them.
+A token file named by `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is read again on every
+credential fetch, so rotation needs no restart. When no key record exists yet, a cloud
+provider must wrap and unwrap a throwaway key before anything is written: a wrong key,
+endpoint or grant refuses the boot and leaves the directory readable by provider `none`.
+A refused call logs a warning with the HTTP status and the service's error code.
 Native boot constructs one decorator per exclusive index, before sharing it with
 the router and reconciler. Boot checks every record's provider and local KEK
 identity, then unwraps one existing DEK plus every current DEK,
@@ -582,7 +587,10 @@ they remain available for release.
 
 Blob encryption protects lost/stolen volumes and snapshots, cloud/backup
 operators with byte-plane access and no KMS grant, and storage admins without
-the KEK. It does not protect a root admin dumping process memory or reading the
+the KEK. Someone who can write the index can replace a wrapped-key record: `local`,
+`aws-kms` and `azure-kv` with `A256KW` refuse one they did not wrap, but `azure-kv` with
+the default `RSA-OAEP-256` accepts one made with the RSA public key, so such a writer could
+choose the key for a pod's new bodies. It does not protect a root admin dumping process memory or reading the
 mmap'd index on the running host (P3 scope). The sparq index directory holds the
 RDF graph in plaintext on disk; P1 requires a CMK-encrypted block volume
 (EBS/Azure Disk/dm-crypt). Application-level index encryption is research

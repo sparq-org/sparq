@@ -176,8 +176,16 @@ with a managed identity; `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` chooses `RSA-OAEP-2
 (default) or `A256KW`, the latter for an AES key on Managed HSM. Pass the user-assigned
 identity's client id in `AZURE_CLIENT_ID` when the workload has more than one identity.
 
-`crypt-key-vault-access.bicep` grants that identity — and only that identity — the two
-data-plane operations the provider calls:
+**Choosing the algorithm.** Both keep data keys confidential and bind each genuine wrapped key
+to its pod and storage scheme. Only `A256KW` also authenticates it. `RSA-OAEP-256` is
+public-key encryption, so someone who can write the index volume **and** read the RSA public
+key (any principal with `keys/read`) can install a wrapped key holding a data key they chose.
+The server would then encrypt that pod's new bodies under a key they know. Use `A256KW` on
+Managed HSM where that matters; otherwise restrict write access to the index and `keys/read`
+on the vault.
+
+`crypt-key-vault-access.bicep` grants that identity the two data-plane operations the provider
+calls on a Key Vault key:
 
 ```bash
 az deployment group create --resource-group sparq-lws-rg \
@@ -186,15 +194,34 @@ az deployment group create --resource-group sparq-lws-rg \
                workloadPrincipalId=<IDENTITY_PRINCIPAL_ID> rbacAuthorization=true
 ```
 
-On an RBAC vault the assignment is scoped to the single key and uses the built-in Key Vault
-Crypto User role, which grants no key creation, rotation, deletion or export. On a legacy
+On an RBAC vault the assignment is scoped to the single key and uses the built-in **Key Vault
+Crypto Service Encryption User** role: read key metadata, wrap and unwrap. On a legacy
 access-policy vault the snippet writes a policy listing only `wrapKey` and `unwrapKey`;
-access policies cannot be scoped to one key, which is a reason to prefer an RBAC vault. No
-human principal is granted `unwrapKey` by either path.
+access policies cannot be scoped to one key, which is a reason to prefer an RBAC vault.
+
+Neither path grants a human principal `unwrapKey`, and neither removes a grant that already
+exists. The Key Vault Administrator, Key Vault Crypto Officer and Key Vault Crypto User roles
+all include it, so review who holds them, and who can assign roles, on this vault.
+
+A Managed HSM does not use Azure RBAC for keys, so the Bicep file does not apply to it. Assign
+the equivalent local role on the one key instead, and set
+`SOLID_SERVER_CRYPT_AZURE_WRAP_ALG=A256KW`:
+
+```bash
+az keyvault key create --hsm-name <HSM> --name blob-kek \
+  --kty oct-HSM --size 256 --ops wrapKey unwrapKey
+az keyvault role assignment create --hsm-name <HSM> --scope /keys/blob-kek \
+  --role "Managed HSM Crypto Service Encryption User" \
+  --assignee-object-id <IDENTITY_PRINCIPAL_ID> --assignee-principal-type ServicePrincipal
+```
+
+Only the public Azure cloud is supported: the token audience is fixed to `vault.azure.net` or
+`managedhsm.azure.net`, so a vault in a sovereign cloud refuses the server's token.
 
 Key Vault's wrap operations accept no additional authenticated data, so the server seals a
 commitment to the pod and storage scheme alongside the data key inside the wrapped block and
-checks it after unwrapping; a data key presented under another pod's context fails closed.
+checks it after unwrapping; a data key it issued for one pod fails closed under another pod's
+context.
 
 Turn on the vault's `AuditEvent` diagnostic setting so each `unwrapKey` is auditable. **The
 sparq index directory holds the RDF graph in plaintext on disk**, so it must sit on a

@@ -13,7 +13,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
 use zeroize::Zeroizing;
 
 use crate::{
-    http::{HttpRequest, HttpTransport, ReqwestTransport},
+    http::{self, HttpRequest, HttpTransport, ReqwestTransport, SecretJson},
     wire, Error, KeyContext, KeyProvider, Result, SecretKey, WrappedKey,
 };
 
@@ -27,15 +27,25 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Refresh the managed-identity token this far before it expires.
 const TOKEN_SKEW: u64 = 300;
 const CONTEXT_COMMITMENT: usize = 32;
+const WRAP: &str = "wrapkey";
+const UNWRAP: &str = "unwrapkey";
 
 /// The key-wrapping algorithms this provider accepts.
 ///
-/// Both carry integrity: RSA-OAEP-256 rejects a malformed padding block and
-/// AES key wrap has its own integrity check, so the pod commitment sealed
-/// alongside the data key cannot be altered without the key-encryption key.
+/// Both keep the data key confidential and make a genuine wrapped key usable only
+/// under the pod and scheme it was issued for. They differ in who can create one:
+///
+/// - `A256KW` needs the secret key-encryption key to wrap, so a wrapped key that
+///   unwraps was made by a holder of that key. Its integrity check is part of
+///   the algorithm.
+/// - `RSA-OAEP-256` is public-key encryption. Its padding check detects
+///   corruption, but anyone who holds the RSA **public** key can wrap a data key
+///   of their own choosing with a valid commitment. It does not authenticate a
+///   wrapped key against someone who can also write the index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WrapAlgorithm {
-    /// `RSA-OAEP-256`, for a software or HSM-backed RSA key.
+    /// `RSA-OAEP-256`, for a software or HSM-backed RSA key. Confidentiality and
+    /// context binding only, as described above.
     RsaOaep256,
     /// `A256KW`, for a 256-bit AES key on Managed HSM.
     A256Kw,
@@ -63,7 +73,7 @@ impl WrapAlgorithm {
 }
 
 /// How the provider obtains a Key Vault data-plane access token.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AzureIdentitySource {
     /// The Azure instance metadata identity endpoint (virtual machines, AKS).
     InstanceMetadata,
@@ -75,6 +85,16 @@ pub enum AzureIdentitySource {
         /// Value for the `x-identity-header` header.
         header: String,
     },
+}
+
+// The identity header is the secret that authorizes a token request.
+impl fmt::Debug for AzureIdentitySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InstanceMetadata => "InstanceMetadata",
+            Self::AppService { .. } => "AppService([REDACTED])",
+        })
+    }
 }
 
 /// Settings for [`AzureKeyVaultKeyProvider`].
@@ -103,6 +123,13 @@ impl AzureKeyVaultOptions {
             timeout: DEFAULT_TIMEOUT,
         }
     }
+
+    /// Check the key URL without contacting the vault. Anything but
+    /// `https://<vault-host>/keys/<name>[/<version>]` is refused with
+    /// [`Error::InvalidEndpoint`].
+    pub fn validate(&self) -> Result<()> {
+        key_prefix(&self.key_url).map(|_| ())
+    }
 }
 
 /// An Azure Key Vault / Managed HSM key provider: `wrapKey` and `unwrapKey` over
@@ -111,16 +138,19 @@ impl AzureKeyVaultOptions {
 /// Key Vault's wrap operations take no additional authenticated data, so the pod
 /// binding cannot ride on the vault call. Instead the provider wraps
 /// `SHA-256(KeyContext::to_bytes()) || data key` as one 64-byte block and
-/// verifies the commitment in constant time after unwrapping. Because both
-/// accepted algorithms are integrity-protected, an attacker who cannot use the
-/// vault key cannot substitute a commitment, and a data key presented under
-/// another pod's context fails closed with [`Error::AuthenticationFailed`].
+/// verifies the commitment in constant time after unwrapping, so a wrapped key
+/// this provider issued fails closed with [`Error::AuthenticationFailed`] under
+/// any other pod or scheme.
+///
+/// The commitment is an unkeyed hash of public values, so on its own it does not
+/// show who made a wrapped key. With `A256KW` the vault's integrity check does.
+/// With `RSA-OAEP-256` nothing does: see [`WrapAlgorithm`].
 ///
 /// A wrapped key records `provider_id` `azure-kv`, the versioned key id the vault
 /// returned as `kek_id`, and `LP(alg) || LP(ciphertext)` as its payload, where `LP`
 /// is a big-endian `u32` byte length followed by the bytes. `unwrap` refuses
-/// another provider id with [`Error::WrongProvider`], a key id outside the
-/// configured vault and key — or one naming no version — with
+/// another provider id with [`Error::WrongProvider`], a key id that is not the
+/// configured vault and key followed by one alphanumeric version with
 /// [`Error::WrongKek`], and any algorithm outside [`WrapAlgorithm`] with
 /// [`Error::MalformedInput`].
 pub struct AzureKeyVaultKeyProvider {
@@ -203,6 +233,17 @@ impl AzureKeyVaultKeyProvider {
         }
     }
 
+    /// Accept only the configured vault and key followed by one version segment. The
+    /// id becomes a request path, so a separator, dot segment, escape or query in
+    /// it could reach another key or another operation.
+    fn check_key_id(&self, key_id: &str) -> Result<()> {
+        key_id
+            .strip_prefix(&self.prefix)
+            .filter(|version| is_version(version))
+            .map(|_| ())
+            .ok_or(Error::WrongKek)
+    }
+
     async fn token(&self) -> Result<String> {
         let now = self.now()?;
         if let Some((token, expiry)) = self.token.lock().ok().and_then(|slot| slot.clone()) {
@@ -239,19 +280,21 @@ impl AzureKeyVaultKeyProvider {
                 method: "GET",
                 url,
                 headers,
-                body: Vec::new(),
+                body: Zeroizing::default(),
             })
-            .await?;
+            .await
+            .map_err(|_| Error::CredentialsUnavailable)?;
+        let json = SecretJson::parse(&response.body);
         if response.status != 200 {
-            return Err(Error::ProviderUnavailable);
+            let code = json.as_ref().ok().and_then(|json| json.text("error"));
+            http::log_refusal(PROVIDER_ID, "token", response.status, code);
+            return Err(Error::CredentialsUnavailable);
         }
-        let json: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|_| Error::ProviderUnavailable)?;
+        let json = json.map_err(|_| Error::CredentialsUnavailable)?;
         let token = json
-            .get("access_token")
-            .and_then(|value| value.as_str())
+            .text("access_token")
             .filter(|value| !value.is_empty())
-            .ok_or(Error::ProviderUnavailable)?
+            .ok_or(Error::CredentialsUnavailable)?
             .to_owned();
         // `expires_on` is a Unix timestamp, rendered as a string by the metadata
         // endpoint and as a number by some runtimes. An unreadable value is
@@ -270,37 +313,45 @@ impl AzureKeyVaultKeyProvider {
         Ok(token)
     }
 
-    async fn vault(&self, key_url: &str, operation: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+    async fn vault(
+        &self,
+        key_url: &str,
+        operation: &str,
+        algorithm: WrapAlgorithm,
+        value: &[u8],
+    ) -> Result<SecretJson> {
         let token = self.token().await?;
         let response = self
             .service
             .send(HttpRequest {
                 method: "POST",
-                url: format!(
-                    "{}/{}?api-version={}",
-                    key_url.trim_end_matches('/'),
-                    operation,
-                    API_VERSION
-                ),
+                url: format!("{}/{}?api-version={}", key_url, operation, API_VERSION),
                 headers: vec![
                     ("authorization".to_owned(), format!("Bearer {}", token)),
                     ("content-type".to_owned(), "application/json".to_owned()),
                     ("accept".to_owned(), "application/json".to_owned()),
                 ],
-                body,
+                body: operation_body(algorithm, value)?,
             })
             .await?;
+        let json = SecretJson::parse(&response.body);
         if response.status != 200 {
-            // A vault that cannot decrypt the block answers 400; 401/403/404 and
-            // 429 are identity, policy or throttling faults, which must not be
-            // reported as a tampering signal.
-            return Err(if response.status == 400 {
+            let code = json
+                .as_ref()
+                .ok()
+                .and_then(|json| json.get("error")?.get("code")?.as_str());
+            http::log_refusal(PROVIDER_ID, operation, response.status, code);
+            // A vault that cannot decrypt the block answers 400. A 400 to `wrapkey`
+            // is a configuration fault, such as an algorithm the key type does not
+            // support; 401/403/404 and 429 are identity, policy or throttling
+            // faults. None of those may be reported as a tampering signal.
+            return Err(if response.status == 400 && operation == UNWRAP {
                 Error::AuthenticationFailed
             } else {
                 Error::ProviderUnavailable
             });
         }
-        Ok(response.body)
+        json
     }
 }
 
@@ -313,29 +364,18 @@ impl KeyProvider for AzureKeyVaultKeyProvider {
     async fn generate_data_key(&self, context: &KeyContext) -> Result<(SecretKey, WrappedKey)> {
         let mut key = SecretKey::from_bytes([0; 32]);
         rand::fill(key.0.as_mut()).map_err(|_| Error::ProviderUnavailable)?;
-        let mut block = Zeroizing::new(commitment(context)?.to_vec());
-        block.extend_from_slice(key.as_bytes());
-        let request = serde_json::to_vec(&serde_json::json!({
-            "alg": self.options.algorithm.as_str(),
-            "value": BASE64URL.encode(block.as_slice()),
-        }))
-        .map_err(|_| Error::ProviderUnavailable)?;
-        let json: serde_json::Value =
-            serde_json::from_slice(&self.vault(&self.options.key_url, "wrapkey", request).await?)
-                .map_err(|_| Error::ProviderUnavailable)?;
-        let kid = json
-            .get("kid")
-            .and_then(|value| value.as_str())
-            .ok_or(Error::ProviderUnavailable)?;
+        let mut block = Zeroizing::new([0; CONTEXT_COMMITMENT + 32]);
+        block[..CONTEXT_COMMITMENT].copy_from_slice(&commitment(context)?);
+        block[CONTEXT_COMMITMENT..].copy_from_slice(key.as_bytes());
+        let algorithm = self.options.algorithm;
+        let json = self
+            .vault(&self.options.key_url, WRAP, algorithm, block.as_slice())
+            .await?;
+        let kid = json.text("kid").ok_or(Error::ProviderUnavailable)?;
         // Pin the answer to the configured vault and key: a redirected or spoofed
         // response must not install a key id this provider would later trust.
-        if !kid.starts_with(&self.prefix) || kid.len() == self.prefix.len() {
-            return Err(Error::WrongKek);
-        }
-        let value = json
-            .get("value")
-            .and_then(|value| value.as_str())
-            .ok_or(Error::ProviderUnavailable)?;
+        self.check_key_id(kid)?;
+        let value = json.text("value").ok_or(Error::ProviderUnavailable)?;
         let ciphertext = BASE64URL
             .decode(value)
             .map_err(|_| Error::ProviderUnavailable)?;
@@ -343,7 +383,7 @@ impl KeyProvider for AzureKeyVaultKeyProvider {
             return Err(Error::MalformedInput);
         }
         let mut bytes = Vec::new();
-        wire::push_field(&mut bytes, self.options.algorithm.as_str().as_bytes())?;
+        wire::push_field(&mut bytes, algorithm.as_str().as_bytes())?;
         wire::push_field(&mut bytes, &ciphertext)?;
         Ok((
             key,
@@ -359,9 +399,7 @@ impl KeyProvider for AzureKeyVaultKeyProvider {
         if wrapped.provider_id != PROVIDER_ID {
             return Err(Error::WrongProvider);
         }
-        if !wrapped.kek_id.starts_with(&self.prefix) || wrapped.kek_id.len() == self.prefix.len() {
-            return Err(Error::WrongKek);
-        }
+        self.check_key_id(&wrapped.kek_id)?;
         let mut payload = wrapped.bytes.as_slice();
         let algorithm = WrapAlgorithm::parse(
             std::str::from_utf8(wire::field(&mut payload)?).map_err(|_| Error::MalformedInput)?,
@@ -370,23 +408,11 @@ impl KeyProvider for AzureKeyVaultKeyProvider {
         if !payload.is_empty() || ciphertext.is_empty() {
             return Err(Error::MalformedInput);
         }
-        let request = serde_json::to_vec(&serde_json::json!({
-            "alg": algorithm.as_str(),
-            "value": BASE64URL.encode(ciphertext),
-        }))
-        .map_err(|_| Error::ProviderUnavailable)?;
-        let json: serde_json::Value =
-            serde_json::from_slice(&self.vault(&wrapped.kek_id, "unwrapkey", request).await?)
-                .map_err(|_| Error::ProviderUnavailable)?;
-        let value = json
-            .get("value")
-            .and_then(|value| value.as_str())
-            .ok_or(Error::ProviderUnavailable)?;
-        let block = Zeroizing::new(
-            BASE64URL
-                .decode(value)
-                .map_err(|_| Error::ProviderUnavailable)?,
-        );
+        let json = self
+            .vault(&wrapped.kek_id, UNWRAP, algorithm, ciphertext)
+            .await?;
+        let value = json.text("value").ok_or(Error::ProviderUnavailable)?;
+        let block = http::decode(&BASE64URL, value)?;
         if block.len() != CONTEXT_COMMITMENT + 32 {
             return Err(Error::MalformedInput);
         }
@@ -412,6 +438,22 @@ pub(crate) fn identity_source_from_env(
     }
 }
 
+/// Encode one wrap or unwrap request. The value can hold a plaintext data key, so
+/// the body is sized up front and written in place; neither field needs escaping.
+fn operation_body(algorithm: WrapAlgorithm, value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let encoded = base64::encoded_len(value.len(), false).ok_or(Error::InputTooLong)?;
+    let head = format!(r#"{{"alg":"{}","value":""#, algorithm.as_str());
+    let mut body = Zeroizing::new(vec![0; head.len() + encoded + 2]);
+    let (start, rest) = body.split_at_mut(head.len());
+    let (middle, end) = rest.split_at_mut(encoded);
+    start.copy_from_slice(head.as_bytes());
+    BASE64URL
+        .encode_slice(value, middle)
+        .map_err(|_| Error::InputTooLong)?;
+    end.copy_from_slice(br#""}"#);
+    Ok(body)
+}
+
 /// Domain-separated commitment to the exact canonical key context.
 fn commitment(context: &KeyContext) -> Result<[u8; CONTEXT_COMMITMENT]> {
     let mut hash = digest::Context::new(&digest::SHA256);
@@ -426,33 +468,38 @@ fn commitment(context: &KeyContext) -> Result<[u8; CONTEXT_COMMITMENT]> {
 /// every acceptable key id must carry, the vault host, and the request URL with its
 /// host lowercased.
 fn key_prefix(key_url: &str) -> Result<(String, String, String)> {
-    let rest = key_url
-        .strip_prefix("https://")
-        .ok_or(Error::MalformedInput)?;
-    let (host, path) = rest.split_once('/').ok_or(Error::MalformedInput)?;
-    if host.is_empty() || host.contains('@') {
-        return Err(Error::MalformedInput);
-    }
-    let mut segments = path.split('/');
-    if segments.next() != Some("keys") {
-        return Err(Error::MalformedInput);
-    }
-    let name = segments.next().filter(|name| !name.is_empty());
-    let name = name.ok_or(Error::MalformedInput)?;
-    // At most one further segment (the version), and nothing else.
-    if segments.next().is_some_and(|version| version.is_empty())
-        || segments.next().is_some()
-        || key_url.contains('?')
-        || key_url.contains('#')
+    split_key_url(key_url).ok_or(Error::InvalidEndpoint)
+}
+
+fn split_key_url(key_url: &str) -> Option<(String, String, String)> {
+    http::parse_origin(key_url)?;
+    let mut parts = key_url.strip_prefix("https://")?.split('/');
+    let host = parts.next()?.to_ascii_lowercase();
+    let (keys, name, version) = (parts.next()?, parts.next()?, parts.next());
+    // The raw text is checked, not the parsed URL: parsing resolves dot segments.
+    let host_is_plain = host
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'));
+    let name_is_plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if keys != "keys"
+        || !host_is_plain
+        || !name_is_plain
+        || version.is_some_and(|version| !is_version(version))
+        || parts.next().is_some()
     {
-        return Err(Error::MalformedInput);
+        return None;
     }
-    let host = host.to_ascii_lowercase();
-    let request = match path.split('/').nth(2).filter(|version| !version.is_empty()) {
-        Some(version) => format!("https://{}/keys/{}/{}", host, name, version),
-        None => format!("https://{}/keys/{}", host, name),
-    };
-    Ok((format!("https://{}/keys/{}/", host, name), host, request))
+    let key = format!("https://{}/keys/{}", host, name);
+    let request = version.map_or_else(|| key.clone(), |version| format!("{}/{}", key, version));
+    Some((format!("{}/", key), host, request))
+}
+
+/// A key version is one non-empty alphanumeric path segment.
+fn is_version(version: &str) -> bool {
+    !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// Percent-encode a query-parameter value, keeping the unreserved set.

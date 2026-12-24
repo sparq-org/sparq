@@ -1,11 +1,16 @@
-//! Offline contract tests. The fake vault performs a real integrity-protected
-//! wrap (AES-256-GCM standing in for RSA-OAEP-256 / A256KW), so a tampered block
-//! fails to unwrap at the vault and a substituted pod commitment is caught by the
-//! provider's own constant-time check rather than by a cooperative double.
+//! Offline contract tests. The fake vault performs the REAL wrapping algorithms,
+//! RSA-OAEP-256 and AES-256 key wrap, so what each one does and does not
+//! authenticate shows up here as it would in a vault.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::{
+    key_wrap::{AesKek, KeyWrap, AES_256},
+    rsa::{
+        KeySize, OaepPrivateDecryptingKey, OaepPublicEncryptingKey, PrivateDecryptingKey,
+        OAEP_SHA256_MGF1SHA256,
+    },
+};
 
 use super::*;
 use crate::http::HttpResponse;
@@ -16,23 +21,69 @@ const VERSION: &str = "7b9f1c0e1f4b4a6d8e2c5f30a1b2c3d4";
 const FIXED_TIME: u64 = 1_765_843_200;
 const KEK: [u8; 32] = [0xa5; 32];
 
+fn rsa_key() -> &'static PrivateDecryptingKey {
+    static KEY: OnceLock<PrivateDecryptingKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateDecryptingKey::generate(KeySize::Rsa2048).unwrap())
+}
+
+/// RSA-OAEP-256 with the vault key's public half only.
+fn rsa_wrap(block: &[u8]) -> Vec<u8> {
+    let key = OaepPublicEncryptingKey::new(rsa_key().public_key()).unwrap();
+    let mut out = vec![0; key.ciphertext_size()];
+    key.encrypt(&OAEP_SHA256_MGF1SHA256, block, &mut out, None)
+        .unwrap()
+        .to_vec()
+}
+
+fn aes_wrap(kek: &[u8; 32], block: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; block.len() + 8];
+    AesKek::new(&AES_256, kek)
+        .unwrap()
+        .wrap(block, &mut out)
+        .unwrap()
+        .to_vec()
+}
+
+fn unwrap_block(algorithm: &str, wrapped: &[u8]) -> Option<Vec<u8>> {
+    match algorithm {
+        "RSA-OAEP-256" => {
+            let key = OaepPrivateDecryptingKey::new(rsa_key().clone()).unwrap();
+            let mut out = vec![0; key.min_output_size()];
+            key.decrypt(&OAEP_SHA256_MGF1SHA256, wrapped, &mut out, None)
+                .ok()
+                .map(|block| block.to_vec())
+        }
+        "A256KW" => {
+            let mut out = vec![0; wrapped.len()];
+            AesKek::new(&AES_256, &KEK)
+                .unwrap()
+                .unwrap(wrapped, &mut out)
+                .ok()
+                .map(|block| block.to_vec())
+        }
+        other => panic!("unexpected algorithm {}", other),
+    }
+}
+
 struct FakeVault {
     requests: Mutex<Vec<HttpRequest>>,
+    kid: String,
 }
 
 impl FakeVault {
     fn new() -> Self {
+        Self::answering(format!("{}/{}", KEY_URL, VERSION))
+    }
+
+    fn answering(kid: String) -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
+            kid,
         }
     }
 
     fn requests(&self) -> Vec<HttpRequest> {
         self.requests.lock().unwrap().clone()
-    }
-
-    fn aead() -> LessSafeKey {
-        LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &KEK).unwrap())
     }
 }
 
@@ -42,45 +93,37 @@ impl HttpTransport for FakeVault {
         let url = request.url.clone();
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         self.requests.lock().unwrap().push(request);
-        let mut value = BASE64URL.decode(body["value"].as_str().unwrap()).unwrap();
-        let kid = format!("{}/{}", KEY_URL, VERSION);
-        if url.contains("/wrapkey") {
-            Self::aead()
-                .seal_in_place_append_tag(
-                    Nonce::assume_unique_for_key([3; 12]),
-                    Aad::empty(),
-                    &mut value,
-                )
-                .unwrap();
-            return Ok(HttpResponse {
+        let algorithm = body["alg"].as_str().unwrap();
+        let value = BASE64URL.decode(body["value"].as_str().unwrap()).unwrap();
+        let answer = if url.contains("/wrapkey") {
+            Some(match algorithm {
+                "RSA-OAEP-256" => rsa_wrap(&value),
+                _ => aes_wrap(&KEK, &value),
+            })
+        } else {
+            assert!(
+                url.starts_with(&format!("{}/unwrapkey", self.kid)),
+                "{}",
+                url
+            );
+            unwrap_block(algorithm, &value)
+        };
+        Ok(match answer {
+            Some(value) => HttpResponse {
                 status: 200,
                 body: serde_json::to_vec(&serde_json::json!({
-                    "kid": kid,
+                    "kid": self.kid,
                     "value": BASE64URL.encode(&value),
                 }))
-                .unwrap(),
-            });
-        }
-        assert!(url.starts_with(&format!("{}/unwrapkey", kid)), "{}", url);
-        match Self::aead().open_in_place(
-            Nonce::assume_unique_for_key([3; 12]),
-            Aad::empty(),
-            &mut value,
-        ) {
-            Ok(plaintext) => Ok(HttpResponse {
-                status: 200,
-                body: serde_json::to_vec(&serde_json::json!({
-                    "kid": kid,
-                    "value": BASE64URL.encode(plaintext),
-                }))
-                .unwrap(),
-            }),
+                .unwrap()
+                .into(),
+            },
             // Key Vault answers 400 when the block cannot be unwrapped.
-            Err(_) => Ok(HttpResponse {
+            None => HttpResponse {
                 status: 400,
-                body: br#"{"error":{"code":"BadParameter"}}"#.to_vec(),
-            }),
-        }
+                body: br#"{"error":{"code":"BadParameter"}}"#.to_vec().into(),
+            },
+        })
     }
 }
 
@@ -95,7 +138,8 @@ impl HttpTransport for FakeIdentity {
                 "access_token": "identity-access-token",
                 "expires_on": "4102444800",
             }))
-            .unwrap(),
+            .unwrap()
+            .into(),
         })
     }
 }
@@ -116,10 +160,7 @@ fn context(pod: &str) -> KeyContext {
     }
 }
 
-fn provider(
-    vault: std::sync::Arc<FakeVault>,
-    algorithm: WrapAlgorithm,
-) -> AzureKeyVaultKeyProvider {
+fn provider(vault: Arc<FakeVault>, algorithm: WrapAlgorithm) -> AzureKeyVaultKeyProvider {
     AzureKeyVaultKeyProvider::with_transports(
         AzureKeyVaultOptions::new(KEY_URL, algorithm),
         AzureIdentitySource::InstanceMetadata,
@@ -133,7 +174,7 @@ fn provider(
 #[tokio::test]
 async fn wrap_and_unwrap_round_trip() {
     for algorithm in [WrapAlgorithm::RsaOaep256, WrapAlgorithm::A256Kw] {
-        let vault = std::sync::Arc::new(FakeVault::new());
+        let vault = Arc::new(FakeVault::new());
         let provider = provider(vault.clone(), algorithm);
         let context = context("https://pods.example/alice/");
         let (secret, wrapped) = provider.generate_data_key(&context).await.unwrap();
@@ -141,7 +182,11 @@ async fn wrap_and_unwrap_round_trip() {
         assert_eq!(wrapped.kek_id, format!("{}/{}", KEY_URL, VERSION));
         let restored = WrappedKey::from_bytes(&wrapped.to_bytes().unwrap()).unwrap();
         assert_eq!(
-            provider.unwrap(&restored, &context).await.unwrap().as_bytes(),
+            provider
+                .unwrap(&restored, &context)
+                .await
+                .unwrap()
+                .as_bytes(),
             secret.as_bytes()
         );
     }
@@ -149,7 +194,7 @@ async fn wrap_and_unwrap_round_trip() {
 
 #[tokio::test]
 async fn wrap_request_shape() {
-    let vault = std::sync::Arc::new(FakeVault::new());
+    let vault = Arc::new(FakeVault::new());
     let provider = provider(vault.clone(), WrapAlgorithm::RsaOaep256);
     let (_, wrapped) = provider
         .generate_data_key(&context("https://pods.example/alice/"))
@@ -192,7 +237,7 @@ async fn wrap_request_shape() {
 
 #[tokio::test]
 async fn another_pods_context_fails_closed_after_the_vault_call() {
-    let vault = std::sync::Arc::new(FakeVault::new());
+    let vault = Arc::new(FakeVault::new());
     let provider = provider(vault.clone(), WrapAlgorithm::A256Kw);
     let (_, wrapped) = provider
         .generate_data_key(&context("https://pods.example/alice/"))
@@ -219,24 +264,171 @@ async fn another_pods_context_fails_closed_after_the_vault_call() {
 
 #[tokio::test]
 async fn tampered_wrapped_key_fails_closed() {
-    let vault = std::sync::Arc::new(FakeVault::new());
-    let provider = provider(vault.clone(), WrapAlgorithm::RsaOaep256);
+    let vault = Arc::new(FakeVault::new());
     let context = context("https://pods.example/alice/");
-    let (_, wrapped) = provider.generate_data_key(&context).await.unwrap();
-    let ciphertext_start = wrapped.bytes.len() - 80;
-    for index in [ciphertext_start, wrapped.bytes.len() - 1] {
-        let mut tampered = wrapped.clone();
-        tampered.bytes[index] ^= 1;
+    for algorithm in [WrapAlgorithm::RsaOaep256, WrapAlgorithm::A256Kw] {
+        let provider = provider(vault.clone(), algorithm);
+        let (_, wrapped) = provider.generate_data_key(&context).await.unwrap();
+        let ciphertext_start = 4 + algorithm.as_str().len() + 4;
+        for index in [ciphertext_start, wrapped.bytes.len() - 1] {
+            let mut tampered = wrapped.clone();
+            tampered.bytes[index] ^= 1;
+            assert_eq!(
+                provider.unwrap(&tampered, &context).await.unwrap_err(),
+                Error::AuthenticationFailed
+            );
+        }
+    }
+}
+
+fn record(algorithm: WrapAlgorithm, ciphertext: &[u8]) -> WrappedKey {
+    let mut bytes = Vec::new();
+    wire::push_field(&mut bytes, algorithm.as_str().as_bytes()).unwrap();
+    wire::push_field(&mut bytes, ciphertext).unwrap();
+    WrappedKey {
+        provider_id: PROVIDER_ID.to_owned(),
+        kek_id: format!("{}/{}", KEY_URL, VERSION),
+        bytes,
+    }
+}
+
+/// Pins the documented limit of the default algorithm. The commitment is public and
+/// RSA-OAEP encryption needs only the public key, so a wrapped key built without the
+/// vault unwraps. `A256KW` refuses one made without the key-encryption key. If the
+/// first half of this test ever fails, the threat-model text needs changing too.
+#[tokio::test]
+async fn only_a256kw_authenticates_who_wrapped_a_key() {
+    let alice = context("https://pods.example/alice/");
+    let mut block = commitment(&alice).unwrap().to_vec();
+    block.extend_from_slice(&[0x42; 32]);
+    let vault = Arc::new(FakeVault::new());
+
+    let forged = record(WrapAlgorithm::RsaOaep256, &rsa_wrap(&block));
+    let accepted = provider(vault.clone(), WrapAlgorithm::RsaOaep256)
+        .unwrap(&forged, &alice)
+        .await
+        .unwrap();
+    assert_eq!(accepted.as_bytes(), &[0x42; 32]);
+
+    let forged = record(WrapAlgorithm::A256Kw, &aes_wrap(&[0x42; 32], &block));
+    assert_eq!(
+        provider(vault, WrapAlgorithm::A256Kw)
+            .unwrap(&forged, &alice)
+            .await
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}
+
+/// The stored id becomes a request path, so nothing but one version segment may
+/// follow the pinned key, whether it comes from a record or from the vault.
+#[tokio::test]
+async fn a_key_id_that_could_reach_another_key_is_refused() {
+    let alice = context("https://pods.example/alice/");
+    let offline = AzureKeyVaultKeyProvider::with_transports(
+        AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+        AzureIdentitySource::InstanceMetadata,
+        Box::new(Unreachable),
+        Box::new(Unreachable),
+    )
+    .unwrap();
+    for suffix in [
+        "",
+        "..",
+        "../attacker-kek/v9",
+        "%2e%2e/attacker-kek/v9",
+        "%2e%2e",
+        "v1/",
+        "v1/decrypt",
+        "v1/decrypt?x=",
+        "v1?x=",
+        "v1#x",
+        "v1\\x",
+        "v-1",
+        " v1",
+    ] {
+        let kid = format!("{}/{}", KEY_URL, suffix);
+        let mut stored = record(WrapAlgorithm::A256Kw, &[0; 72]);
+        stored.kek_id.clone_from(&kid);
         assert_eq!(
-            provider.unwrap(&tampered, &context).await.unwrap_err(),
-            Error::AuthenticationFailed
+            offline.unwrap(&stored, &alice).await.unwrap_err(),
+            Error::WrongKek,
+            "stored {}",
+            kid
         );
+        let vault = Arc::new(FakeVault::answering(kid.clone()));
+        assert_eq!(
+            provider(vault, WrapAlgorithm::A256Kw)
+                .generate_data_key(&alice)
+                .await
+                .unwrap_err(),
+            Error::WrongKek,
+            "answered {}",
+            kid
+        );
+    }
+}
+
+/// Only an `unwrapkey` 400 says that a block does not authenticate. The service code
+/// is logged so that an operator can tell the other refusals apart.
+#[tokio::test]
+async fn service_refusals_are_classified_and_logged_by_code() {
+    struct Refusing(u16, &'static str);
+
+    #[async_trait]
+    impl HttpTransport for Refusing {
+        async fn send(&self, _request: HttpRequest) -> Result<HttpResponse> {
+            let body = format!(
+                r#"{{"error":{{"code":"{}","message":"secret detail"}}}}"#,
+                self.1
+            );
+            Ok(HttpResponse {
+                status: self.0,
+                body: body.into_bytes().into(),
+            })
+        }
+    }
+
+    let log = crate::http::tests::Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let alice = context("https://pods.example/alice/");
+    for (status, code, unwrap_error) in [
+        (400, "BadParameter", Error::AuthenticationFailed),
+        (403, "Forbidden", Error::ProviderUnavailable),
+        (429, "Throttled", Error::ProviderUnavailable),
+    ] {
+        let provider = AzureKeyVaultKeyProvider::with_transports(
+            AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+            AzureIdentitySource::InstanceMetadata,
+            Box::new(Refusing(status, code)),
+            Box::new(FakeIdentity),
+        )
+        .unwrap();
+        assert_eq!(
+            provider.generate_data_key(&alice).await.unwrap_err(),
+            Error::ProviderUnavailable
+        );
+        let stored = record(WrapAlgorithm::A256Kw, &[0; 72]);
+        assert_eq!(
+            provider.unwrap(&stored, &alice).await.unwrap_err(),
+            unwrap_error
+        );
+        let text = log.text();
+        for operation in ["wrapkey", "unwrapkey"] {
+            let expected = format!(
+                "operation=\"{}\" status={} code=\"{}\"",
+                operation, status, code
+            );
+            assert!(text.contains(&expected), "{}", text);
+        }
+        assert!(!text.contains("secret detail"), "{}", text);
+        assert!(!text.contains("identity-access-token"), "{}", text);
     }
 }
 
 #[tokio::test]
 async fn a_record_naming_another_key_or_algorithm_is_refused() {
-    let vault = std::sync::Arc::new(FakeVault::new());
+    let vault = Arc::new(FakeVault::new());
     let provider = provider(vault.clone(), WrapAlgorithm::RsaOaep256);
     let context = context("https://pods.example/alice/");
     let (_, wrapped) = provider.generate_data_key(&context).await.unwrap();
@@ -267,7 +459,10 @@ async fn a_record_naming_another_key_or_algorithm_is_refused() {
     let mut other_provider = wrapped.clone();
     other_provider.provider_id = "aws-kms".to_owned();
     assert_eq!(
-        provider.unwrap(&other_provider, &context).await.unwrap_err(),
+        provider
+            .unwrap(&other_provider, &context)
+            .await
+            .unwrap_err(),
         Error::WrongProvider
     );
 
@@ -293,7 +488,7 @@ async fn identity_request_shape() {
             self.0.lock().unwrap().push(request);
             Ok(HttpResponse {
                 status: 200,
-                body: br#"{"access_token":"t","expires_on":"4102444800"}"#.to_vec(),
+                body: br#"{"access_token":"t","expires_on":"4102444800"}"#.to_vec().into(),
             })
         }
     }
@@ -305,13 +500,13 @@ async fn identity_request_shape() {
             "https%3A%2F%2Fmanagedhsm.azure.net",
         ),
     ] {
-        let recorder = std::sync::Arc::new(Recorder(Mutex::new(Vec::new())));
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
         let mut options = AzureKeyVaultOptions::new(key_url, WrapAlgorithm::RsaOaep256);
         options.client_id = Some("00000000-0000-0000-0000-000000000001".to_owned());
         let provider = AzureKeyVaultKeyProvider::with_transports(
             options,
             AzureIdentitySource::InstanceMetadata,
-            Box::new(std::sync::Arc::new(FakeVault::new())),
+            Box::new(Arc::new(FakeVault::new())),
             Box::new(recorder.clone()),
         )
         .unwrap()
@@ -404,10 +599,15 @@ fn key_urls_are_validated() {
         "https://sparq-lws.vault.azure.net/keys/blob-kek?api-version=7.4",
         "https://user@sparq-lws.vault.azure.net/keys/blob-kek",
         "https://sparq-lws.vault.azure.net",
+        "https://sparq-lws.vault.azure.net/keys/..",
+        "https://sparq-lws.vault.azure.net/keys/blob-kek/..",
+        "https://sparq-lws.vault.azure.net/keys/blob%2dkek",
+        "https:///keys/blob-kek",
+        "missing-scheme",
     ] {
         assert_eq!(
             key_prefix(rejected).unwrap_err(),
-            Error::MalformedInput,
+            Error::InvalidEndpoint,
             "{}",
             rejected
         );
@@ -420,7 +620,10 @@ fn algorithms_outside_the_vetted_set_are_refused() {
         WrapAlgorithm::parse("RSA-OAEP-256").unwrap(),
         WrapAlgorithm::RsaOaep256
     );
-    assert_eq!(WrapAlgorithm::parse("A256KW").unwrap(), WrapAlgorithm::A256Kw);
+    assert_eq!(
+        WrapAlgorithm::parse("A256KW").unwrap(),
+        WrapAlgorithm::A256Kw
+    );
     for rejected in ["RSA-OAEP", "RSA1_5", "A128KW", "", "rsa-oaep-256"] {
         assert_eq!(
             WrapAlgorithm::parse(rejected).unwrap_err(),
@@ -434,7 +637,10 @@ fn algorithms_outside_the_vetted_set_are_refused() {
 #[test]
 fn the_commitment_separates_pods_schemes_and_domains() {
     let alice = commitment(&context("https://pods.example/alice/")).unwrap();
-    assert_ne!(alice, commitment(&context("https://pods.example/bob/")).unwrap());
+    assert_ne!(
+        alice,
+        commitment(&context("https://pods.example/bob/")).unwrap()
+    );
     assert_ne!(
         alice,
         commitment(&KeyContext {
@@ -453,16 +659,26 @@ fn the_commitment_separates_pods_schemes_and_domains() {
 
 #[tokio::test]
 async fn diagnostics_redact_the_vault_identity() {
-    let provider = provider(std::sync::Arc::new(FakeVault::new()), WrapAlgorithm::A256Kw);
+    let provider = provider(Arc::new(FakeVault::new()), WrapAlgorithm::A256Kw);
     assert_eq!(
         format!("{:?}", provider),
         "AzureKeyVaultKeyProvider([REDACTED])"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            AzureIdentitySource::AppService {
+                endpoint: "http://127.0.0.1:42/token".to_owned(),
+                header: "SECRET-HEADER".to_owned(),
+            }
+        ),
+        "AppService([REDACTED])"
     );
     let request = HttpRequest {
         method: "POST",
         url: format!("{}/wrapkey", KEY_URL),
         headers: vec![("authorization".to_owned(), "Bearer secret-token".to_owned())],
-        body: b"wrapped".to_vec(),
+        body: b"wrapped".to_vec().into(),
     };
     let rendered = format!("{:?}", request);
     assert!(!rendered.contains("secret-token"), "{}", rendered);

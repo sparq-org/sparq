@@ -1,16 +1,23 @@
 // Key Vault access for the sparq-lws-core `azure-kv` blob key provider.
 //
 // Grants ONE user-assigned managed identity the two data-plane operations the
-// provider calls — wrapKey and unwrapKey — and nothing else. No human principal
-// is granted either operation here; key administration stays with whoever holds
-// the vault's own administrator role, which does not include unwrapKey.
+// provider calls, wrapKey and unwrapKey. The RBAC role also allows reading the
+// key's metadata and public part.
+//
+// This template grants nothing to a human principal, but it does not remove a
+// grant that already exists. Key Vault Administrator, Key Vault Crypto Officer and
+// Key Vault Crypto User all include unwrapKey, and whoever can assign roles or
+// edit access policies on the vault can grant it. Review those assignments.
+//
+// It targets Microsoft.KeyVault/vaults. Managed HSM has its own local role
+// assignments; see README.md in this directory.
 //
 // Deploy beside an existing vault and identity:
 //   az deployment group create -g <RG> -f crypt-key-vault-access.bicep \
 //     -p vaultName=<VAULT> keyName=blob-kek \
 //        workloadPrincipalId=<IDENTITY_PRINCIPAL_ID> rbacAuthorization=true
 
-@description('Name of the existing Key Vault or Managed HSM-backed vault holding the key.')
+@description('Name of the existing Key Vault holding the key. Not a Managed HSM.')
 param vaultName string
 
 @description('Name of the existing key the server wraps data keys with.')
@@ -31,16 +38,17 @@ resource key 'Microsoft.KeyVault/vaults/keys@2023-07-01' existing = {
   name: keyName
 }
 
-// Key Vault Crypto User: wrapKey, unwrapKey, encrypt, decrypt, sign, verify and
-// read on keys. It is the narrowest built-in role that covers both calls; it
-// grants no key creation, rotation, deletion or export. Scoped to the single key.
-var cryptoUserRoleId = '12338af0-0e69-4776-bea7-57ae8d297424'
+// Key Vault Crypto Service Encryption User: keys/read, keys/wrap/action and
+// keys/unwrap/action only. Check with
+//   az role definition list --name "Key Vault Crypto Service Encryption User"
+// Scoped to the single key.
+var wrapUnwrapRoleId = 'e147488a-f6f5-4113-8e2d-b22465e65bf6'
 
 resource wrapUnwrap 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (rbacAuthorization) {
   scope: key
-  name: guid(key.id, workloadPrincipalId, cryptoUserRoleId)
+  name: guid(key.id, workloadPrincipalId, wrapUnwrapRoleId)
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cryptoUserRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', wrapUnwrapRoleId)
     principalId: workloadPrincipalId
     principalType: 'ServicePrincipal'
   }

@@ -29,10 +29,11 @@
       "Sid": "WorkloadIdentityMayWrapAndUnwrapDataKeys",
       "Effect": "Allow",
       "Principal": { "AWS": "arn:aws:iam::<ACCOUNT>:role/<TASK_ROLE>" },
-      "Action": ["kms:GenerateDataKey", "kms:Decrypt", "kms:DescribeKey"],
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
       "Resource": "*",
       "Condition": {
         "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["pod", "scheme"] },
+        "Null": { "kms:EncryptionContextKeys": "false" },
         "StringEquals": { "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT" }
       }
     },

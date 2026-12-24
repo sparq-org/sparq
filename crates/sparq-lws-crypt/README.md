@@ -72,15 +72,13 @@ AES-256-GCM with a fresh random nonce and canonical context AAD, and its `kek_id
 
 ### Cloud key providers (default-off)
 
-`--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an
-`EncryptionContext` of `{pod, scheme}` — KMS's own additional authenticated data — signed with SigV4
-from the workload identity's credentials; `Decrypt` also names the key, so a blob naming another key is refused. `--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM
-`wrapKey`/`unwrapKey` (`RSA-OAEP-256` or `A256KW`) over a managed identity. Those take no additional
-authenticated data, so the provider seals a domain-separated commitment to the `KeyContext`
-alongside the data key and compares it in constant time after unwrapping; both algorithms are
-integrity-protected, so the commitment cannot be substituted without the vault key. Each provider's
-`kek_id`, payload framing and refusal rules are documented on its provider type. Requests go through the
-`HttpTransport` seam, so a deployment can supply its own client and the contract tests run offline.
+`--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4 from the workload identity's credentials.
+`--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM `wrapKey`/`unwrapKey` over a managed identity. Those operations take no additional authenticated data, so the provider wraps an unkeyed commitment to the `KeyContext` with the data key and compares it after unwrapping. A wrapped key it issued fails closed under any other pod or scheme, but only `A256KW` also shows who made one (see the threat model).
+
+Each provider's `kek_id`, payload framing and refusal rules are on its type. Requests go through the `HttpTransport` seam; the default client follows no redirects and caps response bodies. A refused request logs its status and the service's error code through `tracing`, never its message, URL, credentials or key.
+
+**What is erased on drop:** `SecretKey`, the buffers these providers allocate for a data key (bodies, decoded blocks, parsed JSON strings), and their copies of the AWS secret access key.
+**What is not:** the HTTP and TLS client's own buffers, which hold the Azure `wrapKey` request and every response in plaintext; base64 and JSON scratch space; bearer and session tokens and the headers carrying them; memory the operating system has swapped or dumped.
 
 ### Key lifecycle
 
@@ -95,15 +93,18 @@ The native `sparq-lws-core/crypt` decorator stores wrapped DEKs in reserved inde
 outside HTTP and blob GC: `WrappedKey::to_bytes()`, random `dek_id`, pod, scheme (`lws`/`solid`),
 creation time, current flag and `reserved_seals`. It durably reserves `2^16` attempts before use;
 restart/expiry skips unused attempts, rotation starts a fresh key at `2^31`, and per-pod reservations
-and per-id unwraps share one TTL policy. Boot validates keys, then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together.
+and per-id unwraps share one TTL policy. Boot validates keys (a cloud provider with no key records yet must first wrap and unwrap a throwaway key), then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together.
 
 ### Threat model
 
 This layer protects blob bytes on lost/stolen volumes and snapshots, from cloud/backup operators
 with byte-plane access and no KMS grant, and from storage admins without the KEK. It does **not**
 protect against a root admin dumping process memory or reading the mmap'd index on the running host
-(P3 scope). **The sparq index directory holds the RDF graph in plaintext on disk; P1 requires it to
-sit on a CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index encryption
+(P3 scope). Someone who can **write** the index can replace a wrapped-key record. `local`, `aws-kms` and
+`A256KW` refuse one made without the KEK or KMS access. `RSA-OAEP-256`, the `azure-kv` default, gives
+confidentiality and binding of genuine records but **not** authenticity: an index writer who also holds
+the RSA public key can choose the key that protects a pod's new bodies. **The sparq index directory holds the RDF graph in plaintext on
+disk; P1 requires it to sit on a CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index encryption
 is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567). ETags derive from
 plaintext, so equal bodies get equal ETags across pods.
 

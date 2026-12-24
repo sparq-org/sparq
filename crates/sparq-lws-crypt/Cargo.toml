@@ -19,7 +19,7 @@ aws-kms = ["cloud"]
 azure-kv = ["cloud"]
 # Internal: the HTTP/JSON/base64 edges the two cloud providers share. Not selected
 # directly — enabling it alone compiles the transport seam with no provider.
-cloud = ["dep:base64", "dep:reqwest", "dep:serde_json"]
+cloud = ["dep:base64", "dep:reqwest", "dep:serde_json", "dep:tracing"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-trait = "0.1"
@@ -28,13 +28,14 @@ zeroize = "1"
 # The cloud providers speak the KMS and Key Vault REST data planes directly over the
 # workspace's existing client rather than a vendor SDK: SigV4 signing and the Key Vault
 # wrap payloads need only HMAC-SHA256 and SHA-256, which `aws-lc-rs` above already
-# provides. All three crates are ALREADY resolved in this workspace's native tree
-# (`reqwest` and `base64` through sparq-lws-core, `serde_json` across the workspace), so
+# provides. `tracing` records why a service refused a request. All four crates are ALREADY resolved in this workspace's native tree
+# (`reqwest`, `base64` and `tracing` through sparq-lws-core, `serde_json` across it), so
 # both features add NO new crate to Cargo.lock — only new code paths. `rustls-tls` matches
 # the single in-tree TLS stack, so no second provider is resolved.
 base64 = { version = "0.22", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 serde_json = { version = "1", optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 proptest = "1"
