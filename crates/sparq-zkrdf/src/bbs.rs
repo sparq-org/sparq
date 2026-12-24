@@ -5,6 +5,8 @@ use crate::curve::{self, scalar_bytes, text, Key, Point, Scalar, Term};
 use crate::{Error, Result};
 use elliptic_curve::hash2curve::{ExpandMsg, ExpandMsgXmd, Expander};
 use ff::Field;
+// The guest backend has methods of its own with these names.
+#[cfg_attr(target_os = "zkvm", allow(unused_imports))]
 use group::Group;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize, Serializer};
@@ -93,57 +95,74 @@ impl PublicKey {
     }
 }
 
-/// Signatures and proofs that passed every check except the pairing equation.
-///
-/// Give one value to all checks of a request, then call [`Pairings::finish`].
-/// Nothing is verified before `finish` returns `Ok`.
-#[derive(Default)]
-#[must_use = "nothing is verified before `finish` returns `Ok`"]
+/// Pairing equations of signatures and proofs that passed every other check.
+#[must_use = "nothing is verified before the equations are checked"]
 pub struct Pairings(Vec<(PublicKey, Point, Point)>);
 
 impl Pairings {
+    /// Verify several signatures or proofs with one pairing check.
+    ///
+    /// The result of `run` is returned only if the equations of all signatures
+    /// and proofs that it added hold. Otherwise the result is `invalid`.
+    pub fn check<T, E>(
+        invalid: E,
+        run: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mut pairings = Self::new();
+        let result = run(&mut pairings)?;
+        pairings.finish().map_err(|_| invalid)?;
+        Ok(result)
+    }
+
+    pub(crate) fn new() -> Self {
+        Self(vec![])
+    }
+
     fn add(&mut self, key: PublicKey, a: Point, b: Point) -> Option<()> {
         let valid = a != Point::identity() && b != Point::identity();
         valid.then(|| self.0.push((key, a, b)))
     }
 
-    /// Check e(A, key) = e(B, generator) for every collected pair.
-    ///
-    /// This is one equation over sums with 128-bit weights. The weights are a
-    /// hash of all pairs, so nobody can choose a pair after its weight. Every
-    /// point is in the subgroup of prime order, so a wrong pair passes with a
-    /// probability of 2^-128 for each hash that its author computes.
-    pub fn finish(self) -> Result<()> {
-        let (first, rest) = match self.0.split_first() {
-            None => return Ok(()),
-            Some(split) => split,
-        };
-        let mut seed = Sha256::new_with_prefix(b"SPARQ_ZKRDF_PAIRINGS_V1_");
-        // One pair needs no weight.
-        if !rest.is_empty() {
-            seed.update(size(self.0.len()));
-            for (key, ..) in &self.0 {
-                seed.update(key.to_bytes());
-            }
-            let points: Vec<_> = self.0.iter().flat_map(|(_, a, b)| [*a, *b]).collect();
-            let mut bytes = vec![];
-            curve::append(&points, &mut bytes);
-            seed.update(bytes);
+    // One weight of 128 bits for each pair after the first, which has the
+    // weight one. Each weight is a hash of all pairs.
+    fn weights(&self) -> Vec<Scalar> {
+        if self.0.len() < 2 {
+            return vec![];
         }
+        let mut seed = Sha256::new_with_prefix(b"SPARQ_ZKRDF_PAIRINGS_V1_");
+        seed.update(size(self.0.len()));
+        for (key, ..) in &self.0 {
+            seed.update(key.to_bytes());
+        }
+        let points: Vec<_> = self.0.iter().flat_map(|(_, a, b)| [*a, *b]).collect();
+        let mut bytes = vec![];
+        curve::append(&points, &mut bytes);
+        seed.update(bytes);
         let weight = |i: usize| {
             let hash = seed.clone().chain_update(size(i)).finalize();
             let mut wide = [0; 48];
             wide[32..].copy_from_slice(&hash[..16]);
             curve::scalar_from_wide(&wide)
         };
-        let weights: Vec<_> = (1..self.0.len()).map(weight).collect();
+        (1..self.0.len()).map(weight).collect()
+    }
+
+    // Check e(A, key) = e(B, generator) for every pair in one equation over
+    // weighted sums. Nobody can choose a pair after its weight, and every
+    // point is in the subgroup of prime order. So a wrong pair passes with a
+    // probability of 2^-128 for each hash that its author computes.
+    pub(crate) fn finish(self) -> Result<()> {
+        let (first, rest) = match self.0.split_first() {
+            None => return Ok(()),
+            Some(split) => split,
+        };
+        let weights = self.weights();
         let mut keys: Vec<PublicKey> = vec![];
         for (key, ..) in &self.0 {
             if !keys.contains(key) {
                 keys.push(*key);
             }
         }
-        // The first pair has the weight one.
         let sum = |start: Option<Point>, terms: Vec<(Point, Scalar)>| {
             let (points, scalars): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
             start.unwrap_or_else(Point::identity) + curve::sum(&points, &scalars)
@@ -302,7 +321,7 @@ impl Parameters {
         if crate::tests::FORGED.get().is_some() {
             return Ok(b);
         }
-        let mut pairings = Pairings::default();
+        let mut pairings = Pairings::new();
         pairings
             .add(self.key, sig.0, b - sig.0 * sig.1)
             .ok_or(Error::InvalidSignature)?;
@@ -517,12 +536,12 @@ pub fn sign(key: &SecretKey, header: &[u8], messages: &[&[u8]]) -> Result<[u8; 8
 
 /// Check a draft signature over the entire message list.
 pub fn verify(key: PublicKey, header: &[u8], messages: &[&[u8]], sig: &[u8; 80]) -> Result<()> {
-    let mut pairings = Pairings::default();
-    verify_with(key, header, messages, sig, &mut pairings)?;
-    pairings.finish()
+    Pairings::check(Error::InvalidSignature, |pairings| {
+        verify_with(key, header, messages, sig, pairings)
+    })
 }
 
-/// Like [`verify`], but leaves the pairing equation to [`Pairings::finish`].
+/// Like [`verify`], but leaves the pairing equation to [`Pairings::check`].
 pub fn verify_with(
     key: PublicKey,
     header: &[u8],
@@ -594,13 +613,13 @@ pub fn proof_verify(
     messages: &[Option<&[u8]>],
     bytes: &[u8],
 ) -> Result<()> {
-    let mut pairings = Pairings::default();
-    proof_verify_with(key, header, ph, messages, bytes, &mut pairings)?;
-    pairings.finish().map_err(|_| Error::InvalidProof)
+    Pairings::check(Error::InvalidProof, |pairings| {
+        proof_verify_with(key, header, ph, messages, bytes, pairings)
+    })
 }
 
 /// Like [`proof_verify`], but leaves the pairing equation to
-/// [`Pairings::finish`].
+/// [`Pairings::check`].
 pub fn proof_verify_with(
     key: PublicKey,
     header: &[u8],

@@ -1762,7 +1762,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     let mut commitments = vec![];
     let mut responses = HashMap::new();
     let mut issuers = HashSet::new();
-    let mut pairings = bbs::Pairings::default();
+    let mut pairings = bbs::Pairings::new();
     for (graph, proof) in p.view.iter().zip(&p.signatures) {
         let key = request.view_key(graph.issuer, &mut issuers)?;
         let layout = graph.layout(request.profile, key.key)?;

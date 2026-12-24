@@ -111,7 +111,7 @@ fn collected_pairs_are_valid_only_if_each_pair_is() {
         (key.public_key(), a, a * key.0)
     };
     let check = |pairs: &[(PublicKey, Point, Point)]| {
-        let mut pairings = Pairings::default();
+        let mut pairings = Pairings::new();
         for (key, a, b) in pairs {
             pairings.add(*key, *a, *b).unwrap();
         }
@@ -135,7 +135,43 @@ fn collected_pairs_are_valid_only_if_each_pair_is() {
         }
         let key = pairs[0].0;
         for (a, b) in [(Point::identity(), error), (error, Point::identity())] {
-            assert!(Pairings::default().add(key, a, b).is_none());
+            assert!(Pairings::new().add(key, a, b).is_none());
+        }
+    }
+}
+
+#[test]
+fn the_weights_of_pairs_depend_on_every_input() {
+    let pair = |i: u64| {
+        let key = SecretKey(Scalar::from(i));
+        let point = |j: u64| Point::generator() * Scalar::from(j);
+        (key.public_key(), point(i + 1), point(i + 2))
+    };
+    let weights = |pairs: &[_]| -> Vec<_> {
+        let weights = Pairings(pairs.to_vec()).weights();
+        weights.iter().map(scalar_bytes).collect()
+    };
+    let pairs = [5, 9, 5].map(pair);
+    let expected = weights(&pairs);
+    // Computed with another implementation of the curve and the hash.
+    let known = [
+        "cc2ece1fcf9334ed22c7d720cde4393f",
+        "9db166e0715cb8428b147b8648466747",
+    ];
+    for (weight, known) in expected.iter().zip(known) {
+        assert_eq!(hex::encode(weight), format!("{:0>64}", known));
+    }
+    assert!(weights(&pairs[..1]).is_empty());
+    assert_ne!(weights(&pairs[..2])[0], expected[0]);
+    for i in 0..3 {
+        let mut keys = pairs;
+        keys[i].0 = pair(7).0;
+        let mut left = pairs;
+        left[i].1 = -left[i].1;
+        let mut right = pairs;
+        right[i].2 = -right[i].2;
+        for changed in [keys, left, right].map(|p| weights(&p)) {
+            assert!(changed.iter().zip(&expected).all(|(a, b)| a != b));
         }
     }
 }

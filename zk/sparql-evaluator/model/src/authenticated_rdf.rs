@@ -738,7 +738,8 @@ pub enum Phase {
     /// One document: RDFC-1.0 and SHA-256 for `eddsa-rdfc-2022`, or leaves, root
     /// and signed message for the Merkle suite, then the issuer check.
     Document,
-    /// One issuer proof verification (hidden mode only).
+    /// One issuer proof verification (hidden mode only). For `bbs-2023` the
+    /// pairing check follows once for all documents, as a part of `Mapping`.
     Signature,
     /// Sorting, the dataset commitment and the scoped union.
     Mapping,
@@ -935,23 +936,21 @@ fn authenticate_checked(
         policy.signature_mode,
     )?;
     observe(Phase::Request);
-    let mut pairings = sd::Pairings::default();
-    let mut verified = dataset
-        .credentials
-        .iter()
-        .map(|credential| {
+    let mut verified = sd::check(|pairings| {
+        let credentials = dataset.credentials.iter();
+        let checked = credentials.map(|credential| {
             verify(
                 credential,
                 table,
                 policy.cryptosuite,
                 policy.signature_mode,
                 disclosure,
-                &mut pairings,
+                pairings,
                 observe,
             )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    sd::finish(pairings)?;
+        });
+        checked.collect::<Result<Vec<_>, _>>()
+    })?;
     if verified.iter().map(|v| v.quads.len()).sum::<usize>() > MAX_TOTAL_QUADS {
         return Err(Rejected("expanded document statement capacity"));
     }

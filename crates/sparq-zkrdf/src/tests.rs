@@ -407,7 +407,7 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
             proof,
             &layout.disclosed,
             p.challenge,
-            &mut Default::default(),
+            &mut bbs::Pairings::new(),
         )
     };
     assert!(check(&proof).is_ok());

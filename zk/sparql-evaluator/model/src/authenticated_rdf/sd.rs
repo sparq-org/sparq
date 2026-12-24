@@ -342,9 +342,10 @@ pub fn verify_bbs_view(
     bbs::proof_verify_with(issuer, &header, ph, &messages, proof, pairings).map_err(|_| INVALID)
 }
 
-/// Check the pairing equations of all BBS signatures of a request at once.
-pub fn finish(pairings: Pairings) -> Outcome<()> {
-    pairings.finish().map_err(|_| INVALID)
+/// Run the checks of a request, then the pairing equations of all its BBS
+/// signatures at once.
+pub fn check<T>(run: impl FnOnce(&mut Pairings) -> Outcome<T>) -> Outcome<T> {
+    Pairings::check(INVALID, run)
 }
 
 pub(super) fn verify(

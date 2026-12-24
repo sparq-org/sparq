@@ -380,8 +380,8 @@ result or `authenticatedMatches` kind as `Rejection::Malformed` before
 validating the digest.
 SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER
 of an original ASK request, this adapter admits `-1`, while `- 1` and `+ 7` give
-`Rejection::UnsupportedQuery`, as does the native API. The other zkRDF
-methods admit all three.
+`Rejection::UnsupportedQuery`. The native API refuses them as
+`UnsupportedComparison`. The other zkRDF methods admit all three.
 Keep refusal details local. Verify the received envelope against the
 original request. Native `Presentation::decode` also needs that request
 to recover the correct encoding from cached JSON.
