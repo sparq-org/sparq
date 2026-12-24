@@ -345,8 +345,20 @@ The decrypted root object is:
 commit fields and the root block ID. An epoch-transition commit additionally binds the
 old/new epoch, old/new topics, new verification-key set, history policy, and an admin
 signature. Implementations reject nonce reuse, duplicate `(object, chunk)` positions,
-wrong associated data, invalid signatures, unknown epochs, missing causal parents after
-repair, or invalid CRDT operations.
+wrong associated data, invalid signatures, unknown epochs, or missing causal parents after
+repair.
+
+As built (`sparq_e2ee_ng::repo`, #2685):
+
+- Field 8 names what field 9 holds: `sparq-crdt-delta/1` for at most one CRDT delta
+  envelope, or `urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for one
+  transition record. Any other token is invalid.
+- An operation object that cannot be read, or that the CRDT refuses, does not
+  invalidate its commit. The commit counts and changes nothing, on every replica, so
+  that a publisher cannot cut off the commits others built on top. An unreadable
+  transition record does invalidate its commit.
+- A transition is a commit of the new epoch, signed by the admin, whose parents close
+  the old epoch. Of competing transitions the smallest digest of the signed fields wins.
 
 ### 8.4 Client/broker messages
 

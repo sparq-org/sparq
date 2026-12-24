@@ -18,7 +18,11 @@
 //! * [`object`] — the **object chunker**: a large object plaintext split into
 //!   randomized leaf blocks and linked by **Merkle node** blocks whose child
 //!   digests are authenticated inside the encrypted parent;
-//! * [`epoch`] — signed **epoch transitions** (the revocation mechanism).
+//! * [`epoch`] — signed **epoch transitions** (the revocation mechanism);
+//! * [`repo`] — the **commit DAG** of one branch: which commits count, in which
+//!   order they are replayed, epoch transitions, and snapshots;
+//! * `crdt` (feature `crdt`, off by default) — replays a branch into a
+//!   `sparq-crdt` dataset.
 //!
 //! ## Honesty & audit boundary — read first
 //!
@@ -32,10 +36,8 @@
 //! SPARQL into ciphertext-side evaluation — the profile keeps querying *local*
 //! over decrypted, materialized state.
 //!
-//! The primitives here are the *capability / envelope (including the object
-//! chunker) / epoch* layer only. The sync, broker-protocol, CRDT, and
-//! materialization layers of the profile (§6, §8.4–8.5) are **not** implemented
-//! in this crate.
+//! The sync and broker-protocol layers of the profile (§6, §8.4–8.5) are **not**
+//! implemented in this crate: [`repo`] works on commits that the caller moves.
 //!
 //! ## Crate-boundary invariant
 //!

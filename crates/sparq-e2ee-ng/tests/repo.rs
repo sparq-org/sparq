@@ -1451,7 +1451,12 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
         assert_eq!(inbox.snapshot(&t.open(), limits).unwrap(), Err(vec![missing]));
         inbox.add_block(&block.encode()).unwrap();
     }
-    assert_eq!(inbox.snapshot(&t.open(), limits).unwrap(), Ok(s.clone()));
+    let (sealed_snapshot, read) = inbox.snapshot(&t.open(), limits).unwrap().unwrap();
+    assert_eq!(read, s);
+    // What is handed out can be stored and opened again: the exact signed blocks.
+    let digests = |o: &SealedObject| -> Vec<_> { o.blocks.iter().map(|b| b.digest()).collect() };
+    assert_eq!(digests(&sealed_snapshot), digests(object));
+    assert_eq!(t.open().open_snapshot(&k, &sealed_snapshot, limits).unwrap(), s);
     let join = |t: &Sealed, s| Repo::join_transition(trust(), &t.open(), s, RepoLimits::default());
     assert!(join(&b, s.clone()).is_err(), "not a transition");
     let other = BranchTrust { admin: publisher(0).public(), ..trust() };

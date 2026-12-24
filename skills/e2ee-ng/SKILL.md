@@ -1,6 +1,6 @@
 ---
 name: e2ee-ng
-description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, or authoring epoch transitions for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. This crate is the capability/envelope/epoch layer ONLY — sync, broker protocol, CRDT, and materialization are NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
+description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Sync and the broker protocol are NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
 ---
 
 # sparq-e2ee-ng — E2EE-NG profile primitives (capability / envelope / epoch)
@@ -24,9 +24,8 @@ else is built on.
 > selection + the soundness review are gated by **`sq-qhy4`**. This crate does
 > **not** claim cryptographic soundness or zero-knowledge, and it does **not**
 > turn SPARQL into ciphertext-side evaluation: the profile keeps querying *local*
-> over decrypted, materialized state. It is the **primitives** layer only — the
-> sync, broker-protocol, CRDT, and materialization layers (design §6, §8.4–8.5)
-> are **not** in this crate. Encryption + key material live **only** behind this
+> over decrypted, materialized state. The sync and broker-protocol layers
+> (design §6, §8.4–8.5) are **not** in this crate. Encryption + key material live **only** behind this
 > crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
 
 ## Quickstart
@@ -126,6 +125,57 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   for different plaintexts; use the randomized APIs for production.
 - **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
+- **`repo`** — the commit DAG of one branch: `Repo` (`admit`, `missing`, `draft`,
+  `draft_transition`, `prune`), `Inbox` (blocks in any order → commits),
+  `Materialized` over your own `Apply` state, `Snapshot`, `BranchTrust`,
+  `EpochAuthority`.
+- **`crdt`** (feature `crdt`, off by default) — `CrdtDataset`, an `Apply` that
+  replays a branch into a `sparq-crdt` dataset; `dataset_id`.
+
+## Replicating a branch
+
+`Repo` decides which signed commits count and in which order they are replayed. It
+does no networking: move the blocks yourself.
+
+```rust,ignore
+let mut repo = Repo::new(trust, epoch_0_authority, RepoLimits::default())?;
+let mut inbox = Inbox::new(trust.repo, trust.branch, max_bytes);
+inbox.add_read_secret(epoch, k_read.clone());
+let mut dataset = Materialized::new(CrdtDataset::new(&trust.repo, &trust.branch));
+
+// Receiving. Blocks and commits can arrive in any order.
+inbox.want(announced);
+inbox.add_block(&bytes)?;                     // fetch what inbox.missing() names
+for (sealed, commit) in inbox.take_ready() {
+    store(sealed);
+    let report = repo.admit(commit);          // see report.status, report.superseded
+}
+for id in repo.missing().collect::<Vec<_>>() { inbox.want(id); }
+dataset.update(&repo)?;                       // dataset.state().state(): the quads
+
+// Writing. If someone else supplied k_read, check it once before the first write.
+repo.confirm_read_secret(&grant, &k_read, &commit_root_object)?;
+let draft = repo.draft(vec![envelope.encode()])?;
+let sealed = draft.seal(&k_read, &publisher)?;
+```
+
+- **Same commits, same result.** What counts depends on the set of admitted
+  commits, not on arrival order. Local limits (`RepoLimits`) only delay a commit.
+- **Epoch 0 needs the same publisher set everywhere.** `EpochAuthority::from_grants`
+  must get the grants of *all* publishers, over a channel no relay controls; it
+  cannot detect a missing one.
+- **A transition closes its epoch.** An old-epoch commit counts only if the
+  transition descends from it. The others are in `Report::superseded`, and nothing
+  re-issues them for you. Ask the user before re-issuing if there are
+  `conflicting_transitions()` or if the commit had already counted.
+- **Skipped is not rejected.** A commit whose payload cannot be read or is refused by
+  the state still counts, with its descendants, and changes nothing
+  (`Materialized::skipped`).
+- **Writes stop when a later epoch is known.** `draft` then fails until its
+  transition has been admitted. Report new grants with `note_grant`.
+- **Pruning is final.** `prune(&snapshot)` drops the covered commits. Persist the
+  snapshot first, and prune only what is known to have reached the admin; otherwise
+  `rebuild_required()` can name a transition this replica cannot adopt.
 
 ## Gotchas
 
