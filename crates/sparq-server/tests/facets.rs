@@ -76,7 +76,19 @@ async fn class_filtered_request_returns_exact_hand_computed_counts() {
         "application/json; charset=utf-8"
     );
 
-    let actual: Value = response.json().await.unwrap();
+    #[allow(unused_mut)]
+    let mut actual: Value = response.json().await.unwrap();
+    #[cfg(feature = "facets-numeric")]
+    {
+        let numeric = actual.as_object_mut().unwrap().remove("numeric").unwrap();
+        assert_eq!(numeric.as_array().unwrap().len(), 1, "{numeric}");
+        let age = &numeric[0];
+        assert_eq!(age["predicate"], "http://ex/age");
+        assert_eq!((&age["min"], &age["max"]), (&json!(30.0), &json!(40.0)));
+        assert_eq!(age["count"], 2);
+        assert_eq!(age["buckets"][0]["count"], 1);
+        assert_eq!(age["buckets"][9]["count"], 1);
+    }
     let expected = json!({
         "candidates": 2,
         "types": [

@@ -1144,6 +1144,8 @@ returns its `FacetResponse` JSON: candidate-subject count plus ranked type, pred
 object-value distributions. `class` is an optional `rdf:type` class IRI; every `constraints` pair is
 `[predicate IRI, object N-Triples term]` and the pairs are AND-combined; `facet_predicates: null`
 requests values for every candidate predicate; `top_k` bounds every retained distribution.
+Build with `facets-numeric` to add a `numeric` array to the response: `min`, `max`, `count` and ten
+equal-width `buckets` for each requested predicate that has finite numeric values.
 
 ```sh
 cargo run -p sparq-server --features facets -- data.ttl --facets
@@ -1960,7 +1962,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   `sparq-introspect` crate and serves the OPT-IN VoID + Service-Description discovery
   endpoints (still gated at runtime by `--federation-descriptors`; see "Federation
   discovery"). `facets` (default **off**, `sq-lsp7k.5.2`) uses the same light
-  `sparq-introspect` dependency for `POST /facets`, still gated at runtime by `--facets`.
+  `sparq-introspect` dependency for `POST /facets`, still gated at runtime by `--facets`;
+  `facets-numeric` (default **off**) implies it and adds numeric ranges to the response.
   `complete` (default **off**, `sq-lsp7k.9.3`) pulls `sparq-text` with its default
   features disabled and serves `GET /complete`, still gated at runtime by `--complete`.
   Run feature tests: `cargo test -p sparq-server --features time-travel` / `--features geo` /

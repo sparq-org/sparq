@@ -226,6 +226,8 @@ federation-descriptors = ["server", "dep:sparq-introspect"]
 # route, while `--facets` / `SPARQ_FACETS=1` enables the route at runtime. Without the feature,
 # there is no introspection dependency or route and the default server binary stays unchanged.
 facets = ["server", "dep:sparq-introspect"]
+# Adds numeric ranges and histograms (`numeric`) to the `POST /facets` response. Default OFF.
+facets-numeric = ["facets", "sparq-introspect/numeric-facets"]
 # sq-lsp7k.9.3: `complete` (default OFF) exposes prefix completion at
 # `GET /complete?q=<prefix>&limit=<k>`. The AppState-owned CompletionIndex is built lazily from
 # one pinned generation and rebuilt after an update publishes a newer generation. It is DOUBLE

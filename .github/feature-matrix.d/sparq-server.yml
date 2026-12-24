@@ -34,6 +34,12 @@
   features: "facets"
   test: true
 
+# The default-OFF numeric range/histogram summaries in the same response.
+- name: "sparq-server (facets-numeric — numeric ranges on POST /facets)"
+  crate: "sparq-server"
+  features: "facets-numeric"
+  test: true
+
 # sq-lsp7k.9.3: the default-OFF prefix-completion endpoint (`GET /complete`). The
 # route, config/env flag, AppState generation cache, pure-index sparq-text dependency, direct
 # config tests, and `tests/complete.rs` stale-generation end-to-end witness are all cfg-gated.
