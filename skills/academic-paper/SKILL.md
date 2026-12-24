@@ -113,8 +113,8 @@ see gate 4):
 ```json
 { "value": 98, "unit": "passing-assertions", "environment": "canonical",
   "kind": "conformance-ratchet-floor",
-  "source": "crates/sparq-shacl/tests/w3c_core.rs::BASELINE_PASS (mirrored in scoreboard.rs)",
-  "binding": { "kind": "rust-anchor", "file": "crates/sparq-shacl/tests/w3c_core.rs", "anchor": "BASELINE_PASS" },
+  "source": "crates/sparq-conformance-floors/src/lib.rs::shacl::CORE_FLOOR (enforced by sparq-shacl/tests/w3c_core.rs)",
+  "binding": { "kind": "rust-anchor", "file": "crates/sparq-conformance-floors/src/lib.rs", "anchor": "CORE_FLOOR" },
   "note": "machine-independent: a const a CI test asserts, not a timing." }
 ```
 
@@ -149,19 +149,32 @@ canonical today and are exactly what `paper-evidence.json` holds.
    catch; do not read its green as a semantic-correctness guarantee.
 4. **Value↔source binding gate — `scripts/verify-paper-evidence.py`** (bead sq-gum8.13, F1).
    Layer 1 checks a `source` is *present*; this layer checks the value still *matches* it.
-   Each canonical record carries a machine-checkable `binding`, one of:
-   - `json-pointer` `{file, pointer}` — the value must EQUAL the RFC-6901-pointed scalar in a
-     committed JSON (derivation-strength);
-   - `rust-anchor` `{file, anchor}` — the anchor (const/test-fn name) must EXIST in the file AND
-     the value must appear within its window (**honest limitation: literal-adjacency only** —
-     it can in principle false-pass if the same literal sits nearby for another reason; strictly
-     weaker than json-pointer, strictly stronger than unchecked free text);
-   - `doc-anchor` `{file, quote}` — the exact quote must be present (existence-strength only).
+   Each canonical record carries a machine-checkable `binding`. Prefer the kinds near the top:
+   - `json-pointer` `{file, pointer}` — the value must EQUAL the pointed scalar in a committed
+     JSON. RFC 6901, but an array element is picked by a field, not by index:
+     `/suites/[label=W3C SHACL core]/ratchet_floor`;
+   - `json-count` `{file, pointer, where? | keys?}`, `rust-enum` `{file, anchor}`, `text-count`
+     `{file, pattern}`, `path-count` `{file}` — the value must EQUAL the number of array rows or
+     object keys, enum variants, regex matches (distinct captures if there is a group), or files
+     matching a glob;
+   - `rust-anchor` `{file, anchor, match?}` — a `const` must be initialised to the value. For a
+     test fn, `match` marks the literal that counts: `"recall >= {value}"`. A match that is part
+     of a longer name or of arithmetic does not count;
+   - `rust-tests` `{file, tests}` — for a boolean invariant: every named test exists, has no
+     `ignore` (conditional or not) and asserts something. It does not run them; CI does. `cfg` is
+     not evaluated, so check that a CI job enables the test's features;
+   - `doc-anchor` `{file, quote}` — the quote must be present and carry the value as its only
+     number. Weakest: the doc is hand-written, so its number can itself be stale.
+
+   Every file, const, fn, test, JSON key and row label a binding names must also be named in the
+   record's `source`, which is the text a paper prints. Files outside the repository are refused. When a floor or count moves, this gate fails until the
+   record is updated; then re-read every paper sentence that uses the key.
 
    **Fail-closed:** a canonical record without a passing binding aborts the paper build unless
-   it is on the shrink-only allowlist (`scripts/paper-evidence-binding-allowlist.json`); the
-   verifier fails if that allowlist ever GROWS (F3/sq-gum8.15 drives it to empty; F2/sq-gum8.14
-   exports the scoreboard consts so the conformance floors become `json-pointer`s). Wired into
+   it is on the shrink-only allowlist (`scripts/paper-evidence-binding-allowlist.json`), which
+   cannot grow; `--strict` also requires it to be empty, and `--self-test` applies `--strict` to
+   the real file, so CI keeps it empty. Do not add to it: bind the record, or
+   withdraw the claim if its evidence is gone. Wired into
    `build-papers.mjs`; `--self-test` is the CI gate (a value-DRIFT fixture and a missing-anchor
    fixture each exit non-zero). Like gate 3 it is **MECHANICAL** — value↔source match only; a
    *semantic* overclaim (a true number framed misleadingly) stays the Stage-5 human review.

@@ -31,6 +31,13 @@
 //  divergence is the UNSET default (`prohibit`, not the IM default `invalid`) — kept
 //  deliberately per the Option-1 decision on issue #1375 and documented in the sparq-policy
 //  crate README conformance note.
+// REVISION 2.2 — constrained permissions are no longer stored as re-checked conditional grants
+//  (issue #6743), so the abstract, C4, the §3 table, §4.4, the §5.1 table, Limitation #3 and the
+//  conclusion now state what the bridge does instead: it stores no grant for them. §4.5 says the
+//  same of count-limited grants, and the §4.6 example uses one policy per rule. The whole paper
+//  was then read against the bridge code: only an unconditional permission, in a policy with no
+//  prohibition, is stored (§4.1, §4.2, Limitations #1 and #3), and the request-time path and the
+//  opt-in HTTP endpoints are named as outside its scope.
 // Single-source Typst. Numbers come ONLY from #headline(...) / #ev(...) (paper-evidence.json),
 // never hard-coded. Compiles to BOTH a PDF (the download) and semantic HTML (the in-site page).
 // EMPIRICAL-HONESTY (sq-gum8): no wall-clock claim (work-box timings are non-canonical and are
@@ -69,30 +76,29 @@ answers a richer question — _may this party use this asset, for purpose P, unt
 obligation O discharged, disclosing only to recipient R?_ Existing ODRL enforcement systems
 answer it with a separate policy engine evaluated per request. We compile instead: a matched
 ODRL rule is materialised into the very triples the host SPARQL engine's existing Web Access
-Control (WAC) / Access Control Policy (ACP) enforcement already understands — a Permission
-becomes an `auth:<mode>` grant in a queryable access-control view, a Prohibition an explicit
-`auth:deny<mode>` triple, and a faithfully-mappable recipient or time constraint a re-checked
-conditional grant rather than a frozen decision — so one decision surface, ordinary RDF
-answered by the engine's own SPARQL evaluator, serves WAC, ACP, and ODRL at once, and every
-compiled decision is queryable, provenance-tagged RDF (§4.6 walks one policy end-to-end, from
-Turtle to compiled triples to a SPARQL audit query and its result). The contribution is the
-fail-closed lifecycle discipline that compilation — unlike per-request evaluation — demands:
-materialise only definite decisions under a deliberately partial, narrowest-mode action map;
-realise ODRL's `prohibit` conflict strategy structurally through the target layer's unchanged
-allow-minus-deny set subtraction, disclosing that it is the only strategy implemented — a
-policy declaring a strategy the bridge cannot honour (`perm`, or `invalid` with a detected
-conflict) is loudly refused rather than silently coerced, while an unset `odrl:conflict`
-operates under `prohibit` rather than the ODRL-IM default `invalid` (§4.2, §6); retract
-asymmetrically on policy refresh, dropping stale grants
-eagerly while a materialised deny survives any re-evaluation that cannot prove the prohibition
-withdrawn; and consume stateful `odrl:count` budgets atomically. We position the design
-against the ODRL enforcement systems it is nearest to (OAC, ODRE, ODRL/Solid and UMA
+Control (WAC) / Access Control Policy (ACP) enforcement already understands — an unconditional
+Permission becomes an `auth:<mode>` grant in a queryable access-control view, a Prohibition an
+explicit `auth:deny<mode>` triple, and a Permission bound to a recipient, a purpose, or an end
+time no stored grant at all, because the triple could not carry the constraint — so one
+decision surface, ordinary RDF answered by the engine's own SPARQL evaluator, serves WAC, ACP,
+and ODRL at once, and every compiled decision is queryable, provenance-tagged RDF (§4.6 walks
+one example end-to-end, from Turtle to compiled triples to a SPARQL audit query and its
+result). The contribution is the fail-closed lifecycle discipline that compilation — unlike
+per-request evaluation — demands: materialise a grant only from a definite decision, under a
+deliberately partial, narrowest-mode action map; realise ODRL's `prohibit` conflict strategy
+structurally through the target layer's unchanged allow-minus-deny set subtraction, disclosing
+that it is the only strategy implemented — a policy declaring a strategy the bridge cannot
+honour (`perm`, or `invalid` with a detected conflict) is loudly refused rather than silently
+coerced, while an unset `odrl:conflict` operates under `prohibit` rather than the ODRL-IM
+default `invalid` (§4.2, §6); retract asymmetrically on policy refresh, dropping stale grants
+eagerly while a materialised deny survives an ambiguous re-evaluation; and consume stateful
+`odrl:count` budgets atomically. We position the design against the ODRL enforcement systems it is nearest to (OAC, ODRE, ODRL/Solid and UMA
 integrations) and, for the retraction rule, against the literature it actually lives in —
 authorization-decision caching, consistent-authorization staleness, and materialised-view
-maintenance. The evaluation is deliberately modest and we hold the line on it: the only
-direct evidence for the bridge today is four machine-checked answer-safety invariants over
-constructed scenarios; the CI-ratcheted WAC/ACP decision-parity floors of the target layer
-are context about the surface being compiled into, not bridge evidence; and the comparative
+maintenance. The evaluation is deliberately modest and we hold the line on it: the only direct
+evidence for the bridge today is four machine-checked answer-safety invariants over
+constructed scenarios; the CI-ratcheted WAC/ACP decision-parity floors of the target layer are
+context about the surface being compiled into, not bridge evidence; and the comparative
 decision-agreement study of §5.3 is specified but not run — this draft is not submittable
 until it has. No performance number appears, and no security, soundness, or cryptographic
 property is asserted.
@@ -111,15 +117,15 @@ yes/no) rather than inspectable artefacts.
 
 This paper describes a bridge built on a different principle: *compile, don't co-evaluate*.
 The host engine already maintains a queryable access-control _view_ — a named graph of
-`principal auth:<mode> target` triples (and `auth:deny<mode>` duals) materialised from
-WAC/ACP sources, against which a single decision procedure computes each principal's
-accessible set as union-of-allow minus union-of-deny. The bridge evaluates an ODRL request
-fail-closed and, on a definite Permit or matched Prohibition, appends the corresponding grant
-or deny triple to that same view, mirrored into a provenance graph so bridged triples remain
-structurally distinguishable from static ones. No new enforcement engine is introduced; the
-existing view is the single decision surface, and because it is ordinary RDF in the engine's
-own store, _the decisions themselves are queryable_ — §4.6 shows the artefact rather than
-asserting it.
+`principal auth:<mode> target` triples (and `auth:deny<mode>` duals) materialised from WAC/ACP
+sources, against which a single decision procedure computes each principal's accessible set as
+union-of-allow minus union-of-deny. The bridge evaluates an ODRL request fail-closed and, on a
+definite Permit that nothing can later end or on a matched Prohibition, appends the
+corresponding grant or deny triple to that same view, mirrored into a provenance graph so
+bridged triples remain structurally distinguishable from static ones. No new enforcement
+engine is introduced; the existing view is the single decision surface, and because it is
+ordinary RDF in the engine's own store, _the decisions themselves are queryable_ — §4.6 shows
+the artefact rather than asserting it.
 
 Compilation is not free. A per-request evaluator faces each question fresh; a compiled view
 must answer three lifecycle questions that, to our knowledge, the nearest prior systems do
@@ -131,17 +137,18 @@ triple? And what happens to constraints that are genuinely _stateful_, such as a
 contribution.
 
 *Contributions.* Each is refutable and forward-references its evidence; none is a performance
-claim, none claims a novel usage-control semantics, and none asserts a security, soundness,
-or attestation property. This is a research-track submission-in-preparation about a design
-point and its lifecycle discipline — it is _not_ an in-use contribution: the artefact is a
-library-level, single-node integration with no deployment, no HTTP wire, and no users, and we
-do not claim otherwise.
+claim, none claims a novel usage-control semantics, and none asserts a security, soundness, or
+attestation property. This is a research-track submission-in-preparation about a design point
+and its lifecycle discipline — it is _not_ an in-use contribution: the artefact is a
+library-level, single-node integration with no deployment, no HTTP wire conformance, and no
+users, and we do not claim otherwise.
 
 - *C1 — Compilation into an existing queryable decision surface* (§4.1, worked end-to-end in
-  §4.6). A matched ODRL Permission/Prohibition materialises as grant/deny triples in the
-  host's existing WAC/ACP view, under a deliberately partial, narrowest-mode action mapping
-  (`odrl:use` is refused, not widened). One decision procedure serves three policy languages,
-  and decisions are auditable RDF with bridged-versus-static provenance separation.
+  §4.6). A matched unconditional Permission, or a matched Prohibition, materialises as grant
+  or deny triples in the host's existing WAC/ACP view, under a deliberately partial,
+  narrowest-mode action mapping (`odrl:use` is refused, not widened). One decision procedure
+  serves three policy languages, and decisions are auditable RDF with bridged-versus-static
+  provenance separation.
 - *C2 — The `prohibit` conflict strategy by construction* (§4.2). Given ODRL's `prohibit`
   (prohibition-overrides) strategy, the bridge realises it without a bespoke resolver, by the
   target layer's unchanged allow-minus-deny set subtraction; asserted as a machine-checked
@@ -150,17 +157,17 @@ do not claim otherwise.
   `invalid` with a detected conflict, or an unrecognised value) is loudly refused,
   materialising nothing, and an _unset_ `odrl:conflict` operates under `prohibit` rather
   than the ODRL-IM default `invalid` — a first-class limitation (§4.2, §6), not a footnote.
-- *C3 — Asymmetric, fail-closed retraction on policy refresh* (§4.3). Stale grants are
-  dropped eagerly; a materialised _deny_ is retracted only when re-evaluation _proves_ the
-  prohibition withdrawn — an ambiguous re-evaluation keeps the deny, so refresh can never
-  silently widen access (holds: #headline("policy_bridge.fail_closed_deny_retraction")). We
-  argue this polarity-asymmetric, three-valued retraction rule is the load-bearing novelty of
-  the compiled approach, and we position it against the decision-caching and view-maintenance
+- *C3 — Asymmetric, fail-closed retraction on policy refresh* (§4.3). Stale grants are dropped
+  eagerly; an _ambiguous_ re-evaluation keeps a materialised _deny_, so ambiguity cannot
+  silently widen access
+  (holds: #headline("policy_bridge.fail_closed_deny_retraction")). We argue this
+  polarity-asymmetric, three-valued retraction rule is the load-bearing novelty of the
+  compiled approach, and we position it against the decision-caching and view-maintenance
   literature where a PC should look for it (§3).
-- *C4 — Faithful dynamic and stateful constraints* (§4.4–4.5). Recipient and time constraints
-  persist as per-session re-checked conditional grants; unmappable constraints fall back to a
-  one-shot evaluation rather than being mis-encoded
-  (holds: #headline("policy_bridge.conditional_grant_rechecked")); a stateful `odrl:count`
+- *C4 — Dynamic and stateful constraints* (§4.4–4.5). A
+  Permission constrained by recipient or purpose, or limited to an end time, is decided for the
+  request but not stored, because the stored triple could not carry the constraint
+  (holds: #headline("policy_bridge.constrained_grant_not_stored")); a stateful `odrl:count`
   budget is consumed atomically, isolated per (rule, party, target), with denials burning no
   budget (holds: #headline("policy_bridge.count_enforcement_atomic")).
 - *C5 — An honest evaluation frame* (§5). We state plainly what the evidence is: the direct
@@ -173,11 +180,13 @@ do not claim otherwise.
   §5.3 but has not run; this draft is not submittable until it has.
 
 *Non-claims.* The bridge is a single-node library integration, not a new semantics and not a
-deployed system; the federated ODRL-to-MPC disclosure and ODRL-Duty-to-ZK obligation
-composition sometimes associated with this line of work is _designed only_, unbuilt, and out
-of scope (§7). No wall-clock number appears in this paper: the project's paper factory
-injects every figure from an evidence file whose headline channel refuses non-canonical
-(work-box) measurements by construction.
+deployed system. The same crate also has a separate path that evaluates attached policies on
+every request, and an opt-in server feature calls the bridge from HTTP endpoints; this paper
+describes and evaluates neither. The federated ODRL-to-MPC disclosure and ODRL-Duty-to-ZK
+obligation composition sometimes associated with this line of work is _designed only_,
+unbuilt, and out of scope (§7). No wall-clock number appears in this paper: the project's
+paper factory injects every figure from an evidence file whose headline channel refuses
+non-canonical (work-box) measurements by construction.
 
 == Related Work <related>
 
@@ -204,8 +213,8 @@ onto Solid access modes. It differs in _where the decision lives_: OAC-class sys
 from a separate evaluation over the policy graph; the bridge compiles the answer into the
 enforcement layer's own view, so no second evaluator sits on the request path and the
 materialised decision is itself queryable RDF. Because OAC materialises no decisions, the
-lifecycle problems this paper is about — retraction under ambiguity, per-session re-checking
-of frozen constraints, stateful budgets — do not arise in its published design, and it does
+lifecycle problems this paper is about — retraction under ambiguity, constraints a stored
+decision cannot carry, stateful budgets — do not arise in its published design, and it does
 not discuss them.
 
 *ODRE — enforcement-first ODRL.* The Open Digital Rights Enforcement framework (Cimmino,
@@ -228,7 +237,7 @@ of ODRL policies for Solid-style ecosystems, including a formally specified, int
 ODRL evaluator with compliance reports and, earlier, a rule-based software agent enforcing
 usage-control policies over a Solid pod. That line established that precise ODRL evaluation
 alongside WAC/ACP is viable and is explicit about language mismatches; the bridge inherits
-its caution (unmappable constructs are refused or one-shot, never approximated) and adds the
+its caution (unmappable constructs are refused, never approximated) and adds the
 materialised-view lifecycle: refresh, asymmetric deny retraction, and stateful budgets.
 Slabbinck, Termont, Dedecker and Esteves take the opposite architectural route to ours:
 replace Solid's native access control with a User-Managed Access (UMA) authorization server
@@ -263,7 +272,7 @@ fail-safe defaults (Saltzer and Schroeder) do not decide this case either: they 
 deny when _no_ decision exists, but are silent on whether a _present_ materialised deny whose
 justification has become unprovable may be dropped. C3's claim is exactly this gap:
 retraction of materialised authorization must be _polarity-asymmetric_ under a three-valued
-re-evaluation — eager for grants, provably-withdrawn-only for denies. We have not found this
+re-evaluation — eager for grants, never on ambiguity for denies. We have not found this
 rule stated in the caching, consistency, or view-maintenance literature, whose techniques
 (TTLs, causality tokens, delete-and-rederive) all assume a recomputable ground truth; §5.3's
 policy-mutation sequences are designed to probe exactly this rule empirically, and if the
@@ -294,7 +303,7 @@ coverage matrix will replace our reading of the papers with per-construct measur
     [Session-varying constraints],
     [evaluated at request time],
     [evaluated at request time (incl. temporal)],
-    [persisted as per-session _re-checked conditional grants_ (recipient, time); fail-open combinations refused; unmappable constraints fall back one-shot (C4)],
+    [decided per request but _never stored as a grant_ (recipient, purpose, end time) (C4, machine-checked)],
     [Stateful constraints (`odrl:count`)],
     [not addressed in the cited design (nothing persists across requests)],
     [not described in the cited paper (dynamic evaluation is exemplified on request-time values)],
@@ -345,8 +354,12 @@ this is what makes the audit query "which of this principal's rights came from O
 SPARQL query (shown concretely, with its result, in §4.6).
 
 A grant is materialised _only_ on a definite Permit whose action maps to a concrete mode and
-whose request names a concrete party (a WebID) and a target graph IRI. A Deny, an ambiguous
-evaluation, an unmapped action, or a missing party/target materialises _nothing_.
+whose request names a concrete party (a WebID) and a target graph IRI. The Permission behind
+it must also be one that nothing can later end: no constraint, no duty, assigned to exactly
+that party, in a policy with no Prohibition (§4.4). A Deny, an ambiguous evaluation, an
+unmapped action, or a missing party/target materialises _no grant_. A Prohibition errs the
+other way: one whose constraint cannot be evaluated for lack of evidence still counts as
+matched, and is stored as a deny.
 
 === The `prohibit` conflict strategy by set subtraction <denyoverrides>
 
@@ -372,74 +385,71 @@ whole policy), or an unrecognised `odrl:conflict` value — is loudly _refused_,
 neither grants nor denies, rather than silently coerced into deny-overrides. (A declared
 `invalid` with no detected conflict has nothing to void and is admissible.) What remains, and
 we disclose it rather than bury it, is the _unset_ default: a policy declaring no
-`odrl:conflict` is processed under `prohibit`, not the specification default `invalid`. For a
-conflicting-yet-undeclared policy the bridge therefore materialises the uncontested rules and
-denies the contested (principal, mode, target) combinations, which is _more permissive_ than
-voiding the whole policy as the Recommendation's default demands — though never fail-open:
-deny-overrides never grants a contested mode. This divergence is deliberate (honouring
-`invalid` for every undeclared conflicting policy would refuse the bridge's core
-deny-overrides use case), it is documented in the policy crate's conformance note, and it is
-carried as the _first_ limitation in §6. The request-free static conflict lint
-(`detect_conflicts`) remains available for deployments that want to refuse conflicting
-policies up front.
+`odrl:conflict` is processed under `prohibit`, not the specification default `invalid`. From a
+conflicting-yet-undeclared policy the bridge therefore stores the matched denies, and no grant
+at all, because no grant is stored from a policy that contains a Prohibition (§4.1). Voiding
+the whole policy, as the Recommendation's default demands, would store nothing, so the stored
+view is _stricter_ than that default. The evaluator's own per-request decision is _more
+permissive_: it still allows the uncontested permissions, though never a contested mode. This
+divergence is deliberate (honouring `invalid` for every undeclared conflicting policy would
+refuse the bridge's core deny-overrides use case), it is documented in the policy crate's
+conformance note, and it is carried as the _first_ limitation in §6. The request-free static
+conflict lint (`detect_conflicts`) remains available for deployments that want to refuse
+conflicting policies up front.
 
 What remains — and it is narrower than the earlier draft claimed — is C2: _given_ the
 `prohibit` strategy, the bridge realises it with no bespoke resolver code to verify, and the
-property is machine-checked. With both a Permission and a matching Prohibition materialised
-for the same principal, that principal's accessible set for the contested mode is empty
-(holds: #headline("policy_bridge.deny_overrides_correct")).
+property is machine-checked. With a grant from one policy and a matching deny from another
+both stored for the same principal, that principal's accessible set for the contested mode is
+empty (holds: #headline("policy_bridge.deny_overrides_correct")).
 
 === Refresh and asymmetric fail-closed retraction <refresh>
 
 The harder direction — and, we argue, the part of the design that a per-request evaluator
-never has to get right — is _revocation_. Materialised triples are tracked in a ledger so
-that when the underlying policy changes, the bridge can refresh the view. On refresh, each
-tracked rule is re-evaluated. For _grants_, retraction is eager: an entry that no longer
-produces a grant (a withdrawn permission, a lapsed time window, a now-denying re-evaluation)
-is dropped, so withdrawn access is gone at the next decision.
+never has to get right — is _revocation_. Materialised triples are tracked in a ledger so that
+when the underlying policy changes, the bridge can refresh the view. On refresh, each tracked
+entry is re-evaluated. For _grants_, retraction is eager: an entry that no longer produces a
+grant (a withdrawn permission, a now-denying re-evaluation) is dropped, so withdrawn access is
+gone at the next decision.
 
 For _denies_, eager symmetric retraction would be unsound: a re-evaluation can be _ambiguous_
 — unable to prove the prohibition either still applicable or definitely withdrawn — and
 retracting a deny on ambiguity silently restores access. The bridge therefore refines
-re-evaluation to three values (_applies_ / _ambiguous_ / _withdrawn_) and retracts a deny
-only on _withdrawn_. An ambiguous outcome keeps the deny. The asymmetry is deliberate: for
-grants, the fail-closed direction is to drop; for denies, it is to keep. Both halves compose
-— the subtraction property of §4.2 still holds after any refresh — and the retraction rule is
+re-evaluation to three values (_applies_ / _ambiguous_ / _withdrawn_), and an ambiguous
+outcome keeps the deny. The asymmetry is deliberate: under ambiguity, the fail-closed
+direction for grants is to drop; for denies, it is to keep. Both halves compose — a deny kept
+on an ambiguous outcome is subtracted exactly as in §4.2 — and the retraction rule is
 asserted as a machine-checked invariant
 (holds: #headline("policy_bridge.fail_closed_deny_retraction")).
 
-=== Conditional grants: re-check what varies, refuse what would fail open <conditional>
+=== Constrained rules: do not store what a triple cannot carry <conditional>
 
 Many ODRL constraints vary per session and cannot be soundly frozen into a one-shot decision.
-The bridge partitions them.
+A stored grant records only a principal, a mode, and a target, and the decision procedure of
+§4.1 does not re-evaluate the policy behind it.
 
-_Faithfully-mappable constraints_ persist as ACP _conditional grants_ re-checked at decision
-time. A recipient constraint persists as a condition whose agent is re-checked per session,
-so only the named recipient is granted — the materialising party is not auto-granted; a
-recipient _set_ becomes one condition per member, and a recipient _exclusion_ becomes a
-public grant with an explicit carve-out. A `dateTime` window persists as live-clock bounds
-re-checked against the session clock, so a lapsed window denies immediately without waiting
-for a refresh.
+_Constrained permissions are not stored._ When a Permission is constrained by recipient or by
+purpose, or carries a `dateTime` end bound, the bridge materialises no grant, even where the
+evaluator allows the request at hand: a stored triple would admit a later session with another
+purpose, or outlive the window. The control case, an unconstrained Permission assigned to one
+party in a policy with no prohibitions, is stored for that party alone.
 
-_Fail-open combinations are refused._ For a _deny_, time windows are forbidden on the
-conditional path: a lapsed conditional deny would fail _open_, so the bridge forces a
-one-shot evaluation instead.
-
-_Unmappable constraints fall back safely._ A constraint the bridge cannot map faithfully (for
-example `odrl:purpose`) is _not_ encoded as a re-checked condition that would silently
-mis-judge it; it falls back to a one-shot evaluation, checked once and frozen — and §6 is
-explicit that this freezing is a real limitation, not a feature. The partition discipline is
-asserted as a machine-checked invariant — named recipient granted, materialising party not,
-unmappable constraint routed one-shot
-(holds: #headline("policy_bridge.conditional_grant_rechecked")).
+_Constrained prohibitions over-deny._ For a deny the safe direction is the opposite one. On the
+bridge's conditional path, a Prohibition scoped to a recipient or limited in time is stored as
+a deny for every session on that target and mode, so parties the Prohibition does not name are
+denied too — and §6 is explicit that both rules are real limitations, not features. They are
+asserted together as a machine-checked invariant
+(holds: #headline("policy_bridge.constrained_grant_not_stored")).
 
 === Stateful constraints: atomic count budgets <count>
 
 An `odrl:count` budget needs genuine state, not a re-check of static data. Behind an opt-in
-count-enforcement feature, the bridge routes the grant through an evaluator that _atomically_
-consumes exactly one unit of budget per grant: it grants up to the limit and then denies, a
-denial consumes nothing, and budgets are isolated per (rule, party, target) — one party's
-exhaustion cannot starve another's, and probing denials cannot burn a budget. The property is
+count-enforcement feature, an evaluator decides each request and _atomically_ consumes exactly
+one unit of budget per grant: it grants up to the limit and then denies, a denial consumes
+nothing, and budgets are isolated per (rule, party, target) — one party's
+exhaustion cannot starve another's, and probing denials cannot burn a budget. The bridge never
+stores a count-limited grant, because the triple would outlive the budget, so the limit holds
+only where each request goes through that evaluator. The budget property is
 asserted as a machine-checked invariant over the integer counter
 (holds: #headline("policy_bridge.count_enforcement_atomic")). The counter store is pluggable
 (in-memory; an OS-lockfile-guarded file for cross-process use; a backend trait) — an
@@ -448,25 +458,29 @@ engineering choice we do not present as a contribution.
 === A worked end-to-end example <worked>
 
 The "decisions are queryable RDF" claim deserves one concrete artefact rather than repeated
-assertion. Take a policy under which alice may read a note but must not modify it:
+assertion. Take two policies: under the first alice may read a note, and under the second she
+must not modify it. They are separate because the bridge stores no grant from a policy that
+also contains a prohibition:
 
 ```turtle
 @prefix odrl: <http://www.w3.org/ns/odrl/2/> .
 
-<urn:policy/ex> a odrl:Set ;
+<urn:policy/may-read> a odrl:Set ;
   odrl:permission [
     odrl:action   odrl:read ;
     odrl:target   <https://pod.example/notes/n1> ;
-    odrl:assignee <https://alice.example/card#me> ] ;
+    odrl:assignee <https://alice.example/card#me> ] .
+
+<urn:policy/no-modify> a odrl:Set ;
   odrl:prohibition [
     odrl:action   odrl:modify ;
     odrl:target   <https://pod.example/notes/n1> ;
     odrl:assignee <https://alice.example/card#me> ] .
 ```
 
-Presented with alice's `odrl:read` and `odrl:modify` requests, the bridge evaluates each
-fail-closed and compiles the two definite outcomes into the view: the Permission becomes a
-grant triple on the read mode, and the Prohibition becomes an explicit deny triple on the
+Presented with alice's `odrl:read` request under the first policy and her `odrl:modify` request
+under the second, the bridge evaluates each fail-closed and compiles the two definite outcomes
+into the view: the Permission becomes a grant triple on the read mode, and the Prohibition becomes an explicit deny triple on the
 write mode (`odrl:modify` maps to write under §4.1's narrowest-mode table; mode granularity
 is the target layer's, so the deny covers the write mode as a whole). Each compiled triple
 lands in the enforcement graph and is mirrored verbatim into the provenance graph
@@ -517,10 +531,11 @@ and returns exactly the two bridged decisions:
 
 One honest boundary, surfaced by writing this example down: the provenance mirror
 distinguishes _bridged from static_, not _which rule_ produced a triple. Per-rule attribution
-exists at materialisation time (the evaluator reports the matched rules) and in the bridge's
-refresh ledger, but it is not currently materialised as RDF — so "which ODRL rule granted
-this right?" is answerable in-process but not yet by SPARQL alone. We record this as a
-limitation (§6) and tracked future work, not a delivered feature.
+exists at materialisation time (the evaluator reports the matched rules), and the bridge's
+refresh ledger keeps the policy and request behind each entry, but neither is currently
+materialised as RDF — so "which ODRL rule granted this right?" is answerable in-process but
+not yet by SPARQL alone. We record this as a limitation (§6) and tracked future work, not a
+delivered feature.
 
 == Evaluation <eval>
 
@@ -539,8 +554,9 @@ bridge — so no timing appears anywhere in this paper.
 === Direct evidence: machine-checked answer-safety invariants <invariants>
 
 Four invariants pin the fail-closed discipline of §4. Each is a deterministic, CI-enforced
-assertion over the composed system (bridge + unchanged enforcement layer), injected here from
-the project's canonical evidence channel rather than transcribed by hand:
+assertion, injected here from the project's canonical evidence channel rather than transcribed
+by hand. The first three run over the composed system (bridge + unchanged enforcement layer);
+the count invariant runs over the ODRL evaluator alone:
 
 #figure(
   table(
@@ -553,9 +569,9 @@ the project's canonical evidence channel rather than transcribed by hand:
     [Asymmetric fail-closed deny retraction on refresh],
     [§4.3],
     [#headline("policy_bridge.fail_closed_deny_retraction")],
-    [Recipient conditions re-checked per session; unmappable → one-shot],
+    [Constrained permissions never stored as grants; constrained prohibitions over-deny],
     [§4.4],
-    [#headline("policy_bridge.conditional_grant_rechecked")],
+    [#headline("policy_bridge.constrained_grant_not_stored")],
     [Atomic, isolated, deny-neutral count budgets],
     [§4.5],
     [#headline("policy_bridge.count_enforcement_atomic")],
@@ -600,10 +616,10 @@ with a floor that may only rise:
   ),
   caption: [
     Decision-parity floors of the pre-existing access-control layer the bridge materialises
-    into — context for §4, not an evaluation of it. Two rows of the project's
-    #headline("conformance.suite_count")-suite cross-family conformance scoreboard (total
-    floor #headline("conformance.cross_family_total")). Library-level decision parity only —
-    not HTTP wire conformance, and not a security property.
+    into — context for §4, not an evaluation of it. Two rows of the project's cross-family
+    conformance scoreboard, whose #headline("conformance.suite_count") standards-conformance
+    suites have floors summing to #headline("conformance.cross_family_total"). Library-level
+    decision parity only — not HTTP wire conformance, and not a security property.
   ],
 )
 
@@ -671,35 +687,34 @@ Beyond the pending comparative study (§5.3), seven limitations bound the claim.
 First — and normatively the most important — the bridge implements exactly one conflict
 strategy. ODRL's `prohibit` strategy is realised structurally, and a policy _declaring_ a
 strategy the bridge cannot honour (`perm`, `invalid` with a detected conflict, or an
-unrecognised value) is loudly refused before anything is materialised (§4.2). What diverges
-is the _unset_ default: a policy declaring no `odrl:conflict` is processed under `prohibit`,
+unrecognised value) is loudly refused before anything is materialised (§4.2). What diverges is
+the _unset_ default: a policy declaring no `odrl:conflict` is processed under `prohibit`,
 whereas the Recommendation's stated default is `invalid` — so a conflicting-yet-undeclared
-policy has its uncontested rules honoured rather than the whole policy voided, more
-permissive than the specification default (though never fail-open: the contested
-combinations are denied). The divergence is deliberate — deny-overrides is the fail-closed
-side of an authorization decision — and is documented as the conformance note in the policy
-crate.
+policy has its matched denies stored, and its uncontested permissions still allowed by the
+evaluator though never stored, rather than being voided as a whole (§4.2). The divergence is
+deliberate — deny-overrides is the fail-closed side of an authorization decision — and is
+documented as the conformance note in the policy crate.
 
 Second, the action-to-mode mapping is deliberately conservative and partial: the `odrl:use`
 umbrella is unmapped, so a request must name a concrete action to be bridged. This is a
 fail-closed choice, not full ODRL action coverage, and it will show up as "refused" rows in
 the §5.3 coverage matrix.
 
-Third, the constraints handled as re-checked conditions are exactly the faithfully-mappable
-recipient and time constraints; everything else — notably `odrl:purpose` — is one-shot, so a
-purpose decision is frozen at materialisation rather than re-checked. A purpose-heavy policy
-regime loses the main benefit of the conditional path.
+Third, a permission with a constraint or a duty, or in a policy that also has a prohibition,
+is not compiled into the view at all (§4.1, §4.4), so a policy regime built on such rules
+loses the main benefit of compilation. The matching rule for prohibitions over-denies: on the
+conditional path, a constrained prohibition also denies parties it does not name.
 
-Fourth, the refresh discipline (§4.3) is only as good as the triggers that invoke it: a
-policy change the host never surfaces to the bridge leaves stale grants until the next
-refresh. The eager-grant/asymmetric-deny rule bounds the damage direction (staleness can
-persist access it should have dropped only until refresh; it can never un-deny), but the
-window is real.
+Fourth, the refresh discipline (§4.3) is only as good as the triggers that invoke it: a policy
+change the host never surfaces to the bridge leaves stale grants until the next refresh. The
+eager-grant/asymmetric-deny rule bounds the damage direction (staleness can persist access it
+should have dropped only until refresh; an ambiguous re-evaluation never drops a deny), but
+the window is real.
 
 Fifth, provenance is bridged-versus-static only: the provenance mirror marks _that_ a triple
-was compiled from ODRL, not _which rule_ compiled it (§4.6). Per-rule attribution lives in
-the in-process decision report and the refresh ledger, not in the RDF, so rule-level audit is
-not yet a SPARQL query. Materialising rule-level provenance is tracked future work.
+was compiled from ODRL, not _which rule_ compiled it (§4.6). Per-rule attribution lives in the
+in-process decision report, not in the RDF, so rule-level audit is not yet a SPARQL query.
+Materialising rule-level provenance is tracked future work.
 
 Sixth, this is a library-level, single-node surface: no HTTP wire conformance, no
 multi-server deployment, no users, and no claim that the view scales to adversarial policy
@@ -727,38 +742,39 @@ mentioned only so that no reader infers it is implied by what is built.
 == Artifact and resource availability <artifact>
 
 The implementation, its tests, and this paper's source are open under the MIT license in the
-sparq repository (`github.com/sparq-org/sparq`). The bridge is the opt-in `odrl-bridge` feature
-of the `sparq-solid` crate; the stateful count path is the opt-in `count-enforcement` feature
-of the `sparq-policy` crate; the four §5.1 invariants are ordinary `cargo test` regression
-tests run in that repository's required CI (the non-anonymous footer of this paper names the
-exact test files). Every figure in this paper is injected at build time from a committed
-evidence file (`site/src/data/paper-evidence.json`) whose records must be deterministic,
-machine-independent, and traceable to a named test; the Typst source of this paper is
-committed alongside it, and the PDF and the in-site HTML render from that single source. The
-third-party conformance suite used by the ODRL evaluator (the SolidLab ODRL Test Suite, MIT)
-is fetched by script, not vendored. Stated so the availability claim is no wider than the
-estate: the §5.3 comparative-study corpus and its normalisation script are _not yet staged_ —
-they will be published alongside the study's results, before any submission. No DOI-archived
-snapshot has been minted for this draft; one will be minted at submission time, with an
-anonymised artifact variant for double-blind review.
+sparq repository (`github.com/sparq-org/sparq`). The bridge is the opt-in `odrl-bridge`
+feature of the `sparq-solid` crate; the stateful count path is the opt-in `count-enforcement`
+feature of the `sparq-policy` crate; the four §5.1 invariants are ordinary `cargo test`
+regression tests that the repository's scheduled CI runs with those features enabled (the
+non-anonymous footer of this paper names the exact test files). Every figure in this paper is
+injected at build time from a committed evidence file (`site/src/data/paper-evidence.json`)
+whose records must be deterministic, machine-independent, and checked against a named test or
+other committed source; the Typst source of this paper is committed alongside it, and the PDF
+and the in-site HTML render from that single source. The third-party conformance suite used by
+the ODRL evaluator (the SolidLab ODRL Test Suite, MIT) is fetched by script, not vendored.
+Stated so the availability claim is no wider than the estate: the §5.3 comparative-study
+corpus and its normalisation script are _not yet staged_ — they will be published alongside
+the study's results, before any submission. No DOI-archived snapshot has been minted for this
+draft; one will be minted at submission time, with an anonymised artifact variant for
+double-blind review.
 
 == Conclusion
 
-A usage-control layer need not bring its own enforcement engine. A matched ODRL rule can be
-compiled into the very triples an existing, queryable WAC/ACP view already understands, so
-one SPARQL-backed decision procedure serves both layers and every usage-control decision is
-an auditable, provenance-tagged artefact (§4.6). The price of compilation is a lifecycle
-discipline, and that discipline is the contribution: fail-closed materialisation with a
-narrowest-mode partial action map, the `prohibit` conflict strategy by set subtraction with
-its non-representable `perm`/`invalid` strategies disclosed, asymmetric three-valued deny
-retraction on refresh — positioned against decision caching, consistent authorization, and
-view maintenance, not only against ODRL enforcers — re-checked conditional grants with safe
-one-shot fallback, and atomic count budgets, each machine-checked (§5.1). The evaluation is
-honest about its weight: four invariants are the only direct evidence, the target layer's
-conformance floors are context, and the specified comparative decision-agreement study of
-§5.3 is the acknowledged, blocking gap between this draft and submission. No wall-clock
-number is claimed, and no cryptographic property is asserted; the federated composition
-remains deferred behind an open external audit.
+A usage-control layer need not bring its own enforcement engine. An unconditional permission
+or a matched prohibition can be compiled into the very triples an existing, queryable WAC/ACP
+view already understands, so one SPARQL-backed decision procedure serves both layers and every
+compiled decision is an auditable, provenance-tagged artefact (§4.6). The price of
+compilation is a lifecycle discipline, and that discipline is the contribution: fail-closed
+materialisation with a narrowest-mode partial action map, the `prohibit` conflict strategy by
+set subtraction with its non-representable `perm`/`invalid` strategies disclosed, asymmetric
+three-valued deny retraction on refresh — positioned against decision caching, consistent
+authorization, and view maintenance, not only against ODRL enforcers — no stored grant for a
+permission whose constraint the triple cannot carry, and atomic count budgets, each
+machine-checked (§5.1). The evaluation is honest about its weight: four invariants are the
+only direct evidence, the target layer's conformance floors are context, and the specified
+comparative decision-agreement study of §5.3 is the acknowledged, blocking gap between this
+draft and submission. No wall-clock number is claimed, and no cryptographic property is
+asserted; the federated composition remains deferred behind an open external audit.
 
 == References <refs>
 

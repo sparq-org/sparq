@@ -318,11 +318,15 @@ mod tests {
     /// The decision crossover: with the default scatter_penalty 2.0, pre-filter iff m ≤ n/2.
     #[test]
     fn decision_crossover_default_penalty() {
+        // The largest share of the store a mask may admit and still pre-filter. Bound to a
+        // paper-evidence record by name, so a new default has to change both.
+        const DEFAULT_CROSSOVER: f32 = 0.5;
         let m = CostModel::default();
         // n = 100. m ≤ 50 → pre-filter; m > 50 → post-filter.
+        let boundary = (100.0 * DEFAULT_CROSSOVER) as usize;
         assert_eq!(m.decide(10, 100, 5).strategy, Strategy::PreFilter);
-        assert_eq!(m.decide(50, 100, 5).strategy, Strategy::PreFilter); // boundary: 50·2 = 100 ≤ 100
-        assert_eq!(m.decide(51, 100, 5).strategy, Strategy::PostFilter);
+        assert_eq!(m.decide(boundary, 100, 5).strategy, Strategy::PreFilter); // 50·2 = 100 ≤ 100
+        assert_eq!(m.decide(boundary + 1, 100, 5).strategy, Strategy::PostFilter);
         assert_eq!(m.decide(100, 100, 5).strategy, Strategy::PostFilter);
     }
 

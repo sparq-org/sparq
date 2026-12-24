@@ -1,5 +1,5 @@
 {
-  "_comment": "RUST-DRIFT fixture: the rust-anchor const DEMO_SHACL_FLOOR EXISTS in floors.rs, but the recorded value (77) does NOT appear within the anchor window (the source says 98). The literal-adjacency check must catch the drifted number even though the anchor still resolves. MUST fail.",
+  "_comment": "RUST-DRIFT fixture: the rust-anchor const DEMO_SHACL_FLOOR EXISTS in floors.rs, but the recorded value (77) is not what the const is initialised to (98). The gate must catch the drifted number even though the anchor still resolves. MUST fail.",
   "schemaVersion": 2,
   "records": {
     "demo.shacl_floor": {
