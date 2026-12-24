@@ -52,7 +52,10 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /a transition commit is its own epoch root, any other commit has the epoch root of its parents/);
   assert.match(e2ee, /compete exactly if their parents have the same epoch root/);
   assert.match(e2ee, /The publisher set of an epoch #mustnot change/);
-  assert.match(e2ee, /matches the root digest in the commit but does not decrypt or decode/);
+  assert.match(e2ee, /a block that matches its digest does not decrypt or decode/);
+  assert.match(e2ee, /the root block declares more plaintext octets than the limit for an envelope/);
+  assert.match(e2ee, /the root block declares more blocks than the limit for an operation object/);
+  assert.match(e2ee, /A commit with any other content token is invalid/);
 });
 
 test("replication is an optional feature of a SPARQL service", () => {

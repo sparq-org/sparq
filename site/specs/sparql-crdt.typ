@@ -811,7 +811,10 @@ frontier in `clock`-plus-`cloud` form.
     envelope to its journal, and also when it already holds the same bytes. It #strong[MUST] answer 409
     when the epoch is not current, when it holds other bytes for the same envelope identity, or when
     `removes` names a dot that is not in its causal context yet, 403 when the client is not authorised
-    (`CRDT-SVC-4`, `CRDT-SVC-5`), and 400 for any other validation failure.
+    (`CRDT-SVC-4`, `CRDT-SVC-5`), and 400 for any other validation failure. A 409 response
+    #strong[MUST] have a problem details body #cite("RFC9457") whose `type` is, in the order of the three
+    causes, `epoch-not-current`, `envelope-conflict` or `unknown-dot` in the `crdt:` namespace. The client
+    changes its epoch, reports the conflict, or retries after the earlier envelope.
 
   Envelopes and snapshots #strong[MUST] be transferred as their exact canonical bytes.
 ]
@@ -904,6 +907,8 @@ without the feature would return as blank nodes. The IRIs contain the replica id
     Unofficial Proposal Draft, the sparq project. `site/specs/e2ee-sparql.typ`.]),
   ("RFC7464", [Williams, N. #emph[JavaScript Object Notation (JSON) Text Sequences]. RFC 7464, IETF,
     February 2015. https://www.rfc-editor.org/rfc/rfc7464.]),
+  ("RFC9457", [Nottingham, M.; Wilde, E.; Dalal, S. #emph[Problem Details for HTTP APIs]. RFC 9457,
+    IETF, July 2023. https://www.rfc-editor.org/rfc/rfc9457.]),
   ("SUSET", [Ibáñez, L. D.; Skaf-Molli, H.; Molli, P.; Corby, O. #emph[Live Linked Data:
     Synchronising Semantic Stores with Commutative Replicated Data Types]. International
     Journal of Metadata, Semantics and Ontologies 8(2), 119–133, 2013.

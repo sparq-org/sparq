@@ -124,7 +124,7 @@ requirements beyond #cite("RFC9110"); a server that implements the Solid Protoco
 - A #dfn[transition commit] is a commit by which the administrator starts a new epoch
   (@sec-admission). The #dfn[epoch root] of a commit is the transition commit with which the commit's
   epoch began: a transition commit is its own epoch root, any other commit has the epoch root of its
-  parents, and a commit without parents has none.
+  parents, and any other commit without parents has none.
 - A #dfn[topic] is the random identifier under which a relay routes one branch in one epoch.
 
 = Cryptographic core <sec-core>
@@ -154,7 +154,8 @@ encodings, labels and associated data.
   @sec-annex-a fixes the limits that decide whether a record is valid. A decoder #must also enforce
   limits of its own on sizes before it allocates memory. Data that exceeds a local limit #must be
   treated as not processed yet and reported. It #mustnot be treated as invalid, because other clients
-  may accept it.
+  may accept it. A local limit #should not be lower than a fixed one, or the client falls behind the
+  others.
 ]
 
 #req("CORE-5", "proposal")[
@@ -357,10 +358,8 @@ fetch. A person removed from access control alone can still decrypt any copy the
 #req("CS-REVOKE-1", "proposal")[
   To remove a recipient or writer, the owner #must start a new epoch with a fresh read secret,
   wrap it to the remaining recipients only, seal a new manifest under it, and revoke access to the
-  container. The owner #must repeat these writes until all of them succeed. An owner's client #must
-  complete only an epoch that it started itself, and #must report any other unfinished epoch, because it
-  can mean that the owner key was stolen. A client that finds a manifest and a key document of different
-  epochs #must treat the collection as unavailable.
+  container. The owner #must repeat these writes until all of them succeed. A client that finds a
+  manifest and a key document of different epochs #must treat the collection as unavailable.
 ]
 
 #req("CS-REVOKE-2", "proposal")[
@@ -369,6 +368,14 @@ fetch. A person removed from access control alone can still decrypt any copy the
   still open them, including current resources that nobody has rewritten since the removal. With
   `history-rekeyed`, the owner #must seal every listed resource again under the new secret, leave
   field 6 empty, and delete the old files.
+]
+
+#req("CS-REVOKE-3", "proposal")[
+  An owner's client #must complete only an epoch that it started itself, which it recognises by the digest
+  of the signed octets of the key document. It #must report any other unfinished epoch to the user, because
+  it can mean that the owner key was stolen. If the user confirms that the device that started the epoch
+  is lost, the client #must discard the unfinished epoch and start a further one with a higher epoch
+  number from the last complete epoch, for the recipients and writers that the user confirms.
 ]
 
 = Profile BR: encrypted commits through a relay <sec-br>
@@ -415,7 +422,7 @@ branch.
 
 #req("BR-6", "proposal")[
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
-  parents and all blocks of its operation objects. A rejected or incomplete commit #mustnot change the
+  parents and all blocks of its operation object, unless `ED-5` skips that object. A rejected or incomplete commit #mustnot change the
   dataset. The amount of data that is fetched for one object or held back #must be bounded, since anyone
   who can publish can send large objects and incomplete commits. The client #should show rejected
   commits to the user, since a silent rejection looks like missing data.
@@ -517,8 +524,7 @@ SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks ins
 #req("ED-2", "proposal")[
   Field 8 of a commit that is not a transition commit #must be `sparq-crdt-delta/1`. The commit #must name
   one operation object, or none if it only merges its parents, publishes a snapshot or is the first commit
-  of the branch. The `dataset` of
-  every envelope and snapshot #must be the IRI formed from
+  of the branch. The `dataset` of every envelope and snapshot #must be the IRI formed from
   `urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:`, the unpadded base64url form of the repository
   identifier, a colon, and the unpadded base64url form of the branch identifier. This IRI #mustnot appear
   in clear in a message to a relay.
@@ -560,10 +566,17 @@ This table shows what protects each part of Alice's delta:
 
 #req("ED-5", "proposal")[
   A client #must skip an envelope that SPARQL-CRDT refuses, that breaks `ED-2` or `ED-3`, or that exceeds
-  a limit of @sec-annex-a. It #must also skip an operation object that matches the root digest in the
-  commit but does not decrypt or decode. If a commit breaks `ED-2` by naming several operation objects,
-  the client #must skip all of them. Skipping happens at the commit's place in the replay order. The
-  commit and its descendants still count, and the client #must report it.
+  a limit of @sec-annex-a. It #must skip an operation object, without waiting for the rest of its blocks,
+  as soon as
+
+  - a block that matches its digest does not decrypt or decode;
+  - the root block declares more plaintext octets than the limit for an envelope; or
+  - the root block declares more blocks than the limit for an operation object.
+
+  If a commit names several operation objects, the client #must skip all of them. Skipping happens at the
+  commit's place in the replay order. It does not affect which commits count, and the client #must report
+  it. A commit that names no operation object, for whatever reason, counts like any other and changes
+  nothing.
 ]
 
 A snapshot object that matches its root digest but does not decrypt or decode does not affect whether its
@@ -580,12 +593,13 @@ to the old epoch and mark the point at which that epoch is closed.
   transition commit #must belong to the epoch of its parents. Only commits of epoch 0, and a transition out
   of an empty epoch 0, #may have no parents. Once a client holds a transition commit that counts,
   every commit with the same epoch root as the parents of that transition commit counts if and only if it
-  is an ancestor of it.
+  is an ancestor of it. If the transition commit has no parents, this applies to every commit without an
+  epoch root.
 ]
 
 #req("ED-7", "proposal")[
-  Two valid transition commits compete exactly if their parents have the same epoch root, or the parents
-  of both have none. Of competing transition commits, the one with the smallest content digest counts;
+  Two valid transition commits compete exactly if their parents have the same epoch root, or if neither
+  has a parent with an epoch root. Of competing transition commits, the one with the smallest content digest counts;
   the others and all their descendants do not. A client #must decide this for the oldest epoch first, and
   then only among transition commits that still count. It #must report the competition.
 ]
@@ -605,15 +619,16 @@ This replaces the replica's state, unlike the epoch change of SPARQL-CRDT.
   A writer #must publish its effects again in the current epoch if its own envelope no longer counts
   because of `ED-6` or `ED-7`, or was not published before its epoch ended. It uses a new envelope with
   the current epoch, the next unused sequence number, and the same `basis`, `adds` and `removes`, including
-  the #emph[same dots]. If the cause is `ED-7`, the client #must first ask the user to confirm, because a
-  competition can mean that the administrator key was stolen. A writer that is not a publisher of the
+  the #emph[same dots]. If the cause is `ED-7`, or the envelope had already counted at this client,
+  the client #must first ask the user to confirm, because the administrator key may have been stolen. A writer that is not a publisher of the
   current epoch cannot do this, and its client #must say so. A new epoch #mustnot change the dot of an
   existing quad or reuse a dot for another quad.
 ]
 
 If Bob adds a reading while Alice removes him, the reading does not count unless the transition commit
 descends from it, even for members who had already shown it. A reading of Alice's own that missed the
-transition is published again with the same dot, so no replica sees a second addition.
+transition is published again, after she confirms if `ED-9` requires it, with the same dot, so no replica
+sees a second addition.
 
 == Snapshots
 
@@ -745,7 +760,7 @@ SPARQL-CRDT assumes honest replicas, and encryption does not remove that assumpt
   [Owner key (CS)], [With write access to the container, the attacker can admit recipients and writers and
     start new epochs with a read secret of its choice, and it reads what is sealed after that. If an
     owner's client completed such an epoch, the manifest would give the attacker all former read secrets;
-    `CS-REVOKE-1` forbids this],
+    `CS-REVOKE-3` forbids this],
     [new collection with a new key, distributed as in `CS-KEY-2`],
   [Administrator key (BR)], [Total for the branch from an epoch of the attacker's choice on. By `ED-7` the
     attacker can replace the transition out of that epoch, trying variants until its digest is the
@@ -833,7 +848,8 @@ more than 16 deep.
 An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more than 65536 entries in
 `adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
 a replica identifier that is empty or longer than 64 octets, or a `basis` with more than 4096 entries in
-`clock` or 65536 dots in `cloud`.
+`clock` or 65536 dots in `cloud`. A commit object or operation
+object has at most 512 blocks; one with more has the same consequence as one that is too long.
 
 == Suite and key schedule
 
@@ -941,8 +957,8 @@ more than the largest clock of its parents. Clients replay commits in ascending 
 content digest.
 
 The content token is `sparq-crdt-delta/1`, or
-`urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for a transition commit. A transition commit is
-valid only if:
+`urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for a transition commit. A commit with any other
+content token is invalid. A transition commit is valid only if:
 
 - its author is the administrator key, and that key also signed the transition record;
 - its field 9 names exactly one object, whose plaintext is that record;
