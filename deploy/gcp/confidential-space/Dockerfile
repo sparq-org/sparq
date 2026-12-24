@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 # Confidential Space evaluation image. NOT YET RUN on a Confidential VM.
 # All configuration is baked in, so the image digest that the key policy names
-# covers it; the launch policy leaves the VM operator nothing to override.
+# covers it. The launcher refuses operator changes to the command, environment,
+# capabilities, cgroup access, mounts and log redirection. Other launcher metadata
+# (shared-memory size, non-root mode, extra service accounts) stays the operator's.
 #
 # SERVER_IMAGE is crates/sparq-lws-core/Dockerfile built with
 # --build-arg CARGO_FLAGS="--features crypt", named by digest.

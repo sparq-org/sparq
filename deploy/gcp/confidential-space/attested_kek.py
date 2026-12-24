@@ -7,9 +7,11 @@ memory file. Any failure exits before the server starts.
 """
 
 import base64
+import http.client
 import json
 import os
 import re
+import resource
 import sys
 import urllib.error
 import urllib.parse
@@ -38,7 +40,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def http(method, url, body=None, token=None):
+def fetch(method, url, body=None, token=None):
     """Return (status, body bytes). Network failures raise ReleaseRefused."""
     headers = {"Content-Type": "application/json"}
     if token:
@@ -49,12 +51,12 @@ def http(method, url, body=None, token=None):
             return reply.status, reply.read(MAX_RESPONSE)
     except urllib.error.HTTPError as error:
         return error.code, b""
-    except OSError:
+    except (OSError, http.client.HTTPException):
         raise ReleaseRefused("network failure") from None
 
 
 def post(step, url, fields, token=None):
-    status, body = http("POST", url, json.dumps(fields).encode(), token)
+    status, body = fetch("POST", url, json.dumps(fields).encode(), token)
     if status != 200:
         raise ReleaseRefused(f"{step} refused with HTTP {status}")
     return json.loads(body)
@@ -73,7 +75,7 @@ def exchange(attestation, provider):
 
 
 def read_wrapped(token, bucket):
-    status, body = http("GET", f"{STORAGE}storage/v1/b/{bucket}/o/{OBJECT}?alt=media", token=token)
+    status, body = fetch("GET", f"{STORAGE}storage/v1/b/{bucket}/o/{OBJECT}?alt=media", token=token)
     if status == 404:
         return None
     if status != 200:
@@ -88,7 +90,7 @@ def create_wrapped(token, bucket, kms_key):
         "additionalAuthenticatedData": AAD,
     }, token)["ciphertext"]
     query = urllib.parse.urlencode({"uploadType": "media", "name": OBJECT, "ifGenerationMatch": 0})
-    status, _ = http("POST", f"{STORAGE}upload/storage/v1/b/{bucket}/o?{query}", wrapped.encode(), token)
+    status, _ = fetch("POST", f"{STORAGE}upload/storage/v1/b/{bucket}/o?{query}", wrapped.encode(), token)
     # 412: another boot created it first. Either way the stored copy is read back.
     if status not in (200, 412):
         raise ReleaseRefused(f"wrapped KEK write refused with HTTP {status}")
@@ -112,7 +114,11 @@ def obtain_kek(attestation, provider, kms_key, bucket):
 
 
 def kek_file(kek):
-    """An anonymous memory file: no path on any disk, gone when the server exits."""
+    """An anonymous memory file: no path on any disk, gone when the server exits.
+
+    The server rereads it by path, so it stays open and readable to the server's
+    own process until then.
+    """
     fd = os.memfd_create("kek", flags=0)  # not close-on-exec
     os.fchmod(fd, 0o600)
     os.write(fd, kek)
@@ -128,6 +134,8 @@ def required(name, pattern):
 
 def main():
     try:
+        # Inherited by the server: neither process may leave the KEK in a core file.
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         provider = required(
             "SPARQ_CS_WIF_PROVIDER",
             r"projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+",

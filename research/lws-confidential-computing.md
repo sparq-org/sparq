@@ -21,8 +21,10 @@
 | D4 | Keep the `KeyProvider` signatures. `AttestedKeyProvider` wraps a **release backend**, not an arbitrary provider. | The trait has no evidence argument, and each cloud takes evidence in a different place (§4). |
 | D5 | Hold one short-lived **grant** in memory, renew early, fail closed at expiry. | Matches the existing DEK cache, which never serves an expired key. |
 | D6 | Index: a **persistent sealed volume** where the platform measures the workload and offers a disk; an ephemeral volume plus sealed off-host snapshots elsewhere. | A restart should not normally lose acknowledged writes. |
-| D7 | Upgrades allow **exact measurements**, old and new side by side, for a bounded window. | Signer-based rules admit every past image the signer approved. |
+| D7 | Upgrades allow **exact measurements**, old and new side by side, for a bounded window. A measurement withdrawn for a defect takes its keys with it. | Signer-based rules admit every past image the signer approved. Removing a policy entry does not recall what an image already saw. |
 | D8 | Reuse the verifiers in `proof-methods/tee` by extracting a leaf crate. | They already check Nitro documents and Confidential Space tokens; the server must not depend on the proof workspace. |
+| D9 | The KEK, its wrapped copies and the policy that guards them live in an **account or project the VM's administrators do not control**. | An owner of the key's project can use the key without attestation (§6). |
+| D10 | Restores and boots check an **external generation record** and refuse when freshness is unknown. | Sealing proves who wrote a snapshot, not that it is the latest one (§5). |
 
 ## 2. How the evidence was gathered
 
@@ -35,9 +37,9 @@ All sources were accessed on 2026-12-24. The session could not open `docs.aws.am
   the exact wording or value.
 - **[U]** not confirmed. Section 10 lists these in one place.
 
-In-repository facts were read at `04e013c47`. Several inputs are open pull requests and may change:
-key rotation (#7556), snapshots (#7557), KMS providers (#7559), the Azure VBS enclave (#7560) and
-drain/handover (#7548).
+In-repository facts were read at `fb56ebcab`, which includes online snapshots (#7557). Several inputs
+are open pull requests and may change: key rotation (#7556), KMS providers (#7559), the Azure VBS
+enclave (#7560) and drain/handover (#7548).
 
 ## 3. Platform fit
 
@@ -82,6 +84,10 @@ on the residual trust in §6.
   `GenerateDataKeyPair`, `DeriveSharedSecret` and `GenerateRandom`, for Nitro Enclaves and NitroTPM.
   The only listed key-encryption algorithm is `RSAES_OAEP_SHA_256`. The response carries
   `CiphertextForRecipient` and a null `Plaintext`. **[R]** [KMS API model][aws-kms-model]
+- `Encrypt`, `ReEncrypt` and `CreateGrant` take no `Recipient`, so no caller can be attested for them.
+  Grants count alongside key and IAM policies, and a multi-Region replica has a key policy of its own.
+  **[R]** [KMS API model][aws-kms-model] The key policy has to close these paths; see
+  [the AWS key policy](#the-aws-key-policy).
 - Enclave conditions are `kms:RecipientAttestation:PCR<ID>` **[S]** [conditions][aws-enclave-cond];
   NitroTPM conditions are `kms:RecipientAttestation:NitroTPMPCR4`, `…PCR7` and `…PCR12` **[S]**
   [conditions][aws-tpm-cond]. CloudTrail records the module id and PCRs **[S]**
@@ -129,6 +135,9 @@ remove trust in AWS.
 - Confidential Space puts the container digest, launch overrides and hardware model in a signed
   token. A workload identity provider can require a supported production image, and a Cloud KMS
   binding can name one digest. **[S]** [granting access][gcp-grant], [claims][gcp-claims]
+- The binding adds a permission and removes none. An owner of the project that holds a key can also
+  use the key **[S]** [separation of duties][gcp-sod], so the key and the identity pool need a project
+  whose owners do not run the VM.
 - The operator can override container environment and arguments only where image labels allow it.
   **[R]** [launch policy][gcp-launcher]
 - The launcher accepts only `tmpfs` in `tee-mount`. The container's writable layer sits on a scratch
@@ -228,11 +237,14 @@ impl<R: AttestedRelease> AttestedKeyProvider<R> {
 owns timing and failure rules only.
 
 - **`id()` returns the inner provider's id.** Startup rejects any DEK record whose `provider_id`
-  differs (`crates/sparq-lws-core/src/store/blob_crypt.rs:335`), so a separate `attested` id would
+  differs (`crates/sparq-lws-core/src/store/blob_crypt.rs:347`), so a separate `attested` id would
   force a rewrap just to turn attestation on. Azure is the exception: locally wrapped keys have a
   different payload from `wrapKey`, so that backend needs its own id and a migration.
 - **`check_kek` and `rewrap` must be forwarded explicitly.** If the wrapper inherits the defaults, a
-  KEK mismatch passes unnoticed and rotation is refused.
+  KEK mismatch passes unnoticed, and rotation is refused on backends that support it.
+- **The AWS backend refuses `rewrap`.** Wrapping an existing DEK needs `Encrypt` or `ReEncrypt`, which
+  cannot be attested. KEK rotation there creates new DEKs instead; see
+  [the AWS key policy](#the-aws-key-policy).
 - **Async throughout.** The evidence helpers in `proof-methods/tee` are synchronous and take
   `&mut self`; adapters run them on a blocking thread.
 - **Plain mode is not a fallback.** If attestation is configured and fails, the server must not
@@ -251,6 +263,34 @@ owns timing and failure rules only.
   `Encrypt` with `KeyContext::to_bytes()` as authenticated data.
 - **Azure.** Send an MAA token to `release`, keep the released KEK in a `SecretKey`, and wrap DEKs
   locally with the existing AES-GCM format under a new provider id.
+
+### The AWS key policy
+
+Conditioning `Decrypt` on a measurement is not enough, because permissions add up: any other statement,
+IAM policy or grant that allows an operation without attestation is a second way to the key. The
+policy is therefore specified by what **nobody** may do. On the KEK, no principal, including
+administrators and the server's own role, may hold:
+
+- `Decrypt`, or any `GenerateDataKey` variant, without the NitroTPM conditions of an allowed version;
+- `Encrypt`, `ReEncryptFrom` or `ReEncryptTo` at all. `ReEncrypt` could move a wrapped key under a KEK
+  with a weaker policy, and `Encrypt` could plant a wrapped key that its author knows. An unattested
+  `GenerateDataKey` could plant one too;
+- `CreateGrant` or `ReplicateKey` at all. Use a single-Region key.
+
+Rules for writing it:
+
+- Express these as explicit `Deny` statements, so that a later `Allow` cannot reopen them. Use one
+  `Deny` per PCR: conditions for two PCRs inside one statement are ANDed, so the statement would deny
+  only when both are wrong. The per-version `Allow` statements then tie each PCR4 to its PCR12.
+- Leave out the usual statement that delegates the key to the account's IAM policies, or an account
+  administrator can grant the missing permissions there.
+- `PutKeyPolicy` undoes all of this. Name the few principals that hold it, keep them out of the VM's
+  account, require two people, and alert on every use. The same people are trusted with the data.
+
+**Rotation.** To retire a KEK, create a new KMS key under the same policy, obtain fresh DEKs through
+attested `GenerateDataKey`, reseal the blobs, and replace the volume key as in §5. KMS's own rotation
+changes the key material behind the same key and leaves old ciphertext readable, so it is not a
+response to a leak. Every rule above needs a refusal test before the design is relied on (§9, task 10).
 
 ### Errors
 
@@ -331,12 +371,28 @@ known to check it.
    restore the final sealed snapshot instead.
 6. Check readiness, then soak. Rolling back repeats steps 4 and 5 in the other direction, and is
    possible only while `OLD` is allowed and can still read the on-disk format.
-7. Remove `OLD`. If it was withdrawn for a security defect, also rotate the KEK and rewrap (#7556).
+7. Remove `OLD`. If it was withdrawn for a security defect, also replace the keys it could read, as
+   described next.
 
 The drain design lets a waiting process take the index lock on the same node. Two VMs cannot share
 that volume, so the handover here has a gap: this is a volume move, not an overlapping lock wait. A
 maximum window should be recorded in the change, because a forgotten `OLD` entry keeps an outdated
 image trusted.
+
+**Withdrawing a defective measurement.** A defective image may have exposed any key it held. A rewrap
+keeps the same DEKs under a new KEK, so it does not help. Under `NEW`, with `OLD` removed and stopped:
+
+1. create a new KEK version, or a new KMS key on AWS;
+2. rotate every pod's DEK and reseal the stored blobs (`rotate_dek` and the re-encryption pass in
+   #7556), repeating until each pass is logged as complete;
+3. replace the sealed volume's key by moving to a fresh volume, or by re-encrypting in place;
+4. take a new snapshot or sealed export, then expire the older ones. They still hold blobs and wrapped
+   records under the old DEKs, and online snapshots pin those blobs;
+5. disable the old KEK version. Until then, anyone who can use it can still open old wrapped keys.
+   Anything not resealed becomes unreadable, backups included, so check steps 2 to 4 first.
+
+This protects data written or resealed afterwards. It cannot protect ciphertext that someone already
+copied together with a leaked key.
 
 How to express two measurements:
 
@@ -357,12 +413,12 @@ an option for fleets with a separate denial process.
 
 | | Ephemeral key | Persistent sealed volume |
 | --- | --- | --- |
-| Key | Random at boot, held only in the VM | Random once, wrapped by the KEK and released to an allowed measurement |
+| Key | Random at boot, held only in the VM | Random, wrapped by the KEK and released to an allowed measurement; replaced when a measurement is withdrawn for a defect |
 | Process crash, same boot | Journal recovery | Journal recovery |
 | VM reboot or replacement | Everything on the volume is lost; restore a snapshot | Unlock and recover |
 | Volume or zone loss | Restore a snapshot | Restore a snapshot |
 | KMS outage at boot | Can start empty, but cannot restore | Cannot start |
-| Rollback by the host | Limited to one boot | Possible; see below |
+| Rollback by the host | The volume: no, its key is gone after a reboot. The restored state: possible at **every** boot, by whoever controls the snapshot store | Possible, by whoever controls the volume or the snapshot store |
 
 **D6** prefers the persistent sealed volume on AWS, and on Azure once a workload claim is confirmed.
 Confidential Space has only the ephemeral option.
@@ -381,16 +437,17 @@ Confidential Space has only the ephemeral option.
   copy plaintext out of the protected area.
 
 Integrity checks detect altered sectors, not an older copy of the whole volume. The host could
-present last week's disk, along with last week's ACLs. A proposed check is to store the latest index
-generation in a record outside the volume, updated under a compare-and-set condition, and to refuse
-an older one at boot. The tenant administrator might control that store too, so this narrows the
-problem without closing it. It needs a separate design.
+present last week's disk, along with last week's ACLs. [Rollback](#rollback-and-the-generation-record)
+covers this together with snapshots.
 
 ### Snapshots and the loss window
 
-Pull request #7557 creates local snapshots on the **same volume**, with a plaintext index copy. They help against
-operator error. They do not survive loss of an ephemeral volume, and must not be copied off the VM as
-they are. The P2 design therefore needs a **sealed export**:
+The server's online snapshots (#7557) go to `<data>/snapshots/<timestamp>/` on the **same volume**. Each
+holds a plaintext copy of the index and a list of blob keys whose bytes stay pinned in the live blob
+store. They help against operator error. They do not survive loss of an ephemeral volume, and must not
+be copied off the VM as they are. The list's checksum detects truncation, not tampering, and
+`restore-snapshot` accepts any retained timestamp, so an operator who can run it can bring back old
+ACLs. The P2 design therefore needs a **sealed export**:
 
 - a fresh DEK per snapshot, wrapped with a context that names the snapshot and instance;
 - fixed-size authenticated chunks, whose associated data covers snapshot id, position and a final
@@ -412,6 +469,35 @@ ciphertext plus metadata: object names and sizes, timestamps, snapshot frequency
 labels such as pod identifiers. That expectation needs a test that searches detached media for
 planted markers.
 
+### Rollback and the generation record
+
+An old sealed snapshot is still authentic: its DEK, chunk data and manifest all verify. The sealed
+export therefore proves that an allowed server wrote a snapshot, but not that it is the latest one. With
+an ephemeral volume the server restores at every boot, so whoever controls the snapshot store could
+delete newer manifests, or offer an older one, and bring back access that was since revoked. An old copy
+of a persistent volume has the same effect.
+
+The design adds a **generation record**, kept outside both the volume and the snapshot store:
+
+- It names the server instance, a sequence number, and the digest of the latest manifest (for a volume,
+  the latest index generation). It is authenticated under a key released only to an allowed measurement.
+- The server updates it under a compare-and-set condition after a manifest upload completes. Only then
+  does the export count as complete for the loss window and for readiness.
+- A restore, `restore-snapshot` included, accepts exactly the manifest the record names. A volume is
+  accepted at that generation or newer, never older.
+- If the record is missing, unreadable, or names something the store no longer has, freshness is
+  **unknown** and the server refuses to start. An empty start is the same case: a store that was wiped
+  must not look like a first boot.
+- Restoring an older state on purpose, or starting empty, needs an approval that names the exact
+  snapshot. The administrators of the key's project issue it, not the VM's operators, and it is logged
+  outside the VM. Afterwards, review access changes made since that snapshot.
+
+**What remains.** The record is only as fresh as its store. Whoever can roll back both the record and
+the snapshots can still present a consistent old state, so the record belongs with the KEK, under other
+administrators than the VM and the snapshots, with versioning and a retention lock. The server cannot
+detect the rollback of both. Until the record exists, any restore must be treated as a possible
+rollback. The evaluation recipe keeps nothing across boots, so it neither has this problem nor tests it.
+
 ## 6. Threat model
 
 ### What the design is intended to reduce
@@ -425,15 +511,25 @@ Subject to a correct policy, an image without a login path, and the platform beh
 
 ### Residual trust
 
+- **Owners of the key's project or account.** Attestation gates the workload's access. It does not
+  remove access that an administrator has already. In the project that holds the KEK, an owner can
+  decrypt a wrapped key directly, or replace it with one they know, with no VM, attestation or policy
+  change involved. Keep the KEK in a separate project **(D9)**, give the people who run the VM no role
+  there, and check that their own decrypt is refused. Google advises leaving such a project without a
+  project-level owner **[S]** [separation of duties][gcp-sod]. The key project's owners, and administrators of
+  a folder, organisation or payer account above both, remain trusted.
 - **Policy administrators.** Whoever can edit the key policy, identity provider or release policy can
-  allow a new measurement. This is the most direct route for a tenant administrator. Put the KEK in a
-  separate account or project, require two people for changes, alert on every change, and exclude the
-  people who run the VM. Azure offers an irreversible immutable policy **[S]**, but that would also
-  block the upgrade procedure in §4.
+  allow a new measurement. This is the most direct route for a tenant administrator. Keep these with
+  the KEK, require two people for changes, alert on every change, and exclude the people who run the VM.
+  Azure offers an irreversible immutable policy **[S]**, but that would also block the upgrade
+  procedure in §4.
 - **Build pipeline.** A measurement identifies an image; it does not say the image is safe. Someone
   who controls the build, registry or a dependency can produce an "allowed" one.
 - **Hardware vendor and cloud.** CPU root keys, firmware, the attestation service, KMS and the token
   issuer are all trusted. For NitroTPM and Nitro Enclaves, AWS is both cloud and attester.
+- **Key material in the server process.** The recipe's KEK stays in an open memory file, because the
+  `local` provider rereads it by path. A defect that let a client read arbitrary files as the server
+  could read it. The attested provider in §4 holds no such file.
 - **The application.** Authorization bugs, admin routes, a compromised identity provider, or a user
   with Control access still expose data. Admin tokens should be released like the KEK, never placed
   in instance metadata.
@@ -460,9 +556,9 @@ Subject to a correct policy, an image without a login path, and the platform beh
 
 ### Not addressed
 
-Denial of service, deletion of keys or volumes, traffic analysis, the rollback gap in §5, and
-metadata visible to storage and KMS audit logs. This design is not query over encrypted data; #2567
-covers that.
+Denial of service, deletion of keys or volumes, traffic analysis, a rollback of both the generation
+record and the data it covers (§5), and metadata visible to storage and KMS audit logs. This design is
+not query over encrypted data; #2567 covers that.
 
 ### Wording for users
 
@@ -481,18 +577,30 @@ that was generated inside the workload and stored only as Cloud KMS ciphertext, 
 
 Choices within the recipe:
 
-- **All settings are baked into the image**, and the launch policy allows no overrides, so the digest
-  that the KMS binding names also covers the issuer and base URL.
+- **The KEK has its own project.** The scripts take `KEY_PROJECT` and `VM_PROJECT` and refuse the same
+  value for both, unless a demo flag is set, which prints what is lost. The identity pool sits with the
+  key, because whoever edits it decides which images count. A separate check has the VM operator try
+  to use the key directly, which must be refused.
+- **All settings are baked into the image**, so the digest that the KMS binding names also covers the
+  issuer and base URL. The launch policy refuses changes to the command, environment, capabilities,
+  cgroup access, mounts and log redirection. Other launcher metadata stays with the operator, such as
+  the shared-memory size, non-root mode and additional service accounts **[R]**
+  [launch spec][gcp-launcher].
+- **The VM has its own network**, whose only ingress rule admits Identity-Aware Proxy. Administrators of
+  the VM's project can change that rule and see the plain HTTP traffic.
 - **The provider condition checks the platform; an IAM binding checks the digest.** Allowing and
   revoking a version is then one binding each.
 - **Attestation happens once per boot.** The shim has no renewal, so revocation does not affect a
   running server. This is a limit of the shim, not of §4.
+- **Core dumps are limited to zero** before the KEK is obtained, for the shim and the server. Linux
+  ignores that limit when dumps are piped to a handler; how the production image is configured is
+  **[U]**.
 - **Synthetic data only.** There is no TLS inside the VM and no durable storage.
 
 Acceptance needs two separate runs, because the shim cannot restart its server:
 
-1. **Release run**, Confidential Space: unlisted digest refused, listed digest serves, revoked digest
-   refused at the next boot.
+1. **Release run**, Confidential Space, with separate projects and people: unlisted digest refused,
+   listed digest serves, the VM operator's own decrypt refused, revoked digest refused at the next boot.
 2. **Durable conformance run**, plain Confidential VM of the same machine type:
    `PSS_SPARQ_BACKEND=durable` with the conformance harness, plus the overhead comparison #7191 asks
    for. Measurements belong in that pull request, not here.
@@ -520,19 +628,21 @@ Each is scoped to one crate or directory. File them as issues after this record 
 
 | Order | Scope | Task | Done when |
 | --- | --- | --- | --- |
-| 1 | `deploy/gcp/confidential-space` | Perform the release run and record the evidence. | Refusal, release and revocation are each observed. |
+| 1 | `deploy/gcp/confidential-space` | Perform the release run and record the evidence. | Refusal, release, the operator's refused decrypt and revocation are each observed; teardown leaves nothing billable. |
 | 2 | `crates/sparq-lws-core/conformance` | Durable suite on a plain Confidential VM. | The durable leg passes; overhead is reported in the pull request. |
 | 3 | new `crates/sparq-attest`, `proof-methods/tee` | Extract the platform verifiers. | Existing vectors pass in both places and the crate has no proof dependency. |
-| 4 | `crates/sparq-lws-crypt` | `attested` module: traits, wrapper, errors, cache. | Fake-clock tests cover renewal, single flight, expiry, denial, and forwarding of `check_kek` and `rewrap`. |
+| 4 | `crates/sparq-lws-crypt` | `attested` module: traits, wrapper, errors, cache. | Fake-clock tests cover renewal, single flight, expiry, denial, and forwarding of `check_kek` and, where supported, `rewrap`. |
 | 5 | `crates/sparq-lws-crypt` | Cloud KMS provider and Confidential Space release backend. | Stub-server tests pass and context mismatch is refused. |
-| 6 | `crates/sparq-lws-crypt` | AWS instance credentials, `Recipient` and CMS decryption, NitroTPM source. | A null `Plaintext` is required when attestation is on; malformed CMS is refused. |
+| 6 | `crates/sparq-lws-crypt` | AWS instance credentials, `Recipient` and CMS decryption, NitroTPM source. | A null `Plaintext` is required when attestation is on; malformed CMS is refused; `rewrap` is refused and rotation issues new DEKs. |
 | 7 | `crates/sparq-lws-crypt` | Azure release backend with local wrapping. | Live claim paths are recorded first; a separate provider id is used. |
 | 8 | `crates/sparq-lws-core` | Settings, release-check mode, grant and export age in readiness. | A refused measurement stops startup before the data directory is opened. |
-| 9 | `crates/sparq-lws-core` | Sealed snapshot export and restore over `sparq-lws-blob-object`. | Truncated, reordered and mixed snapshots are refused; referenced blobs are retained. |
-| 10 | `deploy/aws` | Attestable image with sealed volume and one policy statement per version. | Reboot recovers acknowledged writes; an unlisted image cannot unlock the volume. |
-| 11 | `crates/sparq-lws-core` | Rollback-detection design for volumes and snapshots. | A design record is accepted. |
+| 9 | `crates/sparq-lws-core` | Sealed snapshot export and restore over `sparq-lws-blob-object`. | Truncated, reordered and mixed snapshots are refused; referenced blobs are retained; a restore whose freshness is unknown is refused. |
+| 10 | `deploy/aws` | Attestable image with sealed volume and the key policy in §4. | Reboot recovers acknowledged writes; an unlisted image cannot unlock the volume. An administrator and the server's role, both unattested, are each refused `Decrypt`, `GenerateDataKey`, `Encrypt`, `ReEncrypt`, `CreateGrant` and `ReplicateKey`. |
+| 11 | `crates/sparq-lws-core` | Generation record for volumes and snapshots. | Refused: an older snapshot, an older volume, a missing record and an unapproved empty start. An approved older restore is logged. |
+| 12 | `crates/sparq-lws-core`, `deploy/aws` | Procedure for withdrawing a defective measurement. | After it, neither the old KEK version nor a DEK or volume key from before it opens any live data or retained snapshot. |
 
-Tasks 4 to 6 depend on #7556 and #7559. Task 9 depends on #7557. Task 10 depends on #7548.
+Tasks 4 to 6 and 12 depend on #7556 and #7559. Task 9 builds on #7557, which has merged, and is not safe to
+rely on before task 11. Task 10 depends on #7548.
 
 ## 10. Not confirmed
 
@@ -546,6 +656,9 @@ Tasks 4 to 6 depend on #7556 and #7559. Task 9 depends on #7557. Task 10 depends
 - Crash-safe writable block storage for confidential containers on ACI, and the current status of AKS
   Confidential Containers.
 - Any workload-gated Cloud KMS path for a plain Confidential VM.
+- How the AWS key policy in §4 behaves in practice. It is derived from the API model and general policy
+  evaluation rules, and has not been tested against KMS.
+- The core-dump handler configured in the production Confidential Space image.
 - The live value of the TDX hardware claim. Google's claims page gives `GCP_INTEL_TDX`, as does this
   repository's verifier; another Google page appears to use a shorter form **[S]**
   [assertions][gcp-assertions].
@@ -569,6 +682,7 @@ Tasks 4 to 6 depend on #7556 and #7559. Task 9 depends on #7557. Task 10 depends
 [az-faq]: https://learn.microsoft.com/en-us/azure/attestation/faq
 [az-claims]: https://learn.microsoft.com/en-us/azure/attestation/claim-sets
 [gcp-grant]: https://docs.cloud.google.com/confidential-computing/confidential-space/docs/create-grant-access-confidential-resources
+[gcp-sod]: https://docs.cloud.google.com/kms/docs/separation-of-duties
 [gcp-claims]: https://docs.cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims
 [gcp-assertions]: https://docs.cloud.google.com/confidential-computing/confidential-space/docs/reference/attestation-assertions
 [gcp-launcher]: https://github.com/google/go-tpm-tools/tree/59535b13909b699e203465b981be241a42f160ab
