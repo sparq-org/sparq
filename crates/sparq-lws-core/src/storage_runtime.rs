@@ -796,26 +796,130 @@ fn validate_format(bytes: &[u8], encrypted: bool, blob_url: Option<&str>) -> io:
     Ok(major)
 }
 
-// A resource update can grow only a named graph's WAL. Walk the index off
-// the actor and stop as soon as the aggregate reaches the configured limit.
+/// Space to leave free on top of a compaction's own copy, for what else writes to the volume.
 #[cfg(feature = "embedded-sparq")]
-fn wal_due(index: PathBuf, mut remaining: u64) -> io::Result<bool> {
-    let mut pending = vec![index];
+const COMPACT_MARGIN: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "embedded-sparq")]
+const WAL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "embedded-sparq")]
+const WAL_CHECK_MAX_DELAY: Duration = Duration::from_secs(3600);
+
+/// The size of the files under `index`, or of its `wal.log` files alone, counted until it
+/// reaches `limit`. Checkpoints and swaps run meanwhile: what vanishes counts as zero.
+#[cfg(feature = "embedded-sparq")]
+fn index_bytes(index: &std::path::Path, logs_only: bool, limit: u64) -> io::Result<u64> {
+    fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+    let mut total = 0u64;
+    let mut pending = vec![index.to_owned()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+        let Some(entries) = present(std::fs::read_dir(dir))? else {
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = present(entry)? else {
+                continue;
+            };
+            let Some(kind) = present(entry.file_type())? else {
+                continue;
+            };
             if kind.is_dir() {
                 pending.push(entry.path());
-            } else if kind.is_file() && entry.file_name() == "wal.log" {
-                remaining = remaining.saturating_sub(entry.metadata()?.len());
-                if remaining == 0 {
-                    return Ok(true);
-                }
+            }
+            if logs_only && !(kind.is_file() && entry.file_name() == "wal.log") {
+                continue;
+            }
+            let Some(meta) = present(entry.metadata())? else {
+                continue;
+            };
+            // Many small graphs take far more blocks than bytes.
+            #[cfg(unix)]
+            let blocks = std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512);
+            #[cfg(not(unix))]
+            let blocks = 0;
+            total = total.saturating_add(meta.len().max(if logs_only { 0 } else { blocks }));
+            if total >= limit {
+                return Ok(total);
             }
         }
     }
-    Ok(false)
+    Ok(total)
+}
+
+/// Bytes this process may still write beside `index`, where a compaction stages its copy,
+/// or `None` when the platform cannot say.
+#[cfg(feature = "embedded-sparq")]
+fn free_beside(index: &std::path::Path) -> Option<u64> {
+    #[cfg(any(unix, windows))]
+    return fs4::available_space(index.canonicalize().ok()?.parent()?).ok();
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = index;
+        None
+    }
+}
+
+/// Compact once the logs reach `threshold`. A resource update can grow only a named graph's
+/// log, so all of them count. Walks the index off the actor. A compaction writes a second
+/// copy of the index: it is skipped when `free` reports too little space for one.
+#[cfg(feature = "embedded-sparq")]
+async fn compact_if_due(
+    client: &sparq_lws_core::store::EmbeddedSparqClient,
+    index: &std::path::Path,
+    threshold: u64,
+    free: fn(&std::path::Path) -> Option<u64>,
+) -> Result<(), String> {
+    let index = index.to_owned();
+    let due = tokio::task::spawn_blocking(move || {
+        if index_bytes(&index, true, threshold)? < threshold {
+            return Ok(None);
+        }
+        // The logs being folded in are part of this size.
+        let size = index_bytes(&index, false, u64::MAX)?;
+        let needed = size.saturating_add(size / 4).saturating_add(COMPACT_MARGIN);
+        Ok(Some((needed, free(&index))))
+    })
+    .await
+    .unwrap_or_else(|error| Err(io::Error::other(error)));
+    match due {
+        Err(error) => Err(format!("size check failed: {error}")),
+        Ok(None) => Ok(()),
+        Ok(Some((needed, Some(free)))) if free < needed => Err(format!(
+            "skipped: it needs {needed} bytes free beside the index, which has {free}"
+        )),
+        Ok(Some(_)) => client
+            .compact()
+            .await
+            .map_err(|error| format!("failed: {error}")),
+    }
+}
+
+/// Run `check` at a steady interval, waiting twice as long after each failure in a row: a
+/// compaction holds all index requests while it writes, also when it then fails.
+#[cfg(feature = "embedded-sparq")]
+async fn watch_wal<F>(mut check: impl FnMut() -> F) -> std::convert::Infallible
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let mut delay = WAL_CHECK_INTERVAL;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = match check().await {
+            Ok(()) => WAL_CHECK_INTERVAL,
+            Err(reason) => {
+                let next = (delay * 2).min(WAL_CHECK_MAX_DELAY);
+                eprintln!(
+                    "  STORAGE: WARNING: WAL compaction {reason}; next check in {} seconds",
+                    next.as_secs()
+                );
+                next
+            }
+        };
+    }
 }
 
 /// Own the final embedded handle across listener drain, background-task stop and compaction.
@@ -843,25 +947,11 @@ impl StorageShutdown {
     }
 
     #[cfg(feature = "embedded-sparq")]
-    async fn monitor_wal(&self) {
+    async fn monitor_wal(&self) -> std::convert::Infallible {
         let Some((client, index, threshold)) = &self.durable else {
             return std::future::pending().await;
         };
-        let threshold = *threshold;
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let dir = index.clone();
-            let due = tokio::task::spawn_blocking(move || wal_due(dir, threshold)).await;
-            match due {
-                Ok(Ok(false)) => continue,
-                Ok(Ok(true)) => {
-                    if let Err(error) = client.compact().await {
-                        eprintln!("  STORAGE: WAL compaction failed: {error}");
-                    }
-                }
-                _ => eprintln!("  STORAGE: WAL size check failed"),
-            }
-        }
+        watch_wal(|| compact_if_due(client, index, *threshold, free_beside)).await
     }
 
     pub async fn run<F>(
@@ -875,7 +965,7 @@ impl StorageShutdown {
         #[cfg(feature = "embedded-sparq")]
         let served = tokio::select! {
             result = serving => result,
-            () = self.monitor_wal() => unreachable!("monitor runs until listener drain"),
+            never = self.monitor_wal() => match never {},
         };
         #[cfg(not(feature = "embedded-sparq"))]
         let served = serving.await;

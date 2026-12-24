@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::CountingSparqClient;
 
 const POD: &str = "https://pod.example/alice/";
 
@@ -175,6 +176,120 @@ async fn shutdown_ends_a_pass_between_snapshots() {
         migrated += usize::from(envelope_key(&resource.meta.blob_key));
     }
     assert_eq!(migrated, 1);
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_removal_of_leftovers_and_the_claim_drain() {
+    let f = Fixture::new();
+    let counters = BackendCounters::new();
+    let store = CompositeStore::new((*f.index).clone(), counted_backend(&f, &counters).await);
+    let stop = |on| store.lifecycle.crypt_stop.store(on, Ordering::SeqCst);
+    for suffix in ["0", "1", "2"] {
+        let key = format!("b1-{}", suffix.repeat(32));
+        f.backend.put(&key, Bytes::from_static(BODY)).await.unwrap();
+    }
+    let pod = BlobScope(POD.into());
+    // Already set: the listing itself ends the pass.
+    stop(true);
+    assert!(store.reencrypt(&pod).await.is_err());
+    assert!(f.index.reclaiming().await.unwrap().is_empty());
+    stop(false);
+    for drain in [false, true] {
+        let mut keys: Vec<_> = f.backend.list().await.unwrap();
+        let before = keys.len();
+        if drain {
+            for entry in &keys {
+                assert!(f.index.begin_reclaim(&entry.key).await.unwrap());
+            }
+            keys.retain(|_| false);
+        }
+        let first = match keys.first() {
+            Some(entry) => entry.key.clone(),
+            None => f.index.reclaiming().await.unwrap()[0].clone(),
+        };
+        let (deleting, resume) = counters.pause_next("blob.delete", &first);
+        let pass = async {
+            if drain {
+                store.finish_reclaims().await
+            } else {
+                store.reencrypt(&pod).await
+            }
+        };
+        tokio::pin!(pass);
+        tokio::select! {
+            reached = deleting => reached.unwrap(),
+            result = &mut pass => panic!("missed the first delete: {result:?}"),
+        }
+        stop(true);
+        resume.send(()).unwrap();
+        assert!(pass.await.is_err());
+        // Only the delete already begun ran.
+        assert_eq!(f.backend.list().await.unwrap().len(), before - 1);
+        stop(false);
+    }
+    store.reencrypt(&pod).await.unwrap();
+    assert!(f.backend.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rotating_an_unknown_pod_is_refused_without_creating_a_key() {
+    let f = Fixture::new();
+    f.plain()
+        .write(ALICE, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    let store = f.encrypted().await;
+    let rotate = |pod: &'static str| {
+        let store = &store;
+        async move {
+            let query = format!("pod=https://pod.example/{pod}/");
+            let path = "/admin/crypt/rotate-dek";
+            crate::crypt_http::serve(store, "https://pod.example/", path, Some(&query))
+                .await
+                .as_u16()
+        }
+    };
+    assert_eq!(rotate("alcie").await, 404);
+    assert!(store.blob.records.all().await.unwrap().is_empty());
+    // A pod still in plaintext has a record, and an emptied one a key.
+    assert_eq!(rotate("alice").await, 204);
+    store.delete(ALICE, None).await.unwrap();
+    assert_eq!(rotate("alice").await, 204);
+    assert_eq!(rotate("alcie").await, 404);
+    assert_eq!(store.blob.records.all().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_sweep_during_reencryption_leaves_the_new_body_alone() {
+    let f = Fixture::new();
+    f.plain()
+        .write(ALICE, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    let counters = BackendCounters::new();
+    let index = CountingSparqClient::new((*f.index).clone(), counters.clone());
+    let store = CompositeStore::new(index, counted_backend(&f, &counters).await);
+    let pod = BlobScope(POD.into());
+    // The new body is stored, and no record names it yet.
+    let (committing, commit) = counters.pause_next("index.fold_appends", ALICE);
+    let pass = store.reencrypt(&pod);
+    tokio::pin!(pass);
+    tokio::select! {
+        reached = committing => reached.unwrap(),
+        result = &mut pass => panic!("missed the commit: {result:?}"),
+    }
+    assert_eq!(f.backend.list().await.unwrap().len(), 2);
+    let options = ReconcileOptions {
+        grace: Duration::ZERO,
+        dry_run: false,
+    };
+    let report = reconcile_orphans(&*f.index, &f.backend, &options)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 0);
+    commit.send(()).unwrap();
+    pass.await.unwrap();
+    assert_eq!(store.read(ALICE).await.unwrap().body, BODY);
 }
 
 async fn counted_backend(

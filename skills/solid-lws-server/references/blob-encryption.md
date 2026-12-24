@@ -85,6 +85,14 @@ publication never replaces an existing marker; waiting boots revalidate after
 acquiring the index lock. Reopening major 2 preserves the marker. Do not edit
 the marker back to major 1 or remove it to bypass these guards.
 
+[Online snapshots](native-storage.md#online-snapshots) taken before encryption is
+first enabled cannot be restored afterwards, because their saved marker no longer
+matches. Restore is a rollback for a healthy index and does not repair a missing or
+damaged one. Make an [offline backup](native-storage.md#make-an-offline-backup)
+before the upgrade. Expire the older snapshots once you no longer need them. Only the
+periodic orphan sweep, enabled with `SOLID_SERVER_RECONCILE_INTERVAL_SECS`, or a
+[re-encryption pass](#rotation-and-recovery) frees the plaintext bytes they kept.
+
 ## Rotation and recovery
 
 The native `crypt` build reserves the following paths relative to the storage root.
@@ -96,9 +104,9 @@ maintenance requests return 409 while one job is in progress.
 
 | POST path | Effect |
 | --- | --- |
-| `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old snapshots stay readable. Repeating rotation creates another key. |
+| `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old bodies stay readable. Repeating rotation creates another key. A pod with neither a key nor a stored body returns 404. |
 | `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. |
-| `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. Inspect server logs for incomplete passes. Repeat after an interruption or concurrent changes. |
+| `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. The server log says when it starts and whether it ended complete or incomplete. |
 
 Supply exactly one `pod` field for the two per-pod operations. Use the first
 segment URL including its trailing slash for Solid, the exact configured identity
@@ -118,7 +126,11 @@ Missing or incompatible scopes return 400. Rewrap takes no parameters.
    and left unchanged. Work scales with the number of stored DEKs, including
    retired keys.
 3. After 204, unset the previous file and restart. Retain the necessary KEKs
-   for each backup, including both for a snapshot taken midway through rotation.
+   for each backup and each retained [online snapshot](native-storage.md#online-snapshots).
+   A rewrap changes only the live index. A snapshot taken before it keeps the old
+   wraps, so restoring that snapshot needs the previous KEK, and one taken midway
+   through rotation needs both. Set the previous file again before restoring, then
+   repeat the rewrap.
 
 Re-encryption scans the index and reads each selected body through the
 authenticated decoder, including retained versions and trash under the original
@@ -130,15 +142,35 @@ follows a body that a version, trash or restore operation moves to another recor
 during the pass. After a crash the index names either the old or the new object.
 The reconciler can collect unpublished encrypted objects.
 
+The server writes a line to standard error when a pass starts and another when it
+ends, each naming the pod: `blob re-encryption started`, then `blob re-encryption
+complete` or `blob re-encryption incomplete` with the reason. A start without an end
+means that the process stopped during the pass. Check the pod in the line: a pass
+over a mistyped pod finds nothing to do and completes. Repeat an incomplete pass once
+its cause is gone.
+
 A pass that logs completion leaves none of the pod's plaintext bodies in the
 blob store. It removes plaintext bodies that no record names, such as one left
 by a server that stopped during a write. The keys of those bodies do not say which
 pod wrote them, so a pass over one pod removes them for all pods. A plaintext body
 that an active hold keeps makes the pass incomplete. An encrypted body under a hold
 keeps its retired DEK until the hold is released.
+This removal applies to the whole blob namespace, so the store needs a bucket prefix
+or directory that no other store uses.
+
+A retained online snapshot pins its bodies, including plaintext ones. The log counts
+bodies kept only by snapshots apart from those that were not re-encrypted. Their pod
+is not known, so they make a pass over any pod incomplete. To finish the migration:
+
+1. Move the snapshots taken before encryption out of `snapshots/`. They cannot be
+   restored any more.
+2. Restart the server, which loads the remaining pins.
+3. POST the re-encryption for each pod and wait for its `complete` line.
 
 Native startup on an exclusive index and each re-encryption pass resume pending
-reclaims, including stored inserts, even with history disabled. A retry verifies
+reclaims, including stored inserts, even with history disabled. Solid startup spends
+at most ten seconds on them before it serves. The rest waits for the next start,
+history sweep or pass. A retry verifies
 current envelopes with no inserts and skips rewriting them. A read or seal failure
 leaves the original pointer intact. Cleanup can fail after the new pointer commits.
 Check the logs for incomplete migration and repeat the pass after resolving
@@ -147,13 +179,15 @@ restoring an older snapshot.
 
 Rust adapters forward `Store::crypt_admin` and `BlobStore::key_admin`.
 `CryptAdmin` provides `accepts_pod`, `rotate_dek`, `rewrap` and `reencrypt` over the
-shared store. `KeyAdmin` manages keys and provides `read_for_reseal`.
+shared store. `rotate_dek` returns `NotFound` for an unknown pod. `KeyAdmin` manages
+keys and provides `has_dek` and `read_for_reseal`.
 An outer `CountingBlobStore` counts each such read as a blob get, including
 verification of an already current envelope.
 The exclusive index implements `SparqClient::blob_records` and the atomic
 snapshot replacement in `fold_appends`. The HTTP job guard is per lifecycle.
 `Lifecycle::wait_for_crypt` waits for the background job. After draining requests,
-`Lifecycle::stop_crypt` ends it at the next snapshot, and a later pass does the rest.
+`Lifecycle::stop_crypt` ends it before its next body or blob cleanup, and a later pass
+does the rest.
 
 ## Protection boundary
 
@@ -170,9 +204,10 @@ Stored inserts use opaque validators.
 The `SQLB` prefix is reserved even in truncated or unsupported envelopes. Matching
 bytes always take the envelope path, and authentication/framing errors propagate;
 there is no plaintext retry. An unknown DEK id returns `UnknownDataKey` and emits
-a warning containing only the blob key. The configured encrypted native runtime
-installs warning logging when no subscriber is already installed; library callers
-can supply their own subscriber.
+a warning containing only the blob key. When no subscriber is already installed, the
+configured encrypted native runtime installs one that writes warnings and the
+re-encryption lines above to standard error. Library callers can supply their own
+subscriber and need the INFO level of `sparq_lws_core::crypt_http` for those lines.
 A legacy plaintext body that begins with `SQLB`
 therefore fails closed and contributes to the migration failure count. A truncated or
 unsupported header is a framing error; a valid header naming an absent key returns

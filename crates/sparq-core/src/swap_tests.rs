@@ -783,3 +783,47 @@ fn refused_root_swap_twice_preserves_all_data_on_reopen() {
     assert!(has(&Graph::open(&dir).unwrap(), "after-refusals"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A compaction or restore that fails part-way through writing its copy gives the space back
+/// at once, and the graph keeps writing to the store it has.
+#[test]
+fn a_failed_staging_removes_its_partial_copy_and_keeps_the_store_writable() {
+    let root = scratch("partial-copy");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    let new = staging_path(&dir_lock::resolve_dir(&dir).unwrap(), "compact-new");
+    for restore in [false, true] {
+        // The base files are written by the time the copy publishes its graph list.
+        let (list, base) = (new.join("named.bin.tmp"), new.join("dict-terms.bin"));
+        fault::fail_when(move |step, p| {
+            let hit = step == "rename" && p == list;
+            assert!(!hit || base.exists(), "the injected failure left no partial copy");
+            hit
+        });
+        if restore {
+            let fresh = Graph::load_dataset(
+                "<http://ex/a> <http://ex/p> <http://ex/o> <http://ex/g0> .",
+                "nquads",
+            )
+            .unwrap();
+            assert!(g.restore_in_place(fresh).is_err());
+        } else {
+            assert!(g.compact().is_err());
+        }
+        assert_eq!(fault::disarm(), 1);
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains("compact-"))
+            .filter(|n| root.join(n).is_dir())
+            .collect();
+        assert!(left.is_empty(), "left {left:?}");
+        assert!(!g.is_frozen());
+        g.apply_delta(&[triple("next")], &[]).unwrap();
+        assert!(has(&g, "next") && has(&g, "a2"));
+    }
+    g.compact().unwrap();
+    drop(g);
+    assert_intact(&dir);
+    std::fs::remove_dir_all(root).unwrap();
+}

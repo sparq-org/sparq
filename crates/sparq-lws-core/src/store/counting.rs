@@ -565,7 +565,12 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
 
     async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
         #[cfg(test)]
-        self.counters.record_method("index.begin_reclaim");
+        {
+            self.counters.record_method("index.begin_reclaim");
+            self.counters
+                .pause_if_requested("index.begin_reclaim", blob_key)
+                .await;
+        }
         let _g = self.counters.op_guard();
         self.counters.count_update();
         self.counters.count_queries(1);
@@ -579,7 +584,12 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         blob_key: &str,
     ) -> Result<bool, SparqError> {
         #[cfg(test)]
-        self.counters.record_method("index.fold_appends");
+        {
+            self.counters.record_method("index.fold_appends");
+            self.counters
+                .pause_if_requested("index.fold_appends", iri)
+                .await;
+        }
         let _g = self.counters.op_guard();
         self.counters.count_update();
         self.counters.count_queries(1);
@@ -896,6 +906,10 @@ impl<B: BlobStore> CountingBlobStore<B> {
 impl<B: BlobStore> KeyAdmin for CountingBlobStore<B> {
     async fn rotate_dek(&self, scope: &super::BlobScope) -> Result<(), BlobError> {
         self.inner_admin()?.rotate_dek(scope).await
+    }
+
+    async fn has_dek(&self, scope: &super::BlobScope) -> Result<bool, BlobError> {
+        self.inner_admin()?.has_dek(scope).await
     }
 
     async fn rewrap(&self) -> Result<(), BlobError> {

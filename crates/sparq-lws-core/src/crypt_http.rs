@@ -70,12 +70,15 @@ pub(crate) async fn serve<S: Store + 'static>(
         match path {
             ROTATE => admin.rotate_dek(&pod).await,
             REENCRYPT => {
+                // The binary's log filter admits this module's INFO lines: they are the
+                // operator's only sign that a pass ran and what it left behind.
+                tracing::info!(pod = %pod.0, "blob re-encryption started");
                 tokio::spawn(async move {
                     let _guard = guard;
                     if let Err(error) = admin.reencrypt(&pod).await {
-                        tracing::warn!(%error, "blob re-encryption incomplete");
+                        tracing::warn!(pod = %pod.0, %error, "blob re-encryption incomplete");
                     } else {
-                        tracing::info!("blob re-encryption complete");
+                        tracing::info!(pod = %pod.0, "blob re-encryption complete");
                     }
                 });
                 return StatusCode::ACCEPTED;
@@ -85,6 +88,7 @@ pub(crate) async fn serve<S: Store + 'static>(
     };
     match result {
         Ok(()) => StatusCode::NO_CONTENT,
+        Err(ServerError::NotFound) => StatusCode::NOT_FOUND,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

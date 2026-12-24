@@ -16,6 +16,8 @@ use crate::store::{
 pub trait KeyAdmin: Send + Sync {
     /// Publish a fresh current key, retaining the old key for reads.
     async fn rotate_dek(&self, scope: &BlobScope) -> Result<(), BlobError>;
+    /// Whether a data key of `scope`, current or retired, exists.
+    async fn has_dek(&self, scope: &BlobScope) -> Result<bool, BlobError>;
     /// Rewrap current and retired DEKs without accessing resource bytes.
     async fn rewrap(&self) -> Result<(), BlobError>;
     /// Read through the decoder, returning whether the body uses a current DEK.
@@ -43,6 +45,11 @@ impl<B: BlobStore, K: KeyProvider> KeyAdmin for EncryptingBlobStore<B, K> {
         }
         self.generate(scope, &mut state.value).await?;
         Ok(())
+    }
+
+    async fn has_dek(&self, scope: &BlobScope) -> Result<bool, BlobError> {
+        let records = self.records.all().await?;
+        Ok(records.iter().any(|record| record.pod == scope.0))
     }
 
     async fn rewrap(&self) -> Result<(), BlobError> {
@@ -90,14 +97,26 @@ impl<B: BlobStore, K: KeyProvider> KeyAdmin for EncryptingBlobStore<B, K> {
 pub trait CryptAdmin: Send + Sync {
     /// Whether the configured scope policy can produce this pod at this root.
     fn accepts_pod(&self, root: &str, pod: &BlobScope) -> bool;
-    /// Switch subsequent writes to a fresh DEK.
+    /// Switch subsequent writes to a fresh DEK. `NotFound` for a pod that has neither
+    /// a key nor a record naming a body, as for a mistyped one.
     async fn rotate_dek(&self, scope: &BlobScope) -> ServerResult<()>;
     /// Move all key records to the provider's active KEK version.
     async fn rewrap(&self) -> ServerResult<()>;
     /// Re-seal legacy and retired-key snapshots. Already migrated snapshots are skipped.
     /// `Ok` means the blob store holds no plaintext body of this pod any longer. Anything
-    /// left over is an error, and a repeat pass continues from there.
+    /// left over is an error, and a repeat pass continues from there. The error counts
+    /// bodies kept only by a retained snapshot apart from those that failed.
     async fn reencrypt(&self, scope: &BlobScope) -> ServerResult<()>;
+}
+
+/// Whether a record names a body that is re-sealed on its own. A hold must keep its
+/// original immutable pointer. Insert records migrate with their owning snapshot,
+/// including versions and trash.
+fn names_body(iri: &str) -> bool {
+    !(is_hold_record(iri)
+        || is_data_key_record(iri)
+        || is_service_marker(iri)
+        || iri.starts_with(APPEND_ROOT))
 }
 
 fn storage(error: BlobError) -> ServerError {
@@ -140,7 +159,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             return Ok(meta.blob_key == listed);
         }
         let body = self.merge_appends(scope, &meta, body).await?;
-        let key = Self::mint_blob_key(iri, true)?;
+        let (key, _reservation) = self.reserve_blob_key(iri)?;
         self.blob
             .put_scoped(scope, &key, body)
             .await
@@ -172,15 +191,17 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
 
     // Look for stored plaintext the scan could not replace: bodies no record names,
     // left by a write or reclaim cut short, are removed. Bodies a hold or a put-back
-    // still names under this pod are added to `unfinished`.
+    // still names under this pod are added to `unfinished`. Returns how many bodies only
+    // a retained snapshot keeps, of any pod: nothing live says which pod those belong to.
     async fn find_legacy(
         &self,
         scope: &BlobScope,
         unfinished: &mut HashSet<String>,
-    ) -> ServerResult<()> {
+    ) -> ServerResult<usize> {
         let mut legacy = Vec::new();
         let mut stored = self.blob.list_stream().await.map_err(storage)?;
         while let Some(entry) = stored.next().await {
+            self.lifecycle.check_stop()?;
             let key = entry.map_err(storage)?.key;
             if !envelope_key(&key) {
                 legacy.push(key);
@@ -188,7 +209,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         }
         drop(stored);
         if legacy.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut named = HashMap::<String, Vec<String>>::new();
         for (iri, key) in self.sparq.blob_records().await.map_err(map_sparq)? {
@@ -196,7 +217,9 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 named.entry(key).or_default().push(iri);
             }
         }
+        let mut pinned = 0;
         for key in legacy {
+            self.lifecycle.check_stop()?;
             let mut ours = false;
             if let Some(records) = named.get(&key) {
                 for iri in records {
@@ -206,13 +229,17 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 // The decorator refuses plaintext writes, so none is in flight here
                 // and no grace period applies. The index still has the last word.
                 self.reclaim_blob(&key).await;
+                if self.lifecycle.pinned(&key) {
+                    pinned += 1;
+                    continue;
+                }
                 ours = true;
             }
             if ours && self.blob.exists(&key).await.map_err(storage)? {
                 unfinished.insert(key);
             }
         }
-        Ok(())
+        Ok(pinned)
     }
 
     // Unknown ownership counts as this pod's, so a pass never overstates its result.
@@ -256,7 +283,21 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
     }
 
     async fn rotate_dek(&self, scope: &BlobScope) -> ServerResult<()> {
-        self.keys()?.rotate_dek(scope).await.map_err(storage)
+        let keys = self.keys()?;
+        if !keys.has_dek(scope).await.map_err(storage)? {
+            let mut known = false;
+            for (iri, _) in self.sparq.blob_records().await.map_err(map_sparq)? {
+                known =
+                    names_body(&iri) && matches!(self.body_scope(&iri).await, Ok(s) if s == *scope);
+                if known {
+                    break;
+                }
+            }
+            if !known {
+                return Err(ServerError::NotFound);
+            }
+        }
+        keys.rotate_dek(scope).await.map_err(storage)
     }
 
     async fn rewrap(&self) -> ServerResult<()> {
@@ -272,14 +313,7 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
         let mut open: Option<HashSet<String>> = None;
         for round in 0.. {
             let mut records = self.sparq.blob_records().await.map_err(map_sparq)?;
-            // A hold must keep its original immutable pointer. Insert records
-            // migrate with their owning snapshot, including versions and trash.
-            records.retain(|(iri, _)| {
-                !(is_hold_record(iri)
-                    || is_data_key_record(iri)
-                    || is_service_marker(iri)
-                    || iri.starts_with(APPEND_ROOT))
-            });
+            records.retain(|(iri, _)| names_body(iri));
             let open = open.get_or_insert_with(|| records.iter().map(|r| r.1.clone()).collect());
             records.retain(|(_, key)| open.contains(key));
             if records.is_empty() {
@@ -290,9 +324,7 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
                 break;
             }
             for (iri, key) in records {
-                if self.lifecycle.crypt_stop.load(Ordering::SeqCst) {
-                    return Err(ServerError::Storage("stopped by shutdown".into()));
-                }
+                self.lifecycle.check_stop()?;
                 match self.settle(keys, &iri, &key, scope).await {
                     Ok(false) => {}
                     Ok(true) => {
@@ -306,18 +338,22 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
                 tokio::task::yield_now().await;
             }
         }
-        self.find_legacy(scope, &mut unfinished).await?;
+        let pinned = self.find_legacy(scope, &mut unfinished).await?;
         // The claim outlives a base whose inserts remain, from this pass or from one
         // cut short. The scan cannot see those, so finish every claim before success.
         self.finish_reclaims()
             .await
             .map_err(|_| ServerError::Storage("blob cleanup incomplete".into()))?;
-        if unfinished.is_empty() {
-            return Ok(());
+        let failed = unfinished.len();
+        match (failed, pinned) {
+            (0, 0) => Ok(()),
+            (_, 0) => Err(ServerError::Storage(format!(
+                "{failed} bodies not re-encrypted"
+            ))),
+            _ => Err(ServerError::Storage(format!(
+                "{failed} bodies not re-encrypted; {pinned} plaintext bodies of any pod are kept \
+                 only by retained snapshots: remove those snapshots, restart and repeat"
+            ))),
         }
-        Err(ServerError::Storage(format!(
-            "failed to re-encrypt {} snapshots",
-            unfinished.len()
-        )))
     }
 }

@@ -874,6 +874,7 @@ Rules that follow:
   directory; recovery can discard an empty scratch after a stop between those removals.
   A named drop saves its matching manifest with the staged survivor tree and recovery
   publishes that manifest before removing the old tree.
+  A swap that fails while still writing its copy removes that copy at once.
   Recovery, and the next swap, promote or remove a staging directory only when its record
   names this store, take a half caught between a rename and its record only when its own marker
   carries that store's identity, and remove a record a crash left in the live directory.

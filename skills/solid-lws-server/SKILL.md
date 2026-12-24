@@ -539,7 +539,7 @@ generation. A later independent request can retry after a failed call.
 | `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature. `aws-kms` and `azure-kv` refuse startup as not built. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
 | `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only local KEK during rotation. Same file requirements as the active KEK. |
-| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | `268435456` (256 MiB) | Positive integer bytes across all index WALs. A directory-backed embedded server checks once per minute, independently of encryption. |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | `268435456` (256 MiB) | Positive integer bytes across all index WALs. A directory-backed embedded server checks once per minute, independently of encryption. Compaction needs free space for a second copy of the index and is skipped with a warning without it. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
 
@@ -560,16 +560,21 @@ bodies. Supply the URL-encoded exact pod identity, including its trailing slash
 for a URL root. A Solid base of `https://pods.example/tenant/solid` uses
 `https://pods.example/tenant/` unless a fixed scope is configured.
 The pass retries concurrent snapshot changes and reports incomplete migration
-if writes keep winning, a hold keeps a plaintext body or cleanup fails. Native Solid startup on an exclusive
-index and each pass retry pending reclaims even with history off.
+if writes keep winning, a hold or a retained online snapshot keeps a plaintext body
+or cleanup fails. The server log names the pod when a pass starts and when it ends
+as complete or incomplete. Rotating a pod with neither a key nor a stored body
+returns 404. Native Solid startup on an exclusive
+index and each pass retry pending reclaims even with history off. Startup limits
+the time it spends on them.
 For KEK rotation, restart with the new active and old previous
 file, POST `/admin/crypt/rewrap`, then remove the previous setting after a 204.
-Keep the old KEK for older backups. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
+Keep the old KEK for older backups and retained online snapshots. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
 for retry behavior, holds and the Rust maintenance API.
 
 Opening a data directory with encryption atomically changes `format.json` to
 `"blobs":{"major":2,"encryption":"envelope-v1"}`. This is a **one-way major
 bump**: older binaries reject it, and provider `none` refuses to open it.
+Online snapshots taken before it cannot be restored afterwards.
 Existing plaintext remains readable; subsequent writes are encrypted.
 Bodies written with encryption enabled must be envelopes; non-envelope bytes
 for them are refused, including after restart.

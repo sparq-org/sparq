@@ -62,7 +62,7 @@ use oxrdf::NamedNode;
 pub struct Lifecycle {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_job: Arc<tokio::sync::Mutex<()>>,
-    /// Set at shutdown. A re-encryption pass ends before its next snapshot.
+    /// Set at shutdown. A re-encryption pass ends before its next body or reclaim.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
     held: std::sync::atomic::AtomicBool,
@@ -102,13 +102,22 @@ impl Lifecycle {
         drop(self.crypt_job.lock().await);
     }
 
-    /// After draining listeners, end re-encryption at the next snapshot boundary
+    /// After draining listeners, end re-encryption before its next body or reclaim
     /// and wait for it. The next pass picks up the rest.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub async fn stop_crypt(&self) {
         self.crypt_stop
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wait_for_crypt().await;
+    }
+
+    /// An error once [`Self::stop_crypt`] has been called: maintenance ends here.
+    fn check_stop(&self) -> ServerResult<()> {
+        #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+        if self.crypt_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ServerError::Storage("stopped by shutdown".into()));
+        }
+        Ok(())
     }
 
     /// Own `key` until the guard drops, also when its operation is cancelled. A
@@ -2206,6 +2215,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
 
     async fn finish_reclaims(&self) -> ServerResult<()> {
         for key in self.sparq.reclaiming().await.map_err(map_sparq)? {
+            self.lifecycle.check_stop()?;
             self.lifecycle
                 .reclaim_bytes(&*self.blob, &key)
                 .await

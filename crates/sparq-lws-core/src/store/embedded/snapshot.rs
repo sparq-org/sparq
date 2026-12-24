@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::super::{append_dir, sha_hex, sparql, Lifecycle};
+use super::super::{append_dir, sha_hex, sparql, Lifecycle, APPEND_ROOT};
 use super::{
     engine_err, graph_blob_keys, graph_children, graph_meta, graph_reclaiming, refuse_frozen,
     EmbeddedSparqClient, Graph, SparqError,
@@ -76,7 +76,8 @@ impl EmbeddedSparqClient {
             .map_err(io::Error::other)
     }
 
-    /// Read a retained image without replaying logs into the snapshot directory.
+    /// Read a retained image as a writable fork, without changing the snapshot directory.
+    /// It leaves out insert records of documents that had already ended when it was saved.
     /// The offline caller must hold the live index lock, validate its format and
     /// check the returned keys against its blob backend before restoring the graph.
     pub fn open_snapshot(data: &Path, id: &str) -> io::Result<(Graph, HashSet<String>)> {
@@ -98,8 +99,39 @@ impl EmbeddedSparqClient {
         if image_blob_keys(&graph).map_err(io::Error::other)? != keys {
             return Err(invalid("snapshot blob keys do not match its index"));
         }
-        Ok((graph, keys))
+        Ok((without_ended_inserts(&graph)?, keys))
     }
+}
+
+/// A fork of a saved image without the insert records of documents that had ended but whose
+/// reclaim was not yet marked. The live server has reclaimed those bases since, and only a
+/// base's own bytes or marker lead any later cleanup to its inserts. Without the records, the
+/// orphan sweep finds the insert bytes once no snapshot pins them.
+fn without_ended_inserts(graph: &Graph) -> io::Result<Graph> {
+    let mut image = graph.fork();
+    let mut bases = graph_blob_keys(graph).map_err(io::Error::other)?;
+    bases.extend(graph_reclaiming(graph).map_err(io::Error::other)?);
+    let live: HashSet<String> = bases.iter().map(|key| append_dir(key)).collect();
+    // A directory's records are named below it, so each record's own name decides.
+    let drops: Vec<String> = graph
+        .named()
+        .iter()
+        .filter_map(|(name, _)| match name {
+            oxrdf::Term::NamedNode(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .filter(|name| {
+            name.starts_with(APPEND_ROOT)
+                && !live.contains(&name[..=name.rfind('/').unwrap_or_default()])
+        })
+        .map(sparql::update_delete_resource)
+        .collect::<Result<_, _>>()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    if !drops.is_empty() {
+        sparq_engine::update_in_place_atomic(&mut image, &drops.join("; "))
+            .map_err(io::Error::other)?;
+    }
+    Ok(image)
 }
 
 /// The keys whose bytes an image of `graph` needs. Cleaning up a reclaimed document

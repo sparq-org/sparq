@@ -444,6 +444,85 @@ mod durable {
         assert_eq!(to_bytes(response.into_body(), 1 << 20).await.unwrap(), BODY);
     }
 
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn take(&self) -> Vec<String> {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            let text = String::from_utf8(bytes).unwrap();
+            text.lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_log_reports_each_pass_and_what_a_snapshot_still_keeps() {
+        let dir = Directory::new();
+        let issuer = auth_fixture::KeyKit::generate();
+        let key = auth_fixture::KeyKit::generate();
+        let (index, router, _) = app(&dir.config(), &issuer, true, false).await.unwrap();
+        put_get(&router, "/alice/data", &issuer, &key).await;
+        let iri = format!("{BASE}/alice/data");
+        let old = index.get_meta(&iri).await.unwrap().blob_key;
+        let id = index.snapshot().await.unwrap();
+        drop((index, router));
+
+        let log = Log::default();
+        let writer = log.clone();
+        let _log = tracing::subscriber::set_default(crate::crypt_log(move || writer.clone()));
+        let cfg = local(&dir, &kek(&dir, "key", 3), &[]);
+        let pass = "/admin/crypt/reencrypt?pod=https%3A%2F%2Fpod.example%2Falice%2F";
+        let pod = "pod=https://pod.example/alice/";
+        for retained in [true, false] {
+            let (index, router, _) = app(&cfg, &issuer, false, false).await.unwrap();
+            tracing::info!(target: "hyper", "not for the operator");
+            let req = request("POST", pass, b"", &issuer, &key);
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            index.lifecycle().wait_for_crypt().await;
+            let lines = log.take();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines.iter().all(|line| line.contains(pod)), "{lines:?}");
+            assert!(lines[0].contains("INFO"), "{lines:?}");
+            assert!(lines[0].contains("blob re-encryption started"));
+            if retained {
+                assert!(lines[1].contains("WARN"), "{lines:?}");
+                assert!(lines[1].contains("blob re-encryption incomplete"));
+                // The document and its container, both replaced in the live index.
+                assert!(lines[1].contains("0 bodies not re-encrypted; 2 plaintext bodies"));
+                assert!(lines[1].contains("retained snapshots"));
+                assert_eq!(raw(&dir, &old), BODY);
+            } else {
+                assert!(lines[1].contains("INFO"), "{lines:?}");
+                assert!(lines[1].contains("blob re-encryption complete"));
+            }
+            assert!(index
+                .get_meta(&iri)
+                .await
+                .unwrap()
+                .blob_key
+                .starts_with("e1-"));
+            drop((index, router));
+            if retained {
+                fs::remove_dir_all(dir.0.join("snapshots").join(&id)).unwrap();
+            }
+        }
+        assert!(!FsBlobStore::open(dir.0.join("blobs"))
+            .unwrap()
+            .exists(&old)
+            .unwrap());
+    }
+
     #[tokio::test]
     async fn encrypted_snapshot_checks_the_saved_keys_before_restore() {
         let dir = Directory::new();
