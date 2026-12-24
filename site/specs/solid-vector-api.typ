@@ -162,8 +162,8 @@ Its resource graph carries the provenance record as triples with subject _D_:
   index descriptor a `Link` header #cite("RFC8288") with relation type
   `http://www.w3.org/ns/solid/sparql#vector-entries`. Its target is the #dfn[entries resource] of
   the index, an IRI without query or fragment that is unique to the index. #rid("SV-IDX-2")
-- The IRI of an entries resource #strong[MUST] lie in a part of the storage where clients can never
-  create resources, and #strong[MUST NOT] appear in a container listing. #rid("SV-IDX-3")
+- The IRI of an entries resource #strong[MUST NOT] be one at which a client can create a resource,
+  whether or not the index exists. It need not be in the URI space of the storage. #rid("SV-IDX-3")
 - When a descriptor is deleted or ceases to be an index descriptor, the index host #strong[MUST]
   remove all entry sets of the index, and any binding of the index (@sec-binding) ends. When its
   provenance record changes, the index host #strong[MUST] remove all entry sets. #rid("SV-IDX-4")
@@ -200,11 +200,16 @@ Link: </.vectors/notes>; rel="http://www.w3.org/ns/solid/sparql#vector-entries"
 - The bound index #strong[MUST] be chosen by an explicit action of the storage owner or the server
   operator. Creating a descriptor, including one at the IRI of a deleted descriptor, is not such an
   action. #rid("SV-BND-2")
-- The service description that the base specification requires #strong[MUST] state
-  `sd:feature solid-sparql:VectorSearch`, whether or not an index is bound. #rid("SV-BND-3")
+- A vector query service #strong[MUST] return a service description, as the base specification
+  describes, that states `sd:feature solid-sparql:VectorSearch`, whether or not an index is bound.
+  #rid("SV-BND-3")
 - The service description #strong[MUST] state `solid-sparql:vectorIndex` with the IRI of the bound
   index if the requester can read its descriptor, and #strong[MUST] omit it otherwise.
   #rid("SV-BND-4")
+
+A client should check the feature before it searches. A service that does not support `vec:`
+patterns matches them as ordinary triple patterns, so the query succeeds, normally without
+solutions.
 
 = Index entries <sec-entries>
 
@@ -225,8 +230,8 @@ percent-encoded. Every operation requires that the requester can read the descri
 )
 
 - If the requester cannot read the descriptor, the index host #strong[MUST] answer a request on the
-  entries resource as it answers the same request for an unused IRI in that part of the storage.
-  #rid("SV-ENT-1")
+  entries resource as it answers the same request for an IRI that it could assign to an entries
+  resource but has not. #rid("SV-ENT-1")
 - If the requester can read the descriptor but would not be authorized to replace it, the status of
   a `PUT` or `DELETE` #strong[MUST] be the one with which the server refuses their `PUT` on the
   descriptor. #rid("SV-ENT-2")
@@ -237,8 +242,8 @@ percent-encoded. Every operation requires that the requester can read the descri
   @sec-accept, and #rref("SV-ENT-3") over those with status 409 and 422. #rid("SV-ENT-4")
 - A `DELETE` that meets its conditions #strong[MUST] receive status 204, whether or not an entry set
   existed. #rid("SV-ENT-5")
-- Responses of the entries resource #strong[MUST] carry the `Cache-Control` directive `private` or
-  `no-store`. #rid("SV-ENT-6")
+- Every response at an IRI that the index host has assigned, or could assign, to an entries resource
+  #strong[MUST] carry the `Cache-Control` directive `private` or `no-store`. #rid("SV-ENT-6")
 
 An entries resource contributes no graph to the queried dataset.
 
@@ -367,7 +372,7 @@ For a `vec:` pattern evaluated against an active graph:
 
 #note[
   Rounding differs between implementations. A test can accept a `?score` within 0.001 of the cosine
-  similarity if its vectors have scores that are identical or further apart than that.
+  similarity. Its vectors should be identical or have similarities more than 0.002 apart.
 ]
 
 == The seed vector <sec-seed>
@@ -405,9 +410,9 @@ ORDER BY DESC(?score)
   [a requester who cannot read `/indexes/notes`], [none],
 )
 
- Where the service states `solid-sparql:UnionDefaultGraphOptIn`, the clause
- `FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` instead searches everything that the
- requester can read. Inside `GRAPH ?g`, the pattern returns up to _k_ terms for each resource graph.
+Where the service states `solid-sparql:UnionDefaultGraphOptIn`, the clause
+`FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` instead searches everything that the
+requester can read. Inside `GRAPH ?g`, the pattern returns up to _k_ terms for each resource graph.
 
 To search by text, a client embeds the text with the model that the descriptor names and passes the
 vector as a literal, for example `( "0.8,0.6,0" 2 )`.
@@ -443,10 +448,14 @@ merge the results.
 == Results depend only on readable data
 
 - For given permissions of the requester, responses to queries and to requests for the service
-  description or an entries resource #strong[MUST NOT] depend on resources that the requester cannot
-  read, on entries whose source resource or descriptor they cannot read, or on whether an index with
-  such a descriptor exists or is bound. #rid("SV-SEC-1")
+  description or an entries resource #strong[MUST NOT] depend, other than through the resource
+  graphs of resources that the requester can read, on resources that they cannot read, on entries
+  whose source resource or descriptor they cannot read, or on whether an index with such a
+  descriptor exists or is bound. #rid("SV-SEC-1")
 - The time taken to answer #strong[SHOULD NOT] depend on them either. #rid("SV-SEC-2")
+
+A readable container is an example of the exception: its resource graph lists its members, including
+unreadable ones.
 
 Three implementation choices need care:
 
