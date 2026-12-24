@@ -137,6 +137,41 @@ fn every_kind_and_domain_edge_has_the_typed_answer() {
     ] {
         same(query, &keys, &bodies).unwrap();
     }
+    // Bounds at the ends of a kind, and an integer range without a value of
+    // the unsigned subtype.
+    for (query, held) in [
+        ("SELECT ?s { ?s :n ?n FILTER (?n <= -1) }", true),
+        (
+            "SELECT ?s { ?s :n ?n FILTER (?n = 9223372036854775807) }",
+            true,
+        ),
+        (
+            "SELECT ?s { ?s :n ?n FILTER (?n = -9223372036854775808) }",
+            true,
+        ),
+        (
+            "SELECT ?s { ?s :n ?n FILTER (?n >= 18 && ?n <= 4294967295) }",
+            true,
+        ),
+        (
+            r#"SELECT ?s { ?s :d ?d FILTER (?d <= "9999-12-31"^^xsd:date) }"#,
+            true,
+        ),
+        (
+            r#"SELECT ?s { ?s :d ?d FILTER (?d > "9999-12-31"^^xsd:date) }"#,
+            false,
+        ),
+        (
+            r#"SELECT ?s { ?s :d ?d FILTER (?d < "0001-01-01"^^xsd:date) }"#,
+            false,
+        ),
+        (
+            r#"SELECT ?s { ?s :t ?t FILTER (?t < "9999-12-31T23:59:59-14:00"^^xsd:dateTime) }"#,
+            true,
+        ),
+    ] {
+        assert_eq!(same(query, &keys, &bodies).is_ok(), held, "{query}");
+    }
     let zoned = r#"SELECT ?s { ?s :t ?t FILTER (?t = "2024-03-01T01:00:00+01:00"^^xsd:dateTime) }"#;
     // An offset may or may not be supported here; either way both agree.
     let _ = same(zoned, &keys, &bodies);

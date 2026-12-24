@@ -893,7 +893,8 @@ fn independent_range_proofs_share_the_tail_of_one_aggregate() {
         // pays the tail of two proofs once.
         let (cost, _) = solver.solve(open, UNBOUNDED).unwrap();
         let ranges: Cost = search.model.ranges.iter().sum();
-        statements.push(cost - ranges - search.model.tail(2));
+        let width = search.model.widths.iter().sum();
+        statements.push(cost - ranges - search.model.tail(width));
     }
     assert_eq!(statements[0], statements[1]);
 }
@@ -1009,4 +1010,36 @@ fn the_tail_of_new_proofs_keeps_independent_places_cheap_to_search() {
     let (_, apart) = work[0];
     let (_, joined) = work[1];
     assert!(joined < 50 * apart, "{work:?}");
+}
+
+// A narrow range needs fewer rounds, which can pay for a longer statement.
+#[test]
+fn the_width_of_a_range_decides_between_witnesses() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let size = |extra: usize| {
+        let long = "m".repeat(extra);
+        let body = format!("<urn:a> <urn:n> {five} .\n<urn:a> <urn:{long}> {five} .\n");
+        let query = format!(
+            "PREFIX : <urn:> SELECT DISTINCT ?a {{
+            {{ ?a :n ?v FILTER (?v >= 1) }} UNION
+            {{ ?a :{long} ?v FILTER (?v >= 1 && ?v <= 5) }} }}"
+        );
+        let wallet = [document_at(
+            Profile::CompactMatches,
+            "urn:r",
+            &keys,
+            0,
+            &body,
+        )];
+        let mut req = cover_request(&query, &keys);
+        req.profile = Profile::CompactMatches;
+        find(&req, &wallet.iter().collect::<Vec<_>>()).unwrap().2
+    };
+    let (narrow, wide) = (size(10), size(4000));
+    let rounds = crate::aggregate::tail_bytes(64) - crate::aggregate::tail_bytes(4);
+    for extra in [100, rounds - 100, rounds, rounds + 100, 2000] {
+        assert_eq!(size(extra), wide.min(narrow + extra - 10), "{extra}");
+    }
+    assert!((rounds - 100..rounds + 100).contains(&(wide - narrow)));
 }

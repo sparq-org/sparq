@@ -1602,10 +1602,12 @@ impl<'a> Draft<'a> {
             return Err(Error::Capacity);
         }
         // The aggregate is logarithmic, so its sample has its real size.
-        let keys = openings.iter().map(|(key, _, _)| key.clone());
-        let range_proof = match compact {
-            true => aggregate::size_sample(keys.collect())?,
-            false => None,
+        let range_proof = if compact {
+            let keys = openings.iter().map(|(key, _, _)| key.clone()).collect();
+            let widths = openings.iter().map(|(_, _, b)| aggregate::width(*b));
+            aggregate::size_sample(keys, widths.sum())?
+        } else {
+            None
         };
         let sample = Presentation {
             profile: request.profile,
@@ -1906,9 +1908,6 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     // The compact profile checks the same keys and claims, then its own
     // transcript and challenge.
     let entries = p.range_proof.iter().flat_map(|proof| &proof.ranges);
-    if entries.clone().count() > aggregate::MAX_RANGES {
-        return Err(Error::Capacity);
-    }
     let mut statements = vec![];
     for (key, proof) in entries
         .map(|(key, _)| (key, None))

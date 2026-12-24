@@ -52,6 +52,19 @@ impl Kind {
         }
     }
 
+    // The least and the greatest value of a signed literal of this kind, as
+    // `filters::number` reads it. A date has four digits for the year. A time
+    // has such a year in its own zone, at most 14 hours from UTC, and a block
+    // of 4096 positions for each second.
+    pub(crate) fn values(self) -> [i64; 2] {
+        match self {
+            Self::LegacyInteger | Self::Integer => [i64::MIN, i64::MAX],
+            Self::UnsignedInt => [0, u32::MAX as i64],
+            Self::Date => [-719_162, 2_932_896],
+            Self::DateTime => [-62_135_647_200 * 4096, 253_402_351_199 * 4096 + 4095],
+        }
+    }
+
     pub(crate) fn encode(self, value: i64) -> Scalar {
         let m = Scalar::from_u128(self.ordinal(value));
         if self.family() == Self::Integer {
@@ -80,7 +93,7 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
-    pub(crate) fn endpoints(self) -> [u128; 2] {
+    fn endpoints(self) -> [u128; 2] {
         let lower = self.kind.family();
         let upper = if lower == Kind::Integer {
             Kind::UnsignedInt
@@ -88,6 +101,22 @@ impl Bounds {
             lower
         };
         [lower.ordinal(self.lo), upper.ordinal(self.hi)]
+    }
+
+    /// The least ordinal of a signed literal in the bounds and the distance to
+    /// the greatest one, or nothing if no literal of the kind is in them. An
+    /// odd ordinal exists only for a value of the unsigned subtype.
+    pub(crate) fn interval(self) -> Option<[u128; 2]> {
+        let kind = self.kind.family();
+        let [least, greatest] = kind.values();
+        let (lo, hi) = (self.lo.max(least), self.hi.min(greatest));
+        let [zero, max] = Kind::UnsignedInt.values();
+        let last = if kind == Kind::Integer && (zero..=max).contains(&hi) {
+            Kind::UnsignedInt
+        } else {
+            kind
+        };
+        (lo <= hi).then(|| [kind.ordinal(lo), last.ordinal(hi) - kind.ordinal(lo)])
     }
 
     // Additional bytes inside the two empty arrays in the size sample.
