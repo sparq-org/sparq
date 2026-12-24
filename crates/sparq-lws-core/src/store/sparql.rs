@@ -499,8 +499,21 @@ pub fn select_children_limited(container: &str, limit: usize) -> Result<String, 
 /// It takes NO untrusted input — the predicate + subject are reserved-vocab constants — so it cannot
 /// be an injection vector and is infallible-by-construction (returned as `String`, not a `Result`).
 pub fn select_referenced_blob_keys() -> String {
+    select_blob_references("?bk")
+}
+
+#[cfg(all(
+    feature = "crypt",
+    feature = "embedded-sparq",
+    not(target_arch = "wasm32")
+))]
+pub(crate) fn select_blob_records() -> String {
+    select_blob_references("?g ?bk")
+}
+
+fn select_blob_references(columns: &str) -> String {
     format!(
-        "SELECT DISTINCT ?bk WHERE {{ GRAPH ?g {{ {s} {p} ?bk }} FILTER(?bk != \"\") }}",
+        "SELECT DISTINCT {columns} WHERE {{ GRAPH ?g {{ {s} {p} ?bk }} FILTER(?bk != \"\") }}",
         s = iri_const(&s_record()),
         p = iri_const(&p_blob_key()),
     )

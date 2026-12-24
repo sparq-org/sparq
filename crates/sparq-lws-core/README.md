@@ -6,11 +6,7 @@
 > whole from [jeswr/solid-server-rs](https://github.com/jeswr/solid-server-rs)
 > (rev `1e555b10`); the 3-way lws-core / lws / solid-server split is a later bead.
 
-A Solid/LDP server core: SPARQ-authoritative for RDF and access control (WAC),
-`object_store`/S3 backup-only for bytes. Solid-OIDC + DPoP auth (via the pinned
-[solid-oidc-verifier](https://github.com/jeswr/solid-oidc-verifier)), tiered
-proof-of-possession (mTLS cert-bound tokens, DPoP-SK), notifications
-(WebSocketChannel2023), and a DoS-hardened hyper/axum transport.
+SPARQ holds RDF and WAC metadata. The byte plane supports memory, filesystem and optional object storage. The server supports Solid-OIDC and DPoP via the pinned [solid-oidc-verifier](https://github.com/jeswr/solid-oidc-verifier), mTLS, DPoP-SK and WebSocketChannel2023 over a hardened hyper/axum transport.
 
 ## 🚀 Quickstart
 
@@ -38,7 +34,23 @@ The binary reads `SOLID_SERVER_*` / `PSS_*` environment variables for the bind a
 
 Boot atomically publishes and syncs `format.json` (`schema=1`, `index.major=1`, `blobs.major=1`) before creating either plane; content without a marker or an incompatible marker refuses boot. Object storage adds `blobs.backend="object"` and `blobs.url` with the exact configured URL. Legacy markers without a backend mean filesystem blobs. Reopening with a different backend or URL refuses before either plane opens; a location change requires migration. Provider options may rotate but must continue to address the same namespace. The index opens before blob construction; its `index.lock` + `index/sparq.lock` guard the data root. `SOLID_SERVER_WAIT_FOR_LOCK_SECS` (default `0`, non-negative integer seconds) retries index contention with backoff, then names the lock path; other errors fail immediately.
 
-Durable blobs with an ephemeral index refuse boot unless `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY=1` (default unset); a durable index with ephemeral bytes always refuses. SIGTERM/Ctrl-C drains listeners and stops the reconciler before actor compaction; failure logs and exits non-zero with recovery data retained. Final client drop joins the actor and releases the lock. Checkpoints can upgrade the index manifest. With the outside lock held, shutdown compaction packs eligible small named graphs in a clean restored index. Keep a backup before upgrading. See the [native storage guide](../../skills/solid-lws-server/references/native-storage.md) and [storage format guidance](../../skills/data-formats/named-accessors.md#durable-layout-and-journals).
+Durable blobs with an ephemeral index refuse boot unless `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY=1` (default unset); a durable index with ephemeral bytes always refuses. SIGTERM/Ctrl-C drains listeners, ends re-encryption before its next body or cleanup and stops the reconciler before actor compaction. Failure logs and exits non-zero with recovery data retained. Final client drop joins the actor and releases the lock. Checkpoints can upgrade the index manifest. With the outside lock held, shutdown compaction packs eligible small named graphs in a clean restored index. Keep a backup before upgrading. See the [native storage guide](../../skills/solid-lws-server/references/native-storage.md) and [storage format guidance](../../skills/data-formats/named-accessors.md#durable-layout-and-journals).
+
+### Native encryption and key rotation
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `local` requires `--features crypt` and upgrades the blob format to major 2. |
+| `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required active local KEK, exactly 32 raw bytes with no group or other permissions. |
+| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only KEK during rotation, same file requirements. |
+| `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Fixed Solid identity, otherwise the first path segment of the full URL, including any base prefix. LWS and subscriptions use the storage root. |
+| `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Nonnegative cache lifetime in seconds. Zero expires immediately. |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Byte threshold for root and named graph WALs combined, checked once per minute, with or without encryption. Unset or `0` runs no check, and shutdown still compacts. A live compaction blocks index requests for a time that grows with the number of resources and can exceed the request timeout. See the [native storage guide](../../skills/solid-lws-server/references/native-storage.md#durability-and-shutdown). |
+
+Authenticated root writers can POST `/admin/crypt/rotate-dek?pod=…` for new writes and `/admin/crypt/reencrypt?pod=…` for background migration. Native startup on an exclusive index and each migration pass resume blob cleanup even with history off. The server log reports the start and the complete or incomplete end of each pass. A pass logged as complete leaves no plaintext body of that pod in the blob store. Repeat incomplete passes after writes settle, holds end or storage recovers. Remove online snapshots taken before encryption and restart first: they keep plaintext and cannot be restored any more.
+To rotate the KEK, restart with both versions, POST `/admin/crypt/rewrap` and remove the previous setting after 204. Preserve the previous key for backups and online snapshots made before the rewrap, and both for those made during rotation. See the [operator procedure and Rust API](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery).
+
+Encrypted bytes are protected on lost or stolen volumes and snapshots and from storage admins and cloud or backup operators with byte-plane access but no key grant. Root on the running host can read memory and the mmap'd index. **The sparq index holds RDF in plaintext on disk and requires a CMK-encrypted block volume (EBS, Azure Disk or dm-crypt).** Application-level index encryption is research (#2567). Equal plaintext and media types can yield equal ETags across pods. Stored inserts use opaque tags.
 
 Set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without spaces) with `SOLID_SERVER_DATA_DIR` to enable `POST /admin/snapshot` in either native protocol. Other methods at that path still use the resource router. Send `Authorization: Bearer <token>` and keep the `timestamp` string from the `201` JSON response. Stop the server before running `sparq-lws-core restore-snapshot <timestamp>` with the same storage settings. Restore checks that each filesystem blob is a readable regular file. With `crypt`, `EmbeddedSparqClient::into_restore_image` retains saved keys for reads and the next write uses a fresh key. See [online snapshots and blob retention](../../skills/solid-lws-server/references/native-storage.md#online-snapshots).
 
@@ -71,25 +83,13 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
 
 ## ✨ Features
 
-- **LDP surface** — containers + RDF/non-RDF resources, conditional requests,
-  `Content-Range` reads, Turtle / JSON-LD conneg (oxrdf/oxttl/oxjsonld) honouring the
-  JSON-LD `profile` parameter (expanded / compacted forms echoed in `Content-Type`;
-  compaction is local and context-free — nothing fetched).
-- **Access control** — WAC (`acl:`) evaluated against the SPARQ-authoritative
-  store, with an ACL decision cache; public-read fast path.
-- **WAC-scoped query endpoint** — default-on, query-only
-  `GET`/`POST /sparql` for SELECT, ASK, and CONSTRUCT. Each request rebuilds a
-  named-graph-per-readable-resource dataset; the default graph is empty and
-  unreadable or uncertain resources never reach the query engine.
-- **Auth** — Solid-OIDC access tokens + mandatory DPoP, verified-token cache,
-  tiered PoP: RFC 8705 mTLS cert-bound tokens and HKDF/HMAC DPoP-SK attestation.
+- **LDP surface** — containers + RDF/non-RDF resources, conditional requests, `Content-Range` reads, Turtle / JSON-LD conneg (oxrdf/oxttl/oxjsonld) honouring the JSON-LD `profile` parameter (expanded / compacted forms echoed in `Content-Type`; compaction is local and context-free — nothing fetched).
+- **Access control** — WAC (`acl:`) evaluated against the SPARQ-authoritative store, with an ACL decision cache; public-read fast path.
+- **WAC-scoped query endpoint** — default-on, query-only `GET`/`POST /sparql` for SELECT, ASK, and CONSTRUCT. Each request rebuilds a named-graph-per-readable-resource dataset; the default graph is empty and unreadable or uncertain resources never reach the query engine.
+- **Auth** — Solid-OIDC access tokens + mandatory DPoP, verified-token cache, tiered PoP: RFC 8705 mTLS cert-bound tokens and HKDF/HMAC DPoP-SK attestation.
 - **Storage seams** — `Store` / `SparqClient` / `BlobStore` traits: the default-enabled in-process engine (`PSS_SPARQ_BACKEND=embedded` or `SOLID_SERVER_DATA_DIR`), opt-in live SPARQ HTTP client, and filesystem blobs with immutable opaque keys. An unconfigured boot uses the in-memory double. Insert-only PATCH without Read uses `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent` for atomic child creation. `SparqClient::fold_successor` gives a pending append one retry against the current key after a direct fold. See [stored inserts](../../skills/solid-lws-server/SKILL.md#stored-inserts).
-- **Notification observability** — process-wide backlog-overflow totals
-  are available through `notifications::ws::NotificationMetrics::snapshot()`. Subscribe and
-  receive are WAC-gated per resource (re-checked before every frame; see the SKILL).
-- **Transport hardening** — HTTP/2 rapid-reset and HTTP/1 slowloris guards (explicit
-  header-count, aggregate-byte, and slow-header timeout bounds); request timeouts, body
-  limits, per-connection max-requests, rate limiting, and overload shedding.
+- **Notification observability** — process-wide backlog-overflow totals are available through `notifications::ws::NotificationMetrics::snapshot()`. Subscribe and receive are WAC-gated per resource (re-checked before every frame; see the SKILL).
+- **Transport hardening** — HTTP/2 rapid-reset and HTTP/1 slowloris guards (explicit header-count, aggregate-byte, and slow-header timeout bounds); request timeouts, body limits, per-connection max-requests, rate limiting, and overload shedding.
 - **LWS 1.0 mode** — `SOLID_SERVER_PROTOCOL=lws` serves W3C Linked Web Storage (`src/lws/`, skill § *Run the LWS 1.0 protocol*, [`conformance/lws/`](./conformance/lws)).
 - Cargo features:
   - Native blob stores use `blob-fs` (**default-on**) for the async [filesystem adapter](../sparq-lws-blob-fs) or `blob-object` (**default-off**) with `SOLID_SERVER_BLOB_URL`. Both require the data-directory lock from before open until drop.

@@ -37,7 +37,7 @@ options are not recorded and may rotate without changing the namespace. Do not r
 With `SOLID_SERVER_CRYPT_PROVIDER=local`, a build with `crypt` upgrades blobs to
 `{"major":2,"encryption":"envelope-v1"}` under the index lock after validating
 existing keys. This is one-way; `none` and older binaries refuse the upgraded
-directory. See [blob encryption](blob-encryption.md) for KEK backup and format details.
+directory, and [online snapshots](#online-snapshots) taken before it cannot be restored. See [blob encryption](blob-encryption.md) for KEK backup and format details.
 
 `EmbeddedSparqClient::open_or_create(dir)` delegates empty-store creation,
 interrupted-swap recovery and exclusive locking to the core. Its I/O result preserves
@@ -90,8 +90,44 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-SIGTERM or Ctrl-C stops accepting and drains requests. The periodic reconciler is
-stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
+By default a directory-backed embedded index is compacted at shutdown and for each
+[online snapshot](#online-snapshots). `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` (default
+unset, `0` is the same) also compacts it when its logs reach a size. With a positive
+byte count the native server checks the combined size of root and named graph
+`wal.log` files once per minute, off the actor. At or above the count it queues
+compaction on the actor. The count is a trigger and writes can exceed it between checks.
+
+Every request that reads or writes the index waits while the actor compacts it. A
+compaction rewrites every named graph, and each resource is one, so the pause grows
+with the number of resources. With many resources it can exceed the request timeout,
+and those requests then fail. A write that timed out can still commit afterwards.
+`/livez` and `/readyz` do not use the index and stay green. The threshold decides how
+often the server pauses and has no effect on how long: a lower value only makes the
+pauses more frequent. Try it on a copy of the data before you enable it.
+
+The server writes a line to standard error when a triggered compaction starts and
+another when it ends, with its duration: `WAL compaction started`, then `WAL compaction
+complete after ... seconds` or a warning with the reason. A shutdown during a compaction
+finishes it without that second line.
+
+Compaction writes a complete second copy of the index beside the live one, then
+renames it into place. Mount the data volume above the index directory. A directory
+that is itself a mount point cannot be replaced, so compaction fails there, at
+shutdown too. When the index and its parent are on different devices, a triggered
+compaction logs a warning and is skipped.
+
+Keep more free space on the index volume than the index takes, plus a quarter of its
+size and 64 MiB. A triggered compaction that finds less is skipped in the same way.
+Retained snapshots hold full index copies on the same volume and count against that
+space. A copy that fails part-way is removed at once, and the live index and its
+journals stay in use. After each skipped or failed attempt in a row the server waits
+twice as long before the next check, up to one hour. A platform that cannot report
+free space relies on that cleanup and delay alone.
+
+SIGTERM or Ctrl-C stops accepting and drains requests. The server stops WAL
+monitoring and the periodic reconciler and ends re-encryption before its next body or
+blob cleanup, before
+`EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
@@ -101,7 +137,13 @@ Dropping the final client joins its actor and explicitly releases its index lock
 Use this procedure to roll back a native `SOLID_SERVER_DATA_DIR` on its existing
 volume and blob backend. It works in Solid and LWS mode. A snapshot shares
 immutable bytes with the live store, so keep an independent backup for loss
-of the volume, bucket or external key material.
+of the volume, bucket or external key material. Restore is a rollback for a
+healthy index: it opens the live index first, to take its lock, and does not repair
+a missing or damaged one. Use a backup for that.
+
+A snapshot taken before encryption is first enabled cannot be restored afterwards.
+The first encrypted start changes `format.json`, which must match exactly. Make an
+[offline backup](#make-an-offline-backup) as the rollback point for that upgrade.
 
 1. Configure a dedicated random `SOLID_SERVER_SNAPSHOT_TOKEN` through your secret
    manager at startup. The default is unset, which leaves the route unregistered.
@@ -124,7 +166,7 @@ of the volume, bucket or external key material.
    returns `500`. Wait for completion. The actor finishes earlier writes, compacts,
    copies the index and publishes the manifest before processing later index
    jobs. Requests can queue during this work. Reserve space for compaction and
-   an independent index copy. A disconnected request may still complete.
+   an independent index copy, which stays until the snapshot is expired. A disconnected request may still complete.
 3. The server publishes `snapshots/<timestamp>/` by rename after syncing the
    copied `index/`, `format.json`, sorted `blob-keys.txt` and its
    `blob-keys.sha256` checksum. Each line is one logical key, including any
@@ -159,6 +201,9 @@ Retaining a base does not retain later inserts outside the saved manifest.
 To expire a snapshot, stop the server, move its complete timestamp
 directory out of `snapshots/` and restart. Keys still used by the live index
 or another snapshot stay pinned. A moved snapshot loses retention protection.
+Only the periodic orphan sweep frees the bytes that it alone kept, and the sweep is
+off by default. Set `SOLID_SERVER_RECONCILE_INTERVAL_SECS` to a positive integer, or
+those bytes stay on the backend.
 Use a snapshot-aware binary while retaining snapshots.
 
 For object storage, enable bucket versioning and configure lifecycle rules to
@@ -167,15 +212,17 @@ in the dedicated prefix available for the lifetime of their references.
 Restore externally removed objects to their original keys before running the
 command. The server uses the current objects and never selects older versions.
 For encrypted storage, retain the matching KEK separately along with the
-protocol and pod scope. Restore applies the startup key checks to wrapped
+protocol and pod scope. A snapshot taken before a rewrap needs the previous KEK. Restore applies the startup key checks to wrapped
 key records in the snapshot index before replacing the live index.
 
 Rust integrations validate the marker and open the data root with
 `EmbeddedSparqClient::open_data_dir(data)` to load pins under lock. Use
 `client.snapshot().await?` to create a snapshot. `EmbeddedSparqClient::open_snapshot(data, id)`
-returns a read-only graph and its checked key set for offline use under the
-live index lock. Use `EmbeddedSparqClient::over(image.fork())` for an isolated
-actor over a fork of that graph. For encrypted restores, validate the keys
+returns a writable fork of the saved graph and its checked key set for offline use
+under the live index lock. The saved files stay unchanged. The fork leaves out insert
+records of documents that were being deleted as the snapshot was taken.
+Use `EmbeddedSparqClient::over(image.fork())` for an isolated
+actor over a further fork of that graph. For encrypted restores, validate the keys
 on one such actor. Then call `into_restore_image().await?` on another, while
 it has no other handle, and pass the returned graph to `live.restore_in_place`.
 The saved wrapped keys remain available for reads. The next write in each pod
@@ -184,6 +231,14 @@ Bare `open`, `open_or_create` and `save` operate only on graph
 directories and do not manage retained blob references.
 
 ## Backup and restore
+
+Encrypted blobs protect against lost or stolen volumes and snapshots, storage
+admins and cloud or backup operators with byte-plane access and no key grant.
+Root on a running host can still read memory and the mmap'd index.
+**The sparq index stores RDF in plaintext on disk and requires a CMK-encrypted
+block volume (EBS, Azure Disk or dm-crypt).** Application-level index encryption
+is research (#2567). Equal plaintext and media types can yield equal ETags across
+pods. Stored inserts use opaque tags.
 
 This procedure uses the durable `SOLID_SERVER_DATA_DIR` contract with the default
 native build and filesystem blob backend described above. It applies to both Solid
@@ -206,7 +261,9 @@ separately, retain its restricted permissions, and restore that same KEK before
 starting a build with `crypt` and `SOLID_SERVER_CRYPT_PROVIDER=local`. Preserve
 the protocol and configured pod scope used to wrap keys. Provider `none` refuses
 the restored major-2 directory; a missing or different KEK prevents decryption.
-The data-directory archive does not include a KEK stored outside that directory.
+For a backup taken during [rotation](blob-encryption.md#rotation-and-recovery),
+preserve and restore both KEK files. The data-directory archive does not include
+a KEK stored outside that directory.
 The format upgrade preserves an object backend's recorded backend and URL.
 
 ### Make an offline backup

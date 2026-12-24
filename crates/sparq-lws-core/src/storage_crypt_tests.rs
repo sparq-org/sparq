@@ -199,7 +199,8 @@ mod durable {
         key: &auth_fixture::KeyKit,
     ) -> Request<Body> {
         let token = auth_fixture::mint_access_token(issuer, &key.thumbprint);
-        let proof = auth_fixture::mint_dpop_proof(key, method, &format!("{BASE}{path}"), &token);
+        let target = path.split('?').next().unwrap();
+        let proof = auth_fixture::mint_dpop_proof(key, method, &format!("{BASE}{target}"), &token);
         Request::builder()
             .method(method)
             .uri(format!("{BASE}{path}"))
@@ -241,6 +242,285 @@ mod durable {
         }
         assert_eq!(to_bytes(response.into_body(), 1 << 20).await.unwrap(), BODY);
         etag
+    }
+
+    #[tokio::test]
+    async fn solid_boot_and_a_repeat_pass_finish_an_interrupted_insert_reclaim_without_history() {
+        use sparq_lws_core::store::{append_dir, blob_crypt::CryptAdmin, BlobScope};
+        use tokio::sync::Notify;
+
+        struct StopBeforeDelete {
+            blobs: NativeBlobs,
+            insert: String,
+            reached: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for StopBeforeDelete {
+            async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+                self.blobs.get(key).await
+            }
+            async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+                self.blobs.put(key, body).await
+            }
+            async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+                self.blobs.exists(key).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), BlobError> {
+                if key == self.insert {
+                    self.reached.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                self.blobs.delete(key).await
+            }
+            async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+                self.blobs.list().await
+            }
+            async fn delete_if_unchanged(
+                &self,
+                key: &str,
+                generation: u64,
+            ) -> Result<bool, BlobError> {
+                self.blobs.delete_if_unchanged(key, generation).await
+            }
+        }
+
+        for boot in [true, false] {
+            let dir = Directory::new();
+            let cfg = local(&dir, &kek(&dir, "key", 7), &[]);
+            let iri = format!("{BASE}/alice/doc");
+            let (index, blobs) = raw_boot(&dir.config()).await.unwrap();
+            let plain = CompositeStore::new(index.clone(), blobs);
+            assert!(!plain.history_config().enabled());
+            plain
+                .write(&iri, Bytes::from_static(b"base"), "text/turtle")
+                .await
+                .unwrap();
+            plain
+                .append(&iri, Bytes::from_static(b"insert"))
+                .await
+                .unwrap();
+            let before = plain.read(&iri).await.unwrap();
+            let base = before.meta.blob_key;
+            let directory = append_dir(&base);
+            let children = index.list_children(&directory).await.unwrap();
+            let insert = index.get_meta(&children[0]).await.unwrap().blob_key;
+            drop((plain, index));
+
+            let (index, blobs) = raw_boot(&cfg).await.unwrap();
+            let reached = Arc::new(Notify::new());
+            let stop = StopBeforeDelete {
+                blobs,
+                insert: insert.clone(),
+                reached: reached.clone(),
+            };
+            let encrypted = cfg.encrypt(Arc::new(index.clone()), stop).await.unwrap();
+            let store = CompositeStore::new(index.clone(), encrypted);
+            let scope = BlobScope(format!("{BASE}/alice/"));
+            tokio::select! {
+                _ = reached.notified() => {}
+                result = store.reencrypt(&scope) => panic!("missed insert deletion: {result:?}"),
+            }
+            let fs = FsBlobStore::open(dir.0.join("blobs")).unwrap();
+            assert!(!fs.exists(&base).unwrap());
+            assert_eq!(fs.get(&insert).unwrap(), b"insert");
+            assert_eq!(index.reclaiming().await.unwrap(), [base]);
+            let migrated = index.get_meta(&iri).await.unwrap();
+            assert!(fs.get(&migrated.blob_key).unwrap().starts_with(b"SQLB"));
+            drop((fs, store, index));
+
+            // Either recovery path must remove the insert without the other's help.
+            if boot {
+                let issuer = auth_fixture::KeyKit::generate();
+                drop(app(&cfg, &issuer, false, false).await.unwrap());
+            } else {
+                let (index, store) = encrypted_store(&cfg).await;
+                store.reencrypt(&scope).await.unwrap();
+                drop((index, store));
+            }
+            let (index, store) = encrypted_store(&cfg).await;
+            let fs = FsBlobStore::open(dir.0.join("blobs")).unwrap();
+            assert!(!fs.exists(&insert).unwrap());
+            assert!(!index.exists(&children[0]).await.unwrap());
+            assert!(!index.exists(&directory).await.unwrap());
+            assert!(index.reclaiming().await.unwrap().is_empty());
+            store.reencrypt(&scope).await.unwrap();
+            let after = store.read(&iri).await.unwrap();
+            assert_eq!(after.body, before.body);
+            assert_eq!(after.meta, migrated);
+            assert_eq!(after.meta.etag, before.meta.etag);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_admin_routes_rotate_rewrap_and_reseal_through_shared_handles() {
+        let dir = Directory::new();
+        let old = kek(&dir, "old", 1);
+        let active = kek(&dir, "new", 2);
+        let issuer = auth_fixture::KeyKit::generate();
+        let key = auth_fixture::KeyKit::generate();
+        let (index, router, _) = app(&local(&dir, &old, &[]), &issuer, true, false)
+            .await
+            .unwrap();
+        let tag = put_get(&router, "/alice/data", &issuer, &key).await;
+        let iri = format!("{BASE}/alice/data");
+        let initial = index.get_meta(&iri).await.unwrap();
+        let original = raw(&dir, &initial.blob_key);
+        drop((index, router));
+
+        let transition = local(&dir, &active, &[(ENV_PREVIOUS_KEK, old.to_str().unwrap())]);
+        let (index, router, task) = app(&transition, &issuer, false, true).await.unwrap();
+        let pod = "https%3A%2F%2Fpod.example%2Falice%2F";
+        let rotate = format!("/admin/crypt/rotate-dek?pod={pod}");
+        let reseal = format!("/admin/crypt/reencrypt?pod={pod}");
+        let rewrap = "/admin/crypt/rewrap";
+        for path in [rotate.as_str(), rewrap, &reseal] {
+            let req = Request::post(path).body(Body::empty()).unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        for path in [
+            "/admin/crypt/rotate-dek",
+            "/admin/crypt/reencrypt?pod=",
+            "/admin/crypt/reencrypt?pod=x&pod=y",
+            "/admin/crypt/reencrypt?pod=https://pod.example/a%20b/",
+            "/admin/crypt/reencrypt?pod=https://pod.example/a/b/",
+            "/admin/crypt/rotate-dek?pod=https://pod.example/../",
+            "/admin/crypt/rotate-dek?pod=https://other.example/",
+            "/admin/crypt/rewrap?pod=x",
+        ] {
+            let req = request("POST", path, b"", &issuer, &key);
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(records(&index).await.len(), 1);
+        for (path, expected) in [
+            (rewrap, StatusCode::NO_CONTENT),
+            (rotate.as_str(), StatusCode::NO_CONTENT),
+            (reseal.as_str(), StatusCode::ACCEPTED),
+        ] {
+            let req = request("POST", path, b"", &issuer, &key);
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
+            if path != reseal {
+                assert_eq!(index.get_meta(&iri).await.unwrap(), initial);
+                assert_eq!(raw(&dir, &initial.blob_key), original);
+            }
+        }
+        index.lifecycle().wait_for_crypt().await;
+        let after = index.get_meta(&iri).await.unwrap();
+        assert_ne!(after.blob_key, initial.blob_key);
+        assert_eq!(after.etag, initial.etag);
+        assert_eq!(after.last_modified, initial.last_modified);
+        let bytes = raw(&dir, &after.blob_key);
+        assert_ne!(
+            sparq_lws_crypt::parse_header(&bytes).unwrap().dek_id,
+            sparq_lws_crypt::parse_header(&original).unwrap().dek_id
+        );
+        assert!(!bytes.windows(BODY.len()).any(|part| part == BODY));
+        assert!(!FsBlobStore::open(dir.0.join("blobs"))
+            .unwrap()
+            .exists(&initial.blob_key)
+            .unwrap());
+        let task = task.unwrap();
+        task.abort();
+        let _ = task.await;
+        drop((index, router));
+        assert!(app(&local(&dir, &old, &[]), &issuer, false, false)
+            .await
+            .is_err());
+        let (_, router, _) = app(&local(&dir, &active, &[]), &issuer, false, false)
+            .await
+            .unwrap();
+        let req = request("GET", "/alice/data", b"", &issuer, &key);
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ETAG], tag);
+        assert_eq!(to_bytes(response.into_body(), 1 << 20).await.unwrap(), BODY);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn take(&self) -> Vec<String> {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            let text = String::from_utf8(bytes).unwrap();
+            text.lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_log_reports_each_pass_and_what_a_snapshot_still_keeps() {
+        let dir = Directory::new();
+        let issuer = auth_fixture::KeyKit::generate();
+        let key = auth_fixture::KeyKit::generate();
+        let (index, router, _) = app(&dir.config(), &issuer, true, false).await.unwrap();
+        put_get(&router, "/alice/data", &issuer, &key).await;
+        let iri = format!("{BASE}/alice/data");
+        let old = index.get_meta(&iri).await.unwrap().blob_key;
+        let id = index.snapshot().await.unwrap();
+        drop((index, router));
+
+        let log = Log::default();
+        let writer = log.clone();
+        let _log = tracing::subscriber::set_default(crate::crypt_log(move || writer.clone()));
+        let cfg = local(&dir, &kek(&dir, "key", 3), &[]);
+        let pass = "/admin/crypt/reencrypt?pod=https%3A%2F%2Fpod.example%2Falice%2F";
+        let pod = "pod=https://pod.example/alice/";
+        for retained in [true, false] {
+            let (index, router, _) = app(&cfg, &issuer, false, false).await.unwrap();
+            tracing::info!(target: "hyper", "not for the operator");
+            let req = request("POST", pass, b"", &issuer, &key);
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            index.lifecycle().wait_for_crypt().await;
+            let lines = log.take();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines.iter().all(|line| line.contains(pod)), "{lines:?}");
+            assert!(lines[0].contains("INFO"), "{lines:?}");
+            assert!(lines[0].contains("blob re-encryption started"));
+            if retained {
+                assert!(lines[1].contains("WARN"), "{lines:?}");
+                assert!(lines[1].contains("blob re-encryption incomplete"));
+                // The document and its container, both replaced in the live index.
+                assert!(lines[1].contains("0 bodies not re-encrypted; 2 plaintext bodies"));
+                assert!(lines[1].contains("retained snapshots"));
+                assert_eq!(raw(&dir, &old), BODY);
+            } else {
+                assert!(lines[1].contains("INFO"), "{lines:?}");
+                assert!(lines[1].contains("blob re-encryption complete"));
+            }
+            assert!(index
+                .get_meta(&iri)
+                .await
+                .unwrap()
+                .blob_key
+                .starts_with("e1-"));
+            drop((index, router));
+            if retained {
+                fs::remove_dir_all(dir.0.join("snapshots").join(&id)).unwrap();
+            }
+        }
+        assert!(!FsBlobStore::open(dir.0.join("blobs"))
+            .unwrap()
+            .exists(&old)
+            .unwrap());
     }
 
     #[tokio::test]

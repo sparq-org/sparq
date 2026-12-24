@@ -86,6 +86,12 @@ pub struct BlobEntry {
 /// Native object storage is available through the optional `blob-object` adapter.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
+    /// Encryption maintenance for the shared decorator, when present.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn key_admin(&self) -> Option<&dyn super::blob_crypt::KeyAdmin> {
+        None
+    }
+
     /// Whether newly minted body keys must identify envelope storage.
     /// Transparent decorators must forward the inner store's requirement.
     fn requires_envelope(&self) -> bool {

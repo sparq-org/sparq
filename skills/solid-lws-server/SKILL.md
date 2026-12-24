@@ -498,7 +498,7 @@ only for an ephemeral test instance.
 ## Encryption at rest
 
 Build the native server with `cargo build -p sparq-lws-core --features crypt`
-and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the P1-2 decorator
+and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the encryption decorator
 `store::blob_crypt::EncryptingBlobStore` over the P1-1
 [envelope and key-provider API](../../crates/sparq-lws-crypt/README.md).
 `BlobStore::put_scoped(&BlobScope, key, body)` defaults to `put` for ordinary
@@ -538,21 +538,43 @@ generation. A later independent request can retry after a failed call.
 |---|---|---|
 | `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature. `aws-kms` and `azure-kv` refuse startup as not built. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
+| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only local KEK during rotation. Same file requirements as the active KEK. |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
 
-The other encryption variables are read only when the provider is `local`.
+KEK, scope and TTL settings apply only to provider `local`.
 Native boot constructs one decorator per exclusive index, before sharing it with
 the router and reconciler. Boot checks every record's provider and local KEK
 identity, then unwraps one existing DEK plus every current DEK,
 without repeating the probe if it is current. Other DEKs unwrap lazily on first
-read through the same TTL cache and single-flight. A different local KEK fails
-startup with `WrongKek` (reported as `wrong KEK`).
+read through the same TTL cache and single-flight. A wrapped record naming an
+unconfigured local KEK fails startup with `WrongKek` (reported as `wrong KEK`).
 The protocol's fixed wrapping-context `scheme` is `solid` or `lws`.
+
+The native `crypt` build reserves three admin POST paths. They require an
+authenticated caller with Write on the storage root (Modify in LWS).
+Use `/admin/crypt/rotate-dek?pod=…` for future writes and
+`/admin/crypt/reencrypt?pod=…` for a background pass over legacy and retired-key
+bodies. Supply the URL-encoded exact pod identity, including its trailing slash
+for a URL root. A Solid base of `https://pods.example/tenant/solid` uses
+`https://pods.example/tenant/` unless a fixed scope is configured.
+The pass retries concurrent snapshot changes and reports incomplete migration
+if writes keep winning, a hold or a retained online snapshot keeps a plaintext body
+or cleanup fails. The server log names the pod when a pass starts and when it ends
+as complete or incomplete. Rotating a pod with neither a key nor a stored body
+returns 404. Native Solid startup on an exclusive
+index and each pass retry pending reclaims even with history off. Startup limits
+the time it spends on them.
+For KEK rotation, restart with the new active and old previous
+file, POST `/admin/crypt/rewrap`, then remove the previous setting after a 204.
+Keep the old KEK for older backups and retained online snapshots. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
+for retry behavior, holds and the Rust maintenance API.
 
 Opening a data directory with encryption atomically changes `format.json` to
 `"blobs":{"major":2,"encryption":"envelope-v1"}`. This is a **one-way major
 bump**: older binaries reject it, and provider `none` refuses to open it.
+Online snapshots taken before it cannot be restored afterwards.
 Existing plaintext remains readable; subsequent writes are encrypted.
 Bodies written with encryption enabled must be envelopes; non-envelope bytes
 for them are refused, including after restart.
@@ -574,7 +596,7 @@ mmap'd index on the running host (P3 scope). The sparq index directory holds the
 RDF graph in plaintext on disk; P1 requires a CMK-encrypted block volume
 (EBS/Azure Disk/dm-crypt). Application-level index encryption is research
 ([#2567](https://github.com/sparq-org/sparq/issues/2567)).
-Full replacements derive ETags from plaintext. Stored inserts use fresh opaque
+Full replacements derive ETags from plaintext, so equal bodies of the same type can share tags across pods. Stored inserts use fresh opaque
 ETags, so equal bodies need not have equal tags.
 
 ## Authenticate requests

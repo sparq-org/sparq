@@ -38,6 +38,12 @@ impl<T> Clone for SharedStore<T> {
 
 #[async_trait]
 impl<T: SparqClient> SparqClient for SharedStore<T> {
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        self.0.blob_records().await
+    }
+
     async fn fold_appends(
         &self,
         iri: &str,
@@ -279,6 +285,11 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
 
 #[async_trait]
 impl<T: BlobStore> BlobStore for SharedStore<T> {
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn key_admin(&self) -> Option<&dyn sparq_lws_core::store::blob_crypt::KeyAdmin> {
+        self.0.key_admin()
+    }
+
     fn requires_envelope(&self) -> bool {
         self.0.requires_envelope()
     }

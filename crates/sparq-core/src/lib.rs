@@ -7077,16 +7077,28 @@ where
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
     create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
-    write_marker(&new_dir, role, &id).map_err(unchanged)?;
-    write_new_base(&new_dir, role).map_err(unchanged)?;
-    // A root store's new base gets its inside lock file now; on Unix it is locked now too, so
-    // whoever opens the directory once the new base is in place finds it held.
-    let new_inside = if role == Role::Root && lock.is_some() {
-        new_inside_lock(&new_dir).map_err(unchanged)?
-    } else {
-        None
+    let written = (|| {
+        write_marker(&new_dir, role, &id)?;
+        write_new_base(&new_dir, role)?;
+        // A root store's new base gets its inside lock file now; on Unix it is locked now too,
+        // so whoever opens the directory once the new base is in place finds it held.
+        let new_inside = if role == Role::Root && lock.is_some() {
+            new_inside_lock(&new_dir)?
+        } else {
+            None
+        };
+        fsync_dir(&new_dir)?;
+        Ok(new_inside)
+    })();
+    let new_inside = match written {
+        Ok(new_inside) => new_inside,
+        Err(error) => {
+            // Give back the space of a partial copy now: on a full volume the live store could
+            // otherwise not write either. Best effort, as the next swap or open clears it too.
+            let _ = remove_staging(&new_dir, "compact-new", Some(&id), dir);
+            return Err(unchanged(error));
+        }
     };
-    fsync_dir(&new_dir).map_err(unchanged)?;
     Ok(StagedBase {
         dir: dir.to_path_buf(),
         new_dir,

@@ -13,6 +13,8 @@ use sparq_lws_crypt::{LocalKeyProvider, SecretKey};
 
 use crate::store::tests::common;
 
+mod rotation;
+
 #[derive(Default)]
 struct ManualClock(AtomicU64);
 impl CryptClock for ManualClock {
@@ -29,6 +31,7 @@ struct Provider {
     generations: Arc<AtomicU64>,
     refuse: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    pause_at: Arc<AtomicU64>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -56,6 +59,7 @@ fn provider(byte: u8) -> Provider {
         generations: Arc::new(AtomicU64::new(0)),
         refuse: Arc::new(AtomicBool::new(false)),
         pause: Arc::new(AtomicBool::new(false)),
+        pause_at: Arc::default(),
         entered: Arc::default(),
         release: Arc::default(),
     }
@@ -63,8 +67,9 @@ fn provider(byte: u8) -> Provider {
 
 impl Provider {
     async fn before_call(&self) -> sparq_lws_crypt::Result<()> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.pause.swap(false, Ordering::SeqCst) {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.pause.swap(false, Ordering::SeqCst) || call == self.pause_at.load(Ordering::SeqCst)
+        {
             self.entered.notify_one();
             self.release.notified().await;
         }
@@ -80,6 +85,17 @@ impl Provider {
 impl KeyProvider for Provider {
     fn id(&self) -> &str {
         self.inner.id()
+    }
+    fn check_kek(&self, wrapped: &WrappedKey) -> sparq_lws_crypt::Result<()> {
+        self.inner.check_kek(wrapped)
+    }
+    async fn rewrap(
+        &self,
+        wrapped: &WrappedKey,
+        ctx: &KeyContext,
+    ) -> sparq_lws_crypt::Result<WrappedKey> {
+        self.before_call().await?;
+        self.inner.rewrap(wrapped, ctx).await
     }
     async fn generate_data_key(
         &self,
@@ -104,8 +120,10 @@ impl KeyProvider for Provider {
 struct Backend {
     bytes: Arc<InMemoryBlobStore>,
     refuse: Arc<AtomicBool>,
+    refuse_delete: Arc<AtomicBool>,
     required_scope: Option<BlobScope>,
     unscoped_reads: Arc<AtomicU64>,
+    plain_writes: Arc<AtomicU64>,
 }
 
 #[async_trait]
@@ -136,6 +154,8 @@ impl BlobStore for Backend {
         if self.required_scope.as_ref().is_some_and(|s| s != scope) {
             return Err(BlobError::Backend("unexpected write scope".into()));
         }
+        self.plain_writes
+            .fetch_add(u64::from(!is_envelope(&body)), Ordering::SeqCst);
         if self.refuse.swap(false, Ordering::SeqCst) {
             return Err(BlobError::Backend("interrupted publication".into()));
         }
@@ -145,6 +165,9 @@ impl BlobStore for Backend {
         self.bytes.exists(key).await
     }
     async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        if self.refuse_delete.load(Ordering::SeqCst) {
+            return Err(BlobError::Backend("deletion unavailable".into()));
+        }
         self.bytes.delete(key).await
     }
     async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
@@ -167,13 +190,47 @@ struct ControlledIndex {
     key_lists: Arc<AtomicU64>,
 }
 
+impl ControlledIndex {
+    async fn commit(
+        &self,
+        is_key: bool,
+        write: impl std::future::Future<Output = Result<(), SparqError>>,
+    ) -> Result<(), SparqError> {
+        let fault = if is_key {
+            self.fault.swap(0, Ordering::SeqCst)
+        } else {
+            0
+        };
+        let failure = || SparqError::Backend("private index detail".into());
+        match fault {
+            1 => return Err(failure()),
+            4 => return Err(SparqError::QuotaExceeded),
+            5 => return Err(SparqError::ServicePoolFull),
+            _ => {}
+        }
+        write.await?;
+        if fault == 2 {
+            return Err(failure());
+        }
+        if fault == 3 {
+            self.committed.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl SparqClient for ControlledIndex {
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         self.inner.get_meta(iri).await
     }
     async fn put_meta(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
-        self.inner.put_meta(iri, meta).await
+        self.commit(
+            iri.starts_with(DATA_KEY_CONTAINER) && iri != DATA_KEY_CONTAINER,
+            self.inner.put_meta(iri, meta),
+        )
+        .await
     }
     async fn exists(&self, iri: &str) -> Result<bool, SparqError> {
         self.inner.exists(iri).await
@@ -200,27 +257,11 @@ impl SparqClient for ControlledIndex {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
-        let fault = if container == DATA_KEY_CONTAINER {
-            self.fault.swap(0, Ordering::SeqCst)
-        } else {
-            0
-        };
-        let failure = || SparqError::Backend("private index detail".into());
-        match fault {
-            1 => return Err(failure()),
-            4 => return Err(SparqError::QuotaExceeded),
-            5 => return Err(SparqError::ServicePoolFull),
-            _ => {}
-        }
-        self.inner.create_child(container, child, meta).await?;
-        if fault == 2 {
-            return Err(failure());
-        }
-        if fault == 3 {
-            self.committed.notify_one();
-            std::future::pending::<()>().await;
-        }
-        Ok(())
+        self.commit(
+            container == DATA_KEY_CONTAINER,
+            self.inner.create_child(container, child, meta),
+        )
+        .await
     }
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
         self.inner.remove_child(container, child).await
@@ -761,7 +802,7 @@ async fn boot_with_only_retired_keys_still_refuses_a_wrong_kek() {
         .unwrap();
     let mut record = current(&store, "https://pod.example/alice/").await;
     record.current = false;
-    store.blob.records.save(&record).await.unwrap();
+    store.blob.records.update(&record).await.unwrap();
     drop(store);
     let wrong = provider(0x41);
     let result = f
@@ -785,7 +826,7 @@ async fn boot_checks_the_local_kek_identity_of_every_retired_record() {
         let mut retired = record.clone();
         retired.dek_id = hex(&[id; 16]);
         retired.current = false;
-        store.blob.records.save(&retired).await.unwrap();
+        store.blob.records.insert(&retired).await.unwrap();
     }
     // Choose a retired entry after the boot probe in the stable child listing.
     let mut retired = store
@@ -801,7 +842,7 @@ async fn boot_checks_the_local_kek_identity_of_every_retired_record() {
     let other = provider(0x41);
     let (_, wrapped) = other.generate_data_key(&retired.context()).await.unwrap();
     retired.wrapped = wrapped.to_bytes().unwrap();
-    store.blob.records.save(&retired).await.unwrap();
+    store.blob.records.update(&retired).await.unwrap();
     drop(store);
     let result = f
         .plain()
@@ -823,7 +864,7 @@ async fn boot_checks_the_provider_of_every_retired_record() {
         let mut retired = record.clone();
         retired.dek_id = hex(&[id; 16]);
         retired.current = false;
-        store.blob.records.save(&retired).await.unwrap();
+        store.blob.records.insert(&retired).await.unwrap();
     }
     let mut retired = store
         .blob
@@ -838,7 +879,7 @@ async fn boot_checks_the_provider_of_every_retired_record() {
     let mut wrapped = WrappedKey::from_bytes(&retired.wrapped).unwrap();
     wrapped.provider_id = "another-provider".into();
     retired.wrapped = wrapped.to_bytes().unwrap();
-    store.blob.records.save(&retired).await.unwrap();
+    store.blob.records.update(&retired).await.unwrap();
     drop(store);
     let result = f
         .plain()
@@ -2022,7 +2063,7 @@ async fn wrong_kek_at_open_and_swapped_wrapped_records_are_rejected() {
     let store = f.encrypted().await;
     let mut swapped = a.clone();
     swapped.wrapped = b.wrapped;
-    store.blob.records.save(&swapped).await.unwrap();
+    store.blob.records.update(&swapped).await.unwrap();
     f.clock.0.store(DEFAULT_DEK_TTL.as_secs(), Ordering::SeqCst);
     assert!(store.read(ALICE).await.is_err());
     assert!(store
@@ -2080,21 +2121,28 @@ struct Http {
     app: axum::Router,
     issuer: common::KeyKit,
     client: common::KeyKit,
+    base: &'static str,
 }
 impl Http {
     async fn new<S: Store + 'static>(store: S) -> Self {
+        Self::new_at(store, common::BASE_URL).await
+    }
+    async fn new_at<S: Store + 'static>(store: S, base: &'static str) -> Self {
         store
-            .write("https://pod.example/", Bytes::new(), "text/turtle")
+            .write(&format!("{base}/"), Bytes::new(), "text/turtle")
             .await
             .unwrap();
-        let acl = format!("@prefix acl: <http://www.w3.org/ns/auth/acl#>. <#owner> a acl:Authorization; acl:agent <{}>; acl:accessTo <https://pod.example/>; acl:default <https://pod.example/>; acl:mode acl:Read, acl:Write, acl:Control.", common::WEBID);
+        let acl = format!("@prefix acl: <http://www.w3.org/ns/auth/acl#>. <#owner> a acl:Authorization; acl:agent <{}>; acl:accessTo <{base}/>; acl:default <{base}/>; acl:mode acl:Read, acl:Write, acl:Control.", common::WEBID);
         store
-            .write("https://pod.example/.acl", acl.into(), "text/turtle")
+            .write(&format!("{base}/.acl"), acl.into(), "text/turtle")
             .await
             .unwrap();
-        Self::from_store(store)
+        Self::from_store_at(store, base)
     }
     fn from_store<S: Store + 'static>(store: S) -> Self {
+        Self::from_store_at(store, common::BASE_URL)
+    }
+    fn from_store_at<S: Store + 'static>(store: S, base: &'static str) -> Self {
         use solid_oidc_verifier::{
             config::VerifierConfig, replay::InMemoryReplayStore, verifier::Verifier,
         };
@@ -2103,12 +2151,13 @@ impl Http {
         let config = VerifierConfig::new(vec![common::ISSUER.into()], common::BASE_URL);
         let replay = InMemoryReplayStore::with_window(config.replay_ttl());
         let verifier = Verifier::new(config, common::jwks_provider(&issuer), replay).unwrap();
-        let auth = crate::auth::AuthContext::new(verifier, common::BASE_URL);
-        let ldp = crate::ldp::handler::LdpState::new(store, common::BASE_URL);
+        let auth = crate::auth::AuthContext::new(verifier, base);
+        let ldp = crate::ldp::handler::LdpState::new(store, base);
         Self {
             app: crate::app::build_router(crate::app::AppState::new(auth, ldp)),
             issuer,
             client,
+            base,
         }
     }
     async fn call(
@@ -2123,7 +2172,7 @@ impl Http {
         let proof = common::mint_dpop_proof(
             &self.client,
             method,
-            &format!("{}{path}", common::BASE_URL),
+            &format!("{}{}", self.base, path.split('?').next().unwrap()),
             &access,
         );
         let request = axum::http::Request::builder()
@@ -2605,6 +2654,18 @@ async fn retained_bodies_keep_their_original_pod_after_encryption_and_cloning() 
         cloned.read_at(&member, &trash.meta).await.unwrap(),
         "second"
     );
+
+    let pod = store.body_scope(ALICE).await.unwrap();
+    store.rotate_dek(&pod).await.unwrap();
+    cloned.reencrypt(&pod).await.unwrap();
+    // Trash moves the version directory under its new member.
+    let versions = store.versions(Some(&member)).await.unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_ne!(versions[0].meta.blob_key, version.meta.blob_key);
+    assert_eq!(store.read(&versions[0].member).await.unwrap().body, BODY);
+    let migrated = store.trash_entry(&member).await.unwrap().unwrap();
+    assert_ne!(migrated.meta.blob_key, trash.meta.blob_key);
+    assert_eq!(store.read(&member).await.unwrap().body, "second");
 }
 
 #[tokio::test]

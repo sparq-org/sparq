@@ -9,17 +9,13 @@ use crate::{envelope, Error, KeyContext, KeyProvider, Result, SecretKey, Wrapped
 const KEK_ID_DOMAIN: &[u8] = b"sparq-lws-crypt/local-kek-id/v1\0";
 const LOCAL_PAYLOAD_LEN: usize = 12 + 32 + 16;
 
-/// An AES-256-GCM key provider backed by one operator-managed local KEK file.
-pub struct LocalKeyProvider {
+struct Kek {
     kek: SecretKey,
     kek_id: String,
 }
 
-impl LocalKeyProvider {
-    /// Load exactly 32 raw bytes from a regular file. On Unix, the opened file
-    /// must grant no group/other permissions (for example mode 0600 or 0400).
-    /// Errors never include the path or file contents.
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+impl Kek {
+    fn load(path: impl AsRef<Path>) -> Result<Self> {
         let file = File::open(path).map_err(|_| Error::ProviderUnavailable)?;
         let metadata = file.metadata().map_err(|_| Error::ProviderUnavailable)?;
         if !metadata.is_file() {
@@ -51,6 +47,41 @@ impl LocalKeyProvider {
             .collect();
         Ok(Self { kek, kek_id })
     }
+}
+
+/// A local AES-256-GCM provider with an optional previous, unwrap-only KEK.
+pub struct LocalKeyProvider {
+    active: Kek,
+    previous: Option<Kek>,
+}
+
+impl LocalKeyProvider {
+    /// Load exactly 32 raw bytes from a regular file. On Unix, the opened file
+    /// must grant no group/other permissions (for example mode 0600 or 0400).
+    /// Errors never include the path or file contents.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            active: Kek::load(path)?,
+            previous: None,
+        })
+    }
+
+    /// Accept the previous KEK during rotation. The same file checks apply.
+    pub fn with_previous_file(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        self.previous = Some(Kek::load(path)?);
+        Ok(self)
+    }
+
+    fn kek_for(&self, wrapped: &WrappedKey) -> Result<&SecretKey> {
+        if wrapped.provider_id != self.id() {
+            return Err(Error::WrongProvider);
+        }
+        std::iter::once(&self.active)
+            .chain(&self.previous)
+            .find(|k| k.kek_id == wrapped.kek_id)
+            .map(|k| &k.kek)
+            .ok_or(Error::WrongKek)
+    }
 
     fn wrap_impl(
         &self,
@@ -60,10 +91,15 @@ impl LocalKeyProvider {
     ) -> Result<WrappedKey> {
         let aad = context.to_bytes()?;
         let mut bytes = nonce.to_vec();
-        bytes.extend_from_slice(&envelope::encrypt(&self.kek, nonce, &aad, key.as_bytes())?);
+        bytes.extend_from_slice(&envelope::encrypt(
+            &self.active.kek,
+            nonce,
+            &aad,
+            key.as_bytes(),
+        )?);
         Ok(WrappedKey {
             provider_id: self.id().to_owned(),
-            kek_id: self.kek_id.clone(),
+            kek_id: self.active.kek_id.clone(),
             bytes,
         })
     }
@@ -92,21 +128,27 @@ impl KeyProvider for LocalKeyProvider {
         Ok((key, wrapped))
     }
 
+    fn check_kek(&self, wrapped: &WrappedKey) -> Result<()> {
+        self.kek_for(wrapped).map(|_| ())
+    }
+
+    async fn rewrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<WrappedKey> {
+        let key = self.unwrap(wrapped, context).await?;
+        if wrapped.kek_id == self.active.kek_id {
+            return Ok(wrapped.clone());
+        }
+        self.wrap_impl(&key, context, envelope::random_nonce()?)
+    }
+
     async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
-        if wrapped.provider_id != self.id() {
-            return Err(Error::WrongProvider);
-        }
-        if wrapped.kek_id != self.kek_id {
-            return Err(Error::WrongKek);
-        }
+        let kek = self.kek_for(wrapped)?;
         if wrapped.bytes.len() != LOCAL_PAYLOAD_LEN {
             return Err(Error::MalformedInput);
         }
         let nonce = wrapped.bytes[..12]
             .try_into()
             .map_err(|_| Error::MalformedInput)?;
-        let plaintext =
-            envelope::decrypt(&self.kek, nonce, &context.to_bytes()?, &wrapped.bytes[12..])?;
+        let plaintext = envelope::decrypt(kek, nonce, &context.to_bytes()?, &wrapped.bytes[12..])?;
         if plaintext.len() != 32 {
             return Err(Error::MalformedInput);
         }
