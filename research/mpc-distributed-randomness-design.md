@@ -438,7 +438,8 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
 
 PRSS (Cramer–Damgård–Ishai TCC'05; eprint 2021/1223; IETF draft-thomson-ppm-prss); BGW VSS
 (STOC'88); Feldman VSS (FOCS'87); Pedersen VSS (CRYPTO'91); CDN (EUROCRYPT'01); Damgård–Nielsen
-DN07 (CRYPTO'07); Rabbit (eprint 2021/119); Canetti UC-without-setup for honest majority
-(FOCS'01). In-crate: `crate::rng` (sq-1vt/sq-it50), `crate::shamir` (sq-dvuc degree reduction),
+DN07 (CRYPTO'07); Rabbit (eprint 2021/119); Canetti UC for honest majority without a
+CRS/PKI, given ideal authenticated/private channels and broadcast where required (FOCS'01; see
+`mpc-composition-uc-posture.md` §1). In-crate: `crate::rng` (sq-1vt/sq-it50), `crate::shamir` (sq-dvuc degree reduction),
 `crate::robust` (sq-m34i), the square-protocol random bit (sq-mnv5/sq-bgsn), and
 `mpc-malicious-security-design.md` (sq-km34.*).

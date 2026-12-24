@@ -105,15 +105,15 @@ the same leak, fully documented and currently fail-closed:
   `adversarial_tests.rs:260`). The design doc names the 2025/1026 confidentiality interaction
   explicitly (§1 Hole 1: "opening a value computed on an *inconsistent witness* can leak
   honest inputs").
-- The crate's **planned** mitigation is the IT-MAC line (sq-km34.\*): authenticate every
+- The crate's mitigation is the IT-MAC line (sq-km34.\*): authenticate every
   shared value with a session-global secret `[α]`, and **batch-MAC-check before any open**, so
   a tampered/inconsistent share is caught *before* the leak path fires
   (`mpc-malicious-security-design.md` §2.5, "Confidentiality-before-open discipline (coZK
   2025/1026)"; "aborts *before* the inconsistent-witness leak path can be exploited"). That
   MAC-check-before-open is the **MPC-layer analogue** of the paper's validate-before-prove
-  defence — correct in intent, **not yet landed** (foundation `authenticated.rs`/sq-km34.1 is
-  the carrier only; the MAC-carrying multiplication sq-km34.2 and the batched check sq-km34.4
-  are OPEN).
+  defence. **Status 2026-12-24:** landed for the comparison and threshold-disclosure paths
+  (`auth_compare.rs`, `auth_disclose.rs`) in the trusted-dealer model, not for the equality
+  join, and not externally reviewed (sq-qhy4).
 
 For the **collaborative-proving** layer specifically (not the MPC aggregate), the
 validate-the-extended-witness-before-proving check has **no design artefact and no test

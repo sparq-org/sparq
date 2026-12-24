@@ -328,7 +328,8 @@ is the value. Each is opt-in, touches neither the lean core nor the audit postur
    consuming the vendored `sec-prop:`/`sig-impl:` graphs. Wires the maintainer's ontology into the
    admission path.
 6. **`sq-wj4k`** *(DONE)* / **`sq-aaop`** *(OPEN)* — the composition / UC posture design records
-   (justify the mid-pipeline `secure_equal` open; honest-majority-UC-without-setup; carry the coZK
+   (justify the mid-pipeline `secure_equal` open; honest-majority UC without a CRS/PKI, given ideal
+   authenticated/private channels and broadcast where required; carry the coZK
    2025/1026 caveat). `sq-wj4k` is recorded in
    [`mpc-composition-uc-posture.md`](./mpc-composition-uc-posture.md) (posture + per-stage
    obligations); `sq-aaop`, if retained, is the formal simulator-sketch/paper-grade write-up. Gate

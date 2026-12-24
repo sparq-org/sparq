@@ -126,7 +126,10 @@
 //!   magnitude. (The masked-open path's `2^{-40}` gap, coupled to its 20-bit cap, applied
 //!   to the now test-only helpers.) The exact sum is never opened.
 //! - **Out-of-range sums are disclosed as such.** Refusing one is an observable outcome
-//!   beside the verdict.
+//!   beside the verdict, as on the semi-honest path
+//!   ([`crate::compare::disclose_threshold_verdict`]). Here the adversary is active, so a
+//!   party that can shift the sum it is handed can use the abort as a selective-failure
+//!   test (`research/mpc-simulator-sketch.md` §5, O6).
 //! - The dishonest-majority SPDZ regime (route (b) / sq-j5ok) is NOT entered.
 
 use crate::auth_compare::verdict_bit;

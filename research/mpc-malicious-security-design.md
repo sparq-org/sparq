@@ -312,7 +312,7 @@ applies to this whole record: none of it carries external accredited-cryptograph
 backend would share).** Preprocess authenticated triples `([[u]],[[v]],[[w]])` with `w = u·v`.
 Online multiplication of `[[x]]·[[y]]`: open `ε = x−u` and `ρ = y−v` (both masked by fresh
 preprocessed randomness, so they leak nothing), then
-`[[z]] = [[w]] + ε·[[y]] + ρ·[[x]] + ε·ρ`, all **linear** post-opening → the MAC is carried for
+`[[z]] = [[w]] + ε·[[y]] + ρ·[[x]] − ε·ρ`, all **linear** post-opening → the MAC is carried for
 free by §2.3, and the two openings (`ε`,`ρ`) are themselves MAC-checked. This is the route that
 generalises to dishonest-majority (the triples come from OT/SHE then, not from honest-majority
 resharing) and is the natural home for the `requires_preprocessing` cost field (sq-4i39). For

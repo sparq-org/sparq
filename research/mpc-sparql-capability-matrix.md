@@ -350,7 +350,7 @@ shaped WAN slowdown awaits the netem/EC2 run (`netprofiles.rs::wan()` + sq-hoaj)
 | disclosed operands | **BUILT (crypto-free)** | verifier recomputes the comparison | `operator_descriptor(Comparison)` honestly reports "no in-crypto guarantee" (`shamir.rs:250`) |
 | SH, HM, hidden | **[RECONCILED 2026-06-16] BUILT** | **edaBits** (Crypto'20) for mixed arith/Boolean; **Rabbit** (eprint 2021/119) ~constant-round less-than; **DGK / bit-decomposition** for the classic O(log p)-bit route; constant-round (DGK-style) wins on **WAN**, bit-decomposition is fine on **LAN** | **BUILT** — `compare.rs::secure_greater_than`/`secure_threshold` (bit-decomposition over secret shares, consuming the landed `degree_reduce`), opening **only the verdict bit** (`open_verdict`); bead **sq-rrz4 CLOSED** |
 | SH, HM, **threshold over a secret-shared SUM** | **[2026-06-16] BUILT; [2026-06-18] WIDENED** | Rabbit-style full-field bit-decomposition (eprint 2021/119) of the *existing* sum sharing + in-protocol range proof + a random-bit sub-protocol so no party knows the mask | **BUILT** — `compare.rs::disclose_threshold_verdict` bit-decomposes the sum **in-MPC** (no `reconstruct(sum)`; `sq-g7t5`). **[sq-bgsn]** the production path is the Rabbit-style `secure_bit_decompose_rabbit`: full-field mask, open only `c = (sum + r) mod p`, recover the sum through the modular wrap — **no slack, full `< 2^60` magnitude** (up from `< 2^20`). In-protocol range proof fail-closed (`sq-nx0s`); square-protocol mask so no party knows `r` (`sq-mnv5`). Semi-honest only |
-| Mal, HM, hidden | partial → KNOWN | same comparator with IT-MAC-checked opens | the comparator is BUILT semi-honest; malicious hardening rides the IT-MAC line (`sq-km34.*`, in flight) |
+| Mal, HM, hidden | partial → KNOWN | same comparator with IT-MAC-checked opens | the comparator is BUILT semi-honest, with an IT-MAC twin (`auth_compare`) in the trusted-dealer model; no backend advertises it |
 
 **[RECONCILED 2026-06-16] This was named "the single most-requested missing primitive"; it is
 now BUILT** — the £100k verdict's `>` can keep the sum secret (open only the boolean), and the
@@ -373,9 +373,11 @@ full-field** decomposition (`secure_bit_decompose_rabbit`, eprint 2021/119) — 
 added, only the (near-)uniform `c = (sum + r) mod p` is opened, and the sum is recovered EXACTLY
 through the modular wrap (`sum = c − r + w·p`, `w = 1{c < r}` from a public-vs-shared `LTBits`), so
 there is no value/mask slack and the bound is the full `< 2^RABBIT_VALUE_BITS = 2^60` (up from the
-masked-open `< 2^20`). The **malicious twin** `auth_disclose` still uses the lower-magnitude
-masked-open path; its Rabbit upgrade is the remaining follow-up. (b) **malicious security** — thread
-IT-MACs (`sq-km34.*`) through the decomposition/comparison chain and MAC-check the verdict before open.
+masked-open `< 2^20`). The IT-MAC twin `auth_disclose` uses the same Rabbit construction since
+`sq-km34.6`. (b) **malicious security** — partly closed: the IT-MAC twins `auth_compare` and
+`auth_disclose` verify both operands of every multiplication and every opened value before opening it,
+in the trusted-dealer model and without external review
+([`mpc-malicious-security-design.md`](./mpc-malicious-security-design.md) §2.5).
 
 #### MIN / MAX
 

@@ -221,7 +221,8 @@
 //!
 //! ## Communication / round cost (MODELLED — counted, not measured)
 //!
-//! [`ObliviousOutputCost`] reports what a real deployment would pay: `B` tag
+//! [`ObliviousOutputCost`] counts the multiplicative work of the OUTPUT STAGE, the part
+//! this module builds: `B` tag
 //! select multiplications plus `B · limb_capacity` payload-limb select
 //! multiplications — the payload is selected against the dummy encoding limb by
 //! limb, so a slot costs `1 + limb_capacity` multiplications, all still in ONE
@@ -231,8 +232,18 @@
 //! pays a conditional swap per field element per switch and the payloads ride
 //! through the shuffle as secret limbs (Copilot review #93) — plus one degree
 //! reduction per selected element, and `B · (1 + limb_capacity)` degree-`t`
-//! opens. No hard-coded numbers: derived from `B`, the payload width, and the
-//! built network (AGENTS.md).
+//! opens, of which [`ObliviousOutputCost::opens`] counts the `B` tag opens. No hard-coded
+//! numbers: derived from `B`, the payload width, and the built network (AGENTS.md).
+//!
+//! It is NOT the total cost of a deployed join. It leaves out:
+//!
+//! - computing the match bits the stage is given: the per-pair test and its open on the
+//!   batched path, or every multiplication inside [`crate::compare::secure_equal_to_bit`]
+//!   on the fully-oblivious one;
+//! - the input sharings of the selectors, tags and payload limbs, and the `2t + 1`
+//!   re-sharings inside each degree reduction;
+//! - agreeing on the shuffle's secret control bits, which the simulation samples in the
+//!   clear.
 
 use crate::field::Fp;
 use crate::oblivious::{SecretColumn, ShuffleCost};
@@ -960,7 +971,8 @@ pub(crate) fn check_candidate_pairs_within_bound(
 }
 
 /// MODELLED communication / round cost of one [`oblivious_set_output`] over `bound`
-/// output slots. Counted, never measured — see the module cost note. No hard-coded
+/// output slots. Counted, never measured, and for the output stage only: the module cost
+/// note lists what is left out. No hard-coded
 /// numbers: derived from `bound` and the built shuffle network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObliviousOutputCost {
