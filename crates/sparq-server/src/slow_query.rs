@@ -1,15 +1,19 @@
-//! Opt-in slow-query log ([`AppState::with_slow_query_log`](crate::AppState), `--slow-query-ms`): the slowest queries and
-//! updates this server ran, with the plan of each, at the write-gated `GET /admin/slow-queries`.
+//! Opt-in slow-query log ([`AppState::with_slow_query_log`](crate::AppState), `--slow-query-ms`):
+//! the slowest queries and updates this server ran, with the plan of each, at the write-gated
+//! `GET /admin/slow-queries`.
 //!
 //! A [`Timer`] starts in `run_query_pinned` and records when it is dropped. An answer produced
 //! on the request thread therefore needs no hook of its own. A query that goes to a worker
 //! hands the timer over ([`Timer::hand_off`]) and the clock restarts there, so the wait for a
 //! blocking-pool thread does not count. Neither does the time a streaming worker is blocked on
 //! a client that reads slowly ([`Timer::stall_counter`]). An update is timed on the writer
-//! thread, without the wait in the write queue.
+//! thread, without the wait in the write queue, and recorded once its batch is sealed
+//! ([`Timer::hold`]): the writer may have to replay it.
 //!
 //! A query past the threshold is planned again (never executed again) on the blocking pool,
-//! off the response path. The query text and the plan labels follow
+//! off the response path. Planning has no deadline or admission slot of its own, so there is
+//! at most one plan in the making, and none for a query with a dataset clause: that would
+//! merge the dataset a second time. The query text and the plan labels follow
 //! `ServerConfig::redact_logs`, applied when the entry is made: with redaction on, the
 //! text is never retained.
 //!
@@ -20,7 +24,7 @@
 mod log {
     use std::borrow::Cow;
     use std::fmt::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
@@ -41,6 +45,13 @@ mod log {
     const MAX_LABEL: usize = 256;
     /// Most operators kept of one plan.
     const MAX_NODES: usize = 128;
+    /// Deepest plan kept. A level takes two of JSON nesting, and common parsers refuse 128.
+    const MAX_DEPTH: usize = 48;
+    /// Operators standing in for the plan of an entry that has none.
+    const UPDATE: &str = "Update";
+    const DATASET_CLAUSE: &str = "Unplanned (dataset clause)";
+    const PLANNER_BUSY: &str = "Unplanned (planner busy)";
+    const PLANNER_ERROR: &str = "Unplanned (planner error)";
 
     pub(crate) struct SlowQueryLog {
         /// Stamps an entry when it is pushed, once its plan is made.
@@ -50,6 +61,8 @@ mod log {
         redact: bool,
         /// Every operation over the threshold, retained in the ring or not.
         total: AtomicU64,
+        /// Held by the one plan in the making.
+        planning: AtomicBool,
     }
 
     impl SlowQueryLog {
@@ -61,31 +74,35 @@ mod log {
                 threshold,
                 redact,
                 total: AtomicU64::new(0),
+                planning: AtomicBool::new(false),
             })
         }
 
-        /// Times a read. `rewritten` is the query with a protocol dataset override applied, if
-        /// there is one: the plan must see the dataset that ran.
+        /// Times a read. `dataset`: the query has a dataset clause, its own or the protocol's.
         pub(crate) fn time_query<'a>(
             self: &Arc<Self>,
             sparql: &'a str,
-            rewritten: Option<String>,
+            dataset: bool,
             gen: &PinnedGen,
         ) -> Timer<'a> {
             Job {
                 log: Arc::clone(self),
                 sparql: Cow::Borrowed(sparql),
-                planned: Some((rewritten, PinnedGen::clone(gen))),
+                snapshot: if dataset {
+                    Err(DATASET_CLAUSE)
+                } else {
+                    Ok(PinnedGen::clone(gen))
+                },
             }
             .start()
         }
 
-        /// Times an update on the writer thread. Its entry has no plan.
+        /// Times an update on the writer thread.
         pub(crate) fn time_update<'a>(self: &Arc<Self>, sparql: &'a str) -> Timer<'a> {
             Job {
                 log: Arc::clone(self),
                 sparql: Cow::Borrowed(sparql),
-                planned: None,
+                snapshot: Err(UPDATE),
             }
             .start()
         }
@@ -102,12 +119,14 @@ mod log {
         }
 
         fn to_json(&self) -> String {
+            // Render with the lock released: every operation over the threshold takes it.
+            let entries = self.ring().slowest_with_time();
             let mut out = format!(
                 "{{\"thresholdMs\":{},\"capacity\":{},\"queries\":[",
                 self.threshold.as_millis(),
                 self.capacity
             );
-            for (i, (q, at)) in self.ring().slowest_with_time().into_iter().enumerate() {
+            for (i, (q, at)) in entries.iter().enumerate() {
                 out.push_str(if i > 0 { ",{\"query\":" } else { "{\"query\":" });
                 push_string(&mut out, &q.sparql);
                 let _ = write!(
@@ -137,8 +156,8 @@ mod log {
     pub(crate) struct Job<'a> {
         log: Arc<SlowQueryLog>,
         sparql: Cow<'a, str>,
-        /// The dataset-rewritten text (if any) and the snapshot to plan against. `None`: an update.
-        planned: Option<(Option<String>, PinnedGen)>,
+        /// What to plan against, or the operator to record instead of a plan.
+        snapshot: Result<PinnedGen, &'static str>,
     }
 
     /// A job handed to a worker.
@@ -153,19 +172,51 @@ mod log {
             }
         }
 
-        /// Builds the entry and offers it to the ring.
-        fn record(self, total_nanos: u64) {
-            let plan = match &self.planned {
-                None => leaf("Update"),
-                Some((rewritten, gen)) => {
-                    let text = rewritten.as_deref().unwrap_or(&self.sparql);
-                    match with_extensions(|| sparq_engine::explain_plan(gen.snapshot(), text)) {
-                        Ok(plan) => bounded(plan, self.log.redact, &mut { MAX_NODES }),
+        fn into_owned(self) -> Queued {
+            Job {
+                log: self.log,
+                sparql: Cow::Owned(self.sparql.into_owned()),
+                snapshot: self.snapshot,
+            }
+        }
+
+        /// Counts an operation over the threshold, and records it if the ring would keep it.
+        fn over(mut self, nanos: u64) {
+            self.log.total.fetch_add(1, Ordering::Relaxed);
+            if !self.log.admits(nanos) {
+                return;
+            }
+            if self.snapshot.is_ok() {
+                if let Some(slot) = PlanSlot::take(&self.log) {
+                    // The caller may still have to return the response, so plan elsewhere.
+                    let job = self.into_owned();
+                    let record = move || job.record(nanos, Some(slot));
+                    return match tokio::runtime::Handle::try_current() {
+                        Ok(rt) => drop(rt.spawn_blocking(record)),
+                        Err(_) => record(),
+                    };
+                }
+                self.snapshot = Err(PLANNER_BUSY);
+            }
+            self.record(nanos, None);
+        }
+
+        /// Builds the entry and offers it to the ring. `slot` is held while it plans.
+        fn record(self, total_nanos: u64, slot: Option<PlanSlot>) {
+            let plan = match &self.snapshot {
+                Err(why) => leaf(*why),
+                Ok(gen) => {
+                    let planned = with_extensions(|| {
+                        sparq_engine::explain_plan(gen.snapshot(), &self.sparql)
+                    });
+                    match planned {
+                        Ok(plan) => bounded(plan, self.log.redact, MAX_DEPTH, &mut { MAX_NODES }),
                         // The planner's message can quote the query.
-                        Err(_) => leaf("Unplanned"),
+                        Err(_) => leaf(PLANNER_ERROR),
                     }
                 }
             };
+            drop(slot);
             // Trimmed, as in the running-query registry and the audit log: one query has the
             // same fingerprint everywhere.
             let text = self.sparql.trim();
@@ -184,6 +235,31 @@ mod log {
         }
     }
 
+    /// The right to build a plan, until dropped.
+    struct PlanSlot(Arc<SlowQueryLog>);
+
+    impl PlanSlot {
+        fn take(log: &Arc<SlowQueryLog>) -> Option<Self> {
+            let taken = log.planning.swap(true, Ordering::Acquire);
+            (!taken).then(|| Self(Arc::clone(log)))
+        }
+    }
+
+    impl Drop for PlanSlot {
+        fn drop(&mut self) {
+            self.0.planning.store(false, Ordering::Release);
+        }
+    }
+
+    /// An operation over the threshold that is not recorded yet.
+    pub(crate) struct Held(Queued, u64);
+
+    impl Held {
+        pub(crate) fn record(self) {
+            self.0.over(self.1);
+        }
+    }
+
     /// Records its operation when dropped, if that took longer than the threshold.
     pub(crate) struct Timer<'a> {
         /// `None` once handed off.
@@ -197,11 +273,13 @@ mod log {
         /// Gives the operation to a worker, which restarts the clock with [`Job::start`].
         pub(crate) fn hand_off(mut self) -> Queued {
             let job = self.job.take().expect("a timer is handed off once");
-            Job {
-                log: job.log,
-                sparql: Cow::Owned(job.sparql.into_owned()),
-                planned: job.planned,
-            }
+            job.into_owned()
+        }
+
+        /// Stops the clock but leaves it to the caller to record the operation.
+        pub(crate) fn hold(mut self) -> Option<Held> {
+            let (job, nanos) = self.stop()?;
+            Some(Held(job.into_owned(), nanos))
         }
 
         /// Where the worker adds the time it waits for the client.
@@ -210,9 +288,10 @@ mod log {
         }
     }
 
-    impl Drop for Timer<'_> {
-        fn drop(&mut self) {
-            let Some(job) = self.job.take() else { return };
+    impl<'a> Timer<'a> {
+        /// The job and its time in nanoseconds, if that is over the threshold.
+        fn stop(&mut self) -> Option<(Job<'a>, u64)> {
+            let job = self.job.take()?;
             let stalled = self
                 .stalled
                 .as_ref()
@@ -221,26 +300,15 @@ mod log {
                 .started
                 .elapsed()
                 .saturating_sub(Duration::from_nanos(stalled));
-            if took < job.log.threshold || std::thread::panicking() {
-                return;
-            }
-            job.log.total.fetch_add(1, Ordering::Relaxed);
-            let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
-            if !job.log.admits(nanos) {
-                return;
-            }
-            if job.planned.is_none() {
-                return job.record(nanos);
-            }
-            // The caller may still have to return the response, so plan elsewhere.
-            let job = Job {
-                log: job.log,
-                sparql: Cow::Owned(job.sparql.into_owned()),
-                planned: job.planned,
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(rt) => drop(rt.spawn_blocking(move || job.record(nanos))),
-                Err(_) => job.record(nanos),
+            (took >= job.log.threshold && !std::thread::panicking())
+                .then(|| (job, u64::try_from(took.as_nanos()).unwrap_or(u64::MAX)))
+        }
+    }
+
+    impl Drop for Timer<'_> {
+        fn drop(&mut self) {
+            if let Some((job, nanos)) = self.stop() {
+                job.over(nanos);
             }
         }
     }
@@ -256,9 +324,10 @@ mod log {
         }
     }
 
-    /// `plan` cut to `left` operators in total. With `redact`, a label keeps only its leading
-    /// word (`BGP`, `Extend`): what follows can name variables and constants of the query.
-    fn bounded(plan: PlanNode, redact: bool, left: &mut usize) -> PlanNode {
+    /// `plan` cut to `depth` levels and `left` operators in total. With `redact`, a label keeps
+    /// only its leading word (`BGP`, `Extend`): what follows can name variables and constants of
+    /// the query.
+    fn bounded(plan: PlanNode, redact: bool, depth: usize, left: &mut usize) -> PlanNode {
         *left = left.saturating_sub(1);
         let operator = if redact {
             plan.operator
@@ -270,11 +339,11 @@ mod log {
         };
         let mut children = Vec::new();
         for child in plan.children {
-            if *left == 0 {
+            if *left == 0 || depth <= 1 {
                 children.push(leaf("(more operators not kept)"));
                 break;
             }
-            children.push(bounded(child, redact, left));
+            children.push(bounded(child, redact, depth - 1, left));
         }
         PlanNode {
             operator,
@@ -296,7 +365,10 @@ mod log {
     }
 
     /// The log if it is on and the caller passes the admin gate of `POST /admin/compact`.
-    fn admit<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<&'a SlowQueryLog, Response> {
+    fn admit<'a>(
+        state: &'a AppState,
+        headers: &HeaderMap,
+    ) -> Result<&'a Arc<SlowQueryLog>, Response> {
         let Some(log) = state.slow_queries() else {
             return Err(json_error(StatusCode::NOT_FOUND, "not found"));
         };
@@ -308,9 +380,12 @@ mod log {
 
     /// `GET /admin/slow-queries`: the retained operations, slowest first.
     pub(crate) async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-        let body = match admit(&state, &headers) {
-            Ok(log) => log.to_json(),
+        let log = match admit(&state, &headers) {
+            Ok(log) => Arc::clone(log),
             Err(refused) => return refused,
+        };
+        let Ok(body) = tokio::task::spawn_blocking(move || log.to_json()).await else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "listing failed");
         };
         let mut resp = text_response(StatusCode::OK, "application/json", body, false);
         resp.headers_mut()
@@ -337,7 +412,7 @@ mod log {
         fn a_plan_is_cut_to_the_operator_cap() {
             let mut plan = leaf("Union");
             plan.children = (0..500).map(|_| leaf("BGP (1 patterns)")).collect();
-            let kept = bounded(plan, false, &mut { MAX_NODES });
+            let kept = bounded(plan, false, MAX_DEPTH, &mut { MAX_NODES });
             // The root, MAX_NODES - 1 inputs and the marker.
             assert_eq!(kept.children.len(), MAX_NODES);
             assert_eq!(
@@ -355,21 +430,69 @@ mod log {
                     ..leaf("Filter")
                 };
             }
-            let kept = bounded(plan, false, &mut { MAX_NODES });
+            let kept = bounded(plan, false, MAX_DEPTH, &mut { MAX_NODES });
             let mut depth = 1;
             let mut node = &kept;
             while let Some(child) = node.children.first() {
                 depth += 1;
                 node = child;
             }
-            assert_eq!(depth, MAX_NODES + 1);
+            // The levels kept and the marker.
+            assert_eq!(depth, MAX_DEPTH + 1);
+            assert_eq!(node.operator, "(more operators not kept)");
+        }
+
+        fn state() -> AppState {
+            let graph = sparq_core::Graph::load_str("", "turtle").unwrap();
+            AppState::new(graph).with_slow_query_log(Duration::from_nanos(1), 8)
+        }
+
+        #[test]
+        fn one_plan_at_a_time() {
+            let state = state();
+            let log = state.slow_queries().unwrap();
+            // Outside a runtime the entry is made before the timer is gone.
+            let run = || {
+                drop(log.time_query("ASK {}", false, &state.current()));
+                let last = log.ring().slowest_with_time();
+                *log.ring() = SlowQueryRing::new(8);
+                assert_eq!(last.len(), 1);
+                last[0].0.plan.operator.clone()
+            };
+            let slot = PlanSlot::take(log).unwrap();
+            assert_eq!(run(), PLANNER_BUSY);
+            drop(slot);
+            for _ in 0..2 {
+                assert!(!run().starts_with("Unplanned"));
+            }
+        }
+
+        /// The ring is locked for as long as this runs: a list made on the runtime's only
+        /// thread would block it until the lock's holder gives up.
+        #[tokio::test]
+        async fn the_list_is_made_off_the_async_thread() {
+            let state = state();
+            let log = Arc::clone(state.slow_queries().unwrap());
+            let (locked, is_locked) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _ring = log.ring();
+                locked.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).is_ok()
+            });
+            is_locked.recv().unwrap();
+            let list = tokio::spawn(list(State(state), HeaderMap::new()));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = release.send(());
+            assert!(holder.join().unwrap(), "the runtime was blocked");
+            assert_eq!(list.await.unwrap().status(), StatusCode::OK);
         }
 
         #[test]
         fn labels_keep_only_the_operator_name_when_redacted() {
             let label = "Extend (BIND ?alice)";
-            assert_eq!(bounded(leaf(label), true, &mut 9).operator, "Extend");
-            assert_eq!(bounded(leaf(label), false, &mut 9).operator, label);
+            assert_eq!(bounded(leaf(label), true, 9, &mut 9).operator, "Extend");
+            assert_eq!(bounded(leaf(label), false, 9, &mut 9).operator, label);
         }
 
         #[test]
@@ -388,9 +511,10 @@ mod log {
     pub(crate) enum SlowQueryLog {}
     pub(crate) enum Queued {}
     pub(crate) enum Timer {}
+    pub(crate) enum Held {}
 
     impl SlowQueryLog {
-        pub(crate) fn time_query(&self, _: &str, _: Option<String>, _: &crate::PinnedGen) -> Timer {
+        pub(crate) fn time_query(&self, _: &str, _: bool, _: &crate::PinnedGen) -> Timer {
             match *self {}
         }
         pub(crate) fn time_update(&self, _: &str) -> Timer {
@@ -409,8 +533,16 @@ mod log {
         pub(crate) fn hand_off(self) -> Queued {
             match self {}
         }
+        pub(crate) fn hold(self) -> Option<Held> {
+            match self {}
+        }
         pub(crate) fn stall_counter(&mut self) -> Arc<AtomicU64> {
             match *self {}
+        }
+    }
+    impl Held {
+        pub(crate) fn record(self) {
+            match self {}
         }
     }
 }

@@ -181,7 +181,7 @@ async fn every_form_is_recorded_once() {
         );
         let operator = new["plan"]["operator"].as_str().unwrap();
         assert_eq!(operator == "Update", what == "update", "{what}: {operator}");
-        assert_ne!(operator, "Unplanned", "{what}");
+        assert!(!operator.starts_with("Unplanned"), "{what}: {operator}");
         assert_eq!(send(&app, admin("DELETE")).await.0, 204);
     }
     // Not counted: requests that evaluate nothing, and the operator's own EXPLAIN.
@@ -290,9 +290,9 @@ async fn keeps_the_slowest_in_order() {
     assert!(seen[0]["durationMs"].as_f64() >= seen[1]["durationMs"].as_f64());
 }
 
-/// The plan is made for the dataset that ran, not for the text alone.
+/// Planning such a query would merge its dataset a second time, so the entry says it has no plan.
 #[tokio::test]
-async fn the_plan_sees_the_protocol_dataset() {
+async fn a_query_with_a_dataset_is_not_planned() {
     let mut graph = Graph::load_str("", "turtle").unwrap();
     sparq_engine::update_in_place(
         &mut graph,
@@ -300,19 +300,48 @@ async fn the_plan_sees_the_protocol_dataset() {
     )
     .unwrap();
     let app = app_with(graph, ServerConfig::default());
-    let mut request = get("SELECT * WHERE { ?s <http://ex/p> ?o }", JSON);
-    *request.uri_mut() = format!(
+    let scan = "SELECT * WHERE { ?s <http://ex/p> ?o }";
+    let mut protocol = get(scan, JSON);
+    *protocol.uri_mut() = format!(
         "{}&default-graph-uri={}",
-        request.uri(),
+        protocol.uri(),
         encode("http://ex/g")
     )
     .parse()
     .unwrap();
-    let (_, body) = send(&app, request).await;
-    assert!(body.contains("\"3\""), "{body}");
+    let from = "SELECT * FROM <http://ex/g> WHERE { ?s <http://ex/p> ?o }";
+    let named = "SELECT * FROM NAMED <http://ex/g> WHERE { GRAPH ?g { ?s <http://ex/p> ?o } }";
+    for (request, planned) in [
+        (protocol, false),
+        (get(from, JSON), false),
+        (get(named, JSON), false),
+        (get(scan, JSON), true),
+    ] {
+        let uri = request.uri().clone();
+        let (_, body) = send(&app, request).await;
+        assert_eq!(body.contains("\"3\""), !planned, "{uri}: {body}");
+        let entry = entries(&app, 1).await.remove(0);
+        assert_eq!(
+            entry["plan"]["operator"] == "Unplanned (dataset clause)",
+            !planned,
+            "{uri}: {entry}"
+        );
+        send(&app, admin("DELETE")).await;
+    }
+}
+
+/// A plan is cut before its nesting passes what JSON parsers accept.
+#[tokio::test]
+async fn a_deep_plan_still_parses() {
+    let app = app(ServerConfig::default());
+    let branches: Vec<_> = (0..100).map(|i| format!("{{ ?s ?p {i} }}")).collect();
+    let query = format!("ASK {{ {} }}", branches.join(" UNION "));
+    assert_eq!(send(&app, post("query", &query)).await.0, 200);
     let entry = entries(&app, 1).await.remove(0);
     assert!(
-        entry["plan"].to_string().contains("\"estimated\":3"),
+        entry["plan"]
+            .to_string()
+            .contains("(more operators not kept)"),
         "{entry}"
     );
 }
@@ -324,15 +353,14 @@ async fn a_timed_out_query_is_recorded() {
         query_timeout: Some(Duration::from_millis(50)),
         ..ServerConfig::default()
     };
-    let app = logging(data(), config, Duration::from_millis(40), 32);
+    let app = app(config);
     let hundred: String = (0..100).map(|i| format!("{i} ")).collect();
     let blowup = format!(
         "SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?a {{ {hundred} }} VALUES ?b {{ {hundred} }} \
          VALUES ?c {{ {hundred} }} VALUES ?d {{ {hundred} }} FILTER(?a + ?b + ?c < ?d) }}"
     );
     assert_eq!(send(&app, get(&blowup, JSON)).await.0, 503);
-    let entry = entries(&app, 1).await.remove(0);
-    assert!(entry["durationMs"].as_f64().unwrap() >= 40.0, "{entry}");
+    entries(&app, 1).await;
 }
 
 /// A client that reads slowly does not make its query slow.

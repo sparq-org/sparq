@@ -175,12 +175,6 @@ pub(crate) struct PreparedRequest<'a> {
 }
 
 impl PreparedRequest<'_> {
-    /// The text with a protocol dataset override applied, if the request had one.
-    #[cfg(feature = "server")]
-    pub(crate) fn rewritten(&self) -> Option<String> {
-        self.original.is_none().then(|| self.runnable())
-    }
-
     pub(crate) fn runnable(&self) -> String {
         #[cfg(all(test, feature = "server"))]
         RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);

@@ -63,7 +63,7 @@ use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
-use crate::slow_query::{Queued, SlowQueries, Timer};
+use crate::slow_query::{Held, Queued, SlowQueries, Timer};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -2129,6 +2129,8 @@ struct ServerApplier {
     running_queries: Arc<QueryRegistry>,
     /// The [`AppState`]'s slow-query log.
     slow_queries: SlowQueries,
+    /// The slow updates of this batch, recorded when it is sealed: a replay repeats them.
+    slow_batch: Vec<Held>,
 }
 
 /// (sq-7cxr, gh-44) The writer-thread-owned durable store: the on-disk [`Graph`]
@@ -2228,6 +2230,7 @@ impl ServerApplier {
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
             slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 
@@ -2257,6 +2260,7 @@ impl ServerApplier {
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
             slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 }
@@ -2273,6 +2277,7 @@ impl ApplyUpdates for ServerApplier {
         if let Some(d) = &mut self.durable {
             d.batch.clear();
         }
+        self.slow_batch.clear();
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
@@ -2304,8 +2309,8 @@ impl ApplyUpdates for ServerApplier {
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
-        // Dropped on every exit path. A batch replayed after a failure is timed again.
-        let _slow = self.slow_queries.get().map(|log| log.time_update(update));
+        // Records on drop: a failed update is not replayed.
+        let slow = self.slow_queries.get().map(|log| log.time_update(update));
         // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
         // the in-memory application so the durable graph can replay the EXACT committed delta —
         // never re-executing the (possibly non-deterministic / side-effecting) update text. With
@@ -2355,10 +2360,12 @@ impl ApplyUpdates for ServerApplier {
                 return Err(format!("{SHACL_GUARD_REJECTED_PREFIX}{}", shacl_report_to_json(&report)));
             }
         }
+        self.slow_batch.extend(slow.and_then(Timer::hold));
         Ok(())
     }
 
     fn seal(&mut self, working: Graph) -> Result<Graph, String> {
+        self.slow_batch.drain(..).for_each(Held::record);
         // (sq-7cxr, gh-44) Persist the committed batch to the durable graph BEFORE
         // returning — `seal` runs on the writer thread immediately before `publish`, so the
         // batch is WAL-durable (fsync'd by `Graph::apply_delta`) before the generation is
@@ -3185,8 +3192,8 @@ impl AppState {
     }
 
     #[cfg(feature = "explain-json")]
-    pub(crate) fn slow_queries(&self) -> Option<&crate::slow_query::SlowQueryLog> {
-        self.slow_queries.get().map(Arc::as_ref)
+    pub(crate) fn slow_queries(&self) -> Option<&Arc<crate::slow_query::SlowQueryLog>> {
+        self.slow_queries.get()
     }
 
     /// Turns on the slow-query log: every query and update that takes at least `threshold` is
@@ -6983,7 +6990,7 @@ async fn run_query_pinned(
     let mut slow = state
         .slow_queries
         .get()
-        .map(|log| log.time_query(sparql, prepared.rewritten(), &gen));
+        .map(|log| log.time_query(sparql, prepared.query.query().dataset().is_some(), &gen));
 
     match prepared.form {
         QueryForm::Select | QueryForm::Ask => {
@@ -13389,6 +13396,37 @@ mod apply_update_mvcc_tests {
             gen1,
             gen2
         );
+    }
+}
+
+#[cfg(all(test, feature = "explain-json"))]
+mod slow_update_tests {
+    use super::*;
+
+    /// The writer's calls for a batch whose second update fails: fork, apply, apply, then fork
+    /// again, replay the first, apply the third and seal.
+    #[test]
+    fn a_replayed_update_is_recorded_once() {
+        let state = AppState::new(Graph::default()).with_slow_query_log(Duration::from_nanos(1), 8);
+        let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
+            .with_slow_queries(state.slow_queries.clone());
+        let base = Graph::default();
+        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let recorded = || {
+            let mut out = String::new();
+            state.slow_queries().unwrap().render_metrics(&mut out);
+            out.lines().last().unwrap().to_owned()
+        };
+
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &insert(3)).unwrap();
+        applier.seal(working).unwrap();
+        assert_eq!(recorded(), "sparq_slow_queries_total 3");
     }
 }
 

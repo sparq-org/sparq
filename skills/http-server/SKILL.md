@@ -1014,22 +1014,29 @@ curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/sl
 
 - **What is recorded:** every `/sparql` query form and method, and every update the writer
   applies (Graph Store writes and update templates included, as the update the server makes of
-  them). A query stopped by its timeout or a cap counts. Not recorded: `EXPLAIN` requests, queries
-  that do not parse, query templates, Graph Store reads, subscriptions and `/authz/query`.
+  them). A query stopped by its timeout or a cap counts, but after a long wait for a worker its
+  `durationMs` can be under the threshold and it is then left out. An update the writer has to
+  replay, because another one in its batch failed, is recorded once. Not recorded: `EXPLAIN`
+  requests, queries that do not parse, query templates, Graph Store reads, subscriptions and
+  `/authz/query`.
 - **`durationMs`** is evaluation plus serialisation. It leaves out the wait for a worker thread
   or for the write queue, and the time a streamed response waits for its client, so it can be
-  much shorter than the request.
+  much shorter than the request. For an update it also leaves out the commit of its batch: with
+  `--persist`, a slow disk does not show here.
 - **`recordedUnixMs`** is when the entry was made, just after the query ended and was planned.
 - **`plan`** is the planning-only tree of `explain=plan`, made after the query from the snapshot it
   read. Nothing is run again, so `actual`, `nanos` and `qError` are `null`. It can differ from what
-  ran where a query limit (timeout, row or byte cap) changes the plan. An update's plan is the single
-  operator `Update`.
+  ran where a query limit (timeout, row or byte cap) changes the plan.
+- **An entry without a plan** has a single operator in its place that says why: `Update`;
+  `Unplanned (dataset clause)` for a query with `FROM` / `FROM NAMED` or a protocol dataset,
+  which would have to be merged again; `Unplanned (planner busy)` when another plan was being
+  made, as there is at most one at a time; `Unplanned (planner error)`.
 - **Redaction:** by default `query` is the `<redacted len=N fp=…>` placeholder (the `fp` of
   `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
   gives the query text and the full labels. The choice is made when the entry is recorded: redacted
   text is not kept in memory.
 - **Library:** `AppState::with_slow_query_log(threshold, capacity)`.
-- **Bounds:** the ring size, 4 KiB of text, and 128 operators of 256 bytes per plan.
+- **Bounds:** the ring size, 4 KiB of text, and 128 operators of 256 bytes, at most 48 deep, per plan.
 
 GSP **writes** translate into a server-minted SPARQL Update (`DROP`/`CLEAR` + `INSERT
 DATA`) and submit through the SAME sequenced group-commit writer the

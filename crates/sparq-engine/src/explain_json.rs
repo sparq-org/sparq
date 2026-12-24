@@ -38,6 +38,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use sparq_core::Graph;
 use spargebra::{Query, SparqlParser};
@@ -421,7 +422,7 @@ pub struct SlowQuery {
 pub struct SlowQueryRing {
     capacity: usize,
     /// Each query with the Unix time in milliseconds at which it was pushed.
-    entries: VecDeque<(SlowQuery, u64)>,
+    entries: VecDeque<(Arc<SlowQuery>, u64)>,
 }
 
 impl SlowQueryRing {
@@ -461,7 +462,7 @@ impl SlowQueryRing {
     /// this when the timing was measured elsewhere (e.g. the server already timed
     /// the request) rather than re-running via [`record`](Self::record).
     pub fn push(&mut self, q: SlowQuery) {
-        let q = (q, unix_ms());
+        let q = (Arc::new(q), unix_ms());
         if self.entries.len() < self.capacity {
             self.entries.push_back(q);
             return;
@@ -481,13 +482,16 @@ impl SlowQueryRing {
 
     /// The retained queries, slowest first.
     pub fn slowest(&self) -> Vec<&SlowQuery> {
-        self.slowest_with_time().into_iter().map(|(q, _)| q).collect()
+        let mut v: Vec<_> = self.entries.iter().map(|(q, _)| &**q).collect();
+        v.sort_by_key(|q| std::cmp::Reverse(q.total_nanos));
+        v
     }
 
     /// [`slowest`](Self::slowest), each with the time it was pushed, in milliseconds since the
-    /// Unix epoch (0 on `wasm32`).
-    pub fn slowest_with_time(&self) -> Vec<(&SlowQuery, u64)> {
-        let mut v: Vec<_> = self.entries.iter().map(|(q, at)| (q, *at)).collect();
+    /// Unix epoch (0 on `wasm32`). The entries are shared, not copied, so a ring behind a lock
+    /// can be rendered after the lock is released.
+    pub fn slowest_with_time(&self) -> Vec<(Arc<SlowQuery>, u64)> {
+        let mut v: Vec<_> = self.entries.iter().cloned().collect();
         v.sort_by_key(|(q, _)| std::cmp::Reverse(q.total_nanos));
         v
     }
