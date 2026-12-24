@@ -4,7 +4,9 @@
 use crate::filters::filters;
 use crate::query::Row;
 use crate::range::Bounds;
-use crate::visible::{is_canonical_integer, meets, Need, Reads, MAX_WORK, SPELLED, TYPED};
+use crate::visible::{
+    is_canonical_integer, meets, Need, Reads, ANSWERED, MAX_WORK, SPELLED, TYPED,
+};
 use crate::{Error, Profile, Result};
 use oxrdf::{Literal, Term, Variable};
 use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
@@ -55,20 +57,19 @@ pub(crate) struct Patterns {
     pub optional: bool,
     /// Whether the engine evaluates an expression over visible terms.
     pub expressions: bool,
-    projection: Vec<Variable>,
-    keys: Vec<Variable>,
+    answer: Vec<Variable>,
     // Bounds on the evaluated parts and on the growth of a text by BINDs.
     work: usize,
     growth: usize,
 }
 
 impl Patterns {
-    /// Every result binds the projection and the keys. Only the projection
-    /// is shown in any case.
+    /// Every result binds the required variables. An expression can read the
+    /// variables of the answer.
     pub fn prepare(
         pattern: Pattern,
-        projection: &[Variable],
-        keys: &[Variable],
+        required: &[Variable],
+        answer: &[Variable],
         profile: Profile,
         keep_filters: bool,
     ) -> Result<(Self, Pattern)> {
@@ -78,11 +79,7 @@ impl Patterns {
                 variables.push(v.clone());
             }
         });
-        if projection
-            .iter()
-            .chain(keys)
-            .any(|v| !variables.contains(v))
-        {
+        if required.iter().any(|v| !variables.contains(v)) {
             return Err(Error::UnsupportedQuery);
         }
         let mut traces = Self {
@@ -93,8 +90,7 @@ impl Patterns {
             keep_filters,
             variables,
             expressions: false,
-            projection: projection.to_vec(),
-            keys: keys.to_vec(),
+            answer: answer.to_vec(),
             work: 0,
             growth: 1,
         };
@@ -295,8 +291,8 @@ impl Patterns {
         })
     }
 
-    // Evaluate a conjunct over visible terms directly. A key outside the
-    // projection is not shown yet, so prefer a range proof for it.
+    // Evaluate a conjunct over visible terms directly. Any other one is a
+    // comparison of one variable with constants.
     fn filter(&mut self, scope: usize, expr: Expr, binds: &Binds<'_>) -> Result<Expr> {
         if let Expr::And(a, b) = expr {
             return Ok(Expr::And(
@@ -304,25 +300,30 @@ impl Patterns {
                 Box::new(self.filter(scope, *b, binds)?),
             ));
         }
-        let read = self.read(&expr, TYPED, binds);
-        let shown = |v: &Variable| self.projection.contains(v) || binds(v, false);
-        if !read.as_ref().is_some_and(|r| r.terms.keys().all(shown)) {
-            match self.range(scope, &expr, binds) {
-                Ok(_) if self.keep_filters => return Ok(expr),
-                Ok(var) => {
-                    // Preserve each public comparison in its original scope,
-                    // even if another operand in the conjunction is hidden.
-                    // Only a placeholder can defer the engine test. Evaluation
-                    // still requires an authenticated claim for it.
-                    let hidden = Expr::FunctionCall(Function::IsBlank, vec![Expr::Variable(var)]);
-                    return Ok(Expr::Or(Box::new(hidden), Box::new(expr)));
-                }
-                Err(error) if read.is_none() => return Err(error),
-                Err(_) => (),
-            }
+        if let Some(read) = self.read(&expr, TYPED, binds) {
+            self.record(scope, read);
+            return Ok(expr);
         }
-        self.record(scope, read.expect("a visible expression"));
-        Ok(expr)
+        let var = self.range(scope, &expr, binds).map_err(|error| {
+            // The expression is on the list, but it reads a term that the
+            // answer does not show. No FILTER may add this term to the view.
+            let bound = |v: &Variable| binds(v, true);
+            let listed = Reads::new(self.profile, &bound).admit(&expr, TYPED);
+            if self.profile.has_visible_expressions() && listed.is_some() {
+                Error::UnsupportedQuery
+            } else {
+                error
+            }
+        })?;
+        if self.keep_filters {
+            return Ok(expr);
+        }
+        // Preserve each public comparison in its original scope, even if
+        // another operand in the conjunction is hidden. Only a placeholder
+        // can defer the engine test. Evaluation still requires an
+        // authenticated claim for it.
+        let hidden = Expr::FunctionCall(Function::IsBlank, vec![Expr::Variable(var)]);
+        Ok(Expr::Or(Box::new(hidden), Box::new(expr)))
     }
 
     // The operand of a comparison with a constant, whose bounds join those of
@@ -342,18 +343,20 @@ impl Patterns {
         Ok(var)
     }
 
-    // Each variable must have a value here, before any later join, and that
-    // value must be shown or follow from the query and from shown terms.
+    // Each variable must have a value here, before any later join. That value
+    // must be in the answer or follow from the query and from the answer.
     fn read(&self, expr: &Expr, need: Need, binds: &Binds<'_>) -> Option<Read> {
         if !self.profile.has_visible_expressions() {
             return None;
         }
-        let readable = |v: &Variable| {
-            let shown = self.projection.contains(v) || self.keys.contains(v);
-            shown && binds(v, true) || binds(v, false)
-        };
+        let readable = |v: &Variable| binds(v, false) || self.answer.contains(v) && binds(v, true);
         let mut reads = Reads::new(self.profile, &readable);
         let size = reads.admit(expr, need)?;
+        for (var, need) in &mut reads.terms {
+            if !binds(var, false) {
+                *need |= ANSWERED;
+            }
+        }
         Some(Read {
             terms: reads.terms,
             work: reads.work,
@@ -411,7 +414,7 @@ impl Patterns {
     // Check the terms behind the visible expressions of a row. An error in a
     // BIND leaves its marker unbound. Such a row has no provable value, and
     // like a left-only row it cannot contribute to an answer.
-    pub fn check_expressions(&self, row: &Row) -> Result<()> {
+    pub fn check_expressions(&self, row: &Row, answered: impl Fn(&Variable) -> bool) -> Result<()> {
         for (_, scope) in self.active(row).filter(|_| self.expressions) {
             for computed in &scope.computed {
                 let value = row.get(&computed.marker).ok_or(Error::ResultNotProvable)?;
@@ -420,7 +423,8 @@ impl Patterns {
                 }
             }
             for (var, need) in &scope.reads {
-                if !row.get(var).is_some_and(|term| meets(term, *need)) {
+                let absent = need & ANSWERED != 0 && !answered(var);
+                if absent || !row.get(var).is_some_and(|term| meets(term, *need)) {
                     return Err(Error::UnsupportedComparison);
                 }
             }

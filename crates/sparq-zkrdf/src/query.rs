@@ -49,6 +49,30 @@ impl Form {
             Self::Select { variables, .. } | Self::Construct { variables, .. } => variables,
         }
     }
+
+    // A SELECT row has its whole projection. SPARQL omits a template triple
+    // that is not valid RDF, so the graph can lack a term of the solution.
+    fn shows(&self, row: &Row, var: &Variable) -> bool {
+        let Self::Construct { template, .. } = self else {
+            return true;
+        };
+        let term = |part: &TermPattern| match part {
+            TermPattern::Variable(v) => row.get(v).cloned(),
+            // The label does not matter here.
+            TermPattern::BlankNode(node) => Some(node.clone().into()),
+            _ => Term::try_from(part.clone()).ok(),
+        };
+        template.iter().any(|triple| {
+            triple
+                .iter()
+                .any(|part| matches!(part, TermPattern::Variable(v) if v == var))
+                && matches!(triple.each_ref().map(term), [Some(s), Some(p), Some(_)] if is_rdf(&s, &p))
+        })
+    }
+}
+
+fn is_rdf(subject: &Term, predicate: &Term) -> bool {
+    !matches!(subject, Term::Literal(_)) && matches!(predicate, Term::NamedNode(_))
 }
 
 pub(crate) struct Plan {
@@ -236,11 +260,23 @@ impl Plan {
         if !group.is_empty() && form.projection().iter().any(|v| !group.contains(v)) {
             return Err(Error::UnsupportedQuery);
         }
-        let projection = form.projection();
-        let mut keys = group.clone();
-        keys.extend(legacy.keys().cloned());
+        let mut required = form.projection().to_vec();
+        required.extend_from_slice(&group);
+        required.extend(legacy.keys().cloned());
+        // The view of a CONSTRUCT shows all named variables, but its answer
+        // has only those of the template.
+        let answer: Vec<_> = match &form {
+            Form::Construct { template, .. } => {
+                let variable = |part: &TermPattern| match part {
+                    TermPattern::Variable(v) => Some(v.clone()),
+                    _ => None,
+                };
+                template.iter().flatten().filter_map(variable).collect()
+            }
+            _ => form.projection().to_vec(),
+        };
         let (mut patterns, deferred) =
-            Patterns::prepare(pattern.clone(), projection, &keys, profile, false)?;
+            Patterns::prepare(pattern.clone(), &required, &answer, profile, false)?;
         if ask {
             patterns.scopes[0].ranges = legacy;
         }
@@ -261,7 +297,7 @@ impl Plan {
             || (!ask && patterns.scopes.iter().any(|s| !s.ranges.is_empty()))
         {
             Some(prepare(
-                Patterns::prepare(pattern, projection, &keys, profile, true)?.1,
+                Patterns::prepare(pattern, &required, &answer, profile, true)?.1,
             )?)
         } else {
             None
@@ -376,7 +412,8 @@ impl Plan {
             }
             // The verifier can skip such a row too, for example one that has
             // a placeholder where another row shows its term.
-            if let Err(error) = self.patterns.check_expressions(&row) {
+            let answered = |v: &Variable| self.form.shows(&row, v);
+            if let Err(error) = self.patterns.check_expressions(&row, answered) {
                 if mode == Evaluation::StrictWallet {
                     return Err(error);
                 }
@@ -1700,7 +1737,7 @@ fn construct(
                 continue;
             };
             // SPARQL omits unbound or invalid RDF triples from the template.
-            if !matches!(s, Term::Literal(_)) && matches!(p, Term::NamedNode(_)) {
+            if is_rdf(&s, &p) {
                 graph.insert(format!("{s} {p} {o} .\n"));
                 if graph.len() > max_size {
                     return Err(Error::Capacity);

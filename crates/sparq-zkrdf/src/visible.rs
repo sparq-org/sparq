@@ -19,16 +19,20 @@ use oxrdf::{
     Literal, Term, Variable,
 };
 use spargebra::algebra::{Expression as Expr, Function};
-use sparq_core::temporal::Timeline;
+use sparq_core::temporal::Temporal;
 use std::collections::BTreeMap;
 
 /// Conditions on a term, or on everything that contributes to a value.
 pub(crate) type Need = u8;
 /// An IRI or a well-typed literal of a datatype that the specification lists.
-pub(crate) const TYPED: Need = 1;
+pub(crate) const TYPED: Need = COMPARED | 128;
+/// The same, or a well-typed `xsd:dateTimeStamp`. The six comparison operators
+/// read it as a dateTime, and nothing else gives it a value.
+const COMPARED: Need = 1;
 /// No language tag. The specification does not order tagged strings.
 const UNTAGGED: Need = 2;
-/// Not a float or a double, whose conversion to a decimal is up to the engine.
+/// Not a float or a double. Its conversion to a decimal is up to the engine,
+/// and the engine converts a double to a float through a rounded text.
 const EXACT: Need = 4;
 /// Only ASCII. The case of other letters depends on the Unicode version.
 const ASCII: Need = 8;
@@ -37,6 +41,8 @@ const LINE: Need = 16;
 /// The spelling of the value counts. It is up to the engine for a computed
 /// number or time, except for an integer.
 pub(crate) const SPELLED: Need = 32;
+/// The term must be in the answer. It is neither from the query nor computed.
+pub(crate) const ANSWERED: Need = 64;
 
 /// Evaluated parts of all expressions on one row, times the longest term or
 /// 128 bytes.
@@ -56,21 +62,24 @@ pub(crate) fn meets(term: &Term, need: Need) -> bool {
         _ => return false,
     };
     literal.is_none_or(|l| {
-        !(has(TYPED) && !is_well_typed(l)
+        !(has(COMPARED) && !is_well_typed(l)
+            || need & TYPED == TYPED && l.datatype() == xsd::DATE_TIME_STAMP
             || has(UNTAGGED) && l.language().is_some()
             || has(EXACT) && matches!(l.datatype(), xsd::FLOAT | xsd::DOUBLE)
             || has(LINE) && l.value().contains('\r'))
     }) && !(has(ASCII) && !term.to_string().is_ascii())
 }
 
-// `xsd:dateTimeStamp` and the durations are not on the list of datatypes.
+// The durations and `xsd:time` are not on the list of datatypes.
 fn is_well_typed(literal: &Literal) -> bool {
     let value = literal.value();
     match literal.datatype() {
         xsd::STRING | rdf::LANG_STRING => true,
         xsd::BOOLEAN => matches!(value, "true" | "false" | "1" | "0"),
-        xsd::DATE_TIME => Timeline::parse_datetime(value).is_some(),
-        xsd::DATE => Timeline::parse_date(value).is_some(),
+        // This requires the timezone of a dateTimeStamp.
+        xsd::DATE_TIME | xsd::DATE_TIME_STAMP | xsd::DATE => {
+            Temporal::of_lit(value, literal.datatype().as_str()).is_some()
+        }
         datatype => sparq_core::numeric_literal_valid(value, datatype.as_str()),
     }
 }
@@ -114,13 +123,14 @@ impl<'a> Reads<'a> {
             Expr::Literal(l) => {
                 (self.profile.permits(l) && meets(&l.clone().into(), need)).then_some(1)
             }
-            Expr::And(a, b) | Expr::Or(a, b) | Expr::Equal(a, b) => self.all(&[a, b], TYPED),
+            Expr::And(a, b) | Expr::Or(a, b) => self.all(&[a, b], TYPED),
             Expr::Not(a) => self.all(&[a], TYPED),
             Expr::SameTerm(a, b) => self.all(&[a, b], SPELLED),
+            Expr::Equal(a, b) => self.all(&[a, b], COMPARED),
             Expr::Less(a, b)
             | Expr::LessOrEqual(a, b)
             | Expr::Greater(a, b)
-            | Expr::GreaterOrEqual(a, b) => self.all(&[a, b], TYPED | UNTAGGED),
+            | Expr::GreaterOrEqual(a, b) => self.all(&[a, b], COMPARED | UNTAGGED),
             // Without an item the operand could raise an error unnoticed.
             Expr::In(a, items) if !items.is_empty() => {
                 for item in items {
@@ -216,7 +226,8 @@ impl<'a> Reads<'a> {
             (Custom(cast), [a]) => match cast.as_ref() {
                 xsd::BOOLEAN | xsd::INTEGER => self.all(&[a], TYPED),
                 xsd::DECIMAL if need & SPELLED == 0 => self.all(&[a], TYPED | EXACT),
-                xsd::FLOAT | xsd::DOUBLE if need & (SPELLED | EXACT) == 0 => self.all(&[a], TYPED),
+                xsd::FLOAT if need & (SPELLED | EXACT) == 0 => self.all(&[a], TYPED | EXACT),
+                xsd::DOUBLE if need & (SPELLED | EXACT) == 0 => self.all(&[a], TYPED),
                 xsd::DATE | xsd::DATE_TIME if need & SPELLED == 0 => self.all(&[a], TYPED),
                 _ => None,
             },

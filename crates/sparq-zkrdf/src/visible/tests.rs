@@ -35,6 +35,7 @@ const CONDITIONS: &[&str] = &[
     "?x != 3",
     "?x > 2.5",
     "?x = 'text'",
+    "?x != '2024-01-01T00:00:00Z'^^xsd:dateTimeStamp",
     "?x IN (1, 2, ?y)",
     "?x NOT IN (1, 'a', :iri)",
     "!(?x = 1)",
@@ -80,7 +81,7 @@ fn only_the_compact_profile_accepts_expressions_over_visible_terms() {
         for query in [
             format!("SELECT ?x ?y {{ {body} FILTER({condition}) }}"),
             format!("SELECT DISTINCT * {{ {body} FILTER({condition}) }} LIMIT 2"),
-            format!("SELECT ?s {{ {body} FILTER({condition}) }} GROUP BY ?s ?x ?y"),
+            format!("SELECT ?x ?y {{ {body} FILTER({condition}) }} GROUP BY ?s ?x ?y"),
             format!("CONSTRUCT {{ ?s :r ?x , ?y }} {{ {body} FILTER({condition}) }}"),
             format!("SELECT * {{ {body} BIND({condition} AS ?z) }}"),
             format!("SELECT ?x ?y ({condition} AS ?z) {{ {body} }}"),
@@ -153,10 +154,14 @@ fn expressions_that_no_view_can_justify_are_refused() {
         "REPLACE(?x, 'a', '$0') = ?x",
         "REPLACE(?x, '', 'b') = ?x",
         "REPLACE(?x, 'a', 'b', 'i') = ?x",
+        // Only the comparison operators read a dateTimeStamp.
+        "YEAR('2024-01-01T00:00:00Z'^^xsd:dateTimeStamp) = 2024",
+        "?x IN ('2024-01-01T00:00:00Z'^^xsd:dateTimeStamp)",
+        "xsd:date('2024-01-01T00:00:00Z'^^xsd:dateTimeStamp) = ?x",
         // The constant has no value in the specification.
         "?x = '1.5'^^xsd:integer",
         "?x != 'P1D'^^xsd:duration",
-        "?x != '2024-01-01T00:00:00Z'^^xsd:dateTimeStamp",
+        "?x != '2024-01-01T00:00:00'^^xsd:dateTimeStamp",
         "?x < 'a'@en",
         "UCASE('é') = ?x",
         // One operand stays hidden or has no value here.
@@ -176,11 +181,6 @@ fn expressions_that_no_view_can_justify_are_refused() {
         }
     }
     for query in [
-        // The variable is not visible, or only a part of it is.
-        "SELECT ?s { ?s :p ?x FILTER(?x != 1) }",
-        "SELECT ?s ?z { ?s :p ?x BIND(STR(?x) AS ?z) }",
-        "SELECT ?s { ?s :p ?x BIND(STR(?x) AS ?z) FILTER(STRLEN(?z) > 1) }",
-        "SELECT ?s { { BIND(1 AS ?m) } UNION { ?s :p ?m } ?s :q ?o FILTER(?m != 2) }",
         // It has no value yet in the scope of the expression.
         "SELECT ?x { { FILTER(?x != 1) } ?s :p ?x }",
         "SELECT ?x { ?s :p ?x OPTIONAL { { ?s :q ?y FILTER(?x != 1) } } }",
@@ -196,6 +196,24 @@ fn expressions_that_no_view_can_justify_are_refused() {
         "SELECT ?x { BIND(1 + 1 AS ?x) }",
     ] {
         assert!(admit(Profile::CompactMatches, query).is_err(), "{query}");
+    }
+    // An expression reads a term that is absent from the answer.
+    for query in [
+        "SELECT ?s { ?s :p ?x FILTER(?x != 1) }",
+        "SELECT ?s { ?s :p ?x FILTER(?x != 1) } GROUP BY ?s ?x",
+        "SELECT ?s { ?s :p ?x FILTER(?x > 1.5) } GROUP BY ?s ?x",
+        "SELECT ?s { ?s :p ?x ; :n ?h FILTER(?h > 1 && isIRI(?x)) } GROUP BY ?s ?x",
+        "SELECT ?s { ?s :p ?x OPTIONAL { ?s :q ?y FILTER(?x != ?y) } }",
+        "SELECT ?s ?z { ?s :p ?x BIND(STR(?x) AS ?z) }",
+        "SELECT ?s ?z { ?s :p ?x BIND(STR(?x) AS ?z) } GROUP BY ?s ?x ?z",
+        "SELECT ?s { ?s :p ?x BIND(STR(?x) AS ?z) FILTER(STRLEN(?z) > 1) }",
+        "SELECT ?s { ?s :p ?x BIND(STR(?x) AS ?z) ?t :q ?z }",
+        "SELECT ?s { { BIND(1 AS ?m) } UNION { ?s :p ?m } ?s :q ?o FILTER(?m != 2) }",
+        "CONSTRUCT { ?s :r 1 } { ?s :p ?x FILTER(?x != 1) }",
+        "CONSTRUCT { ?s :r ?z } { ?s :p ?x BIND(STR(?x) AS ?z) }",
+    ] {
+        let refusal = Err(Error::UnsupportedQuery);
+        assert_eq!(admit(Profile::CompactMatches, query), refusal, "{query}");
     }
     // The boolean values of another version do not apply.
     let query = "SELECT ?x { ?s :p ?x FILTER(!?x) }";
@@ -252,6 +270,20 @@ fn exchange(holder: Prove, request: &QueryRequest, wallet: &[Credential]) -> Res
     let p = Presentation::decode(request, &bytes).unwrap();
     assert_eq!(verify(request, &p), Ok(ResultKind::AuthenticatedMatches));
     assert_solutions(request, wallet, &p.result);
+    // Apart from the credential root, a SELECT shows no term that is absent
+    // from its answer and from the query.
+    if let Answer::Select { rows, .. } = &p.result {
+        let facts = p.view.iter().flat_map(|v| v.statements.iter().flatten());
+        for term in facts.filter(|f| !crate::rdf::required(f)).flatten() {
+            let value = match term {
+                Term::NamedNode(iri) => iri.as_str().trim_start_matches("urn:"),
+                Term::Literal(literal) => literal.value(),
+                _ => continue,
+            };
+            let known = rows.iter().flatten().any(|cell| cell == term);
+            assert!(known || request.query.contains(value), "{term}");
+        }
+    }
     Ok(p)
 }
 
@@ -343,8 +375,26 @@ fn every_group_of_functions_has_the_value_of_the_specification() {
         (
             "'2024-02-29T12:00:00Z'^^xsd:dateTimeStamp",
             "'2024-02-29T12:00:00Z'^^xsd:dateTime",
+            "?x = ?y && ?x <= ?y && !(?x < ?y) && !(?x != ?y)",
+            "true",
+        ),
+        (
+            "'2024-02-29T12:00:00+01:00'^^xsd:dateTimeStamp",
+            "'2024-02-29T11:30:00Z'^^xsd:dateTimeStamp",
+            "?x < ?y && ?y > ?x && ?x != ?y",
+            "true",
+        ),
+        (
+            "'2024-02-29T12:00:00'^^xsd:dateTimeStamp",
+            "'2024-02-29T12:00:00Z'^^xsd:dateTime",
+            "?x != ?y",
+            "error",
+        ),
+        (
+            "'2024-02-29T12:00:00Z'^^xsd:dateTimeStamp",
+            "'2024-02-29T12:00:00'^^xsd:dateTime",
             "?x = ?y",
-            "domain",
+            "error",
         ),
         (
             "'2024-02-29'^^xsd:date",
@@ -363,6 +413,18 @@ fn every_group_of_functions_has_the_value_of_the_specification() {
             "30.5",
             "HOURS(?x) = 21 && MINUTES(?x) = 7 && SECONDS(?x) = ?y",
             "true",
+        ),
+        (
+            "'2024-02-29T21:07:30.5+01:00'^^xsd:dateTimeStamp",
+            "30.5",
+            "SECONDS(?x) = ?y",
+            "domain",
+        ),
+        (
+            "'2024-02-29T21:07:30+01:00'^^xsd:dateTimeStamp",
+            "'2024-02-29+01:00'^^xsd:date",
+            "xsd:date(?x) = ?y",
+            "domain",
         ),
         (
             "'2024-02-29T21:07:30Z'^^xsd:dateTime",
@@ -393,6 +455,38 @@ fn every_group_of_functions_has_the_value_of_the_specification() {
         ("1.5e0", "1", "xsd:decimal(?x) > ?y", "domain"),
         ("'0.1'^^xsd:float", "0.1", "?x != ?y", "false"),
         ("'0.1'^^xsd:float", "'0.1'^^xsd:double", "?x != ?y", "true"),
+        // A cast to a float rounds to the nearest one, and a tie to even.
+        (
+            "16777217",
+            "'16777216'^^xsd:float",
+            "xsd:float(?x) = ?y",
+            "true",
+        ),
+        (
+            "16777219",
+            "'16777220'^^xsd:float",
+            "xsd:float(?x) = ?y",
+            "true",
+        ),
+        (
+            "'16777217.1'",
+            "'16777218'^^xsd:float",
+            "xsd:float(?x) = ?y",
+            "true",
+        ),
+        (
+            "-1.000000059604644775390625",
+            "'-1'^^xsd:float",
+            "xsd:float(?x) = ?y",
+            "true",
+        ),
+        // The engine rounds this tie away from the even float.
+        (
+            "'-1.000000059604644775390625'^^xsd:double",
+            "'-1'^^xsd:float",
+            "xsd:float(?x) != ?y",
+            "domain",
+        ),
         // Boolean values.
         ("'a'", "0", "?x && !?y", "true"),
         (en, "1", "!?x", "error"),
@@ -607,7 +701,7 @@ fn shown_and_hidden_operands_mix_in_every_scope() {
             0,
             &["99.9"],
         ),
-        // A key outside the projection keeps its range proof if it can.
+        // A key outside the projection stays hidden.
         (
             "SELECT ?f { ?s :works ?f ; :age ?a FILTER(?a > 60) } GROUP BY ?f ?a",
             "<urn:blub>",
@@ -615,8 +709,8 @@ fn shown_and_hidden_operands_mix_in_every_scope() {
             &["\"63\"", "urn:cat"],
         ),
         (
-            "SELECT ?f { ?s :works ?f ; :age ?a FILTER(?a != 41 && ?a != 17) } GROUP BY ?f ?a",
-            "<urn:blub>",
+            "SELECT ?f ?a { ?s :works ?f ; :age ?a FILTER(?a != 41 && ?a != 17) } GROUP BY ?f ?a",
+            "<urn:blub> \"63\"",
             0,
             &["urn:cat"],
         ),
@@ -644,7 +738,7 @@ fn shown_and_hidden_operands_mix_in_every_scope() {
 
 #[test]
 fn a_construct_uses_expressions_over_its_visible_variables() {
-    let query = "CONSTRUCT { ?s :label ?l . ?f :pays ?p } {
+    let query = "CONSTRUCT { ?s :label ?l ; :name ?n . ?f :pays ?p } {
         ?s :name ?n ; :pay ?p ; :works ?f . FILTER(?p < 50.0)
         BIND(CONCAT(UCASE(?n), '@', STRAFTER(STR(?f), ':')) AS ?l) }";
     let (request, wallet) = setup(query, &[PEOPLE, FIRMS]);
@@ -653,13 +747,29 @@ fn a_construct_uses_expressions_over_its_visible_variables() {
         let Answer::Construct { nquads } = &p.result else {
             unreachable!()
         };
-        assert_eq!(nquads.lines().count(), 4);
+        assert_eq!(nquads.lines().count(), 6);
         assert!(nquads.contains("<urn:bob> <urn:label> \"BOB@acme\" ."));
         let mut other = p.clone();
         other.result = Answer::Construct {
             nquads: nquads.replace("BOB@", "BoB@"),
         };
         assert_eq!(verify(&request, &other), Err(Error::InvalidProof));
+    }
+}
+
+#[test]
+fn a_construct_expression_reads_only_terms_of_the_graph() {
+    // The template cannot show a literal as a subject.
+    let query = "CONSTRUCT { ?x :of ?s } { ?s :p ?x FILTER(?x != :c) }";
+    let (request, wallet) = setup(query, &[":a :p 1 . :b :p :d ."]);
+    assert_eq!(
+        prove(&request, &wallet).unwrap_err(),
+        Error::UnsupportedComparison
+    );
+    for holder in &HOLDERS[1..] {
+        let p = exchange(*holder, &request, &wallet).unwrap();
+        let nquads = "<urn:d> <urn:of> <urn:b> .\n".into();
+        assert_eq!(p.result, Answer::Construct { nquads });
     }
 }
 
@@ -686,6 +796,32 @@ fn a_failed_bind_refuses_its_row_even_if_a_join_supplies_a_value() {
         let p = exchange(*holder, &request, &wallet).unwrap();
         assert_eq!(cells(&p).len(), 1);
         assert_eq!(cells(&p)[0][0], "\"17\"");
+    }
+}
+
+#[test]
+fn a_bind_without_a_value_in_the_engine_is_refused() {
+    // The specification has a value for both, false and true. The engine has
+    // none, so the row is refused and not shown with an unbound variable.
+    let time = |zone| format!("'2024-02-29T12:00:00{zone}'^^xsd:dateTime");
+    for (x, y) in [("1".into(), "'a'".into()), (time("Z"), time(""))] {
+        let body = format!(":s :p {x} ; :q {y} . :t :p :a ; :q :a .");
+        for expression in ["?x = ?y".into(), format!("{x} = {y}"), format!("?x = {y}")] {
+            let query = format!("SELECT * {{ ?s :p ?x ; :q ?y BIND({expression} AS ?z) }}");
+            let (request, wallet) = setup(&query, &[&body]);
+            let refusal = Error::ResultNotProvable;
+            assert_eq!(prove(&request, &wallet).unwrap_err(), refusal, "{query}");
+            for holder in &HOLDERS[1..] {
+                match exchange(*holder, &request, &wallet) {
+                    // Only the row of `:t` can have a value.
+                    Ok(p) => {
+                        assert_eq!(cells(&p).len(), 1, "{query}");
+                        assert!(cells(&p)[0].contains(&"<urn:a>".into()), "{query}");
+                    }
+                    Err(error) => assert_eq!(error, refusal, "{query}"),
+                }
+            }
+        }
     }
 }
 
@@ -818,31 +954,24 @@ fn a_false_condition_or_a_placeholder_cannot_be_claimed() {
             vec![&ann, &pay],
             false,
         ),
-        // The key is not in the answer, but a condition reads it. The
-        // engine finds a placeholder unequal to every shown term.
+        // The engine finds a placeholder unequal to every shown term.
         (
-            "?n { ?s :name ?n ; :pay ?p FILTER(!sameTerm(?p, ?n)) } GROUP BY ?n ?p",
+            "?n ?p { ?s :name ?n ; :pay ?p FILTER(!sameTerm(?p, ?n)) }",
             "",
-            vec![&ann],
+            vec![&ann, &pay],
             true,
         ),
         (
-            "?n { ?s :name ?n ; :pay ?p FILTER(!sameTerm(?p, ?n)) } GROUP BY ?n ?p",
+            "?n ?p { ?s :name ?n ; :pay ?p FILTER(!sameTerm(?p, ?n)) }",
             "<urn:pay>",
-            vec![&ann],
+            vec![&ann, &pay],
             false,
         ),
         (
-            "?n { ?s :name ?n ; :pay ?p FILTER(isLiteral(?p) || true) } GROUP BY ?n ?p",
+            "?n ?p { ?s :name ?n ; :pay ?h FILTER(isLiteral(?n)) BIND(30.5 AS ?p) }",
             "<urn:pay>",
-            vec![&ann],
-            false,
-        ),
-        (
-            "?n { ?s :name ?n ; :pay ?p BIND(IF(?p = ?p, 1, 2) AS ?i) } GROUP BY ?n ?p ?i",
-            "<urn:pay>",
-            vec![&ann],
-            false,
+            vec![&ann, &pay],
+            true,
         ),
     ] {
         let (request, wallet) = setup(
@@ -964,9 +1093,9 @@ fn random_exchanges_return_only_solutions_of_the_full_graph() {
         "SELECT ?x ?y ?z { ?s :p ?x ; :q ?y BIND(@ AS ?z) FILTER(!(#) || ?z = ?x) }",
         "SELECT ?x ?y { ?s :p ?x BIND(@ AS ?y) ?t :q ?y }",
         "SELECT ?x ?y { VALUES ?y { 1 'a' 2.5 } ?s :p ?x FILTER(#) }",
-        "SELECT ?x { ?s :p ?x ; :q ?y FILTER(#) } GROUP BY ?x ?y",
+        "SELECT ?x ?y { ?s :p ?x ; :q ?y FILTER(#) } GROUP BY ?s ?x ?y",
         "CONSTRUCT { ?s :r ?x . ?s :t ?y } { ?s :p ?x ; :q ?y FILTER(#) }",
-        "CONSTRUCT { ?x0 :r ?z } { ?x0 :p ?x ; :h ?h BIND(@ AS ?z) FILTER(?h >= 1) }",
+        "CONSTRUCT { ?x0 :r ?z ; :u ?x } { ?x0 :p ?x ; :h ?h BIND(@ AS ?z) FILTER(?h >= 1) }",
     ];
     let (mut admitted, mut proved, mut refused) = (0, 0, 0);
     for case in 0..1000_u32 {
