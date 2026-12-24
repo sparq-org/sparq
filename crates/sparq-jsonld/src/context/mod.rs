@@ -332,7 +332,7 @@ pub(crate) const KEYWORDS: &[&str] = &[
 
 /// True iff `s` is one of the recognised JSON-LD 1.1 [`KEYWORDS`].
 pub(crate) fn is_keyword(s: &str) -> bool {
-    KEYWORDS.contains(&s)
+    s.starts_with('@') && KEYWORDS.contains(&s)
 }
 
 /// True iff `s` has the *form* of a keyword — `@` followed by one or more ASCII letters

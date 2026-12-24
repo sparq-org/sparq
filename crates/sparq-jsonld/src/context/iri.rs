@@ -6,12 +6,9 @@
 //! compaction-side companions (IRI Compaction, Term Selection, inverse-context
 //! construction) are deferred to a follow-on bead — see the module docs.
 
-use std::collections::BTreeMap;
-
-use super::process::{create_term_definition, Env};
+use super::process::{create_term_definition, Env, LocalContext};
 use super::{has_keyword_form, is_keyword, ActiveContext};
 use crate::error::JsonLdError;
-use crate::json::Json;
 
 /// True iff `s` is a blank node identifier (`_:` prefix).
 pub(crate) fn is_blank_node(s: &str) -> bool {
@@ -463,8 +460,7 @@ pub(crate) fn expand_iri_in_context(
     value: &str,
     document_relative: bool,
     vocab: bool,
-    local: &Json,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
     env: &mut Env,
 ) -> Result<Option<String>, JsonLdError> {
     // Keyword / keyword-shaped tokens short-circuit before any term is created (§5.2 1–2).
@@ -475,14 +471,14 @@ pub(crate) fn expand_iri_in_context(
         return Ok(None);
     }
     // step 3: if the local context defines `value` and it is not yet built, build it.
-    ensure_defined(active, value, local, defined, env)?;
+    ensure_defined(active, value, local, env)?;
     // step 6.3: for a compact IRI, ensure its prefix term is built too.
     if let Some(colon) = value.find(':') {
         if colon > 0 {
             let prefix = &value[..colon];
             let suffix = &value[colon + 1..];
             if prefix != "_" && !suffix.starts_with("//") {
-                ensure_defined(active, prefix, local, defined, env)?;
+                ensure_defined(active, prefix, local, env)?;
             }
         }
     }
@@ -494,12 +490,11 @@ pub(crate) fn expand_iri_in_context(
 fn ensure_defined(
     active: &mut ActiveContext,
     term: &str,
-    local: &Json,
-    defined: &mut BTreeMap<String, bool>,
+    local: &mut LocalContext,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
-    if local.get(term).is_some() && defined.get(term) != Some(&true) {
-        create_term_definition(active, local, term, defined, false, false, env)?;
+    if let Some(index) = local.find(term).filter(|&index| !local.is_defined(index)) {
+        create_term_definition(active, local, index, false, false, env)?;
     }
     Ok(())
 }
