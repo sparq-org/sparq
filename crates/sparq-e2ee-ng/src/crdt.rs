@@ -65,7 +65,10 @@ const DATASET_PREFIX: &str = "urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:";
 /// It names the repository and the branch, so it must not be sent to a relay in
 /// clear. IRIs minted for blank nodes contain it.
 pub fn dataset_id(repo: &RepoId, branch: &BranchId) -> DatasetId {
-    let (repo, branch) = (b64url_encode(repo.as_bytes()), b64url_encode(branch.as_bytes()));
+    let (repo, branch) = (
+        b64url_encode(repo.as_bytes()),
+        b64url_encode(branch.as_bytes()),
+    );
     DatasetId::new(&format!("{DATASET_PREFIX}{repo}:{branch}")).expect("a valid absolute IRI")
 }
 
@@ -88,8 +91,11 @@ pub const DELTA_LIMITS: Limits = Limits {
     max_dots_per_quad: usize::MAX,
 };
 
-const SNAPSHOT_LIMITS: Limits =
-    Limits { max_clock_entries: usize::MAX, max_cloud_dots: usize::MAX, ..DELTA_LIMITS };
+const SNAPSHOT_LIMITS: Limits = Limits {
+    max_clock_entries: usize::MAX,
+    max_cloud_dots: usize::MAX,
+    ..DELTA_LIMITS
+};
 
 /// The state of one branch: the join of the deltas of all commits that count.
 #[derive(Debug, Clone)]
@@ -148,8 +154,7 @@ impl Apply for CrdtDataset {
             return Ok(());
         };
         let admission = Admission::new(self.dataset.clone(), base.label().epoch.0);
-        let snapshot =
-            sparq_crdt::Snapshot::decode(base.state(), &admission, &SNAPSHOT_LIMITS)?;
+        let snapshot = sparq_crdt::Snapshot::decode(base.state(), &admission, &SNAPSHOT_LIMITS)?;
         self.state = DatasetState::from(&snapshot);
         self.frontier = snapshot.frontier().clone();
         Ok(())

@@ -7,9 +7,7 @@ use super::{DELTA_KIND, EPOCH_TRANSITION_KIND, MAX_PARENTS};
 use crate::capability::PublicGrant;
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
-use crate::ids::{
-    AuthorKeyId, CommitId, ContentId, Epoch, ReadSecretDigest, Secret32, TopicId,
-};
+use crate::ids::{AuthorKeyId, CommitId, ContentId, Epoch, ReadSecretDigest, Secret32, TopicId};
 use crate::keyschedule::read_secret_digest;
 use crate::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -226,12 +224,20 @@ impl Repo {
     ) -> Result<Self> {
         let label = &snapshot.label;
         if (label.repo, label.branch, label.epoch) != (trust.repo, trust.branch, authority.epoch) {
-            return Err(Error::Schema("snapshot is for another repo, branch or epoch"));
+            return Err(Error::Schema(
+                "snapshot is for another repo, branch or epoch",
+            ));
         }
         if snapshot.covered.is_empty() {
-            return Err(Error::Schema("a transition's snapshot needs its transition"));
+            return Err(Error::Schema(
+                "a transition's snapshot needs its transition",
+            ));
         }
-        let ids = snapshot.covered.iter().map(|(id, c)| (*id, c.content)).collect();
+        let ids = snapshot
+            .covered
+            .iter()
+            .map(|(id, c)| (*id, c.content))
+            .collect();
         let base = Base {
             root: None,
             covered: index_covered(&snapshot.covered),
@@ -252,9 +258,15 @@ impl Repo {
         snapshot: Snapshot,
         limits: RepoLimits,
     ) -> Result<Self> {
-        let body = transition.body.as_ref().map_err(|_| Error::Schema("commit is invalid"))?;
+        let body = transition
+            .body
+            .as_ref()
+            .map_err(|_| Error::Schema("commit is invalid"))?;
         check_trust(&trust, body).map_err(|_| Error::BadSignature)?;
-        let record = body.transition.as_ref().ok_or(Error::Schema("commit is no transition"))?;
+        let record = body
+            .transition
+            .as_ref()
+            .ok_or(Error::Schema("commit is no transition"))?;
         let label = &snapshot.label;
         if (label.repo, label.branch, label.epoch) != (trust.repo, trust.branch, record.new_epoch)
             || !snapshot.covered.is_empty()
@@ -289,7 +301,9 @@ impl Repo {
     ) -> Result<Self> {
         let mut repo = Self::restore(trust, authority, snapshot, limits)?;
         if repo.admit(commit).status != Status::Accepted {
-            return Err(Error::Schema("snapshot commit does not follow its snapshot"));
+            return Err(Error::Schema(
+                "snapshot commit does not follow its snapshot",
+            ));
         }
         Ok(repo)
     }
@@ -301,7 +315,11 @@ impl Repo {
         base: Base,
         limits: RepoLimits,
     ) -> Self {
-        let info = EpochInfo { authority, closed, successors: BTreeSet::new() };
+        let info = EpochInfo {
+            authority,
+            closed,
+            successors: BTreeSet::new(),
+        };
         Repo {
             trust,
             limits,
@@ -356,7 +374,10 @@ impl Repo {
 
     /// Commits to fetch: parents of quarantined commits that are not here.
     pub fn missing(&self) -> impl Iterator<Item = CommitId> + '_ {
-        self.waiters.keys().filter(|id| !self.quarantine.contains_key(id)).copied()
+        self.waiters
+            .keys()
+            .filter(|id| !self.quarantine.contains_key(id))
+            .copied()
     }
 
     /// Number of quarantined commits.
@@ -420,9 +441,12 @@ impl Repo {
     pub fn confirm_read_secret(&self, grant: &PublicGrant, k_read: &Secret32) -> Result<()> {
         self.check_writable()?;
         let authority = self.authority();
-        self.trust.check_grant(grant, authority.epoch, authority.topic)?;
+        self.trust
+            .check_grant(grant, authority.epoch, authority.topic)?;
         if self.digest_of(k_read, authority.epoch) != authority.read_secret_digest {
-            return Err(Error::Integrity("read secret is not the one the admin signed"));
+            return Err(Error::Integrity(
+                "read secret is not the one the admin signed",
+            ));
         }
         Ok(())
     }
@@ -456,7 +480,11 @@ impl Repo {
 
     fn draft_on_heads(&self, payloads: Vec<Vec<u8>>) -> CommitDraft {
         let parents: Vec<&ContentId> = self.heads.iter().take(MAX_PARENTS).collect();
-        let clock = parents.iter().filter_map(|c| self.fact(c)).map(|(_, clock)| clock).max();
+        let clock = parents
+            .iter()
+            .filter_map(|c| self.fact(c))
+            .map(|(_, clock)| clock)
+            .max();
         CommitDraft {
             scope: self.scope(self.authority().epoch),
             clock: clock.unwrap_or(0).saturating_add(1),
@@ -493,10 +521,10 @@ impl Repo {
             return Err(Error::LimitExceeded("merge heads before starting an epoch"));
         }
         let old = self.authority();
-        if new_topic == old.topic
-            || self.digest_of(k_read, old.epoch) == old.read_secret_digest
-        {
-            return Err(Error::Separation("a new epoch needs a fresh topic and read secret"));
+        if new_topic == old.topic || self.digest_of(k_read, old.epoch) == old.read_secret_digest {
+            return Err(Error::Separation(
+                "a new epoch needs a fresh topic and read secret",
+            ));
         }
         let mut record = EpochTransition {
             repo: self.trust.repo,
@@ -519,7 +547,11 @@ impl Repo {
     }
 
     fn scope(&self, epoch: Epoch) -> CommitScope {
-        CommitScope { repo: self.trust.repo, branch: self.trust.branch, epoch }
+        CommitScope {
+            repo: self.trust.repo,
+            branch: self.trust.branch,
+            epoch,
+        }
     }
 
     // ----- admission -------------------------------------------------------
@@ -546,12 +578,21 @@ impl Repo {
             Ok(body) => {
                 // Anyone who can read a known transition can seal it again. That
                 // is no news.
-                let news = body.transition.as_ref().filter(|_| self.fact(&body.content).is_none());
+                let news = body
+                    .transition
+                    .as_ref()
+                    .filter(|_| self.fact(&body.content).is_none());
                 if let Some(t) = news {
                     self.verdicts.forget_superseded();
                     self.unsettled.insert(body.content, t.new_epoch);
                 }
-                Step::Place(id, Entry { body: Box::new(body), aliases: HashMap::new() })
+                Step::Place(
+                    id,
+                    Entry {
+                        body: Box::new(body),
+                        aliases: HashMap::new(),
+                    },
+                )
             }
             Err(why) => Step::Settle(id, Settled::Rejected(why)),
         };
@@ -561,7 +602,11 @@ impl Repo {
         // ended.
         let counts = |id: &CommitId| self.ids.get(id).is_some_and(|c| self.counts(c));
         if matches!(report.status, Status::Accepted | Status::Superseded) {
-            report.status = if counts(&id) { Status::Accepted } else { Status::Superseded };
+            report.status = if counts(&id) {
+                Status::Accepted
+            } else {
+                Status::Superseded
+            };
         }
         report.accepted = distinct(report.accepted, counts);
         report.superseded = distinct(report.superseded, |id| !counts(id));
@@ -570,7 +615,9 @@ impl Repo {
 
     /// Whether an unpruned commit counts.
     fn counts(&self, content: &ContentId) -> bool {
-        self.nodes.get(content).is_some_and(|node| self.order.contains(&(node.clock, *content)))
+        self.nodes
+            .get(content)
+            .is_some_and(|node| self.order.contains(&(node.clock, *content)))
     }
 
     /// Settle `first` and everything that settles because of it. A worklist, so
@@ -604,7 +651,9 @@ impl Repo {
             for child in self.waiters.remove(&id).unwrap_or_default() {
                 match &settled {
                     Settled::Known { content, .. } => {
-                        let Some(waiting) = self.quarantine.get_mut(&child) else { continue };
+                        let Some(waiting) = self.quarantine.get_mut(&child) else {
+                            continue;
+                        };
                         waiting.missing.remove(&id);
                         if !self.ids.contains_key(&id) {
                             waiting.entry.aliases.insert(id, *content);
@@ -614,7 +663,9 @@ impl Repo {
                         }
                     }
                     Settled::Rejected(_) | Settled::Superseded => {
-                        let Some(entry) = self.release(&child) else { continue };
+                        let Some(entry) = self.release(&child) else {
+                            continue;
+                        };
                         self.unsettled.remove(&entry.body.content);
                         let verdict = match settled {
                             Settled::Rejected(_) => {
@@ -650,8 +701,14 @@ impl Repo {
     fn place(&mut self, id: CommitId, entry: Entry, report: &mut Report) -> Placed {
         let Entry { body, aliases } = &entry;
         let (commit, content) = (&body.commit, body.content);
-        if self.fact(&content).is_some() {
-            return Placed::Settled(Settled::Known { content, status: Status::Duplicate });
+        if let Some((root, _)) = self.fact(&content) {
+            if body.read_secret != self.epochs[&root].authority.read_secret_digest {
+                return Placed::Settled(Settled::Rejected(Rejection::WrongReadSecret));
+            }
+            return Placed::Settled(Settled::Known {
+                content,
+                status: Status::Duplicate,
+            });
         }
         let from = body.parent_epoch();
         let base = &self.epochs[&self.base.root];
@@ -724,9 +781,14 @@ impl Repo {
         }
         if let Some(t) = &body.transition {
             if t.old_topic != authority.topic {
-                return reject(Rejection::BadTransition("old topic is not the epoch's topic"));
+                return reject(Rejection::BadTransition(
+                    "old topic is not the epoch's topic",
+                ));
             }
             return Ok(root);
+        }
+        if body.read_secret != authority.read_secret_digest {
+            return reject(Rejection::WrongReadSecret);
         }
         if !authority.publishers.contains(commit.author.as_bytes()) {
             return reject(Rejection::NotAPublisher);
@@ -749,7 +811,13 @@ impl Repo {
         report: &mut Report,
     ) -> Settled {
         let Entry { body, aliases } = entry;
-        let Body { commit, content, payloads, transition } = *body;
+        let Body {
+            commit,
+            content,
+            payloads,
+            transition,
+            ..
+        } = *body;
         let clock = commit.clock;
         if let Some(t) = &transition {
             let rival = self.epochs[&root].successors.first().copied();
@@ -784,7 +852,11 @@ impl Repo {
             author: commit.author,
             parents,
             // A transition's record is spent, and replay has no use for it.
-            payloads: if is_transition { Ok(Vec::new()) } else { payloads },
+            payloads: if is_transition {
+                Ok(Vec::new())
+            } else {
+                payloads
+            },
         };
         if !is_transition && root == self.tip {
             self.order.insert((clock, content));
@@ -830,9 +902,13 @@ impl Repo {
         }
         let order = counts.iter().map(|c| (self.nodes[c].clock, *c)).collect();
         let before = std::mem::replace(&mut self.order, order);
-        let lost: Vec<CommitId> =
-            before.difference(&self.order).map(|(_, c)| self.id_of(c)).collect();
-        report.accepted.extend(self.order.difference(&before).map(|(_, c)| self.id_of(c)));
+        let lost: Vec<CommitId> = before
+            .difference(&self.order)
+            .map(|(_, c)| self.id_of(c))
+            .collect();
+        report
+            .accepted
+            .extend(self.order.difference(&before).map(|(_, c)| self.id_of(c)));
         report.superseded.extend(lost);
     }
 
@@ -861,7 +937,10 @@ impl Repo {
         if let Some(node) = self.nodes.get(content) {
             return Some((node.root, node.clock));
         }
-        self.base.covered.get(content).map(|(clock, _)| (self.base.root, *clock))
+        self.base
+            .covered
+            .get(content)
+            .map(|(clock, _)| (self.base.root, *clock))
     }
 
     fn id_of(&self, content: &ContentId) -> CommitId {
@@ -890,13 +969,23 @@ impl Repo {
         self.next_age += 1;
         self.by_age.insert(age, id);
         self.quarantined_bytes += cost;
-        self.quarantine.insert(id, Waiting { entry, missing, age, cost });
+        self.quarantine.insert(
+            id,
+            Waiting {
+                entry,
+                missing,
+                age,
+                cost,
+            },
+        );
         // Oldest first: when a client walks back from a head, the newest entries
         // are the ones closest to the known history, so it still makes progress.
         while self.quarantine.len() > self.limits.max_quarantined
             || self.quarantined_bytes > self.limits.max_quarantined_bytes
         {
-            let Some(oldest) = self.by_age.first_key_value().map(|(_, id)| *id) else { break };
+            let Some(oldest) = self.by_age.first_key_value().map(|(_, id)| *id) else {
+                break;
+            };
             self.release(&oldest);
             evicted.push(oldest);
         }
@@ -904,7 +993,12 @@ impl Repo {
 
     /// Take a commit out of quarantine.
     fn release(&mut self, id: &CommitId) -> Option<Entry> {
-        let Waiting { entry, missing, age, cost } = self.quarantine.remove(id)?;
+        let Waiting {
+            entry,
+            missing,
+            age,
+            cost,
+        } = self.quarantine.remove(id)?;
         self.by_age.remove(&age);
         self.quarantined_bytes -= cost;
         for p in missing {
@@ -923,7 +1017,11 @@ impl Repo {
     /// The snapshot of `state` at `label`, whose frontier must count here.
     pub(super) fn snapshot_at(&self, label: &FrontierLabel, state: Vec<u8>) -> Result<Snapshot> {
         let covered = self.cover(label)?.covered;
-        Ok(Snapshot { label: label.clone(), covered, state })
+        Ok(Snapshot {
+            label: label.clone(),
+            covered,
+            state,
+        })
     }
 
     fn cover(&self, label: &FrontierLabel) -> Result<Cover> {
@@ -932,7 +1030,9 @@ impl Repo {
         }
         let mut roots = BTreeSet::new();
         for c in &label.frontier {
-            let (root, _) = self.fact(c).ok_or(Error::Schema("unknown frontier commit"))?;
+            let (root, _) = self
+                .fact(c)
+                .ok_or(Error::Schema("unknown frontier commit"))?;
             if self.nodes.contains_key(c) && !self.counts(c) {
                 return Err(Error::Schema("frontier commit does not count"));
             }
@@ -952,9 +1052,19 @@ impl Repo {
         let covered = self.ids.iter().filter_map(|(id, content)| {
             let (r, clock) = self.fact(content)?;
             let covers = inside.contains(content) || !self.nodes.contains_key(content);
-            (r == root && covers).then_some((*id, Covered { content: *content, clock }))
+            (r == root && covers).then_some((
+                *id,
+                Covered {
+                    content: *content,
+                    clock,
+                },
+            ))
         });
-        Ok(Cover { root, covered: covered.collect(), inside })
+        Ok(Cover {
+            root,
+            covered: covered.collect(),
+            inside,
+        })
     }
 
     /// Drop every commit the snapshot covers. It must cover the current base
@@ -965,12 +1075,18 @@ impl Repo {
     /// adopted any more ([`Self::rebuild_required`]). So prune at commits known
     /// to have reached the admin.
     pub fn prune(&mut self, snapshot: &Snapshot) -> Result<Report> {
-        let Cover { root, covered, inside } = self.cover(&snapshot.label)?;
+        let Cover {
+            root,
+            covered,
+            inside,
+        } = self.cover(&snapshot.label)?;
         let contents = |covered: &BTreeMap<CommitId, Covered>| -> BTreeSet<(ContentId, u64)> {
             covered.values().map(|c| (c.content, c.clock)).collect()
         };
         if contents(&covered) != contents(&snapshot.covered) {
-            return Err(Error::Integrity("snapshot covers other commits than this history"));
+            return Err(Error::Integrity(
+                "snapshot covers other commits than this history",
+            ));
         }
         // The epochs that can still be reached from the new base.
         let mut keep = BTreeSet::new();
@@ -980,7 +1096,8 @@ impl Repo {
             keep.insert(r);
         }
         self.epochs.retain(|r, _| keep.contains(r));
-        self.nodes.retain(|c, node| !inside.contains(c) && keep.contains(&node.root));
+        self.nodes
+            .retain(|c, node| !inside.contains(c) && keep.contains(&node.root));
         self.order.retain(|(_, c)| !inside.contains(c));
         self.base = Base {
             root,
@@ -989,13 +1106,15 @@ impl Repo {
             snapshot: Some(snapshot.clone()),
         };
         let (nodes, base) = (&self.nodes, &self.base);
-        self.ids.retain(|_, c| nodes.contains_key(c) || base.covered.contains_key(c));
+        self.ids
+            .retain(|_, c| nodes.contains_key(c) || base.covered.contains_key(c));
 
         // Quarantined commits of the closed epochs can no longer count.
         let mut report = Report::new(Status::Accepted);
-        let stale = self.quarantine.iter().filter(|(_, w)| {
-            w.entry.body.parent_epoch() < snapshot.label.epoch
-        });
+        let stale = self
+            .quarantine
+            .iter()
+            .filter(|(_, w)| w.entry.body.parent_epoch() < snapshot.label.epoch);
         for id in stale.map(|(id, _)| *id).collect::<Vec<_>>() {
             if let Some(entry) = self.release(&id) {
                 self.run(Step::Place(id, entry), id, &mut report);
@@ -1028,7 +1147,12 @@ impl Repo {
                 clock: *clock,
                 payloads,
             });
-            Replay { content: *content, id, epoch, commit }
+            Replay {
+                content: *content,
+                id,
+                epoch,
+                commit,
+            }
         })
     }
 }
@@ -1076,7 +1200,10 @@ fn distinct(ids: Vec<CommitId>, keep: impl Fn(&CommitId) -> bool) -> Vec<CommitI
 }
 
 fn index_covered(covered: &BTreeMap<CommitId, Covered>) -> HashMap<ContentId, (u64, CommitId)> {
-    covered.iter().map(|(id, c)| (c.content, (c.clock, *id))).collect()
+    covered
+        .iter()
+        .map(|(id, c)| (c.content, (c.clock, *id)))
+        .collect()
 }
 
 /// The checks that need the trust anchor but no history.

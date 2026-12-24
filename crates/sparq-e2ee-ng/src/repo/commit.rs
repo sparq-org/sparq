@@ -7,7 +7,8 @@ use crate::envelope::{open_block, BlockContext, BlockEnvelope, Commit, ObjectKin
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
 use crate::ids::{
-    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32,
+    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, ReadSecretDigest,
+    RepoId, Secret32,
 };
 use crate::keyschedule::read_secret_digest;
 use crate::object::{seal_object, ObjectLimits, SealedObject};
@@ -21,8 +22,7 @@ pub const DELTA_KIND: &str = "sparq-crdt-delta/1";
 
 /// `crdt_kind` of a commit whose one operation object is an encoded
 /// [`EpochTransition`].
-pub const EPOCH_TRANSITION_KIND: &str =
-    "urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0";
+pub const EPOCH_TRANSITION_KIND: &str = "urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0";
 
 /// The most parents one commit may name.
 ///
@@ -65,8 +65,10 @@ const RECORD_OBJECT: ObjectLimits = ObjectLimits {
     max_level: 64,
     cbor: RECORD_LIMITS,
 };
-const OPERATION_OBJECT: ObjectLimits =
-    ObjectLimits { max_plaintext_len: MAX_OPERATION_LEN, ..RECORD_OBJECT };
+const OPERATION_OBJECT: ObjectLimits = ObjectLimits {
+    max_plaintext_len: MAX_OPERATION_LEN,
+    ..RECORD_OBJECT
+};
 const _: () = assert!(
     MAX_OPERATIONS == RECORD_LIMITS.max_array_len && MAX_PUBLISHERS == RECORD_LIMITS.max_array_len
 );
@@ -103,6 +105,10 @@ pub enum Rejection {
     BadClock,
     /// The author is not a publisher of the commit's epoch.
     NotAPublisher,
+    /// It opened under another read secret than the one the admin signed for its
+    /// epoch. Only this copy is rejected: the same signed commit counts if it
+    /// arrives under the right one, which gives it another id.
+    WrongReadSecret,
 }
 
 impl core::fmt::Display for Rejection {
@@ -119,6 +125,7 @@ impl core::fmt::Display for Rejection {
             Rejection::ParentEpoch => f.write_str("parent is in another epoch"),
             Rejection::BadClock => f.write_str("clock does not follow the parents"),
             Rejection::NotAPublisher => f.write_str("author is not a publisher of this epoch"),
+            Rejection::WrongReadSecret => f.write_str("sealed under another read secret"),
         }
     }
 }
@@ -137,8 +144,18 @@ pub struct CommitScope {
 }
 
 impl CommitScope {
-    fn context(&self, kind: ObjectKind) -> BlockContext {
-        BlockContext { repo: self.repo, branch: self.branch, epoch: self.epoch, kind }
+    /// Which secret `k_read` is in this epoch.
+    pub(super) fn digest_of(&self, k_read: &Secret32) -> ReadSecretDigest {
+        read_secret_digest(k_read, &self.repo, &self.branch, self.epoch)
+    }
+
+    pub(super) fn context(&self, kind: ObjectKind) -> BlockContext {
+        BlockContext {
+            repo: self.repo,
+            branch: self.branch,
+            epoch: self.epoch,
+            kind,
+        }
     }
 }
 
@@ -167,7 +184,9 @@ impl CommitDraft {
     /// [`super::Repo::admit`] to say.
     pub fn seal(&self, k_read: &Secret32, author: &SecretSigningKey) -> Result<SealedCommit> {
         if self.parents.len() > MAX_PARENTS || self.payloads.len() > MAX_OPERATIONS {
-            return Err(Error::LimitExceeded("commit has too many parents or operations"));
+            return Err(Error::LimitExceeded(
+                "commit has too many parents or operations",
+            ));
         }
         if self.payloads.iter().any(|p| p.len() > MAX_OPERATION_LEN) {
             return Err(Error::LimitExceeded("operation too large"));
@@ -182,7 +201,12 @@ impl CommitDraft {
             }
         }
         let seal = |kind, plaintext: &[u8]| {
-            seal_object(k_read, &self.scope.context(kind), &ObjectId::random(), plaintext)
+            seal_object(
+                k_read,
+                &self.scope.context(kind),
+                &ObjectId::random(),
+                plaintext,
+            )
         };
         let operations = self
             .payloads
@@ -212,7 +236,11 @@ impl CommitDraft {
             return Err(Error::LimitExceeded("commit record too large"));
         }
         let commit = seal(ObjectKind::Commit, &encoded)?;
-        Ok(SealedCommit { commit, operations, snapshot })
+        Ok(SealedCommit {
+            commit,
+            operations,
+            snapshot,
+        })
     }
 }
 
@@ -239,11 +267,9 @@ impl SealedCommit {
 
     /// [`CommitHeader::open`] followed by [`CommitHeader::attach`].
     ///
-    /// `k_read` must be checked already, by [`Capability::verify`] or
-    /// [`EpochTransition::verify_read_secret`]: whoever knows a wrong one could
-    /// have sealed another member's commit under it.
-    ///
-    /// [`Capability::verify`]: crate::capability::Capability::verify
+    /// Whoever can read a commit can seal its commit object again, under any
+    /// secret. [`super::Repo::admit`] therefore rejects a copy opened with another
+    /// secret than the one the admin signed for the commit's epoch.
     pub fn open(&self, k_read: &Secret32, scope: &CommitScope) -> Result<OpenedCommit> {
         CommitHeader::open(k_read, scope, &self.commit)?.attach(k_read, &self.operations)
     }
@@ -254,8 +280,15 @@ type Lookup<'a, 'b> = &'b dyn Fn(&Digest) -> Option<&'a BlockEnvelope>;
 fn by_digest<'a>(
     objects: impl IntoIterator<Item = &'a SealedObject>,
 ) -> HashMap<Digest, &'a BlockEnvelope> {
-    objects.into_iter().flat_map(|o| &o.blocks).map(|b| (b.digest(), b)).collect()
+    objects
+        .into_iter()
+        .flat_map(|o| &o.blocks)
+        .map(|b| (b.digest(), b))
+        .collect()
 }
+
+/// Everything a commit names is sealed under the read secret of the commit.
+const OTHER_SECRET: Error = Error::Integrity("the commit was opened with another read secret");
 
 /// The blocks at hand are not all the signed ones. Another copy may be complete.
 const INCOMPLETE: Error = Error::Integrity("a block of the object is missing or damaged");
@@ -265,6 +298,7 @@ const INCOMPLETE: Error = Error::Integrity("a block of the object is missing or 
 pub struct CommitHeader {
     id: CommitId,
     scope: CommitScope,
+    read_secret: ReadSecretDigest,
     commit: core::result::Result<Commit, Rejection>,
 }
 
@@ -295,13 +329,20 @@ impl CommitHeader {
     ) -> Result<Fetched<(Self, SealedObject)>> {
         let ctx = scope.context(ObjectKind::Commit);
         open_block(k_read, &ctx, root)?;
-        let (commit, object) = match read_object(k_read, &ctx, root, find, RECORD_OBJECT, opened)
-        {
+        let (commit, object) = match read_object(k_read, &ctx, root, find, RECORD_OBJECT, opened) {
             Read::Plaintext(plaintext, object) => (check_commit(&plaintext, scope), object),
             Read::Unusable(e, object) => (Err(Rejection::Malformed(e)), object),
             Read::Incomplete(blocks) => return Ok(Err(name_blocks(blocks))),
         };
-        Ok(Ok((CommitHeader { id: root.commit_id(), scope: *scope, commit }, object)))
+        Ok(Ok((
+            CommitHeader {
+                id: root.commit_id(),
+                scope: *scope,
+                read_secret: scope.digest_of(k_read),
+                commit,
+            },
+            object,
+        )))
     }
 
     /// The commit id.
@@ -309,8 +350,9 @@ impl CommitHeader {
         self.id
     }
 
-    pub(super) fn scope(&self) -> &CommitScope {
-        &self.scope
+    /// The epoch and the read secret it opened under.
+    pub(super) fn read_secret(&self) -> (Epoch, ReadSecretDigest) {
+        (self.scope.epoch, self.read_secret)
     }
 
     /// The commit, or why it is invalid.
@@ -325,6 +367,9 @@ impl CommitHeader {
     /// object that *is* the signed one but cannot be read is no error: see
     /// [`OpenedCommit::unreadable`].
     pub fn attach(&self, k_read: &Secret32, operations: &[SealedObject]) -> Result<OpenedCommit> {
+        if self.scope.digest_of(k_read) != self.read_secret {
+            return Err(OTHER_SECRET);
+        }
         let blocks = by_digest(operations);
         let find = |digest: &Digest| blocks.get(digest).copied();
         self.read_operations(k_read, &find, &mut Opened::default())
@@ -343,7 +388,13 @@ impl CommitHeader {
         let commit = match &self.commit {
             Ok(commit) => commit,
             Err(why) => {
-                return Ok((OpenedCommit { id: self.id, body: Err(why.clone()) }, Vec::new()))
+                return Ok((
+                    OpenedCommit {
+                        id: self.id,
+                        body: Err(why.clone()),
+                    },
+                    Vec::new(),
+                ))
             }
         };
         let ctx = self.scope.context(ObjectKind::Operation);
@@ -374,7 +425,8 @@ impl CommitHeader {
             return Err(missing);
         }
         let payloads = unreadable.map_or(Ok(payloads), Err);
-        let body = check_transition(commit, &payloads).map(|transition| Body {
+        let body = check_transition(commit, &payloads, &self.read_secret).map(|transition| Body {
+            read_secret: self.read_secret,
             content: commit.content_id(),
             commit: commit.clone(),
             payloads,
@@ -384,10 +436,7 @@ impl CommitHeader {
     }
 }
 
-fn check_commit(
-    plaintext: &[u8],
-    scope: &CommitScope,
-) -> core::result::Result<Commit, Rejection> {
+fn check_commit(plaintext: &[u8], scope: &CommitScope) -> core::result::Result<Commit, Rejection> {
     let commit = Commit::decode(plaintext, RECORD_LIMITS).map_err(Rejection::Malformed)?;
     if (commit.repo, commit.branch, commit.epoch) != (scope.repo, scope.branch, scope.epoch) {
         return Err(Rejection::WrongScope);
@@ -413,21 +462,31 @@ fn decode_transition(record: &[u8]) -> Result<EpochTransition> {
 fn check_transition(
     commit: &Commit,
     payloads: &Result<Vec<Vec<u8>>>,
+    read_secret: &ReadSecretDigest,
 ) -> core::result::Result<Option<EpochTransition>, Rejection> {
     if commit.crdt_kind != EPOCH_TRANSITION_KIND {
         return Ok(None);
     }
     // Without its record, nothing would define the new epoch.
-    let payloads = payloads.as_ref().map_err(|e| Rejection::Malformed(e.clone()))?;
+    let payloads = payloads
+        .as_ref()
+        .map_err(|e| Rejection::Malformed(e.clone()))?;
     let [record] = &payloads[..] else {
-        return Err(Rejection::BadTransition("not exactly one transition record"));
+        return Err(Rejection::BadTransition(
+            "not exactly one transition record",
+        ));
     };
     let t = decode_transition(record).map_err(Rejection::Malformed)?;
     if (t.repo, t.branch, t.new_epoch) != (commit.repo, commit.branch, commit.epoch) {
         return Err(Rejection::WrongScope);
     }
+    if t.new_read_secret_digest != *read_secret {
+        return Err(Rejection::WrongReadSecret);
+    }
     if t.history_policy == HistoryPolicy::HistoryRekeyed && commit.snapshot.is_none() {
-        return Err(Rejection::BadTransition("history-rekeyed without a snapshot"));
+        return Err(Rejection::BadTransition(
+            "history-rekeyed without a snapshot",
+        ));
     }
     Ok(Some(t))
 }
@@ -446,6 +505,9 @@ pub struct OpenedCommit {
 pub(super) struct Body {
     pub(super) commit: Commit,
     pub(super) content: ContentId,
+    /// The read secret that opened it, not checked against its epoch yet unless
+    /// it is a transition.
+    pub(super) read_secret: ReadSecretDigest,
     /// Or why they cannot be read.
     pub(super) payloads: Result<Vec<Vec<u8>>>,
     pub(super) transition: Option<EpochTransition>,
@@ -455,7 +517,9 @@ impl Body {
     /// The epoch its parents are in: its own or, for a transition, the one it
     /// closes.
     pub(super) fn parent_epoch(&self) -> Epoch {
-        self.transition.as_ref().map_or(self.commit.epoch, |t| t.old_epoch)
+        self.transition
+            .as_ref()
+            .map_or(self.commit.epoch, |t| t.old_epoch)
     }
 }
 
@@ -498,20 +562,33 @@ impl OpenedCommit {
         object: &SealedObject,
         limits: ObjectLimits,
     ) -> Result<Snapshot> {
-        let (ctx, root) = self.snapshot_object()?;
+        let (scope, read_secret, root) = self.snapshot_object()?;
         if root_of(object)? != root {
             return Err(Error::Integrity("snapshot object is not the signed one"));
         }
-        self.check_snapshot(&object.open(k_read, &ctx, limits)?)
+        if scope.digest_of(k_read) != read_secret {
+            return Err(OTHER_SECRET);
+        }
+        self.check_snapshot(&object.open(k_read, &scope.context(ObjectKind::Snapshot), limits)?)
     }
 
-    /// How the snapshot object is sealed, and its root digest.
-    pub(super) fn snapshot_object(&self) -> Result<(BlockContext, ObjectRoot)> {
-        let commit = self.commit().ok_or(Error::Schema("commit is invalid"))?;
-        let scope =
-            CommitScope { repo: commit.repo, branch: commit.branch, epoch: commit.epoch };
-        let root = commit.snapshot.ok_or(Error::Schema("commit names no snapshot"))?;
-        Ok((scope.context(ObjectKind::Snapshot), root))
+    /// Where the snapshot object belongs, the read secret it has to open under,
+    /// and its root digest.
+    pub(super) fn snapshot_object(&self) -> Result<(CommitScope, ReadSecretDigest, ObjectRoot)> {
+        let body = self
+            .body
+            .as_ref()
+            .map_err(|_| Error::Schema("commit is invalid"))?;
+        let commit = &body.commit;
+        let scope = CommitScope {
+            repo: commit.repo,
+            branch: commit.branch,
+            epoch: commit.epoch,
+        };
+        let root = commit
+            .snapshot
+            .ok_or(Error::Schema("commit names no snapshot"))?;
+        Ok((scope, body.read_secret, root))
     }
 
     /// Decode a snapshot object, which has to fit the commit that names it.
@@ -521,16 +598,23 @@ impl OpenedCommit {
         let snapshot = Snapshot::decode(plaintext)?;
         let label = snapshot.label();
         if (label.repo, label.branch, label.epoch) != (commit.repo, commit.branch, commit.epoch) {
-            return Err(Error::Schema("snapshot is for another repo, branch or epoch"));
+            return Err(Error::Schema(
+                "snapshot is for another repo, branch or epoch",
+            ));
         }
         if self.transition().is_some() != snapshot.covered.is_empty() {
             return Err(Error::Schema("snapshot kind does not match its commit"));
         }
         if self.transition().is_none() {
-            let parents: Option<BTreeSet<ContentId>> =
-                commit.parents.iter().map(|p| Some(snapshot.covered.get(p)?.content)).collect();
+            let parents: Option<BTreeSet<ContentId>> = commit
+                .parents
+                .iter()
+                .map(|p| Some(snapshot.covered.get(p)?.content))
+                .collect();
             if parents.as_ref() != Some(&label.frontier) {
-                return Err(Error::Schema("snapshot frontier is not the commit's parents"));
+                return Err(Error::Schema(
+                    "snapshot frontier is not the commit's parents",
+                ));
             }
         }
         Ok(snapshot)

@@ -31,6 +31,9 @@
 //!   same. Commits below a losing transition are superseded like late ones.
 //! * Whether a commit is valid depends on it, its ancestors and the format's
 //!   `MAX_*` constants, never on a local limit.
+//! * A commit is read under the secret whose digest the admin signed for its epoch:
+//!   in the transition its epoch starts with or, for epoch 0, in the grants. A copy
+//!   that opened under another secret is rejected, for its own id only.
 //! * A commit whose operation objects are the signed ones but cannot be read
 //!   counts, with its descendants, and changes nothing. Otherwise one publisher
 //!   could cut off what others built on top.

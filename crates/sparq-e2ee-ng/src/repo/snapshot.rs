@@ -66,8 +66,12 @@ impl Snapshot {
 
     /// Canonical CBOR.
     pub fn encode(&self) -> Vec<u8> {
-        let frontier: Vec<u8> =
-            self.label.frontier.iter().flat_map(|c| *c.as_bytes()).collect();
+        let frontier: Vec<u8> = self
+            .label
+            .frontier
+            .iter()
+            .flat_map(|c| *c.as_bytes())
+            .collect();
         let mut covered = Vec::with_capacity(self.covered.len() * COVERED_LEN);
         for (id, c) in &self.covered {
             covered.extend_from_slice(id.as_bytes());
@@ -88,7 +92,10 @@ impl Snapshot {
     /// Decode and validate (fail-closed). The caller bounds `bytes`; nothing
     /// larger than a small multiple of it is allocated.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let limits = Limits { max_str_len: bytes.len(), ..Limits::default() };
+        let limits = Limits {
+            max_str_len: bytes.len(),
+            ..Limits::default()
+        };
         let mut r = Reader::new(bytes, limits);
         let mut version = None;
         let mut repo = None;
@@ -149,14 +156,22 @@ fn decode_covered(bytes: &[u8]) -> Result<BTreeMap<CommitId, Covered>> {
         let word = |at: usize| -> [u8; 32] { entry[at..at + 32].try_into().expect("32 bytes") };
         let id = CommitId::from_bytes(word(0));
         if last.is_some_and(|l| id <= l) {
-            return Err(Error::NonCanonical("covered commits not strictly ascending"));
+            return Err(Error::NonCanonical(
+                "covered commits not strictly ascending",
+            ));
         }
         last = Some(id);
         let clock = u64::from_be_bytes(entry[64..].try_into().expect("8 bytes"));
         if clock == 0 {
             return Err(Error::Malformed("covered commit with clock 0"));
         }
-        out.insert(id, Covered { content: ContentId::from_bytes(word(32)), clock });
+        out.insert(
+            id,
+            Covered {
+                content: ContentId::from_bytes(word(32)),
+                clock,
+            },
+        );
     }
     if !chunks.remainder().is_empty() {
         return Err(Error::Malformed("covered commits length"));
