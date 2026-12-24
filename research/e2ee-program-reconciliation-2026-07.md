@@ -318,12 +318,14 @@ Skolem IRIs still carry the old identifiers unless they are re-minted, which cha
 identity of those nodes.
 
 **Required disclosure.** The BR-8 leakage statement of every Profile BR deployment **MUST**
-contain this sentence, or one that discloses no less:
+contain this text, or one that discloses no less:
 
 > Everyone who can read a branch, including a member who joins later, can see a persistent
 > pseudonym for every replica (in practice, every device) that has written to it, and can
 > work out which writes came from the same replica, their causal order and how much each
-> replica wrote, including from before that member joined.
+> replica wrote, including from before that member joined. Query results and exports that
+> contain Skolem IRIs carry the pseudonym of the replica that created each such node to
+> whoever receives them, whether or not they can read the branch.
 
 ---
 

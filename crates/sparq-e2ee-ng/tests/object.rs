@@ -507,6 +507,17 @@ type Link = (BlockId, u64, [u8; 32]);
 
 /// Seal a hand-built level-1 root, as a malicious holder of the read secret can.
 fn bad_root(object: &ObjectId, count: u64, links: &[Link], len: u64) -> BlockEnvelope {
+    bad_node(object, (0xEE, 0, count), 1, links, len)
+}
+
+/// Seal a hand-built node of any level as the block `(id byte, index, count)`.
+fn bad_node(
+    object: &ObjectId,
+    (id, index, count): (u8, u64, u64),
+    level: u64,
+    links: &[Link],
+    len: u64,
+) -> BlockEnvelope {
     let links: Vec<Vec<u8>> = links
         .iter()
         .map(|(b, i, d)| {
@@ -515,12 +526,12 @@ fn bad_root(object: &ObjectId, count: u64, links: &[Link], len: u64) -> BlockEnv
         .collect();
     let plaintext = enc_map(vec![
         (1, enc_uint(0)),
-        (2, enc_uint(1)),
+        (2, enc_uint(level)),
         (3, enc_array(&links)),
         (4, enc_uint(len)),
     ]);
-    let id = BlockId([0xEE; 32]);
-    seal_block(&key(), &ctx(), object, &id, 0, count, [0xEE; 24], &plaintext).unwrap()
+    let block = BlockId([id; 32]);
+    seal_block(&key(), &ctx(), object, &block, index, count, [id; 24], &plaintext).unwrap()
 }
 
 /// Trees an insider built to repeat work or to disagree with their own chunk
@@ -540,8 +551,14 @@ fn malicious_trees_fail_closed() {
     let to_root = (BlockId([0xEE; 32]), 2, [0; 32]);
     let (m, m2) = (leaf(1, 1, 2), leaf(2, 2, 2));
     let both = || vec![l.clone(), l2.clone()];
+    let beyond = leaf(2, 3, 3);
     type Case = (&'static str, Vec<Link>, Vec<BlockEnvelope>);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
+        (
+            "position outside the chunk count",
+            vec![link(&l), link(&beyond)],
+            vec![l.clone(), beyond],
+        ),
         ("leaf linked twice", vec![link(&l), link(&l)], both()),
         ("leaf at two positions", vec![link(&l), relabelled], both()),
         (
@@ -570,10 +587,26 @@ fn malicious_trees_fail_closed() {
     // A node that misstates its subtree length is only caught after its leaves
     // were written.
     let root = bad_root(&o, 3, &[link(&l), link(&l2)], 7);
-    let blocks = map(&[l, l2]);
+    let mut blocks = map(&[l.clone(), l2.clone()]);
     let (got, _, bytes) = open_logged(&root, |id| Ok(blocks.get(id).cloned()));
     assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
     assert_eq!(bytes, b"leafleaf");
+
+    // One that declares a length within the limit cannot make the opener write
+    // past the limit.
+    let limits = ObjectLimits { max_plaintext_len: 7, ..ObjectLimits::default() };
+    let mut out = Vec::new();
+    let got = open_object_to(&key(), &ctx(), &root, &mut blocks, &mut out, limits);
+    assert!(matches!(got, Err(Error::LimitExceeded(_))), "got {got:?}");
+    assert_eq!(out, b"leaf");
+
+    // A child node must sit exactly one level below its parent.
+    let child = bad_node(&o, (2, 2, 3), 2, &[link(&l)], 4);
+    let root = bad_node(&o, (0xEE, 0, 3), 2, &[link(&child)], 4);
+    let blocks = map(&[l, child]);
+    let (got, _, bytes) = open_logged(&root, |id| Ok(blocks.get(id).cloned()));
+    assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
+    assert!(bytes.is_empty());
 }
 
 // ============================================================================

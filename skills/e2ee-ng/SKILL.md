@@ -163,8 +163,9 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
 - **Streamed plaintext counts only after `Ok`.** `open_object_to` authenticates each leaf
   before writing it, but a later block may still be missing or wrong, so on an error the
   sink may already hold a truncated object. It takes the sink by value and returns it only
-  on success; on failure the sink is dropped. Pass one that discards its content on drop,
-  or, if you pass `&mut sink`, discard the content yourself on `Err`. The store is
+  on success; on failure the sink is dropped. Pass one that discards its content on drop
+  (a `Vec`, a self-deleting temporary file). With a named file or `&mut sink`, delete the
+  output yourself on `Err`; dropping a `BufWriter` writes its buffer out. The store is
   untrusted; one that receives bytes from a peer must decode them with `Limits`. The
   root you pass is only known to be sealed under the read secret: if you know which
   object you want, compare `root.commit_id()` first.

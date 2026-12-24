@@ -397,8 +397,8 @@ The decrypted root object is:
 `CommitId = SHA-256(canonical encrypted root envelope)`. Signatures bind the plaintext
 commit fields and the root block ID. An epoch-transition commit additionally binds the
 old/new epoch, old/new topics, new verification-key set, history policy, and an admin
-signature. Implementations reject nonce reuse, duplicate `(object, chunk)` positions,
-wrong associated data, invalid signatures, unknown epochs, missing causal parents after
+signature. Implementations reject nonce reuse, duplicate `(object, chunk)` positions, a
+chunk index not below the chunk count, wrong associated data, invalid signatures, unknown epochs, missing causal parents after
 repair, or invalid CRDT operations.
 
 ### 8.4 Client/broker messages

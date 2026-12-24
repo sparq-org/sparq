@@ -574,10 +574,12 @@ pub fn open_object(
 /// complete and well-formed is only known at the end. **Output is not to be
 /// trusted, or acted on, until this returns `Ok`**: after an error the sink may
 /// hold a truncated object. That is why the sink is taken by value and given
-/// back only on success; on error it is dropped along with whatever it
-/// buffered, so pass one that discards its content on drop (a buffer, a
-/// self-deleting temporary file). A caller that passes `&mut sink` keeps access
-/// and must do the discarding itself.
+/// back only on success; on error it is dropped. Pass one that discards its
+/// content on drop, such as a `Vec` or a self-deleting temporary file. Dropping
+/// is not enough for a named file, whose content stays, and dropping a
+/// [`BufWriter`](std::io::BufWriter) *writes its buffer out*: the caller must
+/// then delete the file on `Err`. A caller that passes `&mut sink` likewise
+/// does the discarding itself.
 ///
 /// # Memory
 ///
@@ -682,6 +684,9 @@ impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
     fn fetch(&mut self, link: &ChildLink) -> Result<BlockEnvelope> {
         if link.chunk_index == ROOT_CHUNK_INDEX {
             return Err(Error::Schema("only the root may occupy chunk 0"));
+        }
+        if link.chunk_index >= self.chunk_count {
+            return Err(Error::Schema("chunk index is not below the chunk count"));
         }
         if !self.visited.insert(link.block) {
             return Err(Error::Schema("object block referenced more than once"));

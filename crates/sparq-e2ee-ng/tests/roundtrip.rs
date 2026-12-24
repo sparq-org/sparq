@@ -1015,8 +1015,16 @@ fn capability_delegation_drops_secrets_of_dropped_branches() {
     assert!(matches!(narrow(&child, None, &[Publish]), Err(Error::Delegation(_))));
     let adm = Capability::new_admin(branch_set_grant(), &admin).unwrap();
     assert!(matches!(narrow(&adm, None, &[Admin]), Err(Error::Delegation(_))));
+    // The parent is validated as a whole, not just the part the child keeps.
+    let kept = || Some(vec![b(0x20)]);
+    parent.extra_read_secrets[1].secret = parent.extra_read_secrets[0].secret.clone();
+    assert!(matches!(narrow(&parent, kept(), &[Read]), Err(Error::Separation(_))));
     parent.extra_read_secrets.pop();
-    assert!(matches!(narrow(&parent, None, &[Read]), Err(Error::Separation(_))));
+    assert!(matches!(narrow(&parent, kept(), &[Read]), Err(Error::Separation(_))));
+    let mut bad_suite =
+        Capability::new_read_set(branch_set_grant(), branch_set_secrets()).unwrap();
+    bad_suite.grant.suite = "urn:example:not-a-suite".to_string();
+    assert!(matches!(narrow(&bad_suite, kept(), &[Read]), Err(Error::UnknownSuite)));
 }
 
 /// Every `PublicGrant` field is public, so a parent can be hand-built (or
