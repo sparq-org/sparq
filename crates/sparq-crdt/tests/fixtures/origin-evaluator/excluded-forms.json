@@ -75,6 +75,20 @@
     {
       "update": {
         "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :it\\'s :p 1 } ; ADD :g TO DEFAULT",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { :t :p 1 } WHERE { GRAPH :g { ?s ?p ?o } FILTER(?o<<http://e/x#y>||true) } ; COPY :g TO :g",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
         "request": "PREFIX : <http://e/> INSERT DATA { :t :p 1 } ; ADD :g TO DEFAULT",
         "outcome": "refused"
       }

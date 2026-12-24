@@ -119,7 +119,9 @@ earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::de
 - Forward bytes unchanged. An envelope has exactly one valid serialisation.
 - `checkpoint(&covered)` drops history. Pass what every peer has, or `CausalSummary::new()` to keep all.
   Pass a gapless run per origin: pruning around gaps is limited, and `AtCapacity` then means that
-  nothing was pruned.
+  nothing was pruned. Call it on the `OriginEvaluator` if there is one: after pruning its directory
+  through a plain `Replica`, it may be unable to tell whether the last key was committed, and `open`
+  then fails.
 
 ## Change the membership
 

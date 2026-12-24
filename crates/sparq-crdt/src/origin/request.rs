@@ -5,6 +5,8 @@ use super::UpdateError;
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{GroundQuad, GroundQuadPattern, NamedNodePattern, Quad, QuadPattern};
 use spargebra::{GraphUpdateOperation, Update};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 /// Parses `request` into its operations, in source order, each one a request
 /// of a single `DELETE`/`INSERT … WHERE`. The data forms become the pattern
@@ -96,98 +98,126 @@ fn delete_template(quad: GroundQuad) -> GroundQuadPattern {
     }
 }
 
-/// `ADD`, `COPY` or `MOVE` if one of those starts an operation of the valid
-/// request `text`. The parser rewrites them into other operations, or into
-/// none, so its result no longer shows them.
+/// `ADD`, `COPY` or `MOVE` if the valid request `text` contains such an
+/// operation. The parser rewrites them into other operations, or into none, so
+/// its result no longer shows them.
+///
+/// Only the parser can tell a keyword from the same letters in a name, a string,
+/// a comment or an IRI. So this misspells the word everywhere and parses again:
+/// the request stays valid unless the word was a keyword.
 fn graph_copy(text: &str) -> Option<&'static str> {
-    let mut at = skip_blank(text, 0);
-    loop {
-        // Keywords need no delimiter after them.
-        let starts = |keyword: &str| {
-            text.as_bytes()
-                .get(at..at + keyword.len())
-                .is_some_and(|word| word.eq_ignore_ascii_case(keyword.as_bytes()))
-        };
-        if let Some(form) = ["ADD", "COPY", "MOVE"]
-            .into_iter()
-            .find(|form| starts(form))
-        {
-            return Some(form);
-        }
-        if ["BASE", "PREFIX", "VERSION"].into_iter().any(starts) {
-            // The declaration ends with its IRI or label.
-            while !text.get(at..)?.starts_with(['<', '"', '\'']) {
-                text.as_bytes().get(at)?;
-                at = token(text, at).1;
-            }
-            at = skip_blank(text, token(text, at).1);
-            continue;
-        }
-        // To the `;` that ends this operation: the next one outside braces.
-        let mut depth = 0usize;
-        loop {
-            match text.as_bytes().get(at)? {
-                b'{' => depth += 1,
-                b'}' => depth = depth.saturating_sub(1),
-                b';' if depth == 0 => break,
-                _ => {}
-            }
-            at = token(text, at).1;
-        }
-        at = skip_blank(text, at + 1);
-    }
+    let text = plain_letters(text);
+    // `ADD` may be part of `%ADD`, so its substitutes are hexadecimal digits.
+    [("ADD", "EFCBA"), ("COPY", "XZQJK"), ("MOVE", "XZQJK")]
+        .into_iter()
+        .find(|(form, substitutes)| {
+            misspelt(&text, form, substitutes)
+                .is_some_and(|text| sparq_engine::parse_update_rec2013(&text).is_err())
+        })
+        .map(|(form, _)| form)
 }
 
-fn skip_blank(text: &str, mut at: usize) -> usize {
-    while let Some(byte) = text.as_bytes().get(at) {
-        match byte {
-            b' ' | b'\t' | b'\r' | b'\n' => at += 1,
-            b'#' => at = token(text, at).1,
-            _ => break,
-        }
+/// `text` with the last letter of every `word`, in either case, replaced by one
+/// of `substitutes`. `None` if the word does not occur.
+fn misspelt(text: &str, word: &str, substitutes: &str) -> Option<String> {
+    let (stem, last) = word.split_at(word.len() - 1);
+    let last = last.as_bytes()[0];
+    // The letter at `at`, in upper case, if the stem ends there.
+    let after_stem = |at: usize| {
+        let found = text.as_bytes().get(at.checked_sub(stem.len())?..at)?;
+        let next = text.as_bytes().get(at)?.to_ascii_uppercase();
+        found.eq_ignore_ascii_case(stem.as_bytes()).then_some(next)
+    };
+    let taken: BTreeSet<u8> = (0..text.len()).filter_map(after_stem).collect();
+    if !taken.contains(&last) {
+        return None;
     }
-    at
+    // A spelling that is not in the text yet keeps different names different. If
+    // all are, two names may become one, and at worst a valid request is refused.
+    let substitute = substitutes
+        .bytes()
+        .find(|letter| !taken.contains(letter))
+        .unwrap_or(substitutes.as_bytes()[0]);
+    let bytes = text.bytes().enumerate().map(|(at, byte)| {
+        if after_stem(at) == Some(last) {
+            // Keeps the case, bit 5 of an ASCII letter.
+            substitute | (byte & 0x20)
+        } else {
+            byte
+        }
+    });
+    Some(String::from_utf8(bytes.collect()).expect("ASCII letters replace ASCII letters"))
+}
+
+/// `text` with every `\u` or `\U` escape of an ASCII letter replaced by the
+/// letter. A build of the parser that decodes such escapes everywhere would also
+/// find a keyword written with them.
+fn plain_letters(text: &str) -> Cow<'_, str> {
+    if !text.contains(r"\u") && !text.contains(r"\U") {
+        return text.into();
+    }
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let digits = match rest.as_bytes().get(1) {
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            _ => 0,
+        };
+        let letter = rest
+            .get(2..2 + digits)
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .and_then(char::from_u32)
+            .filter(char::is_ascii_alphabetic);
+        let end = if let Some(letter) = letter {
+            plain.push(letter);
+            2 + digits
+        } else {
+            // The backslash and what it escapes, which may be a backslash.
+            let end = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+            plain.push_str(&rest[..end]);
+            end
+        };
+        rest = &rest[end..];
+    }
+    plain.push_str(rest);
+    plain.into()
 }
 
 enum Token<'a> {
     Iri(&'a str),
     Rdf12(&'static str),
-    /// A string, a comment, or one character of anything else.
+    /// A string, or one character of anything else.
     Other,
 }
 
-/// The SPARQL token at byte `at`, and where it ends. It tells apart only what
-/// this module looks for and the tokens that could hide it.
+/// The token at byte `at` of an operation that the parser's algebra wrote out,
+/// and where it ends. It tells apart only what [`iris`] looks for and the
+/// strings that could hide it.
 fn token(text: &str, at: usize) -> (Token<'_>, usize) {
     let rest = &text[at..];
     let first = rest.chars().next().map_or(0, char::len_utf8);
     match rest.as_bytes()[0] {
+        b'<' if rest.starts_with("<<") => (Token::Rdf12("triple terms"), at + 2),
         b'<' => {
             let end = rest[1..].find(|c: char| c <= ' ' || r#"<>"{}|^`"#.contains(c));
             match end.map(|end| (end, rest.as_bytes()[1 + end])) {
                 Some((end, b'>')) => (Token::Iri(&rest[1..=end]), at + end + 2),
-                Some((0, b'<')) => (Token::Rdf12("triple terms"), at + 2),
                 _ => (Token::Other, at + 1),
             }
         }
-        quote @ (b'"' | b'\'') => {
-            let long = rest.as_bytes()[1..].starts_with(&[quote, quote]);
-            let width = if long { 3 } else { 1 };
-            let mut end = width;
+        b'"' => {
+            let mut end = 1;
             while let Some(&byte) = rest.as_bytes().get(end) {
-                if byte == b'\\' {
-                    end += 2;
-                } else if rest.as_bytes()[end..].starts_with(&[quote; 3][..width]) {
-                    return (Token::Other, at + end + width);
-                } else {
-                    end += 1;
+                match byte {
+                    b'\\' => end += 2,
+                    b'"' => return (Token::Other, at + end + 1),
+                    _ => end += 1,
                 }
             }
             (Token::Other, text.len())
-        }
-        b'#' => {
-            let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
-            (Token::Other, at + end)
         }
         b'@' => {
             let tag = rest[1..]
@@ -206,6 +236,9 @@ fn token(text: &str, at: usize) -> (Token<'_>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{Config, TestRunner};
 
     fn refusal(request: &str) -> Option<String> {
         match parse(request) {
@@ -246,6 +279,20 @@ mod tests {
                 "COPY",
                 r#"INSERT DATA { <a:s> <a:p> """a"} \""" ;""" , 'it\'s' } ; COPY DEFAULT TO <http://e/h>"#,
             ),
+            // Escaped characters in names open no string or comment, and `<` is
+            // not always the start of an IRI or a triple term.
+            ("ADD", r"PREFIX : <a:> INSERT DATA { :a\'b :p 1 } ; ADD :g TO :h"),
+            ("ADD", r"PREFIX : <a:> INSERT DATA { :a\#b :p 1 } ; ADD :g TO :h"),
+            ("MOVE", r"PREFIX : <a:> INSERT DATA { :a\'b :p 1 } ; MOVE :g TO :g"),
+            (
+                "ADD",
+                "PREFIX : <a:> INSERT { :x :p 1 } WHERE { :s :p ?o FILTER(?o<<http://e/x#a>||true) } ; ADD :g TO :h",
+            ),
+            // Every other spelling is taken.
+            (
+                "ADD",
+                "INSERT DATA { <a:s> <a:p> 'ada adb adc ade adf' } ; ADD <a:g> TO <a:h>",
+            ),
             ("CLEAR", "INSERT DATA { <a:s> <a:p> 1 } ; CLEAR DEFAULT"),
         ] {
             let reason = refusal(request).unwrap_or_else(|| panic!("{request} was accepted"));
@@ -262,10 +309,168 @@ mod tests {
             "PREFIX : <http://e/> INSERT DATA { :a :b :c ; :d :e } ; DELETE DATA { :a :b :c }",
             "DELETE WHERE { ?s ?p '<<' , '@en--ltr' , '''<<( ''' }",
             "INSERT DATA { <a:s> <a:p> 'x'@en-gb }",
+            r"PREFIX : <a:> INSERT DATA { :it\'s :p 1 } ; INSERT DATA { :c :p '} ; ADD ' }",
+            "PREFIX : <a:> INSERT DATA { :a :p '''} ; ADD :g TO :h ; '''@en-add } # ; ADD :g TO :h",
+            r"PREFIX : <a:%ADD> INSERT DATA { :%ADD <a:\u0ADD> '\u0041DD' , 'move' }",
+            "INSERT { ?s <a:p> ?add , _:add } WHERE { ?s ?ade _:ade BIND(1 AS ?add) }",
             "",
         ] {
             assert_eq!(refusal(request), None, "{request}");
         }
+    }
+
+    #[test]
+    fn escaped_letters_do_not_hide_a_keyword() {
+        assert_eq!(plain_letters(r"\u0041D\U00000044 :g"), "ADD :g");
+        let unchanged = r"'\\u0041DD' \u00e9 \u00";
+        assert_eq!(plain_letters(unchanged), unchanged);
+        // They spell keywords only if the parser is built that way.
+        match parse(r"\u0041DD <a:g> TO <a:h>") {
+            Err(UpdateError::Syntax(_)) => {}
+            Err(UpdateError::Refused(reason)) => assert!(reason.starts_with("ADD")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Whether the parser takes the word at `at` for the start of an operation:
+    /// then, and only then, another operation fits in before it.
+    fn starts_operation(request: &str, at: usize) -> bool {
+        let (before, after) = request.split_at(at);
+        let longer = format!("{before}CLEAR ALL ; {after}");
+        sparq_engine::parse_update_rec2013(&longer).is_ok_and(|update| {
+            let clears =
+                |op: &GraphUpdateOperation| matches!(op, GraphUpdateOperation::Clear { .. });
+            update.operations.iter().any(clears)
+        })
+    }
+
+    fn any_of(choices: &[&'static str]) -> impl Strategy<Value = String> + Clone {
+        prop::sample::select(choices.to_vec()).prop_map(str::to_owned)
+    }
+
+    /// Text with refused forms and with what could hide them.
+    fn junk() -> impl Strategy<Value = String> + Clone {
+        let piece = any_of(&[
+            "ADD :g TO :h",
+            "COPY :g TO :g",
+            "MOVE",
+            "add",
+            "Ade",
+            " ; ",
+            "} ",
+            "{",
+            "'",
+            "\"",
+            "''",
+            "#",
+            "<",
+            ">",
+            "<<",
+            "\\",
+            "\n",
+            " ",
+            "a",
+            ":",
+            ",",
+        ]);
+        prop::collection::vec(piece, 0..7).prop_map(|pieces| pieces.concat())
+    }
+
+    /// A term with junk in it.
+    fn term() -> impl Strategy<Value = String> + Clone {
+        let string = (junk(), any_of(&["'", "\"", "'''", "\"\"\""])).prop_map(|(junk, quote)| {
+            let mark = &quote[..1];
+            let junk = junk
+                .replace('\\', "\\\\")
+                .replace(mark, &format!("\\{mark}"));
+            let junk = if quote == mark {
+                junk.replace('\n', "\\n")
+            } else {
+                junk
+            };
+            format!("{quote}{junk}{quote}")
+        });
+        let name = junk().prop_map(|junk| {
+            let mut name = String::from(":n");
+            for c in junk.chars() {
+                match c {
+                    '\'' | '#' | ';' | ',' => name.extend(['\\', c]),
+                    c if c.is_ascii_alphanumeric() => name.push(c),
+                    _ => {}
+                }
+            }
+            name
+        });
+        let iri = junk().prop_map(|junk| {
+            let allowed = |c: &char| !" \n<>\"{}\\".contains(*c);
+            format!(
+                "<a:{}>",
+                junk.replace("#", "")
+                    .chars()
+                    .filter(allowed)
+                    .collect::<String>()
+            )
+        });
+        let fragment = any_of(&["<a:x#ADD>", "<a:x#a'>"]);
+        let other = any_of(&["1", "'>'", "'x'@en-add"]);
+        prop_oneof![3 => string, 2 => name, 1 => iri, 1 => fragment, 1 => other]
+    }
+
+    /// Nothing, a space or a comment.
+    fn gap() -> impl Strategy<Value = String> + Clone {
+        let comment = junk().prop_map(|junk| format!("#{}\n", junk.replace('\n', " ")));
+        prop_oneof![4 => any_of(&["", " "]), 1 => comment]
+    }
+
+    fn operation() -> impl Strategy<Value = String> {
+        let parts = (term(), term(), gap(), gap());
+        let copy = any_of(&[
+            "ADD :g TO :h",
+            "aDd SILENT DEFAULT TO :h",
+            "COPY :g TO :g",
+            "MOVE :g TO :g",
+            "MOVE<a:g>TO:h",
+        ]);
+        let data = parts
+            .clone()
+            .prop_map(|(a, b, x, y)| format!("INSERT DATA {{{x}:s :p {a},{y}{b}}}"));
+        let triple_term = parts
+            .clone()
+            .prop_map(|(a, b, x, y)| format!("INSERT DATA {{ :s :p <<({x}:s :p {a}{y})>>, {b} }}"));
+        let filter = parts.clone().prop_map(|(a, b, x, y)| {
+            format!("INSERT {{ :x :p {a} }} WHERE {{ :s :p ?o FILTER(?o{x}<{y}{b}||true) }}")
+        });
+        let values = parts.prop_map(|(a, b, x, y)| {
+            format!("INSERT {{ ?s :p {a} }} WHERE {{{x}VALUES (?s ?o) {{ ({y}<a:s>{b}) }} }}")
+        });
+        prop_oneof![2 => copy, 2 => data, 1 => triple_term, 3 => filter, 1 => values]
+    }
+
+    #[test]
+    fn copies_of_graphs_are_found_exactly_where_the_parser_finds_them() {
+        let operations = prop::collection::vec((operation(), gap()), 1..4);
+        let mut runner = TestRunner::new(Config::default());
+        let (mut with, mut only_hidden) = (0, 0);
+        for _ in 0..2_000 {
+            let mut request = String::from("PREFIX : <a:>\n");
+            for (operation, gap) in operations.new_tree(&mut runner).unwrap().current() {
+                request.extend([&operation, &gap, ";"]);
+            }
+            if sparq_engine::parse_update_rec2013(&request).is_err() {
+                continue;
+            }
+            let upper = request.to_ascii_uppercase();
+            let mut words = ["ADD", "COPY", "MOVE"]
+                .into_iter()
+                .flat_map(|form| upper.match_indices(form))
+                .peekable();
+            let any = words.peek().is_some();
+            let expected = words.any(|(at, _)| starts_operation(&request, at));
+            assert_eq!(graph_copy(&request).is_some(), expected, "{request}");
+            with += u32::from(expected);
+            only_hidden += u32::from(any && !expected);
+        }
+        assert!(with > 250 && only_hidden > 250, "{with} {only_hidden}");
     }
 
     #[test]

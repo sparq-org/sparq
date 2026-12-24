@@ -1,7 +1,7 @@
 {
   "id": "origin-evaluator/client-skolem-iris",
   "families": ["skolem IRIs"],
-  "requirements": ["CRDT-BNODE-2", "CRDT-BNODE-3"],
+  "requirements": ["CRDT-BNODE-2", "CRDT-BNODE-3", "CRDT-UPD-BATCH-1"],
   "why": "The namespace under the skolem base is reserved. A client may use an IRI in it once it was minted, whether or not it is still visible, and no other, whether written or computed.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",

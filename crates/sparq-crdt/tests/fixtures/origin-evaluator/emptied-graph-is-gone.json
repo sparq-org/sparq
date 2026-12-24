@@ -1,7 +1,7 @@
 {
   "id": "origin-evaluator/emptied-graph-is-gone",
   "families": ["clear and drop"],
-  "requirements": ["CRDT-SCOPE-2", "CRDT-UPD-BATCH-1"],
+  "requirements": ["CRDT-SCOPE-2", "CRDT-UPD-1", "CRDT-UPD-BATCH-1"],
   "why": "The value is a set of quads, so a named graph exists while it holds one. Once g is emptied no solution of GRAPH ?g {} names it, in the same request and later. The concurrent quad B adds to g survives, as it would not under CLEAR.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",

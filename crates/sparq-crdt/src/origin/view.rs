@@ -9,11 +9,13 @@ use crate::quad::CanonicalQuad;
 use crate::skolem::{SkolemBase, SkolemId};
 use crate::state::{DatasetState, LocalDelta};
 use crate::CrdtError;
+use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 use sparq_core::Graph;
 use sparq_engine::{where_update_effects, QueryBudget, UpdateEffect};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::Ordering;
 
 /// The least un-merged change, in quads plus new terms, that is folded into the
 /// view's base. The limit grows with the dataset, because folding costs as much
@@ -100,8 +102,8 @@ impl QueryView {
     ///
     /// `envelope_bytes` looks up the canonical bytes of an envelope that is
     /// already incorporated, `None` if it is unknown or no longer held. It is
-    /// asked only about IRIs under the skolem base that are not in the view, to
-    /// tell whether they were ever minted.
+    /// asked at most once for each envelope that would have minted an IRI of the
+    /// request which is not in the view.
     pub fn evaluate(
         &self,
         state: &DatasetState,
@@ -116,8 +118,10 @@ impl QueryView {
             envelope_bytes,
             skolems: HashMap::new(),
             minted: HashSet::new(),
+            searched: HashSet::new(),
+            budget,
         };
-        let (deletes, inserts) = evaluation.run(&request::parse(request)?, budget)?;
+        let (deletes, inserts) = evaluation.run(&request::parse(request)?)?;
         Ok(state.prepare(inserts, deletes))
     }
 }
@@ -131,6 +135,9 @@ struct Evaluation<'a, F> {
     skolems: HashMap<BlankNode, NamedNode>,
     /// IRIs under the skolem base that are known to be minted.
     minted: HashSet<String>,
+    /// Envelopes whose minted IRIs are in `minted`.
+    searched: HashSet<EnvelopeId>,
+    budget: &'a QueryBudget,
 }
 
 impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_, F> {
@@ -139,7 +146,6 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
     fn run(
         mut self,
         operations: &[spargebra::Update],
-        budget: &QueryBudget,
     ) -> Result<(BTreeSet<CanonicalQuad>, BTreeSet<CanonicalQuad>), UpdateError> {
         let (mut deletes, mut inserts) = (BTreeSet::new(), BTreeSet::new());
         // What the operations so far lead to, once there is a next one to see it.
@@ -149,7 +155,7 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
                 self.check_reserved(&iri)?;
             }
             let view = working.as_ref().unwrap_or(self.graph);
-            let effects = where_update_effects(view, operation, None, budget)
+            let effects = where_update_effects(view, operation, None, self.budget)
                 .map_err(UpdateError::Evaluation)?
                 .expect("each operation is one DELETE/INSERT WHERE");
             let (deleted, inserted) = self.concrete(effects)?;
@@ -166,7 +172,8 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
 
     /// The well-formed quads of one operation's effects, as the replicated
     /// dataset names them. Templates may produce ill-formed quads, such as one
-    /// with a literal subject, which SPARQL leaves out.
+    /// with a literal subject or a blank node as predicate, which SPARQL leaves
+    /// out.
     fn concrete(
         &mut self,
         effects: Vec<UpdateEffect>,
@@ -189,12 +196,15 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
                 deleted.extend(quad);
             }
             for triple in inserts {
-                let slot = slot.clone().map(|name| self.skolemise(name));
-                let triple = triple.map(|term| self.skolemise(term));
-                let Some(quad) = quad(slot, triple) else {
+                let Some(quad) = quad(slot.clone(), triple) else {
                     continue;
                 };
-                self.check_minted(&quad)?;
+                let quad = self.skolemise(quad);
+                // `IRI()` or a `BASE` can build an IRI that the request text does
+                // not show.
+                for iri in iris(&quad) {
+                    self.check_reserved(iri)?;
+                }
                 let quad = CanonicalQuad::from_quad(&quad, self.context.limits.max_quad_bytes);
                 inserted.insert(quad.map_err(|e| match e {
                     // An expression can compute an RDF 1.2 term.
@@ -206,12 +216,23 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
         Ok((deleted, inserted))
     }
 
-    /// Replaces a blank node by its skolem IRI (`CRDT-BNODE-1/3`). The engine
-    /// has already given each scope that needs one its own fresh node.
-    fn skolemise(&mut self, term: Term) -> Term {
-        let Term::BlankNode(node) = term else {
-            return term;
-        };
+    /// Replaces each blank node by its skolem IRI (`CRDT-BNODE-1/3`).
+    fn skolemise(&mut self, mut quad: Quad) -> Quad {
+        if let NamedOrBlankNode::BlankNode(node) = quad.subject {
+            quad.subject = self.skolem(node).into();
+        }
+        if let Term::BlankNode(node) = quad.object {
+            quad.object = self.skolem(node).into();
+        }
+        if let GraphName::BlankNode(node) = quad.graph_name {
+            quad.graph_name = self.skolem(node).into();
+        }
+        quad
+    }
+
+    /// The skolem IRI of `node`. The engine has already given each scope that
+    /// needs one its own fresh node.
+    fn skolem(&mut self, node: BlankNode) -> NamedNode {
         let index = self.skolems.len() as u64;
         let iri = self.skolems.entry(node).or_insert_with(|| {
             let iri = self.context.skolem.mint(&SkolemId {
@@ -222,75 +243,126 @@ impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_,
             self.minted.insert(iri.as_str().to_owned());
             iri
         });
-        iri.clone().into()
-    }
-
-    /// Refuses a computed IRI under the skolem base that was never minted: a
-    /// request can build one with `IRI()` or a `BASE`.
-    fn check_minted(&mut self, quad: &Quad) -> Result<(), UpdateError> {
-        if let NamedOrBlankNode::NamedNode(iri) = &quad.subject {
-            self.check_reserved(iri.as_str())?;
-        }
-        self.check_reserved(quad.predicate.as_str())?;
-        match &quad.object {
-            Term::NamedNode(iri) => self.check_reserved(iri.as_str())?,
-            Term::Literal(literal) => self.check_reserved(literal.datatype().as_str())?,
-            _ => {}
-        }
-        if let GraphName::NamedNode(iri) = &quad.graph_name {
-            self.check_reserved(iri.as_str())?;
-        }
-        Ok(())
+        iri.clone()
     }
 
     /// Refuses `iri` if it lies under the skolem base and is not known to have
-    /// been minted (`CRDT-BNODE-3`).
+    /// been minted (`CRDT-BNODE-3`): neither a visible quad nor the envelope that
+    /// would have minted it, if that is still at hand, holds it.
     fn check_reserved(&mut self, iri: &str) -> Result<(), UpdateError> {
         if !self.context.skolem.is_reserved(iri) || self.minted.contains(iri) {
             return Ok(());
         }
-        if !self.is_minted(iri)? {
-            return Err(UpdateError::Refused(format!(
-                "<{iri}> is in the namespace reserved for skolem IRIs, and no such IRI was minted"
-            )));
+        check_time(self.budget)?;
+        if self.is_visible(iri) {
+            self.minted.insert(iri.to_owned());
+            return Ok(());
         }
-        self.minted.insert(iri.to_owned());
-        Ok(())
+        if let Some(id) = self.context.skolem.parse(iri) {
+            self.search(id.envelope)?;
+        }
+        if self.minted.contains(iri) {
+            return Ok(());
+        }
+        Err(UpdateError::Refused(format!(
+            "<{iri}> is in the namespace reserved for skolem IRIs, and no such IRI was minted"
+        )))
     }
 
-    /// True iff `iri` has been in the dataset, as far as the query view or an
-    /// envelope still at hand shows it.
-    fn is_minted(&mut self, iri: &str) -> Result<bool, CrdtError> {
+    /// True iff a quad of the dataset before the request has `iri` as a term.
+    fn is_visible(&self, iri: &str) -> bool {
         let term = Term::from(NamedNode::new_unchecked(iri));
-        let named = self.graph.named();
-        if self.graph.id_of(&term).is_some()
-            || named
+        // The dictionary may also hold terms of quads that are gone.
+        let occurs = |graph: &Graph| {
+            graph.id_of(&term).is_some_and(|id| {
+                [
+                    [Some(id), None, None],
+                    [None, Some(id), None],
+                    [None, None, Some(id)],
+                ]
                 .iter()
-                .any(|(name, graph)| *name == term || graph.id_of(&term).is_some())
-        {
-            return Ok(true);
+                .any(|pattern| !graph.store().scan(pattern).rows.is_empty())
+            })
+        };
+        occurs(self.graph)
+            || self
+                .graph
+                .named()
+                .iter()
+                .any(|(name, graph)| *name == term || occurs(graph))
+    }
+
+    /// Remembers all IRIs that the envelope `id` minted, if it is still at hand.
+    /// A request may name many of them.
+    fn search(&mut self, id: EnvelopeId) -> Result<(), CrdtError> {
+        if self.searched.contains(&id) {
+            return Ok(());
         }
-        let Some(id) = self.context.skolem.parse(iri) else {
-            return Ok(false);
-        };
-        let Some(bytes) = (self.envelope_bytes)(&id.envelope)? else {
-            return Ok(false);
-        };
-        let envelope = decode_recorded(&bytes, self.context.admission, self.context.limits)?;
-        let mentions = |quad: &Quad| {
-            Term::from(quad.subject.clone()) == term
-                || quad.object == term
-                || quad.predicate.as_str() == iri
-                || matches!(&quad.graph_name, GraphName::NamedNode(name) if name.as_str() == iri)
-        };
-        Ok(envelope
-            .adds()
-            .iter()
-            .any(|add| mentions(&add.quad.to_quad())))
+        if let Some(bytes) = (self.envelope_bytes)(&id)? {
+            let envelope = decode_recorded(&bytes, self.context.admission, self.context.limits)?;
+            let skolem = self.context.skolem;
+            for add in envelope.adds() {
+                let quad = add.quad.to_quad();
+                for iri in iris(&quad) {
+                    if skolem
+                        .parse(iri)
+                        .is_some_and(|minted| minted.envelope == id)
+                    {
+                        self.minted.insert(iri.to_owned());
+                    }
+                }
+            }
+        }
+        self.searched.insert(id);
+        Ok(())
     }
 }
 
-/// `None` if the terms cannot stand in those positions.
+/// Fails once `budget` has run out of time or was cancelled, as the engine does.
+fn check_time(budget: &QueryBudget) -> Result<(), UpdateError> {
+    let exceeded = |why| {
+        Err(UpdateError::Evaluation(format!(
+            "query budget exceeded ({why})"
+        )))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if budget
+        .deadline
+        .is_some_and(|at| std::time::Instant::now() >= at)
+    {
+        return exceeded("timeout");
+    }
+    if budget
+        .cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return exceeded("cancelled");
+    }
+    Ok(())
+}
+
+/// The IRIs in `quad`.
+fn iris(quad: &Quad) -> impl Iterator<Item = &str> {
+    let subject = match &quad.subject {
+        NamedOrBlankNode::NamedNode(iri) => Some(iri.as_str()),
+        NamedOrBlankNode::BlankNode(_) => None,
+    };
+    let object = match &quad.object {
+        Term::NamedNode(iri) => Some(iri.as_str()),
+        Term::Literal(literal) => Some(literal.datatype().as_str()),
+        _ => None,
+    };
+    let graph = match &quad.graph_name {
+        GraphName::NamedNode(iri) => Some(iri.as_str()),
+        _ => None,
+    };
+    let predicate = Some(quad.predicate.as_str());
+    [subject, predicate, object, graph].into_iter().flatten()
+}
+
+/// `None` if the terms cannot stand in those positions, or if the object is an
+/// ill-formed literal.
 fn quad(slot: Option<Term>, [subject, predicate, object]: [Term; 3]) -> Option<Quad> {
     let subject: NamedOrBlankNode = match subject {
         Term::NamedNode(iri) => iri.into(),
@@ -300,6 +372,13 @@ fn quad(slot: Option<Term>, [subject, predicate, object]: [Term; 3]) -> Option<Q
     let Term::NamedNode(predicate) = predicate else {
         return None;
     };
+    // `STRDT` can give these datatypes to a literal without a language.
+    let needs_language = [rdf::LANG_STRING, rdf::DIR_LANG_STRING];
+    if matches!(&object, Term::Literal(literal)
+        if literal.language().is_none() && needs_language.contains(&literal.datatype()))
+    {
+        return None;
+    }
     let graph = match slot {
         None => GraphName::DefaultGraph,
         Some(Term::NamedNode(name)) => name.into(),

@@ -1,7 +1,7 @@
 {
   "id": "origin-evaluator/with-and-using",
   "families": ["WITH and USING NAMED"],
-  "requirements": ["CRDT-UPD-WHERE-1"],
+  "requirements": ["CRDT-UPD-WHERE-1", "CRDT-UPD-1"],
   "why": "Each graph holds one triple. WITH :g reads g and writes g. USING :h under WITH :g reads h and still writes g. USING NAMED :h leaves the default graph empty and offers only h to GRAPH ?g. DELETE WHERE takes graphs from its pattern.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",

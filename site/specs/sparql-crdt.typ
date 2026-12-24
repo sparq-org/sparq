@@ -413,16 +413,18 @@ replaced, because the insertion already placed that older dot in the context.
 == Common evaluation transaction
 
 #proposal("CRDT-UPD-1")[
-  An origin-evaluator #strong[MUST] execute each accepted SPARQL Update operation as one local
-  transaction: (1) acquire an immutable origin snapshot `(view, context)`; (2) perform all
-  SPARQL dataset selection, `WHERE` evaluation, template substitution, validation, and
-  skolemisation against that snapshot; (3) compile the result to concrete add/remove delta
-  components; (4) reserve a durable origin journal sequence and any add-dot counters; and
-  (5) atomically persist the envelope, join it into local replica state, and record the journal
+  An origin-evaluator #strong[MUST] execute each accepted SPARQL Update request as one local
+  transaction that commits one envelope: (1) acquire an immutable origin snapshot
+  `(view, context)`; (2) perform all SPARQL dataset selection, `WHERE` evaluation, template
+  substitution, validation, and skolemisation against that snapshot and, from the second operation
+  on, the local result of those before it (`CRDT-UPD-BATCH-1`); (3) compile the result to concrete
+  add/remove delta components; (4) reserve a durable origin journal sequence and any add-dot
+  counters; and (5) atomically persist the envelope, join it into local replica state, and record the journal
   sequence before acknowledging success. A failure before commit #strong[MUST] leave all
   three durable records unchanged. If the delta has neither adds nor removes, the origin-evaluator
-  #strong[MAY] acknowledge success without committing an envelope, unless the request carries an
-  idempotency key that the envelope has to record.
+  #strong[MUST] acknowledge success without committing an envelope, unless the request carries an
+  idempotency key. Then it #strong[MUST] commit the empty envelope, which is the result that a retry
+  under that key returns (`CRDT-UPD-RETRY-1`).
 ]
 
 The `basis` field in @sec-interchange records the data causal context of the immutable snapshot. It
@@ -494,21 +496,22 @@ English-language intention as “remove all stale things globally.”
 
 #proposal("CRDT-UPD-BATCH-1")[
   Operations in one SPARQL Update request #strong[MUST] be evaluated in source order against
-  the local result of preceding operations, as SPARQL requires. An implementation
-  #strong[MAY] join their data-delta fragments into one envelope only if the joined fragment
-  yields the same live store as that ordered evaluation, up to which fresh dots are minted, and
-  the entire request commits atomically. A later delete in the request may therefore remove dots added earlier in the
-  request; a later add uses a fresh surviving dot. In a joined envelope, an addition that a later
-  operation of the same request removes is omitted altogether, and no dot is minted for it.
+  the local result of preceding operations, as SPARQL requires. The origin-evaluator
+  #strong[MUST] join their data-delta fragments into one envelope, which commits the entire
+  request atomically. The joined fragment #strong[MUST] yield the same live store as that ordered
+  evaluation, up to which fresh dots are minted. An addition that a later operation of the same
+  request removes is omitted altogether, and no dot is minted for it; a later addition uses a fresh
+  surviving dot.
 ]
 
 #proposal("CRDT-UPD-RETRY-1")[
   The pair `(origin, sequence)` #strong[MUST] identify one envelope. An origin #strong[MUST]
   return the previously committed result when retrying a request under an already committed
   application idempotency key, and #strong[MUST NOT] mint replacement dots. It #strong[MUST]
-  reject a different request under that key. An application that lets the origin forget a key
-  gives up this protection for it. Receivers
-  #strong[MUST] treat byte-identical duplicate envelope identities idempotently and
+  reject a different request under that key. Two requests are the same iff their texts are the same
+  sequence of bytes in UTF-8. The key is the origin's own durable record and not part of the
+  envelope. An application that lets the origin forget a key gives up this protection for it.
+  Receivers #strong[MUST] treat byte-identical duplicate envelope identities idempotently and
   #strong[MUST] reject the same identity with different canonical bytes.
 ]
 
@@ -584,8 +587,9 @@ delta.context = union(all adds[i].dot, all removes[i].dots)
 #proposal("CRDT-WIRE-2")[
   An envelope #strong[MUST] contain exactly the fields shown above; `adds` and `removes`
   #strong[MAY] be empty but not both empty unless the origin operation committed a semantic
-  no-op that still requires an idempotency record. Replica bytes #strong[MUST] use unpadded
-  base64url per #cite("RFC4648"); `epoch` #strong[MUST] use its shortest decimal string;
+  no-op under an idempotency key. Each `dots` array #strong[MUST] hold at least one dot. Replica
+  bytes #strong[MUST] use unpadded base64url per #cite("RFC4648"); `epoch` #strong[MUST] use its
+  shortest decimal string;
   `sequence` and dot counters #strong[MUST] use their shortest non-zero decimal string; each
   quad #strong[MUST] use canonical N-Quads form per #cite("NQUADS") and #cite("RDFC10"); and
   the complete document #strong[MUST] use the JSON Canonicalization Scheme #cite("RFC8785")

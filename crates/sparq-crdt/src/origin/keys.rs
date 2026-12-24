@@ -8,7 +8,8 @@
 //!
 //! A record is written *before* the journal commits its envelope, so a commit
 //! never goes without its key. A crash in between leaves a last record whose
-//! envelope was never committed; opening the log drops it.
+//! envelope was never committed; opening the log drops it. The journal tells
+//! which case it is, so before it is pruned a marker confirms the last record.
 
 use crate::envelope::{Admission, DeltaEnvelope, Limits};
 use crate::journal::{frame, sync_parent_dir, RecordReader};
@@ -21,6 +22,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 const REC_KEY: u8 = 4;
+/// Every record before this one belongs to a committed envelope.
+const REC_SETTLED: u8 = 5;
 
 pub(super) const MAX_KEY_BYTES: usize = 1024;
 
@@ -47,6 +50,8 @@ pub(super) struct KeyLog {
     /// `None` until the first key is recorded.
     file: Option<File>,
     end: u64,
+    /// Whether a [`REC_SETTLED`] record follows the last key.
+    settled: bool,
     entries: BTreeMap<String, Entry>,
 }
 
@@ -62,6 +67,7 @@ impl KeyLog {
             path,
             file: None,
             end: 0,
+            settled: true,
             entries: BTreeMap::new(),
         };
         if !log.path.try_exists()? {
@@ -73,6 +79,8 @@ impl KeyLog {
         let len = file.metadata()?.len();
         let mut scan = RecordReader::new(BufReader::new(&file), len);
         let mut uncommitted = None;
+        // The last record, if its envelope is pruned and no marker follows.
+        let mut unconfirmed = None;
         loop {
             let start = scan.offset;
             let Some((record_type, payload_offset)) = scan.next_record()? else {
@@ -88,6 +96,11 @@ impl KeyLog {
                     reason: "idempotency log: names an envelope the journal does not have".into(),
                 });
             }
+            unconfirmed = None;
+            log.settled = record_type == REC_SETTLED;
+            if log.settled && scan.payload.is_empty() {
+                continue;
+            }
             if record_type != REC_KEY {
                 return Err(corrupt("unexpected record type"));
             }
@@ -98,13 +111,13 @@ impl KeyLog {
             if id.replica() != replica.id() {
                 return Err(corrupt("belongs to another replica"));
             }
-            let committed = replica.frontier().contains(&id)
-                && replica
-                    .envelope_bytes(&id)?
-                    .is_none_or(|journalled| journalled == bytes);
-            if !committed {
-                uncommitted = Some(start);
-                continue;
+            match replica.envelope_bytes(&id)? {
+                Some(journalled) if journalled == bytes => {}
+                None if replica.frontier().contains(&id) => unconfirmed = Some(start),
+                _ => {
+                    uncommitted = Some(start);
+                    continue;
+                }
             }
             let entry = Entry {
                 request,
@@ -113,6 +126,14 @@ impl KeyLog {
                 len: bytes.len(),
             };
             log.entries.insert(key.to_owned(), entry);
+        }
+        if let Some(offset) = unconfirmed {
+            return Err(CrdtError::CorruptJournal {
+                offset,
+                reason: "idempotency log: the journal was pruned without it, so the last key may \
+                         stand for an envelope that was never committed"
+                    .into(),
+            });
         }
         log.end = uncommitted.unwrap_or(scan.offset);
         if log.end < len {
@@ -156,10 +177,8 @@ impl KeyLog {
                 self.file.insert(file)
             }
         };
-        file.seek(SeekFrom::Start(self.end))?;
-        file.write_all(&record)?;
-        file.sync_data()?;
-        self.end += record.len() as u64;
+        append(file, &mut self.end, &record)?;
+        self.settled = false;
         let entry = Entry {
             request,
             sequence: envelope.sequence(),
@@ -170,6 +189,16 @@ impl KeyLog {
         Ok(())
     }
 
+    /// Durably confirms the last key, whose envelope is committed. Call it before
+    /// the journal is pruned.
+    pub(super) fn settle(&mut self) -> Result<(), CrdtError> {
+        if let Some(file) = self.file.as_mut().filter(|_| !self.settled) {
+            append(file, &mut self.end, &frame(REC_SETTLED, &[]))?;
+            self.settled = true;
+        }
+        Ok(())
+    }
+
     /// Forgets the keys `keep` rejects, given each key and the sequence it
     /// committed. Returns how many. The file is replaced atomically.
     pub(super) fn retain(
@@ -177,7 +206,7 @@ impl KeyLog {
         mut keep: impl FnMut(&str, u64) -> bool,
     ) -> Result<usize, CrdtError> {
         let before = self.entries.len();
-        let mut kept: Vec<(&String, &Entry)> = self
+        let kept: Vec<(&String, &Entry)> = self
             .entries
             .iter()
             .filter(|(key, entry)| keep(key, entry.sequence))
@@ -186,8 +215,6 @@ impl KeyLog {
         let Some(file) = self.file.as_mut().filter(|_| dropped > 0) else {
             return Ok(0);
         };
-        // Sequence order is the order they were recorded in.
-        kept.sort_by_key(|(_, entry)| entry.sequence);
         let tmp_path = self.path.with_extension("log.tmp");
         let mut tmp = OpenOptions::new()
             .read(true)
@@ -205,10 +232,11 @@ impl KeyLog {
             let offset = end - bytes.len() as u64;
             entries.insert(key.clone(), Entry { offset, ..*entry });
         }
-        tmp.sync_data()?;
+        append(&mut tmp, &mut end, &frame(REC_SETTLED, &[]))?;
         std::fs::rename(&tmp_path, &self.path)?;
         self.file = Some(tmp);
         self.end = end;
+        self.settled = true;
         self.entries = entries;
         sync_parent_dir(&self.path)?;
         Ok(dropped)
@@ -223,6 +251,15 @@ pub(super) fn decode_recorded(
     limits: &Limits,
 ) -> Result<DeltaEnvelope, CrdtError> {
     DeltaEnvelope::decode_with(bytes, admission, limits, Admission::check_recorded)
+}
+
+/// Durably writes `record` at `end` and moves `end` behind it.
+fn append(file: &mut File, end: &mut u64, record: &[u8]) -> Result<(), CrdtError> {
+    file.seek(SeekFrom::Start(*end))?;
+    file.write_all(record)?;
+    file.sync_data()?;
+    *end += record.len() as u64;
+    Ok(())
 }
 
 fn read(file: &mut File, entry: &Entry) -> Result<Vec<u8>, CrdtError> {

@@ -6,7 +6,7 @@ as plain JSON. `manifest.json` lists the files by conformance class:
 | Class | Needs |
 |---|---|
 | `replica` | accepting envelopes, joining a snapshot, moving to a later epoch |
-| `relay` | the frontier, serving what a peer lacks, pruning |
+| `relay` | accepting envelopes, the frontier, serving what a peer lacks, pruning. Some cases also join a snapshot, move to a later epoch or compare the dot store |
 | `origin-evaluator` | SPARQL Update requests |
 
 `tests/fixtures.rs` runs them against this crate. Passing them is a condition for claiming a class
@@ -38,6 +38,8 @@ its live dots.
 | `prune` | `at` checkpoints and drops the envelopes in `covered` |
 | `serve` | `at` hands a peer with frontier `known` exactly these envelopes, in any order. `complete` is false if the peer still needs a snapshot |
 | `update` | see below |
+
+Beside its action a rejected or refused step may have `because`, the reason, for the reader.
 
 `update` runs `request` at `at`, under the idempotency key `key` if there is one:
 

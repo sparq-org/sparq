@@ -236,8 +236,15 @@ impl OriginEvaluator {
 
     /// [`Replica::checkpoint`]. Retries still find pruned envelopes under
     /// their keys.
+    ///
+    /// Do not prune the directory of an evaluator through a plain [`Replica`]:
+    /// [`OriginEvaluator::open`] fails if it can no longer tell whether the last
+    /// key was committed.
     pub fn checkpoint(&mut self, prunable: &CausalSummary) -> Result<usize, CrdtError> {
         self.check_usable()?;
+        self.failed = true;
+        self.keys.settle()?;
+        self.failed = false;
         self.replica.checkpoint(prunable)
     }
 
@@ -456,18 +463,64 @@ mod tests {
         let mut a = open(&dir);
         keyed(&mut a, INSERT, "k1");
         drop(a);
-        let mut replica = Replica::open(
-            dir.path(),
-            ReplicaId::new(*b"a").unwrap(),
-            Admission::new(DatasetId::new(DATASET).unwrap(), 0),
-            Limits::default(),
-        )
-        .unwrap();
+        let mut replica = plain(&dir, b"a");
         steps::fail_next(Step::SyncDir);
         let path = dir.path().join(KEYS_FILE);
         assert!(matches!(
             KeyLog::open(path, &mut replica, &Limits::default()),
             Err(CrdtError::Io(_))
+        ));
+    }
+
+    /// Opens the directory as a plain replica.
+    fn plain(dir: &TempDir, id: &[u8]) -> Replica {
+        Replica::open(
+            dir.path(),
+            ReplicaId::new(id).unwrap(),
+            Admission::new(DatasetId::new(DATASET).unwrap(), 0),
+            Limits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_last_key_that_pruning_left_undecided_is_not_accepted() {
+        for confirmed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = open(&dir);
+            if confirmed {
+                keyed(&mut a, INSERT, "k");
+                a.checkpoint(&CausalSummary::new()).unwrap();
+            } else {
+                let envelope = a.replica.seal(a.replica.state().prepare([], [])).unwrap();
+                a.keys.record("k", keys::digest(INSERT), &envelope).unwrap();
+            }
+            drop(a);
+            // A plain replica takes the sequence, and prunes what it was used for.
+            let mut b = plain(&dir, b"a");
+            b.commit(b.state().prepare([], [])).unwrap();
+            let all = b.frontier().clone();
+            b.checkpoint(&all).unwrap();
+            drop(b);
+            match try_open(&dir) {
+                Ok(mut a) => assert!(confirmed && a.keys.get("k").unwrap().is_some()),
+                Err(CrdtError::CorruptJournal { offset: 0, .. }) => assert!(!confirmed),
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn keys_of_another_replica_are_not_accepted() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        keyed(&mut open(&dir), INSERT, "k");
+        assert!(matches!(
+            KeyLog::open(
+                dir.path().join(KEYS_FILE),
+                &mut plain(&other, b"b"),
+                &Limits::default()
+            ),
+            Err(CrdtError::CorruptJournal { reason, .. }) if reason.contains("another replica")
         ));
     }
 }
