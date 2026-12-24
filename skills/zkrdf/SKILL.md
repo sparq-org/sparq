@@ -355,6 +355,8 @@ A literal with an invalid value or another datatype has no value here.
   that a computed number is outside the range of the engine.
 - A query with `VERSION "1.1"` and such an expression is refused. It asks for
   other boolean values than this profile uses.
+- A query with HAVING and such an expression is refused. A comparison of a shown
+  variable counts as such an expression. Move the condition into a FILTER.
 
 ### Rows that can be missing
 
@@ -365,9 +367,10 @@ appears.
 - One time has a timezone and the other has none, and they are close enough that
   the timezone could change the result. The specification reads the missing
   timezone as UTC. Give all times a timezone to avoid this.
-- The operands of `=` or `!=` are of different kinds, for example `1 != "a"`.
-  The specification finds them unequal. Compare `STR(?x)` or `DATATYPE(?x)` if
-  the data mixes kinds.
+- The operands of `=` or `!=` are two literals of different kinds, for example
+  `1 != "a"`. The kinds are numbers, texts without a language tag, booleans and
+  times. The specification finds them unequal. Compare `STR(?x)` or
+  `DATATYPE(?x)` if the data mixes kinds.
 
 ## Shared answer verifier
 
