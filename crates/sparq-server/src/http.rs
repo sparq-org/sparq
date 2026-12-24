@@ -2584,7 +2584,7 @@ pub struct AppState {
     /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
     /// is feature-gated so the default AppState layout and request path remain unchanged.
     #[cfg(feature = "complete")]
-    completion_index: Arc<std::sync::RwLock<Option<(u64, sparq_text::CompletionIndex)>>>,
+    completion_index: Arc<std::sync::RwLock<Option<(u64, CachedCompletion)>>>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -4259,13 +4259,40 @@ const COMPLETION_DEFAULT_LIMIT: usize = 20;
 #[cfg(feature = "complete")]
 const COMPLETION_MAX_LIMIT: usize = 100;
 
-/// sq-lsp7k.9.3: stable wire names for `sparq_text::CandidateKind`.
+/// One generation's completion index, with its importance scores once a request ranks by them.
 #[cfg(feature = "complete")]
-fn completion_kind_name(kind: sparq_text::CandidateKind) -> &'static str {
-    match kind {
-        sparq_text::CandidateKind::Iri => "iri",
-        sparq_text::CandidateKind::LocalName => "localName",
-        sparq_text::CandidateKind::Label(_) => "label",
+struct CachedCompletion {
+    index: sparq_text::CompletionIndex,
+    #[cfg(feature = "complete-rank")]
+    importance: std::sync::OnceLock<sparq_text::Scores>,
+}
+
+#[cfg(feature = "complete")]
+impl CachedCompletion {
+    fn build(graph: &Graph) -> Self {
+        Self {
+            index: sparq_text::CompletionIndex::build(graph),
+            #[cfg(feature = "complete-rank")]
+            importance: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The best candidates, by importance when `ranked` (a request that `complete-rank` allows).
+    fn candidates(
+        &self,
+        graph: &Graph,
+        prefix: &str,
+        limit: usize,
+        ranked: bool,
+    ) -> Vec<sparq_text::Candidate> {
+        #[cfg(feature = "complete-rank")]
+        let scores = ranked.then(|| {
+            self.importance
+                .get_or_init(|| sparq_text::importance(graph))
+        });
+        #[cfg(not(feature = "complete-rank"))]
+        let (scores, _) = (None, (graph, ranked));
+        self.index.complete(prefix, limit, scores)
     }
 }
 
@@ -4276,12 +4303,13 @@ fn completion_kind_name(kind: sparq_text::CandidateKind) -> &'static str {
 #[cfg(feature = "complete")]
 fn completion_json(
     graph: &Graph,
-    index: &sparq_text::CompletionIndex,
+    completion: &CachedCompletion,
     prefix: &str,
     limit: usize,
+    ranked: bool,
 ) -> String {
-    let candidates: Vec<serde_json::Value> = index
-        .complete(prefix, limit, None)
+    let candidates: Vec<serde_json::Value> = completion
+        .candidates(graph, prefix, limit, ranked)
         .into_iter()
         .map(|candidate| {
             let term = graph.dict().term(candidate.id);
@@ -4292,7 +4320,7 @@ fn completion_json(
             serde_json::json!({
                 "iri": iri,
                 "key": candidate.key,
-                "kind": completion_kind_name(candidate.kind),
+                "kind": candidate.kind.name(),
                 "score": candidate.score,
             })
         })
@@ -4305,9 +4333,12 @@ fn completion_json(
 ///
 /// The handler pins one immutable graph generation. A generation-matched AppState cache answers
 /// directly; otherwise `CompletionIndex::build` runs on the blocking pool and the resulting
-/// `(generation, index)` replaces the stale entry. Scores are intentionally `None` in v1 (wire
-/// score `0.0`); rank injection and incremental reconciliation are follow-ups. `limit` defaults to
-/// 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+/// `(generation, index)` replaces the stale entry; incremental reconciliation is a follow-up.
+/// `limit` defaults to 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+///
+/// `rank=importance` (feature `complete-rank`) orders candidates by PageRank, computed on the
+/// first such request of a generation. Otherwise every score is `0.0`. Any other `rank`, or
+/// this one without the feature, is `400`.
 ///
 /// Double opt-in: the route is compiled only with `complete` and returns `404` unless
 /// [`ServerConfig::complete`] is set (`--complete` / `SPARQ_COMPLETE=1`). It is a read surface,
@@ -4334,6 +4365,11 @@ async fn complete_endpoint(
         },
         None => COMPLETION_DEFAULT_LIMIT,
     };
+    let ranked = match params.get("rank").map(String::as_str) {
+        None => false,
+        Some("importance") if cfg!(feature = "complete-rank") => true,
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "unsupported completion rank"),
+    };
 
     let pin = state.current();
     let generation = pin.number();
@@ -4348,15 +4384,15 @@ async fn complete_endpoint(
                     return text_response(
                         StatusCode::OK,
                         "application/json; charset=utf-8",
-                        completion_json(pin.snapshot(), index, &prefix, limit),
+                        completion_json(pin.snapshot(), index, &prefix, limit, ranked),
                         false,
                     );
                 }
             }
         }
 
-        let rebuilt = sparq_text::CompletionIndex::build(pin.snapshot());
-        let body = completion_json(pin.snapshot(), &rebuilt, &prefix, limit);
+        let rebuilt = CachedCompletion::build(pin.snapshot());
+        let body = completion_json(pin.snapshot(), &rebuilt, &prefix, limit, ranked);
         let mut cached = cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -13945,22 +13981,5 @@ mod from_env_tests {
         std::env::remove_var("SPARQ_COMPLETE");
         let cfg = result.expect("SPARQ_COMPLETE=1 must succeed");
         assert!(cfg.complete, "SPARQ_COMPLETE=1 must enable completion");
-    }
-
-    #[cfg(feature = "complete")]
-    #[test]
-    fn completion_candidate_kinds_have_stable_wire_names() {
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Iri),
-            "iri"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::LocalName),
-            "localName"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Label(1_u32)),
-            "label"
-        );
     }
 }

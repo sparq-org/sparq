@@ -1177,8 +1177,11 @@ array in deterministic rank/key/id/source order:
 ```
 
 `kind` is `iri`, `localName`, or `label`. One entity may appear more than once when multiple keys
-or sources match. v1 passes no external rank scores, so `score` is `0.0`; PageRank-backed ranking
-is a separate composition step. The server pins one immutable generation, lazily builds its
+or sources match. `score` is `0.0` unless the request ranks. `&rank=importance` (build with
+`complete-rank`) puts the best-connected entities first: `score` is then the entity's PageRank in
+the default graph, computed on the first ranked request of a generation and cached with the index.
+An IRI used only as a predicate scores `0.0`. Any other `rank`, or this one in a build without the
+feature, is `400`. The server pins one immutable generation, lazily builds its
 `CompletionIndex` on the blocking pool, caches it in `AppState`, and rebuilds when a later update
 publishes a different generation. Thus a successful update is visible to the next completion
 request without serving stale candidates.
@@ -1610,7 +1613,7 @@ env overrides the default.
 | `--time-travel-max-age SECS` | `SPARQ_TIME_TRAVEL_MAX_AGE` | off | (feature) age-out window |
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
-| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<prefix>&limit=<k>` IRI/local-name/label prefix completion from a generation-cached index; read-gated — see "IRI/label prefix completion" (sq-lsp7k.9.3) |
+| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<prefix>&limit=<k>[&rank=importance]` IRI/local-name/label prefix completion from a generation-cached index; read-gated — see "IRI/label prefix completion" (sq-lsp7k.9.3) |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
@@ -1965,7 +1968,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   `sparq-introspect` dependency for `POST /facets`, still gated at runtime by `--facets`;
   `facets-numeric` (default **off**) implies it and adds numeric ranges to the response.
   `complete` (default **off**, `sq-lsp7k.9.3`) pulls `sparq-text` with its default
-  features disabled and serves `GET /complete`, still gated at runtime by `--complete`.
+  features disabled and serves `GET /complete`, still gated at runtime by `--complete`;
+  `complete-rank` (default **off**) implies it, pulls `sparq-algos` and adds `rank=importance`.
   Run feature tests: `cargo test -p sparq-server --features time-travel` / `--features geo` /
   `--features federation-descriptors` / `--features facets` / `--features complete`.
 - **Named graphs are real (since conformance round 3).** The engine stores the FULL dataset

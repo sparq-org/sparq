@@ -48,6 +48,12 @@
   features: "complete"
   test: true
 
+# The default-OFF `rank=importance` parameter of the same route.
+- name: "sparq-server (complete-rank — PageRank order on GET /complete)"
+  crate: "sparq-server"
+  features: "complete-rank"
+  test: true
+
 # sq-21kp: the OPT-IN per-query access audit log (CDMC CD-2 /
 # ISO 27001 A.8.15 / EU CRA logging) — exercises tests/audit_log.rs, which is
 # `#![cfg(feature = "audit-log")]` and so never ran under the default build.
