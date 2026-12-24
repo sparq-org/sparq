@@ -2,8 +2,9 @@
 //! already obtained; instead an admin advances the epoch, minting a fresh topic,
 //! read secret, and publisher set, and distributing new capabilities only to
 //! remaining members. This module models the *signed transition record* that
-//! authorizes that advance — the admin-authenticated statement a broker observes
-//! before it swaps routing/admission state (§8.4 `EpochAdvance`).
+//! authorizes that advance for repository members. It names the repository and
+//! branch, so it is never sent to a broker in the clear: the broker acts on the
+//! separately signed [`crate::broker_protocol::EpochAdvance`] (§8.4).
 //!
 //! The transition binds the old/new epoch, old/new topics, the new
 //! verification-key set, and the history policy under an admin signature (§8.3).
