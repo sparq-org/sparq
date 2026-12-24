@@ -63,6 +63,14 @@ Use `Imported::import_linkable` and opt in with `Inputs { allow_linkable: true, 
 The proof value appends each big-endian field digest and fixed-width signature in increasing digest order. Agreements use the same order. The verifier checks each signature and binds the exact pairs to the request.
 The circuit folds the recomputed digests into the public input and retains the fresh dataset commitment, all requested checks and the same holder setup validation.
 
+## Post-quantum method
+
+`urn:sparq:vcq:method:exact-whir:v1` proves the same exact relation without Groth16 and without Baby Jubjub issuer signatures. Soundness and zero knowledge rest on hash functions only: a blinded Spartan sumcheck and a hiding WHIR commitment ([`sparq-whir`](../sparq-whir/README.md)) in the Johnson-bound regime. There is no setup: holder and verifier each compile the request shape, and the verification key is a digest of those matrices and the proof parameters.
+
+Each issuer is an ML-DSA-44 key with a signed Poseidon2 registry root (`IssuerKey::Registry { key, root }`). The verifier checks the root signature natively. Each live slot proves membership of its private credential message under one listed root, so no signature is revealed and presentations stay unlinkable. The dataset commitment is a Poseidon2 hash with a uniform field blinder. Holder binding uses a hash holder key (`registry::holder_multikey`); the proof shows knowledge of its preimage. Reusable agreements (`input_commitment`) and linkable suites are refused.
+
+Issue with `columns::registry::issue`, build a `Registry`, sign its root and hand the holder a `Membership`. The holder calls `Imported::import_registry`. Use `StoredRequest::create_pq`, `read_pq`, `present_pq` and `verify_pq`, or `pq::prove` and `pq::verify` directly. Proofs have one fixed length per shape. They are much larger than Groth16 proofs; set `max_bytes` from `pq::PROOF_BOUND`.
+
 ## Setup and trust model
 
 The `algebra-bn254-v12` profile labels the ordered constraint convention in requests and proof statements. Local matrix validation checks the actual order for every setup. Upgrade both endpoints together. The profile change alone preserves existing credential encodings. Regenerate setup, record the compiler revision alongside the artifact and verifier key pins in trusted configuration and recreate outstanding requests. The setup header carries no compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`. It rejects earlier profiles before download and validates the artifact, but `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.

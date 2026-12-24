@@ -403,6 +403,26 @@ The routing driver includes both native schemes alongside hidden age,
 join-absence, payment-bag and group-count. `Approved::constraints()` reports
 the matrix size. Linkable proof bytes include all digest and signature pairs.
 
+### Post-quantum exact answers
+
+Use `urn:sparq:vcq:method:exact-whir:v1` when both the issuer signatures and the
+proof's soundness must be post-quantum. It answers the same queries as the hidden
+exact method, with the same disclosures, and needs no setup.
+
+1. Issuers publish an ML-DSA-44 key and sign a registry root over their credential
+   messages: `columns::registry::issue`, `Registry::new`, `Registry::sign`. Give the
+   holder the credential and its `Registry::membership`.
+2. The verifier lists `IssuerKey::Registry { key, root }` issuers only (no mixing with
+   other key kinds) and calls `StoredRequest::create_pq`. `max_bytes` must cover
+   `sparq_zk_exact::pq::PROOF_BOUND`.
+3. The holder reads with `StoredRequest::read_pq` and independently resolved issuers,
+   imports with `Imported::import_registry`, and presents with `present_pq`. For holder
+   binding, put `registry::holder_multikey(&secret)` in the credential and pass the
+   secret in `Inputs::keys`.
+4. The verifier calls `verify_pq` on the stored request.
+
+Agreements (`input_commitment`) and linkable suites are refused under this method.
+
 ### General exact queries
 
 The [v12 upgrade](#exact-bounded-answers) applies to every schema, including closed
