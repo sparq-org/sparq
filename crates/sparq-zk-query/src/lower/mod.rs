@@ -17,6 +17,7 @@ mod expr_test_support;
 #[cfg(test)]
 mod expr_tests;
 mod n0;
+mod construct;
 mod closed;
 mod closed_group;
 mod closed_graph;
@@ -32,6 +33,14 @@ pub(crate) const MAX_NODES: usize = 256;
 
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
+    lower_with_table_rows(query, bounds, None)
+}
+
+pub(crate) fn lower_with_table_rows(
+    query: &str,
+    bounds: Bounds,
+    table_rows: Option<&[u32]>,
+) -> Result<Plan, Error> {
     let capacity = bounds.capacity()?;
     let parsed = SparqlParser::new()
         .with_preserved_path_sequences()
@@ -50,16 +59,32 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             "FROM".into()
         }));
     }
+    let mut template = Vec::new();
     let (mut pattern, form) = match parsed {
         spargebra::Query::Select { pattern, .. } => (pattern, ResultForm::Select),
         spargebra::Query::Ask { pattern, .. } => (pattern, ResultForm::Ask),
-        spargebra::Query::Construct { .. } => return Err(Error::Unsupported("CONSTRUCT".into())),
+        spargebra::Query::Construct {
+            pattern,
+            template: triples,
+            ..
+        } => {
+            template = triples;
+            (pattern, ResultForm::Construct)
+        }
         spargebra::Query::Describe { .. } => return Err(Error::Excluded("DESCRIBE".into())),
     };
     n0::check_exclusions(&pattern)?;
     let mut disclosure = crate::disclosure::Disclosure::default();
     if form == ResultForm::Select {
         disclosure.order = crate::disclosure::order(&mut pattern)?;
+        // Only terminal REDUCED chooses set equality at release. Elsewhere
+        // retain every occurrence for OFFSET and aggregates, as the engine does.
+        if let GraphPattern::Reduced { inner } = pattern {
+            pattern = GraphPattern::Distinct { inner };
+        }
+    } else if form == ResultForm::Construct {
+        // A final unsliced sort cannot change the graph. Slices stay in the plan.
+        crate::disclosure::order(&mut pattern)?;
     }
     let mut builder = Builder {
         plan: Plan {
@@ -67,17 +92,28 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             capacity,
             opening_profile: crate::capacity::OpeningProfile::default(),
             envelope_features: crate::plan::EnvelopeFeatures::default(),
+            issuer_suite: crate::plan::IssuerSuite::default(),
+            commitment_hash: crate::plan::CommitmentHash::default(),
             credential_quad_bounds: vec![],
             nodes: vec![],
             parameters: vec![],
             variable_names: vec![],
             result: 0,
             form,
+            template: Vec::new(),
             disclosure,
         },
     };
     builder.plan.result = builder.pattern(&pattern, true)?;
+    if form == ResultForm::Construct {
+        builder.construct(template)?;
+    }
     builder.plan.split_disclosure();
+    // The ceiling is provisional until the verifier's table buckets are installed.
+    if let Some(rows) = table_rows {
+        return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
+    }
+    builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
 }
 
@@ -193,7 +229,8 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), schema)
             }
-            G::Distinct { inner } | G::Reduced { inner } => {
+            G::Reduced { inner } => self.pattern(inner, outer),
+            G::Distinct { inner } => {
                 let input = self.pattern(inner, outer)?;
                 self.push(Operator::Distinct(input), self.schema(input))
             }

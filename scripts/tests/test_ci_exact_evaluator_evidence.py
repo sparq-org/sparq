@@ -269,11 +269,14 @@ class EvidenceGuards(unittest.TestCase):
         source = (Path(__file__).parents[2]
                   / "zk/sparql-evaluator/host/tests/actual_authenticated_rdf.rs").read_text()
         reasons = re.findall(r'#\[ignore = "([^"]+)"\]', source)
-        self.assertEqual(len(reasons), 5)
+        self.assertEqual(len(reasons), 8)
+        self.assertEqual(source.count("#[test]"), len(reasons))
+        self.assertIn("fn actual_authrdf_guest_checks_p256_inside_the_image()", source)
+        self.assertIn("fn actual_authrdf_guest_checks_mldsa44_inside_the_image()", source)
         for reason in reasons:
             self.assertIn("creates no receipt", reason)
         # Executor only: no prover, presentation, proof job or receipt export.
-        for forbidden in [".prove(", "prove_with_artifact", "Presentation", "PROOF_JOB",
+        for forbidden in [".prove(", "prove_with_artifact", "--receipt-kind", "Presentation", "PROOF_JOB",
                           "SPARQ_EVALUATOR_EVIDENCE_DIR", "support/evidence.rs"]:
             self.assertNotIn(forbidden, source)
         runner = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()

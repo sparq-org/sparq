@@ -65,16 +65,17 @@ fn run(v: &Value, enc: &Catalog, out: &mut Value) -> Result<(), Error> {
     }
     let data = [CredentialCells { quads }];
     out["stage"] = json!("evaluate");
-    let trace = evaluate(&p, &data, enc)?;
+    let mut trace = evaluate(&p, &data, enc)?;
     out["lengths"] = json!(trace
         .tables
         .iter()
         .map(|t| t.rows.len())
         .collect::<Vec<_>>());
     out["stage"] = json!("release");
-    let answer = Answer::release(&trace.result, &p, &vocabulary, enc)?;
+    let answer = trace.release(&p, &vocabulary, enc)?;
     out["answer"] = match &answer {
         Answer::Ask(v) => json!({"ask": v}),
+        Answer::Construct { ntriples } => json!({"resultGraph": ntriples}),
         Answer::Select { variables, rows } => json!({
             "vars": variables,
             "rows": rows.iter().map(|r| r.iter().map(|c| c.as_ref().map(ToString::to_string))

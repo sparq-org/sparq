@@ -49,9 +49,13 @@ fn client_config_with_alpn(alpn: &[&[u8]]) -> ClientConfig {
         let cert: CertificateDer<'_> = cert.expect("parse fixture CA");
         roots.add(cert).expect("add fixture CA to roots");
     }
-    let mut cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("TLS protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     cfg
 }
@@ -508,10 +512,14 @@ async fn tls_mtls_connpop_reads_binds_and_rebinds_client_cert_across_resumption(
     // default, and the server sends TLS 1.3 session tickets by default), reused across TWO connections
     // so the SECOND connection can resume the first via PSK.
     let with_cert = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots.clone())
-            .with_client_auth_cert(client_chain, client_key)
-            .expect("client auth config"),
+        ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS protocol versions")
+        .with_root_certificates(roots.clone())
+        .with_client_auth_cert(client_chain, client_key)
+        .expect("client auth config"),
     );
     let connector = TlsConnector::from(with_cert);
 
@@ -540,9 +548,13 @@ async fn tls_mtls_connpop_reads_binds_and_rebinds_client_cert_across_resumption(
     // connections yielding DIFFERENT bindings on the same server proves the binding is re-read
     // PER CONNECTION from that connection's own session state — a no-cert connection can NEVER inherit
     // another connection's certificate (the fail-closed property a cert-bound token relies on).
-    let no_cert = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let no_cert = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("TLS protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let body_b = whoami_body(&TlsConnector::from(Arc::new(no_cert)), addr).await;
     assert_eq!(
         body_b, "none",

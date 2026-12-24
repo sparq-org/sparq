@@ -22,9 +22,8 @@
 //! request. Only then does it consume the nonce, once. No earlier failure consumes
 //! it.
 //!
-//! Proving shares the exact APIs' prover-local session ceiling. The valid
-//! synthetic V5 witnesses of the direct execution tests fit it; that does not
-//! show every valid witness fits, and exceeding it yields no presentation.
+//! Proving uses a bounded [`session_limit`] selected by the issuer suite.
+//! Exceeding the limit yields no presentation.
 //!
 //! The one low-level genuine-receipt job, at `42d13fed`, timed out without a
 //! receipt. Separately, the generic VCQ adapter (`vcq_authenticated`) at frozen
@@ -34,7 +33,7 @@
 //! fits the ceiling nor that the other five declared tuples have retained
 //! proofs.
 //!
-//! [`check_query_profile`] rejects `GRAPH`, `DESCRIBE`, and dataset clauses (`FROM`,
+//! [`check_query_profile`] rejects `GRAPH` under the default mapping, `DESCRIBE`, and dataset clauses (`FROM`,
 //! `FROM NAMED`). Proving and both verification paths apply it to the request.
 //!
 //! Experimental, not externally audited. Neither provenance establishes
@@ -42,20 +41,21 @@
 //!
 //! [`verify_with_artifact`]: crate::authenticated_rdf::verify_with_artifact
 //! [`check_query_profile`]: crate::authenticated_rdf::check_query_profile
+//! [`session_limit`]: crate::authenticated_rdf::session_limit
 
 #[path = "open_issuers.rs"]
 mod open_issuers;
 pub use open_issuers::OpenIssuerRequest;
 
 use crate::v3::CheckedFailure;
-use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_serialized, verify_receipt};
+use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_with_limit, verify_receipt};
 use serde::{Deserialize, Serialize};
 use spargebra::{
     Query,
     algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression},
 };
 use sparq_proved_evaluator_model::authenticated_rdf::{
-    Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
+    Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
     dataset_commitment, validate_request,
 };
 use std::{
@@ -65,6 +65,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Prover-local ceiling for the verifier's issuer policy. The selective suites
+/// need separate budgets for per-statement signatures and BLS pairings.
+pub fn session_limit(suite: Cryptosuite) -> u64 {
+    match suite {
+        Cryptosuite::EcdsaSd2023 => 1 << 28,
+        Cryptosuite::Bbs2023 => 1 << 30,
+        _ => crate::DEFAULT_SESSION_LIMIT,
+    }
+}
+
 /// Proves V5 authentication and evaluation with an independently accepted guest.
 ///
 /// `guest` must be the approved V5 image; the exact V1–V3 image rejects V5
@@ -73,7 +83,7 @@ use std::{
 ///
 /// # Errors
 /// Rejects invalid requests or credentials, failed execution or proving
-/// (including executions above the shared session ceiling), non-Succinct
+/// (including executions above the suite session ceiling), non-Succinct
 /// receipts and receipts that do not bind to `witness.request`.
 pub fn prove_with_artifact(
     witness: &Witness,
@@ -84,22 +94,36 @@ pub fn prove_with_artifact(
     validate_request(&witness.request).map_err(|_| Error("invalid V5 proof request"))?;
     dataset_commitment(&witness.dataset, &witness.request.policy)
         .map_err(|_| Error("V5 private credentials rejected"))?;
-    let presentation = prove_serialized(witness, r0vm, &guest.artifact)?;
+    let presentation = prove_with_limit(
+        witness,
+        r0vm,
+        &guest.artifact,
+        session_limit(witness.request.policy.cryptosuite),
+    )?;
     checked_journal(&presentation, &witness.request, guest.image_id)?;
     Ok(presentation)
 }
 
 pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
 
-/// Checks the authenticated evaluator's default-graph profile on the host.
+/// Checks the query against the verifier-selected mapping.
 ///
 /// # Errors
-/// Rejects an unparsable query, `DESCRIBE`, `GRAPH`, and any dataset clause.
+/// Rejects an unparsable query, `DESCRIBE`, dataset clauses and unmapped `GRAPH`.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
-    check_query_text_profile(&request.query)
+    check_mapping(
+        &request.query,
+        request.policy.mapping
+            == sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs,
+    )
 }
 
+#[cfg(feature = "vcq-authenticated")]
 pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
+    check_mapping(query, false)
+}
+
+fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
     let query = spargebra::SparqlParser::new()
         .parse_query(query)
         .map_err(|_| Error("V5 query parse rejected"))?;
@@ -109,7 +133,7 @@ pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. } => pattern,
     };
-    if contains_graph(pattern) {
+    if !named && contains_graph(pattern) {
         return Err(Error(GRAPH_REFUSAL));
     }
     if matches!(query, Query::Describe { .. }) {
@@ -252,7 +276,7 @@ fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Err
 pub struct AnswerPresentation {
     /// The complete low-level presentation, including receipt metadata and journal.
     pub presentation: Presentation,
-    /// Detached Ed25519 signatures for the revealed entry point, otherwise absent.
+    /// Detached Ed25519, P-256 RDFC or ML-DSA-44 signatures in revealed mode.
     pub signatures: Option<Vec<Vec<u8>>>,
 }
 
@@ -425,7 +449,7 @@ fn verify_hidden(
 /// Verifies a revealed-mode V5 receipt and the presented issuer signatures.
 ///
 /// As [`verify_with_artifact`], and before the nonce is consumed, checks each
-/// presented `proofValue` (journal order, 64 bytes each) with strict Ed25519
+/// presented `proofValue` in journal order with the expected suite
 /// against the journal's signed message and the request table key it names.
 ///
 /// # Errors

@@ -302,6 +302,14 @@ mod tests {
         assert_eq!(serde_json::to_value(result).unwrap(), expected);
     }
     #[test]
+    fn construct_requires_a_native_plan() {
+        let policy = input().request.policy;
+        assert_eq!(
+            policy.plan("CONSTRUCT WHERE { ?s ?p ?o }").unwrap_err(),
+            "CONSTRUCT is outside the Node catalogue"
+        );
+    }
+    #[test]
     fn checked_key_refuses_unknown_plan_and_counterfeit_key() {
         let fixture = input();
         let r = request::restore(&fixture.request).unwrap();

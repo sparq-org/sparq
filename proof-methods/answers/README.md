@@ -3,32 +3,37 @@
 Research grade and externally unaudited. This unpublished Rust crate compares
 proof methods for the [answer specification](../../site/specs/zksparql-answers.typ).
 The existing circuit and guest keep their own protocols. The comparison uses a
-typed request and a local JSON presentation. JSON-LD and OpenID transport are
-outside this profile.
+typed request and a local JSON presentation. The transport is local even when
+the signed credential contains JSON-LD. See the [issuance comparison](../README.md#one-driving-licence-across-issuance-methods).
 
 ## Run the lender comparison
-
-From the repository root, run the following commands.
 
 ```sh
 cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example answers
 cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers
-cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers native_circuit_comparison -- --ignored --exact
+cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers -- --ignored --exact native_circuit_comparison native_ecdsa_lender --test-threads=1
 ```
 
-The last command and the live circuit row require the repository's pinned
+The last command and the live circuit rows require the repository's pinned
 `nargo`, `bb` and BN254 CRS. The example accepts a CRS directory as its first
 argument, defaulting to `sparq_noir_query_crs` under the system temporary directory.
-Unavailable methods print a named refusal. The issuer signs the same synthetic
-record under each suite. The paper's Q1 asks whether **any** payment was
-returned. The complete June–August 2026 record yields false. The positive ASK
-with a numeric filter yields true. The record contains the bank's completeness
-assertion. Q1 itself tests payment status and does not establish completeness.
-The zkRDF row refuses Q1 with `ZkRdf(FalseAsk)` because a disclosed view cannot
+Unavailable methods print a named refusal. The bank signs the same synthetic record under each suite.
+The circuit rows cover Poseidon2 Merkle and the [P-256 opening](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019).
+Set `Key::P256Rdfc` to the compressed key, put the output of `sign_p256` in `Wallet::ecdsa`
+and pass both byte limits to `Circuit::prepare_ecdsa`. The adapter resolves the method
+and recovers Appendix A signing bytes from the same credential used by full
+disclosure and the guest. Revealed mode exposes unsalted hashes.
+Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
+The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.
+The zkRDF row refuses Q1 with `ZkRdf(ResultNotProvable)` because a disclosed view cannot
 establish absence. It accepts the positive ASK with the amount hidden.
 
-Each query has one request. Each row models a separate verifier experiment so
-each can accept the same challenge once. The byte column measures the entire
+Each query has one request. The matrix crosses every method IRI with every
+issuance suite. A missing pairing prints `UnsupportedCryptosuite`. A supported
+pair can still refuse the query or require a configured proof backend.
+The decision column shows the verified result kind on acceptance. Each row
+uses a separate verifier so each can accept the same challenge once.
+The byte column measures the entire
 local presentation. In an application all methods and instances must share
 one durable, atomic challenge store.
 
@@ -36,14 +41,75 @@ one durable, atomic challenge store.
 
 All method names below have prefix `urn:sparq:vcq:method:`.
 
-| IRI suffix | Rust adapter | Mode and evidence |
-|---|---|---|
-| `noir-query:v1` | `Circuit::prepare` | Hidden or revealed, pinned query key and plan, suite credentials |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | Hidden, pinned image and succinct receipt, default graph only |
-| `full-disclosure:v1` | `FullDisclosure` | Disclosed, complete `eddsa-rdfc-2022` credentials |
-| `selective-disclosure:v1` | `SelectiveDisclosure` | Disclosed, derived `ecdsa-sd-2023` statements |
-| `zkrdf:v1` | `ZkRdf` | Disclosed, BBS-authenticated view with hidden terms and range proofs |
-| `development-replay:v5` | `ZkVm::development` | Disclosed, native guest relation replay with the entire witness, no receipt |
+| IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
+|---|---|---|---|
+| `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
+| `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
+| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
+| `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
+| `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
+| `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
+| `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
+| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
+| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
+| `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
+
+`DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
+Use `.with_suite(suite)` on each adapter to select another V5 suite. For
+zkVM execution, BBS pairing checks require the larger session limit selected
+by the host's `authenticated_rdf::session_limit(VmSuite::Bbs2023)`.
+
+Both TEE constructors return `Outcome<TeeAttestation>`. The prover attaches an `Enclave`
+with `.with_enclave(...)`. The verifier needs only the platform policy. The
+entry's `verificationKey` pins the accepted PCR0 or Confidential Space image digests.
+
+The V5 nonce is the digest of the entire request, including the query,
+audience, validity window and challenge. It also serves as the Nitro document's
+`nonce`, the second `eat_nonce` of a Confidential Space token and the presentation
+header of a disclosed BBS proof. Other disclosed credentials can answer a new
+request. Use `sparq_zk_answers::verify` to check the envelope and consume each
+challenge once across methods. The lower-level verifiers in `sparq-vcq-tee`
+and `sparq-vcq-disclosed` consume no challenges.
+
+For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
+`Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
+The guest verifies signatures in hidden mode and journals the suite identifier.
+The holder is a bearer. The receipt helper requests a succinct STARK without a wrapper.
+
+Use `Key::Es256` with a compressed P-256 public key for
+[VC-JOSE-COSE](https://www.w3.org/TR/vc-jose-cose/) compact JWS. Import with
+`verify_vc_jwt(compact, &request.issuer_policy(VmSuite::VcJwtEs256))` or
+issue with `sign_vc_jwt(payload, method, &key)`. Store the returned parts in
+`Wallet::vc_jwt`. The verifier checks the original encoded segments, a protected
+header containing only `typ` (`vc+jwt`), `alg` (`ES256`) and an authorized IRI
+`kid`, and the expanded issuer. Use the VC v2 context alone in an array,
+absolute IRIs for additional properties and safe integer JSON numbers. The
+offline loader names unsupported contexts on import. The profile excludes
+`aud` and `nbf`, checks `iss` when present and rejects `typ: application/vc+jwt`.
+It type-checks `iat` without mapping it to RDF. A signed `exp` in whole Unix
+seconds maps to the credential's `validUntil` as a UTC `xsd:dateTime`. If
+the payload supplies both, they must denote the same instant. Equivalent
+offsets yield one UTC statement. Use a SPARQL filter to compare expiry with
+a chosen instant. V5 does not check credential validity against a clock.
+
+For standalone V5 calls use `wallet.private_credentials(suite)?` for the TEE
+or guest and `wallet.disclosed_credentials(suite, &request.digest()?)?` for public evidence.
+The latter derives all available statements from the same `selective` or `bbs`
+wallet entries as the selective adapters. Only the holder and private evaluator
+receive base proofs. For BBS the public verifier requires zero hidden messages.
+ECDSA SD and BBS base proofs require exactly `mandatoryPointers == ["/issuer"]`
+for private evaluation and holder derivation. Public verification checks
+the signed mandatory statements by index and can accept other mandatory sets.
+
+Each declaration pins one suite. The verifier can offer the same IRI for
+several suites. The local JSON presentation identifies the selected pair with
+`method` and `suite`. The request digest binds the suite to each issuer key and
+the result kind to each offer. Regenerate earlier requests and presentations.
+Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
+disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
+dataset except that every ECDSA SD adapter, selective disclosure, `ZkRdf` and `ZkRdfAskV3`
+return `ResultKind::Contained`. The `ZkRdfMatches` extension returns
+`ResultKind::AuthenticatedMatches`, encoded as `authenticatedMatches`.
 
 To enable receipts, build the local helper with the
 [guest toolchain](../../zk/sparql-evaluator/README.md). Set `RISC0_SERVER_PATH`
@@ -55,8 +121,11 @@ cargo build --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-pro
 
 Pass the helper executable as the second demo argument and an independently
 approved `pin.json` from `export_authrdf_guest` as the third. The example uses the
-file's `image_id`, defaulting to the published V5 fixture ID. The helper compares
-it with its embedded guest. Without an explicit helper the example looks beside
+file's `image_id`, defaulting to the local V5 example fixture ID. The pinned
+guest checks for one blank proof subject and rejects the reserved issuer
+predicate in credential documents. Independently approve the guest pin before
+verifying receipts.
+The helper compares the pin with its embedded guest. Without an explicit helper the example looks beside
 the executable and also runs the separate development row.
 
 ## Verification contract
@@ -77,43 +146,183 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
+Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
+`Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
+before compiling a key.
 
-### Full disclosure and ECDSA selective disclosure
+### Full and selective disclosure
 
-These methods authenticate each credential before local evaluation.
+These methods accept one to four credentials. They check the count before
+processing credential contents and apply the V5 canonicalization work limits.
+They authenticate each credential before local evaluation.
+P-256 issuer and proof-scoped keys must be valid compressed SEC1 points
+with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. Selective disclosure commits to the sorted hashes
+shares V5's salted commitment. All RDFC issuers use Appendix A for signature
+input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
+original V5 encoding. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.
 
-The [W3C selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)
+The [W3C ECDSA selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)
 implementation operates on expanded RDF, P-256 and the mandatory pointer
 `/issuer` (root types, issuer edge and issuer properties). It uses a fresh
 proof-scoped signing key, HMAC-SHA-256 blank-node labels and tagged CBOR.
-Only the holder receives the base proof. The derived proof authenticates
+The selective adapter rejects repeated proof-scoped keys, including across
+different views. It orders views by their hash and then by the authenticated
+key bytes. Equal selective views from distinct keys are allowed. V5 also
+rejects repeated canonical documents. The selective proof authenticates
 mandatory statements and claims matching any query triple pattern. Selection
 checks constants and repeated variables, ignoring joins and filter selectivity.
 A broad pattern may disclose many statements. Patterns confined to the reserved
 issuer graph need no optional claims.
 
-Answers hold over the disclosed claims only. The unknown remainder is open
-world. A nonempty SELECT can omit other solutions. This method refuses negative
-ASK answers, empty SELECT results and absence-sensitive algebra such as MINUS,
-OPTIONAL, NOT EXISTS and aggregation with `RequiresCompleteDataset`. Neither
-disclosure method supplies zero knowledge or holder authentication.
+The [BBS baseline](https://www.w3.org/TR/vc-di-bbs/) uses the draft-15
+BLS12-381 SHA-256 byte API in `sparq-zkrdf`. It signs one message per
+non-mandatory statement. The proof configuration and mandatory statements
+supply the signed header. The presentation header binds the request digest.
+The selective adapter allows at most one BBS credential per authorized
+issuer IRI in each presentation, even when the issuer has several keys.
+The holder presents one credential for each issuer IRI in `Wallet::bbs`,
+used or not, and each counts toward the limit of four. It cannot drop unused
+ones cheaply, since a general SPARQL answer over the disclosed graphs does not
+record which credentials it used. From several of one issuer, the holder
+tries the choices first by issuer IRI, then by the hash of the canonical base
+document. A SELECT takes the first choice. An ASK takes the first under which
+it holds, and a failing choice moves to the next. Beyond
+`sparq_zkrdf::MAX_SELECTIONS` choices it returns `Rejection::SelectionLimit`.
+Variable GRAPH names can identify the resulting credential graphs.
+The anonymous holder-binding and pseudonym extensions are outside this profile.
+
+Both selective suites use RDFC-1.0 Appendix A identifiers when assigning
+blank-node pseudonyms and building the proof map for the disclosed graph.
+Verifiers recompute the identifiers from the disclosed RDF, escaping U+FFFE
+and U+FFFF in literals. The disclosed document and its commitment keep their
+existing encoding.
+
+Both suites issue and derive with `/issuer`. This includes the issuer's entire
+tree of nested blank nodes. Expanded RDF loses the origin of shared properties,
+so the issuer and its descendants must have a single incoming edge when they
+have properties. Named nodes below the issuer must be leaves. Derived verification
+uses the signed indexes and accepts additional mandatory statements.
+
+Both selective suites admit positive ASK queries only. A false ASK or any
+SELECT yields `RequiresCompleteDataset`. FILTER expressions may use
+only variables bound in every solution of their input. Both suites refuse
+absence-sensitive operators such as MINUS, OPTIONAL and NOT EXISTS.
+Neither disclosure method supplies zero knowledge or holder authentication.
 
 ### zkRDF
 
-Use [`sparq_zkrdf::issue`](../../crates/sparq-zkrdf/README.md) on ground N-Triples
-and put the credentials in `Wallet::zkrdf`. Supply trusted `Key::Bbs` keys in
-the request. The adapter orders these keys by verification method IRI for the
-view's issuer indices. It passes the audience, query and limits to the native
-verifier and compares the verified result and view commitment with the envelope.
+The [native profiles](../../crates/sparq-zkrdf/README.md) use separate BBS
+signing domains and term encodings. Store their credentials in `Wallet::zkrdf`.
+For original ASK use `sparq_zkrdf::issue(&issuer, triples)` with `Key::Bbs`.
+For matches
+use `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)` and authorize
+`Key::BbsMatches`. A `bbs-2023` credential cannot supply these term slots.
 
-The method supports positive basic graph patterns over the default graph,
-including hidden joins and integer or date bounds. The verifier learns statement
+The adapter orders issuer IRI, verification method IRI and key
+entries by verification method IRI. Keys must be unique. Each presentation
+contains one to four contributing credentials, at most one per issuer IRI.
+For ASK v3 and matches the holder first checks each credential against the
+offered suite, signing key and mandatory issuer statements. For alternative
+credentials of an issuer, each choice must satisfy the selected holder policy.
+Each view shows its credential type and the listed issuer on the same root. The
+adapter passes the audience, query and limits to the native verifier and
+compares the verified result and view commitment with the envelope.
+
+Both ASK methods require a basic graph pattern with optional integer or
+date comparisons and no modifiers. Matches also support UNION,
+VALUES, static term BIND, witnessed OPTIONAL and zoned timestamp bounds.
+The verifier learns statement
 positions, issuer indices, predicates, visible terms, equality patterns and bounds.
-SELECT preserves the projected bag over the holder-selected view. Hidden claims
-can add solutions. The commitment covers only that view, including its fresh
-placeholders. `Options::salt` has no effect on it.
+Use `ZkRdf` only for true ASK. Offer `ZkRdfMatches.declaration()` for
+nonempty SELECT and CONSTRUCT. This authenticates individual matches while
+allowing the overall answer to change as facts are added. SELECT supports
+DISTINCT, grouping keys and filled positive limits. CONSTRUCT reveals the
+full named projection. `nquads` holds sorted default-graph triples.
+The holder applies LIMIT to rows sorted lexically by N-Triples cells in
+projection order, including all named bindings for CONSTRUCT. A different
+unordered slice can also be valid.
+The commitment covers the view and fresh placeholders. `Options::salt` has no effect.
+
+By default the holder refuses rows missing an OPTIONAL witness or a
+provable comparison operand. To allow the holder to omit these rows,
+pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
+pass `&ZkRdfMatches` to `verify`. The answer must still be nonempty and
+fill any positive LIMIT. When a SELECT bag cannot be proved, the holder
+may try one match per tuple for queries without GROUP BY or LIMIT.
+
+With ordinary or available matches, projecting a signed position can
+reveal its join partners in another row. Equal hidden terms share a
+placeholder. To limit both disclosures, pass `&ZkRdfMatches.separate_masks()`
+to `prove` only. This also allows the omissions above. The holder considers
+rows in lexical projection order and skips conflicting uses of a position.
+It separates independent hidden bindings, even when equal. This may cost
+more range proofs. Required joins and credential roots remain linked.
+A short LIMIT or byte cap can cause refusal. The verifier slices the
+view in the same lexical projection order. Tied witnesses can differ.
+At a LIMIT boundary the holder may try other occurrences of the same
+tuple without replacement. Left-only OPTIONAL combinations of signed
+facts never contribute to a verified result.
+
+Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
+all matching witnesses in its chosen credentials and refuses incomparable
+operands, including issuer IRIs in wildcard comparisons. Keep `Key::Bbs`
+for original credentials. For one witness issue with
+`sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
+`Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
+and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
+unsupported operands, refuses directional query literals and returns
+`ResultKind::Contained`. The signing domains are separate.
+
+Upgrade matches verifiers first. Earlier verifiers under the same ordered
+identifier can reject positive rows if their signed facts also produce an
+unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
+Strict selection checks proof support after the engine applies the original
+scoped FILTERs. The verifier applies visible comparisons in the same scope.
+Hidden operands still require range proofs.
+
+ASK v3 and matches group equivalent providers by the facts they cover.
+Strict retries check repeated variables in potential input triples.
+Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
+refuses excess choices before the search.
+The bounded search can miss a feasible assignment. It prefers the eligible
+wallet's answer, falling back to the first feasible answer in issuer IRI
+and signed document hash order. For that answer it prefers fewer views,
+then smaller frames, then fewer disclosed facts. Each tried cover has a
+quota. Try larger covers if smaller ones fail the cap. Unsliced, ungrouped
+SELECT bags can retry one row per tuple after a failed proof or a row
+or byte overflow. The retry takes the remaining full selection budget
+minus one, with at least one trial. Prefer a feasible full answer.
+A reduction of the same answer still competes on cost. Count each
+successful document set once per answer. Weight ties by estimated group
+size. Bounded sampling can be uneven. Ranking can reveal that the search
+found no preferred proof. Search time depends on the wallet, so consider
+asynchronous delivery.
+The holder caches envelope room per answer for one request and accounts
+for multibase expansion.
+For these profiles, wallet-dependent refusals after admission use
+`Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)`.
+
+Original ASK retains detailed errors and the generic query restrictions.
+Original ASK, VM, circuit and disclosure verifiers reject a CONSTRUCT
+result or `authenticatedMatches` kind as `Rejection::Malformed` before
+validating the digest.
+SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER,
+`-1` is admissible while `- 1` and `+ 7` give `Rejection::UnsupportedQuery`.
+Keep refusal details local. Verify the received envelope against the
+original request. Native `Presentation::decode` also needs that request
+to recover the correct encoding from cached JSON.
+
+Original ASK statement indices reveal lexical rank. New matches and
+ASK v3 issuance uses HMAC-SHA-256 order with a suite key derived from
+the issuer secret. Verifiers rely on issuers to follow this order.
+Issuance order is fixed per issuer and suite, so known lines constrain
+which hidden lines can precede a disclosed line.
+Reissue older matches credentials to change their order. Views reveal
+graph sizes and stable positions can link presentations. Without DISTINCT,
+witness count and shape are visible. Multiplicities are lower bounds. The
+verifier relies on issuers deduplicating triples before signing.

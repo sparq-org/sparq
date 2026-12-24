@@ -1,0 +1,5 @@
+# LUBM Q12 per holder. holder: chair. primary: EmploymentCredential. tier: entailed.
+# Unchanged; ub:Chair (head of a department) and worksFor are asserted by the issuer.
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#>
+SELECT ?X ?Y WHERE { ?X rdf:type ub:Chair . ?Y rdf:type ub:Department . ?X ub:worksFor ?Y . ?Y ub:subOrganizationOf {{univ=<http://www.University0.edu>}} . }
