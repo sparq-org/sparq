@@ -513,3 +513,31 @@ fn provider_candidates_are_a_superset() {
         }
     }
 }
+
+#[test]
+fn literals_of_a_named_graph_do_not_hide_default_graph_bindings() {
+    // Every named graph has its own dictionary, so the two graphs give the same id to
+    // different literals. The index reads only the named graph here: it holds no
+    // opinion on `ex:loc` bindings of the default graph.
+    let mut trig = String::from(
+        "@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n@prefix ex: <http://ex/> .\n",
+    );
+    for i in 0..20 {
+        trig.push_str(&format!(
+            "ex:d{i} ex:loc \"POINT(0.{i} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    trig.push_str("ex:named {\n");
+    for i in 0..20 {
+        trig.push_str(&format!(
+            "ex:n{i} geo:asWKT \"POINT(40 {i})\"^^geo:wktLiteral .\n"
+        ));
+    }
+    trig.push('}');
+    let g = Graph::load_dataset(&trig, "trig").unwrap();
+    let q = format!(
+        "{PREFIXES} SELECT ?s WHERE {{ ?s ex:loc ?wkt . \
+         FILTER(geof:sfIntersects(?wkt, \"POLYGON((-1 -1, 1 -1, 1 1, -1 1, -1 -1))\"^^geo:wktLiteral)) }}"
+    );
+    assert_eq!(compare3(&g, &q).len(), 20);
+}
