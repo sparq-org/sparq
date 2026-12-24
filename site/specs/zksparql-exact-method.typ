@@ -415,7 +415,7 @@ FILTERs also fix variables, by the conditions below alone. These apply throughou
   [Others],[Fixed if all operands are],
 )
 
-A #dfn[number] here is the object of a `NUMERIC4` triple pattern on page 2, 6 or 7, a COUNT, a VALUES column of numeric literals, or ABS, ROUND, FLOOR, CEIL, `+`, `−` or `×` of numbers.
+A #dfn[number] here is the object of a `NUMERIC4` triple pattern on page 2, 6 or 7, a COUNT, a VALUES column of numeric literals, a variable that is a number in both arguments of a UNION, MIN, MAX or SAMPLE of a number, a copy of a number, or ABS, ROUND, FLOOR, CEIL, `+`, `−` or `×` of numbers.
 
 #rid("EXACT-48") With a wide schema word, compilation MUST also accept SELECT queries without DISTINCT or Slice that project one listed expression over one default-graph triple pattern with a constant predicate. `?x` is the object of page 5 (`schema:name`) unless the table says otherwise. Strings `s` have at most 128 bytes.
 
@@ -714,7 +714,7 @@ This section is non-normative.
 
 The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). All steps of the argument are *Assumed* (#mreq("VCQ-MTH-6")). #cite("ZKSPARQL-SECURITY"), section “Exact proof method”, gives the conditions of each property for classical and quantum adversaries.
 
-Soundness needs honest setup and destroyed secrets (#rref("EXACT-18")). S1 also needs CA1, the honest and complete issuer projection, for duplicate checks that compare graph digests and for status checks (#col("COL-37"), #col("COL-38")).
+Soundness needs honest setup and destroyed secrets (#rref("EXACT-18")). CA1, the honest and complete issuer projection, is also needed for S1, where duplicate checks compare graph digests, and for S4, where status is checked (#col("COL-37"), #col("COL-38")).
 
 = Privacy considerations <sec-exact-privacy>
 

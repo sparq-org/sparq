@@ -1604,14 +1604,14 @@ In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link(
     W3C Recommendation, 21 March 2017.
     https://www.w3.org/TR/2017/REC-xpath-functions-31-20170321/.]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
-    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 16 December 2026.
+    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 24 December 2026.
     Published on this site as `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
     Verifiable Credentials]. Unofficial Proposal Draft, 2026. Published on this site as
     `zk-merkle-cryptosuite`.]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #link("../zk-term-encodings/")[#emph[RDF Term
     Encodings and Primitive Profiles for Zero-Knowledge Proofs]]. Unofficial Proposal Draft,
-    16 December 2026. Published on this site as `zk-term-encodings`.]),
+    24 December 2026. Published on this site as `zk-term-encodings`.]),
 ))
 
 == Informative references <sec-refs-informative>
@@ -1646,7 +1646,7 @@ In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link(
     Context v1: https://github.com/w3c-ccg/vdl-vocab/blob/main/context/v1.jsonld.]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project.
     #link("../zk-signature-algorithms/")[#emph[Poseidon2 Signature Algorithms for Verifiable
-    Credentials]]. Unofficial Proposal Draft, 16 December 2026. Published on this site as
+    Credentials]]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zk-signature-algorithms`.]),
   ("ZKSPARQL-IMPL", [The sparq project.
     #link("../zksparql-implementation-report/")[#emph[Implementation Report for SPARQL Query

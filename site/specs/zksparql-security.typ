@@ -669,38 +669,38 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
 
 #references((
 ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #emph[Columnar Credentials for
-    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 16 December 2026.
+    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zk-columnar-credentials/")[`zk-columnar-credentials`].]),
 ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zk-merkle-cryptosuite/")[`zk-merkle-cryptosuite`].]),
 ("ZK-SIGNATURE-ALGORITHMS", [The sparq project. #emph[Poseidon2 Signature Algorithms for
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zk-signature-algorithms/")[`zk-signature-algorithms`].]),
 ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
-    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026.
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zk-term-encodings/")[`zk-term-encodings`].]),
 ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    Credentials]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-answers/")[`zksparql-answers`].]),
 ("ZKSPARQL-CIRCUIT", [The sparq project. #emph[Circuit Proof Method for SPARQL Query
-    Answers]. Unofficial Proposal Draft, 16 December 2026.
+    Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-circuit-method/")[`zksparql-circuit-method`].]),
 ("ZKSPARQL-CIRCUIT-OPENED-SCANS", [The sparq project. #emph[Opened Scans: an Extension
-    of the Circuit Proof Method for Indexed Merkle-Root Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    of the Circuit Proof Method for Indexed Merkle-Root Credentials]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-circuit-opened-scans/")[`zksparql-circuit-opened-scans`].]),
 ("ZKSPARQL-DISCLOSURE", [The sparq project. #emph[Disclosure Proof Methods for SPARQL
-    Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+    Query Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-disclosure-methods/")[`zksparql-disclosure-methods`].]),
 ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
-    Answers]. Unofficial Proposal Draft, 16 December 2026.
+    Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-exact-method/")[`zksparql-exact-method`].]),
 ("ZKSPARQL-TEE", [The sparq project. #emph[Trusted Execution Proof Method for SPARQL
-    Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+    Query Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-tee-method/")[`zksparql-tee-method`].]),
-("ZKSPARQL-ZKRDF", [The sparq project. #emph[zkRDF Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+("ZKSPARQL-ZKRDF", [The sparq project. #emph[zkRDF Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-zkrdf-method/")[`zksparql-zkrdf-method`].]),
-("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-zkvm-method/")[`zksparql-zkvm-method`].]),
 ("BCJZ-2021", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. #emph[The Provable Security
     of Ed25519: Theory and Practice]. IEEE Symposium on Security and Privacy, 2021.

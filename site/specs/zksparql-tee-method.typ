@@ -1603,9 +1603,9 @@ Merkle literal exclusion cites MRK-62 for suites outside this method.
     EdDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.
     https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/.]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 16 December 2026. `zksparql-answers`.]),
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. `zksparql-answers`.]),
   ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
-    Unofficial Proposal Draft, 16 December 2026. `zksparql-zkvm-method`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zksparql-zkvm-method`.]),
 ))
 
 == Informative references <sec-tee-refs-informative>
@@ -1660,23 +1660,23 @@ This section is non-normative.
     "2.0". https://trustedcomputinggroup.org/resource/tpm-library-specification/.]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
     Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft,
-    16 December 2026. `zk-columnar-credentials`.]),
+    24 December 2026. `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026.
     `zk-merkle-cryptosuite`.]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project.
     #link("../zk-signature-algorithms/")[#emph[Poseidon2 Signature Algorithms for Verifiable
-    Credentials]]. Unofficial Proposal Draft, 16 December 2026. `zk-signature-algorithms`.]),
+    Credentials]]. Unofficial Proposal Draft, 24 December 2026. `zk-signature-algorithms`.]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #link("../zk-term-encodings/")[#emph[RDF Term
     Encodings and Primitive Profiles for Zero-Knowledge Proofs]]. Unofficial Proposal Draft,
-    16 December 2026. `zk-term-encodings`.]),
+    24 December 2026. `zk-term-encodings`.]),
   ("ZKSPARQL-DISCLOSURE", [The sparq project. #emph[Disclosure Proof Methods for SPARQL
-    Query Answers]. Unofficial Proposal Draft, 16 December 2026. `zksparql-disclosure-methods`.]),
+    Query Answers]. Unofficial Proposal Draft, 24 December 2026. `zksparql-disclosure-methods`.]),
   ("ZKSPARQL-IMPL", [The sparq project.
     #link("../zksparql-implementation-report/")[#emph[Implementation Report for SPARQL Query
-    Answers over Verifiable Credentials]]. Non-normative report, 16 December 2026.
+    Answers over Verifiable Credentials]]. Non-normative report, 24 December 2026.
     `zksparql-implementation-report`.]),
   ("ZKSPARQL-SECURITY", [The sparq project. #link("../zksparql-security/")[#emph[Security
-    Analysis of the ZK-SPARQL Specifications]]. Informative, 16 December 2026.
+    Analysis of the ZK-SPARQL Specifications]]. Informative, 24 December 2026.
     `zksparql-security`.]),
 ))

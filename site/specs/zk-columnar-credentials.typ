@@ -763,9 +763,8 @@ both issuer IRI and graph digest.
 Projection (§3.3) to the graph it signs.
 
 #rid("COL-38") M MUST specify the issuer IRI equality test for
-#rref("COL-31") and make S1 (#msec("sec-statement")) conditional on CA1
-where it relies on graph digest comparison (#mreq("VCQ-DAT-5")) or on
-status entries (#rref("COL-37")).
+#rref("COL-31") and make S1 and S4 (#msec("sec-statement")) conditional on CA1, S1 where
+it relies on graph digest comparison (#mreq("VCQ-DAT-5")) and S4 where it relies on status entries (#rref("COL-37")).
 
 #rid("COL-41") For either EXACT method with holder binding,
 H MUST sign and O MUST verify
@@ -803,10 +802,13 @@ all three conditions. H/V MUST NOT fall back to the hidden method.
 
 + The request names `urn:sparq:vcq:method:exact-g16-linkable:compact:v2` and mode `revealed`.
 + It pins one issuer, one verification method IRI and one valid
-  issuer key of type `NativeIssuerKey` (#mreq("VCQ-REQ-10")) for that suite. The key uses
+  issuer key of the provisional type `NativeIssuerKey` for that suite. The key uses
   `publicKeyMultibase="u"||base64url(rawKey)` without padding.
 + It omits trust lists and sets the #exact("EXACT-3") parameters to
   satisfy `1≤minCredentials=maxCredentials≤4`.
+
+The published context and shapes do not define `NativeIssuerKey` yet, so Validate
+(#mreq("VCQ-ALG-3")) refuses such a request.
 
 #rid("COL-45") H MUST refuse a native-suite presentation unless the user
 explicitly consents to that request.
@@ -1245,16 +1247,16 @@ Credentials issued under an earlier suite need reissue.
     Datatypes]. W3C Recommendation, 5 April 2012.
     https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/.]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project. #emph[Poseidon2 Signature Algorithms for
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-signature-algorithms`, #link("../zk-signature-algorithms/").]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
-    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-term-encodings`, #link("../zk-term-encodings/").]),
   ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
     Answers]. Unofficial draft. Published on this site as `zksparql-exact-method`,
     #link("../zksparql-exact-method/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this site as
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zksparql-answers`, #link("../zksparql-answers/").]),
 ))
 
@@ -1268,10 +1270,10 @@ Credentials issued under an earlier suite need reissue.
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-merkle-cryptosuite`, #link("../zk-merkle-cryptosuite/").]),
   ("ZKSPARQL-IMPL", [The sparq project. #emph[Implementation Report for SPARQL Query Answers
-    over Verifiable Credentials]. Non-normative report, 16 December 2026. Published on this
+    over Verifiable Credentials]. Non-normative report, 24 December 2026. Published on this
     site as `zksparql-implementation-report`,
     #link("../zksparql-implementation-report/").]),
 ))

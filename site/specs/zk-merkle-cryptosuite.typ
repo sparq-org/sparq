@@ -910,13 +910,13 @@ The 14 December 2026 rewrite of the 10 October 2026 draft replaced `schnorr-pose
     Datatypes]. W3C Recommendation, 5 April 2012.
     https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/.]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project. #emph[Poseidon2 Signature Algorithms for
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-signature-algorithms`, #link("../zk-signature-algorithms/").]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
-    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-term-encodings`, #link("../zk-term-encodings/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this site as
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zksparql-answers`, #link("../zksparql-answers/").]),
 ))
 
@@ -936,10 +936,10 @@ The 14 December 2026 rewrite of the 10 October 2026 draft replaced `schnorr-pose
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),
   ("ZKSPARQL-IMPL", [The sparq project. #emph[Implementation Report for SPARQL Query Answers
-    over Verifiable Credentials]. Non-normative report, 16 December 2026. Published on this
+    over Verifiable Credentials]. Non-normative report, 24 December 2026. Published on this
     site as `zksparql-implementation-report`,
     #link("../zksparql-implementation-report/").]),
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
-    Specifications]. Informative. Version of 16 December 2026. Published on this site as
+    Specifications]. Informative. Version of 24 December 2026. Published on this site as
     `zksparql-security`, #link("../zksparql-security/").]),
 ))

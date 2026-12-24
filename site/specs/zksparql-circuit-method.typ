@@ -1771,10 +1771,10 @@ This section is non-normative.
   ("VC-DATA-INTEGRITY", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-data-integrity-20250515/")[Verifiable Credential Data Integrity 1.0]. W3C Recommendation, 15 May 2025.]),
   ("VC-DI-ECDSA", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-di-ecdsa-20250515/")[Data Integrity ECDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.]),
   ("XMLSCHEMA11-2", [World Wide Web Consortium. #link("https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/")[W3C XML Schema Definition Language (XSD) 1.1 Part 2: Datatypes]. W3C Recommendation, 5 April 2012.]),
-  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
-  ("ZK-SIGNATURE-ALGORITHMS", [sparq project. #link("../zk-signature-algorithms/")[Poseidon2 Signature Algorithms for Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.]),
-  ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026.]),
-  ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
+  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
+  ("ZK-SIGNATURE-ALGORITHMS", [sparq project. #link("../zk-signature-algorithms/")[Poseidon2 Signature Algorithms for Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026.]),
+  ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026.]),
+  ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
 ))
 
 == Informative references <sec-circ-refs-informative>
@@ -1787,9 +1787,9 @@ This section is non-normative.
   ("VC-DI-BBS", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/CRD-vc-di-bbs-20260910/")[Data Integrity BBS Cryptosuites v1.0]. W3C Candidate Recommendation Draft, 10 September 2026.]),
   ("VC-DI-EDDSA", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/")[Data Integrity EdDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.]),
   ("VC-JOSE-COSE", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/REC-vc-jose-cose-20261013/")[Securing Verifiable Credentials using JOSE and COSE]. W3C Recommendation, 13 October 2026.]),
-  ("ZK-COLUMNAR-CREDENTIALS", [sparq project. #link("../zk-columnar-credentials/")[Columnar Credentials for Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 16 December 2026.]),
-  ("ZKSPARQL-CIRCUIT-OPENED-SCANS", [sparq project. #link("../zksparql-circuit-opened-scans/")[Opened Scans: an Extension of the Circuit Proof Method for Indexed Merkle-Root Credentials]. Unofficial Proposal Draft, 16 December 2026.]),
-  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 16 December 2026.]),
+  ("ZK-COLUMNAR-CREDENTIALS", [sparq project. #link("../zk-columnar-credentials/")[Columnar Credentials for Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 24 December 2026.]),
+  ("ZKSPARQL-CIRCUIT-OPENED-SCANS", [sparq project. #link("../zksparql-circuit-opened-scans/")[Opened Scans: an Extension of the Circuit Proof Method for Indexed Merkle-Root Credentials]. Unofficial Proposal Draft, 24 December 2026.]),
+  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 24 December 2026.]),
   ("ZKSPARQL-LEAN", [sparq project. #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model of the SPARQL operator checks]. `formal/zk-sparql-lean`, commit `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, 13 December 2026.]),
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
     Specifications]. Informative. Published on this site as `zksparql-security`,

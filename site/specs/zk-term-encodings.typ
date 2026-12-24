@@ -754,7 +754,7 @@ remaining labels with the same prefixes.
     Datatypes]. W3C Recommendation, 5 April 2012.
     https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-merkle-cryptosuite`, #link("../zk-merkle-cryptosuite/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
     Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
@@ -768,10 +768,10 @@ remaining labels with the same prefixes.
     Specifications]. Informative. Published on this site as `zksparql-security`,
     #link("../zksparql-security/").]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #emph[Columnar Credentials for
-    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 16 December 2026. Published
+    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 24 December 2026. Published
     on this site as `zk-columnar-credentials`, #link("../zk-columnar-credentials/").]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project. #emph[Poseidon2 Signature Algorithms for
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-signature-algorithms`, #link("../zk-signature-algorithms/").]),
   ("ZKSPARQL-CIRCUIT", [The sparq project. #emph[Circuit Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as

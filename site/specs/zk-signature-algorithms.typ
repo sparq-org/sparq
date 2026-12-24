@@ -440,10 +440,10 @@ separation and maturity moved from Merkle. The state rules now cite #cite("SP800
   ("RFC8174", [Leiba, B. #emph[Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words].
     RFC 8174, IETF, May 2017. https://www.rfc-editor.org/rfc/rfc8174.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-merkle-cryptosuite`, #link("../zk-merkle-cryptosuite/").]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
-    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-term-encodings`, #link("../zk-term-encodings/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
     Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
@@ -470,7 +470,7 @@ separation and maturity moved from Merkle. The state rules now cite #cite("SP800
     Answers]. Proof method specification of this set. Published on this site as
     `zksparql-circuit-method`, #link("../zksparql-circuit-method/").]),
   ("ZKSPARQL-IMPL", [The sparq project. #emph[Implementation Report for SPARQL Query Answers
-    over Verifiable Credentials]. Non-normative report, 16 December 2026. Published on this
+    over Verifiable Credentials]. Non-normative report, 24 December 2026. Published on this
     site as `zksparql-implementation-report`,
     #link("../zksparql-implementation-report/").]),
 ))

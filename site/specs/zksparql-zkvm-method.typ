@@ -1107,10 +1107,10 @@ The first method draft dates to 14 December 2026. Decisions through 16 December 
     W3C Recommendation, 21 March 2017.]),
   ("ZK-MERKLE-CRYPTOSUITE", [sparq project.
     #link("../zk-merkle-cryptosuite/")[_Merkle-Root Cryptosuites for RDF Verifiable Credentials_].
-    Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026. `zk-merkle-cryptosuite`.]),
+    Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026. `zk-merkle-cryptosuite`.]),
   ("ZK-TERM-ENCODINGS", [sparq project.
     #link("../zk-term-encodings/")[_RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs_].
-    Unofficial Proposal Draft, 16 December 2026. `zk-term-encodings`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zk-term-encodings`.]),
   ("ZKSPARQL-ANSWERS", [sparq project.
     #link("../zksparql-answers/")[_SPARQL Query Answers over Verifiable Credentials_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-answers`.]),
@@ -1135,16 +1135,16 @@ This section is non-normative.
     W3C Recommendation, 15 May 2025.]),
   ("ZK-COLUMNAR-CREDENTIALS", [sparq project.
     #link("../zk-columnar-credentials/")[_Columnar Credentials for Zero-Knowledge Proofs over RDF_].
-    Unofficial Proposal Draft, 16 December 2026. `zk-columnar-credentials`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zk-columnar-credentials`.]),
   ("ZK-SIGNATURE-ALGORITHMS", [sparq project.
     #link("../zk-signature-algorithms/")[_Poseidon2 Signature Algorithms for Verifiable Credentials_].
-    Unofficial Proposal Draft, 16 December 2026. `zk-signature-algorithms`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zk-signature-algorithms`.]),
   ("ZKSPARQL-DISCLOSURE", [sparq project.
     #link("../zksparql-disclosure-methods/")[_Disclosure Proof Methods for SPARQL Query Answers_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-disclosure-methods`.]),
   ("ZKSPARQL-IMPL", [sparq project.
     #link("../zksparql-implementation-report/")[_Implementation Report for SPARQL Query Answers over Verifiable Credentials_].
-    Non-normative report, 16 December 2026. `zksparql-implementation-report`.]),
+    Non-normative report, 24 December 2026. `zksparql-implementation-report`.]),
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
     Specifications]. Informative. Published on this site as `zksparql-security`,
     #link("../zksparql-security/").]),

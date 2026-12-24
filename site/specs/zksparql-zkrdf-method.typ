@@ -1308,7 +1308,7 @@ This section is non-normative.
     Datatypes]. W3C Recommendation, 5 April 2012.
     https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/.]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this site as
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zksparql-answers`.]),
 ))
 
@@ -1328,10 +1328,10 @@ This section is non-normative.
     Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.
     https://www.w3.org/TR/2025/REC-vc-di-ecdsa-20250515/.]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
-    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 16 December 2026.
+    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 24 December 2026.
     Published on this site as `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on
     this site as `zk-merkle-cryptosuite`.]),
   ("ZKRDF", [Braun, C. H.-J.; Wright, J.; Käfer, T. #emph[Proving Soundness of SPARQL Query
     Results Using Selective Disclosure of RDF Datasets and Zero-Knowledge Proofs]. ESWC 2026,
@@ -1340,7 +1340,7 @@ This section is non-normative.
     Disclosure and Zero-Knowledge Proofs on Verifiable Credentials]. ESWC 2025, LNCS 15718,
     Springer, 2025. https://doi.org/10.1007/978-3-031-94575-5_21.]),
   ("ZKSPARQL-IMPL", [The sparq project. #emph[Implementation Report for SPARQL Query Answers
-    over Verifiable Credentials]. Non-normative report, 16 December 2026. Published on this site as
+    over Verifiable Credentials]. Non-normative report, 24 December 2026. Published on this site as
     `zksparql-implementation-report`.
     #link("../zksparql-implementation-report/")[../zksparql-implementation-report/]]),
 ))

@@ -835,11 +835,11 @@ The 16 December revision also changed reference counts (#rref("DISC-10")), datat
     W3C Recommendation, 15 May 2025.
   ]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #link("../zk-term-encodings/")[#emph[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]].
-    Unofficial Proposal Draft, 16 December 2026. Published as `zk-term-encodings`.]),
+    Unofficial Proposal Draft, 24 December 2026. Published as `zk-term-encodings`.]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #link("../zksparql-answers/")[#emph[SPARQL Query Answers over Verifiable Credentials]].
-    Unofficial Proposal Draft, 16 December 2026. Published as `zksparql-answers`.]),
+    Unofficial Proposal Draft, 24 December 2026. Published as `zksparql-answers`.]),
   ("ZKSPARQL-ZKVM", [The sparq project. #link("../zksparql-zkvm-method/")[#emph[zkVM Proof Method for SPARQL Query Answers]].
-    Unofficial Proposal Draft, 16 December 2026. Published as `zksparql-zkvm-method`.]),
+    Unofficial Proposal Draft, 24 December 2026. Published as `zksparql-zkvm-method`.]),
 ))
 
 == Informative references <sec-disc-refs-informative>
@@ -847,15 +847,15 @@ This section is non-normative.
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #link("../zksparql-security/")[#emph[Security Analysis of the ZK-SPARQL Specifications]].
-    Informative, 16 December 2026 snapshot. Published as `zksparql-security`.]),
+    Informative, 24 December 2026 snapshot. Published as `zksparql-security`.]),
   ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: A Faster
     Version of the Poseidon Hash Function]. AFRICACRYPT 2023.
     https://eprint.iacr.org/2023/323.]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar Credentials for Zero-Knowledge Proofs over RDF]].
-    Unofficial Proposal Draft, 16 December 2026. Published as `zk-columnar-credentials`.]),
+    Unofficial Proposal Draft, 24 December 2026. Published as `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #link("../zk-merkle-cryptosuite/")[#emph[Merkle-Root Cryptosuites for RDF Verifiable Credentials]].
-    Unofficial Proposal Draft, 16 December 2026. Published as `zk-merkle-cryptosuite`.]),
+    Unofficial Proposal Draft, 24 December 2026. Published as `zk-merkle-cryptosuite`.]),
   ("ZKSPARQL-IMPL", [The sparq project. #link("../zksparql-implementation-report/")[#emph[Implementation Report for SPARQL Query Answers over Verifiable Credentials]].
-    Non-normative report, 16 December 2026. Published as `zksparql-implementation-report`.]),
+    Non-normative report, 24 December 2026. Published as `zksparql-implementation-report`.]),
 
 ))
