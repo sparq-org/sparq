@@ -63,12 +63,12 @@ pub const RESULT_DOMAIN_TAG: &[u8] = b"sparq-mpc/disclosed-result/v1\0";
 pub const STATEMENT_DOMAIN_TAG: &[u8] = b"sparq-mpc/proof-statement/v1\0";
 
 /// Digest of the query text, byte for byte, and of each public parameter that is not part
-/// of the text, such as a threshold. The text is not normalised, so the parties must agree
-/// on the exact bytes.
-pub fn query_digest(query: &str, parameters: &[u64]) -> FieldWord {
-    let parameters: Vec<[u8; 8]> = parameters.iter().map(|p| p.to_be_bytes()).collect();
+/// of the text: a number, such as a threshold, as eight big-endian bytes, and a name in
+/// UTF-8. The text is not normalised, so the parties must agree on the exact bytes, and on
+/// which parameters there are and in what order.
+pub fn query_digest(query: &str, parameters: &[&[u8]]) -> FieldWord {
     let mut parts: Vec<&[u8]> = vec![query.as_bytes()];
-    parts.extend(parameters.iter().map(|p| p.as_slice()));
+    parts.extend(parameters);
     FieldWord::digest(QUERY_DOMAIN_TAG, &parts)
 }
 
@@ -188,7 +188,8 @@ fn random_bytes() -> [u8; 32] {
 /// What a run is about, fixed before any holder commits.
 ///
 /// The verifier builds this from its own challenge, query and roster, never from values the
-/// federation sent.
+/// federation sent. The roster names the holders of inputs only: the signatures say nothing
+/// about how many compute parties took part, or which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunTerms {
     challenge: VerifierChallenge,
@@ -829,7 +830,7 @@ mod tests {
     /// computed with an independent script, from the text of the specification.
     #[test]
     fn digests_match_the_specification() {
-        let query = query_digest("ASK { ?s ?p ?o }", &[100_000]);
+        let query = query_digest("ASK { ?s ?p ?o }", &[&100_000u64.to_be_bytes()]);
         let disclosed = result(
             &["s", "v"],
             vec![

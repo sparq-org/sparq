@@ -400,15 +400,25 @@ pub struct SignedFederatedResponse {
     pub openings: Vec<InputOpening>,
 }
 
-/// The terms of a signed run: the challenge, the query text with its threshold, and the
-/// roster of holders. The verifier builds them from its own values.
+/// The terms of a signed run: the challenge, the query text with its threshold and its join
+/// variable, and the roster of holders. The verifier builds them from its own values.
 pub fn signed_run_terms(
     query: &FederatedQuery<'_>,
     challenge: VerifierChallenge,
     roster: Vec<(HolderId, HolderPublicKey)>,
 ) -> Result<RunTerms, MpcError> {
-    let query = query_digest(query.federated_query, &[query.threshold]);
-    Ok(RunTerms::new(challenge, query, roster)?)
+    Ok(RunTerms::new(challenge, run_query_digest(query), roster)?)
+}
+
+/// The query digest with everything in the query that decides the answer.
+fn run_query_digest(query: &FederatedQuery<'_>) -> crate::FieldWord {
+    query_digest(
+        query.federated_query,
+        &[
+            &query.threshold.to_be_bytes(),
+            query.join_var.as_str().as_bytes(),
+        ],
+    )
 }
 
 /// [`run_federated`] with signed input commitments ([`crate::signed_outcome`]).
@@ -502,9 +512,9 @@ pub fn verify_signed_response(
 /// Check, as an auditor who may see the private inputs, that the verdict is the one the
 /// committed inputs give.
 ///
-/// Every holder must hand over its opening. A wrong verdict is refused, and that means that
-/// some party shared another input than it committed to, or deviated in the computation;
-/// the check cannot say who. It does not re-evaluate the disclosed join and does not spend
+/// Every holder must hand over its opening, with exactly one value. A wrong verdict is
+/// refused, and that means that some party shared another input than it committed to, or
+/// deviated in the computation; the check cannot say who. It does not re-evaluate the disclosed join and does not spend
 /// the challenge.
 pub fn audit_signed_response(
     response: &FederatedResponse,
@@ -515,11 +525,15 @@ pub fn audit_signed_response(
 ) -> Result<(), MpcError> {
     require_consistent(response, query, terms)?;
     let inputs = outcome.open_inputs(terms, &response_digest(response, terms), openings)?;
-    let total: u128 = inputs
-        .iter()
-        .flat_map(|(_, values)| values)
-        .map(|&v| u128::from(v))
-        .sum();
+    let mut total = 0u128;
+    for (_, values) in &inputs {
+        let [value] = values.as_slice() else {
+            return Err(MpcError::Protocol(
+                "audit: a holder must have committed to exactly one value".into(),
+            ));
+        };
+        total += u128::from(*value);
+    }
     if (total > u128::from(query.threshold)) != response.over_threshold {
         return Err(MpcError::Protocol(
             "audit: the verdict is not the one the committed inputs give".into(),
@@ -536,7 +550,7 @@ fn require_consistent(
     terms: &RunTerms,
 ) -> Result<(), MpcError> {
     let statement = &response.statement;
-    let consistent = *terms.query() == query_digest(query.federated_query, &[query.threshold])
+    let consistent = *terms.query() == run_query_digest(query)
         && statement.query == query.federated_query
         && statement.challenge == terms.challenge().as_word().as_be_bytes()
         && statement.disclosed_result == response.disclosed_result
@@ -868,29 +882,36 @@ mod tests {
         }
     }
 
+    fn signing_keys() -> Vec<HolderSigningKey> {
+        (1..=4)
+            .map(|i| HolderSigningKey::from_seed(&[i; 32]))
+            .collect()
+    }
+
+    /// The verifier's list of the four flatmates. It may have any order.
+    fn roster() -> Vec<(HolderId, HolderPublicKey)> {
+        four_flatmates([1; 4])
+            .iter()
+            .zip(&signing_keys())
+            .map(|(fm, key)| (fm.holder.id().clone(), key.public_key()))
+            .rev()
+            .collect()
+    }
+
     /// Four flatmates, their keys, and the terms their verifier builds.
     fn signed_run(
         salaries: [u64; 4],
         challenge: u8,
     ) -> (SignedFederatedResponse, RunTerms, FederatedQuery<'static>) {
         let flatmates = four_flatmates(salaries);
-        let keys: Vec<HolderSigningKey> = (1..=4)
-            .map(|i| HolderSigningKey::from_seed(&[i; 32]))
-            .collect();
         let mut word = [0u8; 32];
         word[31] = challenge;
         let challenge = VerifierChallenge::from_word(crate::FieldWord::from_be_bytes(word));
-        // The verifier may list the holders in any order.
-        let roster = flatmates
-            .iter()
-            .zip(&keys)
-            .map(|(fm, key)| (fm.holder.id().clone(), key.public_key()))
-            .rev()
-            .collect();
         let query = fed_query(100_000);
-        let terms = signed_run_terms(&query, challenge, roster).unwrap();
+        let terms = signed_run_terms(&query, challenge, roster()).unwrap();
         let backend = ShamirBackend::new_seeded(4, 0x7380).unwrap();
-        let signed = run_federated_signed(&backend, &flatmates, &query, challenge, &keys).unwrap();
+        let signed =
+            run_federated_signed(&backend, &flatmates, &query, challenge, &signing_keys()).unwrap();
         (signed, terms, query)
     }
 
@@ -954,23 +975,79 @@ mod tests {
             assert!(audit.is_err(), "change {i}");
         }
 
-        // Another threshold gives another meaning to the same verdict bit.
-        let other = fed_query(90_000);
+        // Another threshold gives another meaning to the same verdict bit, and another join
+        // variable to the same rows.
         let mut seen = InMemorySeenChallenges::new();
-        assert!(verify_signed_response(
-            &signed.response,
-            &signed.outcome,
-            &other,
-            &terms,
-            &mut seen
-        )
-        .is_err());
+        let other_join = FederatedQuery {
+            join_var: Variable::new_unchecked("other"),
+            ..fed_query(q.threshold)
+        };
+        for other in [fed_query(90_000), other_join] {
+            let other_terms = signed_run_terms(&other, *terms.challenge(), roster()).unwrap();
+            for terms in [&terms, &other_terms] {
+                seen = InMemorySeenChallenges::new();
+                let (response, outcome) = (&signed.response, &signed.outcome);
+                assert!(
+                    verify_signed_response(response, outcome, &other, terms, &mut seen).is_err()
+                );
+            }
+        }
         // The evidence of one run says nothing about another challenge.
         let (_, later, _) = signed_run([30_000, 28_000, 26_000, 24_000], 2);
         assert!(
             verify_signed_response(&signed.response, &signed.outcome, &q, &later, &mut seen)
                 .is_err()
         );
+    }
+
+    /// Every holder signs the response, whether it is right or not.
+    fn sign_by_all(
+        terms: &RunTerms,
+        response: &FederatedResponse,
+        commitments: Vec<crate::SignedCommitment>,
+        openings: &[InputOpening],
+    ) -> SignedOutcome {
+        let statement = response_digest(response, terms);
+        let signatures = signing_keys()
+            .iter()
+            .zip(openings)
+            .map(|(key, opening)| {
+                sign_outcome(terms, &commitments, &statement, key, opening).unwrap()
+            })
+            .collect();
+        SignedOutcome {
+            commitments,
+            signatures,
+        }
+    }
+
+    /// The audit wants one value from each holder, even where the sum would come out right.
+    #[test]
+    fn an_audit_refuses_a_holder_that_did_not_commit_to_one_value() {
+        let salaries = [30_000, 28_000, 26_000, 24_000];
+        let (signed, terms, q) = signed_run(salaries, 1);
+        for (first, accepted) in [
+            (vec![30_000], true),
+            (vec![], false),
+            (vec![15_000, 15_000], false),
+        ] {
+            let (commitments, openings): (Vec<_>, Vec<_>) = four_flatmates(salaries)
+                .iter()
+                .zip(&signing_keys())
+                .zip(salaries)
+                .enumerate()
+                .map(|(i, ((fm, key), salary))| {
+                    let values = if i == 0 { first.clone() } else { vec![salary] };
+                    commit_inputs(&terms, fm.holder.id(), key, &values).unwrap()
+                })
+                .unzip();
+            let outcome = sign_by_all(&terms, &signed.response, commitments, &openings);
+            let audit = audit_signed_response(&signed.response, &outcome, &q, &terms, &openings);
+            match audit {
+                Ok(()) => assert!(accepted),
+                Err(e) => assert!(!accepted && e.to_string().contains("exactly one value")),
+            }
+        }
     }
 
     /// If a holder shares another input than it committed to, the signatures still verify
@@ -985,21 +1062,8 @@ mod tests {
             evaluate(&backend, &four_flatmates(committed), &[0, 0, 0, 0], &q).unwrap();
         response.statement.challenge = signed.response.statement.challenge.clone();
         assert!(!response.over_threshold);
-        let statement = response_digest(&response, &terms);
         let commitments = signed.outcome.commitments.clone();
-        let signatures = signed
-            .openings
-            .iter()
-            .zip(1..)
-            .map(|(opening, i)| {
-                let key = HolderSigningKey::from_seed(&[i; 32]);
-                sign_outcome(&terms, &commitments, &statement, &key, opening).unwrap()
-            })
-            .collect();
-        let outcome = SignedOutcome {
-            commitments,
-            signatures,
-        };
+        let outcome = sign_by_all(&terms, &response, commitments, &signed.openings);
         let mut seen = InMemorySeenChallenges::new();
         verify_signed_response(&response, &outcome, &q, &terms, &mut seen).unwrap();
         let audit = audit_signed_response(&response, &outcome, &q, &terms, &signed.openings);

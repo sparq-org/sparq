@@ -312,7 +312,8 @@ met. It #strong[MUST NOT] silently downgrade to a weaker corruption model.
   The reference pipeline checks `n >= 2t + 1` fail-closed before any multiplication or
   comparison, and the security-model registry fail-closes rather than downgrading when a
   requested tier (for example dishonest majority) is unavailable. The pipeline accepts more
-  compute parties than holders and refuses fewer; it runs in one process, so showing the list
+  compute parties than holders and refuses fewer, and it refuses `t = 0`. The operators below
+  the pipeline can still be called with two parties. It runs in one process, so showing the list
   of parties to each holder is left to a deployment. The estate recon records
   that the #emph[normative] force of the refuse-to-run rule had not previously been pinned;
   this draft pins it as the MUST above.
@@ -795,7 +796,8 @@ o_i   = Sign( sk_i, H( "sparq-mpc/outcome-signature/v1\0",
 ```
 
 + The verifier fixes `terms` from its own nonce N, query digest and list of holders with their
-  public keys. No holder and no key may appear twice.
+  public keys. No holder and no key may appear twice. The list names the holders of inputs.
+  Compute-only parties (§3.2) do not sign, and the evidence says nothing about them.
 + Holder i draws 32 random bytes `r_i`, commits to its inputs `v_1` to `v_k` (each an unsigned
   64-bit big-endian integer), and publishes `C_i` and `s_i`. It keeps `r_i` and the inputs.
 + A holder #strong[MUST NOT] share an input before it has received a validly signed commitment
@@ -925,7 +927,10 @@ statement = H( "sparq-mpc/proof-statement/v1\0", N, query, key_set, result )
 ```
 
 - `text` is the query in UTF-8 as written, and `a_1` to `a_j` are its public parameters that the
-  text does not contain, such as a threshold, each as an unsigned 64-bit big-endian integer.
+  text does not contain: a number, such as a threshold, as an unsigned 64-bit big-endian
+  integer, and a name, such as the join variable without its question mark, in UTF-8. The
+  parties #strong[MUST] agree beforehand on which parameters there are and on their order. A
+  parameter that can change the answer #strong[MUST NOT] be left out.
 - `k_1` to `k_l` are the identifiers in K, sorted by their bytes and without duplicates (§4.4).
 - Each disclosed result `R` contributes these parts: the number of variables, each variable
   name in projection order, the number of rows, and each row. Numbers are unsigned 64-bit
