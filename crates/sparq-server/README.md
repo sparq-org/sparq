@@ -47,7 +47,7 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
   QLever's `-a`), plus an optional `--auth-token-read` gate for reads (also gates `/metrics` and the
   subscription streams). Off by default. See "Security posture".
 - **Hardening flags** — query/UPDATE-WHERE timeouts, body cap, concurrency load-shed, slow-loris
-  read timeouts, row/byte memory caps, gzip zip-bomb ratio cap, and the SERVICE egress allowlist,
+  read timeouts, a cap on store generations held by slow readers, row/byte memory caps, gzip zip-bomb ratio cap, and the SERVICE egress allowlist,
   each with a `SPARQ_*` env override (honest per-cap semantics in the SKILL's "Server hardening").
 - **Opt-in features** (a build without a feature carries zero code for it) — `time-travel`
   (EXTENDS `?generation=N` retention past the default concurrency window), `geo` (`geof:` functions), `service` (SERVICE federation,
