@@ -80,7 +80,7 @@
 use crate::backend::{
     BackendInfo, MaliciousSecurity, MpcBackend, OperatorClass, SecurityDescriptor,
 };
-use crate::field::Fp;
+use crate::field::{Fp, P};
 use crate::holder::Holder;
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{checked_vss_own_input, require_source_matches, DistributedRandomness};
@@ -1610,6 +1610,9 @@ impl MpcBackend for ShamirBackend {
     /// than disclosed. The fragment must project exactly one integer-valued
     /// column in one row; otherwise it is a protocol error, not a guess.)
     ///
+    /// An input above `⌊(p − 1) / n⌋` is refused, so the sum of one input per party
+    /// cannot wrap the field.
+    ///
     /// The sharing is drawn through the [`DistributedRandomness`] seam
     /// ([`DistributedRandomness::vss_own_input`] on a fresh dealer); for the
     /// single-dealer simulation that is exactly the plain `share` it always was,
@@ -1640,6 +1643,9 @@ impl MpcBackend for ShamirBackend {
     /// values NEVER leave; only their `n·k` shares do, and any `≤ t` parties'
     /// shares of the whole batch are jointly independent of all the values.
     ///
+    /// Every row has the same bound as [`Self::share_private_input`], so a per-row sum
+    /// of one row per party cannot wrap either.
+    ///
     /// One fresh dealer (fresh OS-seeded CSPRNG in production, sq-1vt) shares the
     /// whole batch, so every row gets an independent masking polynomial without
     /// reusing a keystream across rows. Each row is drawn through the
@@ -1661,6 +1667,10 @@ impl MpcBackend for ShamirBackend {
     /// linear function, so it is the local component-wise addition of the
     /// sharings ([`add_shares`]) — zero communication rounds, the honest-
     /// majority Shamir sweet spot. Returns the sharing of the sum.
+    ///
+    /// The sum is taken in the field. [`Self::share_private_input`] bounds its inputs so
+    /// that up to `n` of them cannot wrap; a caller that adds more, or that shares values
+    /// itself, must keep the true sum below `p`.
     fn run_secure(&self, shares: &[Self::Share]) -> Result<Vec<Self::Share>, MpcError> {
         if shares.is_empty() {
             return Err(MpcError::Protocol("run_secure: no shared inputs".into()));
@@ -1729,7 +1739,23 @@ impl ShamirBackend {
     /// disclose). We use the dedicated private-salary fragment.
     fn private_input_value(&self, holder: &Holder) -> Result<u64, MpcError> {
         let private = holder.evaluate_local(PRIVATE_SALARY_FRAGMENT)?;
-        extract_single_integer(&private)
+        self.bounded_private_input(extract_single_integer(&private)?)
+    }
+
+    /// Refuse a private input above `⌊(p − 1) / n⌋`. The sum of one input per party is
+    /// then below `p`, so it never wraps: a wrapped sum is a small field element that no
+    /// later range check can tell from a true one. The check runs on the holder's own
+    /// cleartext, before any sharing. The error names the bound and never the value.
+    fn bounded_private_input(&self, v: u64) -> Result<u64, MpcError> {
+        let max = (P - 1) / self.n as u64;
+        if v > max {
+            return Err(MpcError::Protocol(format!(
+                "private input exceeds {max}, the largest value whose sum over {} parties \
+                 cannot wrap the field",
+                self.n
+            )));
+        }
+        Ok(v)
     }
 
     /// The holder's private contribution VECTOR, in the clear and in the
@@ -1741,7 +1767,10 @@ impl ShamirBackend {
         // Positional row-binding: a deterministic order so two holders' batches
         // line up by index regardless of local row order (the documented contract).
         values.sort_unstable();
-        Ok(values.into_iter().map(Fp::new).collect())
+        values
+            .into_iter()
+            .map(|v| self.bounded_private_input(v).map(Fp::new))
+            .collect()
     }
 
     /// One [`DistributedRandomness::vss_own_input`] per value, in order, each
@@ -2812,6 +2841,49 @@ mod tests {
             alpha_dbg,
             dbg
         );
+    }
+
+    /// The largest accepted input still sums below `p` over all parties; one more is
+    /// refused, on both input paths and for every party count, without naming the value.
+    #[test]
+    fn a_private_input_whose_sum_could_wrap_is_refused() {
+        for n in [2usize, 3, 4, 5, 7] {
+            let backend = ShamirBackend::new_seeded(n, 0x5EED).unwrap();
+            let max = (P - 1) / n as u64;
+            assert!(max * (n as u64) < P && (max + 1) * (n as u64) >= P);
+            let holder = |v: u64| {
+                let doc = format!(
+                    "@prefix ex: <http://ex/> . \
+                     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . \
+                     ex:a ex:salary \"{v}\"^^xsd:integer ."
+                );
+                Holder::from_rdf("a", &doc, "turtle").unwrap()
+            };
+
+            let at_max = backend.share_private_input(&holder(max)).unwrap();
+            let sum = backend.run_secure(&vec![at_max[0].clone(); n]).unwrap();
+            assert_eq!(
+                backend.reconstruct(&sum[0]).unwrap().value(),
+                max * n as u64,
+                "n={n}: the largest inputs sum without wrapping"
+            );
+
+            for v in [max + 1, P, P + 5] {
+                let h = holder(v);
+                for err in [
+                    backend.share_private_input(&h).unwrap_err(),
+                    backend
+                        .share_private_inputs(&h, PRIVATE_SALARY_FRAGMENT)
+                        .unwrap_err(),
+                ] {
+                    let MpcError::Protocol(m) = &err else {
+                        panic!("n={n}: expected a protocol error, got {err:?}");
+                    };
+                    assert!(m.contains("private input exceeds"), "{m}");
+                    assert!(!m.contains(&v.to_string()), "the error names the value");
+                }
+            }
+        }
     }
 
     #[test]

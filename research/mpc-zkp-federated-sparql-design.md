@@ -134,7 +134,7 @@ gate.
 | IT-MAC authenticated sharing foundation | **DONE** | `authenticated.rs`; design `mpc-malicious-security-design.md` |
 | Witness-validation-before-proving test obligation (coZK 2025/1026) | **DONE** | `witness_validation_tests.rs`; bead `sq-7leq` ✓ |
 | IT-MAC gate verification, batched check, checked comparison and threshold disclosure (trusted-dealer model) | **DONE** | `shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs` |
-| Full IT-MAC malicious-with-abort (equality join, registry wiring, no trusted dealer) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN |
+| Full IT-MAC malicious-with-abort (equality join, registry wiring, no trusted dealer) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN; dealer: `sq-yyro` |
 | ORQ-style O(n log n) sort-merge / linear circuit-PSI join | **DESIGNED** | beads `sq-ujz8` / `sq-t21` / `sq-h99` OPEN |
 | **Collaborative ZK proof over secret-shared witness (`prove`/`verify`)** | **STUB** | `proof.rs` returns `MpcError::NotYetImplemented` — verified |
 

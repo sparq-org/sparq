@@ -498,6 +498,24 @@ mod tests {
         }
     }
 
+    /// Salaries whose true sum reaches `p` are refused. Without the input bound they wrap
+    /// to a small field element, pass the range proof and give the verdict `false`.
+    #[test]
+    fn salaries_whose_sum_would_wrap_are_refused() {
+        let backend = ShamirBackend::new_seeded(4, 0x6792).unwrap();
+        for salaries in [[1u64 << 59; 4], [crate::field::P + 5, 1, 1, 1]] {
+            let err = match run_federated(&backend, &four_flatmates(salaries), &fed_query(100_000))
+            {
+                Ok(resp) => panic!("wrong verdict {} for {salaries:?}", resp.over_threshold),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("private input exceeds")),
+                "{err:?}"
+            );
+        }
+    }
+
     /// THE headline acceptance test (the bead's bar, all three clauses):
     /// (a) the federated disclosed result is produced; (b) the £100k verdict
     /// matches `(plaintext cumulative salary > 100_000)` with the exact sum NEVER
