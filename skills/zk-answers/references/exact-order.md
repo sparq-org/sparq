@@ -63,24 +63,35 @@ if the scan has authenticated keys. A constant key such as `ORDER BY (1)`
 or a key copied from a constant supplies no row operand and cannot
 authorize that cut.
 
-The planner traces each key back through its own BIND and SELECT
-aliases. Unrelated bindings cannot establish
-or cancel a key difference. For example, adding
-`BIND(EXISTS { ?s :q ?y } AS ?ok) FILTER(?ok)` to a quantity scan
-does not change the operand in `ORDER BY ?x`. If evaluating a key
-requires an unavailable lookup, that example remains unknown. It cannot
-supply an unbound value that enables a COALESCE fallback. An empty
-`COALESCE()` produces an expression error if evaluated. It can leave a
-BIND unbound, fail a FILTER or allow another fallback to run.
+The planner admits such a cut when at least one ORDER BY key depends on a
+value that the query leaves free. It follows each key through BIND, SELECT
+aliases and projections, within their scope, to the operator that binds the
+variable. That can be a triple pattern on any predicate, VALUES, a join,
+UNION, OPTIONAL, a group key or aggregate, a property path or a GRAPH variable. Only live
+branches count, so `IF(true,1,?x)` and `?x * 0` supply nothing. An EXISTS
+inside a key counts through the row variables it mentions. A ground EXISTS
+has one result for the whole table and does not count.
 
-**Examples of admitted private pages.** Use `NUMERIC4`, one credential,
-a result bound of 64, `PREFIX : <urn:payments:>` and the default checks.
-Both `LIMIT 1` and `OFFSET 1` work after each query below. For the scan,
-the two required triples can supply distinct ranks even with the extra
-values in the list. For VALUES, the last two rows can meet both required
-lookups. The [admission cases](../../../crates/sparq-zk-exact/src/tests/bags/windows/canonical.rs)
-include both cuts, the corresponding refusals for tied or filtered rows,
-and examples on either side of the shared row limit.
+The query fixes a variable when nothing in scope binds it, when its VALUES
+column holds a single value or only UNDEF, or when a FILTER pins it. The
+planner recognizes equality, `sameTerm`, IN lists with one common value,
+matching inclusive bounds and required Boolean tests, including through
+copies and in every alternative of an OR. A value read from a subquery
+that can return only one row is fixed too. A key built only from constants
+and fixed variables refuses. For example, `FILTER(?x=5) ORDER BY ?x LIMIT 1`
+refuses, while `ORDER BY ?x ?s` is admitted. Equality fixes a value but not
+its spelling. After `FILTER(?x=1)` the key `sameTerm(?x,1)` can still
+separate integer `1` from decimal `1.0`.
+
+This check catches orders that are constant by accident. It does not
+simplify keys or decide whether a filter can match. For example, `?x-?x`
+and `FILTER(?x=1 && ?x=2) ORDER BY ?s` are both admitted. The first leaves
+every row tied and the second gives an empty page. The check
+does not change the circuit or the statement. It reads the query and the
+schema, never the wallet or the request policy, so `Plan::explain()`,
+`Request::explain()` and setup loading reach the same decision about it.
+The [admission cases](../../../crates/sparq-zk-exact/src/tests/bags/windows/canonical/pages.rs)
+list admitted and refused queries with both cuts.
 
 ```sparql
 SELECT ?s {
@@ -91,223 +102,17 @@ SELECT ?s {
 ```
 
 ```sparql
-SELECT ?x {
-  VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 }
-  BIND(EXISTS { <urn:a> :q ?x } AS ?b)
-  BIND(EXISTS { <urn:a> :amount ?x } AS ?c)
-  FILTER(?b && ?c && ?x >= 11 && (EXISTS { <urn:a> :category ?x } || ?x > 0))
-} ORDER BY ?x
+SELECT (IF(BOUND(?y),"Y","N") AS ?k) {
+  ?s :p ?x OPTIONAL { ?s :q ?y }
+} ORDER BY DESC(?y) ?k
 ```
 
-For other queries a legal pair can go untried even when both rows are
-on the lists and the planner has rows left to spend. The planner needs
-different final keys on two rows of the same example that satisfy the
-original filters. Complete tie order, request checks and resource bounds
-still apply. Use `Request::explain()` to check a particular query.
-
-Only VALUES and scans on the signed predicate pages can supply this
-evidence. A scan of a predicate outside that table refuses an observable
-private cut, even when the credential has a complete triple table.
-The check keeps complete VALUES rows together. For a direct signed
-scan it tries subjects and objects independently, including blank subjects
-where permitted and nonintegral decimals. In addition to the built-in
-examples it tries up to four query IRIs for subjects and for IRI-only
-account objects. Generic objects have separate allowances for quantities
-and for IRIs and plain strings together. IRIs and plain strings share
-four places per column. Live terms take priority. Fill the remaining
-places with skipped terms and excluded endpoints together in query
-parameter order, counting each RDF term once. When the opposite
-endpoint is constant, skip a candidate before truncation if a required
-negative lookup forbids that exact triple. For example, with `?s :p 1`
-a required `NOT EXISTS { <urn:z> :p 1 }` rules out `urn:z`.
-An exclusion of `<urn:z> :p 2` still permits that subject.
-The planner gives key constants and same-page key lookups priority,
-then required same-page lookups, then direct filter constants.
-Other lookup terms follow. For example, the lookup in
-`ORDER BY (EXISTS { ?s :p 2 })` on `?s :p ?x` can use the object
-`2` even if a long `FILTER(?x IN (...))` mentions it last.
-
-When a scan or a direct binding guarantees
-that `?s` is bound, a required Boolean result passes through the
-selected arm of `IF(BOUND(?s), …, …)` or its negation. With a nullable
-guard neither arm is mandatory. Both arms undergo expression validation.
-A filter that requires a variable to evaluate to true or false carries
-that requirement through BIND and direct copies in scope. This also
-works through single-argument COALESCE, equality with a Boolean literal
-on either side and IN with a single Boolean literal. Conflicting
-requirements give neither outcome priority. A binding used by both
-arms stays live.
-
-The planner skips known exclusions before counting examples. Only
-unpinned quantities have three groups of four places each. Live
-quantities come first, then quantities from skipped IF arms, then
-quantities from excluded lookup endpoints. Within each group try written values first,
-then the two closest fixed-point values on either side of each bound
-as space permits. For example, the neighbors of `99` can use
-every remaining live place without satisfying `ROUND(?x)>99`.
-A skipped arm mentioning `3`, `100` and `101` can still supply a pair. The shared row limit applies
-to all attempts. Quantity-only pages use the quantity budget. Name objects
-use the plain string part of the second budget.
-Direct subjects and their copies on `NUMERIC4` pages with signed subject
-order use the issuer's complete IRI words up to 256 bytes. The scalar
-IRI key elsewhere remains limited to 30 bytes.
-Repeated RDF terms count once. An integer and a decimal can supply
-separate examples even when their numeric ranks tie. The predicate and
-schema can rule out any of these examples. Two schema-valid rows must
-yield different final keys in the same example.
-
-For a scan, first try the first two distinct required ground triples
-on its own page together. With one credential and a two-row page,
-those facts fill the page. If the first key ties, the planner can
-check the next key on that same pair. For example, with required
-facts `<urn:a> :p 0` and `<urn:b> :p 0`, the subject can separate
-the rows in `ORDER BY ?x ?s` on `?s :p ?x`. When the two required
-subjects have free objects, try the candidate objects for one subject
-against those for the other, including live and fallback combinations.
-A required ground fact fixes the object for its subject in this case.
-A required lookup on the same subject binding, such as
-`EXISTS { ?s :p 0 }`, fixes that object on both rows. A projected-away
-or rebound name does not establish this correlation.
-
-For these subject pairs, check necessary filter conditions on the source
-before proposing auxiliary facts. A known false conjunct can eliminate
-a pair. A missing auxiliary lookup stays unknown. Every surviving trial
-must pass the original filters. On the first surviving tie, try the
-remaining eligible keys on the same pair before trying more objects.
-Each key still has to establish variation within its own example.
-
-On the general scan path, a correlated lookup such as
-`FILTER EXISTS { ?s :p 5 }` can also put the same written object
-on the first two subjects early. Then visit the live objects of each
-live subject in turn. Try rows that need fallback terms afterwards.
-Keep at most two earlier rows for comparison with the next candidate.
-If no comparison has a surviving row, keep the two most recent rows.
-If only the new row survives, keep it. Prefer an earlier surviving row
-on a tie. Keep the new row too if it qualified in one comparison and
-another comparison was inconclusive. Charge both rows and recompute
-both keys for every pair because EXISTS can observe either member.
-
-A FILTER can fix an operand. For example,
-`FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
-authorize a cut. The check recognizes equality, `sameTerm`, IN lists
-with one common value and matching inclusive lower and upper bounds.
-It follows constants, direct copies and Boolean tests through BIND
-within their scope. A Boolean test can be required directly or through
-equality or IN. For example, `BIND(?x=1 AS ?b) FILTER(?b=true)` fixes
-the numeric rank of `?x`. Negation can turn a strict comparison into an
-inclusive bound. Both possible alternatives of OR must imply the
-restriction for the planner to use it when generating examples. A bound
-test produces only canonical true or false. An identity comparison
-against a different spelling cannot select that outcome.
-For instance, `?x=5 || ?x IN (5,5.0)` fixes the numeric rank while
-`?x=5 || ?x=6` leaves it free.
-
-The planner keeps restrictions on all source columns, including those
-seen only through joint VALUES rows or a lookup. It combines restrictions
-through copies. For `sameTerm(?x,1) && ?x=1.0` the example must use
-integer `1` in either conjunct order. Conflicting requirements supply
-no example. For a fixed value the planner checks all recognized bounds
-and exclusions. For instance, `?x=1 && !sameTerm(?x,1)` disallows the
-integer spelling. An OR of identity tests for one value permits only
-the named terms. The planner tries up to five distinct qualifying
-spellings. Written restrictions and query constants take priority over
-generated numeric alternatives. Leading zeros follow the sign. Decimal
-trailing zeros must fit the signed scale. The planner checks the original
-spelling against the issuer's byte limit before counting an example.
-Boolean and temporal comparisons also distinguish term identity from
-equal comparison values. On both VALUES and scans, the planner evaluates
-the original filters, including computed operands, on each candidate.
-Both candidates must pass every filter against the same pages.
-Thus `?x IN (1,1)`
-can leave integer `1` and decimal `1.0` tied under `ORDER BY ?x` while
-`ORDER BY (sameTerm(?x,1))` can separate them. Resolve direct aliases
-before pairing bounds or combining alternatives, even across a projection.
-For filter membership the planner models one triple pattern with a
-fixed predicate in the default graph, optionally guarded by BOUND.
-GRAPH, directory lookups and other active forms outside this fragment
-can prevent admission. Start with empty pages outside the source.
-The planner keeps lookup parameters available to evaluate the original filter.
-A required negative condition leaves the excluded pattern unseeded.
-Its constant subject and object can still supply values for other rows.
-For example, the planner can propose both category 1 and q 2 while
-leaving category 3 absent. It still tests all three conditions on both rows.
-When an alternative could add an excluded triple, the planner tries
-the required positive patterns together before adding optional ones.
-Repeating a required pattern inside an alternative preserves its priority.
-
-Each distinct listed proposal can add one triple per candidate.
-Repeated triples count once. The planner places each distinct triple
-in the first available credential up to the public slot bound. Each
-credential needs room for its two type triples, issuer and credential
-subject. Each signed predicate has a separate limit. Under INDEXED3,
-at most eight triples per credential can share a subject across all
-predicates. Two credentials can therefore supply nine different facts
-for the same IRI in the merged default graph. For one pattern, also
-try each candidate alone. For several, also try the first two separately.
-For each source pair, count a set of auxiliary triples just once after
-substitution and capacity checks. A proposal that adds no facts repeats
-the initial empty-page check and costs no further rows. For example,
-an integer subject cannot seed a triple. Both rows can propose
-the same fixed triple in `EXISTS { <urn:a> :q 1 }`. Distinct triples
-on the same page still give distinct trials. If required lookups
-need different auxiliary pages, a single pattern would leave
-at least one required page empty. Skip those individual trials.
-
-`Plan::explain()` uses the schema and public bounds. For an actual
-request, `Request::explain()` checks the credential policy too.
-Requiring a status entry reserves its link, type, list, index and purpose.
-When every allowed issuer requires holder binding, reserve the confidence
-method link, Multikey type and public key. With partial scope the example
-can use an issuer outside that scope. Each issuer IRI must fit the
-signed table’s 256-byte limit. `Setup::generate_for` checks the same
-bound before planning, even before the verifier key is pinned. If `earliest_created` is later than
-`validity_time`, the creation time cannot serve as the start of validity,
-so every eligible document needs an explicit `vc:validFrom`.
-
-A request must also pass the schema check used when decoding a setup.
-The planner can reuse the request search when every attempted lookup,
-including those from failed keys, is independent of policy and all
-proposed triples fit alongside the required facts. For example,
-`EXISTS { ?d a ?type }` with fresh variables already holds under the
-schema. A policy can add a specific type such as a status entry.
-An integer cannot be a triple subject, so a `vc:validFrom` lookup
-with an integer subject always fails, even under an explicit start policy.
-An unexecuted lookup in a skipped branch consumes no document facts.
-When a lookup or the remaining capacity can change, repeat the search
-under the schema alone. The two searches
-share the 512-row limit. A schema search that cannot establish variation
-or exhausts the remaining rows causes `Request::explain()` to report a
-refusal even if the request search succeeded.
-
-Setup decoding recompiles the query. Candidate priorities can change
-admission between compiler revisions within v12, including for existing
-setups. Pin the same revision on both sides and recheck setup loading
-and request admission before upgrading.
-
-All lookups read the same pages within an attempt. A fixed predicate
-assigned to the document page cannot occur on a listed predicate page.
-A required predicate always matches a pattern with distinct, unbound
-subject and object variables. A BOUND guard on either variable or
-an already bound outer name preserves that match. The two required
-credential types also match as fixed objects with a free subject.
-No literal can match a subject or a `vc:issuer` object, where
-`vc:` denotes `https://www.w3.org/2018/credentials#`. Other constrained
-identities on required predicates can remain unresolved. An optional
-predicate can be absent from an example, so
-`NOT EXISTS { ?s <urn:other> ?v }` can pass. A real credential can
-contain this predicate and exclude the row. For example, `EXISTS { ?s :q 1 }` and
-`NOT EXISTS { ?s :q ?v }` cannot both pass on the same subject.
-An unresolved test cannot pass a filter. Only the source page is
-available for evaluating keys. The search can miss legal examples.
-The original filters and all keys run on the actual data during execution.
-
-The planner checks at most 32 distinct lowered keys and 512 example rows
-per private cut. Each additional lookup trial charges both rows.
-Direct keys and their copies retain priority even when a filter uses
-a computed binding. The planner shares a check for repeated operands. Repeated expressions share the check when their parameter
-slots refer to identical RDF terms. Integer `1` and decimal `1.0` remain
-distinct here. This leaves execution order and ASC or DESC unchanged.
-Exceeding either budget refuses the cut before setup.
+Complete tie order and the resource bounds still apply and refuse many
+cuts of joins and groups, for example one that projects a quantity from a
+join. Direct subjects of a `NUMERIC4` quantity scan and their copies sort by
+the issuer's complete IRI words, up to 256 bytes. Other private IRI keys are
+limited to 30 bytes. Setup decoding recompiles the query. Pin the same compiler revision
+on both sides and recheck setup loading before upgrading.
 
 A projected variable absent from the input schema and a VALUES column
 containing only UNDEF cannot distinguish ties. Missing domain analysis
@@ -331,11 +136,9 @@ ordering by `(?c=<urn:food>)` could tie two different categories.
 `SELECT ?s { ?s :account ?x } LIMIT 1` under `NUMERIC4` can report
 `slice input order is not determined` with or without `ORDER BY (1)`.
 Once that check passes, it distinguishes a missing order
-(`unordered slice may distinguish private members`) from a key
-whose variation the planner could not establish
+(`unordered slice may distinguish private members`) from keys that the
+query fixes to one value
 (`private slice ORDER BY key variation not established`).
-The latter can include useful expressions such as thresholds beyond the
-tested values or a key computed across a join.
 
 When lowering BIND, FILTER and ORDER BY, a constant or a variable known to be
 bound on every live row ends COALESCE. The remaining arms still undergo
@@ -383,6 +186,10 @@ from zero through 1073741823 are inline and follow them in numeric order.
 The default six-index build can visit subjects first. Other dictionary
 assignments can also change the selected member. Use unique order
 keys for portability.
+
+The relation breaks ties by this encounter order in both sort directions,
+and on pages as on full results. The plain engine may keep other members of a
+tie on a descending page, which SPARQL allows. Compare against its full result.
 
 The planner checks every ordered result and every observable page
 before setup. A primary tie must imply the same output tuple or have

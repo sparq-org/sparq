@@ -112,7 +112,7 @@ impl Statement {
         let result = if let Some(g) = &release.graph {
             g.nquads()
         } else if let Some(s) = &release.select {
-            json = crate::compact_json(&mut s.json());
+            json = crate::compact_json(&s.json());
             &json
         } else if answer {
             r#"{"boolean":true,"head":{}}"#

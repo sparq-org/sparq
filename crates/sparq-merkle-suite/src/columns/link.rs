@@ -71,9 +71,10 @@ impl Key {
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::Ed25519(k) => {
-                ed25519_dalek::VerifyingKey::from_bytes(k).is_ok_and(|v| !v.is_weak())
-            }
+            // Decoding accepts a few unreduced y coordinates. Their point
+            // re-encodes differently, so one key keeps one spelling.
+            Self::Ed25519(k) => ed25519_dalek::VerifyingKey::from_bytes(k)
+                .is_ok_and(|v| !v.is_weak() && v.to_edwards().compress().as_bytes() == k),
             Self::MlDsa44(k) => {
                 ml_dsa::VerifyingKey::<MlDsa44>::new_from_slice(k.as_slice()).is_ok()
             }
@@ -92,6 +93,9 @@ impl Key {
         bytes
     }
     pub fn verify(&self, m: Fr, signature: &[u8]) -> bool {
+        if !self.valid() {
+            return false;
+        }
         let input = self.input(m);
         match self {
             Self::Ed25519(k) => ed25519_dalek::VerifyingKey::from_bytes(k).is_ok_and(|v| {
@@ -150,4 +154,25 @@ pub fn open(c: &Credential) -> Result<(Opening, Fr), Error> {
         return Err(INVALID);
     }
     Ok((opening, message))
+}
+
+#[test]
+fn ed25519_keys_have_one_spelling() {
+    let key = SigningKey::ed25519([7; 32]).public_key();
+    assert!(key.valid());
+    // y + p still fits in 255 bits for y below 19. Decoding reduces it.
+    let mut rejected = 0;
+    for low in 0u8..19 {
+        for sign in [0, 0x80] {
+            let mut bytes = [0xff; 32];
+            bytes[0] = 0xed + low;
+            bytes[31] = 0x7f | sign;
+            let decoded = ed25519_dalek::VerifyingKey::from_bytes(&bytes);
+            rejected += usize::from(decoded.is_ok_and(|v| !v.is_weak()));
+            assert!(!Key::Ed25519(bytes).valid());
+            assert!(!Key::Ed25519(bytes).verify(Fr::from(1), &[0; 64]));
+        }
+    }
+    // Otherwise the loop would never reach the encoding check.
+    assert!(rejected > 0);
 }

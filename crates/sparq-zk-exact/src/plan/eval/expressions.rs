@@ -24,6 +24,12 @@ fn boolean(t: Truth) -> Result<Cell> {
     )?;
     Cell::choose(&t.0, &b, &Cell::empty())
 }
+pub(super) fn truth(b: bool) -> Cell {
+    fixed(Literal::from(b).into())
+}
+pub(super) fn zero() -> Cell {
+    fixed(Literal::from(0).into())
+}
 fn integer(n: Wire) -> Result<Cell> {
     Cell::number(n * Fr::from(SCALE), Bit::FALSE, Bit::FALSE)
 }
@@ -227,12 +233,7 @@ impl Database {
     pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
         let get = |x| self.expr(x, row, graph);
         match e {
-            Expr::Term(a) => {
-                if let Atom::Var(v) = a {
-                    self.check_binding(*v, row)?;
-                }
-                Ok(self.atom(a, row))
-            }
+            Expr::Term(a) => Ok(self.atom(a, row)),
             Expr::Plus(a) => {
                 let x = get(a)?;
                 Cell::choose(&x.numeric()?, &x, &Cell::empty())

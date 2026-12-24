@@ -65,7 +65,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     };
     let from = instant(r.from)?;
     let until = instant(r.until)?;
-    let mut params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    let params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
     emit("_:r", RDF, "type", format!("<{VCQ}QueryRequest>"));
     emit(
         "_:r",
@@ -118,7 +118,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         "_:m",
         VCQ,
         "parameters",
-        typed(&crate::compact_json(&mut params), RDF, "JSON"),
+        typed(&crate::compact_json(&params), RDF, "JSON"),
     );
     let mut trusted = vec![];
     if let Some(t) = &r.trust_list {
@@ -245,7 +245,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         );
         doc["inputCommitment"] = mb(&k).into();
     }
-    let bytes = crate::compact_json(&mut doc).into_bytes();
+    let bytes = crate::compact_json(&doc).into_bytes();
 
     if bytes.len() > MAX_REQUEST {
         return Err(Error::Capacity);
@@ -294,7 +294,7 @@ pub(super) fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
     if let Some(list) = &r.trust_list {
         doc["trustListContent"] = mb(&list.content).into();
     }
-    crate::compact_json(&mut doc).into_bytes()
+    crate::compact_json(&doc).into_bytes()
 }
 
 /// Trusted holder clock. Use the same absolute UTC second for all outcomes
@@ -460,10 +460,10 @@ impl StoredRequest {
     /// Still call [`Self::read`] or [`Self::read_pinned`] on the same bytes
     /// after approval. [`ReleaseSlot::receive`] screens before fetching.
     pub fn check_profile(bytes: &[u8]) -> Result<()> {
-        let mut doc = Self::profile_document(bytes).map_err(|_| Error::Refused)?;
+        let doc = Self::profile_document(bytes).map_err(|_| Error::Refused)?;
         // Reject duplicate members, including a second profile. The full
         // reader independently re-encodes every field from the request.
-        if crate::compact_json(&mut doc).as_bytes() != bytes {
+        if crate::compact_json(&doc).as_bytes() != bytes {
             return Err(Error::Refused);
         }
         Ok(())

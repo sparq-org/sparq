@@ -263,14 +263,6 @@ struct Triple {
 }
 #[derive(Default)]
 pub(crate) struct Database {
-    // Only present for public ORDER examples. A lookup outside the
-    // example is unknown, distinct from a SPARQL error or UNDEF.
-    unknown: Option<super::Scope>,
-    // Parameter slots for the predicates required in every example.
-    examples: super::OrderExamples,
-    required_predicates: BTreeMap<usize, &'static str>,
-    // Set only by a public example lookup that can observe a policy fact.
-    policy_read: std::cell::Cell<bool>,
     pages: BTreeMap<usize, Vec<Triple>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
@@ -509,41 +501,9 @@ impl Database {
         }
         Ok(())
     }
-    fn check_binding(&self, v: Var, row: &Row) -> Result<()> {
-        if self.unknown.as_ref().is_some_and(|vars| vars.contains(&v)) && row.live == Bit::TRUE {
-            return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
-        }
-        Ok(())
-    }
     fn test(&self, t: &Test, row: &Row, graph: Option<usize>) -> Result<Truth> {
         Ok(match t {
             Test::Exists(n) => {
-                if let Some(unknown) = &self.unknown {
-                    // Only public examples inspect the constant branch mask.
-                    // An inactive arm cannot require a private lookup.
-                    if row.live == Bit::FALSE {
-                        return Ok(Truth(Bit::FALSE, Bit::FALSE));
-                    }
-                    // The guard, if present, checks its own binding.
-                    let Some((page, atoms)) = operands::lookup(n) else {
-                        return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
-                    };
-                    if !self.pages.contains_key(&page)
-                        || atoms
-                            .iter()
-                            .filter_map(Atom::variable)
-                            .any(|v| unknown.contains(&v))
-                    {
-                        return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
-                    }
-                    if page == 0 {
-                        // The planner assigns a fixed predicate to page zero
-                        // only when no listed page carries that predicate.
-                        if let Some(answer) = self.required_match(n, atoms, row)? {
-                            return Ok(Truth(Bit::TRUE, answer));
-                        }
-                    }
-                }
                 let rows = self.eval(n, row, graph)?;
                 Truth(Bit::TRUE, any(&rows))
             }
@@ -582,10 +542,7 @@ impl Database {
                 }
                 Truth(all_defined | &hit, hit)
             }
-            Test::Bound(v) => {
-                self.check_binding(*v, row)?;
-                Truth(Bit::TRUE, row.get(*v).bound()?)
-            }
+            Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
             Test::Ebv(a) => {
                 let x = self.expr(a, row, graph)?;
                 Truth(

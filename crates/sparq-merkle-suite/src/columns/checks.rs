@@ -169,11 +169,7 @@ impl<'a> Node<'a> {
             [] => (),
             [Term::Literal(l)]
                 if l.value() == "1"
-                    && matches!(
-                        l.datatype().as_str(),
-                        "http://www.w3.org/2001/XMLSchema#integer"
-                            | "http://www.w3.org/2001/XMLSchema#nonNegativeInteger"
-                    ) => {}
+                    && l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#integer" => {}
             _ => return Err(INVALID),
         }
         Ok(Entry {
