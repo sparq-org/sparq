@@ -37,10 +37,11 @@ pub enum Error {
     Decrypt,
     /// A signature (author, publisher, or admin) did not verify.
     BadSignature,
-    /// An authenticated structural link did not check out: a Merkle child's
-    /// digest, level, or bound position disagreed with what its encrypted parent
-    /// recorded. Distinguished from [`Error::Malformed`] because the bytes
-    /// parsed fine — they simply are not the bytes that were linked.
+    /// An authenticated link did not check out: a Merkle child's digest, level, or
+    /// bound position disagreed with what its encrypted parent recorded, or a read
+    /// secret is not the one an admin-signed record names. Distinguished from
+    /// [`Error::Malformed`] because the bytes parsed fine — they simply are not the
+    /// bytes that were linked.
     Integrity(&'static str),
     /// A cryptographic key or point encoding was invalid.
     BadKey(&'static str),
@@ -48,6 +49,12 @@ pub enum Error {
     /// it is scoped to, or after its admin-signed `max_epoch` ceiling (see
     /// [`crate::capability::PublicGrant::check_epoch`]).
     EpochOutOfRange(&'static str),
+    /// A [`crate::object::BlockStore`] could not answer (as opposed to not
+    /// holding the block). The message comes from the store implementation, which
+    /// must keep secrets and plaintext out of it.
+    Store(String),
+    /// The plaintext sink of [`crate::object::open_object_to`] failed.
+    Sink(std::io::ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -65,6 +72,8 @@ impl fmt::Display for Error {
             Error::Integrity(w) => write!(f, "authenticated link mismatch: {w}"),
             Error::BadKey(w) => write!(f, "invalid key material: {w}"),
             Error::EpochOutOfRange(w) => write!(f, "grant not valid in this epoch: {w}"),
+            Error::Store(w) => write!(f, "block store failed: {w}"),
+            Error::Sink(k) => write!(f, "plaintext sink failed: {k}"),
         }
     }
 }

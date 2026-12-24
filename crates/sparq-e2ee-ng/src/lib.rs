@@ -22,7 +22,10 @@
 //! * [`repo`] — the **commit DAG** of one branch: which commits count, in which
 //!   order they are replayed, epoch transitions, and snapshots;
 //! * `crdt` (feature `crdt`, off by default) — replays a branch into a
-//!   `sparq-crdt` dataset.
+//!   `sparq-crdt` dataset;
+//! * [`broker_protocol`] — the versioned **client/broker messages**, a sans-IO
+//!   client session and the transport trait it runs over. The broker itself is
+//!   the separate crate `sparq-e2ee-ng-broker`.
 //!
 //! ## Honesty & audit boundary — read first
 //!
@@ -36,8 +39,9 @@
 //! SPARQL into ciphertext-side evaluation — the profile keeps querying *local*
 //! over decrypted, materialized state.
 //!
-//! The sync and broker-protocol layers of the profile (§6, §8.4–8.5) are **not**
-//! implemented in this crate: [`repo`] works on commits that the caller moves.
+//! The broker messages move opaque blocks, and [`repo`] works on commits that
+//! the caller moves. A sync client that connects the two (§6, §8.5) is **not**
+//! implemented in this crate.
 //!
 //! ## Crate-boundary invariant
 //!
@@ -69,6 +73,7 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod broker_protocol;
 pub mod capability;
 pub mod cbor;
 pub mod envelope;

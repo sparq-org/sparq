@@ -1,14 +1,16 @@
 //! The commit DAG of one branch.
 
-use super::commit::{Body, CommitDraft, CommitHeader, CommitScope, OpenedCommit, Rejection};
+use super::commit::{Body, CommitDraft, CommitScope, OpenedCommit, Rejection};
 use super::snapshot::Covered;
 use super::{BranchTrust, EpochAuthority, FrontierLabel, Snapshot};
 use super::{DELTA_KIND, EPOCH_TRANSITION_KIND, MAX_PARENTS};
 use crate::capability::PublicGrant;
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
-use crate::ids::{AuthorKeyId, CommitId, ContentId, Epoch, Secret32, TopicId};
-use crate::object::SealedObject;
+use crate::ids::{
+    AuthorKeyId, CommitId, ContentId, Epoch, ReadSecretDigest, Secret32, TopicId,
+};
+use crate::keyschedule::read_secret_digest;
 use crate::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -408,28 +410,25 @@ impl Repo {
     }
 
     /// Check a received read secret before the first write under it: `grant` is
-    /// the admin's and valid for the current epoch, and `k_read` opens `commit`,
-    /// the root object of a commit of the current epoch in this history (its
-    /// transition, for example).
+    /// the admin's and usable in the current epoch, and `k_read` is the secret
+    /// that the admin signed for this epoch, in its transition or, for epoch 0,
+    /// in the grants.
     ///
     /// Without this, whoever supplied the secret could have made it up to read
-    /// what is written. In an epoch without commits there is nothing to check
-    /// against: only the member that made the secret should write the first one.
-    pub fn confirm_read_secret(
-        &self,
-        grant: &PublicGrant,
-        k_read: &Secret32,
-        commit: &SealedObject,
-    ) -> Result<()> {
+    /// what is written. The grant's validity window is not checked: see
+    /// [`BranchTrust::check_grant`].
+    pub fn confirm_read_secret(&self, grant: &PublicGrant, k_read: &Secret32) -> Result<()> {
         self.check_writable()?;
         let authority = self.authority();
         self.trust.check_grant(grant, authority.epoch, authority.topic)?;
-        let header = CommitHeader::open(k_read, &self.scope(authority.epoch), commit)?;
-        let commit = header.commit().map_err(|_| Error::Schema("commit is invalid"))?;
-        match self.fact(&commit.content_id()) {
-            Some((root, _)) if root == self.tip => Ok(()),
-            _ => Err(Error::Schema("commit is not one of the current epoch")),
+        if self.digest_of(k_read, authority.epoch) != authority.read_secret_digest {
+            return Err(Error::Integrity("read secret is not the one the admin signed"));
         }
+        Ok(())
+    }
+
+    fn digest_of(&self, k_read: &Secret32, epoch: Epoch) -> ReadSecretDigest {
+        read_secret_digest(k_read, &self.trust.repo, &self.trust.branch, epoch)
     }
 
     /// Whether the current epoch is the latest one this replica knows of.
@@ -470,8 +469,9 @@ impl Repo {
 
     /// The transition into the next epoch, closing this one at the current
     /// heads: commits of this epoch that are not in the history now will never
-    /// count. Seal it as `admin`, under the **new** epoch's read secret. Fails
-    /// while another transition is in quarantine or cannot be adopted.
+    /// count. `k_read` is the **new** epoch's read secret; the record names it, and
+    /// the draft can only be sealed as `admin` under it. It and `new_topic` must be
+    /// fresh. Fails while another transition is in quarantine or cannot be adopted.
     ///
     /// [`HistoryPolicy::HistoryRekeyed`] also needs `snapshot` set, to
     /// [`super::Materialized::transition_snapshot`].
@@ -479,6 +479,7 @@ impl Repo {
         &self,
         admin: &SecretSigningKey,
         new_topic: TopicId,
+        k_read: &Secret32,
         new_publishers: Vec<[u8; PUBLIC_KEY_LEN]>,
         history_policy: HistoryPolicy,
     ) -> Result<CommitDraft> {
@@ -492,6 +493,11 @@ impl Repo {
             return Err(Error::LimitExceeded("merge heads before starting an epoch"));
         }
         let old = self.authority();
+        if new_topic == old.topic
+            || self.digest_of(k_read, old.epoch) == old.read_secret_digest
+        {
+            return Err(Error::Separation("a new epoch needs a fresh topic and read secret"));
+        }
         let mut record = EpochTransition {
             repo: self.trust.repo,
             branch: self.trust.branch,
@@ -501,6 +507,7 @@ impl Repo {
             new_topic,
             new_publishers,
             history_policy,
+            new_read_secret_digest: self.digest_of(k_read, old.epoch.next()),
             admin_sig: None,
         };
         record.sign(admin)?;

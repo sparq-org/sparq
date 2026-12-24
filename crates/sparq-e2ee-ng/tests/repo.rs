@@ -10,9 +10,10 @@ use sparq_e2ee_ng::envelope::{
 };
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
-    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32,
-    TopicId,
+    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, ReadSecretDigest,
+    RepoId, Secret32, TopicId,
 };
+use sparq_e2ee_ng::keyschedule::read_secret_digest;
 use sparq_e2ee_ng::object::{seal_object, ObjectLimits, SealedObject};
 use sparq_e2ee_ng::repo::*;
 use sparq_e2ee_ng::sign::SecretSigningKey;
@@ -45,13 +46,18 @@ fn k_read(epoch: Epoch) -> Secret32 {
     Secret32([epoch.0 as u8 + 1; 32])
 }
 
+fn digest(epoch: u64) -> ReadSecretDigest {
+    read_secret_digest(&k_read(Epoch(epoch)), &REPO, &BRANCH, Epoch(epoch))
+}
+
 fn trust() -> BranchTrust {
     BranchTrust { repo: REPO, branch: BRANCH, admin: admin().public() }
 }
 
 fn first_epoch() -> EpochAuthority {
     let publishers = keys(&[0, 1, 2]).into_iter().collect();
-    EpochAuthority { epoch: Epoch(0), topic: topic(0), publishers }
+    let read_secret_digest = digest(0);
+    EpochAuthority { epoch: Epoch(0), topic: topic(0), publishers, read_secret_digest }
 }
 
 fn new_repo() -> Repo {
@@ -126,8 +132,9 @@ fn write(repo: &mut Repo, author: u8, payload: &[u8]) -> Sealed {
 
 fn rotation(repo: &Repo, publishers: &[u8]) -> CommitDraft {
     let next = repo.authority().epoch.0 + 1;
-    repo.draft_transition(&admin(), topic(next), keys(publishers), HistoryPolicy::ForwardOnly)
-        .unwrap()
+    let k = k_read(Epoch(next));
+    let policy = HistoryPolicy::ForwardOnly;
+    repo.draft_transition(&admin(), topic(next), &k, keys(publishers), policy).unwrap()
 }
 
 fn rotate(repo: &mut Repo, publishers: &[u8]) -> Sealed {
@@ -231,6 +238,7 @@ fn publish_grant(n: u8) -> PublicGrant {
     let mut g = base_grant(REPO, BRANCH, Epoch(0), topic(0), validity, vec![]);
     g.authority = vec![Authority::Read, Authority::Publish];
     g.publisher_pub = Some(publisher(n).public().to_bytes());
+    g.read_secret_digests = vec![digest(0)];
     g.sign(&admin());
     g
 }
@@ -244,6 +252,7 @@ fn first_publishers_come_from_checked_grants() {
     // An expired validity window does not matter: it is not a replay rule.
     let authority = from(&grants, 0).unwrap();
     assert_eq!(authority.publishers, keys(&[0, 1]).into_iter().collect());
+    assert_eq!(authority.read_secret_digest, digest(0));
 
     let refuse = |change: &dyn Fn(&mut PublicGrant)| {
         let mut g = publish_grant(0);
@@ -262,6 +271,18 @@ fn first_publishers_come_from_checked_grants() {
         }),
         Error::Separation(_)
     ));
+    // All members of an epoch share one read secret, and one grant has to name it.
+    assert!(matches!(
+        refuse(&|g| g.read_secret_digests = vec![digest(1)]),
+        Error::Schema(_)
+    ));
+    let mut blind = publish_grant(0);
+    blind.authority = vec![Authority::Publish];
+    blind.read_secret_digests.clear();
+    blind.sign(&admin());
+    assert!(from(&[blind.clone()], 0).is_err());
+    assert_eq!(from(&[blind, publish_grant(1)], 0), Ok(authority));
+    assert!(from(&[], 0).is_err());
     let mut forged = publish_grant(0);
     forged.sign(&publisher(0));
     assert_eq!(from(&[forged], 0), Err(Error::BadSignature));
@@ -493,11 +514,11 @@ fn records_beyond_the_fixed_limits_are_rejected() {
 
     // The transition record, bounded in the same way.
     let publishers = |n: usize| (0..n).map(|i| wide(i).0).collect::<Vec<_>>();
+    let k = k_read(Epoch(1));
     let transition = |n| {
         let policy = HistoryPolicy::ForwardOnly;
-        repo.draft_transition(&admin(), topic(1), publishers(n), policy).unwrap()
+        repo.draft_transition(&admin(), topic(1), &k, publishers(n), policy).unwrap()
     };
-    let k = k_read(Epoch(1));
     let (most_draft, more) = (transition(MAX_PUBLISHERS), transition(MAX_PUBLISHERS + 1));
     assert!(more.seal(&k, &admin()).is_err());
     let most = Sealed::new(&most_draft, &admin());
@@ -567,43 +588,54 @@ fn transitions_are_checked() {
     write(&mut repo, 0, b"a");
     let good = rotation(&repo, &[0]);
     let record = EpochTransition::decode(&good.payloads[0], Default::default()).unwrap();
-    let with = |change: &dyn Fn(&mut EpochTransition), signer: &SecretSigningKey| {
+    // A changed record, for a commit of `epoch`.
+    let with = |epoch, change: &dyn Fn(&mut EpochTransition), signer: &SecretSigningKey| {
         let mut t = record.clone();
         change(&mut t);
+        t.new_read_secret_digest =
+            read_secret_digest(&k_read(epoch), &t.repo, &t.branch, t.new_epoch);
         t.sign(signer).unwrap();
-        CommitDraft { payloads: vec![t.encode()], ..good.clone() }
+        CommitDraft { payloads: vec![t.encode()], scope: scope(epoch), ..good.clone() }
     };
     let admin_seal = |d: CommitDraft| Sealed::new(&d, &admin());
 
     // The commit is the publisher's: then its parents are not the admin's word.
     let bad = Sealed::new(&good, &publisher(0));
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
-    let bad = admin_seal(with(&|_| {}, &publisher(0)));
+    let bad = admin_seal(with(Epoch(1), &|_| {}, &publisher(0)));
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
-    let bad = admin_seal(with(&|t| t.old_topic = topic(7), &admin()));
+    let bad = admin_seal(with(Epoch(1), &|t| t.old_topic = topic(7), &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
-    let bad = admin_seal(with(&|t| t.history_policy = HistoryPolicy::HistoryRekeyed, &admin()));
+    let rekeyed = |t: &mut EpochTransition| t.history_policy = HistoryPolicy::HistoryRekeyed;
+    let bad = admin_seal(with(Epoch(1), &rekeyed, &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
     let twice = vec![good.payloads[0].clone(); 2];
     let bad = admin_seal(CommitDraft { payloads: twice, ..good.clone() });
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
     let garbage = CommitDraft { payloads: vec![vec![0]], ..good.clone() };
     assert!(garbage.seal(&k_read(Epoch(1)), &admin()).is_err());
-    let bad = admin_seal(with(&|t| t.new_epoch = Epoch(2), &admin()));
+    let bad = admin_seal(with(Epoch(1), &|t| t.new_epoch = Epoch(2), &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::WrongScope);
-    let bad = admin_seal(with(&|t| t.repo = RepoId([7; 32]), &admin()));
+    let bad = admin_seal(with(Epoch(1), &|t| t.repo = RepoId([7; 32]), &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::WrongScope);
 
     // Epoch 1 -> 2 on top of epoch-0 parents.
-    let mut skip = with(&|t| (t.old_epoch, t.new_epoch) = (Epoch(1), Epoch(2)), &admin());
-    skip.scope.epoch = Epoch(2);
+    let later = |t: &mut EpochTransition| (t.old_epoch, t.new_epoch) = (Epoch(1), Epoch(2));
+    let mut skip = with(Epoch(2), &later, &admin());
     assert_rejects!(&mut repo, &admin_seal(skip.clone()), Rejection::ParentEpoch);
     skip.parents.clear();
     skip.clock = 1;
     assert_rejects!(&mut repo, &admin_seal(skip), Rejection::MissingParents);
 
     assert_eq!(repo.admit(admin_seal(good).open()).status, Status::Accepted);
-    assert!(repo.draft_transition(&publisher(0), topic(2), vec![], HistoryPolicy::ForwardOnly).is_err());
+    let next = |by: &SecretSigningKey, topic, k: u64| {
+        repo.draft_transition(by, topic, &k_read(Epoch(k)), vec![], HistoryPolicy::ForwardOnly)
+    };
+    assert!(next(&publisher(0), topic(2), 2).is_err());
+    assert!(next(&admin(), topic(1), 2).is_err(), "topic of the epoch that ends");
+    assert!(next(&admin(), topic(2), 1).is_err(), "read secret of the epoch that ends");
+    let draft = next(&admin(), topic(2), 2).unwrap();
+    assert!(draft.seal(&k_read(Epoch(3)), &admin()).is_err(), "not the secret it names");
 }
 
 #[test]
@@ -1053,7 +1085,9 @@ fn nothing_is_written_once_a_later_epoch_is_known() {
     let mut late = new_repo();
     assert_eq!(late.admit(t.open()).status, Status::Quarantined);
     assert!(late.draft(vec![]).is_err());
-    let second = late.draft_transition(&admin(), topic(1), vec![], HistoryPolicy::ForwardOnly);
+    let k = k_read(Epoch(1));
+    let policy = HistoryPolicy::ForwardOnly;
+    let second = late.draft_transition(&admin(), topic(1), &k, vec![], policy);
     assert!(second.is_err());
     late.admit(a.open());
     write(&mut late, 0, b"b");
@@ -1093,38 +1127,62 @@ fn nothing_is_written_once_a_later_epoch_is_known() {
 }
 
 #[test]
-fn a_received_read_secret_is_confirmed_by_a_commit() {
+fn a_received_read_secret_is_checked_against_the_admins_signature() {
     let mut repo = new_repo();
     let ok = publish_grant(0);
-    let a = write(&mut repo, 0, b"a");
-    let confirm = |repo: &Repo, grant: &PublicGrant, k: u64, c: &Sealed| {
-        repo.confirm_read_secret(grant, &k_read(Epoch(k)), &c.sealed.commit)
+    let confirm = |repo: &Repo, grant: &PublicGrant, k: u64| {
+        repo.confirm_read_secret(grant, &k_read(Epoch(k)))
     };
-    confirm(&repo, &ok, 0, &a).unwrap();
-    confirm(&repo, &ok, 0, &a.reseal()).unwrap();
-    assert_eq!(confirm(&repo, &ok, 1, &a), Err(Error::Decrypt));
+    // No commit is needed.
+    confirm(&repo, &ok, 0).unwrap();
+    assert!(matches!(confirm(&repo, &ok, 1), Err(Error::Integrity(_))));
     let mut forged = ok.clone();
     forged.sign(&publisher(0));
-    assert_eq!(confirm(&repo, &forged, 0, &a), Err(Error::BadSignature));
+    assert_eq!(confirm(&repo, &forged, 0), Err(Error::BadSignature));
 
-    // Whoever makes a secret up can also seal a commit under it.
-    let own = |repo: &Repo, by: u8| {
-        let mut draft = repo.draft(vec![]).unwrap();
-        draft.clock = 1;
-        draft.parents.clear();
-        let sealed = draft.seal(&k_read(Epoch(7)), &publisher(by)).unwrap();
-        Sealed { sealed, scope: draft.scope, opened: OnceCell::new() }
-    };
-    assert!(confirm(&repo, &ok, 7, &own(&repo, 3)).is_err());
-    assert!(confirm(&repo, &ok, 7, &own(&repo, 0)).is_err(), "not in this history");
-
-    let t = rotate(&mut repo, &[0]);
-    confirm(&repo, &ok, 1, &t).unwrap();
-    assert!(confirm(&repo, &ok, 0, &a).is_err(), "of an earlier epoch");
+    // The transition decides about a later epoch, whatever the older grant names.
+    rotate(&mut repo, &[0]);
+    confirm(&repo, &ok, 1).unwrap();
+    assert!(confirm(&repo, &ok, 0).is_err(), "of an earlier epoch");
     let mut capped = ok.clone();
     capped.max_epoch = Some(Epoch(0));
     capped.sign(&admin());
-    assert!(confirm(&repo, &capped, 1, &t).is_err());
+    assert!(confirm(&repo, &capped, 1).is_err());
+
+    // A pruned replica can still tell.
+    write(&mut repo, 0, b"a");
+    let snapshot = materialize::<Set>(&repo).snapshot(&repo).unwrap().unwrap();
+    let authority = repo.authority().clone();
+    let back = Repo::restore(trust(), authority, snapshot, RepoLimits::default()).unwrap();
+    confirm(&back, &ok, 1).unwrap();
+    assert!(confirm(&back, &ok, 0).is_err());
+
+    let mut later = ok.clone();
+    later.epoch = Epoch(2);
+    later.sign(&admin());
+    repo.note_grant(&later).unwrap();
+    assert!(confirm(&repo, &ok, 1).is_err(), "a later epoch is known");
+}
+
+/// Whoever holds a commit can seal its commit object again, also under a secret
+/// of its own. The operation objects are signed, so they do not open under it.
+#[test]
+fn a_copy_under_another_secret_does_not_condemn_the_commit() {
+    let mut writer = new_repo();
+    let t = rotate(&mut writer, &[0]);
+    let after = write(&mut writer, 0, b"a");
+    let made_up = k_read(Epoch(7));
+    let ctx = t.context(ObjectKind::Commit);
+    let plaintext = t.open().commit().unwrap().encode();
+    let commit = seal_object(&made_up, &ctx, &ObjectId::random(), &plaintext).unwrap();
+    let copy = SealedCommit { commit, ..t.sealed.clone() };
+    assert_ne!(copy.id().unwrap(), t.id());
+
+    let mut repo = new_repo();
+    let status = repo.admit(copy.open(&made_up, &t.scope).unwrap()).status;
+    assert!(matches!(status, Status::Rejected(Rejection::Malformed(_))));
+    admit_all(&mut repo, &[&t, &after]);
+    assert_eq!(repo.label(), writer.label());
 }
 
 /// Two transitions out of epoch 0, each naming a commit the other does not.
@@ -1176,7 +1234,10 @@ fn transitions_compete_only_below_the_same_transition() {
     let smaller = (0..=255u8)
         .map(|n| {
             let policy = HistoryPolicy::ForwardOnly;
-            let t = losing.draft_transition(&admin(), TopicId([n; 32]), vec![], policy);
+            let mut topic = TopicId([0; 32]);
+            topic.0[0] = n;
+            let k = k_read(losing.authority().epoch.next());
+            let t = losing.draft_transition(&admin(), topic, &k, vec![], policy);
             Sealed::new(&t.unwrap(), &admin())
         })
         .find(|c| digest(c) < digest(&next));
@@ -1426,15 +1487,14 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     let mut old = new_repo();
     let a = write(&mut old, 0, b"a");
     let m = materialize::<Set>(&old);
-    let mut draft = old
-        .draft_transition(&admin(), topic(1), keys(&[1]), HistoryPolicy::HistoryRekeyed)
-        .unwrap();
+    let k = k_read(Epoch(1));
+    let policy = HistoryPolicy::HistoryRekeyed;
+    let mut draft = old.draft_transition(&admin(), topic(1), &k, keys(&[1]), policy).unwrap();
     draft.snapshot = Some(m.transition_snapshot().unwrap().unwrap());
     let t = Sealed::new(&draft, &admin());
     old.admit(t.open());
     let b = write(&mut old, 1, b"b");
 
-    let k = k_read(Epoch(1));
     let limits = ObjectLimits::default();
     let snapshot_of = |c: &Sealed| {
         c.open().open_snapshot(&k, c.sealed.snapshot.as_ref().unwrap(), limits)

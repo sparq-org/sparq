@@ -27,8 +27,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 # artifact are byte-identical with or without it. Encryption + key material live ONLY
 # behind this crate boundary (research doc §7): the core crates never link a cipher.
 # It has the primitives — capability / envelope / epoch + the key schedule, signatures
-# and deterministic codec underneath them — and the commit DAG of a branch (`repo`).
-# Sync / broker are separate later beads and are NOT implemented here.
+# and deterministic codec underneath them — the client/broker protocol, and the commit
+# DAG of a branch (`repo`). The broker itself is `sparq-e2ee-ng-broker`. The sync client
+# is not implemented here.
 [dependencies]
 # Deterministic key schedule: HKDF-SHA256 (extract + expand) built on the RustCrypto
 # `hmac` + `sha2` already vetted-and-present in the tree (sparq-vc / sparq-zk). SHA-256

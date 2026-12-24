@@ -1,6 +1,6 @@
 ---
 name: e2ee-ng
-description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Sync and the broker protocol are NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
+description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Also covers the client/broker protocol (broker_protocol module) and the opaque broker crate sparq-e2ee-ng-broker with its daemon sparq-e2ee-ng-brokerd. The sync client is NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
 ---
 
 # sparq-e2ee-ng — E2EE-NG profile primitives (capability / envelope / epoch)
@@ -24,9 +24,10 @@ else is built on.
 > selection + the soundness review are gated by **`sq-qhy4`**. This crate does
 > **not** claim cryptographic soundness or zero-knowledge, and it does **not**
 > turn SPARQL into ciphertext-side evaluation: the profile keeps querying *local*
-> over decrypted, materialized state. The sync and broker-protocol layers
-> (design §6, §8.4–8.5) are **not** in this crate. Encryption + key material live **only** behind this
-> crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
+> over decrypted, materialized state. It has the primitives, the client/broker
+> protocol (design §8.4) and the commit DAG of a branch; the sync client (design §6,
+> §8.5) is **not** in this crate. Encryption + key material live **only** behind
+> this crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
 
 ## Quickstart
 
@@ -69,28 +70,111 @@ let publisher = SecretSigningKey::generate();
 let g = base_grant(RepoId::random(), BranchId::random(), Epoch(0), TopicId::random(),
                    Validity { not_before: 0, not_after: u64::MAX }, vec!["wss://b".into()]);
 
-let read  = Capability::new_read(g.clone(), Secret32::random())?;          // {read}
+let mut read = Capability::new_read(g.clone(), Secret32::random())?;       // {read}
 let write = Capability::new_write(g.clone(), Secret32::random(), &publisher)?; // {read,publish}
 let adm   = Capability::new_admin(g, &admin)?;                             // {admin}, distinct sk_admin
-read.validate()?; write.validate()?; adm.validate()?;                     // separation invariants
+write.validate()?; adm.validate()?;                                       // separation invariants
+
+read.grant.sign(&admin);              // after construction: it covers the read-secret digests
+read.verify(&admin.public())?;        // well formed, signed by this admin, right secrets
 # Ok::<(), sparq_e2ee_ng::Error>(())
 ```
+
+Send it to a member. Both ends name the admin key they expect:
+
+```rust
+let wrapped = wrap_capability(&read, &admin.public(), &recipient.public())?;
+let opened = unwrap_capability(&recipient, &wrapped, &admin_key_known_beforehand, Limits::default())?;
+```
+
+## Talk to a broker
+
+`broker_protocol` has the messages and `BrokerClient`, a session without IO. The caller moves
+frames through a `BrokerTransport`. This runs against a broker in the same process; for a remote
+one, wrap a TLS stream in `StreamTransport::new(stream, max_frame)`.
+
+```rust
+use std::sync::{Arc, Mutex};
+use sparq_e2ee_ng::broker_protocol::{
+    AdmissionGrant, BrokerClient, BrokerTransport, Incoming, OpaqueBlock, PublishEvent, Request, Response,
+};
+use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn call(link: &mut impl BrokerTransport, client: &mut BrokerClient, (id, frame): (u64, Vec<u8>)) -> Result<Response> {
+    link.send(&frame)?;
+    loop {
+        match client.receive(&link.recv()?.ok_or("no answer in time")?)? {
+            Incoming::Reply { request_id, response: Response::Error(e) } if request_id == id => {
+                return Err(format!("refused: {e:?}").into())
+            }
+            Incoming::Reply { request_id, response } if request_id == id => return Ok(response),
+            _announcement => {}
+        }
+    }
+}
+
+let broker = Arc::new(Mutex::new(Broker::new(BrokerConfig::default())?));
+let mut link = MemoryTransport::connect(broker, || 1_000)?;     // the clock: unix seconds
+let mut client = BrokerClient::new(8 << 20);                    // largest frame we accept
+let hello = client.hello();
+call(&mut link, &mut client, hello)?;
+
+// The admin signs who may publish to the topic. The grant names no repository or branch.
+let grant = AdmissionGrant::sign(&admin, topic, epoch, Some(&publisher.public()), validity)?;
+let open = client.open_with_grant(grant, &publisher)?;          // readers: Request::OpenRepo { auth: None, .. }
+call(&mut link, &mut client, open)?;
+
+let root = OpaqueBlock::from_envelope(&env)?;                   // `env` from `seal_block_random`
+let event = PublishEvent::sign(&publisher, topic, epoch, root.commit_id(), root.id());
+let put = client.request(&Request::BlocksPut { topic, blocks: vec![root] })?;
+call(&mut link, &mut client, put)?;
+let publish = client.request(&Request::PublishEvent(event))?;
+call(&mut link, &mut client, publish)?;
+```
+
+- Every request may be repeated: `abandon` the id of a lost one and send it again.
+- `TopicSyncReq` pages through announcements and block ids after a `Cursor`; `TopicSub` pushes
+  `Incoming::Event`s. Where frames can be lost, resume from the cursor of a `SyncResp`, not of
+  an event. `more: false` means the broker has nothing further, not that you have everything.
+- Ask again for the `deferred` ids of a `Blocks` or `Commits` answer; they did not fit.
+- `BrokerClient` checks answers against requests, block and commit ids, and announcement
+  signatures. Checking grants, opening blocks and following parents stay with you.
+- To rotate, send `Request::EpochAdvance`. Subscribers of the old topic get `TopicRetired`
+  without the new topic, which they must learn from their new capability.
+
+Run the daemon (needs a TLS proxy in front; `--help` lists the limits):
+
+```sh
+cargo run -p sparq-e2ee-ng-broker -- --listen 127.0.0.1:9425 \
+  --journal ./broker.journal --admin-key <64 hex digits>
+```
+
+Without `--journal` it stores in memory only, and without `--admin-key` anyone who can connect
+can create topics. The journal is one append-only file: a change is acknowledged after it is
+synced to disk, and damage other than an incomplete last record stops the start. All blocks
+are also held in memory. Unpinned blocks expire after `--unpinned-ttl-secs`; full quotas refuse
+uploads and never evict. The log has no topic, key, block or commit id. The broker itself still
+sees them, with sizes, timing and which topic replaces which.
 
 ## Features / public API surface
 
 - **`ids`** — 32-byte public identifiers (`RepoId`/`BranchId`/`TopicId`/`BlockId`/
-  `ObjectId`/`CommitId`/`CapId`/`AuthorKeyId`), `Epoch`, and the zeroizing
+  `ObjectId`/`CommitId`/`CapId`/`AuthorKeyId`), `ReadSecretDigest`, `Epoch`, and the zeroizing
   `Secret32`. Every "random" id is drawn from a CSPRNG and is **not** derived from
   plaintext/ciphertext (no convergent-encryption leakage).
 - **`cbor`** — a minimal **deterministic** CBOR codec (RFC 8949 core deterministic:
   shortest ints, definite lengths, strictly-ascending map keys) with a fail-closed
-  `Reader` enforcing explicit `Limits` (max string/array/map/depth), rejecting
+  `Reader` enforcing explicit `Limits` (max string/array/map/depth; the same on 32-bit
+  and 64-bit targets), rejecting
   non-canonical encodings + trailing bytes, and skipping negative-int extension keys
   while rejecting unknown mandatory ones.
 - **`suite`** — algorithm agility with one bound v0 suite (`SUITE_V0`) and
   `check_suite`; `aead_seal`/`aead_open` (XChaCha20-Poly1305).
 - **`keyschedule`** — domain-separated HKDF-SHA-256: `object_key` (binds K_read to
-  repo/branch/epoch/object), `block_key`, `wrap_key`.
+  repo/branch/epoch/object), `block_key`, `wrap_key`, and `read_secret_digest`, which names
+  the read secret of a repo/branch/epoch inside admin-signed records.
 - **`sign`** — `SecretSigningKey` / `PublicVerifyingKey` (Ed25519) for the three
   separated authorities.
 - **`wrap`** — recipient-wrapped secrets: `wrap`/`unwrap` + `WrappedSecret`
@@ -100,12 +184,14 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
 - **`capability`** — `PublicGrant` (deterministic encode/decode, `cap_id`,
   admin `sign`/`verify`, exercise-time `check_epoch`, and a **branch set**: `ScopedBranch` +
   `branch_scope`/`set_branch_scope`/`covers_branch`), `Capability`
-  (`new_read`/`new_write`/`new_admin`, `validate`,
-  `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret`),
-  `wrap_capability`/`unwrap_capability` (the
+  (`new_read`/`new_write`/`new_admin`, `new_read_set`/`new_write_set` for a branch set with
+  one `BranchReadSecret` each, `read_secret_for(&BranchId)`, `validate`, `verify(&admin)`,
+  `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret(bytes, &admin, limits)`),
+  `wrap_capability(&cap, &admin, &recipient)`/`unwrap_capability(&sk, &wrapped, &admin, limits)` (the
   typed §4.2 secret-transfer path: encode-secret + recipient-wrap under the fixed
-  `CAPABILITY_WRAP_AAD`, plaintext never handed to the caller), and `delegate`
-  (narrow-only).
+  `CAPABILITY_WRAP_AAD`, plaintext never handed to the caller), `delegate`
+  (narrow-only, on a grant), and `delegate_capability` (the same on a whole capability,
+  leaving out the secrets of dropped branches and authorities).
 - **`envelope`** — `BlockEnvelope` (`seal_block`/`seal_block_random`/`open_block`,
   padded to `PAD_CLASSES`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
   `encode`/`decode`).
@@ -114,8 +200,11 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   and link them with internal **Merkle node** blocks whose child links
   (`{block id, chunk index, SHA-256(child envelope)}`) are authenticated *inside*
   the encrypted parent; `open_object` / `SealedObject::open` verify the whole tree
-  and reassemble. `ObjectLayout` shapes it (`chunk_size`/`arity`), `ObjectLimits`
-  bounds an untrusted block set, and `SealedObject::merkle_root`/`commit_id` is
+  and reassemble. `open_object_to(k_read, ctx, root, &mut store, sink, limits)` opens
+  against a `BlockStore` (`get(&mut self, &BlockId) -> Result<Option<BlockEnvelope>>`,
+  implemented for `BTreeMap<BlockId, _>`): it fetches each block once, when the walk
+  reaches it, and writes leaf plaintext to any `std::io::Write`. `ObjectLayout` shapes
+  it (`chunk_size`/`arity`), `ObjectLimits` bounds an untrusted block set, and `SealedObject::merkle_root`/`commit_id` is
   the root block's digest. For reproducible wire vectors,
   `seal_object_deterministic(k_read, ctx, object, plaintext, layout, block_material)`
   accepts a callback `FnMut(u64) -> (BlockId, [u8; 24])`: it receives each chunk
@@ -123,7 +212,11 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   supplies its explicit id and nonce. The result is still root-first. Supply
   distinct block ids and never reuse a nonce under the same derived block key
   for different plaintexts; use the randomized APIs for production.
+- **`broker_protocol`** — `Request`/`Response`/`WireLimits`/`ErrorCode`, `OpaqueBlock`,
+  `Cursor`; the signed `AdmissionGrant`/`OpenAuth`/`PublishEvent`/`EpochAdvance`; and
+  `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`.
 - **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
+  `new_read_secret_digest` with `verify_read_secret(&admin, &k_read)`,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
 - **`repo`** — the commit DAG of one branch: `Repo` (`admit`, `missing`, `draft`,
   `draft_transition`, `prune`), `Inbox` (blocks in any order → commits),
@@ -154,7 +247,7 @@ for id in repo.missing().collect::<Vec<_>>() { inbox.want(id); }
 dataset.update(&repo)?;                       // dataset.state().state(): the quads
 
 // Writing. If someone else supplied k_read, check it once before the first write.
-repo.confirm_read_secret(&grant, &k_read, &commit_root_object)?;
+repo.confirm_read_secret(&grant, &k_read)?;
 let draft = repo.draft(vec![envelope.encode()])?;
 let sealed = draft.seal(&k_read, &publisher)?;
 ```
@@ -164,6 +257,9 @@ let sealed = draft.seal(&k_read, &publisher)?;
 - **Epoch 0 needs the same publisher set everywhere.** `EpochAuthority::from_grants`
   must get the grants of *all* publishers, over a channel no relay controls; it
   cannot detect a missing one.
+- **Check a read secret before opening anything with it**, with `Capability::verify` or
+  `EpochTransition::verify_read_secret`. Otherwise its supplier can make this replica
+  skip payloads that others apply.
 - **A transition closes its epoch.** An old-epoch commit counts only if the
   transition descends from it. The others are in `Report::superseded`, and nothing
   re-issues them for you. Ask the user before re-issuing if there are
@@ -189,10 +285,25 @@ let sealed = draft.seal(&k_read, &publisher)?;
   `wrap_capability`/`unwrap_capability`: same two steps, but the AAD is the fixed
   `CAPABILITY_WRAP_AAD` (so a capability wrapping cannot be confused with a DEK or
   bare-`K_read` wrapping made under a caller-chosen label), the capability is
-  `validate`d before it is wrapped, and the plaintext is zeroized rather than
-  handed to you. `PublicGrant::encode` (what
-  a broker sees) carries **no** secret field and `PublicGrant::decode` **rejects** a
+  `verify`-ed before it is wrapped, and the plaintext is zeroized rather than
+  handed to you. `PublicGrant::encode`
+  carries **no** secret field and `PublicGrant::decode` **rejects** a
   secret field if one is present.
+- **`PublicGrant` and `EpochTransition` are for members, not for a broker.** Both name the
+  repository and branch, and carry stable read-secret digests. Give a broker an
+  `AdmissionGrant` and an `EpochAdvance` instead.
+- **Opening a capability needs the expected admin key.** `decode_secret` and
+  `unwrap_capability` run `Capability::verify(&admin)` and return nothing unless the grant is
+  signed by that admin and every secret is the one that signature covers. A wrong read secret is
+  `Error::Integrity`, a missing or extra one `Error::Separation`, another signer
+  `Error::BadSignature`. Take the admin key from somewhere other than the capability. You still
+  check the repository, `validity` against the current time, and `check_epoch`.
+- **Sign a grant last.** The capability constructors fill in `read_secret_digests` from the
+  secrets, and `set_branch_scope` clears them; both change the signed bytes. A grant with `read`
+  authority and no digests is malformed.
+- **A new epoch's read secret is checked against the transition.** Call
+  `EpochTransition::verify_read_secret(&admin, &k_read)` with the secret you received; it checks
+  the signature too.
 - **The opaque header is AD-bound, not serialized.** `open_block` needs the same
   `BlockContext` (repo/branch/epoch/kind) used to seal; those fields are
   authenticated but never appear in `BlockEnvelope` (design §5). A wrong context
@@ -205,31 +316,47 @@ let sealed = draft.seal(&k_read, &publisher)?;
   with `Error::Integrity` *before* its plaintext is used. Chunking is deliberately
   **not** content-defined: boundaries and block ids never derive from plaintext, so
   cross-object deduplication is intentionally sacrificed (design §2).
+- **Streamed plaintext counts only after `Ok`.** `open_object_to` authenticates each leaf
+  before writing it, but a later block may still be missing or wrong, so on an error the
+  sink may already hold a truncated object. It takes the sink by value and returns it only
+  on success; on failure the sink is dropped. Pass one that discards its content on drop
+  (a `Vec`, a self-deleting temporary file). With a named file or `&mut sink`, delete the
+  output yourself on `Err`; dropping a `BufWriter` writes its buffer out. The store is
+  untrusted; one that receives bytes from a peer must decode them with `Limits`. The
+  root you pass is only known to be sealed under the read secret: if you know which
+  object you want, compare `root.commit_id()` first.
 - **Revocation is not retroactive.** An `EpochTransition` mints a fresh topic/key
   set and re-keys *future* writes; it cannot erase plaintext or keys a former member
   already obtained. `HistoryPolicy` is an honest disclosure of that, not a secrecy
   guarantee.
 - **Delegation only narrows.** `delegate` rejects any child grant that widens the
-  branch set, authority set, validity window, or epoch bound relative to its parent.
+  branch set, authority set, validity window, or epoch bound relative to its parent, and any
+  parent that the signing admin did not sign.
   The epoch bound is the child's own signed `PublicGrant::max_epoch` ceiling — the
   child keeps the parent's exact `epoch`, so a narrowed grant never claims an epoch
   that disagrees with the topics it carries.
 - **`max_epoch` is enforced only where you call `check_epoch`.** `verify` checks
   the admin signature, not the epoch: a signed grant past its `max_epoch` still
-  verifies. This crate never sees a "current epoch", so whoever admits a grant
-  (the broker/sync tier) must also call `PublicGrant::check_epoch(current)`,
+  verifies. This crate never sees a "current epoch", so a client that admits a grant must also call `PublicGrant::check_epoch(current)`,
   which accepts the inclusive range `epoch ..= max_epoch` (unbounded above when
   `max_epoch` is `None`) and otherwise fails with `Error::EpochOutOfRange`.
-- **A branch set is authorization, not key distribution.** A grant is scoped to one
+- **A branch set needs one read secret per branch.** A grant is scoped to one
   or more branches (`Delegation::branches` selects a subset out of the parent's set;
   `None` inherits it), and each branch in scope carries its own epoch-specific topic,
   so delegation never invents routing material and re-delegation can never recover a
-  branch an ancestor dropped. But a `Capability` still bears exactly **one** branch
-  read secret (design §8.2 field 10), so a multi-branch grant needs the other
-  branches' key material delivered separately — per §4.2, "cryptographic key
-  possession remains necessary; the signed grant alone is not a decryption key". The
-  set is canonical (ascending, primary = lowest, topics distinct) and is admin-signed;
-  a single-branch grant omits the field and encodes exactly as it always did.
+  branch an ancestor dropped. The set is canonical (ascending, primary = lowest, topics
+  distinct) and admin-signed. The signed grant alone is still not a decryption key: a
+  `Capability` with `read` authority must bear a read secret for **exactly every** branch
+  in scope, all different. Build one with `new_read_set`/`new_write_set`; `new_read`/
+  `new_write` take one secret and fail with `Error::Separation` on a multi-branch grant,
+  as does decoding one that lacks secrets. The secrets are only in `encode_secret`
+  output; the public grant, and so `cap_id`, has their digests. A single-branch capability
+  omits both branch-set fields.
+- **Delegate capabilities with `delegate_capability`.** `delegate` returns only a public
+  grant; pairing it with the parent's secrets by hand risks handing over a dropped
+  branch's secret. `admin` cannot be delegated this way: the child would hold the
+  parent's unconstrained admin key. Narrowing limits the child, not someone who also
+  holds the parent capability.
 - **Determinism is load-bearing.** `cap_id` and `CommitId` are hashes of canonical
   bytes; the golden vectors in `tests/vectors.rs` pin the exact wire format. A
   change to those bytes is a wire-format break, not a refactor. Set-valued fields
@@ -248,6 +375,7 @@ let sealed = draft.seal(&k_read, &publisher)?;
 ## Learn more
 
 - Design record: [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md)
+- Broker crate: [`crates/sparq-e2ee-ng-broker`](../../crates/sparq-e2ee-ng-broker/README.md).
 - Complementary simpler baseline (Profile CS) + threat-model handoff: design §3, §9.
 - The vetted-crypto, standards-interop sibling for *signing* RDF (not confidentiality):
   [`verifiable-credentials`](../verifiable-credentials/SKILL.md).

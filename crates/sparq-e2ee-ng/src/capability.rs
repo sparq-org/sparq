@@ -2,8 +2,8 @@
 //! authority*. The profile keeps three authorities strictly separate, and this
 //! module encodes that separation in the type + validation:
 //!
-//! * a **read** capability carries the branch read secret `K_read` (and permits
-//!   intended decryption + topic subscription);
+//! * a **read** capability carries the read secret `K_read` of every branch it is
+//!   scoped to (and permits intended decryption + topic subscription);
 //! * a **publish** (write) capability additionally carries a publisher private
 //!   key `sk_publish` (and registers `pk_publish` with the broker) — it does
 //!   **not** carry admin authority;
@@ -11,8 +11,9 @@
 //!   `K_read` or `sk_publish`.
 //!
 //! A capability has a **canonical CBOR** representation (deterministic, so the
-//! `cap_id` is stable) split into a **public grant** (safe to hand a broker for
-//! admission, and the thing an admin signature authenticates) and **secret
+//! `cap_id` is stable) split into a **public grant** (no key material, and the
+//! thing an admin signature authenticates; for members only, never for a broker,
+//! see [`PublicGrant`]) and **secret
 //! fields** (`K_read`, private keys) that MUST be recipient-wrapped
 //! ([`crate::wrap`]) or moved out of band — never placed in RDF, logs, URLs, or
 //! topic messages (§4.2). [`wrap_capability`] / [`unwrap_capability`] are the
@@ -22,18 +23,27 @@
 //! A grant is scoped to a **branch set** ([`ScopedBranch`]) — usually one
 //! branch, since a read secret and a topic are per-branch — and [`delegate`]
 //! may narrow that set along with the authority set, validity window, and epoch
-//! ceiling (§4.2), never widen any of them.
+//! ceiling (§4.2), never widen any of them. [`delegate_capability`] does the same
+//! for a whole capability and leaves behind the secrets of what it dropped.
+//!
+//! The admin signature also covers *which* secrets go with a grant: the grant
+//! carries a digest of each branch's read secret
+//! ([`PublicGrant::read_secret_digests`]). There is no way to decode a
+//! secret-bearing capability without naming the expected admin key, and
+//! [`Capability::verify`] then ties every secret in it to that admin's signature.
 
 use crate::cbor::{
     enc_array, enc_bytes, enc_map, enc_text, enc_uint, push_head, read_struct_map, Limits,
-    Reader, MAJOR_BYTES, MAJOR_MAP, MAJOR_UINT, MAX_HEAD_LEN,
+    Reader, MAJOR_ARRAY, MAJOR_BYTES, MAJOR_MAP, MAJOR_UINT, MAX_HEAD_LEN,
 };
 use crate::error::{Error, Result};
-use crate::ids::{BranchId, CapId, Epoch, RepoId, Secret32, TopicId};
+use crate::ids::{BranchId, CapId, Epoch, ReadSecretDigest, RepoId, Secret32, TopicId};
+use crate::keyschedule::read_secret_digest;
 use crate::sign::{PublicVerifyingKey, SecretSigningKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use crate::suite::{check_suite, SUITE_V0};
 use crate::wrap::{self, RecipientPublicKey, RecipientSecretKey, WrappedSecret};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -131,8 +141,11 @@ fn check_scope(scope: &[ScopedBranch]) -> Result<()> {
     Ok(())
 }
 
-/// The **public grant** — everything a broker may see and the exact bytes an
-/// admin signature authenticates. Contains no secret key material.
+/// The **public grant** — the exact bytes an admin signature authenticates.
+/// Contains no secret key material, but it is for repository members only: it
+/// names the stable [`RepoId`] and [`BranchId`], which a broker must not learn
+/// (§5). Broker admission uses the topic-scoped
+/// [`crate::broker_protocol::AdmissionGrant`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicGrant {
     /// Repository identifier (§8.2 field 2).
@@ -179,18 +192,23 @@ pub struct PublicGrant {
     /// [`Self::branch_scope`] to read the whole set back) rather than assigning
     /// here; a non-canonical set is rejected by [`Self::decode`].
     ///
-    /// The set is an **authorization** constraint on the admin-signed grant. It
-    /// is not key distribution: a [`Capability`] still carries exactly one
-    /// branch read secret (§8.2 field 10), so acting on the other branches
-    /// needs their key material delivered separately — per §4.2, "cryptographic
-    /// key possession remains necessary; the signed grant alone is not a
-    /// decryption key".
+    /// The set is an **authorization** constraint on the admin-signed grant, not
+    /// a key: per §4.2 "cryptographic key possession remains necessary; the
+    /// signed grant alone is not a decryption key". The matching read secrets
+    /// travel only in the secret-bearing [`Capability`]
+    /// ([`Capability::extra_read_secrets`]), never here.
     pub extra_branches: Vec<ScopedBranch>,
+    /// Which read secret each branch has in [`Self::epoch`] (profile field 20):
+    /// for a grant with `read` authority exactly one [`read_secret_digest`] per
+    /// entry of [`Self::branch_scope`], in that order; otherwise empty, and
+    /// omitted from the wire. The [`Capability`] constructors that take read
+    /// secrets fill it in.
+    pub read_secret_digests: Vec<ReadSecretDigest>,
     /// Admin signature over the canonical public grant (§8.2 field 14).
     pub admin_sig: Option<[u8; SIGNATURE_LEN]>,
 }
 
-// wire keys (§8.2 + profile allocations 15/16/17)
+// wire keys (§8.2)
 const K_VERSION: u64 = 1;
 const K_REPO: u64 = 2;
 const K_BRANCH: u64 = 3;
@@ -209,6 +227,8 @@ const K_PUBLISHER_PK: u64 = 15;
 const K_PARENT_GRANT: u64 = 16;
 const K_MAX_EPOCH: u64 = 17;
 const K_EXTRA_BRANCHES: u64 = 18;
+const K_EXTRA_READ_SECRETS: u64 = 19;
+const K_READ_SECRET_DIGESTS: u64 = 20;
 const VERSION: u64 = 0;
 
 // validity sub-map keys
@@ -218,6 +238,10 @@ const K_NA: u64 = 2;
 // extra-branch entry sub-map keys
 const K_SB_BRANCH: u64 = 1;
 const K_SB_TOPIC: u64 = 2;
+
+// extra-read-secret entry sub-map keys
+const K_RS_BRANCH: u64 = 1;
+const K_RS_SECRET: u64 = 2;
 
 impl PublicGrant {
     /// The canonical public-grant fields **excluding** the admin signature
@@ -288,6 +312,10 @@ impl PublicGrant {
                 ),
             ));
         }
+        if !self.read_secret_digests.is_empty() {
+            let digests = self.read_secret_digests.iter().map(|d| enc_bytes(d.as_bytes()));
+            e.push((K_READ_SECRET_DIGESTS, enc_array(&digests.collect::<Vec<_>>())));
+        }
         e
     }
 
@@ -313,7 +341,9 @@ impl PublicGrant {
     ///
     /// Fails closed on an empty set, a repeated branch, or two branches sharing
     /// one epoch-specific topic. The grant's admin signature (if any) is **not**
-    /// refreshed — re-[`sign`](Self::sign) after changing the scope.
+    /// refreshed — re-[`sign`](Self::sign) after changing the scope. The
+    /// [read-secret digests](Self::read_secret_digests) go by position in the old
+    /// scope, so they are cleared.
     pub fn set_branch_scope(&mut self, scope: Vec<ScopedBranch>) -> Result<()> {
         let canon = canon_scope(scope)?;
         let Some((primary, rest)) = canon.split_first() else {
@@ -322,6 +352,7 @@ impl PublicGrant {
         self.branch = primary.branch;
         self.topic = primary.topic;
         self.extra_branches = rest.to_vec();
+        self.read_secret_digests.clear();
         Ok(())
     }
 
@@ -383,7 +414,7 @@ impl PublicGrant {
     }
 
     /// Decode + validate a public grant (fail-closed). Rejects an unknown suite,
-    /// any secret field (10/11/12 are not permitted in a public grant), unknown
+    /// any secret field (10/11/12/19 are not permitted in a public grant), unknown
     /// mandatory fields, non-canonical CBOR, and an inconsistent authority set.
     pub fn decode(bytes: &[u8], limits: Limits) -> Result<Self> {
         let mut r = Reader::new(bytes, limits);
@@ -393,7 +424,7 @@ impl PublicGrant {
     }
 
     /// Decode the public fields from an in-progress reader. `allow_secret`
-    /// controls whether secret keys (10/11/12) are tolerated (they are consumed
+    /// controls whether secret keys (10/11/12/19) are tolerated (they are consumed
     /// by [`Capability::decode`], never here).
     fn decode_from(r: &mut Reader<'_>, allow_secret: bool) -> Result<Self> {
         let mut version = None;
@@ -410,6 +441,7 @@ impl PublicGrant {
         let mut parent = None;
         let mut max_epoch = None;
         let mut extra_branches: Option<Vec<ScopedBranch>> = None;
+        let mut read_secret_digests = Vec::new();
         let mut admin_sig = None;
 
         read_struct_map(r, |r, key| match key {
@@ -516,13 +548,26 @@ impl PublicGrant {
                 extra_branches = Some(v);
                 Ok(true)
             }
+            K_READ_SECRET_DIGESTS => {
+                let n = r.array_header()?;
+                if n == 0 {
+                    return Err(Error::NonCanonical("empty digest array; omit the field instead"));
+                }
+                read_secret_digests = Vec::with_capacity(n);
+                for _ in 0..n {
+                    read_secret_digests.push(ReadSecretDigest(r.bytes_fixed::<32>()?));
+                }
+                Ok(true)
+            }
             K_ADMIN_SIG => {
                 admin_sig = Some(r.bytes_fixed::<SIGNATURE_LEN>()?);
                 Ok(true)
             }
             // Secret keys: consumed by Capability::decode, never valid in a
             // standalone public grant.
-            K_READ_SECRET | K_PUBLISHER_SK | K_ADMIN_SK if allow_secret => {
+            K_READ_SECRET | K_PUBLISHER_SK | K_ADMIN_SK | K_EXTRA_READ_SECRETS
+                if allow_secret =>
+            {
                 // Let the caller re-read; signal "recognized but skip here".
                 r.skip_value()?;
                 Ok(true)
@@ -571,6 +616,7 @@ impl PublicGrant {
             parent_grant_id: parent,
             max_epoch,
             extra_branches,
+            read_secret_digests,
             admin_sig,
         };
         g.validate_structure()?;
@@ -587,7 +633,7 @@ impl PublicGrant {
     /// its intended recipient would then be forced to reject.
     ///
     /// The two *bytes-level* canonicality rules — a sorted/deduplicated wire
-    /// authority array and an omitted-not-empty extra-branch field — are
+    /// authority array and an omitted-not-empty extra-branch or digest field — are
     /// deliberately NOT here: `signing_entries` establishes both when it
     /// encodes, so they can only be violated by a wire encoding, and
     /// [`Self::decode_from`] checks them directly.
@@ -613,6 +659,15 @@ impl PublicGrant {
         // therefore only be encoded one way.
         if !self.extra_branches.is_empty() {
             check_scope(&self.branch_scope())?;
+        }
+        // A grant with read authority names the secret of every branch,
+        // and one without names none.
+        let read = self.authority.contains(&Authority::Read);
+        let named = if read { 1 + self.extra_branches.len() } else { 0 };
+        if self.read_secret_digests.len() != named {
+            return Err(Error::Separation(
+                "read-secret digests must match read authority and branch set",
+            ));
         }
         Ok(())
     }
@@ -641,6 +696,38 @@ pub struct Delegation {
     pub max_epoch: Option<u64>,
 }
 
+/// The read secret of one branch, for the grant's [`PublicGrant::epoch`]. Its
+/// [`Debug`](core::fmt::Debug) prints the public branch id and redacts the
+/// secret; the secret zeroizes on drop.
+#[derive(Debug, Clone)]
+pub struct BranchReadSecret {
+    /// The branch this secret decrypts.
+    pub branch: BranchId,
+    /// That branch's `K_read`.
+    pub secret: Secret32,
+}
+
+/// Pick the read secret of every branch in `scope`, in `scope` order: the
+/// primary branch's secret and the rest as [`Capability::extra_read_secrets`].
+/// Secrets are cloned into a buffer of the exact final size, so none is moved
+/// out of (and left behind in) an allocation that does not zeroize it.
+fn select_read_secrets<'a>(
+    scope: &[ScopedBranch],
+    lookup: impl Fn(&BranchId) -> Option<&'a Secret32>,
+) -> Result<(Secret32, Vec<BranchReadSecret>)> {
+    let get = |b: &BranchId| {
+        lookup(b).cloned().ok_or(Error::Separation("branch in scope has no read secret"))
+    };
+    let Some((primary, rest)) = scope.split_first() else {
+        return Err(Error::Schema("branch set must not be empty"));
+    };
+    let mut extra = Vec::with_capacity(rest.len());
+    for e in rest {
+        extra.push(BranchReadSecret { branch: e.branch, secret: get(&e.branch)? });
+    }
+    Ok((get(&primary.branch)?, extra))
+}
+
 /// A full capability, optionally bearing secrets. The secret fields never appear
 /// in the public grant; serialize them only via [`Capability::encode_secret`]
 /// for recipient-wrapped / out-of-band transfer — or, for the recipient-wrapped
@@ -652,8 +739,16 @@ pub struct Delegation {
 pub struct Capability {
     /// The public, signable grant.
     pub grant: PublicGrant,
-    /// Branch read secret `K_read` (§8.2 field 10) — present for a read+ capability.
+    /// Read secret `K_read` of the grant's primary branch (§8.2 field 10) —
+    /// present for a read+ capability.
     pub read_secret: Option<Secret32>,
+    /// Read secrets of the grant's additional branches (§8.2 field 19): for a
+    /// read+ capability exactly one per [`PublicGrant::extra_branches`] entry, in
+    /// the same (ascending) order; otherwise empty. Empty is omitted from the
+    /// wire, so a single-branch capability encodes as it did before this field
+    /// existed. [`Self::new_read_set`] / [`Self::new_write_set`] establish the
+    /// order and [`Self::read_secret_for`] looks a secret up by branch.
+    pub extra_read_secrets: Vec<BranchReadSecret>,
     /// Publisher private key seed (§8.2 field 11) — present for a write capability.
     pub publisher_sk: Option<[u8; 32]>,
     /// Admin private key seed (§8.2 field 12) — present for an admin capability.
@@ -681,6 +776,7 @@ impl core::fmt::Debug for Capability {
         f.debug_struct("Capability")
             .field("grant", &self.grant)
             .field("read_secret", &self.read_secret)
+            .field("extra_read_secrets", &self.extra_read_secrets)
             .field("publisher_sk", &self.publisher_sk.as_ref().map(|_| Redacted))
             .field("admin_sk", &self.admin_sk.as_ref().map(|_| Redacted))
             .finish()
@@ -695,7 +791,14 @@ impl Capability {
     ///   bearer signs with is the key the admin-signed grant / broker
     ///   registration binds);
     /// * `admin` authority ⟺ an admin private key is present;
-    /// * `read` authority ⟺ a read secret is present.
+    /// * every read secret is the one the grant names for its branch and epoch
+    ///   ([`PublicGrant::read_secret_digests`]);
+    /// * `read` authority ⟺ a read secret is present for **exactly every**
+    ///   branch in the grant's branch set, with no two branches sharing one (a
+    ///   shared secret would let a delegate that was narrowed to one of the
+    ///   branches keep reading the other).
+    ///
+    /// This does not look at the grant's signature; [`Self::verify`] does.
     pub fn validate(&self) -> Result<()> {
         if self.publisher_sk.is_some() && self.admin_sk.is_some() {
             return Err(Error::Separation(
@@ -705,6 +808,32 @@ impl Capability {
         let auth = &self.grant.authority;
         if auth.contains(&Authority::Read) != self.read_secret.is_some() {
             return Err(Error::Separation("read authority <-> read secret mismatch"));
+        }
+        if self.read_secret.is_some() {
+            let granted = self.grant.extra_branches.iter().map(|e| e.branch);
+            if !granted.eq(self.extra_read_secrets.iter().map(|s| s.branch)) {
+                return Err(Error::Separation(
+                    "read secrets do not match the granted branch set",
+                ));
+            }
+        } else if !self.extra_read_secrets.is_empty() {
+            return Err(Error::Separation("read secret without read authority"));
+        }
+        // Compared through their digests: no secret-dependent comparison, and no
+        // copy of a secret in a buffer that does not zeroize.
+        let mut seen = BTreeSet::new();
+        let extra = self.extra_read_secrets.iter().map(|s| &s.secret);
+        if !self.read_secret.iter().chain(extra).all(|s| seen.insert(Sha256::digest(s.expose()))) {
+            return Err(Error::Separation("two branches share one read secret"));
+        }
+        let scope = self.grant.branch_scope();
+        let held: Vec<ReadSecretDigest> = scope
+            .iter()
+            .filter_map(|e| Some((e.branch, self.read_secret_for(&e.branch)?)))
+            .map(|(b, k)| read_secret_digest(k, &self.grant.repo, &b, self.grant.epoch))
+            .collect();
+        if held != self.grant.read_secret_digests {
+            return Err(Error::Integrity("read secrets are not the ones the grant names"));
         }
         // Check the secret and public halves independently, so a non-publish
         // capability carrying only one of them (e.g. a stray publisher_pub) is
@@ -730,39 +859,114 @@ impl Capability {
         Ok(())
     }
 
-    /// Build a **read** capability (authority = {read}), carrying only `K_read`.
+    /// The check a recipient makes before using a capability: it is well formed
+    /// ([`Self::validate`] and the grant's own structure), the grant is signed by
+    /// `admin`, and **every** secret in it is one that signature covers — each read
+    /// secret through its digest, the publisher key through its public key, and an
+    /// admin key by being `admin`'s own.
+    ///
+    /// [`Self::decode_secret`] and [`unwrap_capability`] always make it. `admin`
+    /// must come from somewhere other than the capability. Still up to the caller:
+    /// that the grant is for the repository it expects, that the current time is in
+    /// [`PublicGrant::validity`], and [`PublicGrant::check_epoch`].
+    pub fn verify(&self, admin: &PublicVerifyingKey) -> Result<()> {
+        self.grant.validate_structure()?;
+        self.validate()?;
+        self.grant.verify(admin)?;
+        if self.admin_key().is_some_and(|k| k.public() != *admin) {
+            return Err(Error::Separation("admin key is not the one that signed the grant"));
+        }
+        Ok(())
+    }
+
+    /// Build a **read** capability (authority = {read}) for a single-branch
+    /// grant, carrying only that branch's `K_read`. A grant with more than one
+    /// branch in scope needs [`Self::new_read_set`] and fails here.
     pub fn new_read(grant_base: PublicGrant, read_secret: Secret32) -> Result<Self> {
-        let mut grant = grant_base;
+        let branch = grant_base.branch;
+        Self::new_read_set(grant_base, vec![BranchReadSecret { branch, secret: read_secret }])
+    }
+
+    /// Build a **read** capability carrying the `K_read` of every branch in the
+    /// grant's branch set. `read_secrets` may be in any order but must name
+    /// exactly the branches in scope, once each, with pairwise-distinct secrets.
+    /// Their digests go into the grant, which has to be
+    /// [signed](PublicGrant::sign) after this.
+    pub fn new_read_set(
+        grant_base: PublicGrant,
+        read_secrets: Vec<BranchReadSecret>,
+    ) -> Result<Self> {
+        Self::with_read_secrets(grant_base, read_secrets, None)
+    }
+
+    /// Build a **write** (read+publish) capability for a single-branch grant,
+    /// carrying `K_read` and a publisher key pair. Not admin. A grant with more
+    /// than one branch in scope needs [`Self::new_write_set`] and fails here.
+    pub fn new_write(
+        grant_base: PublicGrant,
+        read_secret: Secret32,
+        publisher: &SecretSigningKey,
+    ) -> Result<Self> {
+        let branch = grant_base.branch;
+        let secrets = vec![BranchReadSecret { branch, secret: read_secret }];
+        Self::new_write_set(grant_base, secrets, publisher)
+    }
+
+    /// Build a **write** (read+publish) capability carrying the `K_read` of every
+    /// branch in the grant's branch set (see [`Self::new_read_set`]) and a
+    /// publisher key pair. Not admin.
+    pub fn new_write_set(
+        grant_base: PublicGrant,
+        read_secrets: Vec<BranchReadSecret>,
+        publisher: &SecretSigningKey,
+    ) -> Result<Self> {
+        Self::with_read_secrets(grant_base, read_secrets, Some(publisher))
+    }
+
+    fn with_read_secrets(
+        mut grant: PublicGrant,
+        read_secrets: Vec<BranchReadSecret>,
+        publisher: Option<&SecretSigningKey>,
+    ) -> Result<Self> {
+        let scope = grant.branch_scope();
+        // With a duplicate-free scope, equal counts and a secret found for every
+        // branch leave no room for a repeated or out-of-scope entry.
+        check_scope(&scope)?;
+        if read_secrets.len() != scope.len() {
+            return Err(Error::Separation("read secrets do not match the granted branch set"));
+        }
+        let (primary, extra) = select_read_secrets(&scope, |b| {
+            read_secrets.iter().find(|s| s.branch == *b).map(|s| &s.secret)
+        })?;
         grant.authority = vec![Authority::Read];
-        grant.publisher_pub = None;
+        if publisher.is_some() {
+            grant.authority.push(Authority::Publish);
+        }
+        grant.publisher_pub = publisher.map(|p| p.public().to_bytes());
+        let mut digests = vec![read_secret_digest(&primary, &grant.repo, &grant.branch, grant.epoch)];
+        for s in &extra {
+            digests.push(read_secret_digest(&s.secret, &grant.repo, &s.branch, grant.epoch));
+        }
+        grant.read_secret_digests = digests;
         let cap = Capability {
             grant,
-            read_secret: Some(read_secret),
-            publisher_sk: None,
+            read_secret: Some(primary),
+            extra_read_secrets: extra,
+            publisher_sk: publisher.map(SecretSigningKey::to_seed),
             admin_sk: None,
         };
         cap.validate()?;
         Ok(cap)
     }
 
-    /// Build a **write** (read+publish) capability, carrying `K_read` and a
-    /// publisher key pair. Not admin.
-    pub fn new_write(
-        grant_base: PublicGrant,
-        read_secret: Secret32,
-        publisher: &SecretSigningKey,
-    ) -> Result<Self> {
-        let mut grant = grant_base;
-        grant.authority = vec![Authority::Read, Authority::Publish];
-        grant.publisher_pub = Some(publisher.public().to_bytes());
-        let cap = Capability {
-            grant,
-            read_secret: Some(read_secret),
-            publisher_sk: Some(publisher.to_seed()),
-            admin_sk: None,
-        };
-        cap.validate()?;
-        Ok(cap)
+    /// The `K_read` this capability bears for `branch` (in the grant's epoch), or
+    /// `None` if the branch is not in scope or the capability has no read
+    /// authority.
+    pub fn read_secret_for(&self, branch: &BranchId) -> Option<&Secret32> {
+        if *branch == self.grant.branch {
+            return self.read_secret.as_ref();
+        }
+        self.extra_read_secrets.iter().find(|s| s.branch == *branch).map(|s| &s.secret)
     }
 
     /// Build an **admin** capability, carrying a distinct `sk_admin`. It carries
@@ -771,9 +975,11 @@ impl Capability {
         let mut grant = grant_base;
         grant.authority = vec![Authority::Admin];
         grant.publisher_pub = None;
+        grant.read_secret_digests = Vec::new();
         let cap = Capability {
             grant,
             read_secret: None,
+            extra_read_secrets: Vec::new(),
             publisher_sk: None,
             admin_sk: Some(admin.to_seed()),
         };
@@ -791,11 +997,17 @@ impl Capability {
     /// allocation ever holds `K_read` or a private-key seed. (The public grant
     /// fields are still built as ordinary fragments; they carry no secret.)
     pub fn encode_secret(&self) -> Zeroizing<Vec<u8>> {
-        // A map value is either an already-encoded public fragment or a raw
-        // 32-byte secret, encoded below as a byte string directly into `out`.
+        // A map value is either an already-encoded public fragment, or a raw
+        // 32-byte secret / the per-branch secrets, encoded below directly into
+        // `out`.
         enum Value<'a> {
             Public(Vec<u8>),
             Secret(&'a [u8; 32]),
+            BranchSecrets(&'a [BranchReadSecret]),
+        }
+        fn push_bytes32(out: &mut Vec<u8>, b: &[u8; 32]) {
+            push_head(out, MAJOR_BYTES, b.len() as u64);
+            out.extend_from_slice(b);
         }
         let mut entries: Vec<(u64, Value<'_>)> = self
             .grant
@@ -815,6 +1027,9 @@ impl Capability {
         if let Some(sk) = &self.admin_sk {
             entries.push((K_ADMIN_SK, Value::Secret(sk)));
         }
+        if !self.extra_read_secrets.is_empty() {
+            entries.push((K_EXTRA_READ_SECRETS, Value::BranchSecrets(&self.extra_read_secrets)));
+        }
         // Canonical map order: unsigned-int keys ascending (as `enc_map`).
         entries.sort_by_key(|(k, _)| *k);
         debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0), "duplicate map key");
@@ -827,6 +1042,11 @@ impl Capability {
                         + match v {
                             Value::Public(b) => b.len(),
                             Value::Secret(s) => MAX_HEAD_LEN + s.len(),
+                            // Array head, then per entry: a map head, two key
+                            // heads and two 32-byte strings.
+                            Value::BranchSecrets(v) => {
+                                MAX_HEAD_LEN + v.len() * (5 * MAX_HEAD_LEN + 2 * 32)
+                            }
                         }
                 })
                 .sum::<usize>();
@@ -837,9 +1057,16 @@ impl Capability {
             push_head(&mut out, MAJOR_UINT, *k);
             match v {
                 Value::Public(b) => out.extend_from_slice(b),
-                Value::Secret(s) => {
-                    push_head(&mut out, MAJOR_BYTES, s.len() as u64);
-                    out.extend_from_slice(&s[..]);
+                Value::Secret(s) => push_bytes32(&mut out, s),
+                Value::BranchSecrets(v) => {
+                    push_head(&mut out, MAJOR_ARRAY, v.len() as u64);
+                    for s in *v {
+                        push_head(&mut out, MAJOR_MAP, 2);
+                        push_head(&mut out, MAJOR_UINT, K_RS_BRANCH);
+                        push_bytes32(&mut out, s.branch.as_bytes());
+                        push_head(&mut out, MAJOR_UINT, K_RS_SECRET);
+                        push_bytes32(&mut out, s.secret.expose());
+                    }
                 }
             }
         }
@@ -849,13 +1076,19 @@ impl Capability {
         out
     }
 
-    /// Decode a full (possibly secret-bearing) capability and validate separation.
-    pub fn decode_secret(bytes: &[u8], limits: Limits) -> Result<Self> {
+    /// Decode a full (possibly secret-bearing) capability and [`verify`](Self::verify)
+    /// it against the key of the admin it is expected to come from.
+    pub fn decode_secret(
+        bytes: &[u8],
+        admin: &PublicVerifyingKey,
+        limits: Limits,
+    ) -> Result<Self> {
         // We need the secret fields too, so decode the map twice: once for the
         // public grant (canonical validation), once to pull the secret fields.
         // A single pass keeps ordering checks intact.
         let mut r = Reader::new(bytes, limits);
-        let mut read_secret: Option<[u8; 32]> = None;
+        let mut read_secret: Option<Secret32> = None;
+        let mut extra_read_secrets: Vec<BranchReadSecret> = Vec::new();
         let mut publisher_sk: Option<[u8; 32]> = None;
         let mut admin_sk: Option<[u8; 32]> = None;
 
@@ -870,7 +1103,11 @@ impl Capability {
         // Second pass to capture secrets (canonical order already validated).
         read_struct_map(&mut r, |r, key| match key {
             K_READ_SECRET => {
-                read_secret = Some(r.bytes_fixed::<32>()?);
+                read_secret = Some(Secret32(r.bytes_fixed::<32>()?));
+                Ok(true)
+            }
+            K_EXTRA_READ_SECRETS => {
+                extra_read_secrets = decode_extra_read_secrets(r)?;
                 Ok(true)
             }
             K_PUBLISHER_SK => {
@@ -891,7 +1128,8 @@ impl Capability {
                 r.skip_value()?;
                 Ok(true)
             }
-            K_AUTHORITY | K_VALIDITY | K_BROKERS | K_SUITE | K_EXTRA_BRANCHES => {
+            K_AUTHORITY | K_VALIDITY | K_BROKERS | K_SUITE | K_EXTRA_BRANCHES
+            | K_READ_SECRET_DIGESTS => {
                 r.skip_value()?;
                 Ok(true)
             }
@@ -901,11 +1139,12 @@ impl Capability {
 
         let cap = Capability {
             grant,
-            read_secret: read_secret.map(Secret32),
+            read_secret,
+            extra_read_secrets,
             publisher_sk,
             admin_sk,
         };
-        cap.validate()?;
+        cap.verify(admin)?;
         Ok(cap)
     }
 
@@ -919,8 +1158,8 @@ impl Capability {
         self.admin_sk.map(SecretSigningKey::from_seed)
     }
 
-    /// Overwrite the raw private-key seeds in place. `read_secret` is a
-    /// [`Secret32`] and zeroizes via its own `Drop`; these two fields are bare
+    /// Overwrite the raw private-key seeds in place. The read secrets are
+    /// [`Secret32`]s and zeroize via their own `Drop`; these two fields are bare
     /// `[u8; 32]` seeds, so [`Drop`] routes through here to give the whole
     /// capability the same secret-memory hygiene.
     fn zeroize_secrets(&mut self) {
@@ -934,9 +1173,45 @@ impl Capability {
     }
 }
 
+/// Decode §8.2 field 19. Bytes-level canonicality only (present means non-empty,
+/// strictly ascending by branch id); [`Capability::validate`] then ties the set
+/// to the grant's branches. The buffer is sized up front (the count is
+/// limit-checked), so no reallocation leaves a secret behind.
+fn decode_extra_read_secrets(r: &mut Reader<'_>) -> Result<Vec<BranchReadSecret>> {
+    let n = r.array_header()?;
+    if n == 0 {
+        return Err(Error::NonCanonical("empty read-secret array; omit the field instead"));
+    }
+    let mut out: Vec<BranchReadSecret> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut branch = None;
+        let mut secret = None;
+        read_struct_map(r, |r, k| match k {
+            K_RS_BRANCH => {
+                branch = Some(BranchId::from_bytes(r.bytes_fixed::<32>()?));
+                Ok(true)
+            }
+            K_RS_SECRET => {
+                secret = Some(Secret32(r.bytes_fixed::<32>()?));
+                Ok(true)
+            }
+            _ => Ok(false),
+        })?;
+        let entry = BranchReadSecret {
+            branch: branch.ok_or(Error::Schema("missing branch in read-secret entry"))?,
+            secret: secret.ok_or(Error::Schema("missing secret in read-secret entry"))?,
+        };
+        if out.last().is_some_and(|prev| entry.branch <= prev.branch) {
+            return Err(Error::NonCanonical("read secrets not strictly ascending by branch id"));
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
 /// Zero the raw private-key seed bytes when a capability is dropped, so a decoded
 /// or constructed write/admin capability does not leave `sk_publish` / `sk_admin`
-/// in freed memory (Cargo.toml secret-memory hygiene). `read_secret` is a
+/// in freed memory (Cargo.toml secret-memory hygiene). Every read secret is a
 /// [`Secret32`] and already zeroizes itself.
 impl Drop for Capability {
     fn drop(&mut self) {
@@ -963,15 +1238,10 @@ pub const CAPABILITY_WRAP_AAD: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 ca
 /// zeroizes its own copy before returning), and the AAD is not a caller-chosen
 /// string that the two ends can disagree on.
 ///
-/// The capability is validated first — both the read/publish/admin separation
-/// invariants ([`Capability::validate`]) and the public grant's structural ones
-/// (`PublicGrant::validate_structure`, the same routine
-/// [`PublicGrant::decode`] runs) — so a malformed one fails here rather than
-/// producing bytes that [`unwrap_capability`] would always reject. Every
-/// [`PublicGrant`] field is public, so the grant half needs checking too:
-/// separation-correct secrets can still sit on a grant carrying an unsupported
-/// suite, an inverted validity window, a `max_epoch` behind its epoch, or a
-/// non-canonical branch set.
+/// The capability is [verified](Capability::verify) against `admin` first, the
+/// same check [`unwrap_capability`] makes, so one that is malformed, unsigned or
+/// changed since it was signed fails here rather than producing bytes that every
+/// recipient rejects.
 ///
 /// The plaintext is the [`Zeroizing`] buffer `encode_secret` returns, which
 /// holds the secret fields without intermediate fragments and is erased when
@@ -983,8 +1253,10 @@ pub const CAPABILITY_WRAP_AAD: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 ca
 /// };
 /// use sparq_e2ee_ng::cbor::Limits;
 /// use sparq_e2ee_ng::ids::{BranchId, Epoch, RepoId, Secret32, TopicId};
+/// use sparq_e2ee_ng::sign::SecretSigningKey;
 /// use sparq_e2ee_ng::wrap::RecipientSecretKey;
 ///
+/// let admin = SecretSigningKey::generate();
 /// let grant = base_grant(
 ///     RepoId::random(),
 ///     BranchId::random(),
@@ -993,38 +1265,48 @@ pub const CAPABILITY_WRAP_AAD: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 ca
 ///     Validity { not_before: 0, not_after: 100 },
 ///     vec!["wss://broker.example".to_string()],
 /// );
-/// let cap = Capability::new_read(grant, Secret32::random()).unwrap();
+/// let mut cap = Capability::new_read(grant, Secret32::random()).unwrap();
+/// cap.grant.sign(&admin);
 ///
 /// let recipient = RecipientSecretKey::generate();
-/// let wrapped = wrap_capability(&cap, &recipient.public()).unwrap();
-/// let opened = unwrap_capability(&recipient, &wrapped, Limits::default()).unwrap();
+/// let wrapped = wrap_capability(&cap, &admin.public(), &recipient.public()).unwrap();
+/// // The recipient knows the admin key from elsewhere.
+/// let opened =
+///     unwrap_capability(&recipient, &wrapped, &admin.public(), Limits::default()).unwrap();
 /// assert_eq!(opened.grant, cap.grant);
 /// ```
-pub fn wrap_capability(cap: &Capability, recipient: &RecipientPublicKey) -> Result<WrappedSecret> {
-    cap.validate()?;
-    cap.grant.validate_structure()?;
+pub fn wrap_capability(
+    cap: &Capability,
+    admin: &PublicVerifyingKey,
+    recipient: &RecipientPublicKey,
+) -> Result<WrappedSecret> {
+    cap.verify(admin)?;
     // `encode_secret` returns a zeroizing buffer, erased when it drops here.
     let plaintext = cap.encode_secret();
     wrap::wrap(recipient, &plaintext, CAPABILITY_WRAP_AAD)
 }
 
 /// Open a capability wrapped by [`wrap_capability`], with the recipient's private
-/// key.
+/// key, and [verify](Capability::verify) it against `admin`, the key of the admin
+/// it is expected to come from. A wrapping says nothing about who made it; that
+/// check does, for the grant and for every secret delivered with it.
 ///
 /// Fails closed as [`Error::Decrypt`] on a wrong key, tampered ciphertext, or a
 /// wrapping made under any other AAD (including one produced by the generic
 /// [`crate::wrap::wrap`] with a caller-chosen label); the decrypted plaintext then
-/// goes through [`Capability::decode_secret`], so canonical-encoding and
-/// read/publish/admin separation are still enforced on untrusted input. The
+/// goes through [`Capability::decode_secret`], so canonical encoding,
+/// read/publish/admin separation, the admin signature and the read-secret digests
+/// are all enforced, and nothing is returned if any of them fails. The
 /// decrypted plaintext buffer is zeroized before returning either way.
 pub fn unwrap_capability(
     sk: &RecipientSecretKey,
     wrapped: &WrappedSecret,
+    admin: &PublicVerifyingKey,
     limits: Limits,
 ) -> Result<Capability> {
     use zeroize::Zeroize;
     let mut plaintext = wrap::unwrap(sk, wrapped, CAPABILITY_WRAP_AAD)?;
-    let cap = Capability::decode_secret(&plaintext, limits);
+    let cap = Capability::decode_secret(&plaintext, admin, limits);
     plaintext.zeroize();
     cap
 }
@@ -1040,9 +1322,10 @@ pub fn unwrap_capability(
 /// possession is still required to act — a signed grant alone is not a
 /// decryption key.
 ///
-/// A `parent` whose own branch set is not canonical is rejected outright, on
-/// either path, so a child is never admin-signed over a branch set that
-/// [`PublicGrant::decode`] would then reject.
+/// The read-secret digests of the retained branches carry over when `read` does.
+///
+/// `parent` must be well formed and signed by the same `admin`, so everything the
+/// child inherits is something that admin already signed.
 pub fn delegate(
     parent: &PublicGrant,
     admin: &SecretSigningKey,
@@ -1063,7 +1346,8 @@ pub fn delegate(
     // structurally invalid grant. The error propagates unchanged rather than
     // being relabelled `Delegation`, since it is the parent that is malformed,
     // not this delegation request.
-    check_scope(&parent_scope)?;
+    parent.validate_structure()?;
+    parent.verify(&admin.public())?;
     let child_scope = match d.branches {
         None => parent_scope,
         Some(sel) => {
@@ -1131,6 +1415,14 @@ pub fn delegate(
     if child_auth.contains(&Authority::Publish) && publisher_pub.is_none() {
         return Err(Error::Delegation("cannot delegate publish without a publisher key"));
     }
+    // One per parent branch, in scope order (`validate_structure`); none if the
+    // parent has no read authority, and then the child has none either.
+    let read_secret_digests = if child_auth.contains(&Authority::Read) {
+        let named = parent.branch_scope().into_iter().zip(&parent.read_secret_digests);
+        named.filter(|(e, _)| child_scope.contains(e)).map(|(_, d)| *d).collect()
+    } else {
+        Vec::new()
+    };
     let mut child = PublicGrant {
         repo: parent.repo,
         branch: primary.branch,
@@ -1145,9 +1437,46 @@ pub fn delegate(
         parent_grant_id: Some(parent.cap_id()),
         max_epoch,
         extra_branches: extra_branches.to_vec(),
+        read_secret_digests,
         admin_sig: None,
     };
     child.sign(admin);
+    Ok(child)
+}
+
+/// [`delegate`] a whole **capability**: narrow the grant, sign the child with the
+/// admin key, and carry over only the secrets the child is still authorized for.
+///
+/// The read secrets of branches the child drops are not copied, nor is any read
+/// secret when `read` is dropped, nor the publisher key when `publish` is
+/// dropped. This narrows what the *child* bears; anyone who also holds the
+/// parent capability keeps everything the parent bears (§4.2: revocation is an
+/// epoch transition).
+///
+/// Delegating `admin` is refused: the child would have to carry the parent's own
+/// admin key, whose holder can sign any grant, so none of the narrowing would
+/// bind.
+pub fn delegate_capability(
+    parent: &Capability,
+    admin: &SecretSigningKey,
+    d: Delegation,
+) -> Result<Capability> {
+    if d.authority.contains(&Authority::Admin) {
+        return Err(Error::Delegation("an admin key cannot be delegated under constraints"));
+    }
+    parent.verify(&admin.public())?;
+    let grant = delegate(&parent.grant, admin, d)?;
+    let (read_secret, extra_read_secrets) = if grant.authority.contains(&Authority::Read) {
+        let (primary, extra) =
+            select_read_secrets(&grant.branch_scope(), |b| parent.read_secret_for(b))?;
+        (Some(primary), extra)
+    } else {
+        (None, Vec::new())
+    };
+    let publish = grant.authority.contains(&Authority::Publish);
+    let publisher_sk = parent.publisher_sk.filter(|_| publish);
+    let child = Capability { grant, read_secret, extra_read_secrets, publisher_sk, admin_sk: None };
+    child.validate()?;
     Ok(child)
 }
 
@@ -1178,6 +1507,7 @@ pub fn base_grant(
         parent_grant_id: None,
         max_epoch: None,
         extra_branches: Vec::new(),
+        read_secret_digests: Vec::new(),
         admin_sig: None,
     }
 }
@@ -1185,6 +1515,10 @@ pub fn base_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_admin() -> SecretSigningKey {
+        SecretSigningKey::from_seed([1u8; 32])
+    }
 
     /// Encode a sample grant whose authority array carries exactly `tokens`,
     /// bypassing the canonicalization the honest encoder applies.
@@ -1198,6 +1532,7 @@ mod tests {
             vec!["wss://broker.example".to_string()],
         );
         g.authority = vec![Authority::Read];
+        g.read_secret_digests = vec![ReadSecretDigest([0xD1; 32])];
         let mut entries = g.signing_entries();
         let auth = enc_array(&tokens.iter().map(|t| enc_text(t)).collect::<Vec<_>>());
         for e in &mut entries {
@@ -1298,6 +1633,21 @@ mod tests {
         assert!(!s.contains("171"), "admin seed byte leaked: {s}");
     }
 
+    #[test]
+    fn debug_redacts_extra_read_secrets() {
+        let (mut grant, _) = multi_branch(2);
+        grant.cap_nonce = [4u8; 32];
+        let secret = |b: u8, s: u8| BranchReadSecret {
+            branch: BranchId::from_bytes([b; 32]),
+            secret: Secret32([s; 32]),
+        };
+        let cap =
+            Capability::new_read_set(grant, vec![secret(1, 0xCD), secret(2, 0xEF)]).unwrap();
+        let s = format!("{cap:?}");
+        assert!(s.contains("secret: Secret32(REDACTED)"), "{s}");
+        assert!(!s.contains("205") && !s.contains("239"), "read secret byte leaked: {s}");
+    }
+
     /// The epoch ceiling is a forward bound, so a grant whose `max_epoch`
     /// precedes its own epoch scope is malformed and must fail closed on decode
     /// (it could never be exercised). A ceiling at or after the epoch decodes.
@@ -1312,6 +1662,7 @@ mod tests {
             vec!["wss://broker.example".to_string()],
         );
         g.authority = vec![Authority::Read];
+        g.read_secret_digests = vec![ReadSecretDigest([0xD1; 32])];
         g.max_epoch = Some(Epoch(3));
         assert!(matches!(
             PublicGrant::decode(&g.encode(), Limits::default()),
@@ -1348,6 +1699,7 @@ mod tests {
 
         // Canonical: two extras, both above the primary, ascending, topics distinct.
         g.extra_branches = vec![scoped(0x30, 0xA3), scoped(0x40, 0xA4)];
+        g.read_secret_digests = vec![ReadSecretDigest([0xD1; 32]); 3];
         let ok = PublicGrant::decode(&g.encode(), Limits::default()).unwrap();
         assert_eq!(ok.branch_scope().len(), 3);
         assert!(ok.covers_branch(&BranchId::from_bytes([0x40; 32])));
@@ -1379,12 +1731,35 @@ mod tests {
         // A present-but-empty array is a second encoding of the single-branch
         // form; only omitting the field is canonical.
         g.extra_branches = vec![];
+        g.read_secret_digests = vec![ReadSecretDigest([0xD1; 32])];
         let mut entries = g.signing_entries();
         entries.push((K_EXTRA_BRANCHES, enc_array(&[])));
         assert!(matches!(
             PublicGrant::decode(&enc_map(entries), Limits::default()),
             Err(Error::NonCanonical(_))
         ));
+    }
+
+    /// The digest field has one encoding: absent when there is nothing to name,
+    /// never an empty array, and every entry is 32 bytes.
+    #[test]
+    fn decode_rejects_bad_digest_arrays() {
+        let decode = |field: Option<Vec<u8>>, authority| {
+            let mut g = secret_test_grant();
+            g.authority = vec![authority];
+            let mut e = g.signing_entries();
+            e.extend(field.map(|f| (K_READ_SECRET_DIGESTS, f)));
+            PublicGrant::decode(&enc_map(e), Limits::default())
+        };
+        decode(Some(enc_array(&[enc_bytes(&[1; 32])])), Authority::Read).unwrap();
+        decode(None, Authority::Admin).unwrap();
+        assert!(matches!(decode(None, Authority::Read), Err(Error::Separation(_))));
+        for authority in [Authority::Read, Authority::Admin] {
+            let got = decode(Some(enc_array(&[])), authority);
+            assert!(matches!(got, Err(Error::NonCanonical(_))), "{got:?}");
+        }
+        assert!(decode(Some(enc_array(&[enc_bytes(&[1; 31])])), Authority::Read).is_err());
+        assert!(decode(Some(enc_bytes(&[1; 32])), Authority::Read).is_err());
     }
 
     /// A read-only grant carrying a publisher_pub violates the
@@ -1400,6 +1775,7 @@ mod tests {
             vec!["wss://broker.example".to_string()],
         );
         g.authority = vec![Authority::Read];
+        g.read_secret_digests = vec![ReadSecretDigest([0xD1; 32])];
         g.publisher_pub = Some([4u8; PUBLIC_KEY_LEN]);
         assert!(matches!(
             PublicGrant::decode(&g.encode(), Limits::default()),
@@ -1420,15 +1796,23 @@ mod tests {
             vec!["wss://broker.example".to_string()],
         );
         g.authority = vec![Authority::Read];
+        let k = Secret32([9u8; 32]);
+        g.read_secret_digests = vec![read_secret_digest(&k, &g.repo, &g.branch, g.epoch)];
         g.publisher_pub = Some([4u8; PUBLIC_KEY_LEN]);
+        g.sign(&test_admin());
         let cap = Capability {
             grant: g,
             read_secret: Some(Secret32([9u8; 32])),
+            extra_read_secrets: Vec::new(),
             publisher_sk: None,
             admin_sk: None,
         };
         assert!(matches!(
-            Capability::decode_secret(&cap.encode_secret(), Limits::default()),
+            Capability::decode_secret(
+                &cap.encode_secret(),
+                &test_admin().public(),
+                Limits::default()
+            ),
             Err(Error::Separation(_))
         ));
         // validate() itself must also catch it, independent of decoding.
@@ -1452,7 +1836,101 @@ mod tests {
         if let Some(sk) = &cap.admin_sk {
             e.push((K_ADMIN_SK, enc_bytes(sk)));
         }
+        if !cap.extra_read_secrets.is_empty() {
+            let entries: Vec<Vec<u8>> = cap
+                .extra_read_secrets
+                .iter()
+                .map(|s| {
+                    enc_map(vec![
+                        (K_RS_BRANCH, enc_bytes(s.branch.as_bytes())),
+                        (K_RS_SECRET, enc_bytes(s.secret.expose())),
+                    ])
+                })
+                .collect();
+            e.push((K_EXTRA_READ_SECRETS, enc_array(&entries)));
+        }
         enc_map(e)
+    }
+
+    /// A grant over `n` branches `[1; 32]..=[n; 32]` and a distinct read secret
+    /// for each.
+    fn multi_branch(n: u8) -> (PublicGrant, Vec<BranchReadSecret>) {
+        let mut g = secret_test_grant();
+        let scoped = |i: u8| ScopedBranch {
+            branch: BranchId::from_bytes([i; 32]),
+            topic: TopicId::from_bytes([i; 32]),
+        };
+        g.set_branch_scope((1..=n).map(scoped).collect()).unwrap();
+        let secret = |i: u8| BranchReadSecret {
+            branch: BranchId::from_bytes([i; 32]),
+            secret: Secret32([i ^ 0xFF; 32]),
+        };
+        (g, (1..=n).map(secret).collect())
+    }
+
+    /// Re-encode `cap` with field 19 replaced by `entries` (`None` = omitted).
+    fn with_field_19(cap: &Capability, entries: Option<&[(u8, u8)]>) -> Vec<u8> {
+        let mut e = cap.grant.signing_entries();
+        e.push((K_ADMIN_SIG, enc_bytes(cap.grant.admin_sig.as_ref().unwrap())));
+        e.push((K_READ_SECRET, enc_bytes(cap.read_secret.as_ref().unwrap().expose())));
+        if let Some(entries) = entries {
+            let items: Vec<Vec<u8>> = entries
+                .iter()
+                .map(|(b, s)| {
+                    enc_map(vec![
+                        (K_RS_BRANCH, enc_bytes(&[*b; 32])),
+                        (K_RS_SECRET, enc_bytes(&[*s; 32])),
+                    ])
+                })
+                .collect();
+            e.push((K_EXTRA_READ_SECRETS, enc_array(&items)));
+        }
+        enc_map(e)
+    }
+
+    /// Field 19 has one encoding per capability, and it must cover exactly the
+    /// branches the grant adds.
+    #[test]
+    fn decode_rejects_bad_extra_read_secrets() {
+        let admin = test_admin();
+        let decode =
+            |bytes: &[u8]| Capability::decode_secret(bytes, &admin.public(), Limits::default());
+        let (grant, secrets) = multi_branch(3);
+        let mut cap = Capability::new_read_set(grant, secrets).unwrap();
+        cap.grant.sign(&admin);
+        decode(&with_field_19(&cap, Some(&[(2, 0xFD), (3, 0xFC)]))).unwrap();
+
+        for non_canonical in [&[][..], &[(3, 0xFC), (2, 0xFD)], &[(2, 0xFD), (2, 0xFC)]] {
+            let got = decode(&with_field_19(&cap, Some(non_canonical)));
+            assert!(matches!(got, Err(Error::NonCanonical(_))), "{non_canonical:?}: {got:?}");
+        }
+        for mismatched in [
+            None,                                         // omitted
+            Some(&[(2, 0xFD)][..]),                       // branch 3 missing
+            Some(&[(2, 0xFD), (4, 0xFB)]),                // branch 4 not granted
+            Some(&[(1, 0xFE), (2, 0xFD), (3, 0xFC)]),     // primary repeated
+            Some(&[(2, 0xFD), (3, 0xFC), (4, 0xFB)]),     // one too many
+            Some(&[(2, 0xFD), (3, 0xFD)]),                // shared secret
+            Some(&[(2, 0xFE), (3, 0xFC)]),                // shared with the primary
+        ] {
+            let got = decode(&with_field_19(&cap, mismatched));
+            assert!(matches!(got, Err(Error::Separation(_))), "{mismatched:?}: {got:?}");
+        }
+
+        // The right branches, but a secret the grant does not name.
+        for wrong in [&[(2, 0x72), (3, 0xFC)], &[(2, 0xFD), (3, 0x73)], &[(2, 0xFC), (3, 0xFD)]] {
+            let got = decode(&with_field_19(&cap, Some(wrong)));
+            assert!(matches!(got, Err(Error::Integrity(_))), "{wrong:?}: {got:?}");
+        }
+
+        // A single-branch capability may not carry the field at all.
+        let mut single = Capability::new_read(secret_test_grant(), Secret32([9u8; 32])).unwrap();
+        single.grant.sign(&admin);
+        decode(&with_field_19(&single, None)).unwrap();
+        assert!(matches!(
+            decode(&with_field_19(&single, Some(&[(3, 0xFC)]))),
+            Err(Error::Separation(_))
+        ));
     }
 
     fn secret_test_grant() -> PublicGrant {
@@ -1482,20 +1960,11 @@ mod tests {
                 .unwrap(),
             Capability::new_admin(secret_test_grant(), &admin).unwrap(),
         ];
-        let mut multi = secret_test_grant();
-        multi
-            .set_branch_scope(vec![
-                ScopedBranch {
-                    branch: BranchId::from_bytes([2u8; 32]),
-                    topic: TopicId::from_bytes([3u8; 32]),
-                },
-                ScopedBranch {
-                    branch: BranchId::from_bytes([5u8; 32]),
-                    topic: TopicId::from_bytes([4u8; 32]),
-                },
-            ])
-            .unwrap();
-        caps.push(Capability::new_read(multi, Secret32([7u8; 32])).unwrap());
+        let (grant, secrets) = multi_branch(3);
+        caps.push(Capability::new_read_set(grant, secrets).unwrap());
+        // Enough branches for a multi-byte array head.
+        let (grant, secrets) = multi_branch(200);
+        caps.push(Capability::new_write_set(grant, secrets, &publisher).unwrap());
         for mut cap in caps {
             for signed in [false, true] {
                 if signed {
@@ -1503,7 +1972,13 @@ mod tests {
                 }
                 let bytes = cap.encode_secret();
                 assert_eq!(bytes.as_slice(), reference_encode_secret(&cap).as_slice());
-                let back = Capability::decode_secret(&bytes, Limits::default()).unwrap();
+                let back =
+                    Capability::decode_secret(&bytes, &admin.public(), Limits::default());
+                if !signed {
+                    assert_eq!(back.unwrap_err(), Error::Schema("missing admin signature"));
+                    continue;
+                }
+                let back = back.unwrap();
                 assert_eq!(back.grant, cap.grant);
                 assert_eq!(back.encode_secret(), bytes);
             }
@@ -1517,5 +1992,12 @@ mod tests {
         let cap = Capability::new_read(secret_test_grant(), Secret32([9u8; 32])).unwrap();
         let bytes: zeroize::Zeroizing<Vec<u8>> = cap.encode_secret();
         assert!(!bytes.is_empty());
+    }
+
+    /// Every per-branch secret is held in the zeroize-on-drop [`Secret32`]: a
+    /// plain `[u8; 32]` field would make the entry drop-free.
+    #[test]
+    fn branch_read_secrets_run_a_destructor() {
+        assert!(std::mem::needs_drop::<BranchReadSecret>());
     }
 }

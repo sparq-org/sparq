@@ -2066,6 +2066,20 @@ featured    = false
 status      = "planning"
 
 [[benchmark]]
+id = "e2ee-ng-broker-contract"
+name = "E2EE-NG broker protocol contract"
+category = "conformance"
+measures = "protocol encoding, admission, limits, convergence and persistence correctness"
+invoke = "cargo test -p sparq-e2ee-ng --test broker_protocol && cargo test -p sparq-e2ee-ng-broker"
+source = "crates/sparq-e2ee-ng/tests/broker_protocol.rs; crates/sparq-e2ee-ng-broker/tests/"
+dataset = "generated blocks and in-process peers"
+quiet_box_sensitive = false
+pinning = "source-controlled golden vectors and assertions"
+records_to = "test output"
+featured = false
+status = "ok"
+
+[[benchmark]]
 id = "lws-ysync-contract"
 name = "Yjs relay protocol contract"
 category = "conformance"

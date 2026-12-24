@@ -9,7 +9,9 @@
 //! A change to any of these strings is a **wire-format break** and must be a
 //! deliberate, reviewed version bump — never an accident.
 
-use sparq_e2ee_ng::capability::{base_grant, Authority, Capability, Validity};
+use sparq_e2ee_ng::capability::{
+    base_grant, unwrap_capability, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
+};
 use sparq_e2ee_ng::cbor::Limits;
 use sparq_e2ee_ng::envelope::{
     open_block, seal_block, BlockContext, BlockEnvelope, Commit, ObjectKind,
@@ -18,7 +20,7 @@ use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
     AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32, TopicId,
 };
-use sparq_e2ee_ng::keyschedule::{block_key, object_key};
+use sparq_e2ee_ng::keyschedule::{block_key, object_key, read_secret_digest};
 use sparq_e2ee_ng::object::{seal_object_deterministic, ObjectLayout, ObjectLimits, SealedObject};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
@@ -26,9 +28,75 @@ use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey, WrappedSecret};
 
 const OBJECT_KEY: &str = "f047a88d13eceb6c4ae04aab8c60097a9550a1f53a817a711bfd3482c04b2da8";
 const BLOCK_KEY: &str = "285777cd44c36e35570b889f786fd170ff8571d0fab1cd2ae7c379c70b422942";
-const CAP_ID: &str = "e915b3796456da74d18ca059c6e07b7711fdb37d3a26b50638f030a8348066f6";
+const READ_SECRET_DIGEST: &str = "30fdc36d53bba0d30610e8f4ab4689ab1a5c8c4904194c438264f26f115c2cbc";
+const CAP_ID: &str = "0d04eb99a3fd31fb42bd094c2ad010e231e0ab5a07182a01a22c74e3a128fba3";
+const EPOCH_TRANSITION: &str = concat!(
+    "ab010002582001010101010101010101010101010101010101010101010101010101010101010358",
+    "20020202020202020202020202020202020202020202020202020202020202020204070508065820",
+    "03030303030303030303030303030303030303030303030303030303030303030758200404040404",
+    "040404040404040404040404040404040404040404040404040404088158208139770ea87d175f56",
+    "a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394096c666f72776172642d6f6e6c790a5840",
+    "d65ba519a51f1067390a46a09ea3b37922c3e904e48240ad371dc29df9a7a3203c39a111b2ad469b",
+    "462c7c4a0c2b90254d1013a3b015057a3afdede18aa162070b5820dd0d021bd99224a065e14ff9c0",
+    "ec0c456b7c4bab6b3f37026d6d4b1d6d6d39cb",
+);
 const COMMIT_ID_OF_BLOCK: &str =
     "814a9a0164fe1573dd301684ebd319a980f817681a107463a5f58d6d23b53392";
+
+// Secret-bearing capabilities. The single-branch one has no field 19; the
+// two-branch one carries it, and is also pinned recipient-wrapped.
+const CAP_SECRET: &str = concat!(
+    "af010002582001010101010101010101010101010101010101010101010101010101010101010358",
+    "20020202020202020202020202020202020202020202020202020202020202020204070558200303",
+    "03030303030303030303030303030303030303030303030303030303030306826472656164677075",
+    "626c69736807a20118640218c80881747773733a2f2f62726f6b65722e6578616d706c6509785a75",
+    "726e3a6a657377723a773369643a653265652d6e673a64726166743a323032362d30372373756974",
+    "652d76302d7832353531392d786368616368613230706f6c79313330352d686b64662d7368613235",
+    "362d656432353531390a582009090909090909090909090909090909090909090909090909090909",
+    "090909090b582002020202020202020202020202020202020202020202020202020202020202020d",
+    "582042424242424242424242424242424242424242424242424242424242424242420e5840f567b6",
+    "a64acf55e2bdbebebd0d912840fb0e36ec667d9adf4fee9431ca29f066e166d8ef5d532cdac43e66",
+    "f48aa9f290efb2ee0f213b934f06ce96c07dec9f0a0f58208139770ea87d175f56a35466c34c7ecc",
+    "cb8d8a91b4ee37a25df60f5b8fc9b39414815820db99fb9fd47d820d9d2c5eb6161bad29ef37cdb7",
+    "2fa8ccd58297ddd4299e2452",
+);
+const CAP_ID_MULTI_BRANCH: &str = "0ead1b9dc791e30701304dddc475611b8fcc2e613be198883f47e331341e73d5";
+const CAP_SECRET_MULTI_BRANCH: &str = concat!(
+    "af010002582001010101010101010101010101010101010101010101010101010101010101010358",
+    "20020202020202020202020202020202020202020202020202020202020202020204070558200303",
+    "0303030303030303030303030303030303030303030303030303030303030681647265616407a201",
+    "18640218c80881747773733a2f2f62726f6b65722e6578616d706c6509785a75726e3a6a65737772",
+    "3a773369643a653265652d6e673a64726166743a323032362d30372373756974652d76302d783235",
+    "3531392d786368616368613230706f6c79313330352d686b64662d7368613235362d656432353531",
+    "390a582009090909090909090909090909090909090909090909090909090909090909090d582042",
+    "424242424242424242424242424242424242424242424242424242424242420e58402d5a01bda4bc",
+    "355ca314f053384ced6a5acc058e8c1ec279c4e2227090656ff469ed5a27fbcccafa1a6ec6d1d355",
+    "dd9ab2c25bd4d216c47fbf50f97683a8b9091281a201582006060606060606060606060606060606",
+    "06060606060606060606060606060606025820040404040404040404040404040404040404040404",
+    "04040404040404040404041381a20158200606060606060606060606060606060606060606060606",
+    "0606060606060606060258200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "0a0a0a0a14825820db99fb9fd47d820d9d2c5eb6161bad29ef37cdb72fa8ccd58297ddd4299e2452",
+    "58201229908bf30bc20a00cd1161ebe8300074ff3ece639f0c72d3b2ba6f5b22fa24",
+);
+const CAP_WRAPPED_MULTI_BRANCH: &str = concat!(
+    "a4010002582073b2d8b76aa9b53660032bc8f5d8bee3a3ae4e3b3a7fd49ade81f7347a34aa680358",
+    "180c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c04590262786ab27c0fd16f90b4da53",
+    "ad5ace8093c012d6d3fa3a1d57108f306ce7fa34d22d19b7cad6014c8ebba27b60b51f58e2c37e88",
+    "d68f3ad3b8ccb81df7ad99eebd432a627d69aa99e420484fc148948d58902fe1ab2b7153f6f7d8e2",
+    "0de40a7a3b563e24e3003d4f5fd61dbdf17a94f3316e002f510c33bea6ff500fa97b8f20fa3dd8e0",
+    "5f87e4e1a5cbdf3660847a2a9c9de42fadb5ec7f063f728d78c25f651c64301904a69f63cc07418e",
+    "407a9e74acf611f21fe8ddc386a4b908058281f4f1bd81ed2145724e3d49795520c44b7e1cb27fbc",
+    "4e81e7002c0768d4f3ebf35f0799c9597c391bc625500463e837ada89df65a41e933b7bd7581ce68",
+    "b9d66d153748fedabb607ac5e019565c99030bc43bd747898ac4c30f8bef61fea3e0b1d425ce3f76",
+    "8d563700f5740c0427ee45f54f1f3df032b68b6536686a40923472c0cc0a427005ea6ca09e26b0da",
+    "bd4294772259e608c532cbb0555fe5cbdae4512e4fe0a68f55dcca1b674203167a85fb839b2d3604",
+    "3e64f27fc4dc2485692778e23b2c341d4e9c27d17350771b50f3bda91431e23ea228c7dbf8a9bb59",
+    "29902774d75ecdc3230a1cd8731376bd2511823bc7b0bfff8071cba7c638d5988c216b9cceec48f1",
+    "289aff6d4b7debf51160a764cb3cc3d4e2b348b3f716556f2ea2ee7086d21d33d324ae3f69314c34",
+    "b5685b33ff3eb38179495adb591a4ddc636749e6fdd464cc924191dfeee8239cc75fedb5e931629c",
+    "25980656b8eb9cc895564c0406880463dac04db9f1c30f34981c5a64e652f693cc17efaeb6de79a2",
+    "b2c8aecf31db1210db0e7d28f05b5c26202f5f350647c848bb9faac3ec8705ee36f12eeca6bef2",
+);
 
 fn common() -> (Secret32, RepoId, BranchId, ObjectId, SecretSigningKey) {
     (
@@ -210,11 +278,13 @@ fn vector_key_schedule() {
     assert_eq!(hex::encode(ok), OBJECT_KEY);
     let bk = block_key(&ok, &BlockId::from_bytes([6u8; 32]), 0);
     assert_eq!(hex::encode(bk), BLOCK_KEY);
+    let digest = read_secret_digest(&k, &repo, &branch, Epoch(7));
+    assert_eq!(hex::encode(digest.as_bytes()), READ_SECRET_DIGEST);
 }
 
 #[test]
 fn vector_capability_public_grant() {
-    let (_k, repo, branch, _object, admin) = common();
+    let (k, repo, branch, _object, admin) = common();
     let mut grant = base_grant(
         repo,
         branch,
@@ -224,6 +294,7 @@ fn vector_capability_public_grant() {
         vec!["wss://broker.example".to_string()],
     );
     grant.authority = vec![Authority::Read];
+    grant.read_secret_digests = vec![read_secret_digest(&k, &repo, &branch, Epoch(7))];
     grant.cap_nonce = [0x11u8; 32]; // pin the otherwise-random nonce for a stable vector
     grant.sign(&admin);
     // cap_id is stable and matches the golden value.
@@ -297,10 +368,17 @@ fn vector_epoch_transition_verifies() {
         new_topic: TopicId::from_bytes([4u8; 32]),
         new_publishers: vec![SecretSigningKey::from_seed([2u8; 32]).public().to_bytes()],
         history_policy: HistoryPolicy::ForwardOnly,
+        new_read_secret_digest: read_secret_digest(
+            &Secret32([10u8; 32]),
+            &repo,
+            &branch,
+            Epoch(8),
+        ),
         admin_sig: None,
     };
     t.sign(&admin).unwrap();
     let bytes = t.encode();
+    assert_eq!(hex::encode(&bytes), EPOCH_TRANSITION);
     let decoded = EpochTransition::decode(&bytes, Limits::default()).unwrap();
     assert_eq!(decoded.encode(), bytes);
     decoded.verify(&admin.public()).unwrap();
@@ -347,8 +425,48 @@ fn vector_secret_capability_roundtrips() {
     write.grant.sign(&admin);
 
     let bytes = write.encode_secret();
-    let decoded = Capability::decode_secret(&bytes, Limits::default()).unwrap();
+    assert_eq!(hex::encode(&bytes), CAP_SECRET);
+    let decoded = Capability::decode_secret(&bytes, &admin.public(), Limits::default()).unwrap();
     assert_eq!(decoded.encode_secret(), bytes);
     decoded.grant.verify(&admin.public()).unwrap();
     assert_eq!(decoded.read_secret.as_ref().unwrap().expose(), &[9u8; 32]);
+}
+
+#[test]
+fn vector_multi_branch_secret_capability() {
+    let (_k, repo, branch, _object, admin) = common();
+    let branch2 = BranchId::from_bytes([6u8; 32]);
+    let mut grant = base_grant(
+        repo,
+        branch,
+        Epoch(7),
+        TopicId::from_bytes([3u8; 32]),
+        Validity { not_before: 100, not_after: 200 },
+        vec!["wss://broker.example".to_string()],
+    );
+    grant
+        .set_branch_scope(vec![
+            ScopedBranch { branch, topic: TopicId::from_bytes([3u8; 32]) },
+            ScopedBranch { branch: branch2, topic: TopicId::from_bytes([4u8; 32]) },
+        ])
+        .unwrap();
+    grant.cap_nonce = [0x42; 32];
+    let secrets = vec![
+        BranchReadSecret { branch, secret: Secret32([9u8; 32]) },
+        BranchReadSecret { branch: branch2, secret: Secret32([10u8; 32]) },
+    ];
+    let mut read = Capability::new_read_set(grant, secrets).unwrap();
+    read.grant.sign(&admin);
+    assert_eq!(hex::encode(read.encode_secret()), CAP_SECRET_MULTI_BRANCH);
+    assert_eq!(hex::encode(read.grant.cap_id().as_bytes()), CAP_ID_MULTI_BRANCH);
+
+    // The pinned wrapping opens to the same capability.
+    let wrapped =
+        WrappedSecret::decode(&hex::decode(CAP_WRAPPED_MULTI_BRANCH).unwrap(), Limits::default())
+            .unwrap();
+    let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
+    let opened = unwrap_capability(&recipient, &wrapped, &admin.public(), Limits::default()).unwrap();
+    assert_eq!(opened.grant, read.grant);
+    assert_eq!(opened.read_secret_for(&branch).unwrap().expose(), &[9u8; 32]);
+    assert_eq!(opened.read_secret_for(&branch2).unwrap().expose(), &[10u8; 32]);
 }

@@ -182,7 +182,8 @@ impl Inbox {
         }
     }
 
-    /// Use `secret` for commits of `epoch`, also for ones already waiting.
+    /// Use `secret` for commits of `epoch`, also for ones already waiting. Check
+    /// it first: see [`SealedCommit::open`].
     pub fn add_read_secret(&mut self, epoch: Epoch, secret: Secret32) {
         self.secrets.insert(epoch, secret);
         for id in std::mem::take(&mut self.locked) {
