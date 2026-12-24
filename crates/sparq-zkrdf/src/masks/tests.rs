@@ -346,7 +346,14 @@ fn linking_query(random: &mut Random) -> String {
                 "?s :is :y . :y :is ?o",
                 "_:b :is ?o . ?s :is :y",
             ][random.draw(4)];
-            let body = ["?s :p ?o", "?s :n ?o", "?s :q ?o . ?s :p ?x"][random.draw(3)];
+            let body = [
+                "?s :p ?o",
+                "?s :n ?o",
+                "?s :q ?o . ?s :p ?x",
+                "?s :p ?o . ?x :p ?o",
+                "{ ?s :p ?o } UNION { ?s :p ?o }",
+                "{ ?s :p ?o } UNION { ?x :p ?s . ?x :p ?o }",
+            ][random.draw(6)];
             format!("CONSTRUCT {{ {template} }} {{ {body} }} LIMIT {limit}")
         }
         _ => format!("SELECT DISTINCT ?s {{ {arms} }} LIMIT {limit}"),
@@ -694,6 +701,65 @@ fn a_sliced_construct_takes_the_solutions_with_the_smallest_view() {
         let query = format!("PREFIX : <urn:> CONSTRUCT {{ {template} }} {{ ?x :p ?o }} LIMIT 2");
         let req = cover_request(&query, &keys);
         assert_eq!(find(&req, &wallet).unwrap().1, 1, "{query}");
+    }
+}
+
+#[test]
+fn a_sliced_construct_counts_each_solution_once() {
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let wallet = [
+        cover_document(
+            &keys,
+            0,
+            "<urn:g1> <urn:p> <urn:o> .\n<urn:g2> <urn:p> <urn:o> .\n",
+        ),
+        cover_document(&keys, 1, "<urn:g0> <urn:p> <urn:o> .\n"),
+    ];
+    let wallet: Vec<_> = wallet.iter().collect();
+    // Several solutions show the same statements. The choice among them is
+    // random, so repeat each search.
+    for (body, limit) in [
+        ("?s :p ?o . ?x :p ?o", 2),
+        ("?s :p ?o . ?x :p ?o", 3),
+        ("{ ?s :p ?o } UNION { ?s :p ?o }", 3),
+    ] {
+        let query = format!("PREFIX : <urn:> CONSTRUCT {{ :y :is ?o }} {{ {body} }} LIMIT {limit}");
+        let req = cover_request(&query, &keys);
+        for _ in 0..20 {
+            assert_eq!(find(&req, &wallet).unwrap().1, 1, "{query}");
+        }
+    }
+}
+
+#[test]
+fn a_sliced_construct_over_many_solutions_takes_little_work() {
+    let keys = [1, 2, 3, 4].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let wallet: Vec<_> = (0..4)
+        .map(|k| {
+            let lines = (0..100).map(|i| format!("<urn:a{k}x{i}> <urn:p> <urn:o{}> .\n", i % 3));
+            cover_document(&keys, k, &lines.collect::<String>())
+        })
+        .collect();
+    let wallet: Vec<_> = wallet.iter().collect();
+    for (template, issuers, limit) in [
+        (":y :is :o", 1, 1),
+        (":y :is :o", 4, 5),
+        (":y :is ?o", 1, 1),
+        (":y :is ?o", 4, 5),
+        ("_:b :is ?o", 4, 5),
+    ] {
+        let query =
+            format!("PREFIX : <urn:> CONSTRUCT {{ {template} }} {{ ?s :p ?o }} LIMIT {limit}");
+        let req = cover_request(&query, &keys);
+        let plan = req.plan().unwrap();
+        let found = select(
+            &req,
+            &plan,
+            &wallet[..issuers],
+            HOLDER,
+            Error::ResultNotProvable,
+        );
+        assert_eq!(found.unwrap().view.len(), 1, "{query}");
     }
 }
 

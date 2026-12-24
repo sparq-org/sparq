@@ -430,8 +430,13 @@ struct Solver<'m> {
     /// Proofs of a range in each set of linkable positions.
     proofs: HashMap<(usize, usize), Cost>,
     ranks: HashMap<usize, Vec<(usize, usize)>>,
+    /// The most different matches to choose, with those chosen so far.
+    most: Option<usize>,
+    taken: HashSet<usize>,
     trail: Vec<Step>,
     work: usize,
+    /// Whether the search ended before it had tried every choice.
+    stopped: bool,
 }
 
 enum Step {
@@ -439,6 +444,7 @@ enum Step {
     Link { child: usize, added: usize },
     Claim(usize),
     Rank(usize),
+    Take(usize),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -447,6 +453,7 @@ enum Shared {
     Range(usize, usize),
     Links(usize),
     Group(usize),
+    Matches,
 }
 
 struct Use {
@@ -484,8 +491,11 @@ impl<'m> Solver<'m> {
             claims: vec![Vec::new(); positions],
             proofs: HashMap::new(),
             ranks: HashMap::new(),
+            most: None,
+            taken: HashSet::new(),
             trail: Vec::new(),
             work: 0,
+            stopped: false,
         }
     }
 
@@ -574,8 +584,21 @@ impl<'m> Solver<'m> {
             .all(|&(slot, mask)| self.shown[slot].is_none_or(|old| old == mask))
     }
 
+    // Whether there is room for this match among those chosen.
+    fn has_room(&self, m: usize) -> bool {
+        self.most
+            .is_none_or(|most| self.taken.len() < most || self.taken.contains(&m))
+    }
+
+    fn take(&mut self, m: usize) {
+        if self.most.is_some() && self.taken.insert(m) {
+            self.trail.push(Step::Take(m));
+        }
+    }
+
     fn fits(&self, seat: usize, (m, rank): Pick) -> bool {
         self.agrees(m)
+            && self.has_room(m)
             && self.seats[seat].is_none_or(|(group, place)| {
                 self.ranks.get(&group).is_none_or(|taken| {
                     taken.iter().all(|&(other, used)| {
@@ -647,6 +670,7 @@ impl<'m> Solver<'m> {
 
     fn assign(&mut self, seat: usize, (m, rank): Pick) -> Cost {
         let cost = self.show(m);
+        self.take(m);
         if let Some((group, place)) = self.seats[seat] {
             self.ranks.entry(group).or_default().push((place, rank));
             self.trail.push(Step::Rank(group));
@@ -678,11 +702,15 @@ impl<'m> Solver<'m> {
                 Step::Rank(group) => {
                     self.ranks.get_mut(&group).and_then(Vec::pop);
                 }
+                Step::Take(m) => {
+                    self.taken.remove(&m);
+                }
             }
         }
     }
 
-    fn is_excluded(&self) -> bool {
+    fn is_excluded(&mut self) -> bool {
+        self.work += self.excluded.len();
         self.excluded.iter().any(|barrier| {
             let top = |p: usize| root(&self.parent, p);
             barrier
@@ -713,17 +741,19 @@ impl<'m> Solver<'m> {
                 .any(|c| c.positions.len() > 1 && self.model.ranged[self.set_of(c)])
     }
 
-    // Nothing left to pay for one option, and no option that saves bytes.
+    // Nothing left to pay for one option, and no option that saves bytes. If
+    // the number of matches is bounded, a new one could take needed room.
     fn free(&self, seat: usize, options: &[Pick]) -> Option<Pick> {
         if self.seats[seat].is_some()
             || (self.goal == Goal::Smallest && options.iter().any(|&(m, _)| self.saves(m)))
         {
             return None;
         }
-        options
-            .iter()
-            .copied()
-            .find(|&(m, _)| self.fresh(m).next().is_none() && self.pending(m).next().is_none())
+        options.iter().copied().find(|&(m, _)| {
+            self.fresh(m).next().is_none()
+                && self.pending(m).next().is_none()
+                && (self.most.is_none() || self.taken.contains(&m))
+        })
     }
 
     fn solve_from(&mut self, mut open: Vec<Open>, limit: Cost) -> Option<Solution> {
@@ -735,6 +765,7 @@ impl<'m> Solver<'m> {
             for (seat, mut options) in std::mem::take(&mut open) {
                 self.work += options.len();
                 if self.work > 2 * CALL_WORK {
+                    self.stopped = true;
                     return None;
                 }
                 options.retain(|&pick| self.fits(seat, pick));
@@ -811,6 +842,9 @@ impl<'m> Solver<'m> {
             };
             if let Some((group, _)) = self.seats[*seat] {
                 add(Shared::Group(group), 0);
+            }
+            if self.most.is_some() {
+                add(Shared::Matches, 0);
             }
             for &(m, _) in options {
                 for need in self.fresh(m) {
@@ -906,6 +940,7 @@ impl<'m> Solver<'m> {
                 }
             }
             if self.work > 2 * CALL_WORK {
+                self.stopped = true;
                 break;
             }
         }
@@ -919,12 +954,12 @@ impl<'m> Solver<'m> {
         // both ends, so list each option once.
         let mut items = Vec::new();
         let mut left = HashMap::<usize, usize>::new();
-        let mut last = HashMap::<usize, usize>::new();
+        let mut ends = HashMap::<usize, usize>::new();
         for &(seat, ref options) in open {
             // Seats and groups have separate numbers.
             let key = self.seats[seat].map_or(2 * seat, |(group, _)| 2 * group + 1);
             *left.entry(key).or_default() += 1;
-            let end = last.entry(key).or_insert(usize::MAX);
+            let end = ends.entry(key).or_insert(usize::MAX);
             let new = options.iter().rev();
             items.extend(
                 new.take_while(|&&(_, rank)| *end == usize::MAX || rank > *end)
@@ -939,10 +974,15 @@ impl<'m> Solver<'m> {
                 touching.entry(slot).or_default().push(i);
             }
         }
+        // With a bounded number of matches, fill the single places first and
+        // let a group reuse their matches.
+        let bounded = self.most.is_some();
+        let last = |key: usize| bounded && key % 2 == 1;
         let mark = self.trail.len();
         let mut heap = std::collections::BinaryHeap::new();
         for (i, &(_, (m, _))) in items.iter().enumerate() {
-            heap.push(std::cmp::Reverse((self.marginal(m), i)));
+            let price = self.marginal(m);
+            heap.push(std::cmp::Reverse((last(items[i].0), price, i)));
         }
         self.work += 2 * items.len();
         let mut chosen: HashMap<usize, Vec<Pick>> = HashMap::new();
@@ -950,12 +990,15 @@ impl<'m> Solver<'m> {
         let mut total = 0;
         let mut missing = open.len();
         while missing > 0 {
-            let Some(std::cmp::Reverse((price, i))) = heap.pop() else {
+            let Some(std::cmp::Reverse((_, price, i))) = heap.pop() else {
                 break;
             };
             let (key, (m, rank)) = items[i];
             self.work += 1;
-            if left[&key] == 0 || (key % 2 == 1 && taken.contains(&(key, rank))) || !self.agrees(m)
+            if left[&key] == 0
+                || (key % 2 == 1 && taken.contains(&(key, rank)))
+                || !self.agrees(m)
+                || !self.has_room(m)
             {
                 continue;
             }
@@ -963,13 +1006,14 @@ impl<'m> Solver<'m> {
             let cost = self.show(m);
             if cost > price {
                 self.undo(step);
-                heap.push(std::cmp::Reverse((cost, i)));
+                heap.push(std::cmp::Reverse((last(key), cost, i)));
                 continue;
             }
             if self.is_excluded() {
                 self.undo(step);
                 continue;
             }
+            self.take(m);
             total += cost;
             missing -= 1;
             *left.get_mut(&key).expect("a counted place") -= 1;
@@ -989,7 +1033,8 @@ impl<'m> Solver<'m> {
                 let (key, (m, _)) = items[i];
                 self.work += 1;
                 if left[&key] > 0 && self.agrees(m) {
-                    heap.push(std::cmp::Reverse((self.marginal(m), i)));
+                    let price = self.marginal(m);
+                    heap.push(std::cmp::Reverse((last(key), price, i)));
                 }
             }
         }
@@ -1288,6 +1333,7 @@ impl<'a> Search<'a, '_> {
                 let mut solver = Solver::new(&self.model, seats, &[], Goal::Compatible);
                 let found = solver.solve(open_seats, UNBOUNDED);
                 self.work += solver.work;
+                self.cut |= solver.stopped;
                 let Some((_, picks)) = found else {
                     break;
                 };
@@ -1374,6 +1420,12 @@ impl<'a> Search<'a, '_> {
             return Some(wanted.iter().map(demand).collect());
         }
         chosen.retain(|(_, lines)| lines.iter().all(|line| graph.contains(line)));
+        // The slice always adds a triple that every solution adds.
+        let mut rare = graph;
+        rare.retain(|line| chosen.iter().any(|(_, lines)| !lines.contains(line)));
+        for (_, lines) in &mut chosen {
+            lines.retain(|line| rare.contains(line));
+        }
         let mut demands = Self::suppliers(&chosen);
         demands.push(Demand {
             options: self.ranked(chosen.iter().map(|c| c.0)),
@@ -1682,6 +1734,9 @@ impl<'a> Search<'a, '_> {
         while !self.exhausted() {
             let mut solver = Solver::new(&self.model, seats.clone(), documents, Goal::Smallest);
             solver.exclude(std::mem::take(&mut excluded));
+            // The places of a graph and of its slice share their solutions.
+            // Each match is one solution under a LIMIT.
+            solver.most = self.model.plan.limit.filter(|_| target.is_none());
             let quick = solver.greedy(&open, limit);
             let found = if self.work < PROOF_WORK {
                 let bound = quick.as_ref().map_or(limit, |(cost, _)| *cost);
@@ -1691,6 +1746,7 @@ impl<'a> Search<'a, '_> {
             };
             excluded = std::mem::take(&mut solver.excluded);
             self.work += solver.work;
+            self.cut |= solver.stopped;
             let Some((cost, picks)) = found else {
                 return if limit < UNBOUNDED / 2 {
                     Ok(None)
@@ -1701,13 +1757,6 @@ impl<'a> Search<'a, '_> {
             let mut matches: Vec<_> = picks.into_iter().map(|(_, (m, _))| m).collect();
             matches.sort_unstable();
             matches.dedup();
-            // The places of a graph and of its slice can take different
-            // solutions. Each match is one solution under a LIMIT.
-            let limit = self.model.plan.limit.filter(|_| target.is_none());
-            if limit.is_some_and(|limit| matches.len() > limit) {
-                excluded.push(Parts::new(&self.model, &matches).barrier(None));
-                continue;
-            }
             match self.check(&matches, target, answer, documents)? {
                 Ok(candidate) => return Ok(Some((cost, candidate))),
                 Err(more) => excluded.extend(more),
@@ -2012,6 +2061,7 @@ impl<'a> Search<'a, '_> {
         let limit = room - self.frame(documents) - credit;
         let found = solver.greedy(&open, limit).is_some() || solver.solve(open, limit).is_some();
         self.work += solver.work;
+        self.cut |= solver.stopped;
         found
     }
 }
