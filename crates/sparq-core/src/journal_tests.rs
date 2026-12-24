@@ -1370,7 +1370,7 @@ fn successful_groups_share_the_completed_entry_barrier() {
     assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
 }
 
-/// Every named graph with its triples, in no particular order, keeping repeated names apart.
+/// Every named graph with its triples, in no particular order.
 fn inventory(graph: &Graph) -> Vec<(String, Vec<String>)> {
     let rows = |g: &Graph| {
         let mut rows: Vec<_> = g
@@ -1390,10 +1390,10 @@ fn inventory(graph: &Graph) -> Vec<(String, Vec<String>)> {
     all
 }
 
-/// A store in `dir` for the request below, with one graph name stored twice.
+/// A store in `dir` for the request below.
 fn multi_operation_store(dir: &Path) {
     let mut seed = Graph::new();
-    for (name_id, value) in [(1, 0), (2, 0), (1, 5), (3, 0)] {
+    for (name_id, value) in [(1, 0), (2, 0), (3, 0)] {
         let mut child = Graph::new();
         child.apply_delta(&[triple(value)], &[]).unwrap();
         seed.add_named(name(name_id), child).unwrap();
@@ -1401,7 +1401,7 @@ fn multi_operation_store(dir: &Path) {
     seed.save(dir).unwrap();
 }
 
-/// A request that empties a graph, replaces the one stored twice, removes and creates others,
+/// A request that empties a graph, replaces another, removes and creates others,
 /// and ends with writes to graphs its earlier operations created.
 fn multi_operation_request() -> Vec<TxnOp> {
     let insert = |i, value| TxnOp::Insert { slot: slot(i), triple: triple(value) };

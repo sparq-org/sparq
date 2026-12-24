@@ -112,8 +112,7 @@ updates, and `clear_named_durable`, `drop_named_durable`, or
 `drop_all_named_durable` for durable removal. Frozen and read-only graphs refuse
 mutations. Durable drops check removal safety before publishing the manifest;
 protected residue in the tree being removed leaves the manifest unchanged and
-returns an error naming the residue. When a dataset holds several graphs of one name,
-`drop_named_durable` removes all of them. Reopen after a refused durable drop before
+returns an error naming the residue. Reopen after a refused durable drop before
 writing again. `rebuild_default` and `replace_default` keep named members and mapping
 locks while replacing the default graph with an in-memory view; that view's later
 updates are not logged. See [named accessors and durable layout operations](named-accessors.md)

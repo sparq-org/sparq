@@ -780,8 +780,7 @@ fn durable_dir(tag: &str) -> std::path::PathBuf {
 }
 
 /// A multi-operation request with variable graph targets, recovered from each stage a crash
-/// can leave: a torn frame, a frame alone, and a frame its checkpoint already covers. One of
-/// the graphs it replaces is stored twice.
+/// can leave: a torn frame, a frame alone, and a frame its checkpoint already covers.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_variable_graph_request_recovers_membership_and_contents_together() {
@@ -790,7 +789,7 @@ fn a_variable_graph_request_recovers_membership_and_contents_together() {
     let tmp = durable_dir("redo");
     let named = |iri: &str| Term::NamedNode(NamedNode::new_unchecked(iri));
     let mut memory = pod();
-    for (name, value) in [(NEW, "first"), (EMPTY, "old"), (NEW, "second")] {
+    for (name, value) in [(NEW, "first"), (EMPTY, "old")] {
         let old = Graph::load_str(&format!("<urn:s> <urn:p> <urn:{value}> ."), "nt").unwrap();
         memory.graph_unchecked_mut().add_named(named(name), old).unwrap();
     }
@@ -840,6 +839,51 @@ fn a_variable_graph_request_recovers_membership_and_contents_together() {
         }
     }
     std::fs::remove_dir_all(tmp).unwrap();
+}
+
+/// Dropping one of several graphs of a name is not repeatable on recovery, so a variable
+/// target cannot share a request with it. Other requests keep their behavior.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_repeated_name_is_not_dropped_beside_a_variable_target() {
+    let dir = durable_dir("repeated");
+    let mut seed = pod();
+    let copy = Graph::load_str("<urn:s> <urn:p> <urn:second> .", "nt").unwrap();
+    let n1 = Term::NamedNode(NamedNode::new_unchecked(N1));
+    seed.graph_unchecked_mut().add_named(n1.clone(), copy).unwrap();
+    seed.graph().save(&dir).unwrap();
+    let mut store = PodStore::new(Graph::open(&dir).unwrap());
+    store.materialize_wac().unwrap();
+    let copies = |s: &PodStore| s.graph().named().iter().filter(|(n, _)| *n == n1).count();
+    let before = snapshot(store.graph()).0;
+    let write = format!(
+        "INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{N1}> }} }}"
+    );
+    let drop_n1 = format!("DROP GRAPH <{N1}>");
+    for request in [format!("{drop_n1} ; {write}"), format!("{write} ; {drop_n1}")] {
+        let e = store.update_as(&session(ALICE), &request).unwrap_err();
+        assert!(e.contains("more than once"), "{e}");
+        assert_eq!(snapshot(store.graph()).0, before);
+    }
+    for (request, repeated) in [
+        ("DROP NAMED", true),
+        ("DROP ALL", true),
+        ("CLEAR NAMED", false),
+        ("DROP DEFAULT", false),
+        ("DROP GRAPH <urn:other>", false),
+    ] {
+        let parsed = spargebra::SparqlParser::new().parse_update(request).unwrap();
+        assert_eq!(crate::update::drops_repeated_name(store.graph(), &parsed), repeated, "{request}");
+    }
+    store.update_as(&session(ALICE), &format!("CLEAR GRAPH <{N1}> ; {write}")).unwrap();
+    assert_eq!(copies(&store), 2);
+    store.update_as(&session(ALICE), &drop_n1).unwrap();
+    assert_eq!(copies(&store), 1);
+    // The name is unique again.
+    store.update_as(&session(ALICE), &format!("{drop_n1} ; {write}")).unwrap();
+    assert_eq!(copies(&store), 1);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A permission the request itself writes does not cover its later operations.

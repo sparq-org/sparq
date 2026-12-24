@@ -337,8 +337,9 @@ Materialize the authorization view from the access-control documents, then enfor
   evaluated once: a `GRAPH ?var` write target is authorized against the graphs that
   evaluation instantiates, before anything is written. In a multi-operation request a
   denial in any operation leaves the store untouched; on a directory-backed store the whole
-  request, graph creations and removals included, is one journal frame. (With an in-memory
-  root over directory-backed named graphs, such an operation must be sent on its own.)
+  request, graph creations and removals included, is one journal frame. Two directory-backed
+  cases still need such an operation sent on its own: an in-memory root over
+  directory-backed named graphs, and a request that drops a name stored more than once.
   Every update entry point
   takes one path: the update runs on a fork, what it actually wrote is authorized against
   the view in force (so a later operation cannot reach a graph an earlier one named), rules

@@ -51,8 +51,7 @@ materializes those operations through the durable graph methods, then calls `fin
 Call `clear_txn()` for an immediate checkpoint instead. Named layout changes within a
 frame are published at checkpoint, after dirty WALs and new slot markers are synced.
 If materialization fails, call `poison_txn()` and reopen the store before accepting more writes.
-`Drop(name)` removes every graph of that name, so replaying it is idempotent. A frame that
-creates graphs is refused before it is written when slot ids are nearly exhausted.
+A frame that creates graphs is refused before it is written when slot ids are nearly exhausted.
 The existing tuple-based `commit_txn` methods remain available for triple-only operations.
 Recovery reads the previous journal format as well as the operation format.
 

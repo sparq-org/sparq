@@ -4202,9 +4202,7 @@ impl Graph {
         }
     }
 
-    /// Durably removes the named graph and its manifest entry. A dataset saved with
-    /// several graphs of this name loses all of them, so repeating a drop during recovery
-    /// cannot expose or remove another one.
+    /// Durably removes the named graph and its manifest entry.
     ///
     /// Survivors keep their slots. Detached entries remain declared until explicitly dropped.
     /// Within a committed journal frame, manifest publication waits until checkpoint;
@@ -4212,15 +4210,9 @@ impl Graph {
     /// Writable opens clean undeclared residue after validating the complete declared layout.
     /// Returns false when no attached graph matches. A stale handle is detached from memory only.
     pub fn drop_named_durable(&mut self, name: &Term) -> Result<bool, String> {
-        let mut dropped = false;
-        while let Some(idx) = self.named_graph_index(name) {
-            self.drop_named_at(idx)?;
-            dropped = true;
-        }
-        Ok(dropped)
-    }
-
-    fn drop_named_at(&mut self, idx: usize) -> Result<(), String> {
+        let Some(idx) = self.named_graph_index(name) else {
+            return Ok(false);
+        };
         // Hold the reentrant tree permit through validation, logging and materialization.
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
@@ -4238,7 +4230,7 @@ impl Graph {
             return self.drop_named_durable_dir(idx, &dir);
         }
         self.remove_named_at(idx);
-        Ok(())
+        Ok(true)
     }
 
     /// Validates and commits a durable named-graph drop.
@@ -4249,7 +4241,7 @@ impl Graph {
         &mut self,
         idx: usize,
         dir: &std::path::Path,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.begin_durable_write()?;
         let named_dir = dir.join(NAMED_SUBDIR);
         let child = &self.named[idx].1;
@@ -4259,7 +4251,7 @@ impl Graph {
             .is_some_and(|path| child.tree.replaced_since(&path, child.generation).is_some())
         {
             self.remove_named_at(idx);
-            return Ok(());
+            return Ok(true);
         }
         if self.tree.materializing() {
             let child = &self.named[idx].1;
@@ -4269,7 +4261,7 @@ impl Graph {
                 - named_append::entry_bytes(&self.named[idx].0);
             self.tree.defer_drop(dir, slot, live_bytes).map_err(|e| e.to_string())?;
             self.remove_named_at(idx);
-            return Ok(());
+            return Ok(true);
         }
         self.tree.checkpoint().map_err(|e| e.to_string())?;
         let slot = match self.named[idx].1.wal.dir() {
@@ -4287,7 +4279,7 @@ impl Graph {
         drop(removed);
         let persisted = self.commit_named_drop(dir, slot, &entries);
         self.freeze_on_err(persisted, "dropping a named graph")?;
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(feature = "mmap")]
@@ -8720,7 +8712,7 @@ pub enum TxnOp {
     },
     /// The named graph exists after this frame (find-or-create on replay).
     Create(Term),
-    /// No graph of this name exists after this frame (no-op-on-absent on replay).
+    /// The named graph does not exist after this frame (no-op-on-absent on replay).
     Drop(Term),
 }
 
