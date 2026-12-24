@@ -398,7 +398,7 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
     let response = *p.signatures[0].hidden.last().unwrap();
     for outside in [17, 32] {
         assert!(matches!(
-            range::init(bounds, outside, Scalar::ONE, &mut vec![]),
+            range::init(bounds, outside, curve::ONE, &mut vec![]),
             Err(Error::InvalidProof)
         ));
     }
@@ -685,10 +685,10 @@ fn signed_message_distinguishes_equal_numeric_and_temporal_values() {
         assert!(!seen.contains(&slot));
         seen.push(slot);
     }
-    assert_eq!(Kind::Integer.encode(i64::MIN), Scalar::ONE);
+    assert_eq!(Kind::Integer.encode(i64::MIN), curve::ONE);
     assert_eq!(
         Kind::Date.encode(i64::MIN),
-        Kind::Integer.encode(i64::MAX) + Scalar::ONE
+        Kind::Integer.encode(i64::MAX) + curve::ONE
     );
 }
 

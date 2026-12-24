@@ -37,7 +37,7 @@ fn draft_sha256_known_answers() {
         let proof = proof_gen_with(pk, &header, &ph, &messages, &sig, &indexes, || {
             let mut bytes = [0; 48];
             xmd.fill_bytes(&mut bytes);
-            Scalar::from_okm(&bytes)
+            curve::scalar_from_wide(&bytes)
         })
         .unwrap();
         assert_eq!(proof, decode(&v[name]));
@@ -67,7 +67,9 @@ fn randomized_proof_and_invalid_encodings() {
     assert!(check(&proof[1..]).is_err());
     proof[144..176].fill(255);
     assert!(check(&proof).is_err());
-    assert!(PublicKey::from_bytes(&G2Projective::IDENTITY.to_compressed()).is_err());
+    let mut identity = [0; 96];
+    identity[0] = 0xc0;
+    assert!(PublicKey::from_bytes(&identity).is_err());
     assert!(SecretKey::from_bytes(&[0; 32]).is_err());
     assert!(verify(pk, b"", messages, &[0; 80]).is_err());
 }

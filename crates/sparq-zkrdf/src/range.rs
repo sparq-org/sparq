@@ -4,20 +4,20 @@
 //! The weighted sums, shifted by the endpoints, are two commitments to
 //! the signed message. Both opening proofs reuse its BBS response.
 use crate::bbs::random;
+use crate::curve::{self, text, Fixed, Point, Scalar};
 use crate::{Error, Result};
-use bls12_381_plus::{G1Projective as Point, Scalar};
-use elliptic_curve::hash2curve::ExpandMsgXmd;
 use ff::PrimeField;
+use group::Group;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::sync::LazyLock;
+use subtle::{Choice, ConditionallySelectable};
 
-const G: Point = Point::GENERATOR;
-static H: LazyLock<Point> = LazyLock::new(|| {
-    Point::hash::<ExpandMsgXmd<Sha256>>(
+static G: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Point::generator()));
+static H: LazyLock<Fixed> = LazyLock::new(|| {
+    Fixed::new(curve::hash_to_curve(
         b"blinding",
         b"SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_",
-    )
+    ))
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ impl Kind {
     // the opening remains bound to the signed message.
     fn scale(self, x: Scalar) -> Scalar {
         if self.family() == Self::Integer {
-            x.double()
+            x + x
         } else {
             x
         }
@@ -95,9 +95,9 @@ impl Bounds {
     pub(crate) fn bit_bytes(self) -> usize {
         static BIT: LazyLock<usize> = LazyLock::new(|| {
             crate::encode_presentation(&Bit {
-                commitment: Point::GENERATOR,
-                c0: Scalar::ZERO,
-                z: [Scalar::ZERO; 2],
+                commitment: Point::generator(),
+                c0: curve::ZERO,
+                z: [curve::ZERO; 2],
             })
             .expect("serializable proof bit")
             .len()
@@ -114,35 +114,45 @@ impl Bounds {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bit {
+    #[serde(with = "text")]
     commitment: Point,
+    #[serde(with = "text")]
     c0: Scalar,
+    #[serde(with = "text::list")]
     z: [Scalar; 2],
 }
 
 struct BitWitness {
     commitment: Point,
-    value: usize,
+    value: Choice,
     blind: Scalar,
     nonce: Scalar,
     simulated_c: Scalar,
     simulated_z: Scalar,
 }
 
-fn append(out: &mut Vec<u8>, c: Point, t: [Point; 2]) {
-    for p in [c, t[0], t[1]] {
-        out.extend(p.to_compressed());
-    }
+// The pair in the order of the two statements. The first member belongs to
+// the statement that the bit satisfies.
+fn arrange<T: ConditionallySelectable>(value: Choice, [real, simulated]: [T; 2]) -> [T; 2] {
+    [
+        T::conditional_select(&real, &simulated, value),
+        T::conditional_select(&simulated, &real, value),
+    ]
 }
 
 impl BitWitness {
-    fn init(value: usize, out: &mut Vec<u8>) -> Self {
+    fn init(value: Choice, out: &mut Vec<Point>) -> Self {
         let blind = random();
-        let commitment = *H * blind + G * Scalar::from(value as u64);
         let (nonce, simulated_c, simulated_z) = (random(), random(), random());
-        let statements = [commitment, commitment - G];
-        let mut t = [*H * nonce; 2];
-        t[1 - value] = *H * simulated_z - statements[1 - value] * simulated_c;
-        append(out, commitment, t);
+        let point = Point::conditional_select(&Point::identity(), &G.point, value);
+        let commitment = H.mul_secret(&blind) + point;
+        // The other statement is blind * H plus G for a one and minus G for a
+        // zero, so its simulated commitment also has known coordinates.
+        let g = Scalar::conditional_select(&simulated_c, &-simulated_c, value);
+        let real = H.mul_secret(&nonce);
+        let simulated = H.mul_secret(&(simulated_z - blind * simulated_c)) + G.mul_secret(&g);
+        out.push(commitment);
+        out.extend(arrange(value, [real, simulated]));
         Self {
             commitment,
             value,
@@ -155,12 +165,11 @@ impl BitWitness {
 
     fn finish(self, c: Scalar) -> Bit {
         let real = c - self.simulated_c;
-        let mut z = [self.simulated_z; 2];
-        z[self.value] = self.nonce + self.blind * real;
+        let z = self.nonce + self.blind * real;
         Bit {
             commitment: self.commitment,
-            c0: [real, self.simulated_c][self.value],
-            z,
+            c0: arrange(self.value, [real, self.simulated_c])[0],
+            z: arrange(self.value, [z, self.simulated_z]),
         }
     }
 }
@@ -175,6 +184,7 @@ pub(crate) struct Pending {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Side {
     bits: Vec<Bit>,
+    #[serde(with = "text")]
     response: Scalar,
 }
 
@@ -182,7 +192,7 @@ impl Side {
     pub(crate) fn size_sample() -> Self {
         Self {
             bits: Vec::new(),
-            response: Scalar::ZERO,
+            response: curve::ZERO,
         }
     }
 }
@@ -200,19 +210,22 @@ pub(crate) fn init(
     }
     let mask = bounds.kind.scale(mask);
     let witness = bounds.kind.ordinal(x);
-    Ok(bounds.endpoints().map(|endpoint| {
+    let mut points = Vec::with_capacity(2 * (3 * bounds.bits() + 1));
+    let sides = bounds.endpoints().map(|endpoint| {
         let distance = witness.abs_diff(endpoint);
         let bits: Vec<_> = (0..bounds.bits())
-            .map(|i| BitWitness::init(((distance >> i) & 1) as usize, out))
+            .map(|i| BitWitness::init(Choice::from((distance >> i & 1) as u8), &mut points))
             .collect();
         let blind = bits
             .iter()
             .rev()
-            .fold(Scalar::ZERO, |sum, bit| sum.double() + bit.blind);
+            .fold(curve::ZERO, |sum, bit| sum + sum + bit.blind);
         let nonce = random();
-        out.extend((G * mask + *H * nonce).to_compressed());
+        points.push(G.mul_secret(&mask) + H.mul_secret(&nonce));
         Pending { bits, nonce, blind }
-    }))
+    });
+    curve::append(&points, out);
+    Ok(sides)
 }
 
 pub(crate) fn finish([lower, upper]: [Pending; 2], c: Scalar) -> [Side; 2] {
@@ -230,33 +243,36 @@ pub(crate) fn verify_init(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let response = bounds.kind.scale(response);
-    let [lo, hi] = bounds.endpoints();
-    for (i, side) in proof.iter().enumerate() {
-        if side.bits.len() != bounds.bits() {
-            return Err(Error::InvalidProof);
+    if proof.iter().any(|side| side.bits.len() != bounds.bits()) {
+        return Err(Error::InvalidProof);
+    }
+    // Every bit needs its commitment times each half of the challenge.
+    let (commitments, scalars): (Vec<_>, Vec<_>) = proof
+        .iter()
+        .flat_map(|side| &side.bits)
+        .map(|bit| (bit.commitment, [-bit.c0, bit.c0 - c]))
+        .unzip();
+    let mut products = curve::pairs(&commitments, &scalars).into_iter();
+    let mut points = Vec::with_capacity(3 * commitments.len() + 2);
+    for (i, (side, endpoint)) in proof.iter().zip(bounds.endpoints()).enumerate() {
+        for (bit, [zero, one]) in side.bits.iter().zip(&mut products) {
+            points.push(bit.commitment);
+            points.push(H.mul(&bit.z[0]) + zero);
+            points.push(H.mul(&bit.z[1]) + G.mul(&(c - bit.c0)) + one);
         }
-        for bit in &side.bits {
-            let p = bit.commitment;
-            append(
-                out,
-                p,
-                [
-                    *H * bit.z[0] - p * bit.c0,
-                    *H * bit.z[1] - (p - G) * (c - bit.c0),
-                ],
-            );
-        }
-        let sum = side
+        // The committed distance is x - lo on the first side, hi - x on the second.
+        let distance = side
             .bits
             .iter()
             .rev()
-            .fold(Point::IDENTITY, |sum, bit| sum.double() + bit.commitment);
-        let commitment = if i == 0 {
-            G * Scalar::from_u128(lo) + sum
-        } else {
-            G * Scalar::from_u128(hi) - sum
-        };
-        out.extend((G * response + *H * side.response - commitment * c).to_compressed());
+            .fold(Point::identity(), |sum, bit| sum.double() + bit.commitment);
+        let factor = if i == 0 { -c } else { c };
+        points.push(
+            G.mul(&(response - c * Scalar::from_u128(endpoint)))
+                + H.mul(&side.response)
+                + curve::sum(&[distance], &[factor]),
+        );
     }
+    curve::append(&points, out);
     Ok(())
 }
