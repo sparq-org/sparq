@@ -113,7 +113,7 @@ prompt is refused, never rendered around unvalidated text.
 `SolidMcpServer` serves a **`sparq_solid::PodStore`** (one named graph per pod document
 + a materialized WAC/ACP authorization view), bound to ONE authenticated session fixed
 at construction — the MCP-Solid proposal draft's local-trusted-agent deployment mode
-(`site/specs/mcp-solid.typ` §6.4/§7.3/§9.3). Tools:
+(`site/specs/mcp-solid.typ`; its status section lists what is not implemented). Tools:
 Directory-backed input keeps its durable store: the `update` tool journals writes that
 survive reopening. Resource-slot tools (`resource_put`, `resource_delete`, and
 `container_create`, including ACL slot edits) return a clear error on such stores;
@@ -127,13 +127,13 @@ their replacement and rollback require an in-memory dataset.
 | `introspect` | `sparq_introspect::Introspection` over the session's authorized projection | schema of the readable documents only — never the whole pod |
 | `shapes` | the same miner, one class | a class only unreadable documents use reports as absent |
 | `stats` | totals over the same projection | two sessions get different totals; no grants ⇒ zeros |
-| `update` *(gated)* | `PodStore::update_as_with_budget` / `update_as_acp_with_budget` | per-graph session write check, fail-closed; its SPARQL *evaluation* is bounded by the SAME per-call budget the read tools use (draft §9.4) — the one place an update evaluates SPARQL, its `DELETE`/`INSERT … WHERE`. The rest is NOT budgeted, and a request cap covers only the inline `INSERT`/`DELETE DATA`: `CLEAR`/`DROP` cost whatever the session may write, and `LOAD` is refused unless the embedder installs an allowlisted base |
+| `update` *(gated)* | `PodStore::update_as_with_budget` / `update_as_acp_with_budget` | per-graph session write check, fail-closed; its SPARQL *evaluation* is bounded by the SAME per-call budget the read tools use (LIMIT-1) — the one place an update evaluates SPARQL, its `DELETE`/`INSERT … WHERE`. The rest is NOT budgeted, and a request cap covers only the inline `INSERT`/`DELETE DATA`: `CLEAR`/`DROP` cost whatever the session may write, and `LOAD` is refused unless the embedder installs an allowlisted base |
 | `resource_put` *(gated)* | atomic named-graph swap (+ containment link on create) | `.acl`/`.acr` route through `put_acl`/`put_acl_acp`; a document it creates records the SESSION AGENT as creator for `acp:CreatorAgent` rules, while an existing resource, and any container the write brings into being above it, keeps its creator and owner (`PodStore::rematerialize_after_edit`); a rolled-back write changes no provenance, and a containment chain that cannot be completed adds nothing |
 | `resource_delete` *(gated)* | slot removal + containment unlink | containers with anything stored below them (or a non-empty listing) rejected; `.acl` via `delete_acl`; a resource that no longer exists afterwards (a deleted document, or an emptied container) loses its creator and owner unless its own `.acr` is still stored |
 | `container_create` *(gated)* | typed `ldp:BasicContainer` graph + containment | slash-terminated IRIs only; records the session agent as the created container's creator, like `resource_put` does for a document |
 
 Key contracts: a resource the session cannot read errors **byte-identically** to a
-nonexistent one (existence non-disclosure, draft §9.3); ACL writes are gated on
+nonexistent one (existence non-disclosure, ERR-3); ACL writes are gated on
 `acl:Control` of the governed resource and re-derive authorization **atomically with
 fail-closed rollback**; creation is authorized at the closest existing parent container
 (the Solid creation rule); every content write re-materializes the view so the next
@@ -182,7 +182,7 @@ the scope-out, and no non-RDF resource can exist to be read. Adding one is a
 tool-surface change; if it lands, the MCP shape is already known — `resources/read`
 carries a base64 `blob` field alongside `text`.
 
-#### The `resources` surface + notifications (draft §8/§10) — sq-cmjmr
+#### The `resources` surface + notifications (the `Notify` class) — sq-cmjmr
 
 Pod mode declares the MCP **`resources`** capability with **`subscribe: true`** and
 binds it to Solid Notifications Protocol semantics:
@@ -194,7 +194,7 @@ binds it to Solid Notifications Protocol semantics:
 | `resources/subscribe` | subscribes to the topic IRI (the MCP spelling of a Solid Notifications subscription on that topic) |
 | `resources/unsubscribe` | idempotent and uniform — an unknown topic gets the same empty result, so it discloses nothing |
 
-**Authorization is checked twice** (draft §10): at subscribe time (no read access ⇒ the
+**Authorization is checked twice** (NOTIFY-5): at subscribe time (no read access ⇒ the
 existence-non-disclosure not-found error, so subscribing cannot probe for resources) and
 **again before every delivery**. When a session's read access is revoked mid-stream,
 deliveries stop **silently** — no notification at all, least of all a "your access was

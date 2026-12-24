@@ -282,6 +282,17 @@ export const SPECS: Spec[] = [
     blurb:
       "Pod-side admission of certified issuers for Solid/LWS: a normative, fail-closed derivation from Control-gated anchor rules over signed, time-windowed, scope-attenuating certification edges to an effective trust-rule set, its five safety invariants (attenuation-only, no ambient edges, meta-scope non-escalation, deny-by-absence, strict additivity), and a stateless trust block on a WAC/ACP decision endpoint. Clear-path only — no ZK, privacy, or unlinkability claim; the signature estate is not externally audited (open gate sq-qhy4).",
   },
+  {
+    slug: "mcp-solid",
+    source: "mcp-solid.typ",
+    title: "MCP for Solid: Model Context Protocol Access to Solid Storages",
+    shortName: "mcp-solid",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "How a Model Context Protocol server gives an AI application access to a Solid storage: discovery of the endpoint from the storage description, tool names and JSON Schemas, access decisions that take both the user's WebID and the client identifier, audience-bound tokens that are never passed on, etag preconditions on writes, and errors that do not reveal unreadable resources. Reading is mandatory; writing, SPARQL query, SPARQL Update and notifications are optional classes. A proposal: sparq-mcp implements parts of it and claims no conformance.",
+  },
   // [GPT-5.6] sq-tag1q.4 — publish the greenfield SPARQL-CRDT proposal through /specs.
   {
     slug: "sparql-crdt",

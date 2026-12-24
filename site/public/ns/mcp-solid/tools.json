@@ -1,0 +1,412 @@
+{
+  "specification": "https://sparq.jeswr.org/specs/mcp-solid",
+  "extension": "org.jeswr.sparq/solid",
+  "tools": [
+    {
+      "class": "Read",
+      "definition": {
+        "name": "resource_get",
+        "title": "Read a resource",
+        "description": "Return the current representation of one resource in the storage.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The resource to read."
+            },
+            "accept": {
+              "type": "string",
+              "description": "One media type to return. If absent, the server chooses."
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The resource that was read."
+            },
+            "content_type": {
+              "type": "string",
+              "description": "Media type of the representation."
+            },
+            "etag": {
+              "type": "string",
+              "description": "Validator of the resource state that was read."
+            },
+            "content": {
+              "type": "string",
+              "description": "The representation, for a text media type."
+            },
+            "content_base64": {
+              "type": "string",
+              "contentEncoding": "base64",
+              "description": "The representation as base64, for a media type that is not text."
+            }
+          },
+          "required": [
+            "url",
+            "content_type",
+            "etag"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "content"
+              ]
+            },
+            {
+              "required": [
+                "content_base64"
+              ]
+            }
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "class": "Read",
+      "definition": {
+        "name": "container_list",
+        "title": "List a container",
+        "description": "List the direct members of one container that the caller may read.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The container to list. It ends in a slash."
+            },
+            "cursor": {
+              "type": "string",
+              "description": "The next_cursor of the previous page."
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The container that was listed."
+            },
+            "etag": {
+              "type": "string",
+              "description": "Validator of the container state that was listed."
+            },
+            "members": {
+              "type": "array",
+              "description": "The direct members on this page.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "The member."
+                  },
+                  "container": {
+                    "type": "boolean",
+                    "description": "Whether the member is a container."
+                  }
+                },
+                "required": [
+                  "url",
+                  "container"
+                ]
+              }
+            },
+            "next_cursor": {
+              "type": "string",
+              "description": "Present when more members remain."
+            }
+          },
+          "required": [
+            "url",
+            "etag",
+            "members"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "class": "Write",
+      "definition": {
+        "name": "resource_put",
+        "title": "Create or replace a resource",
+        "description": "Create one resource, or replace one resource whose etag is known. Without if_match, the call only creates.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The resource to write. It does not end in a slash."
+            },
+            "content_type": {
+              "type": "string",
+              "description": "Media type of the new representation."
+            },
+            "content": {
+              "type": "string",
+              "description": "The complete new representation, for a text media type. Give exactly one of content and content_base64."
+            },
+            "content_base64": {
+              "type": "string",
+              "contentEncoding": "base64",
+              "description": "The representation as base64, for a media type that is not text."
+            },
+            "if_match": {
+              "type": "string",
+              "description": "The etag of the state to replace. Omit it to create."
+            }
+          },
+          "required": [
+            "url",
+            "content_type"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The resource that was written."
+            },
+            "created": {
+              "type": "boolean",
+              "description": "True if the resource did not exist before."
+            },
+            "etag": {
+              "type": "string",
+              "description": "Validator of the resource state after this call."
+            }
+          },
+          "required": [
+            "url",
+            "created",
+            "etag"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "class": "Write",
+      "definition": {
+        "name": "resource_delete",
+        "title": "Delete a resource",
+        "description": "Delete one resource or one empty container whose etag is known.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The resource to delete."
+            },
+            "if_match": {
+              "type": "string",
+              "description": "The etag of the state to delete."
+            }
+          },
+          "required": [
+            "url",
+            "if_match"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The resource that was deleted."
+            }
+          },
+          "required": [
+            "url"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "class": "Write",
+      "definition": {
+        "name": "container_create",
+        "title": "Create a container",
+        "description": "Create one empty container.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The container to create. It ends in a slash."
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "The container that was created."
+            },
+            "etag": {
+              "type": "string",
+              "description": "Validator of the resource state after this call."
+            }
+          },
+          "required": [
+            "url",
+            "etag"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "class": "Query",
+      "definition": {
+        "name": "query",
+        "title": "Query the storage",
+        "description": "Evaluate one read-only SPARQL query over the resources the caller may read. Each RDF resource is a named graph and the default graph is empty.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "sparql": {
+              "type": "string",
+              "description": "A SPARQL 1.1 SELECT or ASK query."
+            }
+          },
+          "required": [
+            "sparql"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "head": {
+              "type": "object",
+              "description": "The head member of SPARQL 1.1 Query Results JSON."
+            },
+            "results": {
+              "type": "object",
+              "description": "The results member, for SELECT."
+            },
+            "boolean": {
+              "type": "boolean",
+              "description": "The answer, for ASK."
+            }
+          },
+          "required": [
+            "head"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "results"
+              ]
+            },
+            {
+              "required": [
+                "boolean"
+              ]
+            }
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "openWorldHint": false
+        }
+      }
+    },
+    {
+      "class": "Update",
+      "definition": {
+        "name": "update",
+        "title": "Update the storage with SPARQL",
+        "description": "Apply one SPARQL Update request to resources the caller may write. The request applies completely or not at all.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "sparql": {
+              "type": "string",
+              "description": "A SPARQL 1.1 Update request."
+            }
+          },
+          "required": [
+            "sparql"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "applied": {
+              "const": true,
+              "description": "Always true. A request that was not applied is an error."
+            }
+          },
+          "required": [
+            "applied"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        }
+      }
+    }
+  ]
+}

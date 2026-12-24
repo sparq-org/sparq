@@ -97,7 +97,7 @@ citations = ["sparq-nlq?/citations"]
 # sq-u16eq: the opt-in pod-backed server (`SolidMcpServer`) — LDP
 # container/resource CRUD tools (resource_get/container_list, plus gated
 # resource_put/resource_delete/container_create) with WAC/ACP-authorized session-scoped
-# semantics per the MCP-Solid proposal draft (site/specs/mcp-solid.typ §6.4/§7.3/§9.3).
+# semantics per the MCP-Solid proposal draft (site/specs/mcp-solid.typ).
 # OFF by default — it pulls in `sparq-solid` (the access-control library whose PodStore
 # backs the pod dataset + authorization view); the default sparq-mcp build stays the
 # thin single-graph wrapper. (`oxrdf` — sparq-solid's public-API vocabulary — is no

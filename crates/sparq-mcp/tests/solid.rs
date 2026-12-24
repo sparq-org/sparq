@@ -3,22 +3,22 @@
 //! materialized WAC view, driven through the actual JSON-RPC dispatch core.
 //!
 //! Load-bearing invariants (each would flip red under the matching mutation):
-//! - **Existence non-disclosure (draft §9.3)**: the error for an EXISTING document the
+//! - **Existence non-disclosure (ERR-3)**: the error for an EXISTING document the
 //!   session may not read is byte-identical to the error for a NONEXISTENT one.
-//! - **Data-derived containment (draft §6.4)**: `container_list` returns exactly the
+//! - **Data-derived containment (READ-4)**: `container_list` returns exactly the
 //!   stored `ldp:contains` members — including one whose IRI lives OUTSIDE the
 //!   container's path — and omits a stored document that has no containment triple
 //!   (an IRI-path-guessing implementation would get both wrong).
-//! - **Shared dataset (draft §6.4)**: a `resource_put` is immediately visible to the
+//! - **Shared dataset (READ-5)**: a `resource_put` is immediately visible to the
 //!   SPARQL `query` tool, and vice-versa surfaces cannot disagree.
-//! - **Write gating (draft §7.1)**: with `allow_update = false` the mutating tools are
+//! - **Write gating (WRITE-1)**: with `allow_update = false` the mutating tools are
 //!   neither advertised nor callable.
-//! - **ACL write-through (draft §7.3)**: a `resource_put`/`resource_delete` of an
+//! - **ACL write-through (WRITE-7)**: a `resource_put`/`resource_delete` of an
 //!   `.acl` re-derives authorization atomically (grant appears/disappears with no
 //!   separate materialize call), and a malformed ACL body changes nothing.
-//! - **Content negotiation (draft §6.4, sq-wbsf5)**: `accept: text/turtle` yields REAL
+//! - **Content negotiation (READ-2, sq-wbsf5)**: `accept: text/turtle` yields REAL
 //!   prefix-compacted Turtle carrying the same triples as the N-Triples body (N-Triples
-//!   relabelled `text/turtle` fails); absent `accept` is unchanged; §9.3 non-disclosure
+//!   relabelled `text/turtle` fails); absent `accept` is unchanged; ERR-3 non-disclosure
 //!   holds in the Turtle path; and an unservable `accept` answers identically whether
 //!   the resource exists, is unreadable, or is absent. Non-RDF bodies are REFUSED with
 //!   the scope-out named, never stored.
@@ -112,7 +112,7 @@ fn tool_names(server: &mut SolidMcpServer) -> Vec<String> {
         .collect()
 }
 
-// ───────────────────────── Class R (read core) ─────────────────────────
+// ───────────────────────── `Read` class ─────────────────────────
 
 #[test]
 fn read_only_pod_server_advertises_read_tools_only() {
@@ -196,7 +196,7 @@ fn resource_get_rejects_an_unservable_accept_instead_of_coercing() {
     }
 }
 
-// ── sq-wbsf5: `accept` content negotiation (draft §6.4) ──
+// ── sq-wbsf5: `accept` content negotiation (READ-2) ──
 
 #[test]
 fn resource_get_serves_turtle_when_accept_asks_for_it() {
@@ -264,7 +264,7 @@ fn resource_get_defaults_to_ntriples_when_accept_is_absent() {
 
 #[test]
 fn turtle_negotiation_does_not_weaken_existence_non_disclosure() {
-    // §9.3 must hold in EVERY representation: a Turtle read of an existing-but-unreadable
+    // ERR-3 must hold in EVERY representation: a Turtle read of an existing-but-unreadable
     // document is byte-identical to a Turtle read of a nonexistent one.
     let mut s = server_for(ALICE, false);
     let (denied, is_err_denied) = tool(
@@ -347,7 +347,7 @@ fn resource_put_refuses_a_non_rdf_body_and_names_the_scope_out() {
 
 #[test]
 fn unauthorized_read_is_byte_identical_to_nonexistent() {
-    // §9.3: alice may NOT read the (existing) secret doc; the error must be
+    // ERR-3: alice may NOT read the (existing) secret doc; the error must be
     // byte-identical to the error for a document that does not exist, so existence is
     // never disclosed. This test fails if denial gets its own message.
     let mut s = server_for(ALICE, false);
@@ -660,7 +660,7 @@ fn a_write_is_reflected_in_the_next_aggregate() {
     );
 }
 
-// ───────────────────────── Class U (gated writes) ─────────────────────────
+// ───────────────────────── `Write` and `Update` classes (gated) ─────────────────────────
 
 #[test]
 fn mutating_tools_are_refused_when_updates_are_disabled() {
@@ -714,7 +714,7 @@ fn resource_put_create_links_containment_and_is_visible_to_query() {
         "created doc must be contained: {text}"
     );
 
-    // Shared dataset (§6.4): the SPARQL tool sees the new document immediately.
+    // Shared dataset (READ-5): the SPARQL tool sees the new document immediately.
     let (text, is_err) = tool(
         &mut s,
         "query",
@@ -938,7 +938,7 @@ fn update_tool_enforces_session_write_authorization() {
     assert!(!is_err, "{text}");
 }
 
-/// Draft §9.4: EVERY tool-issued evaluation MUST be bounded. Until sq-yhlf0 the `update`
+/// LIMIT-1: EVERY tool-issued evaluation MUST be bounded. Until sq-yhlf0 the `update`
 /// tool was the one hole — the read tools threaded `SolidServerConfig`'s deadline/row cap
 /// into the engine, while `update` delegated to the unbudgeted `PodStore::update_as`, so a
 /// pathological `DELETE`/`INSERT … WHERE` could run the server's writer unbounded.
@@ -1021,7 +1021,7 @@ fn a_pathological_update_trips_the_tool_budget() {
     );
 }
 
-// ───────────────────────── ACL write-through (§7.3) ─────────────────────────
+// ───────────────────────── ACL write-through (WRITE-7) ─────────────────────────
 
 #[test]
 fn acl_put_and_delete_rederive_authorization_atomically() {
@@ -1271,7 +1271,7 @@ fn pod_all_notification_batch_gets_no_response() {
     assert!(out.is_none(), "a batch of only notifications stays silent");
 }
 
-// ───────── Class N: the resources surface + notifications (draft §8/§10) ─────────
+// ───────── `Notify` class: the resources surface + notifications ─────────
 // sq-cmjmr. Load-bearing invariants, each red under the matching mutation:
 // - the `resources` capability is declared WITH `subscribe: true`;
 // - `resources/list` shows exactly the documents this session may read;
@@ -1323,7 +1323,7 @@ fn initialize_declares_the_resources_capability_with_subscribe() {
     );
     assert_eq!(
         caps["resources"]["subscribe"], true,
-        "Class N requires subscribe:true"
+        "the Notify class requires subscribe:true"
     );
     // No overclaim: this server never pushes an unsolicited list-changed notification.
     assert_eq!(caps["resources"]["listChanged"], false);
@@ -1379,7 +1379,7 @@ fn resources_read_serves_the_same_bytes_as_resource_get_and_non_discloses() {
         "the resource and tool read surfaces cannot disagree"
     );
 
-    // §9.3 carries over: unreadable and nonexistent are the SAME error.
+    // ERR-3 carries over: unreadable and nonexistent are the SAME error.
     let denied = resources_rpc(&mut s, "resources/read", "https://pod.ex/secret/s1");
     let absent = resources_rpc(&mut s, "resources/read", "https://pod.ex/secret/nope");
     assert_eq!(denied["error"]["code"], absent["error"]["code"]);
@@ -1460,7 +1460,7 @@ fn a_change_to_a_subscribed_topic_emits_one_content_free_notification() {
     assert!(notes[0]["id"].is_null(), "a notification carries no id");
     assert_eq!(notes[0]["params"]["uri"], "https://pod.ex/notes/n1");
     assert_eq!(notes[0]["params"]["activity"], "Update");
-    // CONTENT-FREE (draft §10): topic + activity type, and nothing else. A leak of the
+    // CONTENT-FREE (NOTIFY-4): topic + activity type, and nothing else. A leak of the
     // changed triples would flip this red.
     let params = notes[0]["params"].as_object().expect("params");
     assert_eq!(
@@ -1576,7 +1576,7 @@ fn a_failed_mutation_emits_nothing() {
 
 #[test]
 fn delivery_re_checks_read_access_and_a_revoked_session_goes_silent() {
-    // §10: authorization is checked at subscribe time AND again at every delivery. When
+    // NOTIFY-5: authorization is checked at subscribe time AND again at every delivery. When
     // alice's own read access to the topic is revoked mid-session, deliveries stop —
     // with NO revocation notification, which would itself disclose the change.
     let mut s = server_for(ALICE, true);
@@ -1653,7 +1653,7 @@ fn delivery_re_checks_read_access_and_a_revoked_session_goes_silent() {
 
 #[test]
 fn a_delete_cannot_bypass_a_resource_specific_read_revocation() {
-    // §10 again, on the ONE transition whose delivery check cannot use the topic's own
+    // NOTIFY-5 again, on the ONE transition whose delivery check cannot use the topic's own
     // policy: a `Delete` is authorized at the nearest surviving ancestor, because the
     // deleted resource has no policy left. That fallback must not RE-GRANT read that a
     // resource-specific ACL had taken away — otherwise deleting the child announces its
