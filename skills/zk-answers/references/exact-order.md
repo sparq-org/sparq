@@ -187,6 +187,10 @@ The default six-index build can visit subjects first. Other dictionary
 assignments can also change the selected member. Use unique order
 keys for portability.
 
+The relation breaks ties by this encounter order in both sort directions,
+and on pages as on full results. The plain engine may keep other members of a
+tie on a descending page, which SPARQL allows. Compare against its full result.
+
 The planner checks every ordered result and every observable page
 before setup. A primary tie must imply the same output tuple or have
 a complete encounter order. When the released object resolves the tie,
