@@ -56,13 +56,12 @@ fn each_witness_is_bound(cs: &Cs, from: usize) {
     let public = z.len();
     z.extend(cs.borrow().unwrap().assignments.witness_assignment.clone());
     let mut touching = vec![vec![]; z.len()];
-    for (r, row) in m[0].iter().enumerate() {
-        for k in 0..3 {
-            for (_, i) in &m[k][r] {
+    for matrix in &m {
+        for (r, row) in matrix.iter().enumerate() {
+            for (_, i) in row {
                 touching[*i].push(r);
             }
         }
-        let _ = row;
     }
     let dot = |row: &Vec<(Fr, usize)>, z: &[Fr]| row.iter().map(|(c, i)| *c * z[*i]).sum::<Fr>();
     let holds = |r: usize, z: &[Fr]| dot(&m[0][r], z) * dot(&m[1][r], z) == dot(&m[2][r], z);
@@ -214,7 +213,7 @@ fn signature(x: Scalar, m: Fr, n: Scalar) -> (EdwardsAffine, Signature) {
     let e_base = sparq_zk::poseidon2::hash(&[Fr::from(DOMAIN), r.x, r.y, pk.x, pk.y, m]);
     let e = residue(e_base);
     let s = n + e * x;
-    let e_field = Fr::from_bigint(e.into_bigint().into()).unwrap();
+    let e_field = Fr::from_bigint(e.into_bigint()).unwrap();
     let sig = Signature {
         e: e_field,
         quotient: (e_base - e_field) / order(),

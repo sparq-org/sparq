@@ -54,6 +54,10 @@ impl Signature {
         // R = [s]G - [h]K is a prime-order point, as the native verifier
         // requires. Active slots reject R = O as before.
         let r = lhs - variable(&key, point, &bits)?;
+        // Witness-time consistency with the native nonce. No constraint.
+        if matches!(r.value(), Ok(v) if v != self.nonce) {
+            return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+        }
         r.is_neq(&Point::zero())?.enforce_equal(active)?;
         let challenge = sponge(&[
             constant(challenge_domain),
