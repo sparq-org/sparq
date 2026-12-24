@@ -187,6 +187,10 @@ The default six-index build can visit subjects first. Other dictionary
 assignments can also change the selected member. Use unique order
 keys for portability.
 
+Requests through `sparq-zk-answers` refuse an outermost DISTINCT or REDUCED
+that orders by anything but a bare result variable. In a subquery, a row takes
+its first position in the ordered input.
+
 The relation breaks ties by this encounter order in both sort directions,
 and on pages as on full results. The plain engine may keep other members of a
 tie on a descending page, which SPARQL allows. Compare against its full result.
