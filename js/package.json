@@ -83,7 +83,7 @@
     "@types/n3": "^1.26.6",
     "@types/node": "^26.6.12",
     "n3": "^2.13.12",
-    "typescript": "^6.0.3"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "fzstd": "^0.1.1"
