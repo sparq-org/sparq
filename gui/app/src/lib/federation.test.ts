@@ -1,7 +1,8 @@
-// [FABLE-5] sq-ixc3.14 — unit tests for federation.ts pure helpers.
+// sq-ixc3.14 — unit tests for federation.ts pure helpers.
 //
 // Covers: queryUsesService (the SERVICE routing detector), describeServiceRefusal (the
-// fail-closed refusal classifier), parseServiceResults (the native-result parse + row cap).
+// fail-closed refusal classifier), parseServiceResults (the native-result parse + row cap),
+// parseServiceAnswer (solutions or graph), untilAborted (Stop).
 // The IPC round-trip itself is exercised by the Playwright mocked-IPC spec
 // (e2e-playwright/specs/federation.spec.ts) and, against the REAL engine + a live loopback
 // endpoint, by gui/src-tauri/src/federation.rs's native-lane tests.
@@ -13,7 +14,9 @@ import assert from "node:assert/strict";
 import {
   queryUsesService,
   describeServiceRefusal,
+  parseServiceAnswer,
   parseServiceResults,
+  untilAborted,
   SERVICE_EGRESS_REFUSED_MARKER,
 } from "./federation.js";
 
@@ -136,4 +139,62 @@ test("parseServiceResults – an ASK document parses into the boolean outcome", 
 test("parseServiceResults – garbage is an error outcome, never a crash", () => {
   const out = parseServiceResults("not json at all", 100);
   assert.equal(out.kind, "error");
+});
+
+// ---------------------------------------------------------------------------
+// parseServiceAnswer / untilAborted
+// ---------------------------------------------------------------------------
+
+test("parseServiceAnswer – the native engine's tag decides the shape, not the text", () => {
+  // A graph body that happens to be valid JSON-looking text stays N-Triples.
+  const nt = '<http://e/s> <http://e/p> "{}" .\n<http://e/s> <http://e/p> "x" .\n';
+  assert.deepEqual(parseServiceAnswer({ kind: "graph", body: nt }, 1), {
+    kind: "graph",
+    ntriples: nt,
+    tripleCount: 2,
+  });
+  assert.equal(parseServiceAnswer({ kind: "solutions", body: SELECT_JSON }, 1).kind, "select");
+});
+
+test("untilAborted – passes a result or a failure through, and never cancels then", async () => {
+  const signal = new AbortController().signal;
+  const onAbort = () => assert.fail("nothing was aborted");
+  assert.deepEqual(await untilAborted(Promise.resolve(7), signal, onAbort), {
+    aborted: false,
+    value: 7,
+  });
+  assert.deepEqual(await untilAborted(Promise.resolve(7), undefined, onAbort), {
+    aborted: false,
+    value: 7,
+  });
+  await assert.rejects(untilAborted(Promise.reject(new Error("no")), signal, onAbort), /no/);
+});
+
+test("untilAborted – an abort returns while the work is pending, and drops its failure", async () => {
+  const controller = new AbortController();
+  let fail: (error: Error) => void = () => {};
+  const work = new Promise<never>((_, reject) => {
+    fail = reject;
+  });
+  let cancels = 0;
+  const settled = untilAborted(work, controller.signal, () => cancels++);
+  controller.abort();
+  assert.deepEqual(await settled, { aborted: true });
+  // An unhandled rejection here would fail the test run.
+  fail(new Error("late"));
+  await assert.rejects(work);
+  assert.equal(cancels, 1);
+});
+
+test("untilAborted – a signal that already fired cancels at once", async () => {
+  let cancels = 0;
+  const settled = untilAborted(new Promise(() => {}), AbortSignal.abort(), () => cancels++);
+  assert.deepEqual(await settled, { aborted: true });
+  assert.equal(cancels, 1);
+});
+
+test("untilAborted – an abort after the work settled does not cancel anything", async () => {
+  const controller = new AbortController();
+  await untilAborted(Promise.resolve(1), controller.signal, () => assert.fail("too late"));
+  controller.abort();
 });

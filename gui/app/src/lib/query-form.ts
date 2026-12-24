@@ -23,6 +23,19 @@ export function classifyQuery(q: string): QueryForm {
   return "select";
 }
 
+/** A CONSTRUCT / DESCRIBE result: the engine's N-Triples and how many triples it holds. */
+export interface GraphOutcome {
+  kind: "graph";
+  ntriples: string;
+  tripleCount: number;
+}
+
+/** Wrap an N-Triples document (one triple per line) as the result panel's graph outcome. */
+export function graphOutcome(ntriples: string): GraphOutcome {
+  const tripleCount = ntriples.split("\n").filter((l) => l.trim().length > 0).length;
+  return { kind: "graph", ntriples, tripleCount };
+}
+
 /**
  * Why the Graph view tool must NOT execute `query`, or `null` when it may run.
  *

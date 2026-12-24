@@ -57,6 +57,17 @@ test.describe("federation-web", () => {
     await expect(error).toContainText(/desktop/i);
   });
 
+  test("a CONSTRUCT with SERVICE gets the same honest native-only message", async ({ page }) => {
+    await setEditorValue(
+      page,
+      "CONSTRUCT { ?s ?p ?o } WHERE { SERVICE <http://fed.example.org/sparql> { ?s ?p ?o } }",
+    );
+    await page.getByRole("button", { name: "Run query" }).click();
+    const error = page.locator('[data-result-kind="error"]');
+    await expect(error).toContainText(/native-only/i);
+    await expect(error).toContainText(/desktop/i);
+  });
+
   test("the Federation control is honest about being a desktop capability", async ({ page }) => {
     await page.locator("[data-federation-control]").click();
     // The web note says the setting persists but SERVICE execution is native-only here.

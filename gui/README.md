@@ -110,13 +110,15 @@ records a `WorkspaceSourceMeta` + a workspace snapshot (the `sq-atb0` save/open 
 on-disk workspace persistence path activates once the shell grants the `fs` capability
 (`sq-ixc3.6`).
 
-For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK in the Query tool routes to the
+For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK/CONSTRUCT/DESCRIBE routes to the
 native `query_service` command (behind the crate's opt-in `federation` feature, which forwards to
 `sparq-engine/service`): the live store's N-Quads snapshot is evaluated natively, joining remote
 SPARQL endpoints under the engine's **strict fail-closed egress allowlist** — a SERVICE clause may
 dial ONLY the per-workspace `Federation` control's entries (host / host:port / `*.suffix`, the
 same grammar as sparq-server's `--service-allow`); everything else, including public hosts, is
-refused pre-HTTP. The browser build labels SERVICE **native-only** (CORS) instead of pretending.
+refused pre-HTTP. **Stop** ends the wait at once (`cancel_service_query`); a request already sent
+cannot be recalled, so the native run ends when it returns or times out and the late answer is
+dropped. The browser build labels SERVICE **native-only** (CORS) instead of pretending.
 
 For **usage control** (`sq-ixc3.15`), the **Policies (ODRL) tool** runs its whole round-trip in
 one native command (`odrl_preview`, behind the crate's opt-in `odrl` feature, pulling the

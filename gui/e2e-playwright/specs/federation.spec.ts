@@ -1,4 +1,4 @@
-// [FABLE-5] sq-ixc3.14 — federated SERVICE execution journey (mocked-desktop persona).
+// sq-ixc3.14 — federated SERVICE execution journey (mocked-desktop persona).
 //
 // Exercises the Query tool's FEDERATED path end-to-end through the real frontend: SERVICE
 // detection → the honest run-location badge → the per-workspace egress-allowlist control →
@@ -14,7 +14,7 @@
 //   [data-run-location="…"]            — the honest run-location badge state
 //   [data-federation-control]          — the allowlist popover trigger
 //   [data-federation-input] / [data-federation-add] / [data-federation-entry] — the editor
-//   [data-result-kind="select"|"error"] — result panel outcomes
+//   [data-result-kind="select"|"graph"|"ask"|"cancelled"|"error"] — result panel outcomes
 //
 // Determinism rules: NO waitForTimeout; NO exact numeric assertions; web-first assertions only.
 
@@ -25,6 +25,18 @@ const SERVICE_QUERY = `SELECT ?name ?fedRole WHERE {
   ?s <http://xmlns.com/foaf/0.1/name> ?name .
   SERVICE <http://fed.example.org/sparql> { ?s <http://example.org/fedRole> ?fedRole }
 }`;
+
+/** Add one endpoint host to the workspace allowlist through the Federation control. */
+async function allowEndpoint(page: import("@playwright/test").Page, host: string): Promise<void> {
+  await page.locator("[data-federation-control]").click();
+  const input = page.locator("[data-federation-input]");
+  await expect(input).toBeVisible();
+  await input.fill(host);
+  await page.locator("[data-federation-add]").click();
+  await expect(page.locator(`[data-federation-entry="${host}"]`)).toBeVisible();
+  // Close the popover so it does not overlap the run button.
+  await page.keyboard.press("Escape");
+}
 
 /** Set the React-controlled editor via the native setter + input event (see workbench-query). */
 async function setEditorValue(
@@ -76,14 +88,7 @@ test.describe("federation", () => {
     page,
   }) => {
     // 1. Allowlist the fixture endpoint host through the Federation control.
-    await page.locator("[data-federation-control]").click();
-    const input = page.locator("[data-federation-input]");
-    await expect(input).toBeVisible();
-    await input.fill("fed.example.org");
-    await page.locator("[data-federation-add]").click();
-    await expect(page.locator('[data-federation-entry="fed.example.org"]')).toBeVisible();
-    // Close the popover so it does not overlap the run button.
-    await page.keyboard.press("Escape");
+    await allowEndpoint(page, "fed.example.org");
 
     // 2. Run the SERVICE query.
     await setEditorValue(page, SERVICE_QUERY);
@@ -106,5 +111,53 @@ test.describe("federation", () => {
     expect(typeof args.dataset).toBe("string");
     expect((args.dataset ?? "").length).toBeGreaterThan(0);
     expect(args.query ?? "").toContain("SERVICE");
+  });
+
+  test("a CONSTRUCT with SERVICE runs natively and renders as a graph result", async ({ page }) => {
+    const query = `CONSTRUCT { ?s <http://example.org/fedRole> ?r } WHERE {
+      SERVICE <http://fed.example.org/sparql> { ?s <http://example.org/fedRole> ?r }
+    }`;
+    // Off the allowlist: refused, exactly like the SELECT form.
+    await setEditorValue(page, query);
+    await page.getByRole("button", { name: "Run query" }).click();
+    await expect(page.locator('[data-result-kind="error"]')).toContainText(/fail-closed/i);
+
+    await allowEndpoint(page, "fed.example.org");
+    await page.getByRole("button", { name: "Run query" }).click();
+    await page.getByRole("button", { name: "N-Triples / Turtle" }).click();
+    await expect(page.locator('[data-result-kind="graph"]')).toContainText("remote-captain");
+  });
+
+  test("Stop ends a native SERVICE run at once and its late answer never shows", async ({
+    page,
+  }) => {
+    await allowEndpoint(page, "slow.example.org");
+    await setEditorValue(page, SERVICE_QUERY.replace("fed.example.org", "slow.example.org"));
+    const run = page.getByRole("button", { name: "Run query" });
+    await run.click();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+
+    // The endpoint is still silent, yet the UI is back, and says what Stop could not do.
+    const stopped = page.locator('[data-result-kind="cancelled"]');
+    await expect(stopped).toContainText(/cannot be recalled/);
+    await expect(run).toBeEnabled();
+
+    // The native engine was asked to stop that very run.
+    const log = await readIpcLog(page);
+    const runId = (cmd: string) =>
+      (log.find((e) => e.cmd === cmd)?.args as { runId?: string } | undefined)?.runId;
+    expect(runId("query_service")).toBeTruthy();
+    expect(runId("cancel_service_query")).toBe(runId("query_service"));
+
+    // A second run may start while the first is still finishing, and keeps its own result.
+    await setEditorValue(page, "ASK { ?s ?p ?o }");
+    await run.click();
+    const ask = page.locator('[data-result-kind="ask"]');
+    await expect(ask).toBeVisible();
+    await page.evaluate(() =>
+      (window as unknown as { __TAURI_RELEASE_HELD__: () => void }).__TAURI_RELEASE_HELD__(),
+    );
+    await expect(ask).toBeVisible();
+    await expect(page.locator('[data-result-kind="select"]')).toHaveCount(0);
   });
 });

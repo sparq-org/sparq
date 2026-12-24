@@ -1,8 +1,8 @@
-// [FABLE-5] sq-ixc3.14 — pure helpers for federated SERVICE query execution in the Query tool.
+// sq-ixc3.14 — pure helpers for federated SERVICE query execution in the Query tool.
 //
 // The in-tab WASM engine fundamentally cannot evaluate a SPARQL 1.1 `SERVICE` clause (the
 // browser has no blocking cross-origin HTTP — CORS), so the Query tool routes SERVICE-bearing
-// SELECT/ASK runs to the desktop shell's native engine over Tauri IPC (`query_service`,
+// queries to the desktop shell's native engine over Tauri IPC (`query_service`,
 // gui/src-tauri/src/federation.rs), which evaluates them under the engine's STRICT fail-closed
 // egress allowlist (the per-workspace federation setting). On the hosted web build the same
 // detection produces an HONEST degradation message instead — per the tools.ts tier taxonomy
@@ -18,6 +18,8 @@ import {
   askValue,
   type SparqlResults,
 } from "@sparq/client";
+
+import { graphOutcome, type GraphOutcome } from "./query-form.js";
 
 /**
  * The stable marker substring every engine SERVICE egress-refusal error carries — byte-for-byte
@@ -114,8 +116,20 @@ export function describeServiceRefusal(message: string): string | null {
   );
 }
 
-/** The parsed outcome of a native `query_service` run (SELECT or ASK results JSON). */
+/**
+ * What the native `query_service` command returns — the Rust `ServiceAnswer`
+ * (gui/src-tauri/src/federation.rs). `kind` comes from the query the native engine parsed:
+ * `solutions` is SPARQL 1.1 results JSON (SELECT / ASK), `graph` is N-Triples (CONSTRUCT /
+ * DESCRIBE), each exactly what the matching in-tab engine binding returns.
+ */
+export interface ServiceAnswer {
+  kind: "solutions" | "graph";
+  body: string;
+}
+
+/** The parsed outcome of a native `query_service` run. */
 export type ServiceResultsOutcome =
+  | GraphOutcome
   | {
       kind: "select";
       results: SparqlResults;
@@ -126,6 +140,41 @@ export type ServiceResultsOutcome =
     }
   | { kind: "ask"; value: boolean; rawJson: string }
   | { kind: "error"; message: string };
+
+/** Turn a native answer into the Query tool's outcome; see {@link parseServiceResults}. */
+export function parseServiceAnswer(answer: ServiceAnswer, rowCap: number): ServiceResultsOutcome {
+  return answer.kind === "graph"
+    ? graphOutcome(answer.body)
+    : parseServiceResults(answer.body, rowCap);
+}
+
+/** Shown when a native SERVICE run is stopped: Stop cannot recall a request already sent. */
+export const SERVICE_STOP_NOTE =
+  "If a request to a remote endpoint was already sent, it cannot be recalled: the native engine " +
+  "stops when that request returns or times out, and its answer is discarded.";
+
+/**
+ * Wait for `work`, but no longer than until `signal` fires: then call `onAbort` once and return
+ * `{ aborted: true }` straight away. Whatever `work` does afterwards, including failing, is
+ * dropped.
+ */
+export function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort: () => void,
+): Promise<{ aborted: false; value: T } | { aborted: true }> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      onAbort();
+      resolve({ aborted: true });
+    };
+    work
+      .finally(() => signal?.removeEventListener("abort", abort))
+      .then((value) => resolve({ aborted: false, value }), reject);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+  });
+}
 
 /**
  * Parse the SPARQL 1.1 JSON results document the native `query_service` command returns into

@@ -527,7 +527,7 @@ function ResultBody({
   if (outcome.kind === "cancelled") {
     return (
       <p className="p-3 text-sm text-muted-foreground" data-result-kind="cancelled">
-        Run stopped.
+        Run stopped.{outcome.note && ` ${outcome.note}`}
       </p>
     );
   }

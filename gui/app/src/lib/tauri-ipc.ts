@@ -25,6 +25,8 @@
 
 import { isTauriRuntime } from "@sparq/client";
 
+import type { ServiceAnswer } from "@/lib/federation";
+
 /**
  * What the native loader (`load_text` / `load_path`) hands back — byte-for-byte the Rust
  * `LoadedDocument` (gui/src-tauri/src/engine.rs): the whole dataset as N-Quads (the named-graph-
@@ -160,22 +162,36 @@ export function hasNativeFederation(): boolean {
 }
 
 /**
- * [FABLE-5] sq-ixc3.14 — evaluate a SERVICE-bearing SELECT/ASK over the NATIVE engine
- * (`query_service`, gui/src-tauri/src/federation.rs): `dataset` is the live workspace store's
- * whole-dataset N-Quads snapshot, `allow` the per-workspace federation egress allowlist the
- * engine enforces STRICTLY (fail-closed: an endpoint off the list is refused pre-HTTP with the
- * stable `SERVICE egress refused` marker — see lib/federation.ts). Returns the SPARQL 1.1 JSON
- * results document, or `null` outside the desktop shell (the web target degrades honestly in
- * the Query tool instead). Throws the native error string on refusal / parse / HTTP failure.
+ * sq-ixc3.14 — evaluate a SERVICE-bearing SELECT / ASK / CONSTRUCT / DESCRIBE over the NATIVE
+ * engine (`query_service`, gui/src-tauri/src/federation.rs): `dataset` is the live workspace
+ * store's whole-dataset N-Quads snapshot, `allow` the per-workspace federation egress allowlist
+ * the engine enforces STRICTLY (fail-closed: an endpoint off the list is refused pre-HTTP with
+ * the stable `SERVICE egress refused` marker — see lib/federation.ts), and `runId` a fresh id
+ * {@link cancelNativeServiceQuery} can name. Returns the answer tagged with the form the engine
+ * parsed, or `null` outside the desktop shell (the web target degrades honestly in the Query
+ * tool instead). Throws the native error string on refusal / parse / HTTP failure.
  */
-export async function nativeServiceQuery(
-  dataset: string,
-  query: string,
-  allow: string[],
-): Promise<string | null> {
+export async function nativeServiceQuery(args: {
+  runId: string;
+  dataset: string;
+  query: string;
+  allow: string[];
+}): Promise<ServiceAnswer | null> {
   const invoke = tauriInvoke();
   if (!invoke) return null;
-  return invoke<string>("query_service", { dataset, query, allow });
+  return invoke<ServiceAnswer>("query_service", args);
+}
+
+/**
+ * Ask a {@link nativeServiceQuery} run to stop at the engine's next check. Best effort: the
+ * caller has already stopped waiting, so a failure here changes nothing it shows.
+ */
+export async function cancelNativeServiceQuery(runId: string): Promise<void> {
+  try {
+    await tauriInvoke()?.<boolean>("cancel_service_query", { runId });
+  } catch {
+    /* the run ends on its own, bounded by the transport timeout */
+  }
 }
 
 /**

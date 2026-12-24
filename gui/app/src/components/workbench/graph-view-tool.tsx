@@ -14,10 +14,10 @@
 // OVERRIDE: flip tier/built/group via GRAPH_VIEW_TOOL_OVERRIDE — never by editing data/tools.ts.
 
 import * as React from "react";
-import { Play, Loader2, Network } from "lucide-react";
+import { Play, Loader2, Network, Square } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { RunLocationBadge } from "@/components/workbench/federation-control";
 import { useEngine, type QueryOutcome } from "@/lib/engine-context";
 import { GraphView, type InferredAffordance } from "@/components/workbench/graph-view";
 import { ProofPanel, type ExplainTarget } from "@/components/workbench/proof-panel";
@@ -95,9 +95,7 @@ export function GraphViewTool() {
       <div className="flex items-center gap-2 border-b bg-card px-3 py-1.5">
         <Network className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="text-xs font-medium text-muted-foreground">Graph view</span>
-        <Badge variant="outline" className="h-5 gap-1 text-[10px]" title="Where this query runs">
-          LOCAL · in-tab WASM
-        </Badge>
+        <RunLocationBadge query={query} />
         <div className="ml-auto flex items-center gap-1.5">
           <Button
             size="sm"
@@ -108,6 +106,17 @@ export function GraphViewTool() {
           >
             {running ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
             Run
+          </Button>
+          {/* A SERVICE query waits on a remote endpoint, so this tool needs a way out too. */}
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => abortRef.current?.abort()}
+            disabled={!running}
+            title="Stop the current run"
+          >
+            <Square className="size-3.5" />
+            Stop
           </Button>
         </div>
       </div>
@@ -144,7 +153,9 @@ export function GraphViewTool() {
             {outcome.message}
           </pre>
         ) : outcome.kind === "cancelled" ? (
-          <p className="p-4 text-sm text-muted-foreground">Run stopped.</p>
+          <p className="p-4 text-sm text-muted-foreground" data-result-kind="cancelled">
+            Run stopped.{outcome.note && ` ${outcome.note}`}
+          </p>
         ) : (
           <p className="p-4 text-sm text-muted-foreground">
             Use a{" "}
