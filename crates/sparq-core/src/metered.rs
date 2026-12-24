@@ -82,16 +82,12 @@ fn load(
     }
     #[cfg(feature = "parallel")]
     if dataset && crate::is_nquads_format(format) && parallel_budget_covers(text, ledger) {
-        let mut source_rows = 0;
-        let compatible = text.split(['\n', '\r']).all(|line| {
-            let line = line.trim_start();
-            if !line.is_empty() && !line.starts_with('#') {
-                source_rows += 1;
-            }
-            // The streaming parser predates native version directives.
-            !line.starts_with("VERSION")
-        });
-        if compatible && source_rows >= crate::store::SERIAL_PERM_ROWS {
+        let source_rows = text
+            .split(['\n', '\r'])
+            .map(str::trim_start)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .count();
+        if source_rows >= crate::store::SERIAL_PERM_ROWS {
             let threads = rayon::current_num_threads().max(1);
             let target = (threads * 4).min(text.len() / 4096 + 1).max(1);
             let chunks = Graph::parse_nquads_chunks_report(text.as_bytes(), target);
@@ -120,6 +116,54 @@ fn load_serial(
 
 type Groups = Vec<(Option<Term>, Dict, Vec<[crate::dict::Id; 3]>)>;
 type GroupIndex = HashMap<Option<Term>, usize>;
+type Row = ([Term; 3], Option<Term>);
+/// Parses complete lines with the ordinary loader's grammar: the row count and first row.
+type NativeRows = fn(&[u8]) -> Option<(usize, Option<Row>)>;
+
+fn native_triples(bytes: &[u8]) -> Option<(usize, Option<Row>)> {
+    let mut dict = Dict::new();
+    let rows = crate::nt::parse_chunk(bytes, &mut dict).ok()?;
+    let first = rows.first().map(|row| (row.map(|id| dict.term(id)), None));
+    Some((rows.len(), first))
+}
+
+fn native_quads(bytes: &[u8]) -> Option<(usize, Option<Row>)> {
+    #[cfg(feature = "parallel")]
+    {
+        let buckets = crate::nt::parse_quads_chunk(bytes).ok()?;
+        let first = buckets.first().and_then(|(name, dict, rows)| {
+            let name = name.as_ref().map(crate::nt::GraphKey::to_term);
+            rows.first().map(|row| (row.map(|id| dict.term(id)), name))
+        });
+        Some((buckets.iter().map(|(_, _, rows)| rows.len()).sum(), first))
+    }
+    // Without the native dataset loader, the ordinary load uses the streaming grammar.
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// Retry the line that stopped the streaming parser at `at` with the ordinary loader's
+/// grammar, so whether a document loads does not depend on its size or on metering.
+/// Returns where streaming resumes and the line's row, if it holds one.
+/// `rows` counts the statements streamed since `start`. The ordinary grammar must also
+/// account for each of them, so an unfinished earlier line is never skipped.
+fn native_line(
+    source: &[u8],
+    start: usize,
+    at: usize,
+    rows: usize,
+    native: NativeRows,
+) -> Option<(usize, Option<Row>)> {
+    let newline = |byte: &u8| matches!(byte, b'\n' | b'\r');
+    let line = source[start..at].iter().rposition(newline).map_or(start, |i| start + i + 1);
+    let end = source[at..].iter().position(newline).map_or(source.len(), |i| at + i + 1);
+    let (found, row) = native(&source[line..end])?;
+    let (total, _) = native(&source[start..end])?;
+    (found <= 1 && total == rows + found).then_some((end, row))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn load_serial_parts(
@@ -136,16 +180,7 @@ fn load_serial_parts(
     STREAMED_BYTES.with(|bytes| bytes.set(text.len()));
     let mut groups: Groups = Vec::new();
     let mut document_rows = HashSet::new();
-    let mut push = |subject: oxrdf::NamedOrBlankNode,
-                    predicate: oxrdf::NamedNode,
-                    object: Term,
-                    graph: GraphName|
-     -> Result<(), LoadError> {
-        let terms = [
-            crate::subject_term(&subject),
-            Term::NamedNode(predicate),
-            object,
-        ];
+    let mut push = |(terms, name): Row| -> Result<(), LoadError> {
         if !dataset {
             if let Some((_, dict, _)) = groups.first() {
                 let ids = terms.each_ref().map(|term| dict.lookup(term));
@@ -157,15 +192,7 @@ fn load_serial_parts(
         for term in &terms {
             ledger.term(TermRef::from(term))?;
         }
-        let name = if dataset {
-            match graph {
-                GraphName::DefaultGraph => None,
-                GraphName::NamedNode(n) => Some(Term::NamedNode(n)),
-                GraphName::BlankNode(b) => Some(Term::BlankNode(b)),
-            }
-        } else {
-            None
-        };
+        let name = name.filter(|_| dataset);
         if let Some(term) = &name {
             ledger.term(TermRef::from(term))?;
         }
@@ -219,7 +246,7 @@ fn load_serial_parts(
         ($parser:expr) => {
             for quad in $parser.for_slice(text.as_bytes()) {
                 let quad = quad.map_err(|e| LoadError::Parse(e.to_string()))?;
-                push(quad.subject, quad.predicate, quad.object, quad.graph_name)?;
+                push(quad_row(quad))?;
             }
         };
     }
@@ -227,25 +254,49 @@ fn load_serial_parts(
         ($parser:expr) => {
             for triple in $parser.for_slice(text.as_bytes()) {
                 let triple = triple.map_err(|e| LoadError::Parse(e.to_string()))?;
-                push(
-                    triple.subject,
-                    triple.predicate,
-                    triple.object,
-                    GraphName::DefaultGraph,
-                )?;
+                push(triple_row(triple))?;
             }
         };
     }
+    macro_rules! lines {
+        ($parser:expr, $row:expr, $native:expr) => {{
+            let native: Option<NativeRows> = $native;
+            let bytes = source.as_bytes();
+            let mut start = offset;
+            'run: loop {
+                let mut rows = 0;
+                for statement in $parser.for_slice(&bytes[start..]) {
+                    let error = match statement {
+                        Ok(statement) => {
+                            rows += 1;
+                            push($row(statement))?;
+                            continue;
+                        }
+                        Err(error) => error,
+                    };
+                    let at = start + error.location().start.offset as usize;
+                    let retried =
+                        native.and_then(|native| native_line(bytes, start, at, rows, native));
+                    let Some((end, row)) = retried else {
+                        return Err(LoadError::Parse(error_at(error, source, start)));
+                    };
+                    if let Some(row) = row {
+                        push(row)?;
+                    }
+                    start = end;
+                    continue 'run;
+                }
+                break;
+            }
+        }};
+    }
     match format {
         "nquads" | "n-quads" | "nq" | "application/n-quads" => {
-            for quad in NQuadsParser::new().for_slice(text.as_bytes()) {
-                let quad =
-                    quad.map_err(|error| LoadError::Parse(error_at(error, source, offset)))?;
-                push(quad.subject, quad.predicate, quad.object, quad.graph_name)?;
-            }
+            // A folded N-Quads load streams with or without a ledger.
+            lines!(NQuadsParser::new(), quad_row, dataset.then_some(native_quads as NativeRows))
         }
         "ntriples" | "n-triples" | "nt" | "application/n-triples" => {
-            triples!(NTriplesParser::new())
+            lines!(NTriplesParser::new(), triple_row, Some(native_triples as NativeRows))
         }
         "trig" | "application/trig" => quads!(with_base!(TriGParser::new())),
         _ if crate::is_turtle_format(format) => triples!(with_base!(TurtleParser::new())),
@@ -260,6 +311,21 @@ fn load_serial_parts(
         _ => return Err(LoadError::Parse(crate::unknown_format_err(format))),
     }
     Ok((groups, index))
+}
+
+fn triple_row(triple: oxrdf::Triple) -> Row {
+    let subject = crate::subject_term(&triple.subject);
+    ([subject, Term::NamedNode(triple.predicate), triple.object], None)
+}
+
+fn quad_row(quad: oxrdf::Quad) -> Row {
+    let name = match quad.graph_name {
+        GraphName::DefaultGraph => None,
+        GraphName::NamedNode(n) => Some(Term::NamedNode(n)),
+        GraphName::BlankNode(b) => Some(Term::BlankNode(b)),
+    };
+    let subject = crate::subject_term(&quad.subject);
+    ([subject, Term::NamedNode(quad.predicate), quad.object], name)
 }
 
 fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError> {
@@ -644,32 +710,84 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn native_only_directives_keep_one_streaming_pass() {
-        let prefix = (0..3200)
-            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
-            .collect::<String>();
-        let source = format!("{prefix}VERSION \"1.2\"\n");
-        let mut serial = Ledger::new(Limits::default());
-        serial.charge(Dim::SourceBytes, source.len()).unwrap();
-        serial.close_document();
-        let expected = load_serial(&source, "nquads", None, true, &mut serial)
-            .err()
-            .unwrap();
-        LOAD_PATHS.with(|paths| paths.set((0, 0)));
-        let mut actual = Ledger::new(Limits::default());
-        let got = Graph::load_metered(&source, "nquads", &mut actual)
-            .err()
-            .unwrap();
-        assert_eq!(got.to_string(), expected.to_string());
-        LOAD_PATHS.with(|paths| assert_eq!(paths.get(), (1, 0)));
-        for dim in [
-            Dim::SourceBytes,
-            Dim::Bytes,
-            Dim::Facts,
-            Dim::Nodes,
-            Dim::DocumentBytes,
+    fn acceptance_matches_the_ordinary_loaders_on_both_sides_of_the_cutoff() {
+        let row = |i: usize| format!("<urn:s{i}> <urn:p> <urn:o{}> <urn:g{}> .", i % 7, i % 3);
+        let native_only = [
+            "<http://ex/%zz> <urn:p> <urn:o> <urn:g1> .",
+            "<urn:s> <urn:p> <http://[::1]x/> <http://ex/%zz> .",
+            "<urn:s> <http://ex/%zz> _:b _:g .",
+            "VERSION \"1.2\"",
+        ];
+        for n in [4, 3200] {
+            for newline in ["\n", "\r\n", "\r"] {
+                let mut lines: Vec<_> = (0..n).map(row).collect();
+                for (i, line) in native_only.iter().enumerate() {
+                    lines.insert(i * n / 4 + i, (*line).to_owned());
+                }
+                let source = lines.join(newline);
+                let expected = Graph::load_dataset(&source, "nquads").unwrap();
+                LOAD_PATHS.with(|paths| paths.set((0, 0)));
+                let mut actual = Ledger::new(Limits::default());
+                let got = Graph::load_metered(&source, "nquads", &mut actual).unwrap();
+                assert_eq!(snapshot(&got), snapshot(&expected), "{n} rows, {newline:?}");
+                let paths = if n == 4 { (1, 0) } else { (0, 1) };
+                LOAD_PATHS.with(|value| assert_eq!(value.get(), paths));
+                let mut serial = Ledger::new(Limits::default());
+                serial.charge(Dim::SourceBytes, source.len()).unwrap();
+                serial.close_document();
+                load_serial(&source, "nquads", None, true, &mut serial).unwrap();
+                for dim in [Dim::SourceBytes, Dim::Facts, Dim::Bytes, Dim::Nodes] {
+                    assert_eq!(actual.spent(dim), serial.spent(dim), "{dim:?}");
+                }
+            }
+            // An unfinished statement is never dropped in favour of the line that follows,
+            // and a syntax error after a retried line keeps its document position.
+            let prefix = (0..n).map(|i| row(i) + "\n").collect::<String>();
+            for tail in [
+                "<urn:s> <urn:p>\n<http://ex/%zz> <urn:p> <urn:o> .\n",
+                "<http://ex/%zz> <urn:p> <urn:o> .\ninvalid\n<urn:s> <urn:p> <urn:o> .\n",
+                "<http://ex/%zz> <urn:p> <urn:o> . trailing\n",
+            ] {
+                let source = format!("{prefix}{tail}");
+                assert!(Graph::load_dataset(&source, "nquads").is_err(), "{tail}");
+                let load = |load: fn(&str, &mut Ledger) -> Result<Graph, LoadError>| {
+                    let error = load(&source, &mut Ledger::new(Limits::default()));
+                    let error = error.err().expect(tail);
+                    assert!(matches!(error, LoadError::Parse(_)), "{tail}");
+                    error.to_string()
+                };
+                let error = load(|text, ledger| Graph::load_metered(text, "nquads", ledger));
+                let serial = load(|text, ledger| {
+                    ledger.close_document();
+                    load_serial(text, "nquads", None, true, ledger)
+                });
+                assert_eq!(error, serial, "{tail}");
+                if tail.contains("invalid") {
+                    assert!(error.contains(&format!("line {} ", n + 2)), "{error}");
+                }
+            }
+        }
+        let base = "https://pod.ex/x";
+        for source in [
+            "<urn:s> <urn:p> <urn:o> .\n<http://ex/%zz> <urn:p> <http://[::1]x/> .\n<urn:t> <urn:p> 'v' .",
+            "<http://ex/%zz> <urn:p> \"v\" .\n<http://ex/%zz> <urn:p> \"v\" .\n",
+            "<http://ex/%zz> <urn:p> <urn:o> <urn:g> .\n",
         ] {
-            assert_eq!(actual.spent(dim), serial.spent(dim), "{dim:?}");
+            let mut ledger = Ledger::new(Limits::default());
+            let got = Graph::load_metered_with_base(source, "ntriples", base, &mut ledger);
+            let expected = Graph::load_str_with_base(source, "ntriples", base);
+            assert_eq!(got.ok().map(|g| snapshot(&g)), expected.ok().map(|g| snapshot(&g)));
+        }
+    }
+
+    #[test]
+    fn retried_lines_are_charged_before_they_are_retained() {
+        let source = "<urn:s> <urn:p> <urn:o> .\n<http://ex/%zz> <urn:p> <urn:o> .\n";
+        for facts in [1, 2] {
+            let mut ledger = Ledger::new(Limits { facts, ..Limits::default() });
+            let got = Graph::load_metered(source, "ntriples", &mut ledger);
+            assert_eq!(got.is_ok(), facts == 2);
+            assert_eq!(ledger.spent(Dim::Facts), facts);
         }
     }
 

@@ -1264,7 +1264,8 @@ allowances retain streaming admission. Parallel reports preserve raw source
 occurrences before deduplication, so duplicate rows need no second parse. Native
 syntax errors resume streaming at the incomplete statement, preserving the prior
 charges and original diagnostic locations. Bulk refusals restore the checkpoint
-and retain streaming refusal order. Native-only version directives stay on a
-single streaming pass to preserve their existing refusal. The existing store cutoff is
-shared by the path-selection regression. The source limit must be finite when
-using this path for request ingestion.
+and retain streaming refusal order. The existing store cutoff is
+shared by the path-selection regression. A line that only the ordinary loader's
+grammar accepts (an IRI with a malformed percent escape, a `VERSION` directive) is
+accepted at every input size, for N-Quads datasets and for N-Triples. The source
+limit must be finite when using this path for request ingestion.

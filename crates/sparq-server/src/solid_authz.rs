@@ -3877,12 +3877,22 @@ mod odrl_tests {
                 )
             })
             .collect::<String>();
-        let req = authz_req(format!("{wac}{split}"), Some(ALICE));
-        let store = lane(&req, Mode::Read).expect("lane applies");
-        assert!(
-            !reads_n1(&store, ALICE),
-            "a split prohibition must still deny"
-        );
+        // Enough rows between the halves put them in separate chunks of the parallel loader.
+        let (first, rest) = split.split_once('\n').unwrap();
+        let padding = (0..3200)
+            .map(|i| format!("<urn:pad:{i}> <urn:p> <urn:o> <urn:pad> .\n"))
+            .collect::<String>();
+        for dataset in [
+            format!("{wac}{split}"),
+            format!("{first}\n{padding}{wac}{rest}"),
+        ] {
+            let req = authz_req(dataset, Some(ALICE));
+            let store = lane(&req, Mode::Read).expect("lane applies");
+            assert!(
+                !reads_n1(&store, ALICE),
+                "a split prohibition must still deny"
+            );
+        }
     }
 
     #[test]
