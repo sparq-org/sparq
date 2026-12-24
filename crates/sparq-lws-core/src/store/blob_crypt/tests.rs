@@ -13,6 +13,8 @@ use sparq_lws_crypt::{LocalKeyProvider, SecretKey};
 
 use crate::store::tests::common;
 
+mod rotation;
+
 #[derive(Default)]
 struct ManualClock(AtomicU64);
 impl CryptClock for ManualClock {
@@ -2755,5 +2757,3 @@ async fn encrypted_subtree_records_keep_the_original_pod() {
         .unwrap();
     assert_eq!(store.read(&file).await.unwrap().body, "new");
 }
-
-mod rotation;
