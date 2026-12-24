@@ -145,6 +145,7 @@
 //!   change named above, and a partial patch here would read as closure.
 //! - The dishonest-majority SPDZ regime (route (b) / sq-j5ok) is NOT entered.
 
+use crate::auth_compare::verdict_bit;
 use crate::authenticated::{auth_add, auth_add_constant, auth_scale, auth_sub, AuthenticatedShare};
 #[cfg(test)]
 use crate::compare::{DECOMP_MASK_BITS, DECOMP_VALUE_BITS, DECOMP_VALUE_MAX_EXCLUSIVE};
@@ -249,6 +250,17 @@ fn experimental_tamper_evident_threshold_over_sum(
 
     let mut dealer = backend.dealer();
     let mut session = dealer.new_mac_session();
+    threshold_over_sum_in_session(&mut session, sum_shares, public_threshold)
+}
+
+/// The protocol steps of [`experimental_tamper_evident_threshold_over_sum`], on a session
+/// the caller owns so that a test can count the MAC checks they spend. The caller has
+/// already bounded the party count and the threshold.
+fn threshold_over_sum_in_session(
+    session: &mut MacSession,
+    sum_shares: &[Share],
+    public_threshold: u64,
+) -> Result<bool, MpcError> {
     let key = session.mac_key();
 
     // 1. Authenticate the EXISTING sum sharing (no reconstruction).
@@ -259,7 +271,7 @@ fn experimental_tamper_evident_threshold_over_sum(
     //    bit-add, bit-sub) is a `MacSession::auth_mul`, and the single masked open
     //    `c = (sum + r) mod p` is MAC-checked before `c` is read. The recovered
     //    `auth_sum_bits[k]` is `[[a_k]]` (the k-th bit of the sum), MAC-carried.
-    let auth_sum_bits = auth_bit_decompose_rabbit(&mut session, backend, &auth_sum, &key)?;
+    let auth_sum_bits = auth_bit_decompose_rabbit(session, &auth_sum, &key)?;
 
     // 3. IN-PROTOCOL range proof of the secret-shared sum, MAC-CHECKED end to end
     //    (sq-m4zi/sq-e7ma): the zero-test `v·r` open is routed through the §2.5 IT-MAC
@@ -270,18 +282,17 @@ fn experimental_tamper_evident_threshold_over_sum(
     //    But NOT a tampered zero-test MASK: it sits in `auth_mul`'s adopted
     //    second operand slot, so zeroing it defeats this whole step and the pipeline
     //    returns a wrong verdict. See the module docs' "Integrity coverage is NOT total".
-    auth_verify_value_in_range_rabbit(&mut session, backend, &auth_sum, &auth_sum_bits)?;
+    auth_verify_value_in_range_rabbit(session, &auth_sum, &auth_sum_bits)?;
 
     // 4. Authenticated MSB-first comparison of the recovered sum bits against the
     //    PUBLIC threshold; the verdict is MAC-carried.
     let verdict =
-        auth_greater_than_public_bits(&mut session, &auth_sum_bits, public_threshold, &key)?;
+        auth_greater_than_public_bits(session, &auth_sum_bits, public_threshold, &key)?;
 
-    // 5. MAC-CHECK the verdict BEFORE opening it (the third and final open).
-    session.mac_check(std::slice::from_ref(&verdict))?;
-
-    // 6. Open ONLY the (MAC-verified) verdict bit.
-    open_auth_verdict(backend, &verdict)
+    // 5. MAC-CHECK the verdict and open ONLY that bit (the third and final open). The
+    //    bit acted on is the one the check covered.
+    let opened = session.mac_check_and_open(std::slice::from_ref(&verdict))?;
+    verdict_bit(opened[0])
 }
 
 /// Authenticated masked-open bit-decomposition of `[[sum]]` into `L =
@@ -306,7 +317,6 @@ fn experimental_tamper_evident_threshold_over_sum(
 #[cfg(test)]
 fn auth_masked_bit_decompose(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     auth_sum: &AuthenticatedShare,
     key: &crate::authenticated::MacKey,
 ) -> Result<(Vec<AuthenticatedShare>, Vec<AuthenticatedShare>), MpcError> {
@@ -315,15 +325,14 @@ fn auth_masked_bit_decompose(
     let mut r_bits: Vec<AuthenticatedShare> = Vec::with_capacity(DECOMP_MASK_BITS);
     let mut auth_r = session.auth_const_sharing(Fp::zero());
     for k in 0..DECOMP_MASK_BITS {
-        let bit = auth_square_protocol_random_bit(session, backend, key)?;
+        let bit = auth_square_protocol_random_bit(session, key)?;
         auth_r = auth_add(&auth_r, &auth_scale(&bit, Fp::new(1u64 << k)))?;
         r_bits.push(bit);
     }
 
     // 2. Masked open c = sum + r, MAC-CHECKED before the public c is read.
     let auth_c = auth_add(auth_sum, &auth_r)?;
-    session.mac_check(std::slice::from_ref(&auth_c))?;
-    let c = backend.reconstruct(auth_c.value_shares())?.value();
+    let c = session.mac_check_and_open(std::slice::from_ref(&auth_c))?[0].value();
 
     // 3. Authenticated bitwise subtraction [[a_k]] = c_k ⊖ [[r_k]] with an
     //    authenticated ripple borrow. a_k = c_k XOR r_k XOR borrow;
@@ -390,7 +399,6 @@ fn auth_masked_bit_decompose(
 #[cfg(test)]
 fn auth_verify_sum_in_range(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     auth_sum: &AuthenticatedShare,
     auth_sum_bits: &[AuthenticatedShare],
 ) -> Result<(), MpcError> {
@@ -409,7 +417,7 @@ fn auth_verify_sum_in_range(
 
     // Clause (1): no field wrap / fits L bits ⇔ [[sum − Σ b_k 2^k]] == 0.
     let recompose_diff = auth_sub(auth_sum, &recomposed)?;
-    if !auth_secret_is_zero(session, backend, &recompose_diff)? {
+    if !auth_secret_is_zero(session, &recompose_diff)? {
         return Err(MpcError::Protocol(format!(
             "experimental_tamper_evident_disclose_threshold_verdict: in-protocol range \
              proof FAILED — the \
@@ -423,7 +431,7 @@ fn auth_verify_sum_in_range(
 
     // Clause (2): below the supported magnitude ⇔ all bits ≥ DECOMP_VALUE_BITS are
     // zero ⇔ [[high_part]] == 0.
-    if !auth_secret_is_zero(session, backend, &high_part)? {
+    if !auth_secret_is_zero(session, &high_part)? {
         return Err(MpcError::Protocol(format!(
             "experimental_tamper_evident_disclose_threshold_verdict: in-protocol range \
              proof FAILED — the \
@@ -480,13 +488,12 @@ fn auth_xor(
 /// consistent — and MAC-consistent — by construction.
 fn auth_deal_full_field_solved_bits(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     key: &crate::authenticated::MacKey,
 ) -> Result<(AuthenticatedShare, Vec<AuthenticatedShare>), MpcError> {
     let mut r_bits: Vec<AuthenticatedShare> = Vec::with_capacity(RABBIT_MASK_BITS);
     let mut auth_r = session.auth_const_sharing(Fp::zero());
     for k in 0..RABBIT_MASK_BITS {
-        let bit = auth_square_protocol_random_bit(session, backend, key)?;
+        let bit = auth_square_protocol_random_bit(session, key)?;
         auth_r = auth_add(&auth_r, &auth_scale(&bit, Fp::new(1u64 << k)))?;
         r_bits.push(bit);
     }
@@ -631,7 +638,7 @@ fn auth_rabbit_sub_shared_bits(
 ///    ([`auth_deal_full_field_solved_bits`]). Every mask bit comes from the
 ///    AUTHENTICATED square protocol, whose `a²` open is MAC-checked before it is read.
 /// 2. **Open `c = (x + r) mod p`** — the ONLY opening in the decomposition, and it is
-///    **MAC-checked before `c` is read** ([`MacSession::mac_check`], §2.5). `x` itself
+///    **MAC-checked before `c` is read** ([`MacSession::mac_check_and_open`], §2.5). `x` itself
 ///    is never opened; `c` is (near-)uniform over `[0, p)` (see "Hiding").
 /// 3. **Exact wrap recovery.** Over the integers `x = c − r + w·p` with
 ///    `w = 1{c < r}` = [`auth_rabbit_lt_bits_public_less_than_shared`]`(c, [[r]]_B)`
@@ -705,19 +712,17 @@ fn auth_rabbit_sub_shared_bits(
 /// Honest-majority, tamper-evident-with-abort (see the module security tier).
 fn auth_bit_decompose_rabbit(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     auth_x: &AuthenticatedShare,
     key: &crate::authenticated::MacKey,
 ) -> Result<Vec<AuthenticatedShare>, MpcError> {
     // 1. Fresh AUTHENTICATED full-field solved bits (no party knows r; each bit's
     //    square-protocol `a²` open is MAC-checked inside).
-    let (auth_r, auth_r_bits) = auth_deal_full_field_solved_bits(session, backend, key)?;
+    let (auth_r, auth_r_bits) = auth_deal_full_field_solved_bits(session, key)?;
 
     // 2. Open c = (x + r) mod p — the ONLY opening — MAC-CHECKED BEFORE `c` is read,
     //    so the whole wrap-recovery circuit never runs on a corrupted `c`.
     let auth_c = auth_add(auth_x, &auth_r)?;
-    session.mac_check(std::slice::from_ref(&auth_c))?;
-    let c = backend.reconstruct(auth_c.value_shares())?.value();
+    let c = session.mac_check_and_open(std::slice::from_ref(&auth_c))?[0].value();
 
     // 3a. Wrap indicator [[w]] = 1{c < r} via the authenticated public-vs-shared LTBits.
     let w = auth_rabbit_lt_bits_public_less_than_shared(session, c, &auth_r_bits, key)?;
@@ -762,7 +767,6 @@ fn auth_bit_decompose_rabbit(
 /// `a_zeroed_zero_test_mask_defeats_the_range_proof_and_flips_the_verdict`.
 fn auth_verify_value_in_range_rabbit(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     auth_value: &AuthenticatedShare,
     auth_value_bits: &[AuthenticatedShare],
 ) -> Result<(), MpcError> {
@@ -777,7 +781,7 @@ fn auth_verify_value_in_range_rabbit(
     // recomposition is itself < 2^RABBIT_VALUE_BITS — so this single MAC-checked
     // zero-test is EXACTLY value ∈ [0, 2^RABBIT_VALUE_BITS).
     let recompose_diff = auth_sub(auth_value, &recomposed)?;
-    if !auth_secret_is_zero(session, backend, &recompose_diff)? {
+    if !auth_secret_is_zero(session, &recompose_diff)? {
         return Err(MpcError::Protocol(format!(
             "experimental_tamper_evident_disclose_threshold_verdict (Rabbit): in-protocol \
              range proof FAILED — the \
@@ -796,7 +800,7 @@ fn auth_verify_value_in_range_rabbit(
 /// IT-MAC twin of [`crate::compare`] `secret_is_zero` (sq-nx0s). Draw a
 /// fresh NONZERO authenticated mask `[[r]]`, form `[[m]] = [[v]]·[[r]]` via
 /// [`MacSession::auth_mul`] (which carries the sound MAC `[α·m]` — design §2.4), then
-/// **MAC-check `[[m]]` BEFORE its value open is read** ([`MacSession::mac_check`], §2.5),
+/// **MAC-check `[[m]]` BEFORE its value open is read** ([`MacSession::mac_check_and_open`], §2.5),
 /// and test `m == 0`.
 ///
 /// Soundness of the disclosure (unchanged from the semi-honest twin): if `v == 0` then
@@ -821,7 +825,6 @@ fn auth_verify_value_in_range_rabbit(
 /// Honest-majority, tamper-evident-with-abort (NOT malicious-with-abort).
 fn auth_secret_is_zero(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     v: &AuthenticatedShare,
 ) -> Result<bool, MpcError> {
     // Fresh NONZERO authenticated mask [[r]]. Nonzero is load-bearing: m = v·0 = 0
@@ -834,10 +837,9 @@ fn auth_secret_is_zero(
     let auth_m = session.auth_mul(v, &auth_mask)?;
     // MAC-CHECK [[m]] BEFORE its value is opened — the §2.5 batched check is the sole
     // detector at the minimal n = 2t+1 (soundness ≈ 1 − 2^-61 from the secret α).
-    session.mac_check(std::slice::from_ref(&auth_m))?;
-    // Open the (MAC-verified) product and test m == 0 ⇔ v == 0. v itself is never
-    // reconstructed; m is a uniform nonzero when v != 0 (leaks only "was it zero?").
-    let m = backend.reconstruct(auth_m.value_shares())?;
+    // The value handed back is the one the check covered: m == 0 ⇔ v == 0. v itself is
+    // never reconstructed; m is a uniform nonzero when v != 0 (leaks only "was it zero?").
+    let m = session.mac_check_and_open(std::slice::from_ref(&auth_m))?[0];
     Ok(m == Fp::zero())
 }
 
@@ -864,7 +866,6 @@ fn auth_or(
 /// stays MAC-carried.
 fn auth_square_protocol_random_bit(
     session: &mut MacSession,
-    backend: &ShamirBackend,
     key: &crate::authenticated::MacKey,
 ) -> Result<AuthenticatedShare, MpcError> {
     for _attempt in 0..64 {
@@ -873,8 +874,7 @@ fn auth_square_protocol_random_bit(
         let auth_a = session.authenticated_share(a_value);
         // 2. [[a²]] via one auth_mul, then MAC-CHECK before opening c = a².
         let auth_a_sq = session.auth_mul(&auth_a, &auth_a)?;
-        session.mac_check(std::slice::from_ref(&auth_a_sq))?;
-        let c = backend.reconstruct(auth_a_sq.value_shares())?;
+        let c = session.mac_check_and_open(std::slice::from_ref(&auth_a_sq))?[0];
         // 3. c == 0 (a was 0; Pr 1/p) ⇒ retry with fresh [[a]].
         if c == Fp::zero() {
             continue;
@@ -935,29 +935,6 @@ fn auth_greater_than_public_bits(
         eq = session.auth_mul(&eq, &eq_here)?;
     }
     Ok(gt)
-}
-
-/// Open ONLY the verdict bit of an authenticated comparison result — the third named
-/// open. The value sharing `[verdict]` is reconstructed (the MAC was consumed by the
-/// check, never opened); a non-boolean reconstruction is refused rather than coerced.
-/// This is the ONLY value this path opens besides the sign-independent `a²` and the
-/// statistically-masked `sum + r`.
-fn open_auth_verdict(
-    backend: &ShamirBackend,
-    verdict: &AuthenticatedShare,
-) -> Result<bool, MpcError> {
-    let bit = backend.reconstruct(verdict.value_shares())?;
-    if bit == Fp::zero() {
-        Ok(false)
-    } else if bit == Fp::one() {
-        Ok(true)
-    } else {
-        Err(MpcError::Protocol(
-            "experimental_tamper_evident_disclose_threshold_verdict: verdict reconstructed to a \
-             non-boolean field element (expected 0 or 1) — refusing to coerce"
-                .to_string(),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -1111,7 +1088,7 @@ mod tests {
             .authenticate_existing(&backend.dealer().share(Fp::new(9)))
             .unwrap();
         let (bits, _r) =
-            auth_masked_bit_decompose(&mut session, &backend, &auth_sum, &key).unwrap();
+            auth_masked_bit_decompose(&mut session, &auth_sum, &key).unwrap();
         let verdict = auth_greater_than_public_bits(&mut session, &bits, 4, &key).unwrap();
         let tampered = tamper_value(&verdict);
         assert!(
@@ -1157,7 +1134,7 @@ mod tests {
         // Build [[sum+r]] exactly as the decompose does, then tamper it before the open.
         let mut auth_r = session.auth_const_sharing(Fp::zero());
         for k in 0..DECOMP_MASK_BITS {
-            let bit = auth_square_protocol_random_bit(&mut session, &backend, &key).unwrap();
+            let bit = auth_square_protocol_random_bit(&mut session, &key).unwrap();
             auth_r = auth_add(&auth_r, &auth_scale(&bit, Fp::new(1u64 << k))).unwrap();
         }
         let auth_c = auth_add(&auth_sum, &auth_r).unwrap();
@@ -1209,7 +1186,7 @@ mod tests {
                 let mut session = dealer.new_mac_session();
                 let auth_v = session.authenticate_existing(&backend.dealer().share(Fp::new(v)));
                 let auth_v = auth_v.unwrap();
-                let is_zero = auth_secret_is_zero(&mut session, &backend, &auth_v).unwrap();
+                let is_zero = auth_secret_is_zero(&mut session, &auth_v).unwrap();
                 assert_eq!(
                     is_zero,
                     v == 0,
@@ -1313,8 +1290,8 @@ mod tests {
             let key = session.mac_key();
             let auth_sum = session.authenticate_existing(&share_sum(&backend, sum)).unwrap();
             let (bits, _r) =
-                auth_masked_bit_decompose(&mut session, &backend, &auth_sum, &key).unwrap();
-            let got = auth_verify_sum_in_range(&mut session, &backend, &auth_sum, &bits);
+                auth_masked_bit_decompose(&mut session, &auth_sum, &key).unwrap();
+            let got = auth_verify_sum_in_range(&mut session, &auth_sum, &bits);
             assert_eq!(
                 got.is_ok(),
                 expect_ok,
@@ -1376,7 +1353,7 @@ mod tests {
                     .authenticate_existing(&share_sum(&backend, v))
                     .unwrap();
                 let bits =
-                    auth_bit_decompose_rabbit(&mut session, &backend, &auth_v, &key).unwrap();
+                    auth_bit_decompose_rabbit(&mut session, &auth_v, &key).unwrap();
                 assert_eq!(bits.len(), RABBIT_VALUE_BITS, "n={n}: Rabbit bit count");
                 assert_eq!(
                     recover_bits(&backend, &bits),
@@ -1469,7 +1446,7 @@ mod tests {
             .authenticate_existing(&share_sum(&backend, 1u64 << 40))
             .unwrap();
         let (auth_r, _r_bits) =
-            auth_deal_full_field_solved_bits(&mut session, &backend, &key).unwrap();
+            auth_deal_full_field_solved_bits(&mut session, &key).unwrap();
         let auth_c = auth_add(&auth_sum, &auth_r).unwrap();
         // Honest c passes the check the decomposition runs before reading it.
         session.mac_check(std::slice::from_ref(&auth_c)).unwrap();
@@ -1503,10 +1480,9 @@ mod tests {
         let auth_sum = session.authenticate_existing(&share_sum(&backend, sum))?;
 
         // --- auth_bit_decompose_rabbit, replayed so a tamper can be injected ---
-        let (auth_r, r_bits) = auth_deal_full_field_solved_bits(&mut session, &backend, &key)?;
+        let (auth_r, r_bits) = auth_deal_full_field_solved_bits(&mut session, &key)?;
         let auth_c = auth_add(&auth_sum, &auth_r)?;
-        session.mac_check(std::slice::from_ref(&auth_c))?;
-        let c = backend.reconstruct(auth_c.value_shares())?.value();
+        let c = session.mac_check_and_open(std::slice::from_ref(&auth_c))?[0].value();
         let mut w = auth_rabbit_lt_bits_public_less_than_shared(&mut session, c, &r_bits, &key)?;
         if tamper == RabbitTamper::WrapIndicator {
             w = tamper_value(&w);
@@ -1536,21 +1512,15 @@ mod tests {
             // The range proof replayed with the zero-test's MASK (the SECOND `auth_mul`
             // operand) forced to a consistent sharing of 0 — the composition the
             // production `auth_verify_value_in_range_rabbit` cannot defend against.
-            if !zero_test_with_zeroed_mask(&mut session, &backend, &auth_sum, &bits)? {
+            if !zero_test_with_zeroed_mask(&mut session, &auth_sum, &bits)? {
                 return Err(MpcError::Protocol("range proof rejected".into()));
             }
         } else {
-            auth_verify_value_in_range_rabbit(&mut session, &backend, &auth_sum, &bits)?;
+            auth_verify_value_in_range_rabbit(&mut session, &auth_sum, &bits)?;
         }
         let verdict = auth_greater_than_public_bits(&mut session, &bits, threshold, &key)?;
         let opened = session.mac_check_and_open(std::slice::from_ref(&verdict))?;
-        if opened[0] == Fp::zero() {
-            Ok(false)
-        } else if opened[0] == Fp::one() {
-            Ok(true)
-        } else {
-            Err(MpcError::Protocol("non-boolean verdict".into()))
-        }
+        verdict_bit(opened[0])
     }
 
     /// Where [`rabbit_pipeline_with_tamper`] injects its deviation.
@@ -1822,7 +1792,7 @@ mod tests {
     /// run before `c` is read.
     ///
     /// This is a mutation guard with teeth: the tamper tests replay the chain inline,
-    /// so removing the `session.mac_check(&[auth_c])` line from the PRODUCTION function
+    /// so opening `[[c]]` without the check in the PRODUCTION function
     /// left every other test green. This one goes red, because the budget drops by one.
     /// It also states the amortisation honestly — the whole wrap-recovery circuit
     /// (LTBits + ripple-add + ripple-sub, several hundred authenticated
@@ -1837,7 +1807,7 @@ mod tests {
             .authenticate_existing(&share_sum(&backend, 12_345))
             .unwrap();
         let before = session.sigma_opens_for_test();
-        let bits = auth_bit_decompose_rabbit(&mut session, &backend, &auth_v, &key).unwrap();
+        let bits = auth_bit_decompose_rabbit(&mut session, &auth_v, &key).unwrap();
         let spent = session.sigma_opens_for_test() - before;
         assert_eq!(
             spent,
@@ -1848,6 +1818,35 @@ mod tests {
         );
         // Sanity: the decomposition it produced is still the honest one.
         assert_eq!(recover_bits(&backend, &bits), 12_345);
+    }
+
+    /// The zero-test runs one MAC check, on the product it is about to open. The tamper
+    /// tests replay the zero-test inline, so only this count notices if the production
+    /// function opens the product unchecked.
+    #[test]
+    fn the_zero_test_spends_one_mac_check() {
+        for v in [0u64, 7] {
+            let backend = ShamirBackend::new_seeded(5, 0x2E21 + v).unwrap();
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            let auth_v = session.authenticate_existing(&share_sum(&backend, v)).unwrap();
+            assert_eq!(auth_secret_is_zero(&mut session, &auth_v).unwrap(), v == 0);
+            assert_eq!(session.sigma_opens_for_test(), 1);
+        }
+    }
+
+    /// The whole production pipeline checks every value it opens: the decomposition's
+    /// budget (`the_rabbit_decomposition_spends_exactly_one_sigma_open_per_open`), one for the range proof's zero-test and one
+    /// for the verdict.
+    #[test]
+    fn the_pipeline_mac_checks_the_range_proof_and_the_verdict() {
+        let backend = ShamirBackend::new_seeded(3, 6).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let sum = share_sum(&backend, 12_345);
+        assert!(threshold_over_sum_in_session(&mut session, &sum, 12_344).unwrap());
+        let decomposition = RABBIT_MASK_BITS as u64 + 1;
+        assert_eq!(session.sigma_opens_for_test(), decomposition + 1 + 1);
     }
 
     // ---- tamper helper (test-only) ---------------------------------------------
@@ -1879,7 +1878,6 @@ mod tests {
     /// MAC-check fires — which is exactly what the witness test asserts it does NOT.
     fn zero_test_with_zeroed_mask(
         session: &mut MacSession,
-        backend: &ShamirBackend,
         auth_value: &AuthenticatedShare,
         auth_value_bits: &[AuthenticatedShare],
     ) -> Result<bool, MpcError> {
@@ -1902,26 +1900,7 @@ mod tests {
         let auth_mask =
             crate::authenticated::AuthenticatedShare::new(zeroed, auth_mask.mac_shares().to_vec())?;
         let auth_m = session.auth_mul(&recompose_diff, &auth_mask)?;
-        session.mac_check(std::slice::from_ref(&auth_m))?;
-        let m = backend.reconstruct(auth_m.value_shares())?;
+        let m = session.mac_check_and_open(std::slice::from_ref(&auth_m))?[0];
         Ok(m == Fp::zero())
-    }
-
-    /// The authenticated verdict open refuses a non-boolean reconstruction
-    /// without rendering it.
-    #[test]
-    fn authenticated_verdict_refusal_renders_no_field_element() {
-        let backend = ShamirBackend::new_seeded(3, 0x7E57).unwrap();
-        let mut dealer = backend.dealer();
-        let mut session = dealer.new_mac_session();
-        let bogus = session.authenticated_share(Fp::new(494_949));
-        let err = open_auth_verdict(&backend, &bogus).unwrap_err();
-        let text = format!("{} || {:?}", err, err);
-        assert!(
-            !text.contains("494949"),
-            "the reconstructed non-boolean must not be rendered: {}",
-            text
-        );
-        assert!(text.contains("non-boolean"), "{}", text);
     }
 }
