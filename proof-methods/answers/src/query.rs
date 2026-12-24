@@ -3,7 +3,7 @@ use super::*;
 use oxrdf::{Term, Triple, Variable};
 use spargebra::{
     Query, SparqlParser,
-    algebra::{Expression as E, GraphPattern as G},
+    algebra::{Expression as E, GraphPattern as G, OrderExpression},
     term::{NamedNodePattern, TermPattern, TriplePattern},
 };
 
@@ -57,6 +57,9 @@ pub(crate) fn check(
         }
     } else {
         let pattern = admitted_pattern(method, &query)?;
+        if matches!(query, Query::Select { .. }) && !projected_order(pattern) {
+            return Err(Rejection::UnsupportedQuery);
+        }
         if !exact {
             collect(pattern, method, &mut patterns)?;
         }
@@ -143,6 +146,27 @@ pub(crate) fn check(
         }
     }
     Ok(patterns)
+}
+
+// An outermost DISTINCT or REDUCED can order only by its result variables.
+// Any other key could give the copies of one row different positions.
+fn projected_order(mut pattern: &G) -> bool {
+    while let G::Slice { inner, .. } = pattern {
+        pattern = inner;
+    }
+    let (G::Distinct { inner } | G::Reduced { inner }) = pattern else {
+        return true;
+    };
+    let G::Project { inner, variables } = inner.as_ref() else {
+        return true;
+    };
+    let G::OrderBy { expression, .. } = inner.as_ref() else {
+        return true;
+    };
+    expression.iter().all(|key| {
+        let (OrderExpression::Asc(key) | OrderExpression::Desc(key)) = key;
+        matches!(key, E::Variable(v) if variables.contains(v))
+    })
 }
 
 fn admitted_pattern<'a>(method: &Declaration, query: &'a Query) -> Outcome<&'a G> {
@@ -319,5 +343,31 @@ mod tests {
                 Err(Rejection::UnsupportedQuery)
             );
         }
+    }
+}
+
+#[test]
+fn distinct_orders_only_by_result_variables() {
+    let admitted = |query: &str| match SparqlParser::new().parse_query(query).unwrap() {
+        Query::Select { pattern, .. } => projected_order(&pattern),
+        _ => unreachable!(),
+    };
+    for query in [
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?x LIMIT 1",
+        "SELECT DISTINCT * { ?x <urn:p> ?y } ORDER BY DESC(?y) ?x",
+        "SELECT DISTINCT (STR(?y) AS ?z) { ?x <urn:p> ?y } ORDER BY ASC(?z)",
+        "SELECT ?x { ?x <urn:p> ?y } ORDER BY STR(?y) LIMIT 1",
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } LIMIT 1 OFFSET 1",
+        "SELECT ?x { { SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?y } }",
+    ] {
+        assert!(admitted(query), "{query}");
+    }
+    for query in [
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?y LIMIT 1",
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY ?x ?y",
+        "SELECT REDUCED ?x { ?x <urn:p> ?y } ORDER BY DESC(?y)",
+        "SELECT DISTINCT ?x { ?x <urn:p> ?y } ORDER BY STR(?x)",
+    ] {
+        assert!(!admitted(query), "{query}");
     }
 }

@@ -224,6 +224,7 @@ pub struct Checks {
     pub validity_time: Option<i64>,
     pub earliest_created: Option<i64>,
     /// None disables binding. An empty vector binds every issuer.
+    /// Any other entry must name an issuer in the request.
     pub holder_binding: Option<Vec<String>>,
     pub status: Option<StatusPolicy>,
 }
@@ -771,7 +772,12 @@ impl Request {
             }
         }
         if let Some(scope) = &self.checks.holder_binding {
-            if scope.len() > MAX_KEYS || scope.iter().any(|s| NamedNode::new(s.as_str()).is_err()) {
+            // A name outside the trust list would bind nothing.
+            if scope.len() > MAX_KEYS
+                || scope
+                    .iter()
+                    .any(|s| self.issuers.iter().all(|issuer| issuer.iri != *s))
+            {
                 return Err(Error::UnsupportedChecks);
             }
         }
