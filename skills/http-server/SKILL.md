@@ -557,7 +557,7 @@ curl -G http://127.0.0.1:3030/sparql \
 > | `compacted` | compacted against the context of `Link: <iri>; rel="http://www.w3.org/ns/json-ld#context"`, which the document then references; without the link, compacted with the common prefixes |
 > | `framed` | framed by `Link: <iri>; rel="http://www.w3.org/ns/json-ld#frame"`, which is required |
 >
-> A link with an `anchor` is ignored, and every graph answer carries `Vary: Accept, Link`.
+> A link with an `anchor` is ignored, and every successful graph answer carries `Vary: Accept, Link`.
 >
 > The server **never fetches** a context or frame. An IRI resolves only to a file the operator gave
 > with `--jsonld-document IRI PATH` (or `ServerConfig::jsonld_documents`), read once at startup; the

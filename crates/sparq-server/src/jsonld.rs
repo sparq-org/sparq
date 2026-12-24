@@ -273,13 +273,9 @@ impl JsonLdOutput {
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .stack_size(STACK_BYTES)
-                .spawn_scoped(scope, write);
-            let worker = worker.map_err(|e| {
-                JsonLdError::with_detail(
-                    JsonLdErrorCode::ContextOverflow,
-                    format!("no thread to write the document: {e}"),
-                )
-            })?;
+                .spawn_scoped(scope, write)
+                // Like `thread::spawn`: a host out of threads is a server error, not a client's.
+                .expect("the thread that writes a JSON-LD document starts");
             worker
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
