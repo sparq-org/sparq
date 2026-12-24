@@ -255,18 +255,20 @@ esac
             "unbound_columns_are_identical_on_ties",
             "sample_subquery_starts_with_its_own_scope",
             "bound_copies_share_public_sort_and_count_demand",
-            "unknown_examples_retry_both_rows",
+            "lookup_keys_order_the_issued_rows",
             "bound_fallbacks_keep_the_direct_matrix",
             "distinct_subject_cuts",
             "count_discards_ranks_but_keeps_distinct_membership",
             "object_copies_use_one_public_tie_or_one_signed_key",
             "error_and_zero_are_distinct_sort_keys",
-            "ordered_page_admission_examples",
-            "ordered_page_lookup_pairs_use_one_document",
+            "pages::ordered_page_admission_follows_the_key_operands",
+            "pages::ordered_page_lookup_pairs_use_one_document",
+            "pages::every_operator_can_supply_a_page_key",
+            "request_policy_does_not_change_ordered_admission",
             "ordered_filters_keep_boolean_requirements_in_scope",
-            "ordered_values_try_the_last_pair_with_a_required_lookup",
-            "ordered_examples_follow_only_live_binding_consumers",
-            "independent_type_lookups_share_the_order_search",
+            "ordered_values_keep_rows_with_a_required_lookup",
+            "ordered_pages_follow_only_live_bindings",
+            "independent_type_lookups_keep_ordered_pages",
             "ordered_pages_enforce_signed_times_and_issuer_selection",
         ]
         expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
@@ -274,10 +276,6 @@ esac
                         "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
         expected.extend([
             "test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok",
-            "test plan::eval::operands::order_checks_only_referenced_parameters ... ok",
-            "test plan::eval::operands::repeated_aliases_share_example_work ... ok",
-            "test plan::eval::operands::ordered_lookups_charge_distinct_trials ... ok",
-            "test plan::eval::operands::conflicting_filter_requirements_remove_priority ... ok",
             "test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok",
         ])
         with tempfile.TemporaryDirectory() as tmp:
