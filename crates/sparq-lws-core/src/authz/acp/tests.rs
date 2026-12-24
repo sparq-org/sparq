@@ -298,3 +298,25 @@ async fn a_document_changed_behind_the_server_is_read_again() {
     state.store.delete(&shared, None).await.unwrap();
     assert!(readers().await.is_empty());
 }
+
+/// `required_mode` turns every operation on a control document into one that needs Control, and
+/// only there: under WAC an `.acr` is a resource like any other.
+#[test]
+fn the_mode_a_name_requires_depends_on_the_system() {
+    let acp = state();
+    let mut wac = state();
+    wac.set_access_control(AccessControl::Wac);
+    for mode in [AccessMode::Read, AccessMode::Write, AccessMode::Append] {
+        for (name, under_acp, under_wac) in [
+            ("/r", mode, mode),
+            ("/c/", mode, mode),
+            ("/r.acr", AccessMode::Control, mode),
+            ("/c/.acr", AccessMode::Control, mode),
+            ("/r.acl", AccessMode::Control, AccessMode::Control),
+        ] {
+            let iri = format!("{BASE}{name}");
+            assert_eq!(acp.required_mode(&iri, mode), under_acp, "{name}");
+            assert_eq!(wac.required_mode(&iri, mode), under_wac, "{name}");
+        }
+    }
+}

@@ -716,5 +716,4 @@ async fn evaluate(
 }
 
 #[cfg(test)]
-#[path = "acp_tests.rs"]
 mod tests;

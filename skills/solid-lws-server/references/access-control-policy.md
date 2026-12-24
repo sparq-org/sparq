@@ -45,9 +45,9 @@ Write it with `PUT` or `PATCH`, holding Control on the resource:
   one for each test user; the bench and demo seeds need `wac`.
 
 `WAC-Allow`, the `401`/`403` rules, `/sparql`, notifications, collaboration and version history all
-follow the ACRs. Every successful response names the ACR (`Link: <…>; rel="acl"`); a response about
-an ACR also carries `rel="type"` `acp:AccessControlResource`, and `OPTIONS` on one lists the modes
-and matcher attributes it may use (`rel` `acp:grant` and `acp:attribute`).
+follow the ACRs. Every successful response about a resource names its ACR (`Link: <…>; rel="acl"`).
+A response about an ACR also carries `rel="type"` `acp:AccessControlResource`, and `OPTIONS` on one
+lists the modes and matcher attributes it may use (`rel` `acp:grant` and `acp:attribute`).
 
 ## What grants nothing
 
@@ -55,7 +55,8 @@ An ACR that this server cannot evaluate withholds the resource it governs and ev
 deny it may have held is never dropped. That is an ACR that is not RDF, names a policy or matcher
 in a document that is missing, on another origin or not an ACR, or uses a matcher attribute or a
 special agent this server does not know. A `PUT` or `PATCH` that would store such a document is
-refused with `422`, but deleting an ACR that others take policies from withholds those.
+refused with `422` (`400` when its syntax is wrong). Deleting an ACR that others take policies
+from withholds those.
 
 - `acp:vc` matches nobody: requests carry no credentials to this server.
 - `acp:CreatorAgent` and `acp:OwnerAgent` are not resolved: an allow that needs one does not apply,

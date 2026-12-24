@@ -372,6 +372,7 @@ async fn every_response_names_the_access_control_resource() {
         ("GET", "/c/r", &not_modified, "", 304),
         ("OPTIONS", "/c/r", &[], "", 204),
         ("PUT", "/c/r", &[TURTLE], "", 204),
+        ("POST", "/", &[TURTLE], "", 201),
         ("PATCH", "/c/r", &n3, insert, 204),
         ("DELETE", "/c/r", &[], "", 204),
         ("GET", "/c/", &[], "", 200),

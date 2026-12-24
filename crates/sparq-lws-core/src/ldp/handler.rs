@@ -1601,7 +1601,9 @@ pub async fn post_handler<S: Store>(
     };
     set_str(&mut out, header::ETAG, &etag);
     set_str(&mut out, header::LOCATION, &child_iri);
-    Ok((StatusCode::CREATED, out).into_response())
+    let mut response = (StatusCode::CREATED, out).into_response();
+    state.advertise_access_control(&mut response, &container.iri);
+    Ok(response)
 }
 
 /// `DELETE /{path}` — delete a resource OR a container.
