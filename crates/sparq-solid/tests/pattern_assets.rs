@@ -1,10 +1,13 @@
 //! Issue #2730: ODRL rules that target part of a graph (a pattern asset) hold in every
 //! query form, under whatever grants the rest of the graph; issue #3054: the cached
-//! replicas behind them are never stale.
+//! replicas behind them are never stale; issue #3053: an update changes exactly the triples
+//! its session may change, as if the hidden ones were not there.
 //!
 //! The oracle never masks anything. The tests work out from the generated policy which
 //! triples a session may see, load a store that holds only those, let everyone read it, and
-//! require every query entry point of the masked store to answer as that store does.
+//! require every query entry point of the masked store to answer as that store does. An
+//! update must have the effects it has on that store, each allowed by the test's own
+//! reading of the policy, or be refused.
 #![cfg(all(feature = "pattern-scope", feature = "odrl-bridge"))]
 
 #[path = "support/leakage.rs"]
@@ -140,7 +143,7 @@ struct Policy {
 }
 
 impl Policy {
-    fn random(rng: &mut Rng) -> Policy {
+    fn random(rng: &mut Rng, actions: &[&'static str]) -> Policy {
         let mut targets: Vec<Target> = GRAPHS.into_iter().map(Target::Graph).collect();
         for _ in 0..1 + rng.below(3) {
             let mut patterns: Vec<_> = (0..1 + rng.below(2)).map(|_| random_pattern(rng)).collect();
@@ -159,7 +162,7 @@ impl Policy {
                 let last = targets.len() as u64 - 1;
                 Rule {
                     permission,
-                    action: ["read", "use", "display", "modify"][rng.below(4) as usize],
+                    action: actions[rng.below(actions.len() as u64) as usize],
                     // Mostly assets, sometimes a graph or the collection.
                     target: match rng.below(6) {
                         0 => rng.below(3),
@@ -214,10 +217,9 @@ impl Policy {
         out
     }
 
-    /// The targets of the rules of one kind that apply to a read by `s`, collections
-    /// expanded. A prohibition applies when its time bound cannot be ruled out.
-    fn applying(&self, permission: bool, s: &Session) -> Vec<&Target> {
-        let actions: &[&str] = if permission { &["read", "use"] } else { &["read", "use", "display"] };
+    /// The targets of the rules of one kind for any of `actions` that apply to `s`,
+    /// collections expanded. A prohibition applies when its time bound cannot be ruled out.
+    fn applying(&self, permission: bool, actions: &[&str], s: &Session) -> Vec<&Target> {
         self.rules
             .iter()
             .filter(|r| r.permission == permission && actions.contains(&r.action))
@@ -235,7 +237,7 @@ fn hits(patterns: &[[Option<Term>; 3]], t: &[Term; 3]) -> bool {
     patterns.iter().any(|p| p.iter().zip(t).all(|(w, got)| w.as_ref().is_none_or(|w| w == got)))
 }
 
-/// What the static documents say about one agent and graph.
+/// What the static documents say about one mode, agent and graph.
 #[derive(Clone, Copy, PartialEq)]
 enum Static {
     Silent,
@@ -243,36 +245,92 @@ enum Static {
     Denied,
 }
 
-/// One graph's outcome for a session: does it get the whole graph, and which triples.
-fn expected(
-    policies: &[Policy],
-    fixed: Static,
-    s: &Session,
-    graph: &str,
-    data: &[Quad],
-) -> (bool, Vec<Quad>) {
-    let applying = |permission| policies.iter().flat_map(move |p| p.applying(permission, s));
-    let whole = |t: &&Target| matches!(t, Target::Graph(g) if *g == graph);
-    let patterns = |permission| {
-        applying(permission)
-            .filter_map(|t| match t {
-                Target::Asset(g, ps) if *g == graph => Some(ps.as_slice()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    if applying(false).any(|t| whole(&t)) {
-        return (false, Vec::new());
+/// What a session may do with a graph in one respect: every triple if `all`, else those
+/// `granted` matches, and in both cases none that `denied` matches.
+#[derive(Default)]
+struct Access<'a> {
+    all: bool,
+    granted: Vec<&'a [[Option<Term>; 3]]>,
+    denied: Vec<&'a [[Option<Term>; 3]]>,
+}
+
+impl<'a> Access<'a> {
+    fn allows(&self, t: &[Term; 3]) -> bool {
+        (self.all || self.granted.iter().any(|ps| hits(ps, t)))
+            && !self.denied.iter().any(|ps| hits(ps, t))
     }
-    let all = fixed == Static::Allowed
-        || (fixed == Static::Silent && applying(true).any(|t| whole(&t)));
-    let (granted, denied) = (patterns(true), patterns(false));
-    let sees = |t: &[Term; 3]| {
-        (all || (fixed == Static::Silent && granted.iter().any(|ps| hits(ps, t))))
-            && !denied.iter().any(|ps| hits(ps, t))
-    };
-    let visible = data.iter().filter(|(g, t)| *g == graph && sees(t)).cloned().collect();
-    (all && denied.is_empty(), visible)
+
+    fn whole(&self) -> bool {
+        self.all && self.denied.is_empty()
+    }
+
+    fn some(&self) -> bool {
+        self.all || !self.granted.is_empty()
+    }
+
+    /// Access that needs every action of `permits` permitted by one policy (or `fixed`), and
+    /// ends at a prohibition of any action in `prohibits`.
+    fn to(
+        policies: &'a [Policy],
+        fixed: Static,
+        s: &Session,
+        graph: &str,
+        permits: &[&[&str]],
+        prohibits: &[&str],
+    ) -> Access<'a> {
+        let whole = |t: &Target| matches!(t, Target::Graph(g) if *g == graph);
+        let patterns = |t: &'a Target| match t {
+            Target::Asset(g, ps) if *g == graph => Some(ps.as_slice()),
+            _ => None,
+        };
+        let prohibited = || policies.iter().flat_map(|p| p.applying(false, prohibits, s));
+        if prohibited().any(whole) {
+            return Access::default();
+        }
+        let mut access = Access { all: fixed == Static::Allowed, ..Access::default() };
+        for p in policies.iter().filter(|_| fixed != Static::Denied) {
+            let covered: Vec<Vec<&Target>> =
+                permits.iter().map(|names| p.applying(true, names, s)).collect();
+            // A policy that also prohibits the action on the same target permits nothing there.
+            let barred: Vec<&Target> = permits
+                .iter()
+                .flat_map(|names| p.applying(false, &[*names, &["use"]].concat(), s))
+                .collect();
+            let among = |ts: &[&Target], t: &Target| ts.iter().any(|other| std::ptr::eq(*other, t));
+            for t in &covered[0] {
+                if covered.iter().all(|ts| among(ts, t)) && !among(&barred, t) {
+                    access.all |= whole(t);
+                    access.granted.extend(patterns(t));
+                }
+            }
+        }
+        access.denied = prohibited().filter_map(patterns).collect();
+        access
+    }
+
+    fn read(policies: &'a [Policy], fixed: Static, s: &Session, graph: &str) -> Access<'a> {
+        Access::to(policies, fixed, s, graph, &[&["read", "use"]], &["read", "use", "display"])
+    }
+}
+
+const READING: [&str; 4] = ["read", "use", "display", "modify"];
+
+fn random_triple(rng: &mut Rng) -> [Term; 3] {
+    let p = rng.below(N_PREDS);
+    [subject(rng.below(N_SUBJECTS)), pred(p), object(rng, p)]
+}
+
+fn random_data(rng: &mut Rng) -> Vec<Quad> {
+    let mut data: Vec<Quad> = Vec::new();
+    for g in GRAPHS {
+        for _ in 0..5 + rng.below(10) {
+            let quad = (g, random_triple(rng));
+            if !data.contains(&quad) {
+                data.push(quad);
+            }
+        }
+    }
+    data
 }
 
 /// Every query form, entry point, session and clock under random policies over a WAC or an
@@ -282,16 +340,7 @@ fn random_pattern_policies_answer_as_a_store_without_the_hidden_triples() {
     let (mut masked, mut widened) = (0, 0);
     for case in 0..48u64 {
         let mut rng = Rng::new(0x2730_0000 ^ case.wrapping_mul(0xA24B_AED4_963E_E407));
-        let mut data: Vec<Quad> = Vec::new();
-        for g in GRAPHS {
-            for _ in 0..5 + rng.below(10) {
-                let p = rng.below(N_PREDS);
-                let quad = (g, [subject(rng.below(N_SUBJECTS)), pred(p), object(&mut rng, p)]);
-                if !data.contains(&quad) {
-                    data.push(quad);
-                }
-            }
-        }
+        let data = random_data(&mut rng);
         // Every graph has an access-control document; alice and bob hold what is drawn.
         let under_acp = rng.chance(1, 2);
         let mut fixed: FxHashMap<(&str, &str), Static> = FxHashMap::default();
@@ -320,7 +369,7 @@ fn random_pattern_policies_answer_as_a_store_without_the_hidden_triples() {
         } else {
             wac(&(nquads(&data) + &acls.into_nquads()))
         };
-        let policies: Vec<Policy> = (0..1 + rng.below(2)).map(|_| Policy::random(&mut rng)).collect();
+        let policies: Vec<Policy> = (0..1 + rng.below(2)).map(|_| Policy::random(&mut rng, &READING)).collect();
         for (id, p) in policies.iter().enumerate() {
             store.attach_odrl_policy_graph(&document(&p.turtle(id as u64))).unwrap();
         }
@@ -334,7 +383,10 @@ fn random_pattern_policies_answer_as_a_store_without_the_hidden_triples() {
             let mut visible = Vec::new();
             for g in GRAPHS {
                 let on = agent.map_or(Static::Silent, |a| fixed[&(g, a)]);
-                let (whole, triples) = expected(&policies, on, &s, g, &data);
+                let access = Access::read(&policies, on, &s, g);
+                let whole = access.whole();
+                let triples: Vec<Quad> =
+                    data.iter().filter(|(d, t)| *d == g && access.allows(t)).cloned().collect();
                 assert_eq!(store.decide(&s, g, Mode::Read).allow, whole, "decide {g} in {ctx}");
                 let listed = store.accessible(&s, Mode::Read).iter().any(|n| n.as_str() == g);
                 assert_eq!(listed, whole, "accessible {g} in {ctx}");
@@ -573,43 +625,63 @@ fn a_refused_document_attaches_nothing() {
     assert_eq!(rows(&store, &s), 3);
 }
 
-/// An update by a session that sees part of a graph can neither write that graph nor read
-/// it, whatever the form, and the refusal does not depend on what is hidden.
+/// What an update may touch of a graph with hidden triples, form by form. Everything is
+/// tried on the pod and on one without the hidden triples, and must do the same to both.
 #[test]
-fn updates_that_touch_a_partly_visible_graph_are_refused() {
+fn an_update_changes_what_its_session_sees_and_nothing_else() {
     let s = session(Some(ALICE), None);
-    let c = CONTACTS;
+    let (c, n) = (CONTACTS, NOTES);
     let refused = [
+        // A hidden triple cannot be added or removed by naming it, present or not.
         format!("INSERT DATA {{ GRAPH <{c}> {{ <{c}#cy> <{PHONE}> \"555-1\" }} }}"),
-        format!("INSERT DATA {{ GRAPH <{c}> {{ <{c}#cy> <{NAME}> \"cy\" }} }}"),
+        format!("INSERT DATA {{ GRAPH <{c}> {{ <{c}#cy> <{NAME}> \"cy\" . <{c}#cy> <{PHONE}> \"1\" }} }}"),
         format!("DELETE DATA {{ GRAPH <{c}> {{ <{c}#ada> <{PHONE}> \"555-1\" }} }}"),
-        format!("DELETE DATA {{ GRAPH <{c}> {{ <{c}#ada> <{NAME}> \"ada\" }} }}"),
-        format!("DELETE WHERE {{ GRAPH <{c}> {{ ?s <{PHONE}> ?o }} }}"),
-        format!("DELETE {{ GRAPH <{c}> {{ ?s ?p ?o }} }} WHERE {{ GRAPH <{c}> {{ ?s ?p ?o }} }}"),
-        format!("WITH <{c}> INSERT {{ ?s <{NAME}> \"x\" }} WHERE {{ ?s <{PHONE}> ?o }}"),
-        // Reads it while writing a graph alice may write.
-        format!("INSERT {{ GRAPH <{NOTES}> {{ ?s <{NAME}> ?o }} }} WHERE {{ GRAPH <{c}> {{ ?s <{PHONE}> ?o }} }}"),
-        format!("INSERT {{ GRAPH <{NOTES}> {{ ?s <{NAME}> ?o }} }} WHERE {{ GRAPH ?g {{ ?s <{PHONE}> ?o }} }}"),
-        format!("INSERT {{ GRAPH <{NOTES}> {{ ?s <{NAME}> \"x\" }} }} USING <{c}> WHERE {{ ?s <{PHONE}> ?o }}"),
-        format!("INSERT {{ GRAPH <{NOTES}> {{ ?s <{NAME}> \"x\" }} }} USING NAMED <{c}> WHERE {{ GRAPH ?g {{ ?s <{PHONE}> ?o }} }}"),
-        format!("INSERT {{ GRAPH <{NOTES}> {{ ?s <{NAME}> \"x\" }} }} WHERE {{ GRAPH <{NOTES}> {{ ?s ?p ?o }} FILTER NOT EXISTS {{ GRAPH <{c}> {{ ?x <{PHONE}> ?y }} }} }}"),
+        format!("DELETE DATA {{ GRAPH <{c}> {{ <{c}#ada> <{PHONE}> \"000\" }} }}"),
+        // Nor by a template, however its graph is given.
+        format!("WITH <{c}> INSERT {{ ?s <{PHONE}> \"x\" }} WHERE {{ ?s <{NAME}> ?o }}"),
+        format!("INSERT {{ GRAPH ?g {{ ?s <{PHONE}> \"x\" }} }} WHERE {{ GRAPH ?g {{ ?s <{NAME}> \"ada\" }} }}"),
+        format!("DELETE {{ GRAPH <{c}> {{ ?s ?p ?o }} }} WHERE {{ GRAPH <{c}> {{ ?s <{NAME}> \"ada\" }} VALUES (?p ?o) {{ (<{PHONE}> \"555-1\") }} }}"),
+        // Managing the graph as a whole.
         format!("CLEAR GRAPH <{c}>"),
         format!("DROP GRAPH <{c}>"),
         "CLEAR NAMED".to_owned(),
         "DROP ALL".to_owned(),
-        format!("COPY <{c}> TO <{NOTES}>"),
-        format!("MOVE <{c}> TO <{NOTES}>"),
-        format!("ADD <{c}> TO <{NOTES}>"),
-        format!("ADD <{NOTES}> TO <{c}>"),
+        format!("COPY <{c}> TO <{n}>"),
+        format!("MOVE <{c}> TO <{n}>"),
+        format!("COPY <{n}> TO <{c}>"),
+        // Several operations, one with a WHERE.
+        format!("DELETE WHERE {{ GRAPH <{c}> {{ ?s <{NAME}> ?o }} }} ; INSERT DATA {{ GRAPH <{n}> {{ <{n}#m> <{NAME}> \"m\" }} }}"),
+        format!("INSERT DATA {{ GRAPH <{n}> {{ <{n}#m> <{NAME}> \"m\" }} }} ; INSERT {{ GRAPH <{n}> {{ ?s <{NAME}> \"x\" }} }} WHERE {{ GRAPH ?g {{ ?s <{PHONE}> ?o }} }}"),
+    ];
+    let applied = [
+        format!("INSERT DATA {{ GRAPH <{c}> {{ <{c}#cy> <{NAME}> \"cy\" }} }}"),
+        format!("DELETE DATA {{ GRAPH <{c}> {{ <{c}#ada> <{NAME}> \"ada\" }} }}"),
+        // No hidden triple is matched, so none is deleted, copied or counted.
+        format!("DELETE WHERE {{ GRAPH <{c}> {{ ?s <{PHONE}> ?o }} }}"),
+        format!("DELETE WHERE {{ GRAPH <{c}> {{ ?s ?p ?o }} }}"),
+        format!("ADD <{c}> TO <{n}>"),
+        format!("INSERT {{ GRAPH <{n}> {{ ?s <{NAME}> ?o }} }} WHERE {{ GRAPH <{c}> {{ ?s <{PHONE}> ?o }} }}"),
+        format!("INSERT {{ GRAPH <{n}> {{ ?s <{NAME}> ?o }} }} WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }}"),
+        format!("INSERT {{ GRAPH <{n}> {{ ?s <{NAME}> \"x\" }} }} USING <{c}> WHERE {{ ?s <{PHONE}> ?o }}"),
+        format!("INSERT {{ GRAPH <{n}> {{ ?s <{NAME}> \"x\" }} }} USING NAMED <{c}> WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }}"),
+        format!("INSERT {{ GRAPH <{c}> {{ ?s <{NAME}> \"x\" }} }} WHERE {{ GRAPH <{c}> {{ ?s <{NAME}> ?o FILTER NOT EXISTS {{ ?s <{PHONE}> ?y }} }} }}"),
+        format!("INSERT {{ GRAPH <{n}> {{ <{n}#n> <{NAME}> ?k }} }} WHERE {{ SELECT (COUNT(*) AS ?k) WHERE {{ GRAPH <{c}> {{ ?s ?p ?o }} }} }}"),
     ];
     for under_acp in [false, true] {
-        let mut stores = [pod(under_acp, true), pod(under_acp, false)];
-        for store in &mut stores {
-            store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
-        }
+        let pods = || {
+            [true, false].map(|phones| {
+                let mut store = pod(under_acp, phones);
+                store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+                store
+            })
+        };
         let apply = |store: &mut PodStore, q: &str| {
             if under_acp { store.update_as_acp(&s, q) } else { store.update_as(&s, q) }
         };
+        let hidden = |store: &PodStore| -> Vec<String> {
+            dump(store).lines().filter(|l| l.contains(PHONE)).map(str::to_owned).collect()
+        };
+        let mut stores = pods();
         for q in &refused {
             let answers = stores.each_mut().map(|store| {
                 let before = dump(store);
@@ -619,13 +691,281 @@ fn updates_that_touch_a_partly_visible_graph_are_refused() {
             });
             assert_eq!(answers[0], answers[1], "the refusal depends on what is hidden: {q}");
         }
-        // Another graph is written as before.
-        let note = format!("INSERT DATA {{ GRAPH <{NOTES}> {{ <{NOTES}#m> <{NAME}> \"new\" }} }}");
-        apply(&mut stores[0], &note).unwrap();
-        // And without the policy the first of them succeeds.
+        let mut changed = 0;
+        for q in &applied {
+            let mut stores = pods();
+            let [before, _] = stores.each_ref().map(dump);
+            for store in &mut stores {
+                apply(store, q).unwrap_or_else(|e| panic!("{e}: {q}"));
+            }
+            assert_eq!(hidden(&stores[0]).len(), 2, "hidden triples changed by {q}");
+            let rest = |store: &PodStore| -> String {
+                dump(store).lines().filter(|l| !l.contains(PHONE)).map(|l| format!("{l}\n")).collect()
+            };
+            assert_eq!(rest(&stores[0]), dump(&stores[1]), "{q}");
+            changed += usize::from(dump(&stores[0]) != before);
+        }
+        assert_eq!(changed, applied.len() - 3, "three of them match only hidden triples");
+        // Without the policy the first refused one succeeds.
         stores[0].detach_odrl_policies();
         apply(&mut stores[0], &refused[0]).unwrap();
     }
+}
+
+/// A permission to change part of a graph changes that part, and lets nothing else be read
+/// or changed.
+#[test]
+fn a_pattern_permission_to_change_covers_only_its_triples() {
+    let s = session(Some(BOB), None);
+    let on = |actions: &[&str]| {
+        let rules: Vec<String> = actions
+            .iter()
+            .map(|a| format!("odrl:permission [ odrl:action odrl:{a} ; odrl:target <{PHONES}> ]"))
+            .collect();
+        document(&format!("{}<urn:p> a odrl:Set ; {} .", phones(), rules.join(" ; ")))
+    };
+    let data = |verb: &str, p: &str, o: &str| {
+        format!("{verb} DATA {{ GRAPH <{CONTACTS}> {{ <{CONTACTS}#ada> <{p}> \"{o}\" }} }}")
+    };
+    let add = data("INSERT", PHONE, "555-9");
+    let remove = data("DELETE", PHONE, "555-1");
+    for (actions, adds, removes) in [
+        (&["append"][..], true, false),
+        (&["modify"], false, false),
+        (&["modify", "delete"], true, true),
+        (&["use"], false, false),
+        (&["read"], false, false),
+    ] {
+        let mut store = pod(false, true);
+        store.attach_odrl_policy_graph(&on(actions)).unwrap();
+        assert_eq!(store.update_as(&s, &add).is_ok(), adds, "{actions:?}");
+        assert_eq!(store.update_as(&s, &remove).is_ok(), removes, "{actions:?}");
+        for q in [data("INSERT", NAME, "x"), data("DELETE", NAME, "ada")] {
+            assert!(store.update_as(&s, &q).is_err(), "{actions:?}: {q}");
+        }
+        // Reading is granted by reading alone, also inside an update.
+        let q = format!("DELETE WHERE {{ GRAPH <{CONTACTS}> {{ ?s <{PHONE}> ?o }} }}");
+        assert!(store.update_as(&s, &q).is_err(), "{actions:?}");
+        for mode in MODES {
+            assert!(!store.decide(&s, CONTACTS, mode).allow, "{actions:?} {mode:?}");
+        }
+    }
+    // With reading too, the pattern can be cleared through a WHERE that matches it.
+    let mut store = pod(false, true);
+    store.attach_odrl_policy_graph(&on(&["read", "modify", "delete"])).unwrap();
+    store.update_as(&s, &format!("DELETE WHERE {{ GRAPH <{CONTACTS}> {{ ?s ?p ?o }} }}")).unwrap();
+    assert!(!dump(&store).contains(PHONE) && dump(&store).contains("\"ada\""));
+}
+
+/// An update under a pattern rule may still change the access-control documents its session
+/// controls, by the ordinary path.
+#[test]
+fn rules_are_changed_as_before_under_a_pattern_rule() {
+    let s = session(Some(ALICE), None);
+    let mut store = pod(false, true);
+    store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+    let acl = "https://pod.ex/.acl";
+    let public = format!(
+        "INSERT DATA {{ GRAPH <{acl}> {{ <{acl}#p> a <http://www.w3.org/ns/auth/acl#Authorization> ; \
+         <http://www.w3.org/ns/auth/acl#accessTo> <{NOTES}> ; \
+         <http://www.w3.org/ns/auth/acl#default> <https://pod.ex/> ; \
+         <http://www.w3.org/ns/auth/acl#agent> <{BOB}> ; \
+         <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> }} }}"
+    );
+    let bob = session(Some(BOB), None);
+    assert_eq!(rows(&store, &bob), 0);
+    store.update_as(&s, &public).unwrap();
+    assert_eq!(rows(&store, &bob), 3);
+}
+
+/// One random update: its text, and the graphs it names in its WHERE, its deletes and its
+/// inserts.
+struct Change {
+    text: String,
+    reads: Vec<&'static str>,
+    deletes: Vec<&'static str>,
+    inserts: Vec<&'static str>,
+}
+
+impl Change {
+    fn random(rng: &mut Rng) -> Change {
+        let [g, h, k] = [(); 3].map(|()| GRAPHS[rng.below(3) as usize]);
+        let [p, q] = [(); 2].map(|()| pred(rng.below(N_PREDS)));
+        let data = |rng: &mut Rng, g: &str| {
+            let ts: Vec<_> = (0..1 + rng.below(2)).map(|_| random_triple(rng)).collect();
+            let ts: String = ts.iter().map(|[s, p, o]| format!("{s} {p} {o} . ")).collect();
+            format!("DATA {{ GRAPH <{g}> {{ {ts} }} }}")
+        };
+        let (text, reads, deletes, inserts) = match rng.below(10) {
+            0 | 1 => (format!("INSERT {}", data(rng, g)), vec![], vec![], vec![g]),
+            2 | 3 => (format!("DELETE {}", data(rng, g)), vec![], vec![g], vec![]),
+            4 => (format!("DELETE WHERE {{ GRAPH <{g}> {{ ?s {p} ?o }} }}"), vec![g], vec![g], vec![]),
+            5 => (
+                format!(
+                    "DELETE {{ GRAPH <{g}> {{ ?s {p} ?o }} }} INSERT {{ GRAPH <{h}> {{ ?s {q} ?o }} }} \
+                     WHERE {{ GRAPH <{g}> {{ ?s {p} ?o }} }}"
+                ),
+                vec![g],
+                vec![g],
+                vec![h],
+            ),
+            6 => (
+                format!(
+                    "INSERT {{ GRAPH <{h}> {{ ?s {q} ?s }} }} WHERE {{ GRAPH <{g}> {{ ?s {p} ?o }} \
+                     FILTER NOT EXISTS {{ GRAPH <{k}> {{ ?s {q} ?x }} }} }}"
+                ),
+                vec![g, k],
+                vec![],
+                vec![h],
+            ),
+            7 => (
+                format!("DELETE {{ GRAPH ?g {{ ?s {p} ?o }} }} WHERE {{ GRAPH ?g {{ ?s {p} ?o ; {q} ?x }} }}"),
+                vec![],
+                vec![],
+                vec![],
+            ),
+            8 => (
+                format!("INSERT {{ GRAPH <{h}> {{ ?s {q} ?g }} }} WHERE {{ GRAPH ?g {{ ?s {p} ?o }} }}"),
+                vec![],
+                vec![],
+                vec![h],
+            ),
+            _ => (
+                format!("INSERT {{ GRAPH <{h}> {{ ?s {p} ?o }} }} USING <{g}> USING <{k}> WHERE {{ ?s {p} ?o }}"),
+                vec![g, k],
+                vec![],
+                vec![h],
+            ),
+        };
+        Change { text, reads, deletes, inserts }
+    }
+}
+
+/// Random updates under random policies and static modes do to the store what they do to one
+/// without the triples hidden from the session, and only if the session may change every
+/// triple they change; else they are refused and change nothing.
+#[test]
+fn random_updates_do_what_they_do_without_the_hidden_triples() {
+    use sparq_engine::UpdateEffect;
+    const ACTIONS: [&str; 7] = ["read", "use", "display", "append", "modify", "delete", "read"];
+    // Applied with some hidden triple in the store, refused on a triple, refused outright.
+    let mut seen = [0; 3];
+    for case in 0..150u64 {
+        let mut rng = Rng::new(0x3053_0000 ^ case.wrapping_mul(0xA24B_AED4_963E_E407));
+        let mut data = random_data(&mut rng);
+        let under_acp = rng.chance(1, 2);
+        let mut fixed: FxHashMap<(&str, Mode), Static> = FxHashMap::default();
+        let (mut acls, mut acrs) = (AclBuilder::new(), AcrBuilder::new());
+        for g in GRAPHS {
+            acls.access_to(g, |a| a.agent(OWNER).mode(Mode::Read));
+            acrs.access_control(g, |p| p.allow(Mode::Read).any_of_agent(OWNER));
+            for mode in [Mode::Read, Mode::Append, Mode::Write] {
+                let draw = match rng.below(if under_acp { 9 } else { 8 }) {
+                    0..=4 => Static::Allowed,
+                    5..=7 => Static::Silent,
+                    _ => Static::Denied,
+                };
+                fixed.insert((g, mode), draw);
+                if draw != Static::Silent {
+                    acls.access_to(g, |a| a.agent(ALICE).mode(mode));
+                    acrs.access_control(g, |p| p.allow(mode).any_of_agent(ALICE));
+                }
+                if draw == Static::Denied {
+                    acrs.access_control(g, |p| p.deny(mode).any_of_agent(ALICE));
+                }
+            }
+        }
+        let mut store = if under_acp {
+            acp(&(nquads(&data) + &acrs.into_nquads()))
+        } else {
+            wac(&(nquads(&data) + &acls.into_nquads()))
+        };
+        let policies: Vec<Policy> =
+            (0..1 + rng.below(2)).map(|_| Policy::random(&mut rng, &ACTIONS)).collect();
+        for (id, p) in policies.iter().enumerate() {
+            store.attach_odrl_policy_graph(&document(&p.turtle(id as u64))).unwrap();
+        }
+        let s = session(Some(ALICE), Some(NOW));
+        // Reading, inserting and deleting, for each graph. Every change also ends at a
+        // prohibition of reading that part.
+        let access: FxHashMap<&str, [Access; 3]> = GRAPHS
+            .into_iter()
+            .map(|g| {
+                let changes = ["append", "modify", "delete", "use"];
+                let on = |mode, permits: &[&[&str]]| {
+                    Access::to(&policies, fixed[&(g, mode)], &s, g, permits, &changes)
+                };
+                let mut delete = on(Mode::Write, &[&["modify"], &["delete"]]);
+                let mut insert = on(Mode::Append, &[&["append"]]);
+                insert.all |= delete.all;
+                insert.granted.extend(delete.granted.iter().copied());
+                let hidden = ["read", "display"];
+                for change in [&mut insert, &mut delete] {
+                    let unread = policies.iter().flat_map(|p| p.applying(false, &hidden, &s));
+                    change.denied.extend(unread.filter_map(|t| match t {
+                        Target::Asset(of, ps) if *of == g => Some(ps.as_slice()),
+                        _ => None,
+                    }));
+                }
+                (g, [Access::read(&policies, fixed[&(g, Mode::Read)], &s, g), insert, delete])
+            })
+            .collect();
+        for step in 0..4 {
+            let change = Change::random(&mut rng);
+            let q = &change.text;
+            let ctx = format!(
+                "case {case}.{step} acp={under_acp}: {q}\n{}{}",
+                policies.iter().zip(0..).map(|(p, id)| p.turtle(id)).collect::<String>(),
+                nquads(&data)
+            );
+            let visible: Vec<Quad> =
+                data.iter().filter(|(g, t)| access[g][0].allows(t)).cloned().collect();
+            let named = |graphs: &[&str], what: usize| graphs.iter().all(|g| access[g][what].some());
+            let mut allowed = named(&change.reads, 0) && named(&change.inserts, 1) && named(&change.deletes, 2);
+            let outright = !allowed;
+            let mut after = data.clone();
+            if allowed {
+                let mut reduced = Graph::load_dataset(&nquads(&visible), "nquads").unwrap();
+                let unlimited = QueryBudget::unlimited();
+                let effects = sparq_engine::update_in_place_capturing(&mut reduced, q, &unlimited).unwrap();
+                for e in effects {
+                    let UpdateEffect::Delta { slot: Some(name), inserts, deletes } = e else {
+                        panic!("{e:?} in {ctx}")
+                    };
+                    let g = GRAPHS.into_iter().find(|g| node(g) == name).unwrap();
+                    let [_, insert, delete] = &access[g];
+                    allowed &= inserts.iter().all(|t| insert.allows(t));
+                    allowed &= deletes.iter().all(|t| delete.allows(t));
+                    after.retain(|(d, t)| *d != g || !deletes.contains(t));
+                    for t in inserts {
+                        if !after.contains(&(g, t.clone())) {
+                            after.push((g, t));
+                        }
+                    }
+                }
+            }
+            let got = if under_acp { store.update_as_acp(&s, q) } else { store.update_as(&s, q) };
+            assert_eq!(got.is_ok(), allowed, "{got:?} in {ctx}");
+            if allowed {
+                seen[0] += usize::from(after != data && visible.len() < data.len());
+                data = after;
+            } else {
+                seen[if outright { 2 } else { 1 }] += 1;
+            }
+            let mut lines: Vec<String> = nquads(&data).lines().map(str::to_owned).collect();
+            lines.sort();
+            let stored: Vec<String> = dump(&store)
+                .lines()
+                .filter(|l| GRAPHS.iter().any(|g| l.ends_with(&format!("<{g}> ."))))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(stored, lines, "{ctx}");
+            if data.len() < 3 || GRAPHS.iter().any(|g| !data.iter().any(|(d, _)| d == g)) {
+                break; // an emptied graph
+            }
+        }
+    }
+    assert!(seen.iter().all(|n| *n > 25), "generator drift: {seen:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -676,7 +1016,8 @@ fn queries_after_any_write_answer_as_a_freshly_loaded_store() {
         for step in 0..40 {
             let g = GRAPHS[rng.below(3) as usize];
             let p = rng.below(N_PREDS);
-            let t = format!("{} {} {}", subject(rng.below(N_SUBJECTS)), pred(p), object(&mut rng, p));
+            let [subj, prop, obj] = random_triple(&mut rng);
+            let t = format!("{subj} {prop} {obj}");
             let op = rng.below(10);
             // The owner's updates may be refused while a graph they name does not exist.
             match op {

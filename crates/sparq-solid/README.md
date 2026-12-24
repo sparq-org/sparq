@@ -53,8 +53,8 @@ let _public_only = store.query_as(&Session::default(), Mode::Read, q)?.rows.len(
   `auth:deny*`) into the auth view — no new enforcement engine (zero ODRL code by default; see below).
 - **Trust-graph admission PoC (opt-in `trust-graph`, research — NOT a security guarantee)** — a [`sparq-trust`](../sparq-trust)
   admission stratum injects an issuer-signed, trusted-source-scoped credential fact ahead of the materialiser; OFF = byte-identical WAC/ACP. No privacy/ZK (`sq-qhy4` unaudited).
-- **Pattern-scoped masking (opt-in `pattern-scope`, spike `sq-lrtc3.3`)** — an ODRL target as allow/deny **triple patterns** over a
-  graph, enforced by **materializing the masked sub-graph replica** (masked triples physically absent ⇒ oracle-equivalent under `OPTIONAL`/`EXISTS`/`MINUS`/aggregates/`COUNT` by construction). Design: `research/odrl-pattern-scoped-targets-2026-07.md`; envelope: `bench/pattern-scope/`.
+- **Pattern-scoped masking (opt-in `pattern-scope`)** — show a session part of a graph, given as allow/deny **triple patterns**. Queries run over
+  a cached **replica without the hidden triples**, so no query form (`OPTIONAL`/`EXISTS`/`MINUS`/aggregates/paths) can observe them. With `odrl-bridge`, ODRL rules can target part of a graph (`sparq:PatternAsset`, `attach_odrl_policy_graph`), and a prohibition on one holds under any whole-graph allow. Such a session's updates neither match nor change what is hidden, and each triple they do change is authorized. Design: `research/odrl-pattern-scoped-targets-2026-07.md`; envelope: `bench/pattern-scope/`.
 - **Concurrent reads (`&self`, no feature flag)** — every read entry point (`accessible`, `view_for`,
   `query_as`/`query_json_as`/`ask_as`, `wac_allow`) takes `&self`, so N threads sharing one `Arc<PodStore>` query at once via a **sharded + bounded** session cache (interior `RwLock` stripes, LRU eviction); writes stay `&mut self`.
 

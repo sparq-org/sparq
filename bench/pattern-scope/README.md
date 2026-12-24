@@ -3,7 +3,9 @@
 Measured cost of the masked-subgraph materialization design for pattern-scoped ODRL
 targets — design record `research/odrl-pattern-scoped-targets-2026-07.md` (§4 defines
 the three dimensions: scope-application/build cost, per-query overhead vs the
-graph-granular view path, amortization break-even).
+graph-granular view path, amortization break-even). The build cost is measured with
+nothing cached, after a write to one graph, and with everything cached (issue #3054);
+the committed results predate the last two.
 
 Reproduce:
 

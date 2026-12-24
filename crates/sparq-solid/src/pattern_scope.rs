@@ -48,6 +48,8 @@
 
 use crate::authindex::{Mode, Session};
 use crate::scope_cache::{GenerationCache, SHARD_CAP};
+#[cfg(feature = "odrl-bridge")]
+use crate::update;
 use crate::PodStore;
 use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashMap;
@@ -153,8 +155,10 @@ impl GraphScope {
                 return vec![ScopePattern::any()];
             }
             let mut out = patterns.to_vec();
-            out.sort_by_cached_key(|p| format!("{p:?}"));
-            out.dedup();
+            if out.len() > 1 {
+                out.sort_by_cached_key(|p| format!("{p:?}"));
+                out.dedup();
+            }
             out
         }
         GraphScope { allow: canonical(&self.allow), deny: canonical(&self.deny) }
@@ -253,6 +257,20 @@ impl ScopedDataset {
     }
 }
 
+/// What an update may do to a graph that a pattern rule applies to.
+#[cfg(feature = "odrl-bridge")]
+struct WriteScope {
+    insert: GraphScope,
+    delete: GraphScope,
+}
+
+#[cfg(feature = "odrl-bridge")]
+impl WriteScope {
+    fn on(&self, mode: Mode) -> &GraphScope {
+        if mode == Mode::Append { &self.insert } else { &self.delete }
+    }
+}
+
 /// What an assembled dataset holds: the graphs it takes whole and the ones it masks.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Members {
@@ -339,12 +357,12 @@ impl PodStore {
         let members = Members { whole, masked };
         let weigh = |d: &ScopedDataset| d.graph.named().iter().map(|(_, g)| g.len().max(64)).sum();
         self.scope_caches.datasets.get_or_build(
-            members.clone(),
+            &members,
             self.graph.dataset_generation(),
             weigh,
             || {
-                let whole = members.whole.into_iter().map(|g| (Term::NamedNode(g), None));
-                let masked = members.masked.into_iter().map(|(n, s)| (n, Some(s)));
+                let whole = members.whole.iter().map(|g| (Term::NamedNode(g.clone()), None));
+                let masked = members.masked.iter().cloned().map(|(n, s)| (n, Some(s)));
                 let mut named: Vec<(usize, Term, Graph)> = whole
                     .chain(masked)
                     .filter_map(|(name, scope)| {
@@ -370,15 +388,16 @@ impl PodStore {
     /// The stored graph at `at` (called `name`) under `scope`, whole for `None`.
     fn replica(&self, at: usize, name: Term, scope: Option<GraphScope>) -> Arc<Graph> {
         let generation = self.graph.generation(&name);
+        let key = (name, scope);
         self.scope_caches.replicas.get_or_build(
-            (name, scope.clone()),
+            &key,
             generation,
             |g| g.len(),
             || {
                 let base = &self.graph.named()[at].1;
                 // Forking a graph with a flat dictionary copies the dictionary; forking a
                 // fork shares it.
-                Arc::new(match &scope {
+                Arc::new(match &key.1 {
                     Some(scope) => masked_graph(base, scope).fork(),
                     None => base.fork(),
                 })
@@ -406,34 +425,144 @@ impl PodStore {
         if matches!(mode, Mode::Write | Mode::Append) {
             return out;
         }
-        for g in self.odrl.pattern_sources() {
-            let name = Term::NamedNode(NamedNode::new_unchecked(g));
-            if self.graph.named_graph(&name).is_none() || self.odrl.prohibits(s, mode, g) {
-                continue;
-            }
+        for name in self.partial_sources() {
+            let g = name.as_str();
             let deny = self.odrl.denied_patterns(s, Mode::Read, g);
-            let eligible = || {
-                self.odrl_eligible(mode, g)
-                    && !self.auth.denies(s, mode, g)
-                    && self.resolved(s, mode, g)
-            };
-            let allow = if self.static_sets(s, mode).set.contains(&name)
-                || (self.odrl_grants_present(s, mode, g) && self.resolved(s, mode, g))
-            {
-                if deny.is_empty() {
-                    continue; // whole
-                }
-                vec![ScopePattern::any()]
-            } else if mode == Mode::Read && eligible() {
-                self.odrl.granted_patterns(s, g)
-            } else {
-                Vec::new()
-            };
-            if !allow.is_empty() {
-                out.push((name, GraphScope { allow, deny }));
+            let allow = self.allowed_patterns(s, mode, &name);
+            if !allow.is_empty() && (allow != [ScopePattern::any()] || !deny.is_empty()) {
+                out.push((name.into(), GraphScope { allow, deny }));
             }
         }
         out
+    }
+
+    /// The stored graphs some attached pattern asset is part of.
+    #[cfg(feature = "odrl-bridge")]
+    fn partial_sources(&self) -> impl Iterator<Item = NamedNode> + '_ {
+        let names = self.odrl.pattern_sources().map(NamedNode::new_unchecked);
+        names.filter(|g| self.graph.named_graph(&Term::NamedNode(g.clone())).is_some())
+    }
+
+    /// What grants give `s` of `graph` in `mode`, before any pattern prohibition: everything
+    /// for a whole-graph grant, or the patterns that permissions on assets of it cover.
+    #[cfg(feature = "odrl-bridge")]
+    fn allowed_patterns(&self, s: &Session, mode: Mode, graph: &NamedNode) -> Vec<ScopePattern> {
+        let g = graph.as_str();
+        if self.odrl.prohibits(s, mode, g) {
+            return Vec::new();
+        }
+        if self.static_sets(s, mode).set.contains(&Term::NamedNode(graph.clone()))
+            || (self.odrl_grants_present(s, mode, g) && self.resolved(s, mode, g))
+        {
+            return vec![ScopePattern::any()];
+        }
+        let eligible = mode != Mode::Control
+            && self.odrl_eligible(mode, g)
+            && !self.auth.denies(s, mode, g)
+            && self.resolved(s, mode, g);
+        if eligible { self.odrl.granted_patterns(s, mode, g) } else { Vec::new() }
+    }
+
+    /// What an update by `s` may change in each graph where an attached pattern rule about
+    /// changes, or a prohibition of reading, applies to `s`.
+    ///
+    /// A triple may be inserted where `Write` or `Append` is granted and deleted where `Write`
+    /// is, on the graph or on a pattern matching it, unless a pattern prohibition of changing
+    /// *or reading* matches it. A triple hidden from the session is thus as untouchable as one
+    /// it may not change, and is refused by its own terms: nothing depends on whether the
+    /// store holds it.
+    #[cfg(feature = "odrl-bridge")]
+    fn write_scopes(&self, s: &Session) -> FxHashMap<Term, WriteScope> {
+        let mut out = FxHashMap::default();
+        for name in self.partial_sources() {
+            let deny = self.odrl.denied_patterns(s, Mode::Write, name.as_str());
+            let delete = self.allowed_patterns(s, Mode::Write, &name);
+            let mut insert = self.allowed_patterns(s, Mode::Append, &name);
+            insert.extend(delete.iter().cloned());
+            let whole = |allow: &[ScopePattern]| allow.iter().all(|p| *p == ScopePattern::any());
+            if !deny.is_empty() || !whole(&insert) || !whole(&delete) {
+                let scope = |allow| GraphScope { allow, deny: deny.clone() };
+                out.insert(name.into(), WriteScope { insert: scope(insert), delete: scope(delete) });
+            }
+        }
+        out
+    }
+
+    /// Apply `upd` when a pattern rule bears on what `s` may read or change, authorizing each
+    /// triple it changes. `Ok(false)`, with nothing applied, when no such rule applies, or for
+    /// a request this does not cover (one that manages graphs, that has a `WHERE` and another
+    /// operation, or that changes an access-control or group document); the caller's own path
+    /// then decides, and refuses whatever involves a partly visible or changeable graph.
+    ///
+    /// The `WHERE` runs over the dataset the session's queries run over, so what it matches,
+    /// and with it what the update does, is what the session can see. The changes go to the
+    /// store itself, where the hidden triples stay as they are.
+    #[cfg(feature = "odrl-bridge")]
+    pub(crate) fn pattern_update(
+        &mut self,
+        s: &Session,
+        sparql: &str,
+        upd: &spargebra::Update,
+        acp: bool,
+        budget: &sparq_engine::QueryBudget,
+    ) -> Result<bool, String> {
+        let conditional = update::evaluates_patterns(upd);
+        if !update::changes_data_only(upd) || (conditional && upd.operations.len() > 1) {
+            return Ok(false);
+        }
+        let writes = self.write_scopes(s);
+        let reads = self.pattern_scopes(s, Mode::Read);
+        if writes.is_empty() && reads.is_empty() {
+            return Ok(false);
+        }
+        let auth = Arc::clone(&self.auth);
+        let gate = |mode: Mode, g: &str, granted: bool| {
+            match writes.get(&Term::NamedNode(NamedNode::new_unchecked(g))) {
+                Some(scope) => !scope.on(mode).allow.is_empty(),
+                None => self.odrl_gate(s, mode, g, granted),
+            }
+        };
+        let effects = if conditional {
+            // A graph the masks leave nothing of is readable and empty.
+            let mut readable = self.accessible_set(s, Mode::Read);
+            Arc::make_mut(&mut readable).extend(reads.iter().map(|(name, _)| name.clone()));
+            update::scope_reads(upd, &readable, false)?;
+            update::check(&self.graph, &auth, s, upd, self.group_docs(), &gate)?;
+            let store: &Graph = &self.graph;
+            if reads.is_empty() {
+                sparq_engine::where_update_effects(store, upd, Some(&readable), budget)?
+            } else {
+                let seen = self.refine(s, Mode::Read, reads, &FxHashMap::default());
+                let named = Some(&seen.named);
+                sparq_engine::where_update_effects_over(&seen.graph, store, upd, named, budget)?
+            }
+        } else {
+            update::check(&self.graph, &auth, s, upd, self.group_docs(), &gate)?;
+            sparq_engine::data_update_effects(sparql, budget)?
+        };
+        let Some(effects) = effects else { return Ok(false) };
+        for effect in &effects {
+            let sparq_engine::UpdateEffect::Delta { slot: Some(name), inserts, deletes } = effect
+            else {
+                continue; // the default graph, refused below
+            };
+            let Some(scope) = writes.get(name) else { continue };
+            if !inserts.iter().all(|t| scope.insert.visible(t))
+                || !deletes.iter().all(|t| scope.delete.visible(t))
+            {
+                return Err(format!(
+                    "update denied: the session may change only part of {name}, and the update \
+                     changes a triple outside it"
+                ));
+            }
+        }
+        if update::check_effects(&self.graph, &auth, s, &effects, self.group_docs(), &gate)? {
+            return Ok(false);
+        }
+        let staged = self.staged_provenance(&effects)?;
+        let rebuild = self.provenance_rebuilds(&staged);
+        self.commit_update(&effects, staged, acp, rebuild)?;
+        Ok(true)
     }
 }
 

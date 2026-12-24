@@ -6,8 +6,10 @@
 //! Dimensions, per fixture size (`wac_fixture_sized(extra)`):
 //!
 //! 1. `scoped_build_ms` — the cost this design pays INSTEAD of per-scan filtering:
-//!    one `PodStore::scoped_dataset` materialization (decode → filter → rebuild of
-//!    every accessible graph) for a scope masking the `title` predicate everywhere.
+//!    one `PodStore::scoped_dataset` materialization with nothing cached (every
+//!    accessible graph copied) for a scope masking the `title` predicate everywhere.
+//!    `after_write_ms` is the same after a write to one graph, and `repeat_ms` with
+//!    everything cached (issue #3054).
 //! 2. `replica_query_ms` vs `view_query_ms` — the SAME query over the prebuilt
 //!    masked replica vs the ordinary graph-granular `query_as` view path on the full
 //!    store: the per-query overhead once assembly is done (expected ≈ 0 — after
@@ -22,6 +24,9 @@ use sparq_solid::{GraphScope, Mode, PodStore, ScopePattern, Session};
 use std::time::Instant;
 
 const TITLE: &str = "https://ex.dev/ns#title";
+/// A document alice may write.
+const DOC: &str = "https://pod.ex/priv0/c0/g0/d0.ttl";
+const NOTE: &str = "https://ex.dev/ns#note";
 const Q: &str = "SELECT ?s WHERE { GRAPH ?g { ?s <https://ex.dev/ns#title> ?title } }";
 const Q_ALL: &str = "SELECT (COUNT(*) AS ?c) WHERE { GRAPH ?g { ?s ?p ?o } }";
 
@@ -34,6 +39,21 @@ fn best_of<T>(n: usize, mut f: impl FnMut() -> T) -> (f64, T) {
         best = best.min(t.elapsed().as_secs_f64() * 1e3);
     }
     (best, out.unwrap())
+}
+
+/// [`best_of`] for `f` alone, each run after an untimed `prepare`.
+fn timed<T>(
+    n: usize,
+    store: &mut PodStore,
+    prepare: impl Fn(&mut PodStore),
+    f: impl Fn(&PodStore) -> T,
+) -> (f64, T) {
+    let mut runs = (0..n).map(|_| {
+        prepare(store);
+        best_of(1, || f(store))
+    });
+    let first = runs.next().expect("n is at least one");
+    runs.fold(first, |best, run| if run.0 < best.0 { run } else { best })
 }
 
 fn main() {
@@ -60,8 +80,23 @@ fn main() {
             .map(|(name, _)| (name.clone(), deny.clone()))
             .collect();
 
-        let (scoped_build_ms, scoped) =
-            best_of(3, || store.scoped_dataset(&alice, Mode::Read, &scopes));
+        // An undeclared mutable borrow counts as a write to every graph: nothing stays cached.
+        let touch_all = |s: &mut PodStore| {
+            s.graph_unchecked_mut();
+        };
+        let (scoped_build_ms, _) = timed(3, &mut store, touch_all, |s| {
+            s.scoped_dataset(&alice, Mode::Read, &scopes)
+        });
+        let write = format!("INSERT DATA {{ GRAPH <{DOC}> {{ <{DOC}#it> <{NOTE}> \"new\" }} }}");
+        let undo = write.replace("INSERT", "DELETE");
+        let touch = |s: &mut PodStore| {
+            s.update_as(&alice, &write).unwrap();
+            s.update_as(&alice, &undo).unwrap();
+        };
+        let (after_write_ms, _) =
+            timed(3, &mut store, touch, |s| s.scoped_dataset(&alice, Mode::Read, &scopes));
+        let (repeat_ms, scoped) =
+            best_of(5, || store.scoped_dataset(&alice, Mode::Read, &scopes));
 
         let (view_query_ms, view_rows) =
             best_of(5, || store.query_as(&alice, Mode::Read, Q).unwrap().rows.len());
@@ -78,6 +113,7 @@ fn main() {
         let breakeven = if saving > 0.0 { (scoped_build_ms / saving).ceil() } else { -1.0 };
         rows.push(format!(
             "    {{\"extra\": {extra}, \"quads\": {quads}, \"scoped_build_ms\": {scoped_build_ms:.3}, \
+             \"after_write_ms\": {after_write_ms:.3}, \"repeat_ms\": {repeat_ms:.4}, \
              \"view_query_ms\": {view_query_ms:.3}, \"replica_query_ms\": {replica_query_ms:.3}, \
              \"view_scan_ms\": {view_scan_ms:.3}, \"replica_scan_ms\": {replica_scan_ms:.3}, \
              \"view_title_rows\": {view_rows}, \"replica_title_rows\": {replica_rows}, \

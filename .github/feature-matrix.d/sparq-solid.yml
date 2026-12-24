@@ -60,6 +60,8 @@
 # battery vs a physically-reduced oracle store) is `#[cfg(feature = "pattern-scope")]`,
 # so without this leg the masking path NEVER runs in CI. No new dependency (public
 # sparq-core/sparq-engine APIs only) — keeps the opt-in ON path from rotting.
+# ODRL rules on part of a graph (issue #2730) need `odrl-bridge` as well; their tests
+# (tests/pattern_assets.rs) run in the combined leg at the bottom of this file.
 - name: "sparq-solid (pattern-scope)"
   crate: "sparq-solid"
   features: "pattern-scope"

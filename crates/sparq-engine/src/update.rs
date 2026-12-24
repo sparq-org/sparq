@@ -309,10 +309,11 @@ fn gnp_subst(g: &GraphNamePattern, get: &Subst) -> Option<GraphSlot> {
     }
 }
 
-/// Evaluate the same WHERE dataset for live updates and read-only effect capture.
+/// Evaluate the WHERE over `active` for live updates and read-only effect capture.
 /// USING materializes only visible sources, so suspend the folded read view.
-/// In both cases reserve blank nodes against the complete destination.
+/// In both cases reserve blank nodes against the complete destination, `store`.
 fn instantiate_on_store(
+    active: &Graph,
     store: &Graph,
     using: Option<&QueryDataset>,
     delete: &[GroundQuadPattern],
@@ -320,11 +321,11 @@ fn instantiate_on_store(
     pattern: &GraphPattern,
 ) -> Result<(Vec<SlotTriple>, Vec<SlotTriple>), String> {
     if let Some(using) = using {
-        let active = Dataset::decode_visible(store).build_using(using);
+        let active = Dataset::decode_visible(active).build_using(using);
         let _folded = crate::exec::view::suspend_all();
         instantiate_templates(&active, store, delete, insert, pattern)
     } else {
-        instantiate_templates(store, store, delete, insert, pattern)
+        instantiate_templates(active, store, delete, insert, pattern)
     }
 }
 
@@ -972,6 +973,19 @@ pub fn where_update_effects(
     reads: Option<&std::sync::Arc<rustc_hash::FxHashSet<Term>>>,
     budget: &crate::QueryBudget,
 ) -> Result<Option<Vec<UpdateEffect>>, String> {
+    where_update_effects_over(graph, graph, upd, reads, budget)
+}
+
+/// [`where_update_effects`] with the WHERE evaluated over `active`, a dataset derived from
+/// `store` (such as what is left of it for one reader), for effects to commit to `store`: a
+/// node `BNODE()` makes is fresh in all of `store`, and not only in the part the WHERE sees.
+pub fn where_update_effects_over(
+    active: &Graph,
+    store: &Graph,
+    upd: &Update,
+    reads: Option<&std::sync::Arc<rustc_hash::FxHashSet<Term>>>,
+    budget: &crate::QueryBudget,
+) -> Result<Option<Vec<UpdateEffect>>, String> {
     let [GraphUpdateOperation::DeleteInsert { delete, insert, using, pattern }] =
         upd.operations.as_slice()
     else {
@@ -980,7 +994,7 @@ pub fn where_update_effects(
     require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     let (dels, inss) = crate::exec::budget::with_budget(budget, || {
-        instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)
+        instantiate_on_store(active, store, using.as_ref(), delete, insert, pattern)
     })?;
     let mut effects = Vec::new();
     let mut sink: EffectSink = Some(&mut effects);
@@ -1152,7 +1166,7 @@ fn apply_update_in_place(
             }
             GraphUpdateOperation::DeleteInsert { delete, insert, using, pattern } => {
                 let (dels, inss) =
-                    instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)?;
+                    instantiate_on_store(graph, graph, using.as_ref(), delete, insert, pattern)?;
                 let (dels, inss) = (group_by_slot(dels), group_by_slot(inss));
                 if let Some(authorize) = authorize.as_deref_mut() {
                     let slots = |g: &[(GraphSlot, Vec<TripleTerms>)]| -> Vec<GraphSlot> {

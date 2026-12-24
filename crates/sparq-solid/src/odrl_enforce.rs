@@ -43,10 +43,11 @@
 //! With `pattern-scope`, a rule may instead target a pattern asset, part of one graph
 //! (`crate::pattern_asset`). A prohibition on one hides its triples from every query and
 //! leaves the session no whole-graph access: `Read`, `Write` and `Append` are all removed
-//! from the graph, since a caller told it may read a resource could serve all of it, and a
-//! change could reach a hidden triple. A prohibition of a change action on one removes
-//! `Write` and `Append`. A permission to read one shows its triples to queries, on the
-//! graphs a whole-graph permission could apply to, and grants no mode on the graph.
+//! from the graph, since a caller told it may read or write a resource could serve or
+//! replace all of it. A prohibition of a change action on one removes `Write` and `Append`.
+//! A permission on one covers its triples, on the graphs a whole-graph permission could
+//! apply to, and grants no mode on the graph. Updates are authorized by the triple
+//! (`PodStore::pattern_update`).
 //!
 //! Every [`crate::PodStore`] entry point that authorizes a session consults one gate:
 //! the cached set behind `accessible`, the views, queries and `wac_allow`; point
@@ -309,11 +310,18 @@ impl OdrlEnforcement {
         if self.assets.contains(target) {
             return false;
         }
-        if mode != Mode::Read
-            && (target.ends_with('/') || crate::decide::is_control_document_name(target))
-        {
-            return false;
-        }
+        Self::grantable(mode, target) && self.permits(s, mode, target)
+    }
+
+    /// Whether `target`'s name allows a permission to grant `mode` on it.
+    fn grantable(mode: Mode, target: &str) -> bool {
+        mode == Mode::Read
+            || !(target.ends_with('/') || crate::decide::is_control_document_name(target))
+    }
+
+    /// Whether some attached policy's [`decide`] permits the actions `mode` stands for (see
+    /// [`OdrlEnforcement::grants`]) on `target`, a graph or a pattern asset.
+    fn permits(&self, s: &Session, mode: Mode, target: &str) -> bool {
         let permits = |p: &ValidatedPolicy, action: &str| {
             permitted(p, &self.request(action, target, s), s.agent)
         };
@@ -381,14 +389,14 @@ impl OdrlEnforcement {
         self.patterns_where(source, prohibited)
     }
 
-    /// The patterns of `source` that attached permissions let `session` read. The caller
-    /// checks that `source` is eligible for a grant.
+    /// The patterns of `source` that attached permissions grant `session` in `mode`, by the
+    /// rules of [`OdrlEnforcement::grants`]. The caller checks that `source` is eligible.
     #[cfg(feature = "pattern-scope")]
-    pub(crate) fn granted_patterns(&self, s: &Session, source: &str) -> Vec<ScopePattern> {
-        self.patterns_where(source, |asset| {
-            let req = self.request("read", asset, s);
-            self.policies.iter().any(|p| permitted(p, &req, s.agent))
-        })
+    pub(crate) fn granted_patterns(&self, s: &Session, mode: Mode, source: &str) -> Vec<ScopePattern> {
+        if !Self::grantable(mode, source) {
+            return Vec::new();
+        }
+        self.patterns_where(source, |asset| self.permits(s, mode, asset))
     }
 
     #[cfg(feature = "pattern-scope")]

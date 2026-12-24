@@ -2326,6 +2326,10 @@ impl PodStore {
         // anything is applied (fail-closed); this static check fails fast.
         let auth = Arc::clone(&self.auth);
         let upd = sparq_engine::parse_update_rec2013(sparql)?;
+        #[cfg(all(feature = "pattern-scope", feature = "odrl-bridge"))]
+        if self.pattern_update(s, sparql, &upd, acp, budget)? {
+            return Ok(());
+        }
         // Every pattern the update evaluates runs under the session's read view, the same
         // graph set `view_for` gives a query, so an unreadable graph is never evaluated.
         // Only a `DELETE`/`INSERT … WHERE` evaluates one, so the view is fetched only then.
@@ -3003,10 +3007,15 @@ impl PodStore {
     ///   [`PodStore::accessible`], [`PodStore::view_for`] and `WAC-Allow` say no), since a
     ///   caller acting on a yes could serve or change all of it. Serve the visible part from
     ///   [`PodStore::scoped_dataset`];
-    /// - every update that writes the graph or reads it in a `WHERE` is refused.
+    /// - an update's `WHERE` matches only what the session's queries see, and each triple an
+    ///   update inserts or deletes must be one the session may change: none under a
+    ///   prohibition of a read or change action. The graph cannot be cleared, dropped, copied
+    ///   or moved, nor be involved in a request of several operations with a `WHERE`.
     ///
-    /// A permission on one adds its triples to what the session's queries see, on the graphs
-    /// a whole-graph permission could apply to, and grants no mode on the graph itself.
+    /// A permission on one covers its triples, on the graphs a whole-graph permission could
+    /// apply to, and grants no mode on the graph itself: `odrl:read` shows them to queries,
+    /// `odrl:append` lets updates insert them, `odrl:modify` with `odrl:delete` insert and
+    /// delete them.
     ///
     /// The document's `odrl:partOf` statements about collections its rules target are
     /// recorded too, as [`PodStore::add_odrl_asset_membership`] would, so a rule on a

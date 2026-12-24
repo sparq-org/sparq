@@ -125,25 +125,25 @@ impl<K: Eq + Hash + Clone, V: Clone> GenerationCache<K, V> {
     /// gives a built value's size in triples.
     pub(crate) fn get_or_build(
         &self,
-        key: K,
+        key: &K,
         generation: u64,
         weigh: impl FnOnce(&V) -> usize,
         build: impl FnOnce() -> V,
     ) -> V {
         // The map hashes with the same function, so take the stripe from the high bits.
-        let hash = FxBuildHasher.hash_one(&key);
+        let hash = FxBuildHasher.hash_one(key);
         let shard = &self.shards[(hash >> 59) as usize % SHARDS];
         let used = self.tick.fetch_add(1, Ordering::Relaxed);
         let hit = {
             let map = shard.read().expect("scope-cache shard poisoned");
-            map.get(&key).filter(|s| s.generation == generation).map(|s| {
+            map.get(key).filter(|s| s.generation == generation).map(|s| {
                 s.used.store(used, Ordering::Relaxed);
                 Arc::clone(&s.value)
             })
         };
         let value = hit.unwrap_or_else(|| {
             let mut map = shard.write().expect("scope-cache shard poisoned");
-            match map.get(&key) {
+            match map.get(key) {
                 Some(s) if s.generation == generation => Arc::clone(&s.value),
                 _ => {
                     let value = Arc::new(OnceLock::new());
@@ -167,7 +167,7 @@ impl<K: Eq + Hash + Clone, V: Clone> GenerationCache<K, V> {
             .clone();
         if built {
             let mut map = shard.write().expect("scope-cache shard poisoned");
-            if let Some(s) = map.get_mut(&key).filter(|s| Arc::ptr_eq(&s.value, &value)) {
+            if let Some(s) = map.get_mut(key).filter(|s| Arc::ptr_eq(&s.value, &value)) {
                 // An empty replica still costs an entry.
                 s.weight = weigh(&v).max(64);
             }
@@ -211,7 +211,7 @@ mod tests {
         let cache: GenerationCache<u32, usize> = GenerationCache::new(1000);
         let builds = Cell::new(0);
         let get = |generation| {
-            cache.get_or_build(7, generation, |_| 1, || {
+            cache.get_or_build(&7, generation, |_| 1, || {
                 builds.set(builds.get() + 1);
                 builds.get()
             })
@@ -226,7 +226,7 @@ mod tests {
         let cache: GenerationCache<u32, u32> = GenerationCache::new(100);
         let builds = Cell::new(0);
         let get = |k: u32| {
-            cache.get_or_build(k, 0, |_| 100, || {
+            cache.get_or_build(&k, 0, |_| 100, || {
                 builds.set(builds.get() + 1);
                 k
             })
@@ -248,7 +248,7 @@ mod tests {
         let cache: GenerationCache<u32, u32> = GenerationCache::new(10);
         let builds = Cell::new(0);
         for _ in 0..3 {
-            cache.get_or_build(1, 0, |_| 10_000, || {
+            cache.get_or_build(&1, 0, |_| 10_000, || {
                 builds.set(builds.get() + 1);
                 1
             });
@@ -263,7 +263,7 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    cache.get_or_build(1, 0, |_| 1, || {
+                    cache.get_or_build(&1, 0, |_| 1, || {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         builds.fetch_add(1, Ordering::Relaxed)
                     })

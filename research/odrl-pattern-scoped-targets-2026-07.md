@@ -1,6 +1,9 @@
 # Pattern-scoped ODRL targets — sub-named-graph (triple-pattern) result masking
 
-Status: **design record + measured prototype** (spike `sq-lrtc3.3`, epic `sq-lrtc3`,
+Status: **implemented behind the off-by-default `pattern-scope` feature**: masking (§3),
+ODRL rules targeting pattern assets (§5, issue #2730) and the replica cache (§6, issue
+#3054) and updates by a session that sees or may change part of a graph (§8, issue
+#3053). Began as spike `sq-lrtc3.3` (epic `sq-lrtc3`,
 maintainer invariant "an ODRL policy over (requester, action, target=graph|**pattern**)
 gates the query"). Companion records: [`solid-access-control-design.md`](solid-access-control-design.md)
 (the WAC/ACP substrate + the DatasetView enforcement architecture this record must stay
@@ -9,13 +12,11 @@ consistent with), [`trust-graph-authorisation-2026-07.md`](trust-graph-authorisa
 graph-granular ODRL→`<urn:sparq:auth>` bridge this extends).
 
 <!-- [FABLE-5] 🤖 SPARQ agent. Design-first spike: the decision in §3 is prototyped
-behind the OFF-by-default `pattern-scope` feature of sparq-solid; the bridge wiring is
-decomposed into follow-up beads in §7, per the proceed-and-document rule. -->
+behind the OFF-by-default `pattern-scope` feature of sparq-solid. -->
 
 > **Honest scope.** This is a *clear-path* authorisation mechanism (no cryptographic
-> guarantee is claimed anywhere in it). The prototype is library-level: policy-decision
-> plumbing from ODRL rules to pattern scopes is designed here (§5) but wired in
-> follow-up beads. No performance numbers appear in this record; the measured envelope
+> guarantee is claimed anywhere in it), and library-level: no HTTP surface uses it yet.
+> No performance numbers appear in this record; the measured envelope
 > lives in `bench/pattern-scope/` (work-box numbers, non-canonical).
 
 ## 0. Problem
@@ -150,11 +151,11 @@ masked replica is included for graph `g` iff `g` is in the session's graph-level
 accessible set AND `scopes` carries an entry for `g`; accessible graphs without a
 scope entry are included whole; graphs outside the accessible set are ABSENT no matter
 what `scopes` says. So the session path can only shrink what the graph level granted —
-the "restriction composes, never widens" invariant holds *per layer*. The
-policy-decision path that legitimately grants a pattern-scoped slice of an otherwise
-un-granted graph (§5) uses the explicit-decision primitive `masked_dataset` instead,
-where the caller (the future bridge — which has already run deny-overrides across ALL
-rules) supplies the complete final visibility decision.
+the "restriction composes, never widens" invariant holds *per layer*. A pattern
+permission in an attached policy (§5) is what legitimately grants a slice of an otherwise
+un-granted graph; the caller's scopes then only narrow that slice. `masked_dataset` is the
+primitive for a caller that has run deny-overrides itself and supplies the complete final
+visibility decision.
 
 ### 2.3 Indistinguishability of masked-empty and absent
 
@@ -164,15 +165,12 @@ semantics and `GRAPH ?g` enumeration must not reveal that a name *exists but is 
 masked* — the same property the graph-level view pins ("a non-visible graph is
 indistinguishable from an absent one").
 
-### 2.4 UPDATE surface — out of scope v1
+### 2.4 Updates
 
-Masking governs the READ path only. `PodStore::update_as` keeps its existing
-graph-granular write enforcement; a pattern-scoped WRITE grant (row-level update
-authority) is a different problem (blind writes into masked regions, delete-visibility
-interactions) and is explicitly deferred (§7, follow-up bead). A scoped dataset is a
-read-only replica; writes to the underlying store invalidate it (§6).
+A session that sees part of a graph, or may change part of it, changes it triple by triple:
+design and rules in §8.
 
-## 3. Prototype (merged with this record, feature `pattern-scope`, OFF by default)
+## 3. Masking primitives (feature `pattern-scope`, OFF by default)
 
 `crates/sparq-solid/src/pattern_scope.rs`, `#[cfg(feature = "pattern-scope")]`:
 
@@ -180,9 +178,9 @@ read-only replica; writes to the underlying store invalidate it (§6).
 |---|---|
 | `ScopePattern` (`new`/`any`/`matches`) | per-triple predicate; `None` = wildcard |
 | `GraphScope` (`allow_only`/`deny_within`/`visible`) | §2.1 algebra, fail-closed empty-allow |
-| `masked_graph(&Graph, &GraphScope) -> Graph` | decode → filter → rebuild (fresh dict, public APIs only) |
+| `masked_graph(&Graph, &GraphScope) -> Graph` | match on ids → copy what is visible (fresh dict, public APIs only) |
 | `masked_dataset(&Graph, &FxHashMap<Term, GraphScope>) -> Graph` | explicit-decision assembly (§2.2), empty default graph, omit-empty (§2.3) |
-| `PodStore::scoped_dataset(&self, &Session, Mode, &FxHashMap<Term, GraphScope>) -> ScopedDataset` | refinement-only session composition (§2.2) |
+| `PodStore::scoped_dataset(&self, &Session, Mode, &FxHashMap<Term, GraphScope>) -> ScopedDataset` | the session's masked dataset: attached pattern rules (§5), refined by the caller's scopes (§2.2) |
 | `ScopedDataset::{view, query, query_json, ask}` | same `wrap_read` rewrite + `DatasetView{default: Empty}` path as `query_as` — identical default-graph semantics |
 
 Differential acceptance test (`tests/pattern_scope.rs`): a query battery — SELECT,
@@ -210,55 +208,198 @@ Dimensions measured, each at several graph sizes:
 3. **Amortization** — queries needed for build-once/query-many to beat a
    hypothetical per-query rebuild (informs the §6 cache priority).
 
-## 5. ODRL vocabulary for pattern targets (designed here, wired in follow-ups)
-
-Grants must stay **triples-native** (design commitment D1). Two additions, both in the
-sparq ODRL profile namespace, both consumed at materialization time:
+## 5. ODRL rules on pattern assets (feature `odrl-bridge` too)
 
 ```turtle
-# The target asset of a permission/prohibition MAY be a pattern asset:
-<urn:ex:asset:contacts-sans-phone> a sparq:PatternAsset ;
-    sparq:sourceGraph <https://pod.ex/contacts> ;          # exactly one
+@prefix sparq: <https://sparq.dev/ns/odrl-pattern-profile#> .
+
+<urn:ex:asset:phones> a sparq:PatternAsset ;
+    sparq:sourceGraph <https://pod.ex/contacts> ;                  # exactly one
     sparq:pattern [ sparq:predicate <https://ex.dev/ns#phone> ] .  # ≥1; absent component = wildcard
 ```
 
-* `odrl:target <a PatternAsset>` on a **permission** ⇒ allow-patterns over
-  `sourceGraph`; on a **prohibition** ⇒ deny-patterns carved out of whatever else is
-  granted on `sourceGraph`. Deny overrides allow (§2.1) — same conflict strategy as
-  the existing evaluator.
-* Materialized form in `<urn:sparq:auth>` (the bridge's output, follow-up bead): a
-  grant node `auth:PatternGrant` with `auth:agent`, `auth:mode`, `auth:graph`,
-  and ≥1 `auth:allowPattern`/`auth:denyPattern` blank nodes carrying
-  `auth:subject`/`auth:predicate`/`auth:object` — structurally parallel to the
-  existing `auth:ConditionalGrant`, so `AuthIndex` grows one more parsed node kind
-  whose product is a `GraphScope` per (principal, mode, graph).
-* Fail-closed parse rule: a `PatternAsset` with zero parseable patterns, an ambiguous
-  `sourceGraph`, or any component that is not a concrete term ⇒ the rule materializes
-  **nothing** (absence-of-grant, never a whole-graph fallback).
+`odrl:target` naming the asset on a **permission** gives allow-patterns over
+`sourceGraph`; on a **prohibition**, deny-patterns carved out of whatever else is granted
+there, by WAC, ACP or another policy. Deny overrides allow (§2.1).
 
-`Rule::target` in `sparq-policy` stays a bare IRI — the pattern structure lives in the
-policy *graph* and is resolved by the bridge, so the evaluator's matching semantics
-(equality / collection membership) are untouched. This keeps the invasive change out
-of the evaluator entirely.
+### 5.1 Decision: evaluated per request, no `auth:PatternGrant` nodes
 
-## 6. Production path (beyond the spike)
+The first version of this section materialized each rule as an `auth:PatternGrant` node in
+`<urn:sparq:auth>`, read back by `AuthIndex`. The policy layer has since moved (#6759,
+#6941, #7015): a stored grant now needs a decision that cannot change (`Permit::lasting()`:
+one named party, no constraint, no prohibition in the policy), and everything else is
+evaluated per request from policies attached to the store (`attach_odrl_policy`). Pattern
+targets belong on the second path, and the nodes are not needed:
 
-* **Replica cache**: key = (graph name, scope fingerprint = hashed normalized scope);
-  value = masked `Graph` replica; invalidated by the store's existing write-path
-  generation bump (the `session_cache`/incremental-rematerialization precedents).
-  Sessions sharing a scope class share the replica — the common case (role-based
-  policies) has few distinct scopes.
-* **Memory**: worst case one replica per (graph × scope class) of scoped triples.
-  Honest bound, measured in `bench/pattern-scope/`; acceptable because pattern scopes
-  apply to specific sensitive graphs, not the whole store.
+* A pattern **prohibition** is the main use, and prohibitions must be asked per request: a
+  party constraint or time window baked into a stored node goes stale in the direction
+  that leaks.
+* A node in the view that grants *part* of a graph is a new kind of fact. Every consumer
+  of the view that did not know it (a query over `<urn:sparq:auth>`, the reasoner rules,
+  a server caching decisions) would read it as nothing or as the whole graph.
+* On the request path there is one gate that every authorizing entry point goes through,
+  so one check there reaches all of them.
+
+`PodStore::attach_odrl_policy_graph(&Graph)` takes the policy *document*, since the asset
+definitions live in it and `Rule::target` stays a bare IRI. The evaluator is untouched: it
+is asked about the asset's IRI as it is about a graph's, so assignees, constraints, party
+and asset collections mean the same for both.
+
+### 5.2 What a rule on part of a graph does
+
+* **Queries** (`query_as`, `query_json_as`, `ask_as`, `query_as_rewrite`, in every mode) run
+  over the masked dataset of §1-D. `scoped_dataset(session, mode, {})` returns that
+  dataset for any other engine entry point.
+* **Whole-graph decisions say no.** `decide`, `accessible`, `view_for`, `WAC-Allow` and the
+  update gate answer for a graph as a unit, and a caller told yes may serve all of it or
+  replace it. So an applicable pattern prohibition of a read action removes `Read`,
+  `Write` and `Append` from the graph, one of a change action removes `Write` and
+  `Append`, and a pattern permission grants no mode. `Control`, which is over the
+  access-control document, stays. Updates are the exception: they are authorized by the
+  triple (§8).
+* A pattern permission applies only where a whole-graph permission could: a stored graph,
+  covered by an access-control document, with no static deny. An IRI that names a pattern
+  asset is never granted as a graph.
+* Whether a session is treated as seeing part of a graph follows from the policies alone.
+  A mask that happens to hide nothing is still a mask, so its presence reveals nothing.
+
+### 5.3 Fail-closed parsing
+
+A malformed asset refuses the whole document and nothing is attached. (The first version
+had the *rule* yield nothing. That is safe for a permission and fails open for a
+prohibition.) Malformed is: no parseable pattern, not exactly one source graph, a
+component that is not a concrete term or is given twice, an unknown property on a pattern
+(a misspelt component would widen it), a pattern with no component, an asset that is a
+blank node or not typed, a source graph that is an access-control document, a reserved
+graph or another asset. Also refused: a rule with several targets, actions or assignees;
+an asset named by an ODRL property other than a rule's `odrl:target` and `odrl:partOf`;
+one asset IRI defined two ways across attached documents; and `odrl:conflict
+odrl:invalid` with rules of both kinds, because a conflict between a rule on a graph and
+one on part of it is not detected.
+
+## 6. The replica cache
+
+Two caches of one shape in `crates/sparq-solid/src/scope_cache.rs`: replicas keyed by
+(graph, scope), and assembled datasets keyed by their members. Sessions with the same
+access share both.
+
+* **Keys are the values, not fingerprints.** The plan was to key on a hash of the
+  normalized scope. Two scopes that collide would then share a replica, one session's
+  mask serving another, so the key is the normalized scope itself, compared by equality.
+* **Staleness.** The store's dataset is held in a wrapper whose every mutable borrow
+  advances the write generation of every graph; a commit that knows the graphs its
+  effects name advances only those. An entry is served only at the generation it was
+  built at. A new write path therefore invalidates without having to know the cache
+  exists, and over-invalidates at worst.
+* **Bound.** Sixteen shards, each holding entries up to a fixed number of triples and
+  evicting the least recently used. An entry above the bound is kept alone in its shard,
+  since refusing to cache the largest graphs would rebuild exactly those on every query.
+* **One build per miss.** Threads that miss the same entry wait for one build, which runs
+  outside the shard lock.
 * **v2 escape hatch** (only if measurement ever demands it): the in-line scan filter
   (§1-A) as an engine opt-in feature with a fuzzed differential oracle harness across
-  every scan entry point — the bar it must clear is documented there.
+  every scan entry point. The bar it must clear is documented there.
 
-## 7. Follow-up beads (created with this PR)
+A `ScopedDataset` is a snapshot. It is cheap to ask for again, so a caller that writes asks
+for a new one.
 
-1. `sq-qnlj8` — `feat(solid)`: ODRL bridge wiring — `sparq:PatternAsset` parsing +
-   `auth:PatternGrant` materialization + `AuthIndex` scope extraction (§5), gated on
-   `pattern-scope` + `odrl-bridge`.
-2. `sq-nc3c6` — `feat(solid)`: scoped-replica cache + write-path invalidation (§6).
-3. `sq-fznmq` — `spike(solid)`: pattern-scoped UPDATE enforcement design (§2.4).
+## 7. Tests
+
+* `tests/pattern_scope.rs`, `tests/pattern_scope_fuzz.rs`: caller-supplied scopes against
+  a store with the hidden triples deleted.
+* `tests/pattern_assets.rs`: random policies (graphs, assets and collections as targets,
+  assignees, time bounds) over random WAC and ACP pods, every query form through every
+  entry point, against a store holding only what the test's own reading of the policy
+  leaves visible; each whole-graph decision; random writes, policy changes and queries
+  against a freshly loaded store, for staleness; and random updates against the commuting
+  property of §8.2.
+
+## 8. Updates over a partly visible graph (issue #3053)
+
+### 8.1 The questions
+
+A SPARQL update reads (its `WHERE`) and writes, and with part of a graph hidden each half
+can defeat the mask or damage what it hides:
+
+* **`WHERE` over a masked region.** A condition that matches a hidden triple reveals it
+  through what the update then does.
+* **Blind writes.** `INSERT DATA` and `DELETE DATA` name their triples. May a session name
+  one it cannot see, and what does the answer tell it?
+* **Delete visibility.** `DELETE WHERE { ?s ?p ?o }` "empties" a graph for a session that
+  sees half of it. Are the hidden triples removed, kept, or a reason to refuse?
+* **Overwrite.** `CLEAR`, `DROP`, `COPY` and `MOVE` act on a graph without naming triples.
+
+### 8.2 The property
+
+For an update `U` by a session, with `V` the triples it can see and `H` the rest:
+
+> `U` either is refused, changing nothing, or leaves the store as `U` applied to `V` would
+> leave it, together with `H` less the triples `U` deletes and plus those it inserts by
+> naming them. A triple hidden by a **prohibition** is never among those. Whether `U` is
+> refused depends on the policies, on `U` and on `V`, never on `H`.
+
+So an update is as blind to a hidden triple as a query is, a triple hidden by a prohibition
+cannot be added, removed or probed for, and the store without the hidden triples is an
+oracle for the implementation, as in §0.
+
+### 8.3 Options
+
+* **A. Refuse every update that touches such a graph.** Sound and tiny. One hidden triple
+  takes away the use of `Write` on everything else in the graph, and an ODRL permission to
+  change part of a graph can mean nothing.
+* **B. Authorize the effects, with the `WHERE` over the masked dataset. CHOSEN.** Evaluate
+  the `WHERE` over the dataset the session's queries use (§1-D), instantiate the templates
+  into the triples to delete and insert, check each against the session's scopes, and
+  commit them to the store. The property holds by construction for the `WHERE`, since the
+  hidden triples are not in what it runs on, and by one check per triple for the rest.
+* **C. Rewrite the update** with guards on its patterns and templates. Fails as §1-B does:
+  every construct needs its own guard, and a missed one leaks silently.
+* **D. Apply to the replica and merge back.** Same result as B. It writes the visible part
+  twice and has to work out the difference that B has in hand.
+* **E. Drop the effects the session may not have and apply the others.** Refused writes
+  would look like successes, and a caller could tell which of its triples were dropped by
+  reading back. B refuses the whole request, as an update that touches one unwritable
+  graph is refused today.
+
+### 8.4 The rules
+
+For a graph a pattern rule applies to, a triple may be
+
+| | when some grant covers it | and |
+|---|---|---|
+| inserted | `Write` or `Append` on the graph; or a pattern permission of `odrl:append`, or of `odrl:modify` and `odrl:delete` in one policy, matching it | no applicable prohibition of a read or change action on a pattern matching it |
+| deleted | `Write` on the graph; or a pattern permission of `odrl:modify` and `odrl:delete` in one policy, matching it | the same |
+
+* **A prohibition of reading also ends changing.** Otherwise a session could overwrite a
+  value it may not know exists, or delete and re-add a guess. The refusal is decided by the
+  triple's terms, so it is the same whether or not the store holds the triple.
+* **A triple merely not granted for reading follows its write grant**, as in WAC, where
+  `Append` without `Read` is the inbox case. Such a write is blind, and the answer to it
+  says nothing: inserting a present triple and deleting an absent one succeed.
+* **A `WHERE` needs read access to each graph it names**, as before; a graph the session
+  sees part of counts as readable, also when the mask leaves nothing of it, which must
+  not differ from a mask that leaves something.
+* **`DELETE WHERE { ?s ?p ?o }` deletes what the session sees and keeps the rest.** A caller
+  that takes the graph for empty afterwards is told no more than its queries tell it.
+* **A pattern permission of a change action** is granted by the rules for whole graphs: the
+  rule names the action itself (`odrl:use` is not enough), the graph is covered, not
+  statically denied, and not a container, an access-control document or a group document.
+
+Refused, by the graph-level path, because it asks for the whole graph and the session does
+not have it:
+
+* `CLEAR`, `DROP`, `CREATE`, `LOAD`, `COPY` and `MOVE` on such a graph (`ADD` is an
+  `INSERT … WHERE` and follows the rules above);
+* a request of several operations with a `WHERE` among them that involves such a graph. Later
+  operations see earlier ones' writes, so it needs the masked dataset maintained along with
+  the store as the request runs. A caller can send them one by one;
+* an update that changes an access-control or group document as well as such a graph, since
+  rules are always tried out on a fork first.
+
+### 8.5 Implementation
+
+`PodStore::pattern_update` in `crates/sparq-solid/src/pattern_scope.rs`, reached by every
+update entry point before the graph-level path, which takes whatever it leaves. The engine
+gains `where_update_effects_over(active, store, …)`: the `WHERE` runs on `active`, the masked
+dataset, while `BNODE()` stays fresh against `store`, where the effects are committed, so a
+new node can never merge with a hidden one. The commit is the one every update uses.

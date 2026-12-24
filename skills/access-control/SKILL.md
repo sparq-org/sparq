@@ -1569,17 +1569,17 @@ status-authority `did:key`/`did:web` issuer DID via `VerifyingLiveStatusCheck::w
 authority_did, ..)` (the `did` feature, same binding the admission gate uses). Research-grade, externally
 **UNAUDITED** (`sq-qhy4`): a verified issuer signature, NOT a privacy/unlinkability guarantee.
 
-## Pattern-scoped masking spike — sq-lrtc3.3 (opt-in `pattern-scope`)
+## Pattern-scoped masking (opt-in `pattern-scope`)
 
-Sub-named-graph (triple-pattern / row-level) result masking: an ODRL-style target as a
+Sub-named-graph (triple-pattern / row-level) result masking: a
 set of **allow/deny triple patterns** over a source graph, so a session can be granted
 *"the contacts graph except phone numbers"*. Design record (options analysis, ODRL
-vocabulary, production caching path, follow-up beads):
+vocabulary, caching, updates):
 `research/odrl-pattern-scoped-targets-2026-07.md`. Measured envelope:
 `bench/pattern-scope/` (work-box JSONs, non-canonical).
 
-**Mechanism — masked-subgraph materialization, NOT per-scan filtering.** A scoped graph
-is decoded, filtered, and rebuilt as a physical replica; the engine evaluates a dataset
+**Mechanism — masked-subgraph materialization, NOT per-scan filtering.** The visible
+part of a scoped graph is copied into a physical replica; the engine evaluates a dataset
 in which masked triples are **physically absent**, so equivalence with an oracle store
 (the source with those triples deleted) under SELECT / `OPTIONAL` / `EXISTS` / `MINUS` /
 aggregates / `COUNT` / `ASK` / `GRAPH ?g` holds **by construction** (differential
@@ -1595,10 +1595,34 @@ graph-granular enforcement walk is reused unchanged.
   (explicit-decision assembly: absent from the map = absent from the dataset; a fully
   masked graph is **omitted** — indistinguishable from absent).
 - `store.scoped_dataset(&Session, Mode, &scopes) -> ScopedDataset` — **refinement-only**
-  (a scope can only shrink the session's graph-level accessible set, never widen), then
+  (a scope can only shrink what the session may see, never widen), then
   `ScopedDataset::{query, query_json, ask, view}` on the same `wrap_read`/empty-default
-  path as `query_as`. Build once per (session × scopes), query many; rebuild after any
-  store mutation. READ path only (UPDATE stays graph-granular, record §2.4).
+  path as `query_as`. It is a **snapshot**: after a write, ask for a new one. Asking is
+  cheap, because replicas are cached per (graph, scope), shared between sessions, and
+  rebuilt only when that graph was written.
+- `GraphScope::and(&other)` — what both scopes leave visible.
+
+**From ODRL rules (`odrl-bridge` too, issue #2730).**
+`store.attach_odrl_policy_graph(&policy_document)` attaches a policy whose rules may
+target a `sparq:PatternAsset` (part of one graph; vocabulary in the
+[`usage-control-policy`](../usage-control-policy/SKILL.md) skill). Nothing is written to
+`<urn:sparq:auth>`; the rules are evaluated for the session on every call:
+
+- `query_as`, `query_json_as`, `ask_as` and `query_as_rewrite`, in every `Mode`, answer
+  without the hidden triples. A prohibition holds under any whole-graph allow (WAC, ACP or
+  another policy).
+- `decide`, `accessible`, `view_for` and `wac_allow` answer for whole graphs, so they say
+  **no** to `Read`, `Write` and `Append` on a graph with an applicable pattern prohibition,
+  and a pattern permission grants no mode. A server that wants to serve the visible part of
+  such a graph reads it from `scoped_dataset(&session, Mode::Read, &Default::default())`.
+- **Updates** (`update_as` and its variants) are authorized by the triple. The `WHERE` runs
+  over what the session's queries see, so `DELETE WHERE { GRAPH <g> { ?s ?p ?o } }` deletes
+  the visible triples and keeps the hidden ones. An update that would insert or delete a
+  triple the session may not change is refused whole, with the same answer whether or not
+  the store holds it; a prohibition of reading a pattern covers changing it. Refused on such
+  a graph: `CLEAR`/`DROP`/`CREATE`/`LOAD`/`COPY`/`MOVE`, a request of several operations with a
+  `WHERE` among them, and one that also changes an access-control or group document. Rules
+  and reasoning: §8 of the design record.
 
 ## Related skills
 

@@ -456,9 +456,9 @@ let (matched, retracted) =
 
 ## Pattern-scoped ODRL targets (sub-graph result masking) — sq-f9u1y
 
-An ODRL target can denote a **triple-pattern sub-graph** of a source graph rather than the whole graph — a *pattern asset*. Two layers, at different maturity:
+An ODRL target can denote a **triple-pattern sub-graph** of a source graph rather than the whole graph — a *pattern asset*. Two layers:
 
-**Shipped — the `pattern-scope` masking primitive** (opt-in `pattern-scope` feature of `sparq-solid`, library-level, off by default). A `GraphScope` is a set of allow/deny `ScopePattern`s; each pattern's subject/predicate/object is a concrete `Term` or a **wildcard** (`None` = matches anything in that position). A triple is visible iff it matches ≥1 allow pattern **and** 0 deny patterns — **deny overrides allow**. Matching is **term-identity**, not value equality (`"01"^^xsd:integer` does not match a pattern naming the canonical `1`). `masked_graph(base, &scope)` **materializes** the masked sub-graph — it does not filter at query time — so the engine evaluates a real `Graph = D ∖ masked-triples`: OPTIONAL / EXISTS / MINUS / aggregate / COUNT / ASK equivalence is an identity, inherited by every engine fast path.
+**The `pattern-scope` masking primitive** (opt-in `pattern-scope` feature of `sparq-solid`, library-level, off by default). A `GraphScope` is a set of allow/deny `ScopePattern`s; each pattern's subject/predicate/object is a concrete `Term` or a **wildcard** (`None` = matches anything in that position). A triple is visible iff it matches ≥1 allow pattern **and** 0 deny patterns — **deny overrides allow**. Matching is **term-identity**, not value equality (`"01"^^xsd:integer` does not match a pattern naming the canonical `1`). `masked_graph(base, &scope)` **materializes** the masked sub-graph — it does not filter at query time — so the engine evaluates a real `Graph = D ∖ masked-triples`: OPTIONAL / EXISTS / MINUS / aggregate / COUNT / ASK equivalence is an identity, inherited by every engine fast path.
 
 ```rust,ignore
 // Only phone triples are visible in this scope; every other triple is masked out.
@@ -470,17 +470,27 @@ let masked = masked_graph(&contacts, &scope);
 
 **Fail-closed:** `GraphScope::allow_only(vec![])` (an empty allow-set) grants **nothing** — never a whole-graph fallback.
 
-**Designed — the ODRL→pattern-grant bridge vocabulary** (research §5). The policy parsing + `auth:PatternGrant` materialization are **follow-up beads, not yet wired**, so an ODRL policy cannot yet target a pattern asset end-to-end; the intended triples-native vocabulary (sparq ODRL-profile namespace) is:
+**ODRL rules on pattern assets** (features `pattern-scope` + `odrl-bridge`, #2730). `PodStore::attach_odrl_policy_graph(&Graph)` attaches the policy a document states together with the pattern assets it defines:
 
 ```turtle
-<urn:ex:asset:contacts-sans-phone> a sparq:PatternAsset ;
+@prefix odrl:  <http://www.w3.org/ns/odrl/2/> .
+@prefix sparq: <https://sparq.dev/ns/odrl-pattern-profile#> .
+
+<urn:ex:asset:phones> a sparq:PatternAsset ;
     sparq:sourceGraph <https://pod.ex/contacts> ;                 # exactly one
     sparq:pattern [ sparq:predicate <https://ex.dev/ns#phone> ] . # >=1; absent component = wildcard
+
+<urn:ex:policy> a odrl:Set ;
+    odrl:prohibition [ odrl:action odrl:read ; odrl:target <urn:ex:asset:phones> ] .
 ```
 
-`odrl:target <PatternAsset>` on a **permission** yields allow-patterns over `sourceGraph`; on a **prohibition**, deny-patterns (deny overrides allow, as in the graph-granular bridge). The materialized output (in the reserved `<urn:sparq:auth>` graph) is an `auth:PatternGrant` node (`auth:agent` / `auth:mode` / `auth:graph` + ≥1 `auth:allowPattern` / `auth:denyPattern` blank nodes), structurally parallel to the existing `auth:ConditionalGrant`.
+Rules are evaluated per request, as with `attach_odrl_policy`, so assignees, time windows and collections (an asset can be `odrl:partOf` one) work the same. Nothing is written to the auth view.
 
-**Fail-closed parse rule (designed):** a `PatternAsset` with **zero** parseable patterns, an **ambiguous** `sourceGraph`, or **any** non-concrete component ⇒ the rule materializes **nothing** (absence-of-grant, never a whole-graph fallback).
+- A **prohibition** hides the asset's triples from every query, under any whole-graph allow. The graph is then no longer one the session may access as a whole: `Read`, `Write` and `Append` are removed from it in `decide`, `accessible`, `view_for` and `WAC-Allow` (a prohibition of a change action removes only `Write` and `Append`). Serve the visible part from `scoped_dataset`.
+- A **permission** to read shows the asset's triples to queries, on graphs a whole-graph permission could apply to. One of `odrl:append` lets updates insert triples the asset matches, and `odrl:modify` with `odrl:delete` in one policy lets them insert and delete such triples. None grants a mode on the graph.
+- **Updates** are authorized by the triple: a triple under a prohibition of a read or change action can be neither inserted nor deleted, and a `WHERE` never matches a hidden one. `CLEAR`, `DROP`, `COPY` and `MOVE` on such a graph are refused.
+
+**Fail-closed parsing:** a malformed asset refuses the whole document and attaches nothing (dropping only the rule would lose a prohibition). Malformed: no pattern, not exactly one source graph, a component that is not a concrete term or is repeated, an unknown property on a pattern, a pattern with no component, an untyped or blank asset, a source graph that is an access-control document or another asset. A rule with several targets, actions or assignees is refused too, so write one rule for each. Use `attach_odrl_policy_graph` and not `attach_odrl_policy` or the materializing bridge for such a policy: those take a parsed policy, which has no asset definitions, so a rule on an asset matches nothing there.
 
 *Honest scope:* clear-path authorisation — no cryptographic / privacy / unlinkability guarantee is claimed. Design record: [`research/odrl-pattern-scoped-targets-2026-07.md`](../../research/odrl-pattern-scoped-targets-2026-07.md).
 

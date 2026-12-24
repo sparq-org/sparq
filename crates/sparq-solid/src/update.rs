@@ -301,8 +301,8 @@ pub(crate) type Gate<'a> = dyn Fn(Mode, &str, bool) -> bool + 'a;
 /// - A default-graph pattern reads the `USING`/`WITH` graphs, each of which must be
 ///   readable. Without `USING`/`WITH` it reads the store's default graph, which no session
 ///   may read (the read path's default graph is empty), so the update is denied.
-/// - `partial` says some graph is only partly visible to the session (it is then not in
-///   `readable`). A `GRAPH ?var` in a WHERE would skip that graph where a query by the same
+/// - `partial` says some graph is only partly visible to the session and is not in
+///   `readable`. A `GRAPH ?var` in a WHERE would skip that graph where a query by the same
 ///   session sees its visible part, so the update is denied.
 pub(crate) fn scope_reads(
     upd: &Update,
@@ -372,8 +372,8 @@ impl ReadScope<'_> {
                     NamedNodePattern::Variable(v) if self.partial => {
                         return Err(format!(
                             "update denied: the WHERE ranges over GRAPH {v}, which is not \
-                             supported for a session with access to part of a graph; name the \
-                             graphs it reads"
+                             supported in a request of several operations for a session with \
+                             access to part of a graph; send the operations one by one"
                         ));
                     }
                     NamedNodePattern::Variable(_) => {}

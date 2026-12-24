@@ -105,7 +105,8 @@ trust-graph = ["dep:sparq-trust", "dep:sparq-zk"]
 trust-graph-did = ["trust-graph", "sparq-trust/did"]
 
 # sq-lrtc3.3 (epic sq-lrtc3): pattern-scoped (sub-named-graph) result masking —
-# an ODRL target as a set of allow/deny TRIPLE PATTERNS over a source graph, enforced by
+# a set of allow/deny TRIPLE PATTERNS over a source graph (with `odrl-bridge`, also the
+# target of an ODRL rule: `attach_odrl_policy_graph`, issue #2730), enforced by
 # MATERIALIZING the masked sub-graph replica so masked triples are physically absent from
 # the evaluated dataset (oracle-equivalent under OPTIONAL/EXISTS/MINUS/aggregates/COUNT by
 # construction — no per-scan filtering, no engine change). OFF by default; adds NO

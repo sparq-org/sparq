@@ -292,7 +292,9 @@ Update (data lives in the default + named graphs):
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
   — the effects of a request that is exactly one `DELETE`/`INSERT … WHERE`, computed read-only (the
   WHERE evaluated once, nothing applied), so a caller can authorize them and then `apply_effects`
-  them with no fork. `Ok(None)` for any other request.
+  them with no fork. `Ok(None)` for any other request. `where_update_effects_over(active, store, …)`
+  evaluates the WHERE over `active`, a dataset derived from `store` (one reader's part of it),
+  while `BNODE()` stays fresh in all of `store`, where the effects are to be committed.
 
 Prepared (parse/plan once, execute many):
 
