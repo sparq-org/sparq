@@ -29,6 +29,12 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
+A plan hash identifies a query shape, and a release can compile the same shape to
+a different circuit. A program is identified by its plan hash together with the
+pinned digests of its ACIR and verification key. Never store or look up a key by
+plan hash alone. The package checks each file against its catalogue digest, and
+`verify` accepts the key in the stored request only if this release pins it to
+that request's plan hash.
 The expression circuit update replaces every catalogue verification key.
 The recycled-content MIN, SUM and HAVING plans also have new hashes.
 Finish outstanding requests with the issuing package version or issue fresh requests
@@ -91,9 +97,11 @@ Pass credentials in presentation order. In either signature mode, repeating
 the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
 even if the issuer changes the tree salt or signing key.
 In FILTER, membership and released bindings, a language-tagged literal compares
-unequal to a plain string or a well-typed number. A plain string compared with
-a number, boolean or date raises an expression error. For two distinct literal terms,
-an ill-typed literal or an unsupported datatype causes an expression error.
+unequal to every other literal except an ill-typed date or dateTime, which is an
+expression error. A plain string compared with a number, boolean or date raises
+an expression error. So do two distinct literals if either one is ill-typed or
+they have an unsupported datatype. Distinct literals of one further XSD type,
+such as `xsd:time`, are unequal.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
 

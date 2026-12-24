@@ -271,7 +271,7 @@ pub(crate) struct RequestWire {
 fn id(s: &str) -> Result<Identifier> {
     Identifier::new(s).map_err(err)
 }
-fn native(query: &str, p: &Policy, nonce: &str, key: &[u8]) -> Result<Request> {
+pub(crate) fn native(query: &str, p: &Policy, nonce: &str, key: &[u8]) -> Result<Request> {
     let plan = p.plan(query)?;
     let envelope = p.envelope_policy()?;
     let anchor = p
@@ -358,6 +358,8 @@ fn native(query: &str, p: &Policy, nonce: &str, key: &[u8]) -> Result<Request> {
     })
     .map_err(err)
 }
+/// A plan hash names a query shape, not a program. Accept a key only together
+/// with the plan hash it is pinned to in this release.
 pub(crate) fn checked_key(plan: &Plan, key: &[u8]) -> Result<()> {
     let table: Value = serde_json::from_str(crate::CATALOGUE).map_err(err)?;
     let h = hex(&plan.hash());

@@ -173,6 +173,13 @@ Omitting this prover option draws a fresh random presentation salt.
 
 ## Prover backends and catalogue
 
+A plan hash identifies a query shape. It does not identify the compiled circuit,
+which can change between releases while the hash stays the same. Program identity
+is the plan hash together with the `acirSha256` and `vkSha256` digests pinned in
+the catalogue entry. A file that differs from its digest is refused, and so is a
+stored request whose key is not the one pinned to its plan hash. An application
+that keeps its own keys must index them by both values.
+
 The default `native` backend executes pinned native binaries on the holder's
 machine, offline, as child processes. It is not a network service. Supply
 `backend: { type: 'native', nargoPath, bbPath }`, or set `SPARQ_NARGO` and

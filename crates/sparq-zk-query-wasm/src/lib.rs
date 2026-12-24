@@ -310,6 +310,61 @@ mod tests {
             "CONSTRUCT is outside the Node catalogue"
         );
     }
+    // A stored request and its digest can be internally consistent and still
+    // name the key of another program, such as one from an earlier release.
+    #[test]
+    fn a_plan_hash_never_selects_an_unpinned_verification_key() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../js/zk-query/test/fixtures/authenticated.json"
+        ))
+        .unwrap();
+        let mut wire: request::RequestWire =
+            serde_json::from_value(fixture["request"].clone()).unwrap();
+        let mut presentation = fixture["presentation"].clone();
+        let mut key = codec::bytes(&wire.verification_key).unwrap();
+        *key.last_mut().unwrap() ^= 1;
+        let stored = request::native(&wire.query, &wire.policy, &wire.nonce, &key).unwrap();
+        assert_eq!(codec::hex(&stored.plan().unwrap().hash()), wire.plan_hash);
+        assert_ne!(codec::hex(&stored.digest()), wire.digest);
+        wire.verification_key = codec::hex(&key);
+        wire.digest = codec::hex(&stored.digest());
+        wire.request_rdf = stored.canonical_rdf().into();
+        assert!(request::restore(&wire).is_ok());
+        presentation["requestDigest"] = value!(wire.digest);
+
+        let refusal = "verification key mismatch";
+        let input = serde_json::from_value(value!({
+            "request": wire, "presentation": presentation,
+        }))
+        .unwrap();
+        let store = Store(Mutex::new(vec![]));
+        assert_eq!(
+            verification::verify(
+                input,
+                |_| panic!("unpinned key reached the proof callback"),
+                &store,
+                || Ok(1),
+            )
+            .unwrap_err(),
+            refusal
+        );
+        assert!(store.0.lock().unwrap().is_empty());
+        for (operation, input) in [
+            ("holder", value!({ "request": wire, "clock": 1 })),
+            (
+                "request",
+                value!({
+                    "query": wire.query, "policy": wire.policy, "nonce": wire.nonce,
+                    "verificationKey": wire.verification_key, "clock": 1,
+                }),
+            ),
+        ] {
+            assert_eq!(
+                host_call(operation, &input.to_string()).unwrap_err(),
+                refusal
+            );
+        }
+    }
     #[test]
     fn checked_key_refuses_unknown_plan_and_counterfeit_key() {
         let fixture = input();

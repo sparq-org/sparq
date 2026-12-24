@@ -515,8 +515,10 @@ generating a witness. An interpreter capacity failure returns
 `Error::EvaluationCapacity` from both proving methods. To inspect the reason
 locally, configure `Compiler::with_capacity_diagnostics` with a callback that
 implements `UnwindSafe` and `RefUnwindSafe`. These bounds let callers keep using
-`Compiler` with `catch_unwind`. Use the plan hash to identify generated source
-and include the exact public row limit when approving requests. See the
+`Compiler` with `catch_unwind`. The plan hash identifies the source that this
+release generates. A key belongs to the plan hash and the trusted library source,
+so index stored keys by both. Include the exact public row limit when approving
+requests. See the
 [query-method contracts](references/query-method-contracts.md#holder-row-bucket-policy).
 
 The query crate's `envelope_policy::{PolicyInput, derive, public_words}` helper
