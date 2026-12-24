@@ -759,8 +759,9 @@ what is specific to that document. No sparq server implements this feature yet.
 ]
 
 #proposal("CRDT-SVC-2")[
-  A replicating service #strong[MUST] advertise the feature in its SPARQL 1.1 Service Description
-  #cite("SPARQL11-SERVICE-DESCRIPTION") with the four properties used below, and a service that does
+  A replicating service #strong[MUST] advertise the feature, to the clients that `CRDT-SVC-4` allows, in
+  its SPARQL 1.1 Service Description #cite("SPARQL11-SERVICE-DESCRIPTION") with the four properties used
+  below, and a service that does
   not implement it #strong[MUST NOT] use them. A client #strong[MUST] treat a description without
   `crdt:ReplicatedDataset` as meaning that replication is unavailable.
 ]
