@@ -574,15 +574,13 @@ jobs:
       # No compile / no files / no subprocess (mirrors perf-gate.py --self-test in bench.yml).
       - name: Self-test coverage-gate.py (ratchet + monotonicity aggregation logic)
         run: python3 scripts/coverage-gate.py --self-test
-      # sq-6vshe.6: the demotion auto-bead filer's PURE logic (id derivation +
-      # per-lane dedupe + append-only JSONL + log-tail truncation + issue-body assembly).
-      # It fires from fuzz.yml's randomized-run failure path (and any future demoted lane),
-      # so a regression in the filer must be caught HERE — on every PR — not only when a
-      # lane finally fails. Hermetic: no gh, no repo writes (mirrors coverage-gate.py
-      # --self-test; same stdlib-only, no-deps pattern as the differential filer's inline
-      # self-test in differential.yml).
-      - name: Self-test demoted-lane failure filer (id/dedupe/append/log-tail logic)
-        run: python3 scripts/ci-file-demoted-lane-failure.py --self-test
+      # The scripts that tell someone about a red nightly run only fire on a failure, so
+      # their logic is tested here, along with the rule that every `schedule:` workflow is
+      # on the nightly-alerts.yml list. Hermetic: the GitHub API is faked.
+      - name: Test the nightly failure alerts (every scheduled lane covered)
+        run: |
+          python3 scripts/tests/test_nightly_alerts.py
+          python3 scripts/bench-triage.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's
       # "Hard zone" step, which is guarded `github.event_name != 'schedule' && github.ref ==

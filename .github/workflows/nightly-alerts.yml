@@ -1,0 +1,82 @@
+# nightly-alerts — one open issue per scheduled workflow whose latest run on main failed.
+#
+# Nobody watches the nightly runs, so a red one has to reach an issue. This workflow runs
+# after each scheduled run below completes and scripts/nightly_alert.py brings that lane's
+# issue up to date: opened or updated on failure, recovery recorded on success, never closed.
+#
+# Every workflow with a `schedule:` trigger must be listed here by its `name:`;
+# scripts/tests/test_nightly_alerts.py fails otherwise.
+#
+# `workflow_run` runs this file and the script from main with a token that can write issues,
+# whatever triggered the other run. The job therefore starts only for scheduled runs, which
+# exist only on the default branch, checks out main, and takes nothing from the event but
+# the run id.
+#
+# Check what a run would file: scripts/nightly_alert.py <run id> --dry-run
+name: nightly-alerts
+
+on:
+  workflow_run:
+    types: [completed]
+    branches: [main]
+    workflows:
+      - asan
+      - Benchmarks
+      - CI
+      - codeql
+      - container-scan
+      - datalog-souffle
+      - dependency-monitoring
+      - differential-update
+      - differential
+      - feature-matrix
+      - formal-verification
+      - fuzz
+      - kani
+      - metamorph
+      - miri
+      - nightly-full-sweep
+      - notation3tests
+      - scorecard
+      - shacl-diff-fuzz
+      - slsa-builder-pin-review
+      - supply-chain
+      - xpath-differential
+      - zk-toolchain
+
+permissions:
+  contents: read
+
+jobs:
+  alert:
+    name: update the lane's issue
+    if: github.event.workflow_run.event == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # On the job, so that skipped runs never enter the group. One group per lane: two runs
+    # of one lane cannot race to open its issue, and lanes do not displace each other.
+    concurrency:
+      group: nightly-alerts-${{ github.event.workflow_run.workflow_id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read # the script
+      actions: read # the run and its jobs
+      checks: read # the jobs' error annotations
+      issues: write # the lane's issue
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Open or update the lane's issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          # Safe to repeat: the script skips a run it has already recorded.
+          for wait in 20 60 0; do
+            if python3 scripts/nightly_alert.py "$RUN_ID"; then exit 0; fi
+            sleep "$wait"
+          done
+          echo "::error::could not record scheduled run $RUN_ID"
+          exit 1

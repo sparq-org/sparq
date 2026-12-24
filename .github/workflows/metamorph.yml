@@ -35,11 +35,9 @@
 # ON FAILURE, each shard: (1) uploads the driver log — which contains the full
 # deterministic repro (VIOLATION/ENGINE-FAILURE seed lines + the FIRST FAILING
 # CASE block with replay command, queries, and graph) — as an artifact, and
-# (2) auto-files the finding via scripts/ci-file-metamorph-failure.py: a GitHub
-# issue with the repro inline (deduped per shard) + a P1 bug bead appended to
-# .beads/issues.jsonl with a BEST-EFFORT push (fail-soft on the GH013
-# protected-main ruleset rejection, exactly the differential.yml pattern; the
-# GitHub issue is the reliable channel the orchestrator's issue sweep beads from).
+# (2) reports the failing seeds, replay command and first case
+# (scripts/ci_report_finding.py). nightly-alerts.yml copies that report into the
+# lane's one open issue.
 #
 # TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like
 # differential.yml: this workflow never produces a check-run on a PR head
@@ -71,7 +69,7 @@ on:
 permissions:
   contents: read
 
-# One nightly sweep at a time; never cancel a shard mid bug-filing.
+# One nightly sweep at a time; let a running sweep finish.
 concurrency:
   group: metamorph-${{ github.ref }}
   cancel-in-progress: false
@@ -89,9 +87,6 @@ jobs:
     name: nightly metamorphic TLP/NoREC (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: write # best-effort .beads bug-bead commit-back (fail-soft on GH013)
-      issues: write # auto-file the finding as a GitHub issue with the repro inline
     strategy:
       # Run both shards even if one finds a bug — a red smoke (regression) and a
       # red nightly (fresh find) are distinct signals worth having together.
@@ -173,61 +168,22 @@ jobs:
           # and file. pipefail keeps the exit code.
           ./target/release-fast/metamorph-driver "$START" "$COUNT" 2>&1 \
             | tee "$RUNNER_TEMP/metamorph-log.txt"
-      # ── failure path: preserve the repro + auto-file the finding ────────────────
-      - name: Auto-file the finding (GitHub issue + P1 bug bead, deduped)
+      # ── failure path: report + preserve the repro ───────────────────────────────
+      - name: Report the finding (nightly-alerts.yml puts it on the lane's issue)
         if: failure()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Explicit repo for `gh issue …` (independent of the checkout's remote).
-          GH_REPO: ${{ github.repository }}
           SHARD: ${{ matrix.name }}
           START: ${{ steps.window.outputs.start }}
           COUNT: ${{ steps.window.outputs.count }}
         run: |
-          set -euo pipefail
-          python3 scripts/ci-file-metamorph-failure.py --self-test
-          python3 scripts/ci-file-metamorph-failure.py \
-            --log "$RUNNER_TEMP/metamorph-log.txt" \
-            --shard "$SHARD" \
-            --seed-start "${START:-unknown}" \
-            --count "${COUNT:-unknown}" \
-            --out-dir "$RUNNER_TEMP/metamorph-repro" \
-            --jsonl .beads/issues.jsonl \
-            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-      - name: Commit the new bug bead back to main (best-effort; fail-soft on ruleset-blocked push)
-        if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHARD: ${{ matrix.name }}
-        run: |
-          set -euo pipefail
-          if git diff --quiet -- .beads/issues.jsonl; then
-            echo "no bead appended (deduped or filing skipped) — nothing to commit."
-            exit 0
-          fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add .beads/issues.jsonl
-          git commit -m "chore(beads): auto-file metamorph P1 bug bead (${SHARD}) [skip ci]" \
-                     -m "Nightly metamorphic lane finding (sq-3dyje.9)."
-          # Best-effort push, exactly the differential.yml fail-soft pattern: the
-          # protected-main ruleset (GH013) rejects direct pushes until a bypass
-          # exists (sq-roe3); the GitHub issue filed above is the reliable channel.
-          set +e
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
-          push_rc=$?
-          set -e
-          if [ "$push_rc" -ne 0 ]; then
-            echo "::warning title=metamorph bead push declined::Could not push the auto-filed bug bead to protected main (git push exit ${push_rc}; likely GH013 ruleset rejection). The GitHub issue filed in the previous step is the durable record; the orchestrator beads it on the next issue sweep."
-            exit 0
-          fi
-          echo "pushed the auto-filed bug bead to main."
+          python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/metamorph-log.txt" \
+            --title "TLP/NoREC oracles, shard $SHARD" \
+            --replay "cargo run -p sparq-metamorph --bin metamorph-driver -- {seed} {count}" \
+            --seed-start "$START" --count "$COUNT"
       - name: Upload the repro artifact (log + parsed seed/queries/graph)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: metamorph-repro-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/metamorph-log.txt
-            ${{ runner.temp }}/metamorph-repro/
+          path: ${{ runner.temp }}/metamorph-log.txt
           if-no-files-found: warn
