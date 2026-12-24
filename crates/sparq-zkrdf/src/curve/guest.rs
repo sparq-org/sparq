@@ -2,10 +2,11 @@
 //! whose field operations are zkVM instructions.
 use bls12_381::{G1Affine, G2Affine, G2Projective};
 use elliptic_curve::hash2curve::ExpandMsgXmd;
-use std::sync::LazyLock;
 
 mod field;
+mod generator;
 mod pairing;
+mod points;
 mod raw;
 #[cfg(test)]
 mod tests;
@@ -65,40 +66,55 @@ pub(super) fn large_sum(_: &[Point], _: &[Scalar]) -> Option<Point> {
     None
 }
 
-/// An issuer key in the second source group, never the identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Key(G2Affine);
+/// An issuer key in the second source group, never the identity, with its
+/// encoding, which is the only one of the point.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Key {
+    bytes: [u8; 96],
+    point: pairing::G2,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Key {}
 
 impl Key {
     pub(crate) fn of(secret: &Scalar) -> Self {
-        Self((G2Projective::generator() * secret).into())
+        let point = G2Affine::from(G2Projective::generator() * secret);
+        Self::from_bytes(&point.to_compressed()).expect("a point of the group")
     }
 
     pub(crate) fn from_bytes(bytes: &[u8; 96]) -> Option<Self> {
-        let key = Option::<G2Affine>::from(G2Affine::from_compressed(bytes))?;
-        (!bool::from(key.is_identity())).then_some(Self(key))
+        let point = points::g2(bytes)?;
+        Some(Self {
+            bytes: *bytes,
+            point,
+        })
     }
 
     pub(crate) fn to_bytes(self) -> [u8; 96] {
-        self.0.to_compressed()
+        self.bytes
     }
 }
 
 /// Whether the product of e(a, key) over all pairs equals e(b, generator).
 pub(crate) fn pairings(pairs: &[(Key, Point)], b: &Point) -> bool {
-    static GENERATOR: LazyLock<Vec<pairing::Line>> = LazyLock::new(|| {
-        let generator = twist(&G2Affine::generator()).expect("a point");
-        pairing::lines(&generator).expect("a point of prime order")
-    });
     let keys: Option<Vec<_>> = pairs
         .iter()
-        .map(|(key, _)| pairing::lines(&twist(&key.0)?))
+        .map(|(key, _)| pairing::lines(&key.point))
         .collect();
     let Some(keys) = keys else {
         return false;
     };
     let points: Vec<_> = pairs.iter().map(|(_, a)| *a).chain([-b]).collect();
-    let lines = keys.iter().map(Vec::as_slice).chain([GENERATOR.as_slice()]);
+    let lines = keys
+        .iter()
+        .map(Vec::as_slice)
+        .chain([generator::GENERATOR.as_slice()]);
     // The identity pairs to one.
     let terms: Option<Vec<_>> = normalize(&points)
         .iter()
@@ -119,19 +135,5 @@ fn affine(point: &G1Affine) -> Option<pairing::G1> {
     Some(pairing::G1 {
         x: coordinate(0)?,
         y: coordinate(1)?,
-    })
-}
-
-fn twist(point: &G2Affine) -> Option<pairing::G2> {
-    let bytes = point.to_uncompressed();
-    let coordinate = |i: usize| {
-        let mut c: [u8; 48] = bytes[48 * i..][..48].try_into().expect("48 bytes");
-        c[0] &= 0x1f;
-        field::Fp::from_bytes(&c)
-    };
-    let pair = |i: usize| Some(field::Fp2::new(coordinate(i + 1)?, coordinate(i)?));
-    Some(pairing::G2 {
-        x: pair(0)?,
-        y: pair(2)?,
     })
 }

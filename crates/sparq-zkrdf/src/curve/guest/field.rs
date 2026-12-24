@@ -37,7 +37,13 @@ impl Canonical {
 
 impl Fp {
     pub(crate) const ZERO: Self = Self([0; 12]);
-    pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    pub(crate) const ONE: Self = Self::from_small(1);
+
+    pub(crate) const fn from_small(value: u32) -> Self {
+        let mut limbs = [0; 12];
+        limbs[0] = value;
+        Self(limbs)
+    }
 
     /// A big-endian encoding below the modulus.
     pub(crate) fn from_bytes(bytes: &[u8; 48]) -> Option<Self> {
@@ -74,6 +80,19 @@ impl Fp {
         Self::ZERO.sub(self)
     }
 
+    /// A square root, if there is one. The prime is 3 modulo 4, so it is a
+    /// power, checked by squaring.
+    pub(crate) fn sqrt(&self) -> Option<Self> {
+        let mut root = Self::ONE;
+        for i in (0..384).rev() {
+            root = root.mul(&root);
+            if SQRT_EXPONENT[i / 32] >> (i % 32) & 1 == 1 {
+                root = root.mul(self);
+            }
+        }
+        (root.mul(&root).canonical() == self.canonical()).then_some(root)
+    }
+
     /// None for zero, which has no proof in the zkVM.
     pub(crate) fn invert(&self) -> Option<Self> {
         if self.canonical().is_zero() {
@@ -85,13 +104,22 @@ impl Fp {
     }
 }
 
+// (p + 1) / 4 and (p + 1) / 2.
+#[rustfmt::skip]
+const SQRT_EXPONENT: Limbs = [0xffff_eaab, 0xee7f_bfff, 0xac54_ffff, 0x07aa_ffff, 0x3dac_3d89, 0xd9cc_34a8, 0x3ce1_44af, 0xd91d_d2e1, 0x90d2_eb35, 0x92c6_e9ed, 0x8e5f_f9a6, 0x0680_447a];
+#[rustfmt::skip]
+const HALF: Fp = Fp([0xffff_d556, 0xdcff_7fff, 0x58a9_ffff, 0x0f55_ffff, 0x7b58_7b12, 0xb398_6950, 0x79c2_895f, 0xb23b_a5c2, 0x21a5_d66b, 0x258d_d3db, 0x1cbf_f34d, 0x0d00_88f5]);
+
 /// c0 + c1 u.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Fp2([Limbs; 2]);
 
+// Methods named `_into` write to an output that is no input. In the zkVM a
+// copy of a large value costs more than the arithmetic, so hot paths use them.
 impl Fp2 {
     pub(crate) const ZERO: Self = Self([[0; 12]; 2]);
     pub(crate) const ONE: Self = Self([Fp::ONE.0, [0; 12]]);
+    const XI: Self = Self([Fp::ONE.0, Fp::ONE.0]);
     /// 1 / xi = (1 - u) / 2.
     #[rustfmt::skip]
     pub(crate) const XI_INVERSE: Self = Self([
@@ -99,8 +127,12 @@ impl Fp2 {
         [0xffff_d555, 0xdcff_7fff, 0x58a9_ffff, 0x0f55_ffff, 0x7b58_7b12, 0xb398_6950, 0x79c2_895f, 0xb23b_a5c2, 0x21a5_d66b, 0x258d_d3db, 0x1cbf_f34d, 0x0d00_88f5],
     ]);
 
-    pub(crate) fn new(c0: Fp, c1: Fp) -> Self {
+    pub(crate) const fn new(c0: Fp, c1: Fp) -> Self {
         Self([c0.0, c1.0])
+    }
+
+    pub(crate) const fn from_limbs(limbs: [Limbs; 2]) -> Self {
+        Self(limbs)
     }
 
     pub(crate) fn c0(&self) -> Fp {
@@ -119,21 +151,44 @@ impl Fp2 {
         self.canonical().iter().all(Canonical::is_zero)
     }
 
+    pub(crate) fn add_into(&self, other: &Self, out: &mut Self) {
+        raw::add2(&self.0, &other.0, &mut out.0);
+    }
+
+    pub(crate) fn sub_into(&self, other: &Self, out: &mut Self) {
+        raw::sub2(&self.0, &other.0, &mut out.0);
+    }
+
+    pub(crate) fn mul_into(&self, other: &Self, out: &mut Self) {
+        raw::mul2(&self.0, &other.0, &mut out.0);
+    }
+
+    /// The product with xi = u + 1.
+    pub(crate) fn mul_xi_into(&self, out: &mut Self) {
+        self.mul_into(&Self::XI, out);
+    }
+
+    /// The Frobenius map.
+    pub(crate) fn conjugate_into(&self, out: &mut Self) {
+        out.0[0] = self.0[0];
+        raw::sub(&[0; 12], &self.0[1], &mut out.0[1]);
+    }
+
     pub(crate) fn add(&self, other: &Self) -> Self {
         let mut out = Self::ZERO;
-        raw::add2(&self.0, &other.0, &mut out.0);
+        self.add_into(other, &mut out);
         out
     }
 
     pub(crate) fn sub(&self, other: &Self) -> Self {
         let mut out = Self::ZERO;
-        raw::sub2(&self.0, &other.0, &mut out.0);
+        self.sub_into(other, &mut out);
         out
     }
 
     pub(crate) fn mul(&self, other: &Self) -> Self {
         let mut out = Self::ZERO;
-        raw::mul2(&self.0, &other.0, &mut out.0);
+        self.mul_into(other, &mut out);
         out
     }
 
@@ -153,14 +208,40 @@ impl Fp2 {
         self.mul(&Self([other.0, [0; 12]]))
     }
 
-    /// The product with xi = u + 1.
     pub(crate) fn mul_xi(&self) -> Self {
-        Self::new(self.c0().sub(&self.c1()), self.c0().add(&self.c1()))
+        self.mul(&Self::XI)
     }
 
-    /// The Frobenius map.
     pub(crate) fn conjugate(&self) -> Self {
-        Self::new(self.c0(), self.c1().neg())
+        let mut out = Self::ZERO;
+        self.conjugate_into(&mut out);
+        out
+    }
+
+    /// Whether the value exceeds that of its negation, by the second
+    /// coefficient and then the first.
+    pub(crate) fn is_large(&self) -> bool {
+        let [c0, c1] = self.canonical();
+        c1.is_large() || (c1.is_zero() && c0.is_large())
+    }
+
+    /// A square root, if there is one, from square roots in Fp: with the
+    /// norm n = a0^2 + a1^2, the root x0 + x1 u has x0^2 = (a0 +- sqrt(n)) / 2
+    /// and x1 = a1 / (2 x0). The result is checked by squaring.
+    pub(crate) fn sqrt(&self) -> Option<Self> {
+        let [a0, a1] = [self.c0(), self.c1()];
+        let root = if a1.canonical().is_zero() {
+            match a0.sqrt() {
+                Some(root) => Self::new(root, Fp::ZERO),
+                None => Self::new(Fp::ZERO, a0.neg().sqrt()?),
+            }
+        } else {
+            let norm = a0.mul(&a0).add(&a1.mul(&a1)).sqrt()?;
+            let x0 = a0.add(&norm).mul(&HALF).sqrt();
+            let x0 = x0.or_else(|| a0.sub(&norm).mul(&HALF).sqrt())?;
+            Self::new(x0, a1.mul(&x0.add(&x0).invert()?))
+        };
+        (root.square().canonical() == self.canonical()).then_some(root)
     }
 
     pub(crate) fn invert(&self) -> Option<Self> {
@@ -178,48 +259,86 @@ impl Fp6 {
     pub(crate) const ZERO: Self = Self([Fp2::ZERO; 3]);
     pub(crate) const ONE: Self = Self([Fp2::ONE, Fp2::ZERO, Fp2::ZERO]);
 
-    pub(crate) fn add(&self, other: &Self) -> Self {
-        let [a, b] = [&self.0, &other.0];
-        Self([a[0].add(&b[0]), a[1].add(&b[1]), a[2].add(&b[2])])
+    pub(crate) fn add_into(&self, other: &Self, out: &mut Self) {
+        for ((a, b), c) in self.0.iter().zip(&other.0).zip(&mut out.0) {
+            a.add_into(b, c);
+        }
     }
 
-    pub(crate) fn sub(&self, other: &Self) -> Self {
-        let [a, b] = [&self.0, &other.0];
-        Self([a[0].sub(&b[0]), a[1].sub(&b[1]), a[2].sub(&b[2])])
-    }
-
-    pub(crate) fn neg(&self) -> Self {
-        Self::ZERO.sub(self)
+    pub(crate) fn sub_into(&self, other: &Self, out: &mut Self) {
+        for ((a, b), c) in self.0.iter().zip(&other.0).zip(&mut out.0) {
+            a.sub_into(b, c);
+        }
     }
 
     // An addition costs about as much as a multiplication, so the schoolbook
     // product beats Karatsuba.
-    pub(crate) fn mul(&self, other: &Self) -> Self {
+    pub(crate) fn mul_into(&self, other: &Self, out: &mut Self) {
         let [a0, a1, a2] = &self.0;
         let [b0, b1, b2] = &other.0;
-        let (a1x, a2x) = (a1.mul_xi(), a2.mul_xi());
-        Self([
-            a0.mul(b0).add(&a1x.mul(b2)).add(&a2x.mul(b1)),
-            a0.mul(b1).add(&a1.mul(b0)).add(&a2x.mul(b2)),
-            a0.mul(b2).add(&a1.mul(b1)).add(&a2.mul(b0)),
-        ])
+        let [c0, c1, c2] = &mut out.0;
+        let [mut s, mut t, mut u] = [Fp2::ZERO; 3];
+        // a0 b0 + xi (a1 b2 + a2 b1)
+        a1.mul_into(b2, &mut s);
+        a2.mul_into(b1, &mut t);
+        s.add_into(&t, &mut u);
+        u.mul_xi_into(&mut s);
+        a0.mul_into(b0, &mut t);
+        s.add_into(&t, c0);
+        // a0 b1 + a1 b0 + xi a2 b2
+        a2.mul_into(b2, &mut s);
+        s.mul_xi_into(&mut t);
+        a0.mul_into(b1, &mut s);
+        s.add_into(&t, &mut u);
+        a1.mul_into(b0, &mut s);
+        s.add_into(&u, c1);
+        // a0 b2 + a1 b1 + a2 b0
+        a0.mul_into(b2, &mut s);
+        a1.mul_into(b1, &mut t);
+        s.add_into(&t, &mut u);
+        a2.mul_into(b0, &mut s);
+        s.add_into(&u, c2);
     }
 
     /// The product with b1 v + b2 v^2.
-    pub(crate) fn mul_12(&self, b1: &Fp2, b2: &Fp2) -> Self {
+    fn mul_12_into(&self, b1: &Fp2, b2: &Fp2, out: &mut Self) {
         let [a0, a1, a2] = &self.0;
-        let (a1x, a2x) = (a1.mul_xi(), a2.mul_xi());
-        Self([
-            a1x.mul(b2).add(&a2x.mul(b1)),
-            a0.mul(b1).add(&a2x.mul(b2)),
-            a0.mul(b2).add(&a1.mul(b1)),
-        ])
+        let [c0, c1, c2] = &mut out.0;
+        let [mut s, mut t, mut u] = [Fp2::ZERO; 3];
+        // xi (a1 b2 + a2 b1)
+        a1.mul_into(b2, &mut s);
+        a2.mul_into(b1, &mut t);
+        s.add_into(&t, &mut u);
+        u.mul_xi_into(c0);
+        // a0 b1 + xi a2 b2
+        a2.mul_into(b2, &mut s);
+        s.mul_xi_into(&mut t);
+        a0.mul_into(b1, &mut s);
+        s.add_into(&t, c1);
+        // a0 b2 + a1 b1
+        a0.mul_into(b2, &mut s);
+        a1.mul_into(b1, &mut t);
+        s.add_into(&t, c2);
     }
 
     /// The product with v.
-    pub(crate) fn mul_v(&self) -> Self {
+    fn mul_v_into(&self, out: &mut Self) {
         let [a0, a1, a2] = &self.0;
-        Self([a2.mul_xi(), *a0, *a1])
+        a2.mul_xi_into(&mut out.0[0]);
+        out.0[1] = *a0;
+        out.0[2] = *a1;
+    }
+
+    fn neg(&self) -> Self {
+        let mut out = Self::ZERO;
+        Self::ZERO.sub_into(self, &mut out);
+        out
+    }
+
+    fn mul(&self, other: &Self) -> Self {
+        let mut out = Self::ZERO;
+        self.mul_into(other, &mut out);
+        out
     }
 
     pub(crate) fn invert(&self) -> Option<Self> {
@@ -238,6 +357,7 @@ impl Fp6 {
 pub(crate) struct Fp12(pub(crate) [Fp6; 2]);
 
 impl Fp12 {
+    pub(crate) const ZERO: Self = Self([Fp6::ZERO; 2]);
     pub(crate) const ONE: Self = Self([Fp6::ONE, Fp6::ZERO]);
 
     pub(crate) fn is_one(&self) -> bool {
@@ -249,30 +369,70 @@ impl Fp12 {
             .all(|(i, c)| c.canonical() == if i == 0 { one } else { zero })
     }
 
-    pub(crate) fn mul(&self, other: &Self) -> Self {
+    // Karatsuba saves an Fp6 product for some additions here.
+    pub(crate) fn mul_into(&self, other: &Self, out: &mut Self) {
         let [a0, a1] = &self.0;
         let [b0, b1] = &other.0;
-        let low = a0.mul(b0);
-        let high = a1.mul(b1);
-        let cross = a0.add(a1).mul(&b0.add(b1)).sub(&low).sub(&high);
-        Self([low.add(&high.mul_v()), cross])
+        let [c0, c1] = &mut out.0;
+        let [mut low, mut high, mut s, mut t] = [Fp6::ZERO; 4];
+        a0.mul_into(b0, &mut low);
+        a1.mul_into(b1, &mut high);
+        a0.add_into(a1, &mut s);
+        b0.add_into(b1, &mut t);
+        s.mul_into(&t, c1);
+        c1.sub_into(&low, &mut s);
+        s.sub_into(&high, c1);
+        high.mul_v_into(&mut t);
+        low.add_into(&t, c0);
     }
 
-    pub(crate) fn square(&self) -> Self {
+    pub(crate) fn square_into(&self, out: &mut Self) {
         let [a0, a1] = &self.0;
-        let product = a0.mul(a1);
-        let sum = a0.add(a1).mul(&a0.add(&a1.mul_v()));
-        let c0 = sum.sub(&product).sub(&product.mul_v());
-        Self([c0, product.add(&product)])
+        let [c0, c1] = &mut out.0;
+        let [mut product, mut s, mut t, mut u] = [Fp6::ZERO; 4];
+        // (a0 + a1) (a0 + a1 v) - a0 a1 - a0 a1 v and 2 a0 a1.
+        a0.mul_into(a1, &mut product);
+        a0.add_into(a1, &mut s);
+        a1.mul_v_into(&mut t);
+        a0.add_into(&t, &mut u);
+        s.mul_into(&u, c1);
+        c1.sub_into(&product, &mut s);
+        product.mul_v_into(&mut t);
+        s.sub_into(&t, c0);
+        product.add_into(&product, c1);
     }
 
     /// The product with 1 + (b1 v + b2 v^2) w, the form of every line.
-    pub(crate) fn mul_line(&self, b1: &Fp2, b2: &Fp2) -> Self {
+    pub(crate) fn mul_line_into(&self, b1: &Fp2, b2: &Fp2, out: &mut Self) {
         let [a0, a1] = &self.0;
-        Self([
-            a0.add(&a1.mul_12(b1, b2).mul_v()),
-            a1.add(&a0.mul_12(b1, b2)),
-        ])
+        let [c0, c1] = &mut out.0;
+        let [mut s, mut t] = [Fp6::ZERO; 2];
+        a1.mul_12_into(b1, b2, &mut s);
+        s.mul_v_into(&mut t);
+        a0.add_into(&t, c0);
+        a0.mul_12_into(b1, b2, &mut s);
+        a1.add_into(&s, c1);
+    }
+
+    /// The square in the cyclotomic subgroup, after Granger and Scott,
+    /// "Faster squaring in the cyclotomic subgroup of sixth degree
+    /// extensions", PKC 2010, as three squarings in Fp4.
+    pub(crate) fn cyclotomic_square_into(&self, out: &mut Self) {
+        let [[z0, z4, z3], [z2, z1, z5]] = [&self.0[0].0, &self.0[1].0];
+        let [c0, c1] = &mut out.0;
+        let [o0, o4, o3] = &mut c0.0;
+        let [o2, o1, o5] = &mut c1.0;
+        let [mut t0, mut t1, mut s] = [Fp2::ZERO; 3];
+        fp4_square(z0, z1, &mut t0, &mut t1);
+        combine(&t0, z0, false, o0);
+        combine(&t1, z1, true, o1);
+        fp4_square(z2, z3, &mut t0, &mut t1);
+        combine(&t0, z4, false, o4);
+        combine(&t1, z5, true, o5);
+        fp4_square(z4, z5, &mut t0, &mut t1);
+        combine(&t0, z3, false, o3);
+        t1.mul_xi_into(&mut s);
+        combine(&s, z2, true, o2);
     }
 
     /// The p^6 power, which inverts elements of the cyclotomic subgroup.
@@ -280,9 +440,18 @@ impl Fp12 {
         Self([self.0[0], self.0[1].neg()])
     }
 
+    pub(crate) fn mul(&self, other: &Self) -> Self {
+        let mut out = Self::ZERO;
+        self.mul_into(other, &mut out);
+        out
+    }
+
     pub(crate) fn invert(&self) -> Option<Self> {
         let [a0, a1] = &self.0;
-        let norm = a0.mul(a0).sub(&a1.mul(a1).mul_v());
+        let mut high = Fp6::ZERO;
+        a1.mul(a1).mul_v_into(&mut high);
+        let mut norm = Fp6::ZERO;
+        a0.mul(a0).sub_into(&high, &mut norm);
         let inverse = norm.invert()?;
         Some(Self([a0.mul(&inverse), a1.mul(&inverse).neg()]))
     }
@@ -290,40 +459,44 @@ impl Fp12 {
     /// The p-th power: the coefficient of w^i is conjugated and multiplied
     /// by w^(i (p - 1)).
     pub(crate) fn frobenius(&self) -> Self {
-        let mut out = *self;
-        for (i, c) in out.0.iter_mut().flat_map(|c| c.0.iter_mut()).enumerate() {
+        let mut out = Self::ZERO;
+        let mut conjugate = Fp2::ZERO;
+        let pairs = self.0.iter().flat_map(|c| &c.0);
+        let outputs = out.0.iter_mut().flat_map(|c| &mut c.0);
+        for (i, (c, o)) in pairs.zip(outputs).enumerate() {
             let power = if i < 3 { 2 * i } else { 2 * (i - 3) + 1 };
-            *c = c.conjugate();
-            if power > 0 {
-                *c = c.mul(&frobenius_coefficient(power));
+            if power == 0 {
+                c.conjugate_into(o);
+            } else {
+                c.conjugate_into(&mut conjugate);
+                conjugate.mul_into(&frobenius_coefficient(power), o);
             }
         }
         out
     }
-
-    /// The square in the cyclotomic subgroup, after Granger and Scott,
-    /// "Faster squaring in the cyclotomic subgroup of sixth degree
-    /// extensions", PKC 2010, as three squarings in Fp4.
-    pub(crate) fn cyclotomic_square(&self) -> Self {
-        let [[z0, z4, z3], [z2, z1, z5]] = [self.0[0].0, self.0[1].0];
-        let (t0, t1) = fp4_square(&z0, &z1);
-        let (t2, t3) = fp4_square(&z2, &z3);
-        let (t4, t5) = fp4_square(&z4, &z5);
-        // 3 t - 2 z or 3 t + 2 z.
-        let minus = |t: &Fp2, z: &Fp2| t.sub(z).double().add(t);
-        let plus = |t: &Fp2, z: &Fp2| t.add(z).double().add(t);
-        let t5x = t5.mul_xi();
-        Self([
-            Fp6([minus(&t0, &z0), minus(&t2, &z4), minus(&t4, &z3)]),
-            Fp6([plus(&t5x, &z2), plus(&t1, &z1), plus(&t3, &z5)]),
-        ])
-    }
 }
 
-// (a + b s)^2 with s^2 = xi.
-fn fp4_square(a: &Fp2, b: &Fp2) -> (Fp2, Fp2) {
-    let product = a.mul(b);
-    (a.square().add(&b.square().mul_xi()), product.double())
+// (a + b s)^2 = a^2 + xi b^2 + 2 a b s with s^2 = xi.
+fn fp4_square(a: &Fp2, b: &Fp2, c0: &mut Fp2, c1: &mut Fp2) {
+    let [mut s, mut t] = [Fp2::ZERO; 2];
+    b.mul_into(b, &mut s);
+    s.mul_xi_into(&mut t);
+    a.mul_into(a, &mut s);
+    s.add_into(&t, c0);
+    a.mul_into(b, &mut s);
+    s.add_into(&s, c1);
+}
+
+// 3 t + 2 z or 3 t - 2 z.
+fn combine(t: &Fp2, z: &Fp2, plus: bool, out: &mut Fp2) {
+    let [mut s, mut u] = [Fp2::ZERO; 2];
+    if plus {
+        t.add_into(z, &mut s);
+    } else {
+        t.sub_into(z, &mut s);
+    }
+    s.add_into(&s, &mut u);
+    u.add_into(t, out);
 }
 
 // w^(i (p - 1)) = xi^(i (p - 1) / 6) for i from 1 to 5.

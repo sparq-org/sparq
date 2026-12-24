@@ -5,6 +5,7 @@
 //! factors in proper subfields of Fp12, which the final exponentiation maps to
 //! one, so that its constant coefficient is one.
 use super::field::{Fp, Fp12, Fp2};
+use super::raw::Limbs;
 
 /// The absolute value of the curve parameter x, which is negative.
 const X: u64 = 0xd201_0000_0001_0000;
@@ -33,6 +34,18 @@ pub(crate) struct Line {
 }
 
 impl Line {
+    pub(crate) const fn from_limbs(limbs: [[Limbs; 2]; 2]) -> Self {
+        Self {
+            slope: Fp2::from_limbs(limbs[0]),
+            constant: Fp2::from_limbs(limbs[1]),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canonical(&self) -> [[super::field::Canonical; 2]; 2] {
+        [self.slope.canonical(), self.constant.canonical()]
+    }
+
     fn through(slope: Fp2, point: &G2) -> Self {
         let constant = slope.mul(&point.x).sub(&point.y);
         Self { slope, constant }
@@ -46,9 +59,12 @@ fn steps() -> impl Iterator<Item = bool> {
 }
 
 /// The lines of the Miller loop of a point of prime order, in the order the
-/// loop uses them, or None in the exceptional cases, which need a point of
-/// another order.
-pub(crate) fn lines(q: &G2) -> Option<Vec<Line>> {
+/// loop uses them, with the point times |x| that the loop reaches.
+///
+/// None in the exceptional cases of affine sums, a doubling of a point of
+/// order two or a sum with plus or minus the point. They need a point whose
+/// order divides a number from 2 to |x| + 1, so never one of order r.
+pub(crate) fn walk(q: &G2) -> Option<(Vec<Line>, G2)> {
     let mut lines = Vec::with_capacity(68);
     let mut t = *q;
     for add in steps() {
@@ -57,7 +73,11 @@ pub(crate) fn lines(q: &G2) -> Option<Vec<Line>> {
             lines.push(sum(&mut t, q)?);
         }
     }
-    Some(lines)
+    Some((lines, t))
+}
+
+pub(crate) fn lines(q: &G2) -> Option<Vec<Line>> {
+    walk(q).map(|(lines, _)| lines)
 }
 
 fn double(t: &mut G2) -> Option<Line> {
@@ -97,10 +117,11 @@ impl Evaluation {
         Some(Self { s, t })
     }
 
-    fn apply(&self, f: &mut Fp12, line: &Line) {
-        let b1 = line.constant.mul(&self.s);
-        let b2 = line.slope.mul(&self.t);
-        *f = f.mul_line(&b1, &b2);
+    fn apply(&self, f: &Fp12, line: &Line, out: &mut Fp12) {
+        let [mut b1, mut b2] = [Fp2::ZERO; 2];
+        line.constant.mul_into(&self.s, &mut b1);
+        line.slope.mul_into(&self.t, &mut b2);
+        f.mul_line_into(&b1, &b2, out);
     }
 }
 
@@ -120,20 +141,24 @@ pub(super) fn miller_loop(pairs: &[(G1, &[Line])]) -> Option<Fp12> {
         .iter()
         .map(|(p, _)| Evaluation::new(p))
         .collect::<Option<_>>()?;
-    let mut f = Fp12::ONE;
+    // Two buffers that trade places after each step, to avoid copies.
+    let [mut a, mut b] = [Fp12::ONE, Fp12::ZERO];
+    let (mut f, mut spare) = (&mut a, &mut b);
     let mut index = 0;
     for (i, add) in steps().enumerate() {
         if i > 0 {
-            f = f.square();
+            f.square_into(spare);
+            std::mem::swap(&mut f, &mut spare);
         }
         for _ in 0..1 + usize::from(add) {
             for (evaluation, (_, lines)) in evaluations.iter().zip(pairs) {
-                evaluation.apply(&mut f, &lines[index]);
+                evaluation.apply(f, &lines[index], spare);
+                std::mem::swap(&mut f, &mut spare);
             }
             index += 1;
         }
     }
-    Some(f)
+    Some(*f)
 }
 
 // f^(3 (p^12 - 1) / r). Three is prime to r, so its test for one is the usual
@@ -153,16 +178,21 @@ pub(super) fn final_exponentiation(f: &Fp12) -> Option<Fp12> {
     let d = power(&power(&c))
         .mul(&c.frobenius().frobenius())
         .mul(&c.conjugate());
-    Some(d.mul(&y.cyclotomic_square()).mul(&y))
+    let mut square = Fp12::ZERO;
+    y.cyclotomic_square_into(&mut square);
+    Some(d.mul(&square).mul(&y))
 }
 
 // g^x for g in the cyclotomic subgroup.
 pub(super) fn power(g: &Fp12) -> Fp12 {
-    let mut out = *g;
+    let [mut a, mut b] = [*g, Fp12::ZERO];
+    let (mut out, mut spare) = (&mut a, &mut b);
     for add in steps() {
-        out = out.cyclotomic_square();
+        out.cyclotomic_square_into(spare);
+        std::mem::swap(&mut out, &mut spare);
         if add {
-            out = out.mul(g);
+            out.mul_into(g, spare);
+            std::mem::swap(&mut out, &mut spare);
         }
     }
     out.conjugate()

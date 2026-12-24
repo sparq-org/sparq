@@ -153,15 +153,20 @@ fn fp12_agrees_with_polynomials_in_w() {
     for _ in 0..8 {
         let (a, b) = (random12(), random12());
         assert!(same(&a.mul(&b), &narrow(&wide_mul(&wide(&a), &wide(&b)))));
-        assert!(same(&a.square(), &a.mul(&a)));
+        let mut square = Fp12::ZERO;
+        a.square_into(&mut square);
+        assert!(same(&square, &a.mul(&a)));
         let inverse = a.invert().unwrap();
         assert!(a.mul(&inverse).is_one());
         let six = Fp6([own2(&random2()), own2(&random2()), own2(&random2())]);
-        let inverse = six.invert().unwrap();
-        assert!(Fp12([six.mul(&inverse), Fp6::ZERO]).is_one());
+        let mut product = Fp6::ZERO;
+        six.mul_into(&six.invert().unwrap(), &mut product);
+        assert!(Fp12([product, Fp6::ZERO]).is_one());
         let [b1, b2] = [own2(&random2()), own2(&random2())];
         let line = Fp12([Fp6::ONE, Fp6([Fp2::ZERO, b1, b2])]);
-        assert!(same(&a.mul_line(&b1, &b2), &a.mul(&line)));
+        let mut product = Fp12::ZERO;
+        a.mul_line_into(&b1, &b2, &mut product);
+        assert!(same(&product, &a.mul(&line)));
         // The p-th power.
         let mut power = Fp12::ONE;
         let mut base = a;
@@ -173,7 +178,7 @@ fn fp12_agrees_with_polynomials_in_w() {
             if bit == 1 {
                 power = power.mul(&base);
             }
-            base = base.square();
+            base = base.mul(&base);
         }
         assert!(same(&a.frobenius(), &power));
         assert!(!a.is_one());
@@ -187,7 +192,9 @@ fn cyclotomic_squares_agree() {
     let f = random12();
     let f = f.conjugate().mul(&f.invert().unwrap());
     let g = f.frobenius().frobenius().mul(&f);
-    assert!(same(&g.cyclotomic_square(), &g.square()));
+    let mut square = Fp12::ZERO;
+    g.cyclotomic_square_into(&mut square);
+    assert!(same(&square, &g.mul(&g)));
     assert!(same(&g.conjugate().mul(&g), &Fp12::ONE));
 }
 
@@ -282,4 +289,91 @@ fn exceptional_points_are_refused() {
         y: Fp2::ONE,
     };
     let _ = pairing::lines(&small);
+}
+
+#[test]
+fn keys_decode_like_bls12_381() {
+    let key = |bytes: &[u8; 96]| {
+        let own = super::Key::from_bytes(bytes).map(|key| key.to_bytes());
+        let other = Option::<G2Affine>::from(G2Affine::from_compressed(bytes));
+        let other = other.filter(|p| !bool::from(p.is_identity()));
+        assert_eq!(own, other.map(|p| p.to_compressed()), "{bytes:02x?}");
+        own.is_some()
+    };
+    for _ in 0..4 {
+        let valid = G2Projective::random(OsRng).to_affine().to_compressed();
+        assert!(key(&valid));
+        let edit = |i: usize, mask: u8| {
+            let mut bytes = valid;
+            bytes[i] ^= mask;
+            bytes
+        };
+        // The other root, no compression flag, an identity flag.
+        assert!(key(&edit(0, 0x20)));
+        for mask in [0x80, 0x40, 0xc0] {
+            assert!(!key(&edit(0, mask)));
+        }
+        // Points of the twist outside the group, and x without a point.
+        let accepted = (0..=255).filter(|&i| key(&edit(95, i))).count();
+        assert_eq!(accepted, 1);
+        let accepted = (0..64).filter(|&i| key(&edit(47, i))).count();
+        assert_eq!(accepted, 1);
+    }
+    let mut identity = [0; 96];
+    identity[0] = 0xc0;
+    assert!(!key(&identity));
+    // Coordinates that are not reduced.
+    let mut large = [0xff; 96];
+    large[0] = 0x9f;
+    assert!(!key(&large));
+    let mut bytes = G2Affine::generator().to_compressed();
+    bytes[48..].copy_from_slice(&MODULUS_BYTES);
+    assert!(!key(&bytes));
+    // A coefficient x1 of zero, which takes the other square roots in Fp.
+    for x in 0..64u8 {
+        let mut bytes = [0; 96];
+        bytes[0] = 0x80;
+        bytes[95] = x;
+        key(&bytes);
+        bytes[0] = 0xa0;
+        key(&bytes);
+    }
+}
+
+#[test]
+fn square_roots_agree() {
+    for a in samples() {
+        let root = own(&a).sqrt().map(|r| back(&r).square());
+        assert_eq!(root.is_some(), bool::from(a.sqrt().is_some()));
+        assert!(root.is_none_or(|r| r == a));
+        let b = RFp2 {
+            c0: a,
+            c1: RFp::random(OsRng),
+        };
+        for v in [
+            b,
+            b.square(),
+            RFp2 {
+                c0: a,
+                c1: RFp::ZERO,
+            },
+            RFp2 {
+                c0: a.square(),
+                c1: RFp::ZERO,
+            },
+        ] {
+            let root = own2(&v).sqrt().map(|r| back2(&r).square());
+            assert_eq!(root.is_some(), bool::from(v.sqrt().is_some()));
+            assert!(root.is_none_or(|r| r == v));
+        }
+    }
+}
+
+#[test]
+fn generator_lines_are_the_computed_ones() {
+    let lines = pairing::lines(&g2(&G2Affine::generator())).unwrap();
+    let constants = super::generator::GENERATOR
+        .iter()
+        .map(pairing::Line::canonical);
+    assert!(lines.iter().map(pairing::Line::canonical).eq(constants));
 }
