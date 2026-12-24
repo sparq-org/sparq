@@ -357,7 +357,7 @@ mod tests {
     /// `a > b` across a spread of values incl. edges, several honest-majority party
     /// counts. Deterministic seeds so the simulation reproduces.
     #[test]
-    fn differential_malicious_greater_than() {
+    fn differential_tamper_evident_greater_than() {
         let cases: &[(u64, u64)] = &[
             (0, 0),
             (1, 0),
@@ -393,7 +393,7 @@ mod tests {
 
     /// THE differential against a public threshold (the four-flatmates £100k path).
     #[test]
-    fn differential_malicious_threshold() {
+    fn differential_tamper_evident_threshold() {
         let cases: &[(u64, u64)] = &[
             (0, 0),
             (100_001, 100_000),

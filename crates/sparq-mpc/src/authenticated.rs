@@ -358,7 +358,7 @@ impl AuthenticatedShare {
     /// The MAC sharing `[α·x]` (degree-`t`). **`pub(crate)` — deliberately NOT
     /// public.** Reconstructed, it yields `α·x`; in SPDZ-style authenticated
     /// sharing a single MAC is NEVER opened on its own — `α·x` is only ever consumed
-    /// INSIDE the (future) batched MAC-check (sq-km34.4) as a random linear
+    /// INSIDE the batched MAC-check (sq-km34.4) as a random linear
     /// combination, never individually. A public, individually-reconstructable MAC
     /// accessor is a back door round the "α is never reconstructed" guarantee: a
     /// caller could mint `authenticated_share(1)` (so `α·x = α·1 = α`), open its MAC
