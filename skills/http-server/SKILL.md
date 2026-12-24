@@ -365,8 +365,9 @@ blocking worker feeds a bounded channel so headers and early solutions can arriv
 serialisation. After admission, a plain `SELECT` or `ASK` over one basic graph pattern whose
 join fits a small fixed work cap skips the worker and is answered from the in-memory indexes with
 the same buffered response. Without `ORDER BY` its rows can come in another order than the
-worker's. Filters, modifiers, datasets, row or byte limits, pending updates and mapped or
-compressed indexes always use the worker. The streamed body is
+worker's. Filters, modifiers, datasets, triple terms, pending updates and mapped or compressed
+indexes always use the worker. Row or byte limits do too, except that an `ASK` for one triple of
+IRIs is a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
