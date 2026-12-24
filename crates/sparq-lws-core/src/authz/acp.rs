@@ -28,6 +28,7 @@ use sparq_solid::{
     auth_allowance_refusal, default_auth_budget, AuthAllowance, Mode, PodStore, Session,
     ACP_DEPENDENCY_PREDICATES,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::mode::{AccessMode, ACL_SUFFIX};
 use super::system::Caller;
@@ -98,6 +99,9 @@ pub(super) fn candidates(base_url: &str, target: &str) -> Vec<AclCandidate> {
 /// The stored version of a document, `None` when there is none.
 type Version = Option<(String, String)>;
 
+/// Documents, each with the version that was read.
+type Versions = Vec<(String, Version)>;
+
 fn version(meta: &ResourceMeta) -> (String, String) {
     (meta.etag.clone(), meta.blob_key.clone())
 }
@@ -116,7 +120,7 @@ enum View {
 }
 
 struct Entry {
-    documents: Vec<(String, Version)>,
+    documents: Versions,
     view: Arc<View>,
     inserted_at: i64,
     last_access: u64,
@@ -139,7 +143,7 @@ pub struct AcpViews {
     ttl_secs: i64,
     /// One permit per core: evaluating policies is CPU work, and whoever may write an ACR chooses
     /// how much of it a request does.
-    builds: tokio::sync::Semaphore,
+    builds: Arc<Semaphore>,
 }
 
 impl AcpViews {
@@ -149,12 +153,17 @@ impl AcpViews {
             entries: Mutex::default(),
             capacity,
             ttl_secs: ttl_secs.max(1),
-            builds: tokio::sync::Semaphore::new(cores),
+            builds: Arc::new(Semaphore::new(cores)),
         }
     }
 
+    async fn permit(&self) -> Result<OwnedSemaphorePermit, ServerError> {
+        let permit = self.builds.clone().acquire_owned().await;
+        permit.map_err(|e| ServerError::AuthorizationUnavailable(e.to_string()))
+    }
+
     /// The documents behind the entry for `subject`, and what they decide.
-    fn get(&self, subject: &str) -> Option<(Vec<(String, Version)>, Arc<View>)> {
+    fn get(&self, subject: &str) -> Option<(Versions, Arc<View>)> {
         let mut entries = self.entries.lock().ok()?;
         entries.clock += 1;
         let tick = entries.clock;
@@ -167,7 +176,7 @@ impl AcpViews {
         Some((entry.documents.clone(), entry.view.clone()))
     }
 
-    fn insert(&self, subject: String, documents: Vec<(String, Version)>, view: Arc<View>) {
+    fn insert(&self, subject: String, documents: Versions, view: Arc<View>) {
         if self.capacity == 0 {
             return;
         }
@@ -372,21 +381,11 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
             // No request path carries a `?`, so no resource has this name.
             format!("{}?member", nearest.governed)
         };
-        let chain: Vec<(String, Version)> = chain
+        let chain: Versions = chain
             .iter()
             .map(|(candidate, version)| (candidate.acl.clone(), Some(version.clone())))
             .collect();
 
-        if let Some(view) = self.current(&subject, &chain).await? {
-            return Ok(Some(Standing { subject, view }));
-        }
-        let _permit = self
-            .views
-            .builds
-            .acquire()
-            .await
-            .map_err(|_| ServerError::AuthorizationUnavailable("shutting down".into()))?;
-        // Another request may have built it while this one waited.
         if let Some(view) = self.current(&subject, &chain).await? {
             return Ok(Some(Standing { subject, view }));
         }
@@ -400,8 +399,13 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
             loaded.add(iri, &resource);
         }
         self.load_references(&mut loaded).await?;
+        let permit = self.views.permit().await?;
+        // Another request may have built it while this one waited.
+        if let Some(view) = self.current(&subject, &chain).await? {
+            return Ok(Some(Standing { subject, view }));
+        }
         let documents = loaded.versions.clone();
-        let view = Arc::new(evaluate(loaded, &subject).await?);
+        let view = Arc::new(evaluate(loaded, &subject, permit).await?);
         self.views.insert(subject.clone(), documents, view.clone());
         Ok(Some(Standing { subject, view }))
     }
@@ -492,13 +496,13 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
         });
         let references = loaded.nquads();
         let document = iri.to_string();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let permit = self.views.permit().await?;
+        let outcome = build(permit, move || {
             let mut pod = PodStore::new(Graph::load_dataset(&references, "nquads")?);
             pod.materialize_acp()?;
             pod.put_acl_acp(&document, &own, "ntriples").map(drop)
         })
-        .await
-        .map_err(|e| ServerError::AuthorizationUnavailable(e.to_string()))?;
+        .await?;
         match outcome {
             Ok(()) => Ok(()),
             Err(e) if is_transient(&e) => Err(ServerError::AuthorizationUnavailable(e)),
@@ -516,7 +520,7 @@ fn is_transient(error: &str) -> bool {
 #[derive(Default)]
 struct Loaded {
     /// Every document looked at, in that order: the chain first, then the ones it uses.
-    versions: Vec<(String, Version)>,
+    versions: Versions,
     documents: Vec<(String, Vec<Triple>)>,
     /// One of them cannot be evaluated.
     withheld: bool,
@@ -643,9 +647,27 @@ fn is_supported_statement(predicate: &str, object: &Term) -> bool {
     }
 }
 
+/// Run `work` on the blocking pool. The permit goes with the work, which outlives a request that is
+/// given up.
+async fn build<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ServerError> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| ServerError::AuthorizationUnavailable(e.to_string()))
+}
+
 /// Evaluate `loaded` for `subject`. What the documents themselves rule out is a view that grants
 /// nothing; running out of time is an error, since the same documents may do another time.
-async fn evaluate(mut loaded: Loaded, subject: &str) -> Result<View, ServerError> {
+async fn evaluate(
+    mut loaded: Loaded,
+    subject: &str,
+    permit: OwnedSemaphorePermit,
+) -> Result<View, ServerError> {
     if loaded.withheld || loaded.uses_unsupported_matcher() {
         return Ok(View::Withheld);
     }
@@ -674,19 +696,18 @@ async fn evaluate(mut loaded: Loaded, subject: &str) -> Result<View, ServerError
         }
         loaded.nquads() + &holds
     });
-    let built = tokio::task::spawn_blocking(move || {
-        let build = |nquads: &str| {
+    let built = build(permit, move || {
+        let pod = |nquads: &str| {
             let mut pod = PodStore::new(Graph::load_dataset(nquads, "nquads")?);
             pod.materialize_acp()?;
             Ok::<_, String>(Box::new(pod))
         };
         Ok::<_, String>(View::Decided {
-            pod: build(&dataset)?,
-            writers_append: writers_append.as_deref().map(build).transpose()?,
+            pod: pod(&dataset)?,
+            writers_append: writers_append.as_deref().map(pod).transpose()?,
         })
     })
-    .await
-    .map_err(|e| ServerError::AuthorizationUnavailable(e.to_string()))?;
+    .await?;
     match built {
         Ok(view) => Ok(view),
         Err(e) if is_transient(&e) => Err(ServerError::AuthorizationUnavailable(e)),

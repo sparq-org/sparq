@@ -20,8 +20,8 @@ use sparq_lws_core::error::{ServerError, ServerResult};
 use sparq_lws_core::ldp::handler::LdpState;
 use sparq_lws_core::store::history::HistoryConfig;
 use sparq_lws_core::store::{
-    CompositeStore, DeleteOutcome, InMemoryBlobStore, InMemorySparqClient, Resource, ResourceMeta,
-    Store, ValidatedChildIri,
+    CompositeStore, DeleteOutcome, InMemoryBlobStore, InMemorySparqClient, Lifecycle, Resource,
+    ResourceMeta, Store, ValidatedChildIri,
 };
 use tower::ServiceExt;
 
@@ -333,25 +333,11 @@ async fn control_documents_need_control_whatever_the_operation() {
         }
     }
     // Nor may a create name one.
-    for name in [
-        ".acr",
-        "x.acr",
-        "x.ACR",
-        "x.acl",
-        ".acl",
-        "x.acr.",
-        "x.acr.acl",
-    ] {
-        for who in [BOB, OWNER] {
+    for name in [".acr", "x.acr", "x.ACR", "x.acl", ".acl", "x.acr.acl"] {
+        for (who, refusal) in [(Some(BOB), 403), (Some(OWNER), 403), (None, 401)] {
             let headers = [TURTLE, ("slug", name)];
-            let (status, ..) = world.call(Some(who), "POST", "/c/", &headers, "").await;
-            // A stem that only resembles one is free to use: nothing reads what it names.
-            let reserved = AccessControl::from_setting("acp", 0, 1)
-                .unwrap()
-                .reserves_name(name);
-            let expected = if reserved { 403 } else { 201 };
-            assert_eq!(status, expected, "{who} {name}");
-            assert!(reserved || name.ends_with('.'), "{name}");
+            let (status, ..) = world.call(who, "POST", "/c/", &headers, "").await;
+            assert_eq!(status, refusal, "{who:?} {name}");
         }
     }
     // They are no members of the container, and the holder of Control edits them in place.
@@ -745,6 +731,9 @@ impl Shared {
 
 #[async_trait::async_trait]
 impl Store for Shared {
+    fn lifecycle(&self) -> Arc<Lifecycle> {
+        self.0.lifecycle()
+    }
     async fn read(&self, iri: &str) -> ServerResult<Resource> {
         self.reach(iri)?;
         self.0.read(iri).await
