@@ -58,7 +58,6 @@ export function FormsTool() {
   // The form derived from the workspace, or one pasted as JSON; at most one is set.
   const [stored, setStored] = React.useState<StoredForm | null>(null);
   const [manual, setManual] = React.useState<FormDescription | null>(null);
-  const form = useFormDraft(stored);
   /** What to do once the person agrees to lose their unsaved edits. */
   const [leave, setLeave] = React.useState<{ go: () => void } | null>(null);
   const [derivation, setDerivation] = React.useState<{
@@ -125,6 +124,8 @@ export function FormsTool() {
     : derivation?.selection === selection && derivation.storeEpoch === candidates.storeEpoch
       ? derivation.state : { kind: "deriving" };
   }
+
+  const form = useFormDraft(stored, deriveState.kind === "deriving");
 
   // This is the only operational derivation path. The exact same N-Quads snapshot is the data
   // and shapes input on both hosts, so a store epoch, focus, mode, or shape change replaces the
@@ -356,7 +357,7 @@ export function FormsTool() {
               {form.session.draft.mode === "edit" ? (
                 <FormDraftPanel form={form} savedCopies={draftGraphs(selection?.focus)} />
               ) : null}
-              {/* The commit reads the draft once; a disabled fieldset keeps it still meanwhile. */}
+              {/* Nothing may be typed into a form that is being written, or derived again after that. */}
               <fieldset disabled={form.busy} className="min-w-0">
                 <ApplySuggestionContext value={form.applySuggestion}>
                   <FormRenderer

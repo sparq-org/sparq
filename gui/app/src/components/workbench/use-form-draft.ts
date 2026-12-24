@@ -84,12 +84,14 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-export function useFormDraft(stored: StoredForm | null) {
+/** `deriving`: a newer `stored` is on its way, so this one must not be edited or committed. */
+export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
   const { run, wasmReviewForm } = useEngine();
   const { recordUpdateSnapshot } = useWorkspace();
   const [session, setSession] = React.useState<Session | null>(stored && startSession(stored));
   const [checking, setChecking] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
+  const [writing, setWriting] = React.useState(false);
+  const busy = writing || deriving;
   const [notice, setNotice] = React.useState<FormNotice>(null);
 
   const dirty = session !== null &&
@@ -212,13 +214,13 @@ export function useFormDraft(stored: StoredForm | null) {
     if (!session || busy) return;
     request(null); // the review below replaces any that is running
     setChecking(false);
-    setBusy(true);
+    setWriting(true);
     try {
       setNotice(await work(session));
     } catch (cause) {
       setNotice({ kind: "error", message: messageOf(cause) });
     } finally {
-      setBusy(false);
+      setWriting(false);
     }
   };
 

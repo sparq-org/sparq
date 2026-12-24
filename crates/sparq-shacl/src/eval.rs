@@ -169,6 +169,7 @@ pub(crate) fn validate_graph(
 /// Validates only `nodes`, against every shape that targets them, plus each
 /// `(shape id, node)` pair in `extra` whatever that shape's own targets are.
 /// A pair both routes reach is validated once.
+// preflight-allow: guard-untested — tested through `validate_focus_nodes`, its only caller
 pub(crate) fn validate_nodes(
     data: &Graph,
     shapes: &ShapesModel,
