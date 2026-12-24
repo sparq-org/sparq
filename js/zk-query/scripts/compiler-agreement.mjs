@@ -157,11 +157,14 @@ export function corpusPrograms(root) {
 
 // Keep every n-th program in plan hash order, with all of its claims. The scope
 // lists every program, so an aggregate can check that the parts add up to it.
-export function selectPrograms(claims, planHash, part) {
-  const [, index, parts] = (/^([1-9]\d*)\/([1-9]\d*)$/.exec(part) ?? []).map(Number);
-  const programs = Map.groupBy(claims, claim => planHash(claim.id));
+// A `representative:i/n` part divides the bounded selection of a pull request.
+// That scope lists only those programs and is never evidence for the full sweep.
+export function selectPrograms(claims, planHash, part, representative) {
+  const [, bounded, index, parts] = /^(representative:)?([1-9]\d*)\/([1-9]\d*)$/.exec(part) ?? [];
+  const inScope = bounded ? claims.filter(claim => representative(claim.id)) : claims;
+  const programs = Map.groupBy(inScope, claim => planHash(claim.id));
   const hashes = [...programs.keys()].sort();
-  assert(index <= parts && parts <= hashes.length, `invalid program part: ${part}`);
+  assert(Number(index) <= Number(parts) && Number(parts) <= hashes.length, `invalid program part: ${part}`);
   const item = key => `${key}=${programs.get(key).map(claim => claim.id).sort().join(',')}`;
   const selected = hashes.filter((_, n) => n % parts === index - 1);
   return { claims: selected.flatMap(key => programs.get(key)), scope: hashes.map(item), selected: selected.map(item) };
@@ -180,7 +183,7 @@ export async function agreement({ root, directory, nargo, bb, part }) {
   const { compilerCases } = await import('./compiler-fixtures.mjs');
   const native = new Map(compilerCases(root).map(c => [c.id, c]));
   assert.deepEqual([...native.keys()].sort(), every.map(c => c.id).sort(), 'native and WebAssembly fixture inventories differ');
-  const selection = part && selectPrograms(every, id => native.get(id).planHash, part);
+  const selection = part && selectPrograms(every, id => native.get(id).planHash, part, id => native.get(id).representative);
   const claims = selection ? selection.claims : every;
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));

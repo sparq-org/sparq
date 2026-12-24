@@ -28,6 +28,7 @@
 # TRIGGER (deliberately OFF the fast per-PR critical path — the toolchain install +
 # real proving is slow):
 #   • schedule (nightly 04:23 UTC)  — the standing safety net.
+#   • schedule (weekly, Saturday)   — the complete query sweep (`query-shard`).
 #   • workflow_dispatch             — on demand.
 #   • pull_request / push to main RESTRICTED by a path filter to ZK-touching paths
 #     (crates/sparq-zk*/**, zk/compose/**, this workflow) — so a ZK change DOES get the forge
@@ -57,6 +58,9 @@ on:
     # Nightly safety net at 04:23 UTC (offset from ci.yml's 03:17 coverage tier so
     # the two heavy nightly lanes don't contend for the same runner window).
     - cron: "23 4 * * *"
+    # The complete query sweep, weekly. Pull requests and the nightly run cover the
+    # representative programs only.
+    - cron: "41 7 * * 6"
   workflow_dispatch:
     inputs:
       full_query_proofs:
@@ -148,7 +152,7 @@ permissions:
 
 concurrency:
   # A complete query sweep lasts for hours, so later runs on its ref must not cancel it.
-  group: zk-toolchain-${{ github.workflow }}-${{ github.ref }}${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}
+  group: zk-toolchain-${{ github.workflow }}-${{ github.ref }}${{ (inputs.full_query_proofs || github.event.schedule == '41 7 * * 6') && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -188,9 +192,10 @@ jobs:
     name: Noir query Node package contracts
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    # Rebuilds the whole catalogue (including the Solid targets) and runs every live
-    # Node contract, the WebAssembly proofs and compiler agreement serially.
-    timeout-minutes: 240
+    # Rebuilds the whole catalogue (including the Solid targets) against its pins and
+    # runs every live Node contract and the WebAssembly proofs serially. Compiler
+    # agreement over the corpus programs runs in query-agreement-shard.
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -220,14 +225,6 @@ jobs:
         with:
           path: /tmp/sparq-query-catalogue
           key: query-catalogue-${{ runner.os }}-${{ hashFiles('js/zk-query/assets/catalogue.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}
-      - name: Restore query compiler agreement
-        id: query-agreement-restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/query-package-agreement
-          key: query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-
       - name: Build and exercise the split query prover package offline
         run: |
           set -euo pipefail
@@ -235,7 +232,6 @@ jobs:
           export SPARQ_BB="$(command -v bb)"
           # The runner context is unavailable in job-level env.
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/query-package-evidence"
-          export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
           bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
           cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
           npm ci --prefix js/zk-query --ignore-scripts
@@ -244,19 +240,6 @@ jobs:
           cargo build --locked -p sparq-zk-query-wasm --example issuance_reference
           export SPARQ_ISSUANCE_REFERENCE="$GITHUB_WORKSPACE/target/debug/examples/issuance_reference"
           python3 js/zk-query/scripts/offline.py cargo test --locked -p sparq-zk-query-wasm --test live -- --test-threads=1
-      - name: Find completed query compiler agreement entries
-        id: query-agreement-entries
-        if: ${{ !cancelled() }}
-        run: |
-          if compgen -G "$RUNNER_TEMP/query-package-agreement/*.json" > /dev/null; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Save query compiler agreement
-        if: ${{ !cancelled() && steps.query-agreement-entries.outputs.present == 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/query-package-agreement
-          key: ${{ steps.query-agreement-restore.outputs.cache-primary-key }}
       - name: Verify query package ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-package
 
@@ -265,7 +248,7 @@ jobs:
     needs: forge-suite
     if: needs.forge-suite.outputs.zk == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -302,14 +285,94 @@ jobs:
       - name: Verify hosted query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-hosted
 
-  # The dispatch-only complete sweep: the whole Noir core suite, every live and host
+  # The bounded compiler agreement of every admitted event: both agreement drivers
+  # over one corpus program per operator family. scripts/zk_query_ci.py names its
+  # units and records `representative`, so they never count towards the full sweep.
+  query-agreement-shard:
+    name: Noir query agreement SUBSET ${{ matrix.shard }}/3 (not full evidence)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Install query gate dependencies
+        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
+      - name: Restore query build cache
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: zk-query-agreement
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      - uses: ./.github/actions/noir-toolchain
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install query compiler dependencies
+        run: npm ci --ignore-scripts --prefix zk/noir-query/compiler-agreement
+      - name: Add portable host target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check query execution profiles
+        run: python3 scripts/tests/test_zk_query_ci.py
+      - name: Restore the completed units of an earlier attempt
+        if: github.run_attempt != '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zk-query-agreement-evidence-${{ matrix.shard }}
+          path: ${{ github.workspace }}/.zk-query-evidence
+          merge-multiple: true
+      - name: Run query shard
+        run: python3 scripts/zk_query_ci.py representative --shard "${{ matrix.shard }}/3" --unit-timeout 40 --deadline 75 --evidence "${{ github.workspace }}/.zk-query-evidence"
+      - name: Upload query shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zk-query-agreement-evidence-${{ matrix.shard }}
+          path: ${{ github.workspace }}/.zk-query-evidence
+          include-hidden-files: true
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+      - name: Verify query shard ledger
+        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-representative --evidence "${{ github.workspace }}/.zk-query-evidence" --shard "${{ matrix.shard }}/3"
+
+  query-agreement:
+    name: Noir query agreement SUBSET (not full evidence)
+    needs: query-agreement-shard
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Install query gate dependencies
+        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
+      - name: Download query shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zk-query-agreement-evidence-*
+          path: ${{ github.workspace }}/.zk-query-evidence
+      - name: Merge query shard evidence
+        run: python3 scripts/zk_query_ci.py aggregate --of representative --shards 3 --shard-result "${{ needs.query-agreement-shard.result }}" --evidence "${{ github.workspace }}/.zk-query-evidence"
+      - name: Verify representative query ledger
+        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-representative --evidence "${{ github.workspace }}/.zk-query-evidence"
+
+  # The complete sweep, weekly and on dispatch: the whole Noir core suite, every live and host
   # Rust test, and both compiler agreement drivers. scripts/zk_query_ci.py assigns each
   # work unit to one shard and records its evidence. "Re-run failed jobs" keeps
   # the units that already passed in this run. `query-full` accepts the run only
   # when the merged records equal the complete inventory.
   query-shard:
     name: Noir query shard ${{ matrix.shard }}/24
-    if: github.event_name == 'workflow_dispatch' && inputs.full_query_proofs
+    if: ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6')
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.full_query_parallel || '8') }}
@@ -367,7 +430,7 @@ jobs:
   query-full:
     name: Noir query full contracts
     needs: query-shard
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs && inputs.full_query_only == ''
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -389,7 +452,7 @@ jobs:
   query-partial:
     name: Noir query PARTIAL selection (not full evidence)
     needs: query-shard
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs && inputs.full_query_only != ''
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

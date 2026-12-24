@@ -11,6 +11,15 @@ passing manifest case, every Noir core test and every host test.
     zk_query_ci.py aggregate --evidence DIR [--only REGEX]
 
 A run with `--only` is partial and its aggregate never reports a full result.
+
+`representative` is the bounded part of the sweep that a pull request runs: both
+compiler agreement drivers over one program per operator family. The selection
+is computed from the generated programs (tests/support/representatives.rs). Its
+units, records and summaries carry their own names, so they never complete a
+full run, and its aggregate reports a subset.
+
+    zk_query_ci.py representative --shard 1/3 --evidence DIR
+    zk_query_ci.py aggregate --of representative --shards 3 --evidence DIR
 """
 from __future__ import annotations
 
@@ -35,7 +44,6 @@ CORE = "zk/noir-query/core"
 HOSTED_TESTS = (
     "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
     "tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload",
-    "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
     "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
     "tests/proofs.rs::ecdsa_prepared_shape_and_signed_lexical_forms",
     "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",
@@ -308,7 +316,14 @@ FAMILY_SIZES = {CORPUS + name: count for name, count in (
         ("buckets", 2), ("widths", 1), ("text", 1), ("optional", 1), ("hashes", 1),
         ("case", 1), ("branches_capture", 1))),
 )}
-PROGRAMS = 369
+PROGRAMS = 386
+# The bounded selection. Its size, like the counts above, only sizes the split.
+REPRESENTATIVE = "representative"
+REPRESENTATIVE_SHARDS = 3
+REPRESENTATIVE_PROGRAMS = 39
+REPRESENTATIVE_PER_PART = 3
+# Minutes for one unit and for one shard, within the job's own limit.
+REPRESENTATIVE_LIMITS = "--unit-timeout 40 --deadline 75"
 # Relative sizes of single tests that execute several large programs.
 LONG_TESTS = ("six_solid_targets", "seeded_", "corpus", "proof_profile", "pq_", "generated_")
 JS_SETUP_WEIGHT = 20
@@ -324,6 +339,12 @@ class Unit:
     ident: str = ""
     part: tuple[int, int] = (1, 1)
     features: str = ""
+    selection: str = ""
+
+    @property
+    def case_part(self) -> str:
+        """The value of SPARQ_QUERY_CASE_PART, which the case evidence repeats."""
+        return (self.selection and self.selection + ":") + f"{self.part[0]}/{self.part[1]}"
 
     @property
     def slug(self) -> str:
@@ -358,10 +379,12 @@ def default_run(root: Path, ident: str) -> bool:
     return not any(a.startswith("#[ignore") for a in attributes)
 
 
-def split(name: str, kind: str, parts: int, weight: int, ident: str = "", total: int = 0) -> list[Unit]:
+def split(name: str, kind: str, parts: int, weight: int, ident: str = "", total: int = 0,
+          selection: str = "") -> list[Unit]:
     width = len(str(parts))
     return [Unit(f"{name}#{i:0{width}}/{parts}", kind,
-                 weight * len(range(i - 1, total, parts)) if total else weight, ident, (i, parts))
+                 weight * len(range(i - 1, total, parts)) if total else weight, ident, (i, parts),
+                 selection=selection)
             for i in range(1, parts + 1)]
 
 
@@ -390,6 +413,17 @@ def full_units(root: Path) -> list[Unit]:
     return units
 
 
+def representative_units(root: Path) -> list[Unit]:
+    """Both agreement drivers over the bounded program selection."""
+    if AGREEMENT not in live_tests(root):
+        raise ValueError("the compiler agreement test left the live inventory")
+    total, parts = REPRESENTATIVE_PROGRAMS, -(-REPRESENTATIVE_PROGRAMS // REPRESENTATIVE_PER_PART)
+    # The JavaScript driver is the slower of the two, and each part also starts its own inventory.
+    drivers = (("live:" + AGREEMENT, "cases", 6, AGREEMENT), ("js-agreement", "js", 12, ""))
+    return [unit for name, kind, weight, ident in drivers
+            for unit in split(f"{REPRESENTATIVE}-{name}", kind, parts, weight, ident, total, REPRESENTATIVE)]
+
+
 def partition(units: list[Unit], shards: int) -> list[list[Unit]]:
     """Assign every unit to one shard: longest first, to the least loaded shard.
 
@@ -414,8 +448,13 @@ def parse_shard(text: str) -> tuple[int, int]:
     return int(match[1]), int(match[2])
 
 
-def selected_units(root: Path, shard: str | None = None, only: str | None = None) -> list[Unit]:
-    units = full_units(root)
+def selected_units(root: Path, shard: str | None = None, only: str | None = None,
+                   profile: str = "full") -> list[Unit]:
+    if profile not in {"full", REPRESENTATIVE}:
+        raise ValueError("work unit profile")
+    if profile == REPRESENTATIVE and only:
+        raise ValueError("the representative selection cannot be narrowed")
+    units = full_units(root) if profile == "full" else representative_units(root)
     if only:
         units = [u for u in units if re.search(only, u.id)]
         if not units:
@@ -472,7 +511,7 @@ def check_record(unit: Unit, record: dict) -> None:
         cases = record["cases"]
         scope, passed = cases["scope"], cases["passed"]
         index, parts = unit.part
-        if cases["part"] != f"{index}/{parts}" or len(set(scope)) != len(scope):
+        if cases["part"] != unit.case_part or len(set(scope)) != len(scope):
             raise ValueError("case evidence belongs to another selection")
         if not passed or sorted(passed) != sorted(scope[index - 1::parts]):
             raise ValueError("case evidence is incomplete")
@@ -521,13 +560,13 @@ def modified(root: Path) -> bool:
 
 
 def check_evidence(root: Path, directory: Path, commit: str, shard: str | None = None,
-                   only: str | None = None) -> tuple[list[str], dict[str, dict]]:
+                   only: str | None = None, profile: str = "full") -> tuple[list[str], dict[str, dict]]:
     """Every reason the records do not prove the selection, and the records.
 
-    Without a shard or a filter this is the complete inventory, and the records
-    must additionally agree with each other and with the sources.
+    Without a shard or a filter this is the complete inventory of the profile, and
+    the records must additionally agree with each other and with the sources.
     """
-    units = selected_units(root, shard, only)
+    units = selected_units(root, shard, only, profile)
     records, problems = load_records(directory)
     problems += [f"{name}: not a selected work unit" for name in sorted(set(records) - {u.id for u in units})]
     valid: dict[str, dict] = {}
@@ -544,13 +583,15 @@ def check_evidence(root: Path, directory: Path, commit: str, shard: str | None =
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             problems.append(f"{unit.id}: {error}")
     if shard is None and not only and not problems:
-        problems += check_inventory(root, units, valid)
+        check = check_inventory if profile == "full" else check_representative
+        problems += check(root, units, valid)
     return problems, records
 
 
-def check_inventory(root: Path, units: list[Unit], records: dict[str, dict]) -> list[str]:
+def check_parts(units: list[Unit], records: dict[str, dict], sizes: dict[str, int],
+                ) -> tuple[list[str], dict[str, list[str]]]:
+    """The union of the passed cases of each split test, and the parts that do not add up."""
     problems = []
-    sizes = families(root)
     groups: dict[str, list[Unit]] = {}
     for unit in units:
         if unit.kind in {"cases", "js"}:
@@ -561,10 +602,32 @@ def check_inventory(root: Path, units: list[Unit], records: dict[str, dict]) -> 
         union[name] = [case for u in parts for case in records[u.id]["cases"]["passed"]]
         if len(scopes) != 1 or sorted(union[name]) != sorted(next(iter(scopes))):
             problems.append(f"{name}: the parts do not add up to one scope")
-        recorded = PROGRAMS if name in {AGREEMENT, "js"} else sizes[name]
-        if len(union[name]) != recorded:
-            print(f"note: {name} has {len(union[name])} items; its recorded size is {recorded}")
-    if set(groups) != set(sizes) | {AGREEMENT, "js"}:
+        if len(union[name]) != sizes.get(name):
+            print(f"note: {name} has {len(union[name])} items; its recorded size is {sizes.get(name)}")
+    return problems, union
+
+
+def program_cases(items: list[str]) -> list[str]:
+    return [case for item in items for case in item.split("=", 1)[1].split(",")]
+
+
+def check_representative(root: Path, units: list[Unit], records: dict[str, dict]) -> list[str]:
+    sizes = {AGREEMENT: REPRESENTATIVE_PROGRAMS, "js": REPRESENTATIVE_PROGRAMS}
+    problems, union = check_parts(units, records, sizes)
+    if set(union) != set(sizes):
+        return [*problems, "case evidence is missing for an agreement driver"]
+    if sorted(union[AGREEMENT]) != sorted(union["js"]):
+        problems.append("the native and JavaScript agreement programs differ")
+    cases = program_cases(union[AGREEMENT])
+    if not cases or len(cases) != len(set(cases)) or not set(cases) <= passing_cases(root):
+        problems.append("the representative programs are not distinct passing cases")
+    return problems
+
+
+def check_inventory(root: Path, units: list[Unit], records: dict[str, dict]) -> list[str]:
+    sizes = families(root)
+    problems, union = check_parts(units, records, {**sizes, AGREEMENT: PROGRAMS, "js": PROGRAMS})
+    if set(union) != set(sizes) | {AGREEMENT, "js"}:
         problems.append("case evidence is missing for a split test")
         return problems
     passing = passing_cases(root)
@@ -572,7 +635,7 @@ def check_inventory(root: Path, units: list[Unit], records: dict[str, dict]) -> 
     if not passing or not passing <= executed:
         problems.append(f"passing cases without execution evidence: {sorted(passing - executed)}")
     for name in (AGREEMENT, "js"):
-        cases = [case for item in union[name] for case in item.split("=", 1)[1].split(",")]
+        cases = program_cases(union[name])
         if len(cases) != len(set(cases)) or set(cases) != passing:
             problems.append(f"{name}: compiler agreement does not cover the passing cases")
     if sorted(union[AGREEMENT]) != sorted(union["js"]):
@@ -731,7 +794,7 @@ class Runner:
         index, parts = unit.part
         result: dict = {}
         cases = job["tmp"] / "cases.txt"
-        selection = {CASE_ENV[0]: f"{index}/{parts}", CASE_ENV[1]: str(cases)}
+        selection = {CASE_ENV[0]: unit.case_part, CASE_ENV[1]: str(cases)}
         if unit.kind == "common":
             for command, cwd in common_steps(root):
                 self.execute(job, command, cwd)
@@ -922,9 +985,11 @@ def write_ledger(records: dict[str, dict]) -> None:
         Path(path).write_text("".join(line + "\n" for line in lines))
 
 
-def run_full(root: Path, args: argparse.Namespace) -> int:
-    units = selected_units(root, args.shard, args.only)
+def run_units(root: Path, args: argparse.Namespace) -> int:
+    units = selected_units(root, args.shard, args.only, args.profile)
     title = f"Query shard {args.shard}" + (f", PARTIAL selection {args.only!r}" if args.only else "")
+    if args.profile == REPRESENTATIVE:
+        title = f"Representative agreement shard {args.shard}: a SUBSET, not full evidence"
     if args.list:
         for unit in units:
             print(f"{unit.weight:4} {unit.id}")
@@ -951,7 +1016,7 @@ def run_full(root: Path, args: argparse.Namespace) -> int:
         runner.prepare(pending)
         runner.run(pending, args.workers)
     shutil.rmtree(runner.work, ignore_errors=True)
-    problems, records = check_evidence(root, evidence, commit, args.shard, args.only)
+    problems, records = check_evidence(root, evidence, commit, args.shard, args.only, args.profile)
     write_ledger(records)
     summary(title, units, records, problems)
     return 1 if problems else 0
@@ -959,17 +1024,20 @@ def run_full(root: Path, args: argparse.Namespace) -> int:
 
 def run_aggregate(root: Path, args: argparse.Namespace) -> int:
     title = f"PARTIAL query run, selection {args.only!r}: not full evidence" if args.only else "Full query profile"
-    problems, records = check_evidence(root, args.evidence.resolve(), revision(root), None, args.only)
+    if args.of == REPRESENTATIVE:
+        title = "Representative compiler agreement: a SUBSET, not full evidence"
+    selected = selected_units(root, None, args.only, args.of)
+    problems, records = check_evidence(root, args.evidence.resolve(), revision(root), None, args.only, args.of)
     if args.shard_result != "success":
         problems.append(f"the shard matrix ended with {args.shard_result!r}")
-    for index, units in enumerate(partition(selected_units(root, None, args.only), args.shards), 1):
+    for index, units in enumerate(partition(selected, args.shards), 1):
         for unit in units:
             recorded = records.get(unit.id, {}).get("shard", f"{index}/{args.shards}")
             if recorded != f"{index}/{args.shards}":
                 problems.append(f"{unit.id}: recorded by shard {recorded}, assigned to {index}/{args.shards}")
     write_ledger(records)
-    summary(title, selected_units(root, None, args.only), records, problems)
-    if not problems and not args.only:
+    summary(title, selected, records, problems)
+    if not problems and not args.only and args.of == "full":
         print("OK: the merged evidence equals the complete full inventory.")
     return 1 if problems else 0
 
@@ -1002,10 +1070,11 @@ def run_hosted(root: Path, args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("profile", choices=("hosted", "full", "aggregate"))
+    parser.add_argument("profile", choices=("hosted", "full", REPRESENTATIVE, "aggregate"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--list", action="store_true", help="print the commands or work units and exit")
-    parser.add_argument("--shard", default="1/1", help="full: run shard i/N (default: %(default)s)")
+    parser.add_argument("--of", choices=("full", REPRESENTATIVE), default="full", help="aggregate: the profile of the run")
+    parser.add_argument("--shard", default="1/1", help="full, representative: run shard i/N (default: %(default)s)")
     parser.add_argument("--shards", type=int, default=FULL_SHARDS, help="aggregate: the shard count of the run")
     parser.add_argument("--shard-result", default="success", help="aggregate: the result of the shard matrix")
     parser.add_argument("--only", default="", help="select work units by regular expression; the run is partial")
@@ -1019,7 +1088,7 @@ def main() -> int:
         raise ValueError("query toolchain profile requires live tools")
     if args.profile != "hosted" and not args.list and args.evidence is None:
         parser.error("--evidence is required")
-    return {"hosted": run_hosted, "full": run_full, "aggregate": run_aggregate}[args.profile](root, args)
+    return {"hosted": run_hosted, "aggregate": run_aggregate}.get(args.profile, run_units)(root, args)
 
 
 if __name__ == "__main__":

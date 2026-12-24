@@ -446,8 +446,8 @@ to string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
 `smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
-are refused; the workflow dispatch input `full_query_proofs` runs the complete
-acceptance sweep. Each selected proof still checks its engine result and refuses
+are refused; the weekly run and the workflow dispatch input `full_query_proofs`
+run the complete acceptance sweep. Each selected proof still checks its engine result and refuses
 an altered answer. Local completion requires the full profile.
 
 The shared Noir bridge exposes `ops_core_expr::temporal_payload(key: Field) ->
@@ -531,9 +531,10 @@ verification run before consumption.
 
 For toolchain CI, `python3 scripts/zk_query_ci.py hosted` loads and tests the
 committed Noir manifests unchanged, runs the operator contracts, portable host
-checks and small live controls, and checks agreement for every passing operator
-plan. `full` runs the complete core, corpus, expressions and proof sweep and is
-selected by explicit workflow dispatch. Both require the real pinned tools.
+checks and small live controls. `representative` checks compiler agreement on a
+bounded selection of corpus programs. `full` runs the complete core, corpus,
+expressions, agreement and proof sweep, weekly and by explicit workflow dispatch.
+All three require the real pinned tools.
 `--list` prints commands or work units and `--root` selects a frozen checkout.
 
 `full` divides the sweep into work units. `--shard i/N` runs one of N disjoint
@@ -546,11 +547,20 @@ selects units for a quick repetition; such a run is always reported as partial.
 The dispatch inputs `full_query_parallel` and `full_query_only` set the number of
 concurrent shards and that selection.
 
+`representative` uses the same records and options, except `--only`. Its selection is computed
+from the programs: at least one for every `ops_*` circuit function that a passing
+program calls, plus the pinned cases. A new operator function therefore enters
+it without an edit. `aggregate --of representative` requires that every selected
+program was checked. Its titles, records and summary call the run a subset, and
+the full aggregate refuses its records.
+
 A long corpus test is split by case. `SPARQ_QUERY_CASE_PART=i/n` (default: every
 case) keeps every n-th case, and requires `SPARQ_QUERY_CASE_EVIDENCE`, the path of
 a new file for the complete scope and each case that passed. Both are for the
 `full` runner: the workflow may not set them, no ledger verifies while they are
 set, and the aggregate requires the parts to add up to the recorded scope.
+The agreement tests also accept `representative:i/n`, which divides the bounded
+selection; every other test refuses it.
 
 Separate runtime
 ledger profiles require every declared live entry and completion; a named XPath

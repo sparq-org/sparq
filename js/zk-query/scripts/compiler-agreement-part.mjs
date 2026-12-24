@@ -1,6 +1,6 @@
 // Research grade and not externally audited. Compiler agreement for one part of the
 // corpus programs, with the case evidence format of tests/support/case_part.rs.
-// Usage: SPARQ_QUERY_CASE_PART=i/n SPARQ_QUERY_CASE_EVIDENCE=<new file>
+// Usage: SPARQ_QUERY_CASE_PART=[representative:]i/n SPARQ_QUERY_CASE_EVIDENCE=<new file>
 //        node compiler-agreement-part.mjs <evidence directory>
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';

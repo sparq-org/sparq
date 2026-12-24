@@ -1,4 +1,5 @@
 // Research grade and not externally audited. Invoked only through the live gate.
+// Compiler agreement over the corpus programs runs in compiler-agreement-part.mjs.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
@@ -10,7 +11,6 @@ import { prove as wasmProve } from '../wasm-prover.mjs';
 import { testIssuerKeygen, testIssue, request, prove, verify } from '../index.js';
 import { canonicalGraph, issueFixture, trustMembers } from './test-credentials.mjs';
 import { sha256 } from '../internal/runtime.mjs';
-import { agreement } from './compiler-agreement.mjs';
 import { proofContract } from './proof-contract.mjs';
 import { liveRuntimeHash } from './live-runtime.mjs';
 import './targets-live.mjs';
@@ -19,7 +19,7 @@ import '../test/binary.live.js';
 import '../test/revealed.live.js';
 import '../test/scan.live.js';
 import '../test/layout.live.js';
-test('split prover, seeded issuance and compiler agreement live contracts', async () => {
+test('split prover and seeded issuance live contracts', async () => {
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const directory = process.env.SPARQ_QUERY_TEST_DIR; assert(directory, 'evidence directory required');
 mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -121,6 +121,4 @@ writeFileSync(join(work, 'public_inputs'), Buffer.concat(result.publicInputs.map
 execFileSync(bb, ['verify', '-p', join(work, 'proof'), '-k', join(work, 'vk'), '-i', join(work, 'public_inputs'), '-t', 'noir-recursive', '--crs_path', new URL('../assets/crs/', import.meta.url).pathname], { stdio: 'pipe' });
 writeFileSync(join(directory, 'wasm-to-native.json'), JSON.stringify({ verified: true, publicInputs: result.publicInputs }));
 console.log('WebAssembly operator proof verifies natively.');
-await agreement({ root, directory, nargo, bb });
-
 });

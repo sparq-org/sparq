@@ -246,9 +246,12 @@ bound below. A larger program is recorded separately, and a live check retains
 its native key. Above that bound, a program on which the WebAssembly compiler
 traps for memory keeps its native key with no agreement claim, and a program
 beyond the bundled CRS is counted with no claim at all. The evidence summary
-counts both. CI reuses completed checks from `SPARQ_QUERY_AGREEMENT_CACHE`, where
-entries bind the program contents, toolchain versions and native binary pins,
-bundled CRS pins, and agreement code.
+counts both. The check runs apart from the package's live suite: a pull request
+checks a bounded selection with at least one program for each circuit operator
+function, and the full sweep checks every program. A local run can reuse completed checks by
+setting `SPARQ_QUERY_AGREEMENT_CACHE` to a directory, where entries bind the
+program contents, toolchain versions and native binary pins, bundled CRS pins,
+and agreement code.
 Cache hits publish only the result JSON, marked `cached`, in the program evidence
 directory. The maintainer source snapshot carries the query core and tagged
 dependencies as local files, so native witness execution needs no network or
@@ -303,8 +306,9 @@ The JS workflow runs issuance, stored-request refusals, a frozen native proof,
 report checks, binary refusals and shared/layout drift checks without native
 proof tools. The toolchain workflow rebuilds the catalogue and runs the explicit
 Rust `live` test target, which invokes the offline Node live suite for available
-authenticated profiles, a supplied-cell WebAssembly proof verified natively,
-independent native seeded issuance and the coverage-manifest agreement ratchet.
+authenticated profiles, a supplied-cell WebAssembly proof verified natively and
+independent native seeded issuance. Separate jobs run the coverage-manifest
+agreement ratchet.
 The private live harness takes `SPARQ_QUERY_TEST_DIR` for resumable evidence and
 `SPARQ_ISSUANCE_REFERENCE` for its freshly built native reference executable.
 Neither variable affects the installed API.

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { agreementCache, checkPrograms } from '../scripts/compiler-agreement.mjs';
+import { agreementCache, checkPrograms, selectPrograms } from '../scripts/compiler-agreement.mjs';
 
 function scratch(t) {
   const directory = mkdtempSync(join(tmpdir(), 'sparq-agreement-'));
@@ -23,6 +23,24 @@ function copyAgreement(directory) {
   cpSync(new URL('../../zk-shared/runtime.mjs', import.meta.url), join(directory, 'internal/runtime.mjs'));
   return import(pathToFileURL(join(directory, 'scripts/compiler-agreement.mjs')));
 }
+
+test('program parts cover their own scope, and a representative part never claims the full one', () => {
+  const claims = ['a', 'b', 'b2', 'c', 'd'].map(id => ({ id }));
+  const planHash = id => id[0];
+  const representative = id => ['b', 'b2', 'd'].includes(id);
+  const select = part => selectPrograms(claims, planHash, part, representative);
+  const joined = (...parts) => parts.flatMap(part => select(part).selected).sort();
+
+  const full = ['a=a', 'b=b,b2', 'c=c', 'd=d'];
+  assert.deepEqual(select('1/3').scope, full);
+  assert.deepEqual(joined('1/3', '2/3', '3/3'), full);
+  const bounded = ['b=b,b2', 'd=d'];
+  assert.deepEqual(select('representative:1/2').scope, bounded);
+  assert.deepEqual(joined('representative:1/2', 'representative:2/2'), bounded);
+  for (const part of ['0/1', '2/1', '1/5', 'representative:1/3', 'representative:', 'other:1/1', ' 1/1']) {
+    assert.throws(() => select(part), /invalid program part/, part);
+  }
+});
 
 test('the agreement cache checks the program, inputs and stored entry', t => {
   const directory = scratch(t);

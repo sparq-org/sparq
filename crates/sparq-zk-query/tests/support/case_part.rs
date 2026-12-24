@@ -5,7 +5,14 @@
 //! scope, then one line for each case whose checks have finished. A partial
 //! selection without that file is refused: the shard aggregate accepts a live
 //! test only when the parts recorded there add up to the whole scope.
+//!
+//! `SPARQ_QUERY_CASE_PART=representative:i/n` selects from the bounded program
+//! selection of a pull request instead. The evidence repeats that word, so it
+//! never counts towards the complete sweep. A test without such a selection
+//! refuses the value.
 use std::{fs::File, io::Write};
+
+const REPRESENTATIVE: &str = "representative:";
 
 pub(crate) struct CasePart {
     selected: Vec<String>,
@@ -31,7 +38,20 @@ fn select(scope: &[String], index: usize, parts: usize) -> Vec<String> {
 
 impl CasePart {
     pub(crate) fn from_env(scope: &[String]) -> Self {
+        Self::new(scope, "", std::env::var("SPARQ_QUERY_CASE_PART").ok())
+    }
+
+    /// As `from_env`, for a test that also has a representative selection.
+    pub(crate) fn from_env_or_representative(scope: &[String], bounded: &[String]) -> Self {
+        assert!(bounded.iter().all(|item| scope.contains(item)));
         let part = std::env::var("SPARQ_QUERY_CASE_PART").ok();
+        match part.as_deref().and_then(|p| p.strip_prefix(REPRESENTATIVE)) {
+            Some(part) => Self::new(bounded, REPRESENTATIVE, Some(part.into())),
+            None => Self::new(scope, "", part),
+        }
+    }
+
+    fn new(scope: &[String], label: &str, part: Option<String>) -> Self {
         let path = std::env::var_os("SPARQ_QUERY_CASE_EVIDENCE");
         assert!(
             part.is_none() || path.is_some(),
@@ -44,7 +64,7 @@ impl CasePart {
         // One file holds one selection: an existing file is an error.
         let mut evidence = path.map(|path| File::create_new(path).unwrap());
         if let Some(file) = &mut evidence {
-            let mut text = format!("part {part}\n");
+            let mut text = format!("part {label}{part}\n");
             for id in scope {
                 assert!(!id.contains(char::is_whitespace), "case identity: {id}");
                 text += &format!("scope {id}\n");
@@ -53,7 +73,7 @@ impl CasePart {
         }
         if parts > 1 {
             eprintln!(
-                "Case part {part}: {} of {} cases",
+                "Case part {label}{part}: {} of {} cases",
                 selected.len(),
                 scope.len()
             );
@@ -95,7 +115,17 @@ fn case_parts_are_disjoint_and_complete() {
         expected.sort();
         assert_eq!(union, expected);
     }
-    for invalid in ["", "1", "0/2", "3/2", "1/0", "a/2", "1/2/3", "-1/2"] {
+    for invalid in [
+        "",
+        "1",
+        "0/2",
+        "3/2",
+        "1/0",
+        "a/2",
+        "1/2/3",
+        "-1/2",
+        "representative:1/2",
+    ] {
         assert_eq!(parse_part(invalid), None, "{invalid}");
     }
     assert!(std::panic::catch_unwind(|| select(&scope, 1, scope.len() + 1)).is_err());
