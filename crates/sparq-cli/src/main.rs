@@ -384,7 +384,7 @@ fn main() {
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
         _ => {
-            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
+            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);
         }
     }
@@ -1710,15 +1710,28 @@ fn die_unknown_format(format: &str) -> ! {
 fn open_reader(path: &str) -> std::io::Result<Box<dyn Read + Send>> {
     #[cfg(test)]
     post_load_tests::record(post_load_tests::Event::Reader);
-    Ok(Box::new(sparq_codec::open(path)?))
+    Ok(Box::new(open_noting_plain(path)?))
+}
+
+/// Opens `path`, with a warning when its name says it is compressed and its content is not:
+/// a saved error page would otherwise pass for a small CSV.
+fn open_noting_plain(path: &str) -> std::io::Result<sparq_codec::Reader<std::fs::File>> {
+    let reader = sparq_codec::open(path)?;
+    if reader.codec().is_none() && sparq_codec::Codec::from_path(path).is_some() {
+        eprintln!("warning: {path} is not compressed, although its name says so");
+    }
+    Ok(reader)
 }
 
 /// Whether `path` is a regular file holding uncompressed data. A pipe is left unread, and so is
 /// a descriptor path: on some systems `/dev/stdin` shares its position with every later open.
 fn is_plain_file(path: &str) -> std::io::Result<bool> {
-    Ok(std::fs::metadata(path)?.is_file()
-        && !is_descriptor_or_device_path(std::path::Path::new(path))
-        && sparq_codec::open(path)?.codec().is_none())
+    let descriptor = path == "/dev/stdin"
+        || path.starts_with("/dev/fd/")
+        || path.starts_with("/proc/") && is_descriptor_or_device_path(std::path::Path::new(path));
+    Ok(!descriptor
+        && std::fs::metadata(path)?.is_file()
+        && open_noting_plain(path)?.codec().is_none())
 }
 
 #[cfg(test)]
@@ -1908,7 +1921,8 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         open_reader(path)
             .and_then(|mut r| r.read_to_end(&mut bytes))
             .unwrap_or_else(|e| die(e.to_string()));
-        let text = String::from_utf8(bytes).unwrap_or_else(|e| die(e.to_string()));
+        let text = String::from_utf8(bytes)
+            .unwrap_or_else(|_| die("stream did not contain valid UTF-8".to_owned()));
         if dataset {
             sparq_core::Graph::load_dataset(&text, format).unwrap_or_else(|e| die(e))
         } else {
@@ -2109,6 +2123,28 @@ mod post_load_tests {
         std::fs::remove_file(base).unwrap();
         std::fs::remove_file(gzip).unwrap();
         std::fs::remove_file(misnamed).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_descriptor_paths_and_other_non_files_skip_the_file_loader() {
+        use std::os::fd::AsRawFd;
+        // A regular file on the tmpfs below `/dev`.
+        let shm = format!("/dev/shm/sparq-plain-{}.ttl", std::process::id());
+        std::fs::write(&shm, "<urn:s> <urn:p> <urn:o> .\n").unwrap();
+        let file = std::fs::File::open(&shm).unwrap();
+        let fd = file.as_raw_fd();
+        let plain = is_plain_file(&shm);
+        let graph = load_quiet_raw(&shm, "turtle");
+        let events = EVENTS.take();
+        let by_descriptor = [format!("/proc/self/fd/{fd}"), format!("/dev/fd/{fd}")]
+            .map(|path| is_plain_file(&path).unwrap());
+        std::fs::remove_file(&shm).unwrap();
+        assert!(plain.unwrap());
+        assert_eq!(graph.len(), 1);
+        assert_eq!(events, [], "the streaming reader was used");
+        assert_eq!(by_descriptor, [false, false]);
+        assert!(!is_plain_file("/dev/null").unwrap());
     }
 
     fn scan_bytes(graph: &sparq_core::Graph) -> Vec<u8> {

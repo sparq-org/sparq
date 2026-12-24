@@ -94,11 +94,32 @@ fn concatenated_streams_read_as_one() {
 }
 
 /// pzstd starts its files with a skippable frame, whose magic number is a different one.
-#[test]
-fn zstd_may_start_with_a_skippable_frame() {
+fn pzstd_file() -> Vec<u8> {
     let mut file = vec![0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 1, 2, 3, 4];
     file.extend(compress(Codec::Zstd, TEXT));
-    assert_eq!(decode(&file), (Some(Codec::Zstd), TEXT.to_vec()));
+    file
+}
+
+#[test]
+fn zstd_may_start_with_a_skippable_frame() {
+    assert_eq!(decode(&pzstd_file()), (Some(Codec::Zstd), TEXT.to_vec()));
+}
+
+/// A zstd v0.4 frame holding `TEXT` in one raw block.
+fn zstd_v04_file() -> Vec<u8> {
+    let mut file = vec![0x24, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0, TEXT.len() as u8];
+    file.extend(TEXT);
+    file.extend([0xc0, 0, 0]);
+    file
+}
+
+#[test]
+fn zstd_formats_from_before_v08_are_left_to_the_decoder() {
+    assert_eq!(decode(&zstd_v04_file()), (Some(Codec::Zstd), TEXT.to_vec()));
+    for version in [0x1e, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27] {
+        let r = Reader::new(Cursor::new([version, 0xb5, 0x2f, 0xfd, 0, 0]));
+        assert_eq!(r.unwrap().codec(), Some(Codec::Zstd), "{version:#x}");
+    }
 }
 
 #[test]
@@ -156,6 +177,11 @@ fn a_file_cut_off_at_any_point_is_an_error_when_its_name_says_compressed() {
                 "{name} cut to {len} bytes"
             );
         }
+    }
+    // Up to the end of the skippable frame, which on its own is a complete, empty file.
+    for len in 0..12 {
+        let cut = &pzstd_file()[..len];
+        assert!(via_file("a.zst", cut).is_err(), "pzstd cut to {len} bytes");
     }
     assert_eq!(via_file("a.nt", b"").unwrap(), (None, Vec::new()));
 }

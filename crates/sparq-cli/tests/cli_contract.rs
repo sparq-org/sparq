@@ -301,9 +301,10 @@ fn compressed_input_autodetect_gzip_zstd_bzip2_load_identically() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every command that reads RDF goes by the content of a file, not by its name.
+/// The loading commands go by the content of a file, not by its name, and say so when the name
+/// promises compression.
 #[test]
-fn misnamed_inputs_load_by_content_in_every_command() {
+fn misnamed_inputs_load_by_content_in_query_ingest_and_build() {
     use std::io::Write;
     let dir = scratch("misnamed");
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -324,6 +325,8 @@ fn misnamed_inputs_load_by_content_in_every_command() {
             let (code, stdout, stderr) = run3(&["query", s(&path), format, q, "--count"]);
             assert_eq!(code, 0, "{name} {format}: {stderr}");
             assert!(stdout.contains("3 solutions"), "{name} {format}: {stdout}");
+            let warnings = stderr.matches("is not compressed").count();
+            assert_eq!(warnings, usize::from(name.starts_with("plain")), "{name} {format}: {stderr}");
         }
         let (code, stdout, stderr) = run3(&["ingest", s(&path)]);
         assert_eq!(code, 0, "{name}: {stderr}");
@@ -342,7 +345,7 @@ fn misnamed_inputs_load_by_content_in_every_command() {
 #[test]
 fn truncated_compressed_inputs_fail() {
     let dir = scratch("truncated");
-    let names = [("a.gz", &b"\x1f"[..]), ("a.bz2", b"BZ"), ("a.zst", b"\x28\xb5")];
+    let names = [("a.gz", &b"\x1f"[..]), ("a.bz2", b"BZ"), ("a.zst", b"\x28\xb5"), ("a.zst", b"P*M")];
     for (name, head) in names {
         for bytes in [&b""[..], head] {
             let path = dir.join(name);
@@ -353,6 +356,19 @@ fn truncated_compressed_inputs_fail() {
                 assert!(stderr.contains("error loading"), "{stderr}");
             }
         }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_utf8_has_one_message_in_every_buffered_format() {
+    let dir = scratch("invalid-utf8");
+    let path = dir.join("a.nt");
+    std::fs::write(&path, b"<urn:s> <urn:p> \"\xe9\" .\n").unwrap();
+    for format in ["turtle", "nquads", "trig"] {
+        let (code, _, stderr) = run3(&["query", s(&path), format, "ASK {}"]);
+        assert_eq!(code, 1, "{format}: {stderr}");
+        assert!(stderr.contains("stream did not contain valid UTF-8"), "{format}: {stderr}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

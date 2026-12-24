@@ -1441,7 +1441,11 @@ fn compile_ref(
 /// compression extension (`.gz`/`.zst`/`.zstd`/`.bz2`), minus one format extension.
 fn table_stem(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let (name, _) = sparq_codec::split_extension(name);
+    // Only in lower case: the stem is part of the generated IRIs, which must not change.
+    let name = match sparq_codec::split_extension(name) {
+        (stem, _) if name[stem.len()..].bytes().any(|b| b.is_ascii_uppercase()) => name,
+        (stem, _) => stem,
+    };
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
         _ => name.to_owned(),
@@ -2497,6 +2501,7 @@ mod tests {
         assert_eq!(table_stem("people.csv"), "people");
         assert_eq!(table_stem("/a/b/people.csv.gz"), "people");
         assert_eq!(table_stem("x.csv.zst"), "x");
+        assert_eq!(table_stem("x.csv.GZ"), "x.csv");
         assert_eq!(table_stem("noext"), "noext");
     }
 

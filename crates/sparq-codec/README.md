@@ -31,7 +31,7 @@ fn main() -> std::io::Result<()> {
 - **Reading detects by content.** `open(path)` and `Reader::new(stream)` look at the first
   bytes, so a misnamed file still loads. Short reads are handled, and the bytes looked at are
   handed on, so pipes work.
-- **A cut-off compressed file is an error.** When a file is empty or ends inside its magic
+- **A cut-off compressed file is an error.** When a file is empty or too short for its magic
   number, `open` goes by the name: an empty `.gz` is truncated, not an empty document.
 - **Concatenated streams** (multi-member gzip, bzip2 streams, zstd frames including skippable
   ones) read as one.

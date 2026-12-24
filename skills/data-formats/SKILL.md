@@ -462,7 +462,7 @@ pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error>
 `sparq-codec`, compressed files for any loader that takes a reader:
 
 ```rust
-pub enum Codec { Gzip, Bzip2, Zstd }
+#[non_exhaustive] pub enum Codec { Gzip, Bzip2, Zstd }
 impl Codec { pub fn from_path(path: impl AsRef<Path>) -> Option<Codec> }  // .gz .bz2 .zst .zstd, any case
 pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.nt.gz" -> ("a.nt", Gzip)
 

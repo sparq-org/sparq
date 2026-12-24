@@ -7,6 +7,7 @@ use std::path::Path;
 
 /// A compression format this crate reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Codec {
     /// gzip, `.gz`
     Gzip,
@@ -42,9 +43,10 @@ impl Codec {
         const BZIP2_END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
         match head {
             [0x1f, 0x8b, ..] => Some(Codec::Gzip),
-            // A data frame (0x25 to 0x27 are the older formats the decoder still reads), or a
-            // skippable frame, which pzstd writes first.
-            [0x25..=0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
+            // A data frame, or a skippable frame, which pzstd writes first. The formats before
+            // v0.8 start with 0x1e (v0.1) or 0x22 to 0x27 (v0.2 to v0.7): the decoder reads
+            // v0.4 and later, and says that it does not support the ones before.
+            [0x1e | 0x22..=0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
                 Some(Codec::Zstd)
             }
             [b'B', b'Z', b'h', b'1'..=b'9', marker @ ..]
@@ -56,14 +58,15 @@ impl Codec {
         }
     }
 
-    /// Whether `head` is this codec's magic number, or a stream cut off inside it.
-    fn may_start(self, head: &[u8]) -> bool {
-        let magic: &[u8] = match self {
-            Codec::Gzip => &[0x1f, 0x8b],
-            Codec::Bzip2 => b"BZh",
-            Codec::Zstd => &[0x28, 0xb5, 0x2f, 0xfd],
-        };
-        head.starts_with(magic) || magic.starts_with(head)
+    /// Whether a file named after this codec is a cut-off compressed file, given that `head` was
+    /// not recognised: it is too short to hold a magic number, or stops inside the longer bzip2
+    /// signature.
+    fn is_cut_off(self, head: &[u8]) -> bool {
+        match self {
+            Codec::Gzip => head.len() < 2,
+            Codec::Bzip2 => head.len() < 3 || head.starts_with(b"BZh"),
+            Codec::Zstd => head.len() < 4,
+        }
     }
 }
 
@@ -102,7 +105,7 @@ impl<R: Read> Reader<R> {
     }
 
     /// `name` is the codec the file name promises. It decides only what the content leaves
-    /// open: a file that is empty or ends inside its magic number is then a truncated
+    /// open: a file that is empty or too short for its magic number is then a truncated
     /// compressed file, not a plain one.
     fn detect(mut inner: R, name: Option<Codec>) -> io::Result<Self> {
         let mut head = Vec::with_capacity(HEAD_LEN);
@@ -110,7 +113,7 @@ impl<R: Read> Reader<R> {
             .by_ref()
             .take(HEAD_LEN as u64)
             .read_to_end(&mut head)?;
-        let codec = Codec::sniff(&head).or(name.filter(|codec| codec.may_start(&head)));
+        let codec = Codec::sniff(&head).or(name.filter(|codec| codec.is_cut_off(&head)));
         let source = Cursor::new(head).chain(inner);
         let decoder = match codec {
             None => Decoder::Plain(source),
