@@ -2262,20 +2262,44 @@ mod tests {
         let miss = "?d ex:q ?s, ?a . ?a ex:name ?n FILTER(?s != ?a)";
         let rejected = "?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?s != ?a && ?d != ?n)";
         let long = "?d ex:p ?s, ?a . ?e ex:p ?a, ?b . ?b ex:name ?n FILTER(?s != ?a)";
-        for (l, r, answer, early) in [
-            (long, hit, true, true),
-            (hit, miss, true, true),
-            (miss, rejected, false, false),
-            (miss, long, true, false),
+        // The third pattern joins the prefix only through a later edge.
+        // This arm still needs ordinary planning.
+        let reordered = "?d ex:p ?s, ?a . ?b ex:name ?n . ?e ex:p ?a, ?b FILTER(?s != ?a)";
+        for (l, r, answer, early, plans) in [
+            (long, hit, true, true, 0),
+            (hit, miss, true, true, 0),
+            (miss, hit, true, true, 0),
+            (reordered, hit, true, true, 1),
+            (reordered, miss, true, false, 2),
+            (miss, rejected, false, false, 2),
+            (miss, long, true, false, 2),
         ] {
             let q = format!("{PFX} ASK {{ ?s a ex:Person ; ex:id 1 . {{ {l} }} UNION {{ {r} }} }}");
             let expected = general_bag(&g, &q);
             assert_eq!(!expected.is_empty(), answer);
+            filter_probe::ARM_PLANS.take();
             let (actual, scans) = with_scans(|| bag(&g, &q));
             assert_eq!(actual, expected, "{q}");
+            assert_eq!(filter_probe::ARM_PLANS.take(), plans, "{q}");
             assert_eq!(scans.iter().all(|p| p[2].is_some()), early, "{q} {scans:?}");
             let select = q.replace("ASK", "SELECT * WHERE");
             assert_eq!(bag(&g, &select), general_bag(&g, &select));
+            assert_eq!(filter_probe::ARM_PLANS.take(), 2, "{select}");
+        }
+
+        // A repeated edge can hide a disconnected component even when
+        // there are as many free variables as patterns after substitution.
+        let detached = "?d ex:p ?s, ?a . ?a ex:name ?n . ?x ex:p ?y . ?x ex:q ?y FILTER(?s != ?a)";
+        for (other, budget) in [(detached, 4096), (long, 1)] {
+            let q = format!(
+                "{PFX} ASK {{ ?s a ex:Person ; ex:id 1 . {{ {hit} }} UNION {{ {other} }} }}"
+            );
+            crate::with_dp_planner_budget(budget, || {
+                let expected = general_bag(&g, &q);
+                PROBE_EDGES.take();
+                assert_eq!(assert_declines(&g, &q), expected);
+                assert_eq!(PROBE_EDGES.take(), 0, "{q}");
+            });
         }
     }
 

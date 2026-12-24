@@ -889,8 +889,10 @@ fn probe_unique_batches<T>(probe: &[T], emit: impl Fn(&[T], &mut Vec<Row>)) -> V
 /// probes cheap and avoids walking the intervening rows of a sparse index.
 pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
-    if col == 2 {
-        wcoj_tests::LAST_COLUMN_SEEKS.set(wcoj_tests::LAST_COLUMN_SEEKS.get() + 1);
+    {
+        let mut seeks = wcoj_tests::BIND_SEEKS.get();
+        seeks[col] += 1;
+        wcoj_tests::BIND_SEEKS.set(seeks);
     }
     let mut start = 0;
     let mut step = 1;
@@ -4059,7 +4061,11 @@ pub(super) fn try_keyed_star(
 /// Advance an ordered merge after comparing its two heads. The first
 /// row is already below the target, so start at its neighbour and gallop
 /// only if that key also falls short.
-#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
 #[inline]
 fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
     #[cfg(test)]
@@ -4400,8 +4406,8 @@ pub(super) fn try_project_scans(
             break;
         }
         match a[lk].cmp(&b[rk]) {
-            Ordering::Less => l = skip_below(l, lk, b[rk]),
-            Ordering::Greater => r = skip_below(r, rk, a[lk]),
+            Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
+            Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
             Ordering::Equal => {
                 let nl = equal_run_len(l, |x| x[lk] == a[lk]);
                 let nr = equal_run_len(r, |x| x[rk] == b[rk]);

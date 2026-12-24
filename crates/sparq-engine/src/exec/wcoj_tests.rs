@@ -541,7 +541,7 @@ std::thread_local! {
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static SUBJECT_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
-    pub(super) static LAST_COLUMN_SEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BIND_SEEKS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static KEYED_STAR_STEPS: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
@@ -679,7 +679,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
     use sparq_core::store::{Perm, BUILT};
 
     let mut ttl = String::from(
-        "@prefix : <urn:> . :a :p 1, 2, 3, :a ; :q 4, 5 . :b :q 6 . :z :p 7, 8 ; :q 8 .",
+        "@prefix : <urn:> . :a :p 1, 2, 3, :a ; :q 4, 5 . :b :q 6 . :z :p 7, 8 ; :q 8 . :x :r 9 .",
     );
     for i in 0..257 {
         let pred = if i % 31 == 0 { "q" } else { "p" };
@@ -710,11 +710,12 @@ fn merged_scans_match_materialised_leaves_in_order() {
                 let reference = join_bindings(leaf(i), leaf(j));
                 let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
                 MERGED_SCANS.take();
-                LAST_COLUMN_SEEKS.take();
+                BIND_SEEKS.take();
                 let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
                 assert_eq!(MERGED_SCANS.take(), usize::from(expected[i]), "{body}");
-                if expected[i] {
-                    assert_eq!(LAST_COLUMN_SEEKS.take(), 0, "{body}");
+                // Disjoint, nonempty ranges must cross a gap.
+                if expected[i] && reference.rows.is_empty() && prepared.iter().all(|p| p.est > 0) {
+                    assert_ne!(BIND_SEEKS.take(), [0; 3], "{body}");
                 }
                 assert_eq!(actual.vars, reference.vars, "{body}");
                 assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
@@ -723,6 +724,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
         };
         for (body, expected) in [
             ("?k :p ?a . ?k :q ?b", pso),
+            ("?k :p ?a . ?k :r ?b", pso),
             ("?k :p 1 . ?k :q 4", true),
             ("?k :p 1 . ?k :q 6", true),
             ("?k :p 6 . ?k :q 4", true),
@@ -1622,14 +1624,14 @@ fn keyed_star_skips_known_gaps_without_reprobing_subjects() {
     let right = [[1, 2, 1], [1, 2, 1025], [1, 2, 1026]];
     let payload = [[3, 1025, 7], [3, 1025, 8], [3, 1026, 9]];
     for (a, b) in [(&left[..], &right[..]), (&right[..], &left[..])] {
-        LAST_COLUMN_SEEKS.take();
+        BIND_SEEKS.take();
         let i = bind_seek(a, 2, payload[0][1]);
         let j = bind_seek(b, 2, payload[0][1]);
-        assert_eq!(LAST_COLUMN_SEEKS.take(), 2);
+        assert_eq!(BIND_SEEKS.take()[2], 2);
         let expected = merge_keyed_star(&a[i..], &b[j..], &payload, None);
         assert_eq!(expected.len(), payload.len());
         assert_eq!(merge_keyed_star(a, b, &payload, None), expected);
-        assert_eq!(LAST_COLUMN_SEEKS.take(), 0);
+        assert_eq!(BIND_SEEKS.take()[2], 0);
     }
 }
 
