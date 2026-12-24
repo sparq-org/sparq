@@ -96,9 +96,11 @@ Once per minute the native server checks the combined size of root and named
 graph `wal.log` files off the actor. At or above the threshold it queues
 compaction on the actor. A failed check or compaction is logged and retried on
 a later check. The threshold is a trigger and writes can exceed it between checks.
+Requests that read or write the index wait while the actor compacts it, so choose a
+threshold that suits the pause you can accept.
 
 SIGTERM or Ctrl-C stops accepting and drains requests. The server stops WAL
-monitoring and the periodic reconciler and waits for accepted re-encryption before
+monitoring and the periodic reconciler and ends re-encryption at the next snapshot before
 `EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.

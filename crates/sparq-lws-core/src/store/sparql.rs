@@ -483,13 +483,13 @@ pub fn select_referenced_blob_keys() -> String {
     feature = "embedded-sparq",
     not(target_arch = "wasm32")
 ))]
-pub(crate) fn select_blob_resources() -> String {
-    select_blob_references("?g")
+pub(crate) fn select_blob_records() -> String {
+    select_blob_references("?g ?bk")
 }
 
-fn select_blob_references(column: &str) -> String {
+fn select_blob_references(columns: &str) -> String {
     format!(
-        "SELECT DISTINCT {column} WHERE {{ GRAPH ?g {{ {s} {p} ?bk }} FILTER(?bk != \"\") }}",
+        "SELECT DISTINCT {columns} WHERE {{ GRAPH ?g {{ {s} {p} ?bk }} FILTER(?bk != \"\") }}",
         s = iri_const(&s_record()),
         p = iri_const(&p_blob_key()),
     )

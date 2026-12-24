@@ -103,6 +103,9 @@ maintenance requests return 409 while one job is in progress.
 Supply exactly one `pod` field for the two per-pod operations. Use the first
 segment URL including its trailing slash for Solid, the exact configured identity
 for a fixed scope, or the full storage root for LWS and subscription records.
+If the Solid base is `https://pods.example/tenant/solid`, the first segment
+already determines the pod for every resource under that base. Use
+`https://pods.example/tenant/` for both operations with the default policy.
 Missing or incompatible scopes return 400. Rewrap takes no parameters.
 
 1. Back up both KEKs separately from the data. Set
@@ -121,19 +124,36 @@ Re-encryption scans the index and reads each selected body through the
 authenticated decoder, including retained versions and trash under the original
 pod. It merges stored inserts in memory, seals to a fresh immutable key and
 replaces only the still-matching snapshot. Validators and content type survive.
-No plaintext staging file is created. A changed snapshot wins the race. Holds
-keep the old pointer and bytes until released. Re-run after a reinstatement,
-restore or concurrent mutation. After a crash the index names either the old
-or the new object. The reconciler can collect unpublished objects. A retry
-skips authenticated current envelopes with no inserts. A failed body leaves
-its pointer intact and the job reports incomplete migration.
+No plaintext staging file is created. When a concurrent write wins, the pass
+reads the latest snapshot and retries up to `READ_RACE_RETRIES` times. It also
+follows a body that a version, trash or restore operation moves to another record
+during the pass. After a crash the index names either the old or the new object.
+The reconciler can collect unpublished encrypted objects.
+
+A pass that logs completion leaves none of the pod's plaintext bodies in the
+blob store. It removes plaintext bodies that no record names, such as one left
+by a server that stopped during a write. The keys of those bodies do not say which
+pod wrote them, so a pass over one pod removes them for all pods. A plaintext body
+that an active hold keeps makes the pass incomplete. An encrypted body under a hold
+keeps its retired DEK until the hold is released.
+
+Native startup on an exclusive index and each re-encryption pass resume pending
+reclaims, including stored inserts, even with history disabled. A retry verifies
+current envelopes with no inserts and skips rewriting them. A read or seal failure
+leaves the original pointer intact. Cleanup can fail after the new pointer commits.
+Check the logs for incomplete migration and repeat the pass after resolving
+storage errors or pausing concurrent writes. Also repeat after reinstating or
+restoring an older snapshot.
 
 Rust adapters forward `Store::crypt_admin` and `BlobStore::key_admin`.
 `CryptAdmin` provides `accepts_pod`, `rotate_dek`, `rewrap` and `reencrypt` over the
 shared store. `KeyAdmin` manages keys and provides `read_for_reseal`.
-The exclusive index implements `SparqClient::blob_resources` and the atomic
+An outer `CountingBlobStore` counts each such read as a blob get, including
+verification of an already current envelope.
+The exclusive index implements `SparqClient::blob_records` and the atomic
 snapshot replacement in `fold_appends`. The HTTP job guard is per lifecycle.
-After draining requests, `Lifecycle::wait_for_crypt` waits for the background job.
+`Lifecycle::wait_for_crypt` waits for the background job. After draining requests,
+`Lifecycle::stop_crypt` ends it at the next snapshot, and a later pass does the rest.
 
 ## Protection boundary
 

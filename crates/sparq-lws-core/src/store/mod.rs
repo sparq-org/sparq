@@ -62,6 +62,9 @@ use oxrdf::NamedNode;
 pub struct Lifecycle {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_job: Arc<tokio::sync::Mutex<()>>,
+    /// Set at shutdown. A re-encryption pass ends before its next snapshot.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
     held: std::sync::atomic::AtomicBool,
     /// Last reclaim attempted by the history worker, shared by all handles
     /// to this backend. Only the pending markers need to survive a restart.
@@ -72,10 +75,19 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
-    /// After draining listeners, wait for any accepted re-encryption job to finish.
+    /// Wait for any accepted re-encryption job to finish.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub async fn wait_for_crypt(&self) {
         drop(self.crypt_job.lock().await);
+    }
+
+    /// After draining listeners, end re-encryption at the next snapshot boundary
+    /// and wait for it. The next pass picks up the rest.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub async fn stop_crypt(&self) {
+        self.crypt_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wait_for_crypt().await;
     }
 
     /// Take the lease, unless it is held: the guard gives it back when dropped.
@@ -1015,11 +1027,14 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         {
             return;
         }
-        if self
-            .replace_snapshot(iri, &scope, meta, &blob_key, body)
-            .await
-            .is_ok()
-        {
+        if self.replace_snapshot(iri, meta, &blob_key).await.is_ok() {
+            let pod = if self.blob.requires_envelope() {
+                scope.0.as_str()
+            } else {
+                ""
+            };
+            self.body_cache
+                .insert_for_pod(pod, &blob_key, &meta.etag, body);
             return;
         }
         {
@@ -1038,31 +1053,27 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
 
     // The conditional replace_meta path. A concurrent append, write or delete must
     // win over maintenance, even if it preserves the same content-derived ETag.
+    // The loser reclaims its candidate and reports `ResourceChanged`.
     async fn replace_snapshot(
         &self,
         iri: &str,
-        scope: &BlobScope,
         meta: &ResourceMeta,
         blob_key: &str,
-        body: &Bytes,
-    ) -> Result<(), SparqError> {
-        let error = match self.sparq.fold_appends(iri, meta, blob_key).await {
+    ) -> ServerResult<()> {
+        match self.sparq.fold_appends(iri, meta, blob_key).await {
             Ok(true) => {
-                let pod = if self.blob.requires_envelope() {
-                    scope.0.as_str()
-                } else {
-                    ""
-                };
-                self.body_cache
-                    .insert_for_pod(pod, blob_key, &meta.etag, body);
                 self.reclaim_blob(&meta.blob_key).await;
-                return Ok(());
+                Ok(())
             }
-            Ok(false) => SparqError::NotFound,
-            Err(e) => e,
-        };
-        self.reclaim_failed_write(blob_key, &error).await;
-        Err(error)
+            Ok(false) => {
+                self.reclaim_blob(blob_key).await;
+                Err(ServerError::ResourceChanged)
+            }
+            Err(error) => {
+                self.reclaim_failed_write(blob_key, &error).await;
+                Err(map_sparq(error))
+            }
+        }
     }
 
     /// Resolve `iri`'s bytes starting from a just-read metadata row, tolerating the reclaim race.

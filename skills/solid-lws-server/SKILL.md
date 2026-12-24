@@ -553,7 +553,12 @@ authenticated caller with Write on the storage root (Modify in LWS).
 Use `/admin/crypt/rotate-dek?pod=…` for future writes and
 `/admin/crypt/reencrypt?pod=…` for a background pass over legacy and retired-key
 bodies. Supply the URL-encoded exact pod identity, including its trailing slash
-for a URL root. For KEK rotation, restart with the new active and old previous
+for a URL root. A Solid base of `https://pods.example/tenant/solid` uses
+`https://pods.example/tenant/` unless a fixed scope is configured.
+The pass retries concurrent snapshot changes and reports incomplete migration
+if writes keep winning, a hold keeps a plaintext body or cleanup fails. Native Solid startup on an exclusive
+index and each pass retry pending reclaims even with history off.
+For KEK rotation, restart with the new active and old previous
 file, POST `/admin/crypt/rewrap`, then remove the previous setting after a 204.
 Keep the old KEK for older backups. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
 for retry behavior, holds and the Rust maintenance API.

@@ -1181,6 +1181,11 @@ where
         let lws = sparq_lws_core::lws::router(store, cfg).await?;
         return Ok(with_overload_layers_and_cors(mount(lws), overload_config, cors));
     }
+    // A claim may outlive its base blob. Recover its insert records before
+    // seeding or serving Solid, even when no history worker will run.
+    if store.exclusive().is_ok() && store.finish_reclaims().await.is_err() {
+        eprintln!("solid: interrupted blob cleanup remains pending");
+    }
     // Dev/conformance seeding (gated): write the test users' WebID profiles + the container tree the
     // Solid CTH dereferences to bootstrap. Done BEFORE the store is moved into the LDP state; a seeding
     // failure aborts boot (better than a half-seeded store). In identity mode the seed mints id-host

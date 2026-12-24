@@ -38,10 +38,10 @@ impl<T> Clone for SharedStore<T> {
 
 #[async_trait]
 impl<T: SparqClient> SparqClient for SharedStore<T> {
-    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
-        self.0.blob_resources().await
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        self.0.blob_records().await
     }
 
     async fn fold_appends(

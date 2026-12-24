@@ -245,6 +245,114 @@ mod durable {
     }
 
     #[tokio::test]
+    async fn solid_boot_and_a_repeat_pass_finish_an_interrupted_insert_reclaim_without_history() {
+        use sparq_lws_core::store::{append_dir, blob_crypt::CryptAdmin, BlobScope};
+        use tokio::sync::Notify;
+
+        struct StopBeforeDelete {
+            blobs: NativeBlobs,
+            insert: String,
+            reached: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for StopBeforeDelete {
+            async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+                self.blobs.get(key).await
+            }
+            async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+                self.blobs.put(key, body).await
+            }
+            async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+                self.blobs.exists(key).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), BlobError> {
+                if key == self.insert {
+                    self.reached.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                self.blobs.delete(key).await
+            }
+            async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+                self.blobs.list().await
+            }
+            async fn delete_if_unchanged(
+                &self,
+                key: &str,
+                generation: u64,
+            ) -> Result<bool, BlobError> {
+                self.blobs.delete_if_unchanged(key, generation).await
+            }
+        }
+
+        for boot in [true, false] {
+            let dir = Directory::new();
+            let cfg = local(&dir, &kek(&dir, "key", 7), &[]);
+            let iri = format!("{BASE}/alice/doc");
+            let (index, blobs) = raw_boot(&dir.config()).await.unwrap();
+            let plain = CompositeStore::new(index.clone(), blobs);
+            assert!(!plain.history_config().enabled());
+            plain
+                .write(&iri, Bytes::from_static(b"base"), "text/turtle")
+                .await
+                .unwrap();
+            plain
+                .append(&iri, Bytes::from_static(b"insert"))
+                .await
+                .unwrap();
+            let before = plain.read(&iri).await.unwrap();
+            let base = before.meta.blob_key;
+            let directory = append_dir(&base);
+            let children = index.list_children(&directory).await.unwrap();
+            let insert = index.get_meta(&children[0]).await.unwrap().blob_key;
+            drop((plain, index));
+
+            let (index, blobs) = raw_boot(&cfg).await.unwrap();
+            let reached = Arc::new(Notify::new());
+            let stop = StopBeforeDelete {
+                blobs,
+                insert: insert.clone(),
+                reached: reached.clone(),
+            };
+            let encrypted = cfg.encrypt(Arc::new(index.clone()), stop).await.unwrap();
+            let store = CompositeStore::new(index.clone(), encrypted);
+            let scope = BlobScope(format!("{BASE}/alice/"));
+            tokio::select! {
+                _ = reached.notified() => {}
+                result = store.reencrypt(&scope) => panic!("missed insert deletion: {result:?}"),
+            }
+            let fs = FsBlobStore::open(dir.0.join("blobs")).unwrap();
+            assert!(!fs.exists(&base).unwrap());
+            assert_eq!(fs.get(&insert).unwrap(), b"insert");
+            assert_eq!(index.reclaiming().await.unwrap(), [base]);
+            let migrated = index.get_meta(&iri).await.unwrap();
+            assert!(fs.get(&migrated.blob_key).unwrap().starts_with(b"SQLB"));
+            drop((fs, store, index));
+
+            // Either recovery path must remove the insert without the other's help.
+            if boot {
+                let issuer = auth_fixture::KeyKit::generate();
+                drop(app(&cfg, &issuer, false, false).await.unwrap());
+            } else {
+                let (index, store) = encrypted_store(&cfg).await;
+                store.reencrypt(&scope).await.unwrap();
+                drop((index, store));
+            }
+            let (index, store) = encrypted_store(&cfg).await;
+            let fs = FsBlobStore::open(dir.0.join("blobs")).unwrap();
+            assert!(!fs.exists(&insert).unwrap());
+            assert!(!index.exists(&children[0]).await.unwrap());
+            assert!(!index.exists(&directory).await.unwrap());
+            assert!(index.reclaiming().await.unwrap().is_empty());
+            store.reencrypt(&scope).await.unwrap();
+            let after = store.read(&iri).await.unwrap();
+            assert_eq!(after.body, before.body);
+            assert_eq!(after.meta, migrated);
+            assert_eq!(after.meta.etag, before.meta.etag);
+        }
+    }
+
+    #[tokio::test]
     async fn native_admin_routes_rotate_rewrap_and_reseal_through_shared_handles() {
         let dir = Directory::new();
         let old = kek(&dir, "old", 1);

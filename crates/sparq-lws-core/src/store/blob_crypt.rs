@@ -209,13 +209,22 @@ impl KeyRecords {
         Ok(records)
     }
 
-    async fn save(&self, record: &KeyRecord) -> Result<(), BlobError> {
+    async fn insert(&self, record: &KeyRecord) -> Result<(), BlobError> {
         self.index
             .create_child(
                 DATA_KEY_CONTAINER,
                 &record_iri(&record.id()?),
                 record.meta()?,
             )
+            .await
+            .map_err(index_error)
+    }
+
+    // The child edge already exists. Updating the record directly avoids a
+    // directory membership scan for every key during rewrap.
+    async fn update(&self, record: &KeyRecord) -> Result<(), BlobError> {
+        self.index
+            .put_meta(&record_iri(&record.id()?), record.meta()?)
             .await
             .map_err(index_error)
     }
@@ -511,7 +520,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         // check this record directly, even if the index committed without replying.
         *current = Some(PodKey::Pending(id));
         // The reservation commits BEFORE a caller can use this key for its first seal.
-        self.records.save(&record).await?;
+        self.records.insert(&record).await?;
         self.key_slot(id).await.lock().await.value = Some(CachedDek {
             dek: Dek::new(key, id, 0).map_err(crypt_error)?,
             record,
@@ -591,7 +600,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         let id = old.record.id()?;
         old.record.current = false;
         *current = Some(PodKey::Pending(id));
-        self.records.save(&old.record).await?;
+        self.records.update(&old.record).await?;
         cached.value = Some(old);
         *current = None;
         Ok(())
@@ -628,7 +637,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                     .checked_add(self.options.block)
                     .ok_or_else(invalid_record)?
                     .min(self.options.rotate_at);
-                if let Err(e) = self.records.save(&raised).await {
+                if let Err(e) = self.records.update(&raised).await {
                     cached.value = None;
                     return Err(e);
                 }

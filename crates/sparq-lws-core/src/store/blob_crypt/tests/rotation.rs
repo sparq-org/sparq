@@ -3,6 +3,442 @@ use super::*;
 const POD: &str = "https://pod.example/alice/";
 
 #[tokio::test]
+async fn reencrypt_reports_unfinished_cleanup_and_retries_even_for_a_current_envelope() {
+    let f = Fixture::new();
+    let plain = f.plain();
+    let old = plain
+        .write(ALICE, Bytes::from_static(b"base"), "text/turtle")
+        .await
+        .unwrap();
+    plain
+        .append(ALICE, Bytes::from_static(b"insert"))
+        .await
+        .unwrap();
+    let store = f.encrypted().await;
+    let pod = BlobScope(POD.into());
+    f.backend.refuse_delete.store(true, Ordering::SeqCst);
+    assert!(store.reencrypt(&pod).await.is_err());
+    let migrated = store.read(ALICE).await.unwrap();
+    assert_eq!(migrated.body, "base\ninsert");
+    assert!(envelope_key(&migrated.meta.blob_key));
+    assert_eq!(f.index.reclaiming().await.unwrap(), [old.blob_key]);
+    assert!(store.reencrypt(&pod).await.is_err());
+    f.backend.refuse_delete.store(false, Ordering::SeqCst);
+    store.reencrypt(&pod).await.unwrap();
+    assert_eq!(store.read(ALICE).await.unwrap().meta, migrated.meta);
+    assert!(f.index.reclaiming().await.unwrap().is_empty());
+    assert_eq!(f.backend.list().await.unwrap().len(), 1);
+}
+
+/// Whether any stored object is still plaintext.
+async fn has_plaintext(f: &Fixture) -> bool {
+    let mut found = false;
+    for entry in f.backend.list().await.unwrap() {
+        found |= !is_envelope(&f.backend.bytes.get(&entry.key).await.unwrap());
+    }
+    found
+}
+
+#[tokio::test]
+async fn reencrypt_follows_a_plaintext_body_into_history_records_made_during_the_pass() {
+    use crate::store::history::{HistoryConfig, TrashFields};
+
+    for trash in [false, true] {
+        let f = Fixture::new();
+        let old = f
+            .plain()
+            .write(ALICE, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+        let counters = BackendCounters::new();
+        let store = CompositeStore::new((*f.index).clone(), counted_backend(&f, &counters).await)
+            .with_history(HistoryConfig {
+                versions: true,
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let pod = BlobScope(POD.into());
+        let pass = store.reencrypt(&pod);
+        tokio::pin!(pass);
+        // The record that takes over the plaintext body was never in the pass's listing.
+        let resume = pause_read(&counters, &old.blob_key, &mut pass).await;
+        let member = if trash {
+            let fields = TrashFields {
+                original: ALICE.into(),
+                trashed_at: crate::clock::now(),
+                deleted_by: None,
+                deleter_could_read: true,
+            };
+            store.trash_resource(ALICE, None, fields).await.unwrap()
+        } else {
+            store
+                .write(ALICE, Bytes::from_static(b"newer"), "text/plain")
+                .await
+                .unwrap();
+            store.versions(Some(ALICE)).await.unwrap()[0].member.clone()
+        };
+        let moved = f.index.get_meta(&member).await.unwrap();
+        assert_eq!(moved.blob_key, old.blob_key);
+        resume.send(()).unwrap();
+        pass.await.unwrap();
+        assert!(!has_plaintext(&f).await);
+        let after = store.read(&member).await.unwrap();
+        assert_eq!(after.body, BODY);
+        assert_eq!(after.meta.etag, old.etag);
+    }
+}
+
+#[tokio::test]
+async fn reencrypt_reports_a_held_plaintext_body_until_its_release() {
+    let f = Fixture::new();
+    let plain = f.plain();
+    for iri in [ALICE, BOB] {
+        plain
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    let store = f.encrypted().await;
+    let held = store.hold(ALICE, "writer").await.unwrap().unwrap();
+    // Another pod's hold and plaintext bodies are not this pass's concern.
+    let other = store.hold(BOB, "writer").await.unwrap().unwrap();
+    let pod = BlobScope(POD.into());
+    for _ in 0..2 {
+        assert!(store.reencrypt(&pod).await.is_err());
+        assert_eq!(store.read(ALICE).await.unwrap().body, BODY);
+        assert!(f.backend.exists(&held.blob_key).await.unwrap());
+    }
+    store.release(&held, "writer").await.unwrap();
+    store.reencrypt(&pod).await.unwrap();
+    assert!(!f.backend.exists(&held.blob_key).await.unwrap());
+    assert_eq!(f.backend.get(&other.blob_key).await.unwrap(), BODY);
+}
+
+#[tokio::test]
+async fn reencrypt_removes_plaintext_no_record_names() {
+    let f = Fixture::new();
+    f.plain()
+        .write(ALICE, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    // A server stopped between storing this body and committing its record.
+    let orphan = "b1-0123456789abcdef0123456789abcdef";
+    f.backend
+        .put(orphan, Bytes::from_static(BODY))
+        .await
+        .unwrap();
+    let store = f.encrypted().await;
+    // An encrypted write in flight looks the same, but must survive the pass.
+    let pending = "e1-0123456789abcdef0123456789abcdef";
+    let pod = BlobScope(POD.into());
+    store
+        .blob
+        .put_scoped(&pod, pending, Bytes::from_static(BODY))
+        .await
+        .unwrap();
+    store.reencrypt(&pod).await.unwrap();
+    assert!(!has_plaintext(&f).await);
+    assert!(f.backend.exists(pending).await.unwrap());
+    assert_eq!(store.read(ALICE).await.unwrap().body, BODY);
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_pass_between_snapshots() {
+    let f = Fixture::new();
+    let second = "https://pod.example/alice/second";
+    let plain = f.plain();
+    for iri in [ALICE, second] {
+        plain
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    let store = f.encrypted().await;
+    // Pause the first seal, inside the first snapshot.
+    f.provider.pause.store(true, Ordering::SeqCst);
+    let query = format!("pod={POD}");
+    let path = "/admin/crypt/reencrypt";
+    let status = crate::crypt_http::serve(&store, "https://pod.example/", path, Some(&query)).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    f.provider.entered.notified().await;
+    let lifecycle = store.lifecycle();
+    let stop = lifecycle.stop_crypt();
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    f.provider.release.notify_one();
+    stop.await;
+    let mut migrated = 0;
+    for iri in [ALICE, second] {
+        let resource = store.read(iri).await.unwrap();
+        assert_eq!(resource.body, BODY);
+        migrated += usize::from(envelope_key(&resource.meta.blob_key));
+    }
+    assert_eq!(migrated, 1);
+}
+
+async fn counted_backend(
+    f: &Fixture,
+    counters: &Arc<BackendCounters>,
+) -> EncryptingBlobStore<CountingBlobStore<Backend>, Provider> {
+    EncryptingBlobStore::new(
+        CountingBlobStore::new(f.backend.clone(), counters.clone()),
+        f.provider.clone(),
+        f.index.clone(),
+        CryptScheme::Solid,
+        f.options(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn pause_read(
+    counters: &BackendCounters,
+    key: &str,
+    pass: impl std::future::Future<Output = crate::ServerResult<()>>,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (entered, resume) = counters.pause_next("blob.get_scoped", key);
+    tokio::select! {
+        reached = entered => reached.unwrap(),
+        result = pass => panic!("missed read: {result:?}"),
+    }
+    resume
+}
+
+#[tokio::test]
+async fn reencrypt_distinguishes_concurrent_deletion_from_a_missing_live_body() {
+    for deleted in [true, false] {
+        let f = Fixture::new();
+        let old = f
+            .plain()
+            .write(ALICE, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+        let counters = BackendCounters::new();
+        let store = CompositeStore::new((*f.index).clone(), counted_backend(&f, &counters).await);
+        let pod = BlobScope(POD.into());
+        let pass = store.reencrypt(&pod);
+        tokio::pin!(pass);
+        let resume = pause_read(&counters, &old.blob_key, &mut pass).await;
+        if deleted {
+            store.delete(ALICE, None).await.unwrap();
+        } else {
+            f.backend.delete(&old.blob_key).await.unwrap();
+        }
+        resume.send(()).unwrap();
+        assert_eq!(pass.await.is_ok(), deleted);
+        assert_eq!(store.meta(ALICE).await.unwrap().is_none(), deleted);
+        assert!(f.backend.list().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn reencrypt_retries_a_concurrent_insert_and_reports_continuous_changes() {
+    for continuous in [false, true] {
+        let f = Fixture::new();
+        let old = f
+            .plain()
+            .write(ALICE, Bytes::from_static(b"base"), "text/turtle")
+            .await
+            .unwrap();
+        let counters = BackendCounters::new();
+        let store = CompositeStore::new((*f.index).clone(), counted_backend(&f, &counters).await);
+        f.backend.plain_writes.store(0, Ordering::SeqCst);
+        let pod = BlobScope(POD.into());
+        let pass = store.reencrypt(&pod);
+        tokio::pin!(pass);
+        let mut expected = String::from("base");
+        let attempts = if continuous {
+            crate::store::READ_RACE_RETRIES + 1
+        } else {
+            1
+        };
+        for _ in 0..attempts {
+            let resume = pause_read(&counters, &old.blob_key, &mut pass).await;
+            store
+                .append(ALICE, Bytes::from_static(b"insert"))
+                .await
+                .unwrap();
+            expected.push_str("\ninsert");
+            resume.send(()).unwrap();
+        }
+        let winner = store.meta(ALICE).await.unwrap().unwrap();
+        assert_eq!(winner.blob_key, old.blob_key);
+        assert_eq!(winner.append_seq, attempts as u64);
+        if continuous {
+            assert!(pass.await.is_err());
+            assert_eq!(store.meta(ALICE).await.unwrap().unwrap(), winner);
+            assert_eq!(f.backend.list().await.unwrap().len(), attempts + 1);
+            store.reencrypt(&pod).await.unwrap();
+        } else {
+            pass.await.unwrap();
+        }
+        let after = store.read(ALICE).await.unwrap();
+        assert_eq!(after.body, expected);
+        assert_eq!(after.meta.etag, winner.etag);
+        assert_eq!(after.meta.last_modified, winner.last_modified);
+        assert_eq!(after.meta.append_seq, 0);
+        assert!(envelope_key(&after.meta.blob_key));
+        assert!(!f.backend.exists(&old.blob_key).await.unwrap());
+        assert_eq!(f.backend.list().await.unwrap().len(), 1);
+        // Neither rejected candidates nor the merged body reach the store unsealed.
+        assert_eq!(f.backend.plain_writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn outer_counter_observes_reseal_and_verification_reads() {
+    let f = Fixture::new();
+    let old = f
+        .plain()
+        .write(ALICE, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    let counters = BackendCounters::new();
+    let inner = BackendCounters::new();
+    let blob = counted_backend(&f, &inner).await;
+    let store = CompositeStore::new(
+        (*f.index).clone(),
+        CountingBlobStore::new(blob, counters.clone()),
+    );
+    let pod = BlobScope(POD.into());
+    store.rotate_dek(&pod).await.unwrap();
+    store.rewrap().await.unwrap();
+    let mut previous = old.blob_key;
+    for replace in [true, false] {
+        let window = counters.measure();
+        let pass = store.reencrypt(&pod);
+        tokio::pin!(pass);
+        let resume = pause_read(&inner, &previous, &mut pass).await;
+        // A new window observes the read while the inner backend is paused.
+        assert_eq!(counters.measure().delta().max_in_flight, 1);
+        resume.send(()).unwrap();
+        pass.await.unwrap();
+        assert_eq!(counters.measure().delta().max_in_flight, 0);
+        let counts = window.delta();
+        assert_eq!(counts.blob_gets, 1);
+        assert_eq!(counts.blob_puts, u64::from(replace));
+        assert_eq!(counts.max_in_flight, 1);
+        let next = store.meta(ALICE).await.unwrap().unwrap().blob_key;
+        assert_eq!(next != previous, replace);
+        previous = next;
+    }
+}
+
+fn transition_provider() -> Provider {
+    let mut previous = tempfile::NamedTempFile::new().unwrap();
+    previous.write_all(&[1; 32]).unwrap();
+    let mut transition = provider(2);
+    transition.inner = Arc::new(
+        Arc::try_unwrap(transition.inner)
+            .unwrap()
+            .with_previous_file(previous.path())
+            .unwrap(),
+    );
+    transition
+}
+
+#[tokio::test]
+async fn rewrap_updates_current_and_retired_records_without_reinserting_children() {
+    use crate::store::CountingSparqClient;
+
+    let f = Fixture::new();
+    let counters = BackendCounters::new();
+    let open = |provider| {
+        CompositeStore::new(
+            CountingSparqClient::new((*f.index).clone(), counters.clone()),
+            f.backend.clone(),
+        )
+        .encrypt_blobs(provider, CryptScheme::Solid, f.options())
+    };
+    let store = open(provider(1)).await.unwrap();
+    for iri in [ALICE, BOB] {
+        store
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    store.rotate_dek(&BlobScope(POD.into())).await.unwrap();
+    let children = f.index.list_children(DATA_KEY_CONTAINER).await.unwrap();
+    assert_eq!(children.len(), 3);
+    drop(store);
+    let store = open(transition_provider()).await.unwrap();
+    counters.take_methods();
+    store.rewrap().await.unwrap();
+    let methods = counters.take_methods();
+    assert!(!methods.contains_key("index.create_child"));
+    assert_eq!(methods["index.put_meta"], children.len());
+    assert_eq!(
+        f.index.list_children(DATA_KEY_CONTAINER).await.unwrap(),
+        children
+    );
+    drop(store);
+    let store = open(provider(2)).await.unwrap();
+    for iri in [ALICE, BOB] {
+        assert_eq!(store.read(iri).await.unwrap().body, BODY);
+    }
+}
+
+#[tokio::test]
+async fn rewrap_keeps_seal_reservations_raised_by_concurrent_writes() {
+    let f = Fixture::new();
+    let open = |provider| {
+        // Every seal extends the reservation by one, so each write commits its key record.
+        let options = CryptOptions {
+            block: 1,
+            ..f.options()
+        };
+        f.plain()
+            .encrypt_blobs(provider, CryptScheme::Solid, options)
+    };
+    let store = open(provider(1)).await.unwrap();
+    let write = |iri| store.write(iri, Bytes::from_static(BODY), "text/plain");
+    write(ALICE).await.unwrap();
+    write(BOB).await.unwrap();
+    drop(store);
+
+    let transition = transition_provider();
+    let store = open(transition.clone()).await.unwrap();
+    let bob = "https://pod.example/bob/";
+    let before = [
+        current(&store, POD).await.reserved_seals,
+        current(&store, bob).await.reserved_seals,
+    ];
+    transition.pause.store(true, Ordering::SeqCst);
+    let writes = async {
+        transition.entered.notified().await;
+        // Rewrap holds one pod's key now. Both writes queue, and the other one lands.
+        let write = |iri| store.write(iri, Bytes::from_static(BODY), "text/plain");
+        let release = async {
+            while current(&store, POD).await.reserved_seals == before[0]
+                && current(&store, bob).await.reserved_seals == before[1]
+            {
+                tokio::task::yield_now().await;
+            }
+            transition.release.notify_one();
+        };
+        tokio::join!(write(ALICE), write(BOB), release)
+    };
+    let (rewrapped, (alice, bobs, ())) = tokio::join!(store.rewrap(), writes);
+    rewrapped.unwrap();
+    alice.unwrap();
+    bobs.unwrap();
+    for (pod, old) in [(POD, before[0]), (bob, before[1])] {
+        let record = current(&store, pod).await;
+        assert!(record.reserved_seals > old);
+        let dek = store.blob.key_slot(record.id().unwrap()).await;
+        let sealed = dek.lock().await.value.as_ref().unwrap().dek.seal_count();
+        assert!(sealed <= record.reserved_seals);
+    }
+    // Only the new KEK is needed now.
+    drop(store);
+    let store = open(provider(2)).await.unwrap();
+    for iri in [ALICE, BOB] {
+        assert_eq!(store.read(iri).await.unwrap().body, BODY);
+    }
+}
+
+#[tokio::test]
 async fn reencrypt_preserves_appends_validators_and_other_pods_until_holds_release() {
     let f = Fixture::new();
     let store = f.encrypted().await;
@@ -125,6 +561,18 @@ async fn legacy_migration_reports_reserved_magic_and_keeps_the_original_on_failu
 }
 
 #[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
+fn disk_holds_body(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            return disk_holds_body(&path);
+        }
+        let bytes = std::fs::read(path).unwrap();
+        bytes.windows(BODY.len()).any(|part| part == BODY)
+    })
+}
+
+#[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
 #[tokio::test]
 async fn reopen_mid_rewrap_and_mid_reencrypt_preserves_each_committed_snapshot() {
     use crate::store::{blob_fs::FsBlobStore, EmbeddedSparqClient};
@@ -160,15 +608,7 @@ async fn reopen_mid_rewrap_and_mid_reencrypt_preserves_each_committed_snapshot()
     assert_eq!(keys.len(), 2);
     drop(store);
 
-    let mut previous = tempfile::NamedTempFile::new().unwrap();
-    previous.write_all(&[1; 32]).unwrap();
-    let mut transition = provider(2);
-    transition.inner = Arc::new(
-        Arc::try_unwrap(transition.inner)
-            .unwrap()
-            .with_previous_file(previous.path())
-            .unwrap(),
-    );
+    let transition = transition_provider();
     let store = open_store(transition.clone()).await.unwrap();
     // Stop the actual job at the next provider call after its first durable swap.
     transition.pause_at.store(
@@ -208,6 +648,7 @@ async fn reopen_mid_rewrap_and_mid_reencrypt_preserves_each_committed_snapshot()
         result = store.reencrypt(&scope) => panic!("missed interruption: {result:?}"),
     }
     drop(store);
+    assert!(!disk_holds_body(&dir.path().join("blobs")));
     let store = open_store(provider(2)).await.unwrap();
     let mut migrated = 0;
     for (iri, old) in iris.iter().zip(&before) {
@@ -230,6 +671,68 @@ async fn reopen_mid_rewrap_and_mid_reencrypt_preserves_each_committed_snapshot()
         assert_eq!(parse_header(&raw).unwrap().dek_id, current);
         assert!(!raw.windows(BODY.len()).any(|bytes| bytes == BODY));
         assert!(!store.blob.inner.exists(&old.blob_key).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn nested_solid_admin_uses_the_same_first_segment_as_resource_writes() {
+    use axum::http::StatusCode;
+
+    let base = "https://pod.example/tenant/solid";
+    let store = Fixture::new().encrypted().await;
+    let http = Http::new_at(store.clone(), base).await;
+    let iri = crate::ldp::target::parse_target(base, "/file").unwrap().iri;
+    let before = store
+        .write(&iri, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    let pod = "https://pod.example/tenant/";
+    let key = current(&store, pod).await;
+    for (path, status) in [
+        ("rotate-dek", StatusCode::NO_CONTENT),
+        ("reencrypt", StatusCode::ACCEPTED),
+    ] {
+        for other in [
+            "https://pod.example/sibling/",
+            "https://pod.example/tenant/solid/",
+        ] {
+            let invalid = format!("/admin/crypt/{path}?pod={other}");
+            assert_eq!(
+                http.call("POST", &invalid, "text/plain", "").await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let valid = format!("/admin/crypt/{path}?pod={pod}");
+        assert_eq!(
+            http.call("POST", &valid, "text/plain", "").await.status(),
+            status
+        );
+    }
+    store.lifecycle().wait_for_crypt().await;
+    let after = store.read(&iri).await.unwrap();
+    assert_ne!(after.meta.blob_key, before.blob_key);
+    assert_ne!(current(&store, pod).await.dek_id, key.dek_id);
+    assert_eq!(after.body, BODY);
+    assert_eq!(after.meta.etag, before.etag);
+}
+
+#[test]
+fn a_fixed_scope_accepts_only_the_scopes_its_writes_use() {
+    let fixed = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new())
+        .with_blob_scope(BlobScopePolicy::Fixed(BlobScope("tenant".into())));
+    let root = "https://pod.example/tenant/solid/";
+    for iri in [
+        "https://pod.example/tenant/solid/file",
+        "https://pod.example/.lws/subscriptions/x",
+    ] {
+        assert!(fixed.accepts_pod(root, &fixed.blob_scope.scope(iri)));
+    }
+    for other in [
+        root,
+        "https://pod.example/tenant/",
+        "https://other.example/",
+    ] {
+        assert!(!fixed.accepts_pod(root, &BlobScope(other.into())));
     }
 }
 

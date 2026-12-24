@@ -48,6 +48,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::blob::{BlobEntry, BlobError, BlobStore};
+#[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+use super::blob_crypt::KeyAdmin;
 use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqError};
 
 /// Shared, lock-free counters for the backend seams. Cheap to clone via `Arc`; a test holds the
@@ -357,12 +359,12 @@ impl<S: SparqClient> CountingSparqClient<S> {
 
 #[async_trait]
 impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
-    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
-        self.inner.blob_resources().await
+        self.inner.blob_records().await
     }
 
     async fn begin_epoch(&self, lease: &super::LifecycleGuard) -> Result<u64, SparqError> {
@@ -858,13 +860,49 @@ impl<B: BlobStore> CountingBlobStore<B> {
     pub fn new(inner: B, counters: Arc<BackendCounters>) -> Self {
         Self { inner, counters }
     }
+
+    fn get_guard(&self) -> OpGuard {
+        let guard = self.counters.op_guard();
+        self.counters.blob_gets.fetch_add(1, Ordering::Relaxed);
+        guard
+    }
+
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn inner_admin(&self) -> Result<&dyn KeyAdmin, BlobError> {
+        self.inner
+            .key_admin()
+            .ok_or_else(|| BlobError::Backend("encryption disabled".into()))
+    }
+}
+
+#[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+#[async_trait]
+impl<B: BlobStore> KeyAdmin for CountingBlobStore<B> {
+    async fn rotate_dek(&self, scope: &super::BlobScope) -> Result<(), BlobError> {
+        self.inner_admin()?.rotate_dek(scope).await
+    }
+
+    async fn rewrap(&self) -> Result<(), BlobError> {
+        self.inner_admin()?.rewrap().await
+    }
+
+    async fn read_for_reseal(
+        &self,
+        scope: &super::BlobScope,
+        key: &str,
+    ) -> Result<(Bytes, bool), BlobError> {
+        let admin = self.inner_admin()?;
+        let _g = self.get_guard();
+        admin.read_for_reseal(scope, key).await
+    }
 }
 
 #[async_trait]
 impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-    fn key_admin(&self) -> Option<&dyn super::blob_crypt::KeyAdmin> {
-        self.inner.key_admin()
+    fn key_admin(&self) -> Option<&dyn KeyAdmin> {
+        self.inner.key_admin()?;
+        Some(self)
     }
 
     fn requires_envelope(&self) -> bool {
@@ -874,14 +912,16 @@ impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
     async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
         #[cfg(test)]
         self.counters.record_method("blob.get");
-        let _g = self.counters.op_guard();
-        self.counters.blob_gets.fetch_add(1, Ordering::Relaxed);
+        let _g = self.get_guard();
         self.inner.get(key).await
     }
 
     async fn get_scoped(&self, scope: &super::BlobScope, key: &str) -> Result<Bytes, BlobError> {
-        let _g = self.counters.op_guard();
-        self.counters.blob_gets.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("blob.get_scoped", key)
+            .await;
+        let _g = self.get_guard();
         self.inner.get_scoped(scope, key).await
     }
 

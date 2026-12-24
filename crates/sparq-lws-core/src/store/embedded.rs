@@ -884,20 +884,20 @@ impl EmbeddedSparqClient {
 
 #[async_trait]
 impl SparqClient for EmbeddedSparqClient {
-    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
         self.dispatch(|graph| {
-            let result = sparq_engine::query(graph, &sparql::select_blob_resources())
-                .map_err(|e| engine_err("blob_resources", e))?;
+            let result = sparq_engine::query(graph, &sparql::select_blob_records())
+                .map_err(|e| engine_err("blob_records", e))?;
+            let value =
+                |cell: Option<&Option<oxrdf::Term>>| term_value(cell.and_then(Option::as_ref));
             result
                 .rows
-                .into_iter()
-                .map(|row| match row.into_iter().next().flatten() {
-                    Some(oxrdf::Term::NamedNode(iri)) => Ok(iri.into_string()),
-                    _ => Err(SparqError::Backend("invalid blob resource".into())),
-                })
-                .collect()
+                .iter()
+                .map(|row| value(row.first()).zip(value(row.get(1))))
+                .collect::<Option<_>>()
+                .ok_or_else(|| SparqError::Backend("invalid blob record".into()))
         })
         .await
     }

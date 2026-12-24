@@ -199,9 +199,9 @@ impl From<super::sparql::BuildError> for SparqError {
 /// retains the WAC/ACP ACL-document graphs the (future) access-evaluation step reads.
 #[async_trait]
 pub trait SparqClient: Send + Sync {
-    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
         Err(SparqError::Unsupported)
     }
 
@@ -1020,9 +1020,9 @@ impl InMemorySparqClient {
 
 #[async_trait]
 impl SparqClient for InMemorySparqClient {
-    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
         let index = self
             .inner
             .lock()
@@ -1032,7 +1032,7 @@ impl SparqClient for InMemorySparqClient {
             .map
             .iter()
             .filter(|(_, meta)| !meta.blob_key.is_empty())
-            .map(|(iri, _)| iri.clone())
+            .map(|(iri, meta)| (iri.clone(), meta.blob_key.clone()))
             .collect())
     }
 

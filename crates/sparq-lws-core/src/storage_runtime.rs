@@ -861,7 +861,7 @@ impl StorageShutdown {
         if let Some((client, _, _)) = self.durable {
             #[cfg(feature = "crypt")]
             sparq_lws_core::store::SparqClient::lifecycle(&client)
-                .wait_for_crypt()
+                .stop_crypt()
                 .await;
             // No timeout: the actor must finish its job and join before the lock is released.
             let result = client.compact().await;
