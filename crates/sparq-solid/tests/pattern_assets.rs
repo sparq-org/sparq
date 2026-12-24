@@ -13,7 +13,9 @@
 #[path = "support/leakage.rs"]
 mod leakage;
 
-use leakage::{asks, battery, iri as node, object, pred, random_pattern, subject, Rng, N_PREDS, N_SUBJECTS};
+use leakage::{
+    asks, battery, iri as node, object, pred, random_pattern, subject, Rng, N_PREDS, N_SUBJECTS,
+};
 use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashMap;
 use sparq_core::Graph;
@@ -25,13 +27,22 @@ const ALICE: &str = "https://alice.ex/card#me";
 const BOB: &str = "https://bob.ex/card#me";
 const NOW: &str = "2025-06-01T00:00:00Z";
 const LATER: &str = "2035-06-01T00:00:00Z";
-const GRAPHS: [&str; 3] = ["https://pod.ex/g0", "https://pod.ex/g1", "https://pod.ex/g2"];
+const GRAPHS: [&str; 3] = [
+    "https://pod.ex/g0",
+    "https://pod.ex/g1",
+    "https://pod.ex/g2",
+];
 const ALL: &str = "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o";
 
 type Quad = (&'static str, [Term; 3]);
 
 fn session<'a>(agent: Option<&'a str>, now: Option<&'a str>) -> Session<'a> {
-    Session { agent, client: None, issuer: None, now }
+    Session {
+        agent,
+        client: None,
+        issuer: None,
+        now,
+    }
 }
 
 fn wac(nq: &str) -> PodStore {
@@ -47,7 +58,10 @@ fn acp(nq: &str) -> PodStore {
 }
 
 fn nquads<'a>(quads: impl IntoIterator<Item = &'a Quad>) -> String {
-    quads.into_iter().map(|(g, [s, p, o])| format!("{s} {p} {o} <{g}> .\n")).collect()
+    quads
+        .into_iter()
+        .map(|(g, [s, p, o])| format!("{s} {p} {o} <{g}> .\n"))
+        .collect()
 }
 
 /// A store holding exactly `quads`, readable by everyone.
@@ -97,23 +111,45 @@ fn assert_answers_as(
         let json = want.query_json_as(s, read, q).unwrap();
         let rows = want.query_as(s, read, q).unwrap().rows;
         let at = format!("{label} ({ctx}): {q}");
-        assert_eq!(store.query_json_as(s, mode, q).unwrap(), json, "query_json_as {at}");
         assert_eq!(
-            store.query_json_as_with_budget(s, mode, q, &unlimited).unwrap(),
+            store.query_json_as(s, mode, q).unwrap(),
+            json,
+            "query_json_as {at}"
+        );
+        assert_eq!(
+            store
+                .query_json_as_with_budget(s, mode, q, &unlimited)
+                .unwrap(),
             json,
             "with_budget {at}"
         );
         assert_eq!(scoped.query_json(q).unwrap(), json, "scoped_dataset {at}");
-        assert_eq!(store.query_as(s, mode, q).unwrap().rows, rows, "query_as {at}");
+        assert_eq!(
+            store.query_as(s, mode, q).unwrap().rows,
+            rows,
+            "query_as {at}"
+        );
         // The rewrite path names its graphs itself and so takes no dataset clause.
         if !q.contains("FROM") {
-            assert_eq!(store.query_as_rewrite(s, mode, q).unwrap().rows, rows, "rewrite {at}");
+            assert_eq!(
+                store.query_as_rewrite(s, mode, q).unwrap().rows,
+                rows,
+                "rewrite {at}"
+            );
         }
     }
     for (label, q) in asks {
         let yes = want.ask_as(s, read, q).unwrap();
-        assert_eq!(store.ask_as(s, mode, q).unwrap(), yes, "ask_as {label} ({ctx}): {q}");
-        assert_eq!(scoped.ask(q).unwrap(), yes, "scoped ask {label} ({ctx}): {q}");
+        assert_eq!(
+            store.ask_as(s, mode, q).unwrap(),
+            yes,
+            "ask_as {label} ({ctx}): {q}"
+        );
+        assert_eq!(
+            scoped.ask(q).unwrap(),
+            yes,
+            "scoped ask {label} ({ctx}): {q}"
+        );
     }
 }
 
@@ -202,9 +238,16 @@ impl Policy {
             }
         }
         for r in &self.rules {
-            let kind = if r.permission { "permission" } else { "prohibition" };
-            let mut rule =
-                format!("odrl:action odrl:{} ; odrl:target <{}>", r.action, self.name(id, r.target));
+            let kind = if r.permission {
+                "permission"
+            } else {
+                "prohibition"
+            };
+            let mut rule = format!(
+                "odrl:action odrl:{} ; odrl:target <{}>",
+                r.action,
+                self.name(id, r.target)
+            );
             if let Some(a) = r.assignee {
                 rule += &format!(" ; odrl:assignee <{a}>");
             }
@@ -234,7 +277,11 @@ impl Policy {
 }
 
 fn hits(patterns: &[[Option<Term>; 3]], t: &[Term; 3]) -> bool {
-    patterns.iter().any(|p| p.iter().zip(t).all(|(w, got)| w.as_ref().is_none_or(|w| w == got)))
+    patterns.iter().any(|p| {
+        p.iter()
+            .zip(t)
+            .all(|(w, got)| w.as_ref().is_none_or(|w| w == got))
+    })
 }
 
 /// What the static documents say about one mode, agent and graph.
@@ -283,14 +330,23 @@ impl<'a> Access<'a> {
             Target::Asset(g, ps) if *g == graph => Some(ps.as_slice()),
             _ => None,
         };
-        let prohibited = || policies.iter().flat_map(|p| p.applying(false, prohibits, s));
+        let prohibited = || {
+            policies
+                .iter()
+                .flat_map(|p| p.applying(false, prohibits, s))
+        };
         if prohibited().any(whole) {
             return Access::default();
         }
-        let mut access = Access { all: fixed == Static::Allowed, ..Access::default() };
+        let mut access = Access {
+            all: fixed == Static::Allowed,
+            ..Access::default()
+        };
         for p in policies.iter().filter(|_| fixed != Static::Denied) {
-            let covered: Vec<Vec<&Target>> =
-                permits.iter().map(|names| p.applying(true, names, s)).collect();
+            let covered: Vec<Vec<&Target>> = permits
+                .iter()
+                .map(|names| p.applying(true, names, s))
+                .collect();
             // A policy that also prohibits the action on the same target permits nothing there.
             let barred: Vec<&Target> = permits
                 .iter()
@@ -309,7 +365,14 @@ impl<'a> Access<'a> {
     }
 
     fn read(policies: &'a [Policy], fixed: Static, s: &Session, graph: &str) -> Access<'a> {
-        Access::to(policies, fixed, s, graph, &[&["read", "use"]], &["read", "use", "display"])
+        Access::to(
+            policies,
+            fixed,
+            s,
+            graph,
+            &[&["read", "use"]],
+            &["read", "use", "display"],
+        )
     }
 }
 
@@ -369,26 +432,44 @@ fn random_pattern_policies_answer_as_a_store_without_the_hidden_triples() {
         } else {
             wac(&(nquads(&data) + &acls.into_nquads()))
         };
-        let policies: Vec<Policy> = (0..1 + rng.below(2)).map(|_| Policy::random(&mut rng, &READING)).collect();
+        let policies: Vec<Policy> = (0..1 + rng.below(2))
+            .map(|_| Policy::random(&mut rng, &READING))
+            .collect();
         for (id, p) in policies.iter().enumerate() {
-            store.attach_odrl_policy_graph(&document(&p.turtle(id as u64))).unwrap();
+            store
+                .attach_odrl_policy_graph(&document(&p.turtle(id as u64)))
+                .unwrap();
         }
         for agent in [Some(ALICE), Some(BOB), None] {
             let now = [None, Some(NOW), Some(LATER)][rng.below(3) as usize];
             let s = session(agent, now);
             let ctx = format!(
                 "case {case} acp={under_acp} agent={agent:?} now={now:?}\n{}",
-                policies.iter().zip(0..).map(|(p, id)| p.turtle(id)).collect::<String>()
+                policies
+                    .iter()
+                    .zip(0..)
+                    .map(|(p, id)| p.turtle(id))
+                    .collect::<String>()
             );
             let mut visible = Vec::new();
             for g in GRAPHS {
                 let on = agent.map_or(Static::Silent, |a| fixed[&(g, a)]);
                 let access = Access::read(&policies, on, &s, g);
                 let whole = access.whole();
-                let triples: Vec<Quad> =
-                    data.iter().filter(|(d, t)| *d == g && access.allows(t)).cloned().collect();
-                assert_eq!(store.decide(&s, g, Mode::Read).allow, whole, "decide {g} in {ctx}");
-                let listed = store.accessible(&s, Mode::Read).iter().any(|n| n.as_str() == g);
+                let triples: Vec<Quad> = data
+                    .iter()
+                    .filter(|(d, t)| *d == g && access.allows(t))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    store.decide(&s, g, Mode::Read).allow,
+                    whole,
+                    "decide {g} in {ctx}"
+                );
+                let listed = store
+                    .accessible(&s, Mode::Read)
+                    .iter()
+                    .any(|n| n.as_str() == g);
                 assert_eq!(listed, whole, "accessible {g} in {ctx}");
                 let total = data.iter().filter(|(d, _)| *d == g).count();
                 masked += usize::from(on == Static::Allowed && triples.len() < total);
@@ -396,10 +477,21 @@ fn random_pattern_policies_answer_as_a_store_without_the_hidden_triples() {
                 visible.extend(triples);
             }
             let want = oracle(&visible);
-            assert_answers_as(&store, &want, &s, Mode::Read, &battery(&mut rng), &asks(&mut rng), &ctx);
+            assert_answers_as(
+                &store,
+                &want,
+                &s,
+                Mode::Read,
+                &battery(&mut rng),
+                &asks(&mut rng),
+                &ctx,
+            );
         }
     }
-    assert!(masked > 20 && widened > 10, "generator drift: {masked} masked, {widened} widened");
+    assert!(
+        masked > 20 && widened > 10,
+        "generator drift: {masked} masked, {widened} widened"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -431,12 +523,17 @@ fn pod(under_acp: bool, phones: bool) -> PodStore {
     if under_acp {
         let mut b = AcrBuilder::new();
         b.member_access_control(root, |p| {
-            MODES.into_iter().fold(p, |p, m| p.allow(m)).any_of_agent(ALICE)
+            MODES
+                .into_iter()
+                .fold(p, |p, m| p.allow(m))
+                .any_of_agent(ALICE)
         });
         acp(&(quads(phones) + &b.into_nquads()))
     } else {
         let mut b = AclBuilder::new();
-        b.access_to_and_default(root, |a| MODES.into_iter().fold(a.agent(ALICE), |a, m| a.mode(m)));
+        b.access_to_and_default(root, |a| {
+            MODES.into_iter().fold(a.agent(ALICE), |a, m| a.mode(m))
+        });
         wac(&(quads(phones) + &b.into_nquads()))
     }
 }
@@ -479,7 +576,9 @@ fn a_pattern_prohibition_holds_under_every_source_of_a_whole_graph_allow() {
     for under_acp in [false, true] {
         let mut store = pod(under_acp, true);
         assert!(store.ask_as(&s, Mode::Read, &has_phone[0].1).unwrap());
-        store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+        store
+            .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+            .unwrap();
         // A permission on the whole graph, in another policy.
         let whole = format!(
             "<urn:q> a odrl:Set ; odrl:permission [ odrl:action odrl:read ; odrl:target <{CONTACTS}> ] ."
@@ -487,7 +586,15 @@ fn a_pattern_prohibition_holds_under_every_source_of_a_whole_graph_allow() {
         store.attach_odrl_policy_graph(&document(&whole)).unwrap();
         let want = pod(under_acp, false);
         assert_answers_as(&store, &want, &s, Mode::Read, &queries, &has_phone, "read");
-        assert_answers_as(&store, &want, &session(None, None), Mode::Read, &[], &has_phone, "anon");
+        assert_answers_as(
+            &store,
+            &want,
+            &session(None, None),
+            Mode::Read,
+            &[],
+            &has_phone,
+            "anon",
+        );
     }
 }
 
@@ -502,27 +609,51 @@ fn whole_graph_decisions_refuse_a_partly_visible_graph() {
         ("modify", &[Mode::Append, Mode::Write][..]),
     ] {
         let mut store = pod(false, true);
-        store.attach_odrl_policy_graph(&on_phones("prohibition", action)).unwrap();
+        store
+            .attach_odrl_policy_graph(&on_phones("prohibition", action))
+            .unwrap();
         let header = store.wac_allow(&s, &contacts);
         for mode in MODES {
             let yes = !gone.contains(&mode);
             let ctx = format!("{action} {mode:?}");
             assert_eq!(store.decide(&s, CONTACTS, mode).allow, yes, "{ctx}");
-            assert_eq!(store.decide_batch(&s, &[(CONTACTS, mode)])[0].allow, yes, "{ctx}");
+            assert_eq!(
+                store.decide_batch(&s, &[(CONTACTS, mode)])[0].allow,
+                yes,
+                "{ctx}"
+            );
             assert_eq!(store.accessible(&s, mode).contains(&contacts), yes, "{ctx}");
-            assert_eq!(store.accessible_set(&s, mode).contains(&node(CONTACTS)), yes, "{ctx}");
+            assert_eq!(
+                store.accessible_set(&s, mode).contains(&node(CONTACTS)),
+                yes,
+                "{ctx}"
+            );
             let shown = yes && !(mode == Mode::Control && action == "read");
-            assert_eq!(store.view_for(&s, mode).named.contains(&node(CONTACTS)), shown, "{ctx}");
-            assert_eq!(header.contains(&format!("{mode:?}").to_lowercase()), yes, "{ctx}: {header}");
+            assert_eq!(
+                store.view_for(&s, mode).named.contains(&node(CONTACTS)),
+                shown,
+                "{ctx}"
+            );
+            assert_eq!(
+                header.contains(&format!("{mode:?}").to_lowercase()),
+                yes,
+                "{ctx}: {header}"
+            );
             assert!(store.decide(&s, NOTES, mode).allow, "notes {ctx}");
         }
         assert!(!store.decide_removal(&s, CONTACTS).allow);
     }
     // The visible part is what a server serves for the graph.
     let mut store = pod(false, true);
-    store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+        .unwrap();
     let served = store.scoped_dataset(&s, Mode::Read, &FxHashMap::default());
-    let part = served.view().base.named_graph(&node(CONTACTS)).map(Graph::len);
+    let part = served
+        .view()
+        .base
+        .named_graph(&node(CONTACTS))
+        .map(Graph::len);
     assert_eq!(part, Some(2));
 }
 
@@ -534,7 +665,9 @@ fn queries_in_control_mode_are_masked_too() {
     let phone = format!("ASK {{ GRAPH <{CONTACTS}> {{ ?s <{PHONE}> ?o }} }}");
     let name = format!("ASK {{ GRAPH <{CONTACTS}> {{ ?s <{NAME}> ?o }} }}");
     assert!(store.ask_as(&s, Mode::Control, &phone).unwrap());
-    store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+        .unwrap();
     for mode in MODES {
         assert!(!store.ask_as(&s, mode, &phone).unwrap(), "{mode:?}");
     }
@@ -548,7 +681,9 @@ fn a_pattern_permission_shows_only_its_triples() {
     let s = session(Some(BOB), None);
     let mut store = pod(false, true);
     assert_eq!(rows(&store, &s), 0);
-    store.attach_odrl_policy_graph(&on_phones("permission", "read")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on_phones("permission", "read"))
+        .unwrap();
     assert_eq!(rows(&store, &s), 2);
     for mode in MODES {
         assert!(!store.decide(&s, CONTACTS, mode).allow);
@@ -556,9 +691,14 @@ fn a_pattern_permission_shows_only_its_triples() {
     store.detach_odrl_policies();
     assert_eq!(rows(&store, &s), 0);
     // A caller's scopes only ever narrow it.
-    store.attach_odrl_policy_graph(&on_phones("permission", "read")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on_phones("permission", "read"))
+        .unwrap();
     let narrowed = |scope| {
-        let scopes = [(node(CONTACTS), scope), (node(NOTES), GraphScope::deny_within(vec![]))];
+        let scopes = [
+            (node(CONTACTS), scope),
+            (node(NOTES), GraphScope::deny_within(vec![])),
+        ];
         let d = store.scoped_dataset(&s, Mode::Read, &scopes.into_iter().collect());
         d.query(ALL).unwrap().rows.len()
     };
@@ -569,7 +709,8 @@ fn a_pattern_permission_shows_only_its_triples() {
 
     // No access-control document covers the graph: nothing is granted on it.
     let mut bare = wac(&quads(true));
-    bare.attach_odrl_policy_graph(&on_phones("permission", "read")).unwrap();
+    bare.attach_odrl_policy_graph(&on_phones("permission", "read"))
+        .unwrap();
     assert_eq!(rows(&bare, &s), 0);
 
     // A stored graph with the asset's IRI, covered by the pod's root document.
@@ -579,7 +720,10 @@ fn a_pattern_permission_shows_only_its_triples() {
     let mut store = pod(false, true);
     store
         .graph_unchecked_mut()
-        .add_named(node(shadow), Graph::load_str("<urn:s> <urn:p> <urn:o> .", "turtle").unwrap())
+        .add_named(
+            node(shadow),
+            Graph::load_str("<urn:s> <urn:p> <urn:o> .", "turtle").unwrap(),
+        )
         .unwrap();
     store.materialize_wac().unwrap();
     store.attach_odrl_policy_graph(&document(&doc)).unwrap();
@@ -619,7 +763,9 @@ fn a_refused_document_attaches_nothing() {
         assert!(store.attach_odrl_policy_graph(&document(&body)).is_err(), "{body}");
         assert_eq!(rows(&store, &s), 5, "{body}");
     }
-    store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+        .unwrap();
     // The same asset IRI for another pattern.
     let redefined = asset(PHONES, CONTACTS, &[[None, Some(node(NAME)), None]]);
     let body = format!("{redefined}<urn:q> a odrl:Set ; {notes} .");
@@ -673,15 +819,25 @@ fn an_update_changes_what_its_session_sees_and_nothing_else() {
         let pods = || {
             [true, false].map(|phones| {
                 let mut store = pod(under_acp, phones);
-                store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+                store
+                    .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+                    .unwrap();
                 store
             })
         };
         let apply = |store: &mut PodStore, q: &str| {
-            if under_acp { store.update_as_acp(&s, q) } else { store.update_as(&s, q) }
+            if under_acp {
+                store.update_as_acp(&s, q)
+            } else {
+                store.update_as(&s, q)
+            }
         };
         let hidden = |store: &PodStore| -> Vec<String> {
-            dump(store).lines().filter(|l| l.contains(PHONE)).map(str::to_owned).collect()
+            dump(store)
+                .lines()
+                .filter(|l| l.contains(PHONE))
+                .map(str::to_owned)
+                .collect()
         };
         let mut stores = pods();
         for q in &refused {
@@ -691,7 +847,10 @@ fn an_update_changes_what_its_session_sees_and_nothing_else() {
                 assert_eq!(dump(store), before, "changed by {q}");
                 err
             });
-            assert_eq!(answers[0], answers[1], "the refusal depends on what is hidden: {q}");
+            assert_eq!(
+                answers[0], answers[1],
+                "the refusal depends on what is hidden: {q}"
+            );
         }
         let mut changed = 0;
         for q in &applied {
@@ -702,12 +861,20 @@ fn an_update_changes_what_its_session_sees_and_nothing_else() {
             }
             assert_eq!(hidden(&stores[0]).len(), 2, "hidden triples changed by {q}");
             let rest = |store: &PodStore| -> String {
-                dump(store).lines().filter(|l| !l.contains(PHONE)).map(|l| format!("{l}\n")).collect()
+                dump(store)
+                    .lines()
+                    .filter(|l| !l.contains(PHONE))
+                    .map(|l| format!("{l}\n"))
+                    .collect()
             };
             assert_eq!(rest(&stores[0]), dump(&stores[1]), "{q}");
             changed += usize::from(dump(&stores[0]) != before);
         }
-        assert_eq!(changed, applied.len() - 3, "three of them match only hidden triples");
+        assert_eq!(
+            changed,
+            applied.len() - 3,
+            "three of them match only hidden triples"
+        );
         // Without the policy the first refused one succeeds.
         stores[0].detach_odrl_policies();
         apply(&mut stores[0], &refused[0]).unwrap();
@@ -724,7 +891,11 @@ fn a_pattern_permission_to_change_covers_only_its_triples() {
             .iter()
             .map(|a| format!("odrl:permission [ odrl:action odrl:{a} ; odrl:target <{PHONES}> ]"))
             .collect();
-        document(&format!("{}<urn:p> a odrl:Set ; {} .", phones(), rules.join(" ; ")))
+        document(&format!(
+            "{}<urn:p> a odrl:Set ; {} .",
+            phones(),
+            rules.join(" ; ")
+        ))
     };
     let data = |verb: &str, p: &str, o: &str| {
         format!("{verb} DATA {{ GRAPH <{CONTACTS}> {{ <{CONTACTS}#ada> <{p}> \"{o}\" }} }}")
@@ -749,13 +920,23 @@ fn a_pattern_permission_to_change_covers_only_its_triples() {
         let q = format!("DELETE WHERE {{ GRAPH <{CONTACTS}> {{ ?s <{PHONE}> ?o }} }}");
         assert!(store.update_as(&s, &q).is_err(), "{actions:?}");
         for mode in MODES {
-            assert!(!store.decide(&s, CONTACTS, mode).allow, "{actions:?} {mode:?}");
+            assert!(
+                !store.decide(&s, CONTACTS, mode).allow,
+                "{actions:?} {mode:?}"
+            );
         }
     }
     // With reading too, the pattern can be cleared through a WHERE that matches it.
     let mut store = pod(false, true);
-    store.attach_odrl_policy_graph(&on(&["read", "modify", "delete"])).unwrap();
-    store.update_as(&s, &format!("DELETE WHERE {{ GRAPH <{CONTACTS}> {{ ?s ?p ?o }} }}")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on(&["read", "modify", "delete"]))
+        .unwrap();
+    store
+        .update_as(
+            &s,
+            &format!("DELETE WHERE {{ GRAPH <{CONTACTS}> {{ ?s ?p ?o }} }}"),
+        )
+        .unwrap();
     assert!(!dump(&store).contains(PHONE) && dump(&store).contains("\"ada\""));
 }
 
@@ -765,7 +946,9 @@ fn a_pattern_permission_to_change_covers_only_its_triples() {
 fn rules_are_changed_as_before_under_a_pattern_rule() {
     let s = session(Some(ALICE), None);
     let mut store = pod(false, true);
-    store.attach_odrl_policy_graph(&on_phones("prohibition", "read")).unwrap();
+    store
+        .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+        .unwrap();
     let acl = "https://pod.ex/.acl";
     let public = format!(
         "INSERT DATA {{ GRAPH <{acl}> {{ <{acl}#p> a <http://www.w3.org/ns/auth/acl#Authorization> ; \
@@ -795,7 +978,10 @@ impl Change {
         let [p, q] = [(); 2].map(|()| pred(rng.below(N_PREDS)));
         let data = |rng: &mut Rng, g: &str| {
             let ts: Vec<_> = (0..1 + rng.below(2)).map(|_| random_triple(rng)).collect();
-            let ts: String = ts.iter().map(|[s, p, o]| format!("{s} {p} {o} . ")).collect();
+            let ts: String = ts
+                .iter()
+                .map(|[s, p, o]| format!("{s} {p} {o} . "))
+                .collect();
             format!("DATA {{ GRAPH <{g}> {{ {ts} }} }}")
         };
         let (text, reads, deletes, inserts) = match rng.below(10) {
@@ -839,7 +1025,12 @@ impl Change {
                 vec![h],
             ),
         };
-        Change { text, reads, deletes, inserts }
+        Change {
+            text,
+            reads,
+            deletes,
+            inserts,
+        }
     }
 }
 
@@ -849,7 +1040,9 @@ impl Change {
 #[test]
 fn random_updates_do_what_they_do_without_the_hidden_triples() {
     use sparq_engine::UpdateEffect;
-    const ACTIONS: [&str; 7] = ["read", "use", "display", "append", "modify", "delete", "read"];
+    const ACTIONS: [&str; 7] = [
+        "read", "use", "display", "append", "modify", "delete", "read",
+    ];
     // Applied with some hidden triple in the store, refused on a triple, refused outright.
     let mut seen = [0; 3];
     for case in 0..150u64 {
@@ -882,10 +1075,13 @@ fn random_updates_do_what_they_do_without_the_hidden_triples() {
         } else {
             wac(&(nquads(&data) + &acls.into_nquads()))
         };
-        let policies: Vec<Policy> =
-            (0..1 + rng.below(2)).map(|_| Policy::random(&mut rng, &ACTIONS)).collect();
+        let policies: Vec<Policy> = (0..1 + rng.below(2))
+            .map(|_| Policy::random(&mut rng, &ACTIONS))
+            .collect();
         for (id, p) in policies.iter().enumerate() {
-            store.attach_odrl_policy_graph(&document(&p.turtle(id as u64))).unwrap();
+            store
+                .attach_odrl_policy_graph(&document(&p.turtle(id as u64)))
+                .unwrap();
         }
         let s = session(Some(ALICE), Some(NOW));
         // Reading, inserting and deleting, for each graph. Every change also ends at a
@@ -909,7 +1105,14 @@ fn random_updates_do_what_they_do_without_the_hidden_triples() {
                         _ => None,
                     }));
                 }
-                (g, [Access::read(&policies, fixed[&(g, Mode::Read)], &s, g), insert, delete])
+                (
+                    g,
+                    [
+                        Access::read(&policies, fixed[&(g, Mode::Read)], &s, g),
+                        insert,
+                        delete,
+                    ],
+                )
             })
             .collect();
         for step in 0..4 {
@@ -917,21 +1120,36 @@ fn random_updates_do_what_they_do_without_the_hidden_triples() {
             let q = &change.text;
             let ctx = format!(
                 "case {case}.{step} acp={under_acp}: {q}\n{}{}",
-                policies.iter().zip(0..).map(|(p, id)| p.turtle(id)).collect::<String>(),
+                policies
+                    .iter()
+                    .zip(0..)
+                    .map(|(p, id)| p.turtle(id))
+                    .collect::<String>(),
                 nquads(&data)
             );
-            let visible: Vec<Quad> =
-                data.iter().filter(|(g, t)| access[g][0].allows(t)).cloned().collect();
-            let named = |graphs: &[&str], what: usize| graphs.iter().all(|g| access[g][what].some());
-            let mut allowed = named(&change.reads, 0) && named(&change.inserts, 1) && named(&change.deletes, 2);
+            let visible: Vec<Quad> = data
+                .iter()
+                .filter(|(g, t)| access[g][0].allows(t))
+                .cloned()
+                .collect();
+            let named =
+                |graphs: &[&str], what: usize| graphs.iter().all(|g| access[g][what].some());
+            let mut allowed =
+                named(&change.reads, 0) && named(&change.inserts, 1) && named(&change.deletes, 2);
             let outright = !allowed;
             let mut after = data.clone();
             if allowed {
                 let mut reduced = Graph::load_dataset(&nquads(&visible), "nquads").unwrap();
                 let unlimited = QueryBudget::unlimited();
-                let effects = sparq_engine::update_in_place_capturing(&mut reduced, q, &unlimited).unwrap();
+                let effects =
+                    sparq_engine::update_in_place_capturing(&mut reduced, q, &unlimited).unwrap();
                 for e in effects {
-                    let UpdateEffect::Delta { slot: Some(name), inserts, deletes } = e else {
+                    let UpdateEffect::Delta {
+                        slot: Some(name),
+                        inserts,
+                        deletes,
+                    } = e
+                    else {
                         panic!("{e:?} in {ctx}")
                     };
                     let g = GRAPHS.into_iter().find(|g| node(g) == name).unwrap();
@@ -946,7 +1164,11 @@ fn random_updates_do_what_they_do_without_the_hidden_triples() {
                     }
                 }
             }
-            let got = if under_acp { store.update_as_acp(&s, q) } else { store.update_as(&s, q) };
+            let got = if under_acp {
+                store.update_as_acp(&s, q)
+            } else {
+                store.update_as(&s, q)
+            };
             assert_eq!(got.is_ok(), allowed, "{got:?} in {ctx}");
             if allowed {
                 seen[0] += usize::from(after != data && visible.len() < data.len());
@@ -992,15 +1214,18 @@ fn queries_after_any_write_answer_as_a_freshly_loaded_store() {
             .collect();
         format!("{assets}<urn:p{p}> a odrl:Set .\n{rules}")
     };
-    let (alice, bob, owner) =
-        (session(Some(ALICE), None), session(Some(BOB), None), session(Some(OWNER), None));
+    let (alice, bob, owner) = (
+        session(Some(ALICE), None),
+        session(Some(BOB), None),
+        session(Some(OWNER), None),
+    );
     let root = |bob_reads: bool| {
         let mut b = AclBuilder::new();
+        b.access_to_and_default("https://pod.ex/", |a| a.agent(ALICE).mode(Mode::Read));
         b.access_to_and_default("https://pod.ex/", |a| {
-            a.agent(ALICE).mode(Mode::Read)
-        });
-        b.access_to_and_default("https://pod.ex/", |a| {
-            [Mode::Read, Mode::Write, Mode::Control].into_iter().fold(a.agent(OWNER), |a, m| a.mode(m))
+            [Mode::Read, Mode::Write, Mode::Control]
+                .into_iter()
+                .fold(a.agent(OWNER), |a, m| a.mode(m))
         });
         if bob_reads {
             b.access_to_and_default("https://pod.ex/", |a| a.agent(BOB).mode(Mode::Read));
@@ -1023,7 +1248,9 @@ fn queries_after_any_write_answer_as_a_freshly_loaded_store() {
             let op = rng.below(10);
             // The owner's updates may be refused while a graph they name does not exist.
             match op {
-                0..=3 => drop(store.update_as(&owner, &format!("INSERT DATA {{ GRAPH <{g}> {{ {t} }} }}"))),
+                0..=3 => drop(
+                    store.update_as(&owner, &format!("INSERT DATA {{ GRAPH <{g}> {{ {t} }} }}")),
+                ),
                 4 => drop(store.update_as(
                     &owner,
                     &format!("DELETE WHERE {{ GRAPH <{g}> {{ ?s {} ?o }} }}", pred(p)),
@@ -1047,7 +1274,9 @@ fn queries_after_any_write_answer_as_a_freshly_loaded_store() {
                         .lines()
                         .map(|l| l.replace(" <https://pod.ex/.acl> .", " .\n"))
                         .collect();
-                    store.put_acl("https://pod.ex/.acl", &acl, "ntriples").unwrap();
+                    store
+                        .put_acl("https://pod.ex/.acl", &acl, "ntriples")
+                        .unwrap();
                 }
                 _ => {
                     let p = rng.below(N_PREDS);
@@ -1057,11 +1286,16 @@ fn queries_after_any_write_answer_as_a_freshly_loaded_store() {
                     }
                 }
             }
-            let quads: String =
-                dump(&store).lines().filter(|l| !l.contains("urn:sparq:")).map(|l| format!("{l}\n")).collect();
+            let quads: String = dump(&store)
+                .lines()
+                .filter(|l| !l.contains("urn:sparq:"))
+                .map(|l| format!("{l}\n"))
+                .collect();
             let mut fresh = wac(&quads);
             for p in &attached {
-                fresh.attach_odrl_policy_graph(&document(&hide(*p))).unwrap();
+                fresh
+                    .attach_odrl_policy_graph(&document(&hide(*p)))
+                    .unwrap();
             }
             for s in [&alice, &bob, &alice] {
                 let got = store.query_json_as(s, Mode::Read, ALL).unwrap();
@@ -1074,5 +1308,8 @@ fn queries_after_any_write_answer_as_a_freshly_loaded_store() {
             }
         }
     }
-    assert!(changed > 60, "the writes hardly change what is visible: {changed}");
+    assert!(
+        changed > 60,
+        "the writes hardly change what is visible: {changed}"
+    );
 }

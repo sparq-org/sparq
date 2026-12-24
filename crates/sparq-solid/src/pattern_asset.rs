@@ -86,15 +86,24 @@ impl PatternAssets {
         for (iri, asset) in new.by_iri {
             match out.by_iri.get(&iri) {
                 Some(known) if known.same_triples(&asset) => {}
-                Some(_) => return Err(format!("pattern asset <{iri}> is already defined differently")),
+                Some(_) => {
+                    return Err(format!(
+                        "pattern asset <{iri}> is already defined differently"
+                    ))
+                }
                 None => {
-                    out.by_source.entry(asset.source.clone()).or_default().push(Arc::clone(&asset));
+                    out.by_source
+                        .entry(asset.source.clone())
+                        .or_default()
+                        .push(Arc::clone(&asset));
                     out.by_iri.insert(iri, asset);
                 }
             }
         }
         match out.by_source.keys().find(|s| out.contains(s)) {
-            Some(s) => Err(format!("the source graph <{s}> of a pattern asset is itself a pattern asset")),
+            Some(s) => Err(format!(
+                "the source graph <{s}> of a pattern asset is itself a pattern asset"
+            )),
             None => Ok(out),
         }
     }
@@ -130,7 +139,10 @@ impl PatternAssets {
                     _ => return bad("sparq:sourceGraph must be an IRI"),
                 },
                 other => {
-                    return bad(&format!("exactly one sparq:sourceGraph is needed, not {}", other.len()))
+                    return bad(&format!(
+                        "exactly one sparq:sourceGraph is needed, not {}",
+                        other.len()
+                    ))
                 }
             };
             if !OdrlEnforcement::governs(&source) {
@@ -147,8 +159,15 @@ impl PatternAssets {
                 return bad("at least one sparq:pattern is needed");
             }
             let iri = iri.into_string();
-            let asset = Arc::new(PatternAsset { iri: iri.clone(), source, patterns: parsed });
-            out.by_source.entry(asset.source.clone()).or_default().push(Arc::clone(&asset));
+            let asset = Arc::new(PatternAsset {
+                iri: iri.clone(),
+                source,
+                patterns: parsed,
+            });
+            out.by_source
+                .entry(asset.source.clone())
+                .or_default()
+                .push(Arc::clone(&asset));
             out.by_iri.insert(iri, asset);
         }
         out.check_rules(graph)?;
@@ -170,16 +189,22 @@ impl PatternAssets {
             let mut stated = BTreeSet::new();
             for (rule, _) in edges(graph, &odrl(property)) {
                 if rules.contains(&rule) && !stated.insert(rule) {
-                    return Err(format!("the rule {} has several odrl:{property}", term(rule)));
+                    return Err(format!(
+                        "the rule {} has several odrl:{property}",
+                        term(rule)
+                    ));
                 }
             }
         }
         for [s, p, o] in graph.iter_ids() {
-            let Term::NamedNode(property) = term(p) else { continue };
+            let Term::NamedNode(property) = term(p) else {
+                continue;
+            };
             let Some(local) = property.as_str().strip_prefix(sparq_policy::ODRL_NS) else {
                 continue;
             };
-            let names = |id: Id| matches!(term(id), Term::NamedNode(n) if self.contains(n.as_str()));
+            let names =
+                |id: Id| matches!(term(id), Term::NamedNode(n) if self.contains(n.as_str()));
             let is_target = local == "target" && rules.contains(&s);
             if (names(o) && !is_target) || (names(s) && local != "partOf") {
                 return Err(format!(
@@ -242,7 +267,10 @@ fn parse_pattern(graph: &Graph, node: Id) -> Result<ScopePattern, String> {
             _ => false,
         };
         if !concrete {
-            return Err(format!("{value} is not a concrete term for sparq:{}", COMPONENTS[at]));
+            return Err(format!(
+                "{value} is not a concrete term for sparq:{}",
+                COMPONENTS[at]
+            ));
         }
         if found[at].replace(value).is_some() {
             return Err(format!("a pattern gives sparq:{} twice", COMPONENTS[at]));
@@ -278,18 +306,30 @@ mod tests {
              sparq:pattern [ sparq:predicate <urn:p> ], [ sparq:subject <urn:s> ; sparq:object \"v\" ]",
         ))
         .unwrap();
-        let [asset] = got.of("https://pod.ex/g") else { panic!("one asset") };
+        let [asset] = got.of("https://pod.ex/g") else {
+            panic!("one asset")
+        };
         let iri = |s: &str| Term::NamedNode(NamedNode::new(s).unwrap());
         let v = Term::Literal(oxrdf::Literal::new_simple_literal("v"));
         assert_eq!(asset.iri, "urn:a");
         assert_eq!(asset.patterns.len(), 2);
-        assert!(asset.patterns.contains(&ScopePattern::new(None, Some(iri("urn:p")), None)));
-        assert!(asset.patterns.contains(&ScopePattern::new(Some(iri("urn:s")), None, Some(v))));
+        assert!(asset
+            .patterns
+            .contains(&ScopePattern::new(None, Some(iri("urn:p")), None)));
+        assert!(asset
+            .patterns
+            .contains(&ScopePattern::new(Some(iri("urn:s")), None, Some(v))));
     }
 
     #[test]
     fn a_document_without_assets_has_none() {
-        assert_eq!(parse("<urn:x> odrl:target <urn:y> .").unwrap().sources().count(), 0);
+        assert_eq!(
+            parse("<urn:x> odrl:target <urn:y> .")
+                .unwrap()
+                .sources()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -297,7 +337,10 @@ mod tests {
         let g = "sparq:sourceGraph <https://pod.ex/g>";
         let p = "sparq:pattern [ sparq:predicate <urn:p> ]";
         let rule = |r: &str| {
-            format!("{} <urn:policy> odrl:prohibition [ {r} ] .", body(&format!("{g} ; {p}")))
+            format!(
+                "{} <urn:policy> odrl:prohibition [ {r} ] .",
+                body(&format!("{g} ; {p}"))
+            )
         };
         assert!(parse(&rule("odrl:target <urn:a> ; odrl:action odrl:read")).is_ok());
         let cases = [
@@ -311,8 +354,12 @@ mod tests {
             body(&format!("sparq:sourceGraph <urn:a> ; {p}")),
             body(&format!("{g} ; sparq:pattern []")),
             body(&format!("{g} ; sparq:pattern \"p\"")),
-            body(&format!("{g} ; {p}, [ sparq:predicat <urn:q> ; sparq:subject <urn:s> ]")),
-            body(&format!("{g} ; sparq:pattern [ sparq:predicate <urn:p>, <urn:q> ]")),
+            body(&format!(
+                "{g} ; {p}, [ sparq:predicat <urn:q> ; sparq:subject <urn:s> ]"
+            )),
+            body(&format!(
+                "{g} ; sparq:pattern [ sparq:predicate <urn:p>, <urn:q> ]"
+            )),
             body(&format!("{g} ; sparq:pattern [ sparq:predicate \"p\" ]")),
             body(&format!("{g} ; sparq:pattern [ sparq:subject \"s\" ]")),
             body(&format!("{g} ; sparq:pattern [ sparq:object [] ]")),
@@ -320,14 +367,23 @@ mod tests {
             format!("<urn:a> {g} ; {p} ."),
             format!("[] a sparq:PatternAsset ; {g} ; {p} ."),
             // One asset part of another.
-            format!("{} <urn:b> a sparq:PatternAsset ; sparq:sourceGraph <urn:a> ; {p} .", body(&format!("{g} ; {p}"))),
+            format!(
+                "{} <urn:b> a sparq:PatternAsset ; sparq:sourceGraph <urn:a> ; {p} .",
+                body(&format!("{g} ; {p}"))
+            ),
             // A rule about several things, and an asset named where no rule targets it.
             rule("odrl:target <urn:a>, <https://pod.ex/h> ; odrl:action odrl:read"),
             rule("odrl:target <urn:a> ; odrl:action odrl:modify, odrl:read"),
             rule("odrl:target <urn:a> ; odrl:action odrl:read ; odrl:assignee <urn:x>, <urn:y>"),
             rule("odrl:target [ odrl:source <urn:a> ] ; odrl:action odrl:read"),
-            format!("{} <urn:policy> odrl:target <urn:a> .", rule("odrl:action odrl:read")),
-            format!("{} <urn:a> odrl:hasPolicy <urn:policy> .", rule("odrl:action odrl:read")),
+            format!(
+                "{} <urn:policy> odrl:target <urn:a> .",
+                rule("odrl:action odrl:read")
+            ),
+            format!(
+                "{} <urn:a> odrl:hasPolicy <urn:policy> .",
+                rule("odrl:action odrl:read")
+            ),
         ];
         for case in &cases {
             assert!(parse(case).is_err(), "accepted: {case}");
@@ -343,7 +399,14 @@ mod tests {
             .unwrap()
         };
         let known = asset("urn:p");
-        assert_eq!(known.merged(asset("urn:p")).unwrap().of("https://pod.ex/g").len(), 1);
+        assert_eq!(
+            known
+                .merged(asset("urn:p"))
+                .unwrap()
+                .of("https://pod.ex/g")
+                .len(),
+            1
+        );
         assert!(known.merged(asset("urn:q")).is_err());
         let part = "<urn:b> a sparq:PatternAsset ; sparq:sourceGraph <urn:a> ; \
                     sparq:pattern [ sparq:predicate <urn:p> ] .";

@@ -19,7 +19,9 @@
 #[path = "support/leakage.rs"]
 mod leakage;
 
-use leakage::{asks, battery, iri, object, pred, random_pattern, subject, Rng, N_PREDS, N_SUBJECTS};
+use leakage::{
+    asks, battery, iri, object, pred, random_pattern, subject, Rng, N_PREDS, N_SUBJECTS,
+};
 use oxrdf::Term;
 use rustc_hash::FxHashMap;
 use sparq_solid::{GraphScope, Mode, PodStore, ScopePattern, Session};
@@ -61,7 +63,10 @@ fn acl_quads() -> String {
 fn random_scope(rng: &mut Rng) -> Option<GraphScope> {
     let patterns = |rng: &mut Rng| {
         let n = 1 + rng.below(3);
-        (0..n).map(|_| random_pattern(rng)).map(|[s, p, o]| ScopePattern::new(s, p, o)).collect()
+        (0..n)
+            .map(|_| random_pattern(rng))
+            .map(|[s, p, o]| ScopePattern::new(s, p, o))
+            .collect()
     };
     match rng.below(3) {
         0 => None,

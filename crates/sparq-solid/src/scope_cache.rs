@@ -71,7 +71,12 @@ impl VersionedGraph {
 
 impl From<Graph> for VersionedGraph {
     fn from(graph: Graph) -> Self {
-        VersionedGraph { graph, clock: 0, floor: 0, written: FxHashMap::default() }
+        VersionedGraph {
+            graph,
+            clock: 0,
+            floor: 0,
+            written: FxHashMap::default(),
+        }
     }
 }
 
@@ -136,10 +141,12 @@ impl<K: Eq + Hash + Clone, V: Clone> GenerationCache<K, V> {
         let used = self.tick.fetch_add(1, Ordering::Relaxed);
         let hit = {
             let map = shard.read().expect("scope-cache shard poisoned");
-            map.get(key).filter(|s| s.generation == generation).map(|s| {
-                s.used.store(used, Ordering::Relaxed);
-                Arc::clone(&s.value)
-            })
+            map.get(key)
+                .filter(|s| s.generation == generation)
+                .map(|s| {
+                    s.used.store(used, Ordering::Relaxed);
+                    Arc::clone(&s.value)
+                })
         };
         let value = hit.unwrap_or_else(|| {
             let mut map = shard.write().expect("scope-cache shard poisoned");
@@ -191,7 +198,11 @@ impl<K: Eq + Hash + Clone, V: Clone> GenerationCache<K, V> {
     #[cfg(test)]
     pub(crate) fn weight(&self) -> usize {
         let of = |s: &RwLock<FxHashMap<K, Slot<V>>>| {
-            s.read().expect("poisoned").values().map(|s| s.weight).sum::<usize>()
+            s.read()
+                .expect("poisoned")
+                .values()
+                .map(|s| s.weight)
+                .sum::<usize>()
         };
         self.shards.iter().map(of).sum()
     }
@@ -211,10 +222,15 @@ mod tests {
         let cache: GenerationCache<u32, usize> = GenerationCache::new(1000);
         let builds = Cell::new(0);
         let get = |generation| {
-            cache.get_or_build(&7, generation, |_| 1, || {
-                builds.set(builds.get() + 1);
-                builds.get()
-            })
+            cache.get_or_build(
+                &7,
+                generation,
+                |_| 1,
+                || {
+                    builds.set(builds.get() + 1);
+                    builds.get()
+                },
+            )
         };
         assert_eq!((get(1), get(1)), (1, 1));
         assert_eq!((get(2), get(2)), (2, 2));
@@ -226,10 +242,15 @@ mod tests {
         let cache: GenerationCache<u32, u32> = GenerationCache::new(100);
         let builds = Cell::new(0);
         let get = |k: u32| {
-            cache.get_or_build(&k, 0, |_| 100, || {
-                builds.set(builds.get() + 1);
-                k
-            })
+            cache.get_or_build(
+                &k,
+                0,
+                |_| 100,
+                || {
+                    builds.set(builds.get() + 1);
+                    k
+                },
+            )
         };
         for k in 0..500 {
             assert_eq!(get(k), k);
@@ -248,10 +269,15 @@ mod tests {
         let cache: GenerationCache<u32, u32> = GenerationCache::new(10);
         let builds = Cell::new(0);
         for _ in 0..3 {
-            cache.get_or_build(&1, 0, |_| 10_000, || {
-                builds.set(builds.get() + 1);
-                1
-            });
+            cache.get_or_build(
+                &1,
+                0,
+                |_| 10_000,
+                || {
+                    builds.set(builds.get() + 1);
+                    1
+                },
+            );
         }
         assert_eq!(builds.get(), 1);
     }
@@ -263,10 +289,15 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    cache.get_or_build(&1, 0, |_| 1, || {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        builds.fetch_add(1, Ordering::Relaxed)
-                    })
+                    cache.get_or_build(
+                        &1,
+                        0,
+                        |_| 1,
+                        || {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            builds.fetch_add(1, Ordering::Relaxed)
+                        },
+                    )
                 });
             }
         });
