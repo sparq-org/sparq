@@ -23,8 +23,9 @@ use sparq_core::store::{Pattern, Perm};
 use sparq_core::Graph;
 use sparq_engine::{PreparedQuery, QueryBudget};
 
-/// These keep the request thread busy for tens of microseconds, and not much
-/// longer when every read misses the CPU caches.
+/// These limits keep a join about as short as the hand-over to a worker that
+/// it replaces. It can take a few times longer when most reads miss the CPU
+/// caches.
 const MAX_PATTERNS: usize = 12;
 const MAX_VARIABLES: usize = 16;
 /// Work is counted in units of one index row. A search of a whole index can
@@ -32,7 +33,10 @@ const MAX_VARIABLES: usize = 16;
 const MAX_WORK: usize = 1800;
 const SEARCH: usize = 16;
 const TERM: usize = 6;
+/// A search inside the triples of one subject. It reads little when they are
+/// few. In a larger block it costs as much as a search of a whole index.
 const NARROW: usize = 2;
+const NARROW_ROWS: usize = 1024;
 /// Searches that run together, and what one of them costs.
 const LOCKSTEP: usize = 16;
 const LOCATE: usize = 16;
@@ -104,6 +108,8 @@ fn guarded<T>(
         || budget.max_rows.is_some()
         || budget.max_bytes.is_some()
         || budget.cancel.is_some()
+        // Decided here, because the join can end before it sees every term.
+        || !patterns.iter().all(|t| is_plain(&t.subject) && is_plain(&t.object))
         || !can_probe_inline(graph, query)
     {
         return None;
@@ -307,7 +313,11 @@ impl<'g> Reader<'g> {
         let Some(rows) = find(&self.blocks, subject) else {
             return self.search(key);
         };
-        self.spend(NARROW)?;
+        self.spend(if rows.len() <= NARROW_ROWS {
+            NARROW
+        } else {
+            SEARCH
+        })?;
         let from = [predicate, object.unwrap_or(Id::MIN)];
         let to = [predicate, object.unwrap_or(Id::MAX)];
         let start = rows.partition_point(|row| [row[1], row[2]] < from);
@@ -564,6 +574,17 @@ fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
     Some(table)
 }
 
+/// Whether a term is anything but a triple term.
+fn is_plain(term: &TermPattern) -> bool {
+    matches!(
+        term,
+        TermPattern::NamedNode(_)
+            | TermPattern::Literal(_)
+            | TermPattern::Variable(_)
+            | TermPattern::BlankNode(_)
+    )
+}
+
 /// The slot of one position. `None` declines, `Some(None)` is a constant that
 /// does not occur in the graph.
 fn compile<'q>(
@@ -790,6 +811,29 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_among_many_triples_of_a_subject_costs_a_search() {
+        // `:few` has as many triples as the low price covers, `:many` one more.
+        let mut ttl = String::from("@prefix : <urn:> .");
+        for n in 1..=NARROW_ROWS {
+            ttl.push_str(&format!(" :few :p {n} . :many :p {n} ."));
+        }
+        ttl.push_str(" :many :q 1 .");
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        let id = |name: &str| {
+            let iri = oxrdf::NamedNode::new_unchecked(format!("urn:{name}"));
+            graph.id_of(&iri.into()).unwrap()
+        };
+        let mut reader = Reader::new(&graph);
+        reader.locate(["few", "many"].map(id).into_iter()).unwrap();
+        for (subject, cost) in [("few", NARROW), ("many", SEARCH)] {
+            let before = reader.work;
+            let key = [Some(id(subject)), Some(id("p")), None];
+            assert_eq!(reader.range(&key).unwrap().rows.len(), NARROW_ROWS);
+            assert_eq!(before - reader.work, cost, "{subject}");
+        }
+    }
+
+    #[test]
     fn searches_that_run_together_find_every_subject() {
         for subjects in 1..70 {
             // Runs of one to many rows, with ids missing between them.
@@ -864,6 +908,12 @@ mod tests {
             assert!(select_json(&graph, &query, &budget).is_none());
         }
         let long = "x".repeat(MAX_CONSTANT_BYTES);
+        let names = |count: usize| (0..count).map(|n| format!("?v{n} ")).collect::<String>();
+        let most = format!(
+            "SELECT {} WHERE {{ <urn:s> <urn:p> ?v0 }}",
+            names(MAX_VARIABLES)
+        );
+        assert!(select(&graph, &most).is_some());
         for text in [
             "SELECT * FROM <urn:g> WHERE { <urn:s> <urn:p> ?o }".to_owned(),
             format!("BASE <urn:x> {plain}"),
@@ -879,7 +929,10 @@ mod tests {
             "SELECT * WHERE { GRAPH <urn:g> { <urn:s> <urn:p> ?o } }".into(),
             "SELECT * WHERE { <urn:s> <urn:p> <<( ?a ?b ?c )>> }".into(),
             "SELECT * WHERE { }".into(),
+            // The projection has more names than the pattern.
+            format!("SELECT {} WHERE {{ <urn:s> <urn:p> ?v0 }}", names(17)),
             format!("SELECT * WHERE {{ <urn:{long}> <urn:p> ?o }}"),
+            format!("SELECT ?o WHERE {{ <urn:s> <urn:p> ?o ; ?{long} ?x }}"),
             format!(
                 "SELECT ?{} WHERE {{ <urn:s> <urn:p> ?o }}",
                 &long[..=MAX_NAME_BYTES]
@@ -890,6 +943,13 @@ mod tests {
             ),
         ] {
             assert!(select(&graph, &text).is_none(), "{text}");
+        }
+        for (text, answer) in [
+            ("ASK { <urn:s> <urn:p> ?o }".to_owned(), Some(true)),
+            ("BASE <urn:x> ASK { <urn:s> <urn:p> ?o }".into(), None),
+            (format!("ASK {{ <urn:s> <urn:p> ?{long} }}"), None),
+        ] {
+            assert_eq!(ask(&graph, &prepare(&text), &unlimited), answer, "{text}");
         }
         let compressed = graph.fork().into_compressed();
         assert!(select(&compressed, plain).is_none());
@@ -906,5 +966,72 @@ mod tests {
             .map(|id| graph.dict().term(id));
         graph.remove_triple(s, p, o).unwrap();
         assert!(select(&graph, plain).is_none());
+    }
+
+    #[test]
+    fn one_variable_too_many_declines() {
+        let graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        let run = |variables: usize| {
+            let mut body = String::new();
+            for n in 0..variables / 2 {
+                body.push_str(&format!("<urn:s> ?p{n} ?o{n} . "));
+            }
+            if variables % 2 == 1 {
+                body.push_str("<urn:s> <urn:p> ?last . ");
+            }
+            let query = prepare(&format!("ASK {{ {body} }}"));
+            ask(&graph, &query, &QueryBudget::default())
+        };
+        assert_eq!(run(MAX_VARIABLES), Some(true));
+        assert_eq!(run(MAX_VARIABLES + 1), None);
+    }
+
+    #[test]
+    fn triple_terms_decline_whatever_the_data_holds() {
+        let ttl = "<urn:s> <urn:p> <<( <urn:a> <urn:b> <urn:c> )>> ; <urn:q> 1 .";
+        let graph = Graph::load_str(ttl, "turtle").unwrap();
+        let quoted = "<<( <urn:a> <urn:b> ?x )>>";
+        for body in [
+            format!("<urn:s> <urn:p> {quoted}"),
+            // Nothing is left to join before the triple term is reached.
+            format!("<urn:absent> <urn:p> {quoted}"),
+            format!("<urn:s> <urn:q> 2 . <urn:s> <urn:p> {quoted}"),
+        ] {
+            let query = prepare(&format!("ASK {{ {body} }}"));
+            assert!(
+                ask(&graph, &query, &QueryBudget::default()).is_none(),
+                "{body}"
+            );
+            let text = format!("SELECT * WHERE {{ {body} }}");
+            assert!(select(&graph, &text).is_none(), "{body}");
+        }
+        // One in the answer needs the engine to write it. Finding it does not.
+        let body = "{ <urn:s> <urn:p> ?o }";
+        assert!(select(&graph, &format!("SELECT * WHERE {body}")).is_none());
+        let query = prepare(&format!("ASK {body}"));
+        let answer = ask(&graph, &query, &QueryBudget::default());
+        assert_eq!(answer, Some(true));
+    }
+
+    #[test]
+    fn stale_predicate_counts_decline() {
+        let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        let query = prepare("ASK { ?s <urn:new> ?o }");
+        let Query::Ask { pattern, .. } = query.query() else {
+            panic!()
+        };
+        let body = match pattern {
+            GraphPattern::Project { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        let GraphPattern::Bgp { patterns } = body else {
+            panic!()
+        };
+        assert!(join(&graph, patterns).unwrap().is_empty());
+        // The counts do not know a predicate that only an update holds.
+        let iri = |name: &str| oxrdf::Term::from(oxrdf::NamedNode::new_unchecked(name));
+        let [s, p, o] = ["urn:s", "urn:new", "urn:o"].map(iri);
+        graph.insert_triple(s, p, o).unwrap();
+        assert!(join(&graph, patterns).is_none());
     }
 }
