@@ -1036,7 +1036,16 @@ fn graph_pair_case(sources: &[&str], issuers: &[&str]) -> serde_json::Value {
     x["query"] = GRAPH_PAIR.into();
     x["sources"] = serde_json::json!(sources);
     x["issuers"] = serde_json::json!(issuers);
+    // A verification method belongs to one issuer.
+    x["methods"] = issuers.iter().map(|i| format!("{i}#key-1")).collect();
     x
+}
+
+// The result digest bytes precede the policy words (CIRC-25 item 7).
+fn digest_words(f: &Fixture) -> std::ops::Range<usize> {
+    let cap = f.plan.capacity().credentials as usize;
+    let policy = f.public.len() / 32 - (17 + cap + 1 + 4 * cap + 1);
+    policy - 32..policy
 }
 
 fn reissued_pair() -> Fixture {
@@ -1057,23 +1066,37 @@ fn reveal_signatures(f: &mut Fixture) -> sparq_zk_query::statement::RevealedInpu
     use sparq_zk_query::{
         credential::dataset_commitment,
         envelope_policy,
-        statement::{public_input_bytes, Layout, RevealedInputs, RevealedSignature, Statement},
+        issuer_policy::IssuerPolicy,
+        statement::{
+            public_input_bytes, Layout, RecordIdentifiers, RevealedInputs, RevealedSignature,
+            Statement,
+        },
+    };
+    let issuers = IssuerPolicy::Listed;
+    // Some controls sign documents that honest collection refuses, so read
+    // each verification method straight from the signed configuration.
+    let method = |c: &sparq_zk_query::credential::Credential| {
+        let config = &c.credential.proof_config;
+        let (_, rest) = config.split_once("#verificationMethod> <").unwrap();
+        oxrdf::NamedNode::new(rest.split_once('>').unwrap().0).unwrap()
     };
     let signatures = f
         .credentials
         .iter()
         .map(|c| RevealedSignature {
+            identifiers: RecordIdentifiers::merkle("schnorr-poseidon2-merkle-2026", method(c)),
             key: c.issuer,
             message: sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()),
             signature: c.credential.signature,
         })
         .collect::<Vec<_>>();
-    let revealed = RevealedInputs::verify(&signatures).unwrap();
+    let revealed = RevealedInputs::verify(&signatures, &issuers, &f.policy.trust_members).unwrap();
     let statement = Statement {
         request_digest: fixture::DIGEST,
         input_commitment: dataset_commitment(&f.credentials, SALT).unwrap(),
         signature_mode: 0,
         result: f.trace.witness_result(&f.plan).unwrap(),
+        result_digest: f.trace.result_digest,
     };
     let envelope = envelope_policy::derive(&f.policy).unwrap().into();
     f.public = public_input_bytes(
@@ -1181,6 +1204,126 @@ fn graph_pair_requires_distinct_issuer_or_content() {
             compiled.artifact,
             emit(&valid.plan, Some(valid.input())).unwrap().artifact
         );
+    }
+}
+
+/// Replace one public word, recompute the binding and return the refusal.
+fn rebound(f: &Fixture, change: impl FnOnce(&mut [[u8; 32]])) -> Option<Error> {
+    let (words, _) = f.public.as_chunks::<32>();
+    let mut words = words.to_vec();
+    change(&mut words);
+    let mut public = words.concat();
+    rebind(&mut public);
+    let input = BackendWitness {
+        public: &public,
+        ..f.input()
+    };
+    emit(&f.plan, Some(input)).err()
+}
+
+fn constraint(refusal: Option<Error>) -> bool {
+    matches!(refusal, Some(Error::Invalid(why)) if why.starts_with("ACIR constraint in "))
+}
+
+#[test]
+fn result_digest_bytes_enter_the_statement_binding() {
+    let mut f = Fixture::new(&catalogue("released-bindings")).unwrap();
+    let digest = digest_words(&f);
+    let bytes: Vec<u8> = f.public[digest.start * 32..digest.end * 32]
+        .chunks(32)
+        .map(|w| w[31])
+        .collect();
+    let answer = f.release(&[]).unwrap();
+    assert_eq!(bytes, f.trace.result_digest);
+    assert_eq!(
+        f.trace.result_digest,
+        f.plan
+            .commitment_hash()
+            .digest(&answer.canonical_result().unwrap())
+    );
+    // The second column is computed after the proof, so no result row carries
+    // it. A statement with another value still differs in the digest bytes.
+    let mut changed = answer.clone();
+    let Answer::Select { rows, .. } = &mut changed else {
+        unreachable!()
+    };
+    let other = rows[1][1].clone();
+    assert_ne!(rows[0][1], other);
+    rows[0][1] = other;
+    let mut other = f.trace.clone();
+    other.result_digest = f
+        .plan
+        .commitment_hash()
+        .digest(&changed.canonical_result().unwrap());
+    let honest = f.public.clone();
+    f.trace = other;
+    f.reconstruct().unwrap();
+    assert_eq!(honest[..digest.start * 32], f.public[..digest.start * 32]);
+    assert_ne!(honest, f.public);
+    // The honest binding does not open the changed statement.
+    let last = honest.len() - 32;
+    let mut public = f.public.clone();
+    public[last..].copy_from_slice(&honest[last..]);
+    let input = BackendWitness {
+        public: &public,
+        ..f.input()
+    };
+    let refused = Some(Error::Invalid("ACIR constraint in statement".into()));
+    assert_eq!(emit(&f.plan, Some(input)).err(), refused);
+    for word in digest {
+        assert_eq!(
+            rebound(&f, |w| w[word][30] = 1),
+            refused,
+            "digest word {word}"
+        );
+    }
+}
+
+#[test]
+fn every_revealed_block_matches_its_own_opening() {
+    // One key signs for two issuers under two verification methods.
+    let mut pair = graph_claims(&[CLAIM, OTHER], &["urn:issuer:a", "urn:issuer:b"]);
+    assert_eq!(pair.credentials[0].issuer, pair.credentials[1].issuer);
+    reveal_signatures(&mut pair);
+    emit(&pair.plan, Some(pair.input())).unwrap();
+    let cap = pair.plan.capacity().credentials as usize;
+    assert_eq!(cap, 2);
+    let start = |f: &Fixture| f.public.len() / 32 - 1 - 4 * cap;
+    let s = start(&pair);
+    for (name, block) in [("message", 0), ("method", 2), ("issuer", 3)] {
+        let at = s + block * cap;
+        assert!(
+            constraint(rebound(&pair, |w| w.swap(at, at + 1))),
+            "exchanged {name}"
+        );
+    }
+    assert!(constraint(rebound(&pair, |w| {
+        w.swap(s + 2 * cap, s + 2 * cap + 1);
+        w.swap(s + 3 * cap, s + 3 * cap + 1);
+    })));
+    for word in s..s + 4 * cap {
+        assert!(constraint(rebound(&pair, |w| w[word][31] ^= 1)), "{word}");
+    }
+
+    // Entries from the credential count onward are zero.
+    let mut single = graph_claims(&[CLAIM], &["urn:issuer:a"]);
+    reveal_signatures(&mut single);
+    emit(&single.plan, Some(single.input())).unwrap();
+    let s = start(&single);
+    for block in 0..4 {
+        let slot = s + block * cap;
+        assert!(constraint(rebound(&single, |w| w[slot + 1] = w[slot])));
+    }
+    assert!(constraint(rebound(&single, |w| w[s - 1][31] = 0)));
+    assert!(constraint(rebound(&single, |w| w[s - 1][31] = 2)));
+
+    // Hidden mode has only zeros.
+    let hidden = graph_claims(&[CLAIM, OTHER], &["urn:issuer:a", "urn:issuer:b"]);
+    let s = start(&hidden);
+    emit(&hidden.plan, Some(hidden.input())).unwrap();
+    for word in s - 1..s + 4 * cap {
+        assert_eq!(hidden.public[word * 32..][..32], [0; 32]);
+        assert!(constraint(rebound(&hidden, |w| w[word][31] = 1)), "{word}");
     }
 }
 
@@ -1679,7 +1822,8 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
     let mut public = f.public.clone();
     // The empty parameter arrays still occupy canonical ABI slots.
     let layout = sparq_zk_query::statement::Layout::new(&f.plan);
-    let root = 68 + layout.parameters * 8 + layout.indices + 1;
+    let root = digest_words(&f).end;
+    assert_eq!(root, 68 + layout.parameters * 8 + layout.indices + 1 + 32);
     public[root * 32 + 31] ^= 1;
     rebind(&mut public);
     let changed = BackendWitness {
@@ -1693,15 +1837,17 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
 
 #[test]
 fn computed_average_needs_its_canonical_decimal_in_the_release_vocabulary() {
-    let f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
+    let mut f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
     emit(&f.plan, Some(f.input())).unwrap();
-    let release =
-        |terms: &[oxrdf::Term]| Answer::release(&f.trace.result, &f.plan, terms, &SuiteEncoder);
+    assert_eq!(f.trace.result_digest, [0; 32]);
+    let (raw, plan) = (f.trace.result.clone(), f.plan.clone());
+    let release = |terms: &[oxrdf::Term]| Answer::release(&raw, &plan, terms, &SuiteEncoder);
     assert_eq!(
         release(&[]),
         Err(Error::Invalid("missing RDF result term".into()))
     );
     let value = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL).into();
+    f.release(std::slice::from_ref(&value)).unwrap();
     f.check_release(std::slice::from_ref(&value)).unwrap();
     let answer = release(std::slice::from_ref(&value)).unwrap();
     assert_eq!(
@@ -1784,13 +1930,15 @@ fn poseidon2_commitment_is_a_separate_configuration() {
         let (sha, p2) = poseidon2_case(name);
         assert_eq!(p2.plan.commitment_hash(), CommitmentHash::Poseidon2);
         assert_ne!(sha.plan.hash(), p2.plan.hash());
-        // Only the commitment words and the binding word differ.
+        // Only the commitment, result digest and binding words differ.
+        let digest = digest_words(&sha);
         let words = |f: &Fixture| f.public.chunks(32).map(<[u8]>::to_vec).collect::<Vec<_>>();
         let (a, b) = (words(&sha), words(&p2));
         let differ: Vec<_> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
         assert!(differ
             .iter()
-            .all(|&i| (32..64).contains(&i) || i == a.len() - 1));
+            .all(|&i| (32..64).contains(&i) || digest.contains(&i) || i == a.len() - 1));
+        assert!(differ.iter().any(|i| digest.contains(i)));
         assert!(differ.len() > 1);
         let program = emit(&p2.plan, Some(p2.input())).unwrap();
         assert_eq!(program.artifact, emit(&p2.plan, None).unwrap().artifact);

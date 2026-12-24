@@ -37,6 +37,13 @@ export interface Request {
 }
 export type QueryResult = { boolean: boolean } | { variables: string[]; rows: (string | null)[][] };
 export interface RevealedSignature {
+  /** Securing mechanism IRI of the credential. */
+  securingMechanism: string;
+  cryptosuite: string;
+  /** Selects the `trustMembers` entry that supplies the issuer. */
+  verificationMethod: string;
+  /** Present only under an open issuer policy. */
+  issuer?: string;
   /** Signed credential digest as a 32-byte big-endian field word in hex. */
   message: string;
   /** The signer's compressed public key in hex. */

@@ -42,6 +42,7 @@ pub(crate) fn operator(input: &str) -> Result<Value> {
         input_commitment: commitment,
         signature_mode: 0,
         result: proved,
+        result_digest: [0; 32],
     };
     let public = Layout::new(&plan)
         .reconstruct(&plan, &statement, &SuiteEncoder)

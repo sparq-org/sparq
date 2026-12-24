@@ -68,12 +68,15 @@ private witnesses, and the circuit computes the signed digest and verifies
 the signature. Revealed mode changes the request digest and uses the same
 catalogue plan and key. The verifier reconstructs the mode from its stored request.
 In revealed mode the presentation carries `signatureMode: 0` and one
-`revealedSignatures` entry per credential in slot order. Each entry contains a
+`revealedSignatures` entry per credential in slot order. Each entry names its
+`securingMechanism`, `cryptosuite` and `verificationMethod`, then contains a
 32-byte signed digest word (`message`), the signer's compressed `publicKey` and
 the issuer Schnorr `signatureHex`, all in hex. These disclosures link repeated
-presentations of the same credential. The verifier checks the signatures and
-trusted keys before proof verification. The circuit binds the disclosed digest
-and key encodings to the credential openings and the verifier's issuer root.
+presentations of the same credential. The verifier takes each issuer from the
+`trustMembers` entry with that verification method and refuses a record whose
+key or suite disagrees. It checks the signatures before proof verification. The
+circuit binds the disclosed digest, key, verification method and issuer to the
+opening in the same slot and to the verifier's issuer root.
 Hidden presentations carry `signatureMode: 1`. Credential openings, presentation
 salts and query traces are private in both modes.
 
@@ -319,6 +322,7 @@ Bounds flatten as credential, quad and row limits.
 - `parameters: [TermCell; length]`
 - `indices: [u32; length]`
 - `result: bool`
+- `result_digest: [u8; length]`
 - `issuer_root: Field`
 - `issuer_depth: u32`
 - `holder_required: bool`
@@ -337,6 +341,8 @@ Bounds flatten as credential, quad and row limits.
 - `revealed_count: u32`
 - `revealed_messages: [Field; length]`
 - `revealed_keys: [Field; length]`
+- `revealed_methods: [Field; length]`
+- `revealed_issuers: [Field; length]`
 - `statement_binding: Field`
 
 Cell field order: `bound`, `kind`, `enc`, `key_class`, `key`, `dt`, `lang`, `scope`.

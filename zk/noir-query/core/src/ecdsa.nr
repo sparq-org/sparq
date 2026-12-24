@@ -1,6 +1,6 @@
 //! W3C ecdsa-rdfc-2019, P-256 only. Research grade and externally unaudited.
 use crate::envelope::{Membership, PublicPolicy};
-use crate::ops_core_suite::OpenedCredential;
+use crate::ops_core_suite::{OpenedCredential, RevealedWords};
 use crate::term::{TermCell, hash_bytes};
 use std::collections::bounded_vec::BoundedVec;
 
@@ -70,13 +70,14 @@ fn authorize<let N: u32>(rows: [[TermCell;4];N], count: u32, method: TermCell,
     issuer
 }
 
-fn disclose(message: Field, key: Field, public_message: Field, public_key: Field, sig: [u8;64]) {
-    assert((message == public_message) & (key == public_key) & (sig == [0;64]), "RDFC disclosure");
+// CIRC-26 C6: message, key, method and issuer entries of the slot's record.
+fn disclose(own: RevealedWords, public: RevealedWords, sig: [u8;64]) {
+    assert((own == public) & (sig == [0;64]), "RDFC disclosure");
 }
 
 pub fn open_slot<let N: u32, let D: u32, let C: u32>(
     raw: [crate::rdfc::Quad; N], proof: Proof<D,C>, count: u32, active: bool, bound: u32,
-    index: u32, digest: [u8;32], mode: u8, public_message: Field, public_key: Field, policy: PublicPolicy,
+    index: u32, digest: [u8;32], mode: u8, revealed: RevealedWords, policy: PublicPolicy,
 ) -> (OpenedCredential<N>, TermCell) {
     crate::ops_core_suite::check_limits::<N>(count, bound);
     check_activity(active, count);
@@ -94,7 +95,7 @@ pub fn open_slot<let N: u32, let D: u32, let C: u32>(
         if mode == 1 {
             signature(proof.x, proof.y, proof.signature, data);
         } else {
-            disclose(message, key, public_message, public_key, proof.signature);
+            disclose([message, key, method.enc(), issuer.enc()], revealed, proof.signature);
         }
     } else {
         assert((proof.config_len == 0) & (proof.config == [0;C]) & (proof.signature == [0;64])
@@ -143,13 +144,22 @@ fn rejects_invalid_signature() {
 }
 
 #[test(should_fail_with="RDFC disclosure")]
-fn rejects_substituted_key() { disclose(1,2,1,3,[0;64]); }
+fn rejects_substituted_key() { disclose([1,2,3,4],[1,5,3,4],[0;64]); }
 
 #[test(should_fail_with="RDFC disclosure")]
-fn rejects_substituted_message() { disclose(1,2,3,2,[0;64]); }
+fn rejects_substituted_message() { disclose([1,2,3,4],[5,2,3,4],[0;64]); }
+
+#[test]
+fn accepts_the_four_slot_words() { disclose([1,2,3,4],[1,2,3,4],[0;64]); }
 
 #[test(should_fail_with="RDFC disclosure")]
-fn rejects_unused_signature() { disclose(1,2,1,2,[1;64]); }
+fn rejects_substituted_method() { disclose([1,2,3,4],[1,2,5,4],[0;64]); }
+
+#[test(should_fail_with="RDFC disclosure")]
+fn rejects_substituted_issuer() { disclose([1,2,3,4],[1,2,3,5],[0;64]); }
+
+#[test(should_fail_with="RDFC disclosure")]
+fn rejects_unused_signature() { disclose([1,2,3,4],[1,2,3,4],[1;64]); }
 
 #[test(should_fail_with="credential root")]
 fn missing_root() {
@@ -179,5 +189,5 @@ fn inactive_signature() {
     let mut proof: Proof<1,1> = std::mem::zeroed();
     proof.signature[0] = 1;
     let _slot = open_slot::<1,1,1>(std::mem::zeroed(),proof,0,false,1,0,
-        [0;32],1,0,0,std::mem::zeroed());
+        [0;32],1,[0;4],std::mem::zeroed());
 }

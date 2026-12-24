@@ -15,7 +15,7 @@ use sparq_zk_query::{
     method::{Compiler, Presentation},
     plan::ResultForm,
     request::{self, SignatureMode},
-    statement::RevealedSignature,
+    statement::{RecordIdentifiers, RevealedSignature},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -246,7 +246,41 @@ impl ChallengeStore for InnerChallenge {
 #[serde(deny_unknown_fields)]
 struct Frame {
     proof: String,
-    signatures: Vec<(String, Vec<u8>, String)>,
+    signatures: Vec<SignatureRecord>,
+}
+
+/// One revealed signature in credential order. The request lists its keys, so
+/// the policy entry of the verification method supplies the issuer.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignatureRecord {
+    securing_mechanism: String,
+    cryptosuite: String,
+    verification_method: String,
+    key: String,
+    message: Vec<u8>,
+    signature: String,
+}
+impl SignatureRecord {
+    fn new(ids: &RecordIdentifiers, key: String, message: Vec<u8>, signature: String) -> Self {
+        Self {
+            securing_mechanism: ids.securing_mechanism.as_str().to_owned(),
+            cryptosuite: ids.cryptosuite.clone(),
+            verification_method: ids.verification_method.as_str().to_owned(),
+            key,
+            message,
+            signature,
+        }
+    }
+    fn identifiers(&self) -> Outcome<RecordIdentifiers> {
+        let iri = |s: &str| NamedNode::new(s).map_err(|_| Rejection::Malformed);
+        Ok(RecordIdentifiers {
+            securing_mechanism: iri(&self.securing_mechanism)?,
+            cryptosuite: self.cryptosuite.clone(),
+            verification_method: iri(&self.verification_method)?,
+            issuer: None,
+        })
+    }
 }
 
 impl ProofMethod for Circuit<'_> {
@@ -303,7 +337,8 @@ impl ProofMethod for Circuit<'_> {
                     .revealed_signatures
                     .iter()
                     .map(|s| {
-                        (
+                        SignatureRecord::new(
+                            &s.identifiers,
                             multibase(&s.key),
                             s.hash_data.to_vec(),
                             multibase(&s.signature),
@@ -323,7 +358,8 @@ impl ProofMethod for Circuit<'_> {
                     .revealed_signatures
                     .iter()
                     .map(|s| {
-                        (
+                        SignatureRecord::new(
+                            &s.identifiers,
                             sig::public_key_to_hex(&s.key),
                             s.message.to_vec(),
                             sig::signature_to_hex(&s.signature),
@@ -384,11 +420,16 @@ impl ProofMethod for Circuit<'_> {
             let revealed_signatures = frame
                 .signatures
                 .into_iter()
-                .map(|(key, data, sig)| {
+                .map(|s| {
                     Ok(ecdsa::RevealedSignature {
-                        key: decode(&key)?.try_into().map_err(|_| Rejection::Malformed)?,
-                        hash_data: data.try_into().map_err(|_| Rejection::Malformed)?,
-                        signature: decode(&sig)?.try_into().map_err(|_| Rejection::Malformed)?,
+                        identifiers: s.identifiers()?,
+                        key: decode(&s.key)?
+                            .try_into()
+                            .map_err(|_| Rejection::Malformed)?,
+                        hash_data: s.message.try_into().map_err(|_| Rejection::Malformed)?,
+                        signature: decode(&s.signature)?
+                            .try_into()
+                            .map_err(|_| Rejection::Malformed)?,
                     })
                 })
                 .collect::<Outcome<_>>()?;
@@ -408,11 +449,13 @@ impl ProofMethod for Circuit<'_> {
         let revealed_signatures = frame
             .signatures
             .into_iter()
-            .map(|(k, message, s)| {
+            .map(|s| {
                 Ok(RevealedSignature {
-                    key: sig::public_key_from_hex(&k).ok_or(Rejection::InvalidProof)?,
-                    message: message.try_into().map_err(|_| Rejection::Malformed)?,
-                    signature: sig::signature_from_hex(&s).ok_or(Rejection::InvalidProof)?,
+                    identifiers: s.identifiers()?,
+                    key: sig::public_key_from_hex(&s.key).ok_or(Rejection::InvalidProof)?,
+                    message: s.message.try_into().map_err(|_| Rejection::Malformed)?,
+                    signature: sig::signature_from_hex(&s.signature)
+                        .ok_or(Rejection::InvalidProof)?,
                 })
             })
             .collect::<Outcome<_>>()?;

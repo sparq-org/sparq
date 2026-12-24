@@ -220,10 +220,12 @@ pub fn prover_toml_pq(
     salt: Word,
     input: PqInput<'_>,
 ) -> Result<String, Error> {
+    let members = input.members;
     let opened = open(plan, credentials, salt, input)?;
     let revealed = if plan.issuer_suite() == IssuerSuite::MlDsa44 {
         Some(credential_pq::verify_released(
             &credential_pq::released_signatures(credentials)?,
+            members,
         )?)
     } else {
         None

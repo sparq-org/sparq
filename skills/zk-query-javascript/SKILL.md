@@ -36,11 +36,13 @@ Reissue requests for the one-row authenticated smoke profile after its plan
 identity migration. Its verification key remains the same.
 
 Set `policy.signatureMode` to `'revealed'` when creating the stored request to
-disclose each credential's issuer Schnorr signature, signed digest word and
-signer public key. These appear in credential-slot order in
-`presentation.revealedSignatures` and link presentations of the same
-credential. The verifier checks the signatures against trusted keys and the
-proof checks the openings and issuer membership. The default `'hidden'`
+disclose each credential's issuer Schnorr signature, signed digest word, signer
+public key and verification method. These appear in credential-slot order in
+`presentation.revealedSignatures`, with the securing mechanism and cryptosuite,
+and link presentations of the same credential. The verifier selects the
+`trustMembers` entry by verification method, refuses a record that disagrees
+with it and checks the signatures. The proof checks that each slot's opening has
+that message, key, method and issuer. The default `'hidden'`
 keeps the issuer signature and per-slot signer key as private witnesses.
 The circuit computes the signed digest and checks the signature. Both modes
 keep credential openings, presentation salts and query traces private. The stored request
@@ -48,6 +50,9 @@ binds the mode to its digest and both modes use the same catalogue key.
 The verification report lists the authorized roster in both modes. The revealed
 presentation identifies the actual signer in each credential slot. The released
 answer or roster can identify the signer even when hidden mode omits the disclosures.
+Public inputs also carry the digest of the canonical result, so upgrade holder
+and verifier together. SELECT rows arrive in canonical order: by the query's
+ORDER BY keys, then by term. Blank nodes are labelled from `b0`.
 A disclosure list larger than `policy.bounds.credentials` receives a `revealed credential count`
 capacity refusal before verification.
 

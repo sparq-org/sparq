@@ -338,8 +338,9 @@ consumer remains required to enforce its relation within a proof.
 
 The Noir seam is `ops_core_envelope::open_slot_selected`. Each active slot
 uses `ops_core_suite::authenticate_profile_bounded_mode` for a shared signed opening.
-That helper checks the issuer signature in hidden mode and binds the opened message
-and signer key to the public inputs in revealed mode. The same authenticated suite
+That helper checks the issuer signature in hidden mode and binds the opened message,
+signer key and verification method to the public inputs in revealed mode. The envelope
+consumer binds the issuer that it checked. The same authenticated suite
 object supplies the envelope checks and `from_authenticated_bounded`. Inactive
 slots use `inactive_bounded`. `Dataset` retains
 triple rows and active flags, with a parallel graph-name array.
@@ -430,13 +431,35 @@ constrains the remaining payload bytes to zero. Graph and expression dispatchers
 pass the full packed key and retain its checked class separately when constructing
 `TemporalLane`; the lane's key is the scalar word.
 
-The generated authenticated ABI also carries `revealed_count: u32`,
-`revealed_messages: [Field; C]` and `revealed_keys: [Field; C]` after the ordered quad
-bounds and before the statement binding. Hidden mode requires zero words there.
-Revealed mode binds each active credential's message and suite Multikey encoding
-and requires inactive slots to be zero. `statement::RevealedInputs::verify` takes
-ordered `RevealedSignature {key, message, signature}` values and checks each shared
-suite signature before admitting its message and key as public inputs.
+The generated authenticated ABI carries `result_digest: [u8; 32]` after the result
+and before the policy group (CIRC-25 item 7). It is the plan's `CommitmentHash::digest`
+of `Answer::canonical_result`: JCS SPARQL JSON for ASK and SELECT, canonical N-Quads
+for CONSTRUCT. It covers computed columns, variable names and presented order, which
+the row words omit. Provers call `Trace::release` before rendering a witness and
+verifiers call `Statement::for_answer` on the presented answer. A presentation never
+supplies the digest. `Layout::reconstruct` (supplied-cell programs) has no such words
+and refuses a nonzero digest.
+
+SELECT answers follow the canonical row order. ORDER BY keys compare by value within
+the groups numeric, string, boolean, dateTime, date and language string. Ties and
+unordered results use canonical term order. `encode_for_plan` refuses another order.
+Blank nodes are labelled `b0`, `b1` and so on.
+
+The ABI also carries `revealed_count: u32` and the blocks `revealed_messages`,
+`revealed_keys`, `revealed_methods` and `revealed_issuers`, each `[Field; C]`, after the
+ordered quad bounds and before the statement binding (item 10). Hidden mode requires
+zero words there. Revealed mode binds each active credential's message, suite Multikey
+encoding, covered verification method and checked issuer to the same slot of each block
+and requires inactive slots to be zero. `RevealedSignature` is
+`{identifiers, key, message, signature}`, where `RecordIdentifiers` names the securing
+mechanism, cryptosuite and verification method.
+`statement::RevealedInputs::verify(signatures, &IssuerPolicy, &trust_members)` takes the
+records in slot order. Under listed issuers or a trust list the issuer comes from the
+entry with the record's verification method. A record that names an issuer, an unknown
+method or another key is refused, as is a method with two issuers or keys. Under open
+issuers the record names its issuer and must equal the issuer evidence in its slot.
+The method then checks each shared suite signature. ECDSA and ML-DSA-44 records follow
+the same rules.
 `Layout::reconstruct_revealed` accepts that admitted value and a mode-zero statement.
 `witness::prover_toml_revealed` renders a witness from complete credentials using the
 same verification. Set `Request::with_signature_mode(SignatureMode::Revealed)`

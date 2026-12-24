@@ -288,11 +288,38 @@ fn released_order_matches_the_engine_sequence() {
         "SELECT ?k WHERE { VALUES ?k { 'a'@en 'b'@en } } ORDER BY DESC(?k)",
         "SELECT ?k WHERE { VALUES ?k { 'z'@fr 'a'@en 'y' 1 } } ORDER BY ?k",
         "SELECT ?k ?v WHERE { VALUES (?k ?v) { ('x'@fr 1) ('x'@en 2) } } ORDER BY ?k DESC(?v)",
-        "SELECT ?k WHERE { VALUES ?k { '0' 10 2 true } } ORDER BY DESC(?k)",
         "SELECT ?k WHERE { VALUES ?k { 1.000000000000000002 1.000000000000000001 } } ORDER BY ?k",
     ] {
         let (plan, mut answer) = release(query, "");
         fixture::assert_engine_sequence(query, "", &answer);
+        rows(&mut answer).swap(0, 1);
+        assert_eq!(
+            answer.encode_for_plan(&plan),
+            Err(Error::Invalid("result order".into()))
+        );
+    }
+}
+
+/// Values of unlike kinds follow the canonical result's group order, numbers
+/// before strings before booleans, whatever a presentation sent.
+#[test]
+fn released_order_of_unlike_values_follows_the_canonical_groups() {
+    for (direction, expected) in [
+        ("ASC", ["2", "10", "0", "true"]),
+        ("DESC", ["true", "0", "10", "2"]),
+    ] {
+        let query =
+            format!("SELECT ?k WHERE {{ VALUES ?k {{ '0' 10 2 true }} }} ORDER BY {direction}(?k)");
+        let (plan, mut answer) = release(&query, "");
+        let values: Vec<_> = rows(&mut answer)
+            .iter()
+            .map(|r| match &r[0] {
+                Some(Term::Literal(l)) => l.value().to_owned(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(values, expected);
+        answer.encode_for_plan(&plan).unwrap();
         rows(&mut answer).swap(0, 1);
         assert_eq!(
             answer.encode_for_plan(&plan),

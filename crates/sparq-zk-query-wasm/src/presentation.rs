@@ -6,8 +6,11 @@ use serde::{
 use serde_json::{json, Value};
 use sparq_zk::sig;
 use sparq_zk_query::{
-    answer::Answer, capacity::MAX_CREDENTIALS, method::Presentation, request::Request,
-    statement::RevealedSignature,
+    answer::Answer,
+    capacity::MAX_CREDENTIALS,
+    method::Presentation,
+    request::Request,
+    statement::{RecordIdentifiers, RevealedSignature},
 };
 use std::fmt;
 
@@ -69,6 +72,12 @@ impl AnswerWire {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RevealedSignatureWire {
+    securing_mechanism: String,
+    cryptosuite: String,
+    verification_method: String,
+    // Named exactly when the request accepts open issuers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
     message: String,
     public_key: String,
     signature_hex: String,
@@ -83,14 +92,26 @@ impl RevealedSignatureWire {
             sig::public_key_from_hex(&self.public_key).ok_or("revealed issuer key encoding")?;
         let signature = sig::signature_from_hex(&self.signature_hex)
             .ok_or("revealed credential signature encoding")?;
+        let iri = |s: &str| oxrdf::NamedNode::new(s).map_err(err);
         Ok(RevealedSignature {
+            identifiers: RecordIdentifiers {
+                securing_mechanism: iri(&self.securing_mechanism)?,
+                cryptosuite: self.cryptosuite.clone(),
+                verification_method: iri(&self.verification_method)?,
+                issuer: self.issuer.as_deref().map(iri).transpose()?,
+            },
             key,
             message,
             signature,
         })
     }
     fn from_native(s: &RevealedSignature) -> Self {
+        let id = &s.identifiers;
         Self {
+            securing_mechanism: id.securing_mechanism.as_str().into(),
+            cryptosuite: id.cryptosuite.clone(),
+            verification_method: id.verification_method.as_str().into(),
+            issuer: id.issuer.as_ref().map(|i| i.as_str().into()),
             message: hex(&s.message),
             public_key: sig::public_key_to_hex(&s.key),
             signature_hex: sig::signature_to_hex(&s.signature),
@@ -120,7 +141,9 @@ fn present_signatures<'de, D: serde::Deserializer<'de>>(
     struct ExcessDisclosure;
     impl<'de> Deserialize<'de> for ExcessDisclosure {
         fn deserialize<D: serde::Deserializer<'de>>(_: D) -> std::result::Result<Self, D::Error> {
-            Err(D::Error::custom("capacity refusal: revealed credential count"))
+            Err(D::Error::custom(
+                "capacity refusal: revealed credential count",
+            ))
         }
     }
 
@@ -198,7 +221,10 @@ mod tests {
 
     #[test]
     fn disclosure_decoder_refuses_the_first_excess_record_even_if_malformed() {
-        let record = json!({"message":"", "publicKey":"", "signatureHex":""});
+        let record = json!({
+            "securingMechanism":"", "cryptosuite":"", "verificationMethod":"",
+            "message":"", "publicKey":"", "signatureHex":""
+        });
         let mut wire = json!({
             "requestDigest":"", "inputCommitment":"", "signatureMode":0,
             "revealedSignatures":vec![record.clone(); MAX_CREDENTIALS as usize],
@@ -217,7 +243,9 @@ mod tests {
         let prefix = full.strip_suffix(']').unwrap();
         let unfinished = format!(r#"{{"revealedSignatures":{prefix},{{"#);
         for input in oversized.into_iter().chain([unfinished]) {
-            let error = serde_json::from_str::<PresentationWire>(&input).err().unwrap();
+            let error = serde_json::from_str::<PresentationWire>(&input)
+                .err()
+                .unwrap();
             assert!(error
                 .to_string()
                 .starts_with("capacity refusal: revealed credential count"));

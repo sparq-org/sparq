@@ -13,7 +13,9 @@ synchronous proof, atomic challenge-store and clock callbacks. Rust checks the
 stored request and catalogue key. It replays disclosed expressions, order and
 set uniqueness via `Answer::encode_for_plan`, reconstructs the statement, calls the
 proof verifier, checks validity again and consumes the original challenge last.
-For a stored revealed-mode request, Rust also checks the disclosed issuer
+Both sides derive the result digest in the statement from the released answer.
+For a stored revealed-mode request, Rust also resolves each record's issuer from
+the trust member with its verification method and checks the disclosed issuer
 Schnorr signatures before invoking the proof verifier.
 The callbacks carry proof-system and storage operations; they do not evaluate queries.
 
