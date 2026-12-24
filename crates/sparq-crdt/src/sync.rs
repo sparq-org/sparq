@@ -30,14 +30,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The version-1 hello format tag.
 pub const HELLO_FORMAT_V1: &str = "sparq-crdt-hello/1";
 
-/// Upper bound on hello document bytes (a hello is one summary plus headers).
-const MAX_HELLO_BYTES: usize = 1 << 20;
-
-/// What a hello has left for its summary next to the longest dataset
-/// identifier. A [`crate::Replica`] keeps its frontier within this, so that it
-/// can always announce it.
-pub(crate) const MAX_HELLO_SUMMARY_BYTES: usize = MAX_HELLO_BYTES - 8 * 1024;
-
 /// The peer handshake: dataset identity, membership epoch, and this side's
 /// causal summary (research §6.2 step 1). The `summary` may be either
 /// namespace — a **journal frontier** (for envelope interval exchange) or a
@@ -57,6 +49,13 @@ impl SyncHello {
     /// Convenience constructor.
     pub fn new(dataset: DatasetId, epoch: u64, summary: CausalSummary) -> Self {
         SyncHello { dataset, epoch, summary }
+    }
+
+    /// What [`Limits::max_hello_bytes`] leaves for the summary in a hello for
+    /// `dataset`.
+    pub(crate) fn max_summary_bytes(dataset: &DatasetId, limits: &Limits) -> usize {
+        let empty = SyncHello::new(dataset.clone(), u64::MAX, CausalSummary::new());
+        limits.max_hello_bytes.saturating_sub(empty.encode().len())
     }
 
     /// Encodes the canonical byte form
@@ -85,11 +84,11 @@ impl SyncHello {
         admission: &Admission,
         limits: &Limits,
     ) -> Result<Self, CrdtError> {
-        if bytes.len() > MAX_HELLO_BYTES {
+        if bytes.len() > limits.max_hello_bytes {
             return Err(CrdtError::Oversized {
                 what: "hello bytes",
                 len: bytes.len(),
-                max: MAX_HELLO_BYTES,
+                max: limits.max_hello_bytes,
             });
         }
         let value: Value = serde_json::from_slice(bytes).map_err(|e| CrdtError::Invalid {
@@ -450,6 +449,18 @@ mod tests {
             missing_intervals(&have, &remote_none),
             vec![SequenceInterval { origin: rid(b"a"), first: 1, last: 3 }]
         );
+    }
+
+    #[test]
+    fn max_summary_bytes_leaves_room_for_the_rest_of_the_hello() {
+        let dataset = admission().dataset;
+        let empty = SyncHello::new(dataset.clone(), u64::MAX, CausalSummary::new());
+        let of = |max_hello_bytes| {
+            let limits = Limits { max_hello_bytes, ..Limits::default() };
+            SyncHello::max_summary_bytes(&dataset, &limits)
+        };
+        assert_eq!(of(empty.encode().len() + 100), 100);
+        assert_eq!(of(1), 0);
     }
 
     #[test]

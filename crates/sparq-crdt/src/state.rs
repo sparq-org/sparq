@@ -6,8 +6,8 @@
 //! context holds every dot ever observed, live or removed, so it is what stops
 //! a delayed add from reviving a removed quad: there are no tombstones.
 
-use crate::envelope::{DeltaEnvelope, DottedAdd, ObservedRemove};
-use crate::id::Dot;
+use crate::envelope::{Admission, DeltaEnvelope, DottedAdd, Limits, ObservedRemove};
+use crate::id::{next_after, Dot, EnvelopeId};
 use crate::journal::Snapshot;
 use crate::quad::CanonicalQuad;
 use crate::summary::CausalSummary;
@@ -28,8 +28,8 @@ pub struct DatasetState {
 }
 
 /// Local edits compiled against one observed [`DatasetState`], ready for
-/// [`crate::Replica::commit`]. Dots and the journal sequence are allocated only
-/// at commit.
+/// [`crate::Replica::commit`] or [`LocalDelta::seal`]. Dots and the journal
+/// sequence are allocated only there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalDelta {
     pub(crate) basis: CausalSummary,
@@ -43,6 +43,65 @@ impl LocalDelta {
     pub fn is_empty(&self) -> bool {
         self.adds.is_empty() && self.removes.is_empty()
     }
+
+    /// Builds the envelope that carries this edit as `id`, and checks that peers
+    /// with the same `limits` accept it. It changes nothing: afterwards
+    /// [`DatasetState::apply`] the envelope to `state`.
+    ///
+    /// This is for a caller that keeps envelopes in its own durable storage.
+    /// [`crate::Replica::commit`] does all of the following itself:
+    ///
+    /// * **Never use an `id` twice**, not even after a crash, for envelopes that
+    ///   differ. Store the envelope durably before anyone else sees it.
+    /// * **Never mint a dot twice** (`CRDT-DOT-1`). Each added quad gets a fresh
+    ///   one, counted on from the largest counter of `id`'s replica in the
+    ///   context of `state`, or from `last_counter` if that is larger. If `state`
+    ///   can lose envelopes that were sealed earlier, remember the largest
+    ///   counter ever used and pass it. Otherwise pass 0.
+    ///
+    /// Fails if the edit was prepared against a state that `state` does not
+    /// include, or exceeds `limits`.
+    pub fn seal(
+        self,
+        state: &DatasetState,
+        admission: &Admission,
+        id: &EnvelopeId,
+        last_counter: u64,
+        limits: &Limits,
+    ) -> Result<DeltaEnvelope, CrdtError> {
+        if !state.context.includes(&self.basis) {
+            return Err(CrdtError::Invalid {
+                what: "local delta",
+                reason: "was prepared against a state that is not included in this one".into(),
+            });
+        }
+        let mut counter = last_counter.max(state.context.max_counter(id.replica()));
+        let mut adds = Vec::with_capacity(self.adds.len());
+        for quad in self.adds {
+            counter = next_after(counter)?;
+            let dot = Dot::new(id.replica().clone(), counter)?;
+            adds.push(DottedAdd { quad, dot });
+        }
+        seal_parts(state, admission, id, limits, self.basis, adds, self.removes)
+    }
+}
+
+/// Builds and validates an envelope as its origin.
+pub(crate) fn seal_parts(
+    state: &DatasetState,
+    admission: &Admission,
+    id: &EnvelopeId,
+    limits: &Limits,
+    basis: CausalSummary,
+    adds: Vec<DottedAdd>,
+    removes: Vec<ObservedRemove>,
+) -> Result<DeltaEnvelope, CrdtError> {
+    let Admission { dataset, epoch } = admission.clone();
+    let (origin, sequence) = (id.replica().clone(), id.counter());
+    let envelope = DeltaEnvelope::new(dataset, epoch, origin, sequence, basis, adds, removes)?;
+    state.check(&envelope)?;
+    // What decodes here, peers under the same limits can decode too.
+    DeltaEnvelope::decode(&envelope.encode(), admission, limits)
 }
 
 impl DatasetState {

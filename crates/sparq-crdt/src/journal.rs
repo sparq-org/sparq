@@ -53,7 +53,7 @@ use crate::codec::{
     write_summary,
 };
 use crate::envelope::{Admission, AdmissionCheck, DeltaEnvelope, Limits};
-use crate::id::{DatasetId, Dot, EnvelopeId};
+use crate::id::{DatasetId, Dot, EnvelopeId, ReplicaId};
 use crate::quad::CanonicalQuad;
 use crate::summary::CausalSummary;
 use serde_json::Value;
@@ -683,8 +683,13 @@ impl Journal {
     }
 
     /// Serves up to `max` retained envelopes whose identities the `remote`
-    /// frontier is missing, in (origin replica bytes, sequence) order —
-    /// the transfer step of the peer protocol (research §6.2 step 2).
+    /// frontier is missing — the transfer step of the peer protocol (research
+    /// §6.2 step 2). First come those that extend the unbroken run of an
+    /// origin's envelopes at the remote, then those after a gap, each in (origin
+    /// replica bytes, sequence) order. So envelopes that a remote defers for
+    /// their gaps do not crowd out others. A caller whose remote accepts none of
+    /// a batch should ask for a larger one.
+    ///
     /// Identities already pruned here, or journalled before the current epoch,
     /// are not served; if the remote still misses them after this transfer, it
     /// needs a [`Snapshot`].
@@ -693,14 +698,33 @@ impl Journal {
         remote: &CausalSummary,
         max: usize,
     ) -> Result<Vec<Vec<u8>>, CrdtError> {
-        let epoch = self.admission.epoch;
-        let wanted: Vec<Record> = self
-            .index
-            .iter()
-            .filter(|(id, record)| record.epoch == epoch && !remote.contains(id))
-            .take(max)
-            .map(|(_, &record)| record)
-            .collect();
+        let (mut next, mut gapped) = (Vec::new(), Vec::new());
+        // The origin at hand, and how far its unbroken run at the remote reaches
+        // once it has taken what is in `next`.
+        let mut run: Option<(&ReplicaId, u64)> = None;
+        for (id, &record) in &self.index {
+            let origin = id.replica();
+            let mut end = match run {
+                Some((current, end)) if current == origin => end,
+                _ => remote.clock().get(origin).copied().unwrap_or(0),
+            };
+            let held = |counter| {
+                Dot::new(origin.clone(), counter).is_ok_and(|dot| remote.cloud().contains(&dot))
+            };
+            while end.checked_add(1).is_some_and(held) {
+                end += 1;
+            }
+            if record.epoch == self.admission.epoch && !remote.contains(id) {
+                if id.counter() - 1 == end {
+                    end = id.counter();
+                    next.push(record);
+                } else {
+                    gapped.push(record);
+                }
+            }
+            run = Some((origin, end));
+        }
+        let wanted = next.into_iter().chain(gapped).take(max).collect::<Vec<_>>();
         wanted
             .into_iter()
             .map(|record| self.read_payload(record))
@@ -1108,7 +1132,6 @@ pub fn read_snapshot_file(
 mod tests {
     use super::*;
     use crate::envelope::{DottedAdd, ObservedRemove};
-    use crate::id::ReplicaId;
 
     fn rid(bytes: &[u8]) -> ReplicaId {
         ReplicaId::new(bytes.to_vec()).expect("valid replica id")
@@ -1547,6 +1570,34 @@ mod tests {
         // The cap is honoured.
         let served = journal.serve_missing(&remote, 1).unwrap();
         assert_eq!(served, vec![envelope(2)]);
+        // An origin that leaves gaps does not crowd out the next one.
+        for (sequence, origin) in [(3, b"peer-b"), (5, b"peer-b"), (1, b"peer-c"), (2, b"peer-c")] {
+            let bytes = DeltaEnvelope::new(
+                admission().dataset,
+                3,
+                rid(origin),
+                sequence,
+                CausalSummary::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            journal.append(&bytes.unwrap().encode()).unwrap();
+        }
+        let mut served = |max| -> Vec<_> {
+            let served = journal.serve_missing(&remote, max).unwrap();
+            let decode = |bytes: &Vec<u8>| {
+                DeltaEnvelope::decode(bytes, &admission(), &Limits::default()).unwrap().id()
+            };
+            served.iter().map(decode).collect()
+        };
+        let first = [
+            dot(b"peer-a", 2),
+            dot(b"peer-a", 4),
+            dot(b"peer-c", 1),
+            dot(b"peer-c", 2),
+        ];
+        assert_eq!(served(4), first);
+        assert_eq!(served(9)[4..], [dot(b"peer-b", 3), dot(b"peer-b", 5)]);
         // A remote that has everything needs nothing.
         let complete = journal.frontier().clone();
         assert!(journal.serve_missing(&complete, usize::MAX).unwrap().is_empty());

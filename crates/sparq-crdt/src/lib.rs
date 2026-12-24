@@ -1,7 +1,8 @@
 //! SPARQL-CRDT replication for sparq: the add-wins replicated RDF dataset
 //! state and its join, the bounded canonical delta envelope, causal summaries,
 //! the durable journal and snapshots, a crash-recovering [`Replica`] tying them
-//! together, and peer-exchange primitives. The normative text is the proposal
+//! together, peer-exchange primitives, and optionally SPARQL Update at the
+//! origin. The normative text is the proposal
 //! draft `site/specs/sparql-crdt.typ`; the design background is
 //! `research/sparql-crdt-gpt56-2026-07.md`.
 //!
@@ -14,6 +15,12 @@
 //! * [`Replica`] — a [`DatasetState`] with its [`Journal`] and [`Snapshot`] in
 //!   one locked directory: open/recover, receive, commit, checkpoint, and
 //!   moving to a later membership epoch;
+//! * `OriginEvaluator` (feature `origin-update`) — a [`Replica`] that evaluates
+//!   SPARQL Update requests once, commits each as one envelope, and keeps the
+//!   visible dataset as a queryable `sparq_core::Graph`;
+//! * `QueryView` (feature `origin-update`) — that queryable dataset and the
+//!   evaluation on their own, for a caller that keeps its own [`DatasetState`]
+//!   and envelopes and seals edits with [`LocalDelta::seal`];
 //! * [`SkolemBase`] / [`SkolemId`] — the IRIs that stand in for blank nodes
 //!   (`CRDT-BNODE-1/2`);
 //! * [`ReplicaId`] / [`DatasetId`] / [`Dot`] — the identifier contract
@@ -35,10 +42,9 @@
 //!   handshake and reconciliation primitives of research §6.2 and the
 //!   membership-epoch / causal-stability frontier rule of research §4.3.
 //!
-//! There is no SPARQL here: the **evaluate-at-origin SPARQL Update compiler**
-//! and the sparq-core materialisation adapter are not in this crate yet, so it
-//! is `publish = false` and claims no conformance class from the proposal
-//! draft. `tests/convergence` checks an executable model of the proposal
+//! The crate claims no conformance class from the proposal draft.
+//! `tests/fixtures` holds conformance cases written from that draft.
+//! `tests/convergence` checks an executable model of the proposal
 //! exhaustively within small bounds, and this crate against that model on
 //! generated schedules. That is evidence for convergence, not a proof of it.
 //! Peers are assumed honest (`CRDT-SEC-1`); authenticating and authorising
@@ -57,9 +63,10 @@
 //!
 //! # Dependencies
 //!
-//! Only existing, attested workspace dependencies are used (`oxrdf` + `oxttl`
+//! Only existing, attested workspace dependencies are used: `oxrdf` + `oxttl`
 //! for quad validation, `serde_json` as the strict JSON reader, `sha2` for
-//! checksums/content hashes).
+//! checksums/content hashes. By default no store and no query engine is linked;
+//! `origin-update` adds `sparq-core` and `sparq-engine`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -70,6 +77,9 @@ pub mod codec;
 pub mod envelope;
 pub mod id;
 pub mod journal;
+mod load;
+#[cfg(feature = "origin-update")]
+pub mod origin;
 pub mod quad;
 pub mod replica;
 pub mod skolem;
@@ -78,13 +88,15 @@ pub mod summary;
 pub mod sync;
 
 pub use envelope::{
-    Admission, DATA_RESERVE_DIVISOR, DeltaEnvelope, DottedAdd, Limits, ObservedRemove,
-    envelope_hash,
+    Admission, DATA_RESERVE_DIVISOR, DeltaEnvelope, DottedAdd, Limits, MAX_SEQUENCE_GAP,
+    ObservedRemove, envelope_hash,
 };
 pub use id::{DatasetId, Dot, EnvelopeId, ReplicaId};
 pub use journal::{
     AppendOutcome, Journal, Snapshot, read_snapshot_file, write_snapshot_file,
 };
+#[cfg(feature = "origin-update")]
+pub use origin::{EvaluationContext, OriginEvaluator, QueryView, UpdateError};
 pub use quad::CanonicalQuad;
 pub use replica::Replica;
 pub use skolem::{SkolemBase, SkolemId};
@@ -116,11 +128,42 @@ pub enum CrdtError {
         max: usize,
     },
     /// The change is valid, but applying it now would take this replica or
-    /// journal past a size it must keep to, mostly one of its [`Limits`].
-    /// Nothing was changed. This is a "not now", not a verdict on the data: keep
-    /// it and offer it again once envelopes that fill gaps, or removals, have
-    /// made room. Raising the limit helps too, and is the only way past a full
-    /// causal clock, which never shrinks.
+    /// journal past a size it must keep to. Nothing was changed. This is a "not
+    /// now", not a verdict on the data: keep it and offer it again once there is
+    /// room. What makes room:
+    ///
+    /// * **The missing envelopes**, for everything to do with gaps. If they
+    ///   cannot be had, because they are of an earlier epoch or of a replica not
+    ///   yet known here, join a [`Snapshot`] of a peer that has them: it closes
+    ///   the gaps at once. After an epoch change this can be the only way, even
+    ///   if the origin has [reissued](Replica::reissue) its envelopes.
+    /// * **Removals**, for visible quads and live dots.
+    /// * **Higher [`Limits`]**, for everything except [`MAX_SEQUENCE_GAP`]. Raise
+    ///   them on every replica: one that raises them alone may build envelopes
+    ///   its peers reject for good as [`CrdtError::Oversized`]. This is the only
+    ///   way past a full causal clock, which never shrinks.
+    ///
+    /// The envelopes of one faulty or hostile origin cannot fill the frontier or
+    /// the causal context, so they cannot keep new replicas out. If it skips
+    /// sequences, it blocks only its own envelopes. What needs an operator:
+    ///
+    /// * **Forged removals**, of dots nobody has minted, use up the room for
+    ///   envelopes that arrive before those they depend on. If the origin fills
+    ///   one replica more than another, the first may refuse an envelope of that
+    ///   origin which the second accepts. It then refuses ordinary envelopes of
+    ///   the second that build on it, and those after them, and neither may be
+    ///   able to join the other's snapshot. Waiting does not help. Evict the
+    ///   origin, raise [`Limits::max_envelope_bytes`] on every replica, or
+    ///   [`Limits::max_clock_entries`] if the removals name unknown replicas,
+    ///   and join snapshots.
+    /// * **Several origins together**, each skipping sequences up to its bound,
+    ///   can fill the frontier. Replicas already known go on, but no new one can
+    ///   join, and evicting the origins does not free the room. After evicting
+    ///   them, raise [`Limits::max_hello_bytes`], and
+    ///   [`Limits::max_cloud_dots`] if it is that which is full, on every
+    ///   replica.
+    /// * **A forged snapshot** can do the same alone, since it can name any
+    ///   number of origins. Join only snapshots of peers trusted that far.
     AtCapacity {
         /// What would grow too large (e.g. `"causal cloud dots"`).
         what: &'static str,
@@ -280,6 +323,11 @@ impl From<std::io::Error> for CrdtError {
         CrdtError::Io(e)
     }
 }
+
+/// Runs the README's example.
+#[cfg(all(doctest, feature = "origin-update"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {

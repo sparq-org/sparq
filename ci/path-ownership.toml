@@ -366,6 +366,13 @@ crates = ["sparq-conformance"]
 pattern = "site/public/ns/**"
 crates = ["sparq-conformance"]
 
+# sparq-crdt decodes the example envelope in the SPARQL-CRDT proposal
+# (src/envelope.rs, `the_example_in_the_proposal_decodes`), so that the text and
+# the codec agree. Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/specs/sparql-crdt.typ"
+crates = ["sparq-crdt"]
+
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
 # across a boundary where a real cargo dep edge would be a forbidden CYCLE, so no
@@ -481,9 +488,9 @@ pattern = "docs/**"
 safe = true
 
 # The marketing/explanatory website (Next.js). Owns its own CI lane (pages.yml).
-# EXCEPTION (first-match-wins): the two zk-anchor files attributed to
-# sparq-zk-compose above (sq-1s2.4) are matched before this entry; NO other Rust
-# crate reads site/ (the out-of-crate-input audit re-verifies every run).
+# EXCEPTIONS (first-match-wins): the site/ paths attributed to crates above are
+# matched before this entry; NO Rust crate reads any other part of site/ (the
+# out-of-crate-input audit re-verifies every run).
 [[map]]
 pattern = "site/**"
 safe = true
