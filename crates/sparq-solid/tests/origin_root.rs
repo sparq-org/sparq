@@ -50,6 +50,27 @@ fn acp_member_read_for_bob() -> String {
     )
 }
 
+/// A `scheme:/` resource graph, and its `.acr` granting Bob Read on it and its members.
+fn single_slash_member_read_for_bob() -> String {
+    let (r, g) = ("https:/", "https:/.acr");
+    format!(
+        "<{r}> <https://ex.dev/ns#x> \"y\" <{r}> .\n\
+         <{g}> <{ACP}resource> <{r}> <{g}> .\n\
+         <{g}> <{ACP}accessControl> <{g}#c> <{g}> .\n\
+         <{g}> <{ACP}memberAccessControl> <{g}#c> <{g}> .\n\
+         <{g}#c> <{ACP}apply> <{g}#p> <{g}> .\n\
+         <{g}#p> <{ACP}allow> <{ACL}Read> <{g}> .\n\
+         <{g}#p> <{ACP}anyOf> <{g}#m> <{g}> .\n\
+         <{g}#m> <{ACP}agent> <{BOB}> <{g}> .\n"
+    )
+}
+
+fn acp_store(nq: &str) -> PodStore {
+    let mut store = PodStore::new(Graph::load_dataset(nq, "nquads").expect("loads"));
+    store.materialize_acp().expect("materializes");
+    store
+}
+
 fn bob_reads_in_priv(store: &PodStore) -> usize {
     store
         .accessible(&bob(), Mode::Read)
@@ -127,4 +148,32 @@ fn opaque_iris_ending_in_scheme_delimiter_keep_their_grants() {
     let mut store = PodStore::new(Graph::load_dataset(&nq, "nquads").expect("loads"));
     store.materialize_acp().expect("materializes");
     assert!(store.accessible(&bob(), Mode::Read).iter().any(|n| n.as_str() == r));
+}
+
+/// `scheme:/` names no authority either: neither it nor its `.acr` takes part in the view.
+#[test]
+fn single_slash_scheme_acr_does_not_reach_pod_roots() {
+    let store = acp_store(&(acp_fixture() + &single_slash_member_read_for_bob()));
+    assert_eq!(bob_reads_in_priv(&store), 0);
+    assert!(!store
+        .accessible(&bob(), Mode::Read)
+        .iter()
+        .any(|n| n.as_str() == "https:/"));
+}
+
+/// Nor does a `scheme:/` `.acr` that applies a policy of a document the view does not hold:
+/// every pod keeps exactly the grants it has without it.
+#[test]
+fn pod_grants_are_unchanged_by_a_single_slash_scheme_acr() {
+    let g = "https:/.acr";
+    let nq = format!(
+        "{}<{g}> <{ACP}accessControl> <{g}#c> <{g}> .\n\
+         <{g}> <{ACP}memberAccessControl> <{g}#c> <{g}> .\n\
+         <{g}#c> <{ACP}apply> <https://absent.ex/.acr#p> <{g}> .\n",
+        acp_fixture()
+    );
+    let plain = acp_store(&acp_fixture());
+    let grants = plain.accessible(&bob(), Mode::Read);
+    assert!(!grants.is_empty());
+    assert_eq!(*acp_store(&nq).accessible(&bob(), Mode::Read), *grants);
 }

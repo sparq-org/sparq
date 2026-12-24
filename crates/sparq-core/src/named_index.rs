@@ -36,8 +36,8 @@ impl NamedIndex {
 
     pub fn positions(&self, named: &[(Term, Graph)], name: &Term) -> Option<&Positions> {
         self.table.find(self.hashes.hash_one(name), |p| {
-            #[cfg(test)]
-            COMPARISONS.with(|count| count.set(count.get() + 1));
+            #[cfg(any(test, debug_assertions))]
+            COMPARISONS.with(|count| count.set(count.get().wrapping_add(1)));
             named[p.first].0 == *name
         })
     }
@@ -111,7 +111,17 @@ impl NamedIndex {
     }
 }
 
-#[cfg(test)]
+// Debug builds count name lookups, so a dependent crate's tests can bound an operation's work.
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     pub(super) static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// TEST hook (debug builds only): the exact-name comparisons made on this thread by the named-graph
+/// index ([`Graph::named_graph_index`](crate::Graph::named_graph_index) and the lookups built on
+/// it) since the previous call, which it resets. A dependent crate can check that an operation
+/// resolves only the graphs it names.
+#[cfg(any(test, debug_assertions))]
+pub fn take_named_lookups() -> usize {
+    COMPARISONS.with(|count| count.replace(0))
 }
