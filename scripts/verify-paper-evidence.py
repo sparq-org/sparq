@@ -19,11 +19,14 @@
 #   rust-anchor   {file, anchor,    `anchor` names ONE const/static/fn. A const's initialiser MUST
 #                  match?}          be the value's literal. For a fn, `match` is a snippet of its
 #                                   body with `{value}` where the number stands (for example
-#                                   `recall >= {value}`); every occurrence MUST carry the value.
+#                                   `recall >= {value}`); every occurrence MUST carry the value,
+#                                   and none may be part of a longer name or of arithmetic.
 #   rust-enum     {file, anchor}    the value MUST EQUAL the number of variants of that enum.
-#   rust-tests    {file, tests}     every named fn is a live `#[test]` (not `#[ignore]`d) with an
-#                                   assertion in it. The value MUST be `true`, or the number of
+#   rust-tests    {file, tests}     every named fn is a `#[test]` with an assertion in it and no `ignore`,
+#                                   conditional or not. The value MUST be `true`, or the number of
 #                                   tests listed. Shows the tests EXIST; CI is what passes them.
+#                                   `cfg` is NOT evaluated: a test behind a feature or platform
+#                                   that no CI job enables still counts as existing.
 #   text-count    {file, pattern}   the value MUST EQUAL the number of regex matches; with a
 #                                   capture group, the number of DISTINCT captures.
 #   path-count    {file}            the value MUST EQUAL the number of files matching the glob.
@@ -32,8 +35,9 @@
 #                                   hand-written, so prefer any other kind.
 #
 # Comments and string contents are blanked before Rust is searched, so prose cannot satisfy a
-# binding. Every `file`, `anchor` and test name MUST also appear in the record's `source`: that text is
-# what a paper prints as provenance, so it has to name what was actually checked.
+# binding. Every `file`, `anchor`, test name, JSON pointer segment (for `[field=value]`, the value)
+# and `where` field MUST also appear in the record's `source`: that text is what a paper prints as
+# provenance, so it has to name what was actually checked. Files outside the repository are refused.
 #
 # FAIL-CLOSED (the invariant): any environment=canonical record WITHOUT a passing binding FAILS
 # the paper build, UNLESS its key is on the shrink-only allowlist
@@ -194,6 +198,10 @@ def count_enum_variants(body: str) -> int:
 _SELECTOR = re.compile(r"\[([^=\]]+)=(.*)\]")
 
 
+def pointer_tokens(pointer: str) -> list[str]:
+    return [raw.replace("~1", "/").replace("~0", "~") for raw in pointer.split("/")[1:]]
+
+
 def resolve_json_pointer(doc: Any, pointer: str) -> Any:
     """Resolve a pointer, or raise. Array elements are only addressable by a unique field."""
     if pointer == "":
@@ -201,8 +209,7 @@ def resolve_json_pointer(doc: Any, pointer: str) -> Any:
     if not pointer.startswith("/"):
         raise VerifyError("json-pointer must start with '/' (RFC 6901): {}".format(pointer))
     cur = doc
-    for raw in pointer.split("/")[1:]:
-        token = raw.replace("~1", "/").replace("~0", "~")
+    for token in pointer_tokens(pointer):
         if isinstance(cur, dict):
             if token not in cur:
                 raise VerifyError("json-pointer key not found: {} (at token {})".format(pointer, token))
@@ -228,8 +235,17 @@ def resolve_json_pointer(doc: Any, pointer: str) -> Any:
 # --------------------------------------------------------------------------------------------
 # the binding verifiers — each returns None on success, raises VerifyError on failure.
 # --------------------------------------------------------------------------------------------
-def read_source(root: str, file_rel: str) -> str:
+def path_in_root(root: str, file_rel: str) -> str:
+    """`file_rel` under `root`, refusing an absolute path, `..` or a symlink that leaves it."""
     path = os.path.join(root, file_rel)
+    base = os.path.realpath(root)
+    if os.path.commonpath([base, os.path.realpath(path)]) != base:
+        raise VerifyError("source is outside the repository: {}".format(file_rel))
+    return path
+
+
+def read_source(root: str, file_rel: str) -> str:
+    path = path_in_root(root, file_rel)
     if not os.path.isfile(path):
         raise VerifyError("source missing/renamed: {}".format(file_rel))
     try:
@@ -241,7 +257,7 @@ def read_source(root: str, file_rel: str) -> str:
 
 def read_json_source(root: str, file_rel: str) -> Any:
     try:
-        return json.loads(read_source(root, file_rel))
+        return json.loads(read_source(root, file_rel), object_pairs_hook=_no_duplicate_keys)
     except json.JSONDecodeError as e:
         raise VerifyError("cannot parse json source {}: {}".format(file_rel, e)) from e
 
@@ -292,6 +308,12 @@ def verify_json_count(value: Any, binding: dict, root: str) -> None:
     check_count(value, count, binding["file"] + binding["pointer"])
 
 
+# An operator next to a matched snippet means its number is not the whole threshold. A `*` with no
+# operand on its left is a dereference; `&&`, `||` and `..` are not arithmetic.
+_OPERATOR_BEFORE = re.compile(r"(?:[-+/%^]|[\w)\]]\s*\*)\s*\Z")
+_OPERATOR_AFTER = re.compile(r"\s*(?:[-+*/%^]|&(?!&)|\|(?!\|)|<<|>>|\.(?!\.))")
+
+
 def verify_rust_anchor(value: Any, binding: dict, root: str) -> None:
     file_rel, anchor, snippet = binding["file"], binding["anchor"], binding.get("match")
     masked = mask_rust(read_source(root, file_rel))
@@ -323,9 +345,18 @@ def verify_rust_anchor(value: Any, binding: dict, root: str) -> None:
         return r"\s+".join(re.escape(part) for part in re.split(r"\s+", code))
 
     before, after = snippet.split("{value}")
-    pattern = loose(before) + "(" + _NUMBER + ")" + _RUST_SUFFIX + r"(?!\w)" + loose(after)
+    pattern = loose(before) + "(" + _NUMBER + ")" + _RUST_SUFFIX + r"(?!\w|\.\d)" + loose(after)
+    if re.match(r"\w", pattern):  # `recall` is neither `other_recall` nor `other.recall`
+        pattern = r"(?<![\w.])" + pattern
     start, end = rust_body(masked, item)
-    found = [_number(m) for m in re.findall(pattern, masked[start:end])]
+    body = masked[start:end]
+    found = []
+    for m in re.finditer(pattern, body):
+        if _OPERATOR_BEFORE.search(body, 0, m.start()) or _OPERATOR_AFTER.match(body, m.end()):
+            raise VerifyError(
+                "`{}` in fn '{}' of {} is part of a larger expression".format(m.group(), anchor, file_rel)
+            )
+        found.append(_number(m.group(1)))
     if not found or any(n != value for n in found):
         raise VerifyError(
             "rust-anchor DRIFT — value {} but `{}` in fn '{}' of {} gives {}".format(
@@ -354,7 +385,7 @@ def verify_rust_tests(value: Any, binding: dict, root: str) -> None:
         head = re.split(r"[;{}]", masked[: item.start()])[-1]
         if re.search(r"#\[\s*test\s*\]", head) is None:
             raise VerifyError("fn '{}' in {} is not a #[test]".format(name, file_rel))
-        if re.search(r"#\[\s*ignore\b", head):
+        if re.search(r"\bignore\b", head):  # also inside cfg_attr(...)
             raise VerifyError("test '{}' in {} is #[ignore]d".format(name, file_rel))
         start, end = rust_body(masked, item)
         if re.search(r"\bassert(?:_eq|_ne)?!", masked[start:end]) is None:
@@ -371,8 +402,9 @@ def verify_text_count(value: Any, binding: dict, root: str) -> None:
 
 
 def verify_path_count(value: Any, binding: dict, root: str) -> None:
-    paths = glob.glob(os.path.join(root, binding["file"]), recursive=True)
-    check_count(value, sum(1 for p in paths if os.path.isfile(p)), binding["file"])
+    paths = glob.glob(path_in_root(root, binding["file"]), recursive=True)
+    files = [p for p in paths if os.path.isfile(path_in_root(root, os.path.relpath(p, root)))]
+    check_count(value, len(files), binding["file"])
 
 
 def verify_doc_anchor(value: Any, binding: dict, root: str) -> None:
@@ -396,6 +428,17 @@ BINDING_KINDS: dict[str, tuple[Callable[[Any, dict, str], None], tuple[str, ...]
 }
 
 
+def names_in(binding: dict) -> list[str]:
+    """Everything a binding points at, which the record's `source` must therefore name."""
+    names = [binding["file"], binding.get("anchor", "")]
+    for token in pointer_tokens(binding.get("pointer", "")):
+        sel = _SELECTOR.fullmatch(token)
+        names.append(sel.group(2) if sel else token)
+    for extra in (binding.get("tests"), binding.get("where")):
+        names += extra if isinstance(extra, (list, dict)) else []
+    return [str(n) for n in names if n != ""]
+
+
 def verify_binding(key: str, record: dict, root: str) -> None:
     """Check one record's binding. Raises VerifyError on any failure (fail-closed)."""
     binding = record["binding"]
@@ -414,9 +457,9 @@ def verify_binding(key: str, record: dict, root: str) -> None:
         extra = sorted(set(binding) - {"kind", *required, *optional})
         if extra:
             raise VerifyError("{} binding has unknown field(s): {}".format(kind, ", ".join(extra)))
-        tests = binding.get("tests")
-        for name in [binding["file"], binding.get("anchor", ""), *(tests if isinstance(tests, list) else [])]:
-            if str(name) not in str(record.get("source")):
+        for name in names_in(binding):
+            # Whole names only: `scan_k1` is not named by `scan_k16`.
+            if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", str(record.get("source"))) is None:
                 raise VerifyError("binding names '{}' but the record's source does not".format(name))
         verifier(record.get("value"), binding, root)
     except VerifyError as e:

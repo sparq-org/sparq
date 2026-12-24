@@ -52,3 +52,46 @@ fn parked() {
 fn hollow() {
     // assert!(false)
 }
+
+#[test]
+fn named_gates() {
+    assert!(other_recall >= 0.6);
+}
+
+#[test]
+fn field_gate() {
+    assert!(baseline.recall >= 0.4);
+}
+
+#[test]
+fn slack_after() {
+    assert!(recall >= 0.90 - 0.5);
+}
+
+#[test]
+fn slack_before() {
+    assert!(0.5 + recall >= 0.90);
+}
+
+#[test]
+fn slack_method() {
+    assert!(recall >= 0.90.min(tuned));
+}
+
+#[test]
+fn plain_operators() {
+    assert!(*recall >= 0.90 && low >= 3);
+}
+
+#[test]
+fn seeds() {
+    for seed in 0..50 {
+        assert!(holds(seed));
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "x"), ignore)]
+fn parked_by_feature() {
+    assert!(true);
+}

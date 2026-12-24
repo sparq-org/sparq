@@ -158,14 +158,16 @@ canonical today and are exactly what `paper-evidence.json` holds.
      object keys, enum variants, regex matches (distinct captures if there is a group), or files
      matching a glob;
    - `rust-anchor` `{file, anchor, match?}` — a `const` must be initialised to the value. For a
-     test fn, `match` marks the literal that counts: `"recall >= {value}"`;
-   - `rust-tests` `{file, tests}` — for a boolean invariant: every named test exists, is not
-     `#[ignore]`d and asserts something. It does not run them; CI does;
+     test fn, `match` marks the literal that counts: `"recall >= {value}"`. A match that is part
+     of a longer name or of arithmetic does not count;
+   - `rust-tests` `{file, tests}` — for a boolean invariant: every named test exists, has no
+     `ignore` (conditional or not) and asserts something. It does not run them; CI does. `cfg` is
+     not evaluated, so check that a CI job enables the test's features;
    - `doc-anchor` `{file, quote}` — the quote must be present and carry the value as its only
      number. Weakest: the doc is hand-written, so its number can itself be stale.
 
-   Every file, const, fn and test a binding names must also be named in the record's `source`,
-   which is the text a paper prints. When a floor or count moves, this gate fails until the
+   Every file, const, fn, test, JSON key and row label a binding names must also be named in the
+   record's `source`, which is the text a paper prints. Files outside the repository are refused. When a floor or count moves, this gate fails until the
    record is updated; then re-read every paper sentence that uses the key.
 
    **Fail-closed:** a canonical record without a passing binding aborts the paper build unless

@@ -91,9 +91,8 @@ that it is the only strategy implemented — a policy declaring a strategy the b
 honour (`perm`, or `invalid` with a detected conflict) is loudly refused rather than silently
 coerced, while an unset `odrl:conflict` operates under `prohibit` rather than the ODRL-IM
 default `invalid` (§4.2, §6); retract asymmetrically on policy refresh, dropping stale grants
-eagerly while a materialised deny survives any re-evaluation that cannot prove the prohibition
-withdrawn; and consume stateful `odrl:count` budgets atomically. We position the design
-against the ODRL enforcement systems it is nearest to (OAC, ODRE, ODRL/Solid and UMA
+eagerly while a materialised deny survives an ambiguous re-evaluation; and consume stateful
+`odrl:count` budgets atomically. We position the design against the ODRL enforcement systems it is nearest to (OAC, ODRE, ODRL/Solid and UMA
 integrations) and, for the retraction rule, against the literature it actually lives in —
 authorization-decision caching, consistent-authorization staleness, and materialised-view
 maintenance. The evaluation is deliberately modest and we hold the line on it: the only direct
@@ -159,8 +158,8 @@ users, and we do not claim otherwise.
   materialising nothing, and an _unset_ `odrl:conflict` operates under `prohibit` rather
   than the ODRL-IM default `invalid` — a first-class limitation (§4.2, §6), not a footnote.
 - *C3 — Asymmetric, fail-closed retraction on policy refresh* (§4.3). Stale grants are dropped
-  eagerly; a materialised _deny_ is retracted only when re-evaluation _proves_ the prohibition
-  withdrawn — an ambiguous re-evaluation keeps the deny, so it cannot silently widen access
+  eagerly; an _ambiguous_ re-evaluation keeps a materialised _deny_, so ambiguity cannot
+  silently widen access
   (holds: #headline("policy_bridge.fail_closed_deny_retraction")). We argue this
   polarity-asymmetric, three-valued retraction rule is the load-bearing novelty of the
   compiled approach, and we position it against the decision-caching and view-maintenance
@@ -273,7 +272,7 @@ fail-safe defaults (Saltzer and Schroeder) do not decide this case either: they 
 deny when _no_ decision exists, but are silent on whether a _present_ materialised deny whose
 justification has become unprovable may be dropped. C3's claim is exactly this gap:
 retraction of materialised authorization must be _polarity-asymmetric_ under a three-valued
-re-evaluation — eager for grants, provably-withdrawn-only for denies. We have not found this
+re-evaluation — eager for grants, never on ambiguity for denies. We have not found this
 rule stated in the caching, consistency, or view-maintenance literature, whose techniques
 (TTLs, causality tokens, delete-and-rederive) all assume a recomputable ground truth; §5.3's
 policy-mutation sequences are designed to probe exactly this rule empirically, and if the
@@ -416,10 +415,10 @@ gone at the next decision.
 For _denies_, eager symmetric retraction would be unsound: a re-evaluation can be _ambiguous_
 — unable to prove the prohibition either still applicable or definitely withdrawn — and
 retracting a deny on ambiguity silently restores access. The bridge therefore refines
-re-evaluation to three values (_applies_ / _ambiguous_ / _withdrawn_) and retracts a deny
-only on _withdrawn_. An ambiguous outcome keeps the deny. The asymmetry is deliberate: for
-grants, the fail-closed direction is to drop; for denies, it is to keep. Both halves compose
-— the subtraction property of §4.2 still holds after any refresh — and the retraction rule is
+re-evaluation to three values (_applies_ / _ambiguous_ / _withdrawn_), and an ambiguous
+outcome keeps the deny. The asymmetry is deliberate: under ambiguity, the fail-closed
+direction for grants is to drop; for denies, it is to keep. Both halves compose — a deny kept
+on an ambiguous outcome is subtracted exactly as in §4.2 — and the retraction rule is
 asserted as a machine-checked invariant
 (holds: #headline("policy_bridge.fail_closed_deny_retraction")).
 
@@ -617,10 +616,10 @@ with a floor that may only rise:
   ),
   caption: [
     Decision-parity floors of the pre-existing access-control layer the bridge materialises
-    into — context for §4, not an evaluation of it. Two rows of the project's
-    #headline("conformance.suite_count")-suite cross-family conformance scoreboard (total
-    floor #headline("conformance.cross_family_total")). Library-level decision parity only —
-    not HTTP wire conformance, and not a security property.
+    into — context for §4, not an evaluation of it. Two rows of the project's cross-family
+    conformance scoreboard, whose #headline("conformance.suite_count") standards-conformance
+    suites have floors summing to #headline("conformance.cross_family_total"). Library-level
+    decision parity only — not HTTP wire conformance, and not a security property.
   ],
 )
 

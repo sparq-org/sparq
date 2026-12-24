@@ -258,13 +258,12 @@
       "environment": "canonical",
       "kind": "unsafe-surface-partition",
       "family": "memory-safety attestation",
-      "source": "compliance/memsafety/evidence.md MS-1 (ls -d crates/*/ | wc -l)",
+      "source": "crates/*/Cargo.toml (one manifest per first-party crate); accounting in compliance/memsafety/evidence.md MS-1",
       "binding": {
-        "kind": "doc-anchor",
-        "file": "compliance/memsafety/evidence.md",
-        "quote": "ls -d crates/*/ | wc -l       # → 82 total crates"
+        "kind": "path-count",
+        "file": "crates/*/Cargo.toml"
       },
-      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (60) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 82 cleanly — see evidence.md MS-1. The binding checks the number stated in evidence.md; the `ls -d` count in `source` is what regenerates it."
+      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (60) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 82 cleanly — see evidence.md MS-1. The binding counts the crate manifests themselves; evidence.md states the same total."
     },
     "memsafety.unsafe_sites_core": {
       "value": 49,
@@ -362,7 +361,7 @@
         "file": "crates/sparq-solid/tests/odrl_bridge.rs",
         "tests": ["ambiguous_prohibition_reeval_keeps_deny_fail_closed", "definitely_lapsed_prohibition_retracts_deny"]
       },
-      "note": "Proven by assertion on the refresh path: a materialised deny is retracted only when re-evaluation proves the underlying prohibition is definitely withdrawn; an ambiguous (unprovable) re-evaluation KEEPS the deny so access is never silently widened on uncertainty. This asymmetric, fail-closed retraction rule (three-valued: Applies / Ambiguous / Withdrawn) is a deterministic boolean invariant, not a timing."
+      "note": "Proven by assertion on the refresh path: an ambiguous (unprovable) re-evaluation KEEPS a materialised deny, so access is not silently widened on ambiguity, and a prohibition that has definitely lapsed has its deny retracted. This asymmetric, fail-closed retraction rule (three-valued: Applies / Ambiguous / Withdrawn) is a deterministic boolean invariant, not a timing."
     },
     "policy_bridge.constrained_grant_not_stored": {
       "value": true,

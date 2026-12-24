@@ -175,8 +175,10 @@ errors in a `Filter` treated as _not satisfied_ @sparql11.
     The provable fragment. Constructs are admitted on _semantics_ (monotone result membership),
     not on circuit cost; the closed-world / completeness-dependent operators are excluded because
     additional undisclosed data could falsify a "proved" answer. This is the maximal-monotone
-    position; property paths and most filter _expressions_ are a designed but not-yet-implemented
-    extension (bead `sq-3kd2g`), out of scope for this paper's architecture.
+    position; property paths and most filter _expressions_ are a designed extension (bead
+    `sq-3kd2g`), out of scope for this paper's architecture. Of that extension, a bounded
+    property-path circuit kind exists (§#ref(<family>, supplement: none)); it is opt-in, and this
+    paper does not evaluate it.
   ],
 )
 
@@ -240,7 +242,9 @@ larger trust-model surface, and is deliberately not taken here.
     The #headline("zkarch.circuit_kinds") circuit kinds of the fixed family
     (#headline("zkarch.circuit_members") compiled members across their size lattices). Each kind
     realises one operator instance of the fragment (§#ref(<fragment>, supplement: none)) or one
-    auxiliary statement. The circuit identifier a manifest declares is re-derived by the verifier
+    auxiliary statement, except `PathReach`: it is a bounded, opt-in property-path extension
+    outside the fragment, and this paper does not evaluate it. The circuit identifier a manifest
+    declares is re-derived by the verifier
     and never trusted on its own (§#ref(<verify>, supplement: none)). The hidden-holder kinds are
     labelled not-yet-sound in the implementation and are gated off by default.
   ],

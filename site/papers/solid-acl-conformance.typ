@@ -73,8 +73,9 @@ property of the authorization engine.
   scenarios and Solid ACP at #headline("conformance.solid_acp_floor"), each a monotone lower
   bound that may only rise.
 - *Both floors are rows of one cross-family ratchet, guarded against drift* (§5) — the project
-  registers #headline("conformance.suite_count") conformance suites across crates in one central
-  scoreboard with a combined floor of #headline("conformance.cross_family_total"). The WAC and
+  registers #headline("conformance.suite_count") standards-conformance suites across crates in
+  one central scoreboard, whose floors sum to #headline("conformance.cross_family_total")
+  (the project's own extension ratchets are listed separately and not summed). The WAC and
   ACP rows import the same floor constants their CI runners assert, so they cannot diverge from
   what CI enforces, and a guard test pins the values so that neither can be lowered silently.
 
@@ -153,8 +154,10 @@ completeness guarantee about the engine.
 The WAC and ACP floors do not stand alone. The project maintains a _single central scoreboard_: a
 registry of every conformance suite it gates — across crates — each row carrying the spec family,
 the runner that executes it, the CI job that enforces it, and its ratchet floor. The scoreboard
-registers #headline("conformance.suite_count") suites with a combined floor of
-#headline("conformance.cross_family_total") passing assertions; the two access-control corpora are
+registers #headline("conformance.suite_count") standards-conformance suites (the project's own
+extension ratchets are listed separately and not summed). Their floors sum to
+#headline("conformance.cross_family_total"). This is a sum of floors, not a count of distinct
+tests, because suites differ in what they count. The two access-control corpora are
 two of those rows, shown here beside the other suites whose floors this paper cites one by one:
 
 // The rows and their total come from this one list, so they cannot disagree.
@@ -182,9 +185,10 @@ two of those rows, shown here beside the other suites whose floors this paper ci
   caption: [
     Part of the cross-family conformance ratchet: suites from the one registry, each with a
     monotone floor; the two access-control corpora are the last two rows. The total covers only
-    the rows shown; the whole scoreboard has #headline("conformance.suite_count") suites with a
-    combined floor of #headline("conformance.cross_family_total"). Each floor is a deterministic
-    integer CI enforces and that may only rise.
+    the rows shown; all #headline("conformance.suite_count") standards-conformance suites on the
+    scoreboard (the project's own extension ratchets are listed separately) have floors summing to
+    #headline("conformance.cross_family_total"). Either total is a sum of floors, not a count of
+    distinct tests. Each floor is a deterministic integer CI enforces and that may only rise.
   ],
 )
 
@@ -221,9 +225,10 @@ either deserves a machine-checkable conformance signal rather than a prose assur
 for both Solid models at the library layer: a per-construct, fail-closed-checked decision corpus
 whose passing-scenario count is ratcheted — Solid WAC at a floor of
 #headline("conformance.solid_wac_floor") and Solid ACP at #headline("conformance.solid_acp_floor")
-— and registered as two rows of a single cross-family ratchet totalling
-#headline("conformance.cross_family_total") across #headline("conformance.suite_count") suites,
-every floor deterministic, CI-enforced, monotone, and guarded against drift. We make no wall-clock
+— and registered as two rows of a single cross-family ratchet whose
+#headline("conformance.suite_count") standards-conformance suites have floors summing to
+#headline("conformance.cross_family_total"), every floor deterministic, CI-enforced, monotone,
+and guarded against drift. We make no wall-clock
 claim and assert no security property; the floors are a coverage guarantee, and HTTP / CTH wire
 conformance is deferred.
 
