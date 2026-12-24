@@ -5204,6 +5204,22 @@ pub fn harden(routes: Router, config: &ServerConfig) -> Router {
 // (slow-loris HEADER guard + slow-BODY guard)
 // ---------------------------------------------------------------------------
 
+/// Accepts a connection with Nagle's algorithm turned off.
+///
+/// With it on, the kernel can hold back the last partial segment of a response until the client
+/// acknowledges the earlier ones, and a client may delay that acknowledgement by about 40 ms.
+/// The connection still works if the option cannot be set.
+#[cfg(feature = "server")]
+async fn accept_without_delay(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    let (stream, remote) = listener.accept().await?;
+    if let Err(_error) = stream.set_nodelay(true) {
+        tracing::trace!(target: "sparq_server", error = %_error, "TCP_NODELAY was not set");
+    }
+    Ok((stream, remote))
+}
+
 /// Serves `app` on `listener` until `shutdown` resolves, with two complementary slow-client
 /// deadlines: a hyper HTTP/1 **header-read deadline** ([`ServerConfig::header_read_timeout`],
 /// sq-2gqr) that closes the slow-loris HEADER dribble, and a **request-body read/idle deadline**
@@ -5285,7 +5301,7 @@ where
 
     loop {
         let (stream, remote) = tokio::select! {
-            conn = listener.accept() => match conn {
+            conn = accept_without_delay(&listener) => match conn {
                 Ok(c) => c,
                 // A transient accept error (e.g. EMFILE / a peer that vanished mid-handshake)
                 // must not kill the server — yield and keep accepting, exactly as axum does.
@@ -5452,7 +5468,7 @@ where
 
     loop {
         let (stream, remote) = tokio::select! {
-            conn = listener.accept() => match conn {
+            conn = accept_without_delay(&listener) => match conn {
                 Ok(connection) => connection,
                 Err(error) => {
                     tracing::trace!(target: "sparq_server", %error, "accept error (continuing)");
@@ -12507,6 +12523,17 @@ mod inline_probe_tests {
         graph.remove_triple(s, p, o).unwrap();
         assert!(!can_inline_ask(&graph, &query));
         assert!(!sparq_engine::ask_prepared(&graph, &query).unwrap());
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_send_without_delay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), accept_without_delay(&listener));
+        let (stream, remote) = accepted.unwrap();
+        assert!(stream.nodelay().unwrap());
+        assert_eq!(remote, client.unwrap().local_addr().unwrap());
     }
 
     #[tokio::test]

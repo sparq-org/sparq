@@ -188,13 +188,7 @@ sparq-core = { path = "../sparq-core", version = "0.1.9", features = ["mmap"] }
 # witnesses run in the `sparq-engine (algebra-rewrite)` feature-matrix leg, and
 # `tests/cli_contract.rs::algebra_rewrite_*` is the compile-time + behavioral tripwire
 # that this dep line keeps the pass lit.
-# sq-7d3dj.30.20: also enable the opt-in `antijoin-static-decline` — a purely
-# static, bag-result-equivalent evaluation-ordering fix that stops the correlated-anti-join
-# recogniser re-evaluating a bare-`!bound` OPTIONAL's (SP2Bench q07's) dominant left side.
-# Same rationale as `algebra-rewrite`: the shipped CLI and canonical bench measure the fixed
-# plan, the LIBRARY default stays OFF, zero new deps / no `unsafe`. Its equivalence witnesses
-# run in the `sparq-engine (antijoin-static-decline)` feature-matrix leg.
-sparq-engine = { path = "../sparq-engine", version = "0.1.9", features = ["dp-planner", "algebra-rewrite", "antijoin-static-decline"] }
+sparq-engine = { path = "../sparq-engine", version = "0.1.9", features = ["dp-planner", "algebra-rewrite"] }
 # `remote-contexts` only. The ureq settings mirror sparq-engine-service's own.
 sparq-engine-service = { path = "../sparq-engine-service", version = "0.1.9", features = ["service"], optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
