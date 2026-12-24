@@ -49,6 +49,7 @@
 
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
+use sparq_jsonld::json::push_string;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -1823,35 +1824,6 @@ pub enum JsonLdForm {
     Compacted,
 }
 
-/// Escapes a string as a JSON string body (without the surrounding quotes) per RFC 8259:
-/// the two mandatory escapes (`"`, `\`), the short escapes for the common control chars,
-/// and `\u00XX` for the remaining C0 controls. Everything else (including non-ASCII, which
-/// JSON permits raw in UTF-8) passes through verbatim.
-fn json_escape(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-}
-
-/// Writes a JSON string literal (quoted, escaped).
-fn json_str(s: &str, out: &mut String) {
-    out.push('"');
-    json_escape(s, out);
-    out.push('"');
-}
-
 /// If a literal can be represented as a *canonical, lossless* native JSON scalar, returns
 /// that scalar's JSON text (e.g. `true`, `42`). Otherwise `None` — the caller then keeps
 /// the value as a string `@value` carrying its `@type`, so the datatype survives.
@@ -1902,10 +1874,10 @@ fn write_jsonld_literal(lit: &oxrdf::Literal, prefixes: Option<&Prefixes>, out: 
         }
     }
     out.push_str("{\"@value\":");
-    json_str(lit.value(), out);
+    push_string(out, lit.value());
     if let Some(lang) = lit.language() {
         out.push_str(",\"@language\":");
-        json_str(lang, out);
+        push_string(out, lang);
     } else if dt != format!("{XSD}string") && dt != RDF_LANG_STRING {
         out.push_str(",\"@type\":");
         write_jsonld_iri_value(dt, prefixes, out);
@@ -1919,11 +1891,11 @@ fn write_jsonld_literal(lit: &oxrdf::Literal, prefixes: Option<&Prefixes>, out: 
 fn write_jsonld_iri_value(iri: &str, prefixes: Option<&Prefixes>, out: &mut String) {
     if let Some(pfx) = prefixes {
         if let Some(curie) = compact_iri(iri, pfx) {
-            json_str(&curie, out);
+            push_string(out, &curie);
             return;
         }
     }
-    json_str(iri, out);
+    push_string(out, iri);
 }
 
 /// Best-effort `prefix:local` compaction sharing the Turtle writer's correctness rule
@@ -2007,7 +1979,7 @@ fn write_node_id(subj: &NamedOrBlankNode, prefixes: Option<&Prefixes>, out: &mut
         NamedOrBlankNode::BlankNode(b) => {
             let mut s = String::from("_:");
             s.push_str(b.as_str());
-            json_str(&s, out);
+            push_string(out, &s);
         }
     }
 }
@@ -2046,7 +2018,7 @@ fn write_jsonld_object(
             let mut s = String::from("_:");
             s.push_str(b.as_str());
             out.push_str("{\"@id\":");
-            json_str(&s, out);
+            push_string(out, &s);
             out.push('}');
         }
         Term::Literal(l) => write_jsonld_literal(l, prefixes, out),
@@ -2060,7 +2032,7 @@ fn write_jsonld_object(
             out.push_str("{\"@id\":");
             let mut nt = String::new();
             let _ = write!(nt, "{}", Term::Triple(t.clone()));
-            json_str(&nt, out);
+            push_string(out, &nt);
             out.push('}');
         }
     }
@@ -2096,12 +2068,12 @@ fn write_node_members(
         // Predicate key: full IRI (expanded/flattened) or compacted CURIE (compacted form).
         if let Some(pfx) = prefixes {
             if let Some(curie) = compact_iri(p, pfx) {
-                json_str(&curie, out);
+                push_string(out, &curie);
             } else {
-                json_str(p, out);
+                push_string(out, p);
             }
         } else {
-            json_str(p, out);
+            push_string(out, p);
         }
         out.push(':');
         out.push('[');
@@ -2162,9 +2134,9 @@ fn write_context(graphs: &[NamedGraph<'_>], prefixes: &Prefixes, out: &mut Strin
         if i > 0 {
             out.push(',');
         }
-        json_str(pfx, out);
+        push_string(out, pfx);
         out.push(':');
-        json_str(&prefixes[*pfx], out);
+        push_string(out, &prefixes[*pfx]);
     }
     out.push('}');
 }
@@ -2235,12 +2207,12 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
             Term::BlankNode(b) => {
                 let mut s = String::from("_:");
                 s.push_str(b.as_str());
-                json_str(&s, &mut out);
+                push_string(&mut out, &s);
             }
             other => {
                 let mut s = String::new();
                 let _ = write!(s, "{other}");
-                json_str(&s, &mut out);
+                push_string(&mut out, &s);
             }
         }
         out.push_str(",\"@graph\":");
@@ -3434,6 +3406,27 @@ ex:bob
                 "{form:?} not a fixed point (list structure not reproduced)\n--- doc0 ---\n{doc0}\n--- doc1 ---\n{doc1}"
             );
         }
+    }
+
+    /// Pins the escapes of a JSON-LD string byte for byte. Backspace and form feed keep their
+    /// short forms, which `sparq_core::json` does not write.
+    #[test]
+    fn jsonld_string_escapes_are_byte_exact() {
+        let value = "a\u{8}\u{c}\n\r\t\"\\\u{0}\u{1f}\u{7f}é😀";
+        let t = Triple::new(
+            NamedNode::new_unchecked("http://ex/s"),
+            NamedNode::new_unchecked("http://ex/p"),
+            Literal::new_simple_literal(value),
+        );
+        let graphs: Vec<NamedGraph<'_>> = vec![(None, std::slice::from_ref(&t))];
+        let doc = write_jsonld(&graphs, JsonLdForm::Expanded, &Prefixes::new());
+        assert_eq!(
+            doc,
+            concat!(
+                r#"[{"@id":"http://ex/s","http://ex/p":[{"@value":"a\b\f\n\r\t\"\\\u0000\u001f"#,
+                "\u{7f}é😀\"}]}]"
+            )
+        );
     }
 
     #[test]
@@ -5886,7 +5879,7 @@ ex:bob
             parse_context_json(r#"{"q":"say \"hi\""}"#).expect("escaped-quote parse");
         let mut out = String::new();
         Jv::write(&ctx_q, &mut out);
-        // json_escape re-encodes the embedded quote as \".
+        // push_string re-encodes the embedded quote as \".
         assert!(
             out.contains(r#"say \"hi\""#),
             "quote escape round-trip: {}",
@@ -5917,7 +5910,7 @@ ex:bob
                 .expect("whitespace-escape parse");
         let mut out_ws = String::new();
         Jv::write(&ctx_ws, &mut out_ws);
-        // json_escape re-encodes them; just confirm the object serialises without panic.
+        // push_string re-encodes them; just confirm the object serialises without panic.
         assert!(out_ws.contains("\"t\":"), "tab-escape key present: {}", out_ws);
 
         // Multi-byte UTF-8 (é = U+00E9, 2 bytes) travels through the `_` arm that
@@ -5926,7 +5919,7 @@ ex:bob
             parse_context_json(r#"{"k":"café"}"#).expect("multi-byte via \\uXXXX");
         let mut out_mb = String::new();
         Jv::write(&ctx_mb, &mut out_mb);
-        // U+00E9 = 'é'; json_escape keeps it verbatim (> 0x1F, non-special).
+        // U+00E9 = 'é'; push_string keeps it verbatim (> 0x1F, non-special).
         assert!(
             out_mb.contains('\u{00E9}'),
             "multi-byte code-point preserved: {}",

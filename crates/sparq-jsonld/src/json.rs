@@ -125,11 +125,7 @@ impl Json {
     /// Serialises this value as canonical minified JSON into `out`.
     pub fn write(&self, out: &mut String) {
         match self {
-            Json::Str(s) => {
-                out.push('"');
-                json_escape(s, out);
-                out.push('"');
-            }
+            Json::Str(s) => push_string(out, s),
             Json::Raw(r) => out.push_str(r),
             Json::Arr(items) => {
                 out.push('[');
@@ -147,9 +143,8 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push('"');
-                    json_escape(k, out);
-                    out.push_str("\":");
+                    push_string(out, k);
+                    out.push(':');
                     v.write(out);
                 }
                 out.push('}');
@@ -483,11 +478,15 @@ impl Parser<'_> {
     }
 }
 
-/// Escapes a string as a JSON string body (without the surrounding quotes) per RFC 8259:
-/// the two mandatory escapes (`"`, `\`), the short escapes for the common control chars,
-/// and `\u00XX` for the remaining C0 controls. Everything else (including non-ASCII, which
-/// JSON permits raw in UTF-8) passes through verbatim.
-fn json_escape(s: &str, out: &mut String) {
+/// Appends `s` to `out` as a quoted JSON string literal, escaped per RFC 8259: `"` and `\`,
+/// the short escapes `\b` `\f` `\n` `\r` `\t`, and `\u00XX` (lowercase hex) for the other C0
+/// controls. Everything else, including non-ASCII, passes through verbatim.
+///
+/// Shared by every JSON-LD writer in the workspace. `sparq_core::json` is the escaper of the
+/// other JSON formats: this crate has no dependencies, and that one writes backspace and form
+/// feed as `\u0008` and `\u000c`, so the two are not interchangeable.
+pub fn push_string(out: &mut String, s: &str) {
+    out.push('"');
     // Copy runs of bytes that need no escaping in one go; only `"`, `\\` and control
     // characters (all ASCII, so never inside a multi-byte sequence) are rewritten.
     let bytes = s.as_bytes();
@@ -513,11 +512,42 @@ fn json_escape(s: &str, out: &mut String) {
         start = i + 1;
     }
     out.push_str(&s[start..]);
+    out.push('"');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every Unicode scalar value, alone and between other text, escapes as RFC 8259 asks.
+    #[test]
+    fn push_string_escapes_every_scalar_value() {
+        let mut got = String::new();
+        for c in '\0'..=char::MAX {
+            let escaped = match c {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                '\u{08}' => "\\b".to_string(),
+                '\u{0C}' => "\\f".to_string(),
+                '\n' => "\\n".to_string(),
+                '\r' => "\\r".to_string(),
+                '\t' => "\\t".to_string(),
+                '\0'..='\u{1F}' => format!("\\u{:04x}", c as u32),
+                c => c.to_string(),
+            };
+            for (input, want) in [
+                (c.to_string(), format!("\"{escaped}\"")),
+                (
+                    format!("é{c}{c}\n名{c}"),
+                    format!("\"é{escaped}{escaped}\\n名{escaped}\""),
+                ),
+            ] {
+                got.clear();
+                push_string(&mut got, &input);
+                assert_eq!(got, want, "U+{:04X}", c as u32);
+            }
+        }
+    }
 
     #[test]
     fn null_and_object_predicates() {
