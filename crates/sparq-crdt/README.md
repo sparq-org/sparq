@@ -14,6 +14,10 @@ compiler is not here yet, so the crate stays `publish = false` and claims
 **no** conformance class. Nothing in the workspace depends on it: core builds
 and bundles carry zero CRDT code.
 
+Convergence evidence is in `tests/convergence`: an executable model written
+from the proposal, a bounded exhaustive check of it, and generated schedules
+that compare it with the real `Replica` at every step. It is not a proof.
+
 API detail lives in rustdoc: `cargo doc -p sparq-crdt --open`.
 
 License: MIT — see the workspace [LICENSE](../../LICENSE).

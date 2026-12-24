@@ -40,3 +40,5 @@ fs4.workspace = true
 [dev-dependencies]
 # Crash-recovery / atomic-rename journal tests need real files; already in-tree.
 tempfile = "3"
+# Generated schedules for the model/production differential test.
+proptest = "1"

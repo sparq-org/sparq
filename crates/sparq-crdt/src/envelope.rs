@@ -513,6 +513,16 @@ mod tests {
     }
 
     #[test]
+    fn check_recorded_admits_earlier_epochs_of_the_same_dataset_only() {
+        let here = admission();
+        for (epoch, admitted) in [(0, true), (3, true), (4, false), (u64::MAX, false)] {
+            assert_eq!(here.check_recorded(&here.dataset, epoch).is_ok(), admitted);
+        }
+        let other = DatasetId::new("https://example.test/datasets/other").unwrap();
+        assert!(here.check_recorded(&other, 0).is_err());
+    }
+
+    #[test]
     fn new_sorts_into_canonical_order() {
         let q1 = quad("<https://ex/a> <https://ex/p> \"1\" .");
         let q2 = quad("<https://ex/b> <https://ex/p> \"2\" .");
