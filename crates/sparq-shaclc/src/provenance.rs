@@ -2,16 +2,16 @@
 //! DO NOT EDIT by hand: regenerate alongside the artifacts in `src/raw/`.
 
 /// The `jeswr/rdf-shuttle` commit whose `gen-rs` backend generated the
-/// artifacts in `src/raw/` (and whose grammar is vendored in `grammar/`).
-pub const RDF_SHUTTLE_COMMIT: &str = "b7801c577f6087bc7d5065b89052e71e909662ab";
+/// artifacts in `src/raw/` from the grammar in `grammar/`.
+pub const RDF_SHUTTLE_COMMIT: &str = "89bbe6d2ee38b4ec3379f39f0c8bd25894f8efac";
 
-/// SHA-256 of the vendored `grammar/shaclc12ext.shuttle` at generation time.
-/// `tests/provenance_drift.rs` recomputes this from the vendored file, so a
+/// SHA-256 of `grammar/shaclc12ext.shuttle` at generation time.
+/// `tests/provenance_drift.rs` recomputes this from the file, so a
 /// grammar edit without regeneration turns the suite red.
-pub const GRAMMAR_SHA256: &str = "3e6bceb2210fd3d98a03e240a37b84740bc66a1b264660dc1840b9f7d15afff0";
+pub const GRAMMAR_SHA256: &str = "ebac70bd67f3ac1fd706f2991c9e061b0d05d003345b3319d2ee4540a9af4397";
 
 /// The gen-rs CLI invocations that produced the two artifacts.
 pub const REGEN_COMMANDS: &[&str] = &[
-    "shuttle-gen-rs grammars/shaclc12ext.shuttle -o shaclc12.rs --profile rdf12",
-    "shuttle-gen-rs grammars/shaclc12ext.shuttle -o shaclc12ext.rs --profile rdf12,ext",
+    "shuttle-gen-rs grammar/shaclc12ext.shuttle -o shaclc12.rs --profile rdf12",
+    "shuttle-gen-rs grammar/shaclc12ext.shuttle -o shaclc12ext.rs --profile rdf12,ext",
 ];

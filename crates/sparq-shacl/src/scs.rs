@@ -363,6 +363,9 @@ fn lex_string(chars: &[char], start: usize, line: usize) -> Result<(String, usiz
             }
             return Ok((s, i + delim_len));
         }
+        if !long && matches!(c, '\n' | '\r') {
+            return Err(err(line, "line break in a short string literal"));
+        }
         s.push(c);
         i += 1;
     }
@@ -652,7 +655,7 @@ impl Parser {
         self.next(); // IMPORTS
         let iri = self.iriref_only("IMPORTS IRI")?;
         let target = self.resolve(&iri);
-        let subj = Term::NamedNode(NamedNode::new_unchecked(&self.base));
+        let subj = Term::NamedNode(NamedNode::new_unchecked(self.resolve("")));
         self.add(
             iri_subject(&subj)?,
             &format!("{}{}", OWL, "imports"),
@@ -1377,16 +1380,18 @@ fn is_node_kind(w: &str) -> bool {
     NODE_KINDS.contains(&w)
 }
 
-/// The RDF datatypes "supported by SPARQL 1.1" — the set the W3C SCS rule uses
-/// to decide a bare-IRI `propertyType` between `sh:datatype` and `sh:class`. It
-/// is the XSD datatype space SPARQL operates over plus the RDF datatypes
-/// (`rdf:langString`, `rdf:HTML`, `rdf:XMLLiteral`). Anything else is a class.
+/// The set that decides a bare-IRI `propertyType` between `sh:datatype` and
+/// `sh:class`: the datatypes in the table of RDF 1.2 Concepts, section 5.1, and
+/// those in the `rdf:` namespace. Anything else is a class. `sparq-shaclc` uses the same set.
 fn is_sparql_datatype(iri: &str) -> bool {
     if let Some(local) = iri.strip_prefix(XSD) {
         return XSD_DATATYPES.contains(&local);
     }
     if let Some(local) = iri.strip_prefix(RDF) {
-        return matches!(local, "langString" | "HTML" | "XMLLiteral" | "PlainLiteral");
+        return matches!(
+            local,
+            "langString" | "dirLangString" | "HTML" | "XMLLiteral" | "JSON"
+        );
     }
     false
 }
