@@ -11,9 +11,9 @@ without re-deriving it. All paths are repo-relative; all CI job names match
 
 | Artifact | Path | What it is |
 |---|---|---|
-| VEX (source of truth) | `supply-chain/vex.cdx.json` | CycloneDX 1.5 VEX; 4 vulnerabilities — `RUSTSEC-2024-0436` (paste) / `RUSTSEC-2025-0141` (bincode) `not_affected`, `RUSTSEC-2026-0194` + `RUSTSEC-2026-0195` (quick-xml) honestly `exploitable`. ([OPUS-5] sq-5ah3p dropped `RUSTSEC-2025-0134` `rustls-pemfile` from both sides: the mTLS PEM parse moved to `rustls-pki-types`' `PemObject`, so the archived crate left the tree.) |
+| VEX (source of truth) | `supply-chain/vex.cdx.json` | CycloneDX 1.5 VEX; `RUSTSEC-2024-0436` (paste) / `RUSTSEC-2025-0141` (bincode) / `RUSTSEC-2021-0127` (serde_cbor) / `RUSTSEC-2026-0543` (chrono) maintenance-only with no exploitability verdict, `RUSTSEC-2026-0194` + `RUSTSEC-2026-0195` (quick-xml) honestly `exploitable`. ([OPUS-5] sq-5ah3p dropped `RUSTSEC-2025-0134` `rustls-pemfile` from both sides: the mTLS PEM parse moved to `rustls-pki-types`' `PemObject`, so the archived crate left the tree.) |
 | SBOM+VEX generator | `scripts/gen-sbom-vex.sh` | Produces per-binary SBOM + version-stamped VEX into `./sbom/` for the release. |
-| Dependency policy | `deny.toml` | cargo-deny advisories/bans/sources/licenses; `[advisories].ignore` = the 4 RUSTSEC IDs the VEX mirrors 1:1. |
+| Dependency policy | `deny.toml` | cargo-deny advisories/bans/sources/licenses; `[advisories].ignore` = the RUSTSEC IDs the VEX mirrors 1:1. |
 | cargo-vet config | `supply-chain/config.toml`, `supply-chain/audits.toml`, `supply-chain/imports.lock` | Trusted import sets + exemptions; gates new unaudited deps. |
 
 ## 2. The CI / release wiring (cite these job + step names)
