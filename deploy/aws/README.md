@@ -134,6 +134,10 @@ aws cloudformation create-stack \
 > The `ghcr.io/sparq-org/sparq-lws-core` image is not yet published. The template is
 > structurally complete and cfn-lint valid; deploy once the image is available.
 
+Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
+listener, storage reachable only by the server's identity, and audit logging on.
+For an S3 blob store, start from [`lws-blob-bucket-policy.json`](lws-blob-bucket-policy.json).
+
 The LWS server requires an external OIDC issuer (`SOLID_SERVER_TRUSTED_ISSUER`) — it cannot
 self-issue. This is a required parameter. Store the issuer URL in Secrets Manager:
 
