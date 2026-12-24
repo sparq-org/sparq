@@ -222,26 +222,6 @@ mod emit {
         })
     }
 
-    /// `s / 86400` days since the epoch → UTC calendar date (Howard Hinnant's `civil_from_days`),
-    /// plus the wall-clock h:m:s from the day remainder — a dependency-free ISO-8601 UTC stamp for
-    /// the local fall-back (CI/release pass an exact `SPARQ_CONFORMANCE_DATE` instead).
-    fn iso_utc(secs: i64) -> String {
-        let days = secs.div_euclid(86_400);
-        let rem = secs.rem_euclid(86_400);
-        let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097; // [0, 146096]
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-        let mp = (5 * doy + 2) / 153; // [0, 11]
-        let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-        let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-        let y = y + i64::from(m <= 2);
-        format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-    }
-
     /// Env value or a fall-back, trimming to None on empty (so a set-but-empty CI var falls back).
     fn env_or(key: &str, fallback: &str) -> String {
         match std::env::var(key) {
@@ -266,7 +246,10 @@ mod emit {
             "SPARQ_CONFORMANCE_RUN_URL",
             "local build (no CI run source)",
         );
-        let generated_at = env_or("SPARQ_CONFORMANCE_DATE", &iso_utc(now_unix));
+        let generated_at = env_or(
+            "SPARQ_CONFORMANCE_DATE",
+            &sparq_core::civil::format_utc(now_unix),
+        );
 
         // Re-run the two served-surface lanes in-process (hermetic; each stands up its own
         // sparq-server loopback endpoint on an ephemeral 127.0.0.1:0 port).
