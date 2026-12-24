@@ -9768,7 +9768,10 @@ mod tests {
     /// request timed out its slot was free again while the write still waited on the store, so
     /// stalled writes could pile up past the concurrency ceiling. The write now holds the slot
     /// until it ends.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// The clock is paused, so the request timeout fires only once every task waits: the PUT has
+    /// reached its held write, however slow the machine is.
+    #[tokio::test(start_paused = true)]
     async fn detached_writes_keep_their_admission_slot() {
         use super::super::test_store::FlakyStore;
         use crate::app::{with_overload_layers, OverloadConfig};
@@ -9811,7 +9814,7 @@ mod tests {
         // Notification selection can still hold the setup POST's only slot after its 201.
         tokio::time::timeout(Duration::from_secs(2), async {
             while admission.try_admit_for_test().is_none() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
