@@ -330,6 +330,8 @@ semantics. Keep **one replica**; this is a single-instance index and blob store.
 
 ### Backup and restore
 
+With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without spaces) to enable `POST /admin/snapshot` at the native origin in both protocols. Other methods at that URL still reach the resource router. Send `Authorization: Bearer <token>` and save the `timestamp` string from the `201` JSON response. Stop the server before running `sparq-lws-core restore-snapshot <timestamp>` with the same storage settings. The snapshot keeps a compacted index and pins its immutable blobs on the existing backend. For encrypted restores, `EmbeddedSparqClient::into_restore_image` keeps the saved keys for reads and the next write gets a new key. See [online snapshots](references/native-storage.md#online-snapshots) for the Rust methods, retention, bucket lifecycle and recovery checks.
+
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
 and wait for exit status zero: shutdown has drained requests and completed
@@ -338,9 +340,8 @@ compaction. Then archive the **whole** data directory, including `format.json`,
 
 Restore by unpacking into an **empty** directory and starting the server with
 `SOLID_SERVER_DATA_DIR` pointing at it. Retain the public base URL and external
-configuration/signing keys. Online or hot backup is unsupported; copying a
-running data directory is unsafe. A backup is only as consistent as the stop
-that preceded it.
+configuration/signing keys. Only copy a whole data directory after a clean stop.
+Use the snapshot endpoint while the server is running.
 
 With encryption enabled, the same offline procedure preserves `e1-` blobs,
 wrapped keys in the index, and the major-2 `format.json` marker. Back up the local
@@ -427,6 +428,8 @@ bytes to a fresh key and resets its sequence.
 Reclamation removes a retired key's directory, records and blobs; interrupted reclaim
 work is retried at startup. Orphan reconciliation also claims and removes the insert
 records when it discovers document bytes left after a stop before reclaim began.
+Bytes pinned by a retained snapshot stay, while the insert records and any later
+inserts are still removed.
 Its report counts base-blob candidates; linked insert cleanup is part of that candidate.
 `SparqClient::begin_reclaim_with_appends` returns `(claimed, has_append_directory)`
 in the existing reclaim step. The native clients and HTTP confirmation include that
@@ -473,6 +476,7 @@ rewritten or reused, even after deletion; composite writes mint opaque keys with
 no resource IRI embedded. Existing keys fail. The filesystem must support hard
 links and directory sync. Fan-out initialization is synced on first use per open
 store and shared across clones; reopening clears that record. The standalone
+`exists` checks for a readable regular file and errors on a non-file.
 `list()` returns `Listing { blobs, foreign }`, excluding `tmp/`. Invalid names,
 misplaced keys and non-files are reported as foreign entries. The async adapter
 warns once per listing and returns the valid blobs, so foreign entries do not

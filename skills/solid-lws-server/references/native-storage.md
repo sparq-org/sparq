@@ -96,6 +96,93 @@ actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
 
+## Online snapshots
+
+Use this procedure to roll back a native `SOLID_SERVER_DATA_DIR` on its existing
+volume and blob backend. It works in Solid and LWS mode. A snapshot shares
+immutable bytes with the live store, so keep an independent backup for loss
+of the volume, bucket or external key material.
+
+1. Configure a dedicated random `SOLID_SERVER_SNAPSHOT_TOKEN` through your secret
+   manager at startup. The default is unset, which leaves the route unregistered.
+   A configured token must be nonempty visible ASCII without spaces and requires
+   a data directory. Restrict the route to operators and use HTTPS.
+2. At the native origin, send an empty POST with one bearer credential. This
+   route is outside the storage mount. Only POST to that exact path is
+   intercepted. Other methods still reach the storage router unchanged, so a
+   resource allocated there stays readable and writable. Save the returned decimal timestamp
+   string exactly, without converting it to a floating point number.
+
+   ```sh
+   curl --fail --request POST \
+     --header "Authorization: Bearer $SOLID_SERVER_SNAPSHOT_TOKEN" \
+     https://solid.example/admin/snapshot
+   ```
+
+   A successful request returns `201 Created` and `{"timestamp":"<timestamp>"}`.
+   A missing or incorrect credential returns `401`, and a failed snapshot
+   returns `500`. Wait for completion. The actor finishes earlier writes, compacts,
+   copies the index and publishes the manifest before processing later index
+   jobs. Requests can queue during this work. Reserve space for compaction and
+   an independent index copy. A disconnected request may still complete.
+3. The server publishes `snapshots/<timestamp>/` by rename after syncing the
+   copied `index/`, `format.json`, sorted `blob-keys.txt` and its
+   `blob-keys.sha256` checksum. Each line is one logical key, including any
+   pool prefix. Leave all four together. The checksum detects a truncated
+   manifest at boot. Directories named `.pending-*` are unpublished.
+   The next start removes one left by a stop during the copy.
+4. To roll back, stop the server. Retain the same base URL, protocol, blob
+   configuration and any encryption keys. With the original storage settings
+   in the environment and `timestamp` set to the saved string, run
+
+   ```sh
+   sparq-lws-core restore-snapshot "$timestamp"
+   ```
+
+   The command exits without serving. It immediately refuses a busy writer
+   lock. It checks the data format, exact marker match, manifest checksum,
+   agreement with the snapshot index and existence of each key before using
+   the core's recoverable index swap. Each filesystem key must open as a
+   readable regular file. Restart after success. Later resources
+   disappear from the live index. A reconciler pass after the usual grace
+   period removes later blobs unless another retained snapshot needs them.
+   Set `SOLID_SERVER_RECONCILE_INTERVAL_SECS` to a positive integer to enable
+   periodic sweeps.
+
+Every retained manifest contributes pins on startup, even with the route
+disabled. Inline reclaims, interrupted cleanup and orphan sweeps respect the
+pins. The composite store reserves each new key on the shared index lifecycle
+before publishing its bytes. A sweep skips reserved keys and holds its own
+reservations through the final check of live references and pins and the
+delete. These reservations apply within the single writer process.
+Retaining a base does not retain later inserts outside the saved manifest.
+To expire a snapshot, stop the server, move its complete timestamp
+directory out of `snapshots/` and restart. Keys still used by the live index
+or another snapshot stay pinned. A moved snapshot loses retention protection.
+Use a snapshot-aware binary while retaining snapshots.
+
+For object storage, enable bucket versioning and configure lifecycle rules to
+retain the required versions through the recovery period. Keep current objects
+in the dedicated prefix available for the lifetime of their references.
+Restore externally removed objects to their original keys before running the
+command. The server uses the current objects and never selects older versions.
+For encrypted storage, retain the matching KEK separately along with the
+protocol and pod scope. Restore applies the startup key checks to wrapped
+key records in the snapshot index before replacing the live index.
+
+Rust integrations validate the marker and open the data root with
+`EmbeddedSparqClient::open_data_dir(data)` to load pins under lock. Use
+`client.snapshot().await?` to create a snapshot. `EmbeddedSparqClient::open_snapshot(data, id)`
+returns a read-only graph and its checked key set for offline use under the
+live index lock. Use `EmbeddedSparqClient::over(image.fork())` for an isolated
+actor over a fork of that graph. For encrypted restores, validate the keys
+on one such actor. Then call `into_restore_image().await?` on another, while
+it has no other handle, and pass the returned graph to `live.restore_in_place`.
+The saved wrapped keys remain available for reads. The next write in each pod
+generates a fresh key, also after restoring the same snapshot again.
+Bare `open`, `open_or_create` and `save` operate only on graph
+directories and do not manage retained blob references.
+
 ## Backup and restore
 
 This procedure uses the durable `SOLID_SERVER_DATA_DIR` contract with the default
@@ -194,9 +281,9 @@ the public origin when checking it through that listener.
 
 ### Consistency limits and volume snapshots
 
-Online or hot backup is unsupported. Copying or snapshotting a running data
-directory is unsafe: the index and blob planes can come from different writes.
-A backup is only as consistent as the stop that preceded it. A SIGKILL, forced
+Use the snapshot endpoint for an online recovery point. Copying a running
+data directory directly can mix the index and bytes from different writes.
+A whole-volume backup is only as consistent as the stop that preceded it. A SIGKILL, forced
 container termination, failed compaction or non-zero exit is not a clean stop;
 retain the original files for recovery rather than labelling their copy clean.
 
