@@ -1295,6 +1295,11 @@ criteria = "safe-to-deploy"
 version = "1.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.include_bytes_aligned]]
+version = "0.1.4"
+criteria = "safe-to-deploy"
+notes = "Alignment helper that embeds the verifier programs of risc0-bigint2 in the zkVM guest of opt-in, unpublished sparq-zkrdf; resolved only for the zkVM target. Registry archive SHA256 4ee796ad498c8d9a1d68e477df8f754ed784ef875de1414ebdaf169f70a6a784. Exact-version exemption pending source review; not a source audit. No matching imported audit."
+
 [[exemptions.indexmap]]
 version = "1.9.3"
 criteria = "safe-to-deploy"
@@ -2160,6 +2165,11 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
+
+[[exemptions.risc0-bigint2]]
+version = "1.4.14"
+criteria = "safe-to-deploy"
+notes = "Field and curve operations of the zkVM guest backend of opt-in, unpublished sparq-zkrdf, used without default features and resolved only for the zkVM target. The RISC Zero fork of bls12_381 already used it in the guest. Its embedded verifier programs set the constraints on prover-supplied results and sit in the soundness boundary. Registry archive SHA256 43d497a20f29fafe5c188025761a05a62b3903a6b62e2f3fa20d77d0ab387ad0. Exact-version exemption pending source review; not a source audit. No matching imported audit."
 
 [[exemptions.risc0-binfmt]]
 version = "3.0.5"
