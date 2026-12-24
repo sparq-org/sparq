@@ -1433,6 +1433,11 @@ mod tests {
                 Err(MpcError::Protocol(m)) => assert!(m.contains(SHAPE_REFUSAL), "{how:?}: {m}"),
                 other => panic!("{how:?}: shared_nonzero_mask must be refused, got {other:?}"),
             }
+            let mut src = MalformedSource::new(seeded_dealer(), SeamMethod::SharedZero2t, 0, how);
+            match checked_shared_zero_2t(&mut src, 5) {
+                Err(MpcError::Protocol(m)) => assert!(m.contains(SHAPE_REFUSAL), "{how:?}: {m}"),
+                other => panic!("{how:?}: shared_zero_2t must be refused, got {other:?}"),
+            }
         }
         // The checked draws are otherwise transparent: same sharing as the raw draw.
         let mut a = seeded_dealer();
@@ -1444,6 +1449,10 @@ mod tests {
         assert_eq!(
             checked_shared_nonzero_mask(&mut a, 5).unwrap(),
             b.shared_nonzero_mask().unwrap()
+        );
+        assert_eq!(
+            checked_shared_zero_2t(&mut a, 5).unwrap(),
+            b.shared_zero_2t().unwrap()
         );
         // A canonical sharing for the wrong party count is refused too.
         assert!(checked_vss_own_input(&mut a, 4, Fp::new(3)).is_err());
