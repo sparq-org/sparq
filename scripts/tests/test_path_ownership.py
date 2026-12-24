@@ -422,9 +422,25 @@ class ScanRefsTests(unittest.TestCase):
             (root / "crates" / "crate-a" / "tests" / "t.rs").write_text(
                 'let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/data");\n'
             )
+            # Source shared with `#[path]`: at the top level, inside an inline module (one
+            # directory deeper) and in an example, whose runtime reads do not count.
+            for name in ("top", "nested", "example"):
+                (root / "crates" / "crate-b" / f"{name}.rs").write_text("")
+            (root / "crates" / "crate-a" / "src" / "shared.rs").write_text(
+                '#[path = "../../crate-b/top.rs"]\nmod top;\n'
+                'mod inline {\n    #[path = "../../../crate-b/nested.rs"]\n    mod nested;\n}\n'
+            )
+            (root / "crates" / "crate-a" / "examples").mkdir()
+            (root / "crates" / "crate-a" / "examples" / "e.rs").write_text(
+                '#[path = "../../crate-b/example.rs"]\nmod example;\n'
+                'let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/only");\n'
+            )
             roots = audit.enumerate_crates(str(root))
             refs = audit.scan_refs(str(root), roots)
             resolved = {(r.crate, r.resolved) for r in refs}
+            for name in ("top", "nested", "example"):
+                self.assertIn(("crate-a", f"crates/crate-b/{name}.rs"), resolved)
+            self.assertNotIn(("crate-a", "runtime/only"), resolved)
             self.assertIn(("crate-a", "crates/crate-b/data.ttl"), resolved)
             self.assertIn(("crate-a", "corpus/data"), resolved)
             # The in-crate README include must NOT be reported.

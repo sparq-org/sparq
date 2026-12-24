@@ -59,15 +59,17 @@ def _load_ci_select():
 cs = _load_ci_select()
 
 # The crate sub-trees the audit greps (design §4.2: "src/tests/benches/build.rs").
-# `examples/` is deliberately EXCLUDED: `cargo test -p C` compiles examples but
-# never runs an example `main()`, so an example's runtime file read is not a
-# test input. (An example carrying its own `#[test]` would live under tests/ by
+# `examples/` is scanned only for COMPILE-time inputs: `cargo test -p C` compiles
+# examples but never runs an example `main()`, so an example's runtime file read is
+# not a test input. (An example carrying its own `#[test]` would live under tests/ by
 # convention.)
-_SCAN_SUBDIRS = ("src", "tests", "benches")
+_SCAN_SUBDIRS = ("src", "tests", "benches", "examples")
 _SCAN_FILES = ("build.rs",)
 
-# include_str!/include_bytes! — target is relative to the SOURCE FILE's dir.
-_INCLUDE_RE = re.compile(r"include_(?:str|bytes)!\(\s*\"([^\"]+)\"")
+# include!/include_str!/include_bytes! — target is relative to the SOURCE FILE's dir.
+_INCLUDE_RE = re.compile(r"include(?:_str|_bytes)?!\(\s*\"([^\"]+)\"")
+# #[path = "..."] mod x; — another crate's source compiled into this one.
+_PATH_ATTR_RE = re.compile(r"#\[path\s*=\s*\"([^\"]+)\"\s*\]")
 # env!("CARGO_MANIFEST_DIR") — target segments follow, relative to the CRATE dir.
 _MANIFEST_RE = re.compile(r"env!\(\s*\"CARGO_MANIFEST_DIR\"\s*\)")
 _STR_RE = re.compile(r"\"([^\"\n]+)\"")
@@ -83,7 +85,7 @@ class Ref:
     crate: str  # the reading crate (workspace-member name)
     src: str  # repo-relative source file the reference lives in
     resolved: str  # repo-relative POSIX target ('.' == the workspace root)
-    kind: str  # "include" | "manifest_join"
+    kind: str  # "include" | "path_attr" | "manifest_join"
     dynamic: bool  # True => `resolved` is a prefix (a non-literal join followed)
 
 
@@ -203,6 +205,18 @@ def _rel(repo_root: str, abspath: str) -> str:
     return PurePosixPath(os.path.relpath(abspath, repo_root)).as_posix()
 
 
+def _path_attr_target(src_dir: str, target: str) -> str:
+    """The file a `#[path]` attribute names.
+
+    Inside inline modules the path starts one directory deeper per module, so try those
+    depths too. The directory names do not matter: only a target that climbs back out of
+    them can leave the crate.
+    """
+    bases = [os.path.join(src_dir, *["_"] * depth) for depth in range(4)]
+    candidates = [os.path.normpath(os.path.join(base, target)) for base in bases]
+    return next((c for c in candidates if os.path.isfile(c)), candidates[0])
+
+
 def _pathlike(seg: str) -> bool:
     seg = seg.strip()
     if not seg or " " in seg:
@@ -248,6 +262,10 @@ def scan_refs(repo_root: str, crate_roots: dict[str, str]) -> list[Ref]:
             for m in _INCLUDE_RE.finditer(text):
                 resolved_abs = os.path.normpath(os.path.join(src_dir, m.group(1)))
                 add(crate_name, src_abs, resolved_abs, "include", dynamic=False)
+            for m in _PATH_ATTR_RE.finditer(text):
+                add(crate_name, src_abs, _path_attr_target(src_dir, m.group(1)), "path_attr", dynamic=False)
+            if _rel(crate_dir_abs, src_abs).startswith("examples/"):
+                continue
             for m in _MANIFEST_RE.finditer(text):
                 window = text[m.end():m.end() + 240]
                 window = window.split(";", 1)[0]
