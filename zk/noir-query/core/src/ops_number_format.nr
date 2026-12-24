@@ -87,31 +87,32 @@ pub(crate) fn render<let L: u32>(
 }
 
 pub(crate) global ARITHMETIC: u8 = 0;
-pub(crate) global EXPONENTIAL: u8 = 1;
-pub(crate) global PLAIN: u8 = 2;
-pub(crate) global PLAIN_MIN_ONE: u8 = 3;
-pub(crate) global CANONICAL: u8 = 4;
+pub(crate) global CANONICAL: u8 = 1;
 
-pub(crate) fn floating<let L: u32>(
-    bits: u64, single: bool, scales: Scales, style: u8,
-) -> BoundedVec<u8, L> {
+// Shortest round-trip digits of one IEEE value. Every spelling style of the
+// value reads this one conversion. Infinities and NaN have no digits.
+pub(crate) struct Shortest {
+    pub(crate) negative: bool,
+    pub(crate) special: bool,
+    pub(crate) nan: bool,
+    // Integral values below the engine's limit for a plain rendering.
+    pub(crate) integral: bool,
+    pub(crate) whole: u64,
+    pub(crate) mantissa: u128,
+    pub(crate) exponent: i32,
+}
+
+pub(crate) fn digits(bits: u64, single: bool, scales: Scales) -> Shortest {
     let negative = if single { bits >> 31 == 1 } else { bits >> 63 == 1 };
     let exp = if single { ((bits >> 23) & 255) as u32 } else { ((bits >> 52) & 2047) as u32 };
     let raw = bits & if single { 0x7fffff } else { 0xfffffffffffff };
     let special = exp == if single { 255 } else { 2047 };
     let zero = (exp == 0) & (raw == 0);
-    if special {
-        let mut bytes = [0; L];
-        let nan = raw != 0;
-        let offset = (negative & !nan) as u32;
-        if offset == 1 { bytes[0] = 45; }
-        for i in 0..3 {
-            bytes[i + offset] = if nan { "NaN".as_bytes()[i] }
-                else if style == PLAIN_MIN_ONE { "inf".as_bytes()[i] }
-                else { "INF".as_bytes()[i] };
-        }
-        BoundedVec::from_parts_unchecked(bytes, 3 + offset)
-    } else {
+    let mut out = Shortest {
+        negative, special, nan: special & (raw != 0),
+        integral: false, whole: 0, mantissa: 0, exponent: 0,
+    };
+    if !special {
         let step: u64 = if single { 0x20000000 } else { 1 };
         let m = raw * step + if exp != 0 { 0x10000000000000 } else { 0 };
         let biased = (if exp == 0 { 1 } else { exp }) + if single { 896 } else { 0 };
@@ -122,14 +123,38 @@ pub(crate) fn floating<let L: u32>(
         let whole = m / div;
         // Num::lexical compares against 1e15 in the operand's own format.
         let limit: u64 = if single { 999999986991104 } else { 1000000000000000 };
-        let integral = zero | ((biased >= 1023) & (biased < 1073) & (m % div == 0)
+        out.integral = zero | ((biased >= 1023) & (biased < 1073) & (m % div == 0)
             & (whole < limit));
-        if integral & ((style == ARITHMETIC) | (style == PLAIN_MIN_ONE)) {
-            render(negative, whole as u128, 0, style == PLAIN_MIN_ONE, false)
-        } else {
-            let canonical = style == CANONICAL;
-            render(negative, mantissa, power, (style == ARITHMETIC) | canonical, (style <= EXPONENTIAL) | canonical)
-        }
+        out.whole = whole;
+        out.mantissa = mantissa;
+        out.exponent = power;
+    }
+    out
+}
+
+// The spelling of an infinity or NaN. Numeric casts print a lowercase inf.
+pub(crate) fn special<let L: u32>(value: Shortest, lowercase: bool) -> BoundedVec<u8, L> {
+    let mut bytes = [0; L];
+    let offset = (value.negative & !value.nan) as u32;
+    if offset == 1 { bytes[0] = 45; }
+    for i in 0..3 {
+        bytes[i + offset] = if value.nan { "NaN".as_bytes()[i] }
+            else if lowercase { "inf".as_bytes()[i] }
+            else { "INF".as_bytes()[i] };
+    }
+    BoundedVec::from_parts_unchecked(bytes, 3 + offset)
+}
+
+pub(crate) fn floating<let L: u32>(
+    bits: u64, single: bool, scales: Scales, style: u8,
+) -> BoundedVec<u8, L> {
+    let value = digits(bits, single, scales);
+    if value.special {
+        special(value, false)
+    } else if value.integral & (style == ARITHMETIC) {
+        render(value.negative, value.whole as u128, 0, false, false)
+    } else {
+        render(value.negative, value.mantissa, value.exponent, true, true)
     }
 }
 

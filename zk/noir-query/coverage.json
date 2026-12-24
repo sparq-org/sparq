@@ -166,6 +166,7 @@
         "expr-signed-cast",
         "expr-signed-numcast",
         "expr-signed-special",
+        "expr-signed-cast-columns",
         "expr-signed-edges-decimal",
         "expr-signed-lex-nbsp"
       ],
@@ -1625,7 +1626,8 @@
         "expr-casts",
         "expr-signed-cast",
         "expr-signed-numcast",
-        "expr-signed-special"
+        "expr-signed-special",
+        "expr-signed-cast-columns"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1639,6 +1641,7 @@
         "expr-signed-cast",
         "expr-signed-numcast",
         "expr-signed-special",
+        "expr-signed-cast-columns",
         "expr-signed-edges-decimal",
         "expr-signed-lex-nbsp",
         "expr-signed-truth-cast",
@@ -1672,7 +1675,8 @@
         "expr-casts",
         "expr-signed-cast",
         "expr-signed-numcast",
-        "expr-signed-special"
+        "expr-signed-special",
+        "expr-signed-cast-columns"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1685,7 +1689,8 @@
         "expr-casts",
         "expr-signed-cast",
         "expr-signed-numcast",
-        "expr-signed-special"
+        "expr-signed-special",
+        "expr-signed-cast-columns"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2838,6 +2843,10 @@
     },
     {
       "id": "expr-signed-special",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-cast-columns",
       "status": "passing"
     },
     {

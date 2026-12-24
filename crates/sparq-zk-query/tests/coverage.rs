@@ -708,7 +708,9 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             "signed-math" | "signed-zero" | "signed-division" => "private_math",
             "signed-ieee" | "signed-product" | "signed-scale" | "signed-round"
             | "signed-round-ieee" => "private_numeric",
-            "signed-cast" | "signed-numcast" | "signed-special" => "private_casts",
+            "signed-cast" | "signed-cast-columns" | "signed-numcast" | "signed-special" => {
+                "private_casts"
+            }
             "signed-sum" | "signed-sum-error" | "signed-key" | "signed-group-error"
             | "signed-groups" | "signed-total" | "signed-total-scale" | "signed-total-ieee" => {
                 "private_groups"

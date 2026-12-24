@@ -6,14 +6,14 @@ use crate::expr_arith as arithmetic;
 use crate::ops_number_format::{Scales, render};
 use crate::ops_lexical::{Opened, literal};
 use crate::suite_constants::{
-    DT_FLOAT, DT_DOUBLE, DT_INTEGER, DT_DECIMAL, DT_STRING, DT_BOOLEAN,
+    DT_FLOAT, DT_DOUBLE, DT_INTEGER, DT_DECIMAL,
 };
 use crate::table::{TermCell, unbound};
 use crate::term_key::{decimal, integer_datatype, equals};
 use std::collections::bounded_vec::BoundedVec;
 
 pub struct Parsed<let L: u32> {
-    cell: TermCell,
+    pub(crate) cell: TermCell,
     pub(crate) text: BoundedVec<u8, L>,
     pub(crate) ieee: Numeric,
     pub(crate) exact: bool,
@@ -23,17 +23,13 @@ pub struct Parsed<let L: u32> {
     identity: bool,
 }
 
-fn parse_float<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (Numeric, bool, u8) {
-    parse_float_parts(crate::term_float::parts(text), single)
-}
-
-fn parse_float_parts<let L: u32>(parts: crate::term_float::Parts<L>, single: bool) -> (Numeric, bool, u8) {
+pub(crate) fn parse_float_parts<let L: u32>(parts: crate::term_float::Parts<L>, single: bool) -> (Numeric, bool, u8) {
     let (valid, nan, bits, position) = crate::term_float::ranked_parts(parts, single);
     let special: u64 = if single { 0x7fc00000 } else { 0x7ff8000000000000 };
     (floating(if single { FLOAT } else { DOUBLE }, if nan { special } else { bits }), valid, position)
 }
 
-fn empty<let L: u32>() -> Parsed<L> {
+pub(crate) fn empty<let L: u32>() -> Parsed<L> {
     Parsed {
         cell: unbound(), text: BoundedVec::new(), ieee: floating(DOUBLE, 0),
         exact: false, number: fixed::zero(), valid: false, identity: false, position: 1,
@@ -54,45 +50,59 @@ pub fn read<let R: u32, let L: u32, let D: u32, let G: u32>(
     for i in 0..R {
         let a = crate::expr_term_contract::read(source[i]);
         let dt = a.cell.datatype();
-        let exact = integer_datatype(dt) | (dt == DT_DECIMAL);
-        // A credential commits to the key, but its class must also
-        // agree with the spelling beyond the arithmetic mantissa.
-        let digits = crate::term_float::parts(a.lexical);
-        let (number, good, key) = if L <= 72 { fixed::from_parts(digits, dt) }
-            else { fixed::parse_keyed(a.lexical, dt) };
-        assert(!exact | (key == a.cell.key()), "numeric key differs from lexical form");
-        // Reuse this correctly rounded conversion for mixed arithmetic
-        // and for the substrate's promotion after exact overflow.
-        let (mut ieee, valid, position) = parse_float_parts(digits, dt == DT_FLOAT);
-        if (dt == DT_FLOAT) | (dt == DT_DOUBLE) {
-            let expected = ieee_key(valid, dt == DT_FLOAT, ieee.bits);
-            assert(expected == a.cell.key(), "IEEE key differs from lexical form");
-        }
-        if good & exact & (number.magnitude == 0) { ieee = floating(DOUBLE, 0); }
-        values[i] = Parsed {
-            cell: crate::ops_closed_extend::table_cell(a.cell),
-            text: a.lexical, number, ieee, exact, position, identity: source[i].identity_only,
-            valid: if exact { good } else { valid & ((dt == DT_FLOAT) | (dt == DT_DOUBLE)) },
-        };
+        values[i] = interpret(source[i], a.lexical, dt).value;
     }
     values
 }
 
-fn finite(bits: u64) -> bool {
-    (bits & 0x7ff0000000000000) != 0x7ff0000000000000
+// The decimal and IEEE readings of one checked spelling.
+pub(crate) struct Interpreted<let L: u32> {
+    pub(crate) value: Parsed<L>,
+    pub(crate) digits: crate::term_float::Parts<L>,
+    // The spelling is a decimal within the exact tower, with this key.
+    pub(crate) decimal: bool,
+    pub(crate) key: Field,
+    // The spelling is an IEEE value, including the infinities and NaN.
+    pub(crate) real: bool,
 }
 
-fn ieee_key(valid: bool, single: bool, bits: u64) -> Field {
+// text is the opened spelling. A cast can remove whitespace around a string,
+// which has neither an exact nor an IEEE comparison key to check.
+pub(crate) fn interpret<let L: u32, let D: u32, let G: u32>(
+    source: Opened<L, D, G>, text: BoundedVec<u8, L>, form: Field,
+) -> Interpreted<L> {
+    let a = crate::expr_term_contract::read(source);
+    let dt = a.cell.datatype();
+    let exact = integer_datatype(dt) | (dt == DT_DECIMAL);
+    // A credential commits to the key, but its class must also
+    // agree with the spelling beyond the arithmetic mantissa.
+    let digits = crate::term_float::parts(text);
+    let (number, good, key) = if L <= 72 { fixed::from_parts(digits, form) }
+        else { fixed::parse_keyed(text, form) };
+    assert(!exact | (key == a.cell.key()), "numeric key differs from lexical form");
+    // Reuse this correctly rounded conversion for mixed arithmetic
+    // and for the substrate's promotion after exact overflow.
+    let (mut ieee, valid, position) = parse_float_parts(digits, dt == DT_FLOAT);
+    if (dt == DT_FLOAT) | (dt == DT_DOUBLE) {
+        let expected = ieee_key(valid, dt == DT_FLOAT, ieee.bits);
+        assert(expected == a.cell.key(), "IEEE key differs from lexical form");
+    }
+    if good & exact & (number.magnitude == 0) { ieee = floating(DOUBLE, 0); }
+    let value = Parsed {
+        cell: crate::ops_closed_extend::table_cell(a.cell),
+        text: a.lexical, number, ieee, exact, position, identity: source.identity_only,
+        valid: if exact { good } else { valid & ((dt == DT_FLOAT) | (dt == DT_DOUBLE)) },
+    };
+    Interpreted { value, digits, decimal: good, key, real: valid }
+}
+
+pub(crate) fn ieee_key(valid: bool, single: bool, bits: u64) -> Field {
     let wide = if single { arithmetic::widen_float(bits) } else { bits };
     let nan = (wide & 0x7fffffffffffffff) > 0x7ff0000000000000;
     crate::term_key::float_key(valid, nan, wide).1
 }
 
-fn ieee_term<let L: u32>(text: BoundedVec<u8, L>, single: bool, bits: u64) -> TermCell {
-    // A numeric cast prints infinities as lowercase inf. Those lexicals
-    // have no XSD comparison key, unlike INF from arithmetic.
-    let valid = !equals(text, "inf".as_bytes()) & !equals(text, "-inf".as_bytes());
-    let key = ieee_key(valid, single, bits);
+pub(crate) fn ieee_literal<let L: u32>(text: BoundedVec<u8, L>, single: bool, key: Field) -> TermCell {
     if single {
         literal(text, "http://www.w3.org/2001/XMLSchema#float".as_bytes(), key)
     } else {
@@ -109,15 +119,10 @@ fn render_ieee(value: Numeric, scales: Scales, style: u8) -> TermCell {
     let text = crate::ops_number_format::floating::<32>(
         value.bits, single, scales, style,
     );
-    ieee_term(text, single, value.bits)
+    ieee_literal(text, single, ieee_key(true, single, value.bits))
 }
 
-fn decimal_term<let L: u32>(text: BoundedVec<u8, L>) -> TermCell {
-    let (_, key) = decimal(text, DT_DECIMAL, false);
-    literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key)
-}
-
-fn trimmed(mut n: fixed::Value) -> fixed::Value {
+pub(crate) fn trimmed(mut n: fixed::Value) -> fixed::Value {
     // A nonzero u128 has at most 38 fractional trailing zeros.
     if n.magnitude == 0 { n.scale = 0; }
     for _ in 0..38 {
@@ -127,11 +132,6 @@ fn trimmed(mut n: fixed::Value) -> fixed::Value {
         }
     }
     n
-}
-
-fn decimal_spelling<let L: u32>(value: fixed::Value, fraction: bool) -> BoundedVec<u8, L> {
-    let n = trimmed(value);
-    render(n.negative, n.magnitude, -(n.scale as i32), fraction, false)
 }
 
 fn exact_result<let L: u32>(value: fixed::Value) -> TermCell {
@@ -190,27 +190,34 @@ pub fn amount<let L: u32>(input: Parsed<L>) -> Amount {
     }
 }
 
-fn as_float(a: Amount, single: bool) -> Numeric {
-    as_float_bounded::<0>(a, single)
-}
-
-// L is a public upper bound on the decimal scales of both operands.
+// L is a public upper bound on the decimal scale of the operand.
 // Zero selects the general conversion for unbounded intermediates.
-fn as_float_bounded<let L: u32>(a: Amount, single: bool) -> Numeric {
+// An input or a folded literal already carries its double image.
+fn as_float<let L: u32>(a: Amount, single: bool, convert: bool) -> Numeric {
     if !single & (a.ieee.ty == FLOAT) {
         floating(DOUBLE, arithmetic::widen_float(a.ieee.bits))
     } else if a.known_single.is_some() {
         if single { floating(FLOAT, a.known_single.unwrap()) } else { a.ieee }
-    } else if a.exact & (a.intermediate | single) {
+    } else if convert {
         let bits = fixed::ieee::<L>(a.number, single);
         floating(if single { FLOAT } else { DOUBLE }, bits)
     } else { a.ieee }
 }
 
-fn promote_pair<let L: u32>(x: Amount, y: Amount) -> (Numeric, Numeric) {
+// Convert an exact decimal only if the pair can need its IEEE value.
+// Two exact operands promote after an arithmetic overflow, always to
+// double. Otherwise an exact operand promotes against an IEEE one. Test
+// the other operand here, so a public exact literal removes the circuit.
+fn converts(a: Amount, other: Amount, single: bool, overflow: bool) -> bool {
+    a.exact & ((a.intermediate & (overflow | !other.exact)) | (single & !other.exact))
+}
+
+// overflow states whether the caller can promote two exact operands.
+fn promote_pair<let L: u32>(x: Amount, y: Amount, overflow: bool) -> (Numeric, Numeric) {
     let single = !(x.exact & y.exact) & (x.exact | (x.ieee.ty == FLOAT))
         & (y.exact | (y.ieee.ty == FLOAT));
-    (as_float_bounded::<L>(x, single), as_float_bounded::<L>(y, single))
+    (as_float::<L>(x, single, converts(x, y, single, overflow)),
+        as_float::<L>(y, single, converts(y, x, single, overflow)))
 }
 
 pub fn calculate(x: Amount, y: Amount, operation: u8) -> Amount {
@@ -225,7 +232,7 @@ fn calculate_bounded<let L: u32>(x: Amount, y: Amount, operation: u8) -> Amount 
     let (number, overflow) = fixed::binary(x.number, y.number, operation);
     let keep = exact & !overflow;
     let ieee = if valid & !keep {
-        let (a, b) = promote_pair::<L>(x, y);
+        let (a, b) = promote_pair::<L>(x, y, true);
         assert((a.ty == b.ty) & ((a.ty == FLOAT) | (a.ty == DOUBLE)), "promoted pair");
         arithmetic::ieee_binary(a.bits, b.bits, a.ty == FLOAT, operation)
     } else { floating(DOUBLE, 0) };
@@ -245,7 +252,7 @@ pub(crate) fn compare_bounded<let L: u32>(
     } else if !x.valid | !y.valid { crate::expr_core::truth(false, true) }
     else if x.exact & y.exact { crate::expr_core::truth(result, false) }
     else {
-        let (a, b) = promote_pair::<L>(x, y);
+        let (a, b) = promote_pair::<L>(x, y, false);
         // The SPARQL operators return false for every unordered
         // comparison. A NaN operand is distinct from an expression error.
         crate::expr_compare::ieee_compare(a, b, op)
@@ -394,11 +401,10 @@ pub fn compare_literal<let R: u32, let L: u32, let D: u32, let G: u32, let M: u3
 pub fn project<let R: u32, let L: u32>(
     input: [Parsed<L>; R], op: u8, scales: Scales,
 ) -> [TermCell; R] {
-    assert((op >= 76) & (op <= 87));
+    assert((op >= 76) & (op <= 81));
     let mut result = [unbound(); R];
     for i in 0..R {
-        if op >= 82 { result[i] = cast(input[i], op, scales); }
-        else if (op == 76) & plain(input[i]) { result[i] = input[i].cell; }
+        if (op == 76) & plain(input[i]) { result[i] = input[i].cell; }
         else if input[i].valid { result[i] = unary(input[i], op, scales); }
     }
     result
@@ -410,149 +416,9 @@ pub(crate) fn truth_value<let L: u32>(text: BoundedVec<u8, L>) -> (bool, bool) {
     (yes, yes | no)
 }
 
-fn exact_integer(number: fixed::Value) -> TermCell {
-    let whole = fixed::truncate(number);
-    if fixed::fits_integer(whole) {
-        crate::ops_lexical::integer(whole.negative, whole.magnitude as Field)
-    } else { unbound() }
-}
-
-fn integer_cast(n: Numeric) -> TermCell {
-    let bits = arithmetic::to_double(n);
-    let exp = (bits >> 52) & 2047;
-    let mantissa = (bits & 0xfffffffffffff) + 0x10000000000000;
-    let whole = if exp < 1023 { 0 }
-        else if exp < 1075 { mantissa >> (1075 - exp) }
-        else if exp <= 1086 { mantissa << (exp - 1075) } else { 0 };
-    if exp <= 1086 {
-        exact_integer(fixed::Value {
-            integer: true, negative: bits >> 63 == 1, magnitude: whole as u128, scale: 0,
-        })
-    } else { unbound() }
-}
-
-fn decimal_cast_text<let L: u32>(n: fixed::Value) -> BoundedVec<u8, L> {
-    let fraction = n.integer & (n.magnitude != 0);
-    render(n.negative, n.magnitude, -(n.scale as i32), fraction, false)
-}
-
-fn boolean_cast<let L: u32>(
-    input: Parsed<L>, text: BoundedVec<u8, L>, accepted: bool,
-) -> TermCell {
-    if input.valid {
-        let bits = arithmetic::to_double(input.ieee) & 0x7fffffffffffffff;
-        let truth = if input.exact { input.number.magnitude != 0 }
-            else { (bits > 0) & (bits <= 0x7ff0000000000000) };
-        crate::ops_text::boolean(truth)
-    } else {
-        let (b, valid) = truth_value(text);
-        if accepted & valid { crate::ops_text::boolean(b) } else { unbound() }
-    }
-}
-
-fn string_cast<let L: u32>(input: Parsed<L>, boolean: bool, b: bool, scales: Scales) -> TermCell {
-    let n = input.ieee;
-    if !input.cell.bound { unbound() }
-    else if boolean { crate::ops_lexical::string(bool_text(b)) }
-    else if !input.valid { crate::ops_lexical::string(input.text) }
-    else if input.exact {
-        crate::ops_lexical::string(decimal_spelling::<L + 42>(input.number, false))
-    } else {
-        let text = crate::ops_number_format::floating::<328>(
-            n.bits, n.ty == FLOAT, scales, crate::ops_number_format::PLAIN,
-        );
-        crate::ops_lexical::string(text)
-    }
-}
-
-fn bool_text(b: bool) -> BoundedVec<u8, 5> {
-    let bytes = if b { [116, 114, 117, 101, 0] } else { "false".as_bytes() };
-    BoundedVec::from_parts_unchecked(bytes, if b { 4 } else { 5 })
-}
-
-fn floating_cast<let L: u32>(
-    input: Parsed<L>, text: BoundedVec<u8, L>, single: bool, boolean: bool, b: bool, scales: Scales,
-) -> TermCell {
-    let n = input.ieee;
-    if boolean {
-        let value = if b { "1.0E0".as_bytes() } else { [48, 69, 48, 0, 0] };
-        let bytes = BoundedVec::<u8, 5>::from_parts_unchecked(value, if b { 5 } else { 3 });
-        let one: u64 = if single { 0x3f800000 } else { 0x3ff0000000000000 };
-        ieee_term(bytes, single, if b { one } else { 0 })
-    } else if input.valid & input.exact {
-        let bytes = decimal_cast_text::<L + 42>(input.number);
-        let bits = as_float(amount(input), single).bits;
-        ieee_term(bytes, single, bits)
-    } else if input.valid {
-        let wide = arithmetic::to_double(n);
-        let bytes = crate::ops_number_format::floating::<328>(
-            wide, false, scales, crate::ops_number_format::PLAIN_MIN_ONE,
-        );
-        if single & (n.ty == DOUBLE) {
-            // Read the same shortest digits in the shorter exponential
-            // spelling to obtain the key of the printed float.
-            let compact = crate::ops_number_format::floating::<32>(
-                wide, false, scales, crate::ops_number_format::EXPONENTIAL,
-            );
-            let (narrow, _, _) = parse_float(compact, true);
-            ieee_term(bytes, single, narrow.bits)
-        } else {
-            ieee_term(bytes, single, if single { n.bits } else { wide })
-        }
-    } else if input.cell.dt == DT_STRING {
-        let (value, valid, _) = parse_float(text, single);
-        let (integer, integral) = fixed::parse(text, DT_INTEGER);
-        if !valid { unbound() }
-        else if integral & integer.integer { ieee_term(text, single, value.bits) }
-        else {
-            let bytes = crate::ops_number_format::floating::<32>(
-                value.bits, single, scales, crate::ops_number_format::EXPONENTIAL,
-            );
-            ieee_term(bytes, single, value.bits)
-        }
-    } else { unbound() }
-}
-
-fn cast<let L: u32>(input: Parsed<L>, op: u8, scales: Scales) -> TermCell {
-    let dt = input.cell.dt;
-    let (b, ok) = truth_value(input.text);
-    let boolean = (dt == DT_BOOLEAN) & ok;
-    let string = dt == DT_STRING;
-    let text = crate::expr_date::trim(input.text);
-    let n = input.ieee;
-    if op == 87 {
-        string_cast(input, boolean, b, scales)
-    } else if op == 86 {
-        boolean_cast(input, text, boolean | string)
-    } else if op == 82 {
-        if boolean { crate::ops_lexical::integer(false, b as Field) }
-        else if input.valid & input.exact { exact_integer(input.number) }
-        else if input.valid { integer_cast(n) }
-        else if string {
-            let (integer, valid) = fixed::parse(text, DT_INTEGER);
-            if valid { exact_integer(integer) } else { unbound() }
-        } else { unbound() }
-    } else if op == 83 {
-        if boolean {
-            decimal_term(render::<8>(false, b as u128, 0, true, false))
-        } else if input.valid & input.exact {
-            decimal_term(decimal_cast_text::<L + 42>(input.number))
-        } else if input.valid {
-            let bits = arithmetic::to_double(n);
-            if finite(bits) {
-                decimal_term(crate::ops_number_format::floating::<328>(
-                    bits, false, scales, crate::ops_number_format::PLAIN_MIN_ONE,
-                ))
-            } else { unbound() }
-        } else if string {
-            let (number, valid) = fixed::parse(text, DT_DECIMAL);
-            if valid {
-                decimal_term(decimal_spelling::<L + 42>(number, true))
-            } else { unbound() }
-        } else { unbound() }
-    } else {
-        floating_cast(input, text, op == 84, boolean, b, scales)
-    }
+fn decimal_term<let L: u32>(text: BoundedVec<u8, L>) -> TermCell {
+    let (_, key) = decimal(text, DT_DECIMAL, false);
+    literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key)
 }
 
 #[test]
@@ -582,8 +448,8 @@ fn private_numeric_predicate_promotion_and_error() {
     let five = integer(5);
     let two = integer(2);
     let exact = known(true, 0, false, 4611686293305294849, 0, 0x5e800001, 0x43d0000010000000);
-    assert(as_float(exact, true).bits == 0x5e800001);
-    assert(as_float(exact, false).bits == 0x43d0000010000000);
+    assert(as_float::<0>(exact, true, false).bits == 0x5e800001);
+    assert(as_float::<0>(exact, false, false).bits == 0x43d0000010000000);
     let first = calculate(five, two, arithmetic::SUB);
     let second = calculate(first, one, arithmetic::SUB);
     let ok = compare(second, two, crate::expr_compare::EQ);
@@ -601,6 +467,31 @@ fn private_numeric_predicate_promotion_and_error() {
     let max = integer(9223372036854775807);
     let large = calculate(max, one, arithmetic::ADD);
     assert(!large.exact & (large.ieee.bits == 0x43e0000000000000));
+}
+
+#[test]
+fn promotion_converts_only_a_decimal_without_an_image() {
+    let max = known(true, 0, false, 9223372036854775807, 0, 0x5f000000, 0x43e0000000000000);
+    let one = known(true, 0, false, 1, 0, 0x3f800000, 0x3ff0000000000000);
+    let single = known(true, 2, false, 0, 0, 0x3f800000, 0x3ff0000000000000);
+    let sum = calculate(one, one, arithmetic::ADD);
+    // A computed decimal has no image. A literal and an input have one.
+    assert(converts(sum, single, true, false) & converts(sum, single, false, false));
+    assert(!converts(sum, one, false, false) & converts(sum, one, false, true));
+    assert(!converts(one, sum, false, true) & !converts(single, sum, true, true));
+    // Two exact operands can still overflow, which promotes both to double.
+    let big = calculate(calculate(max, one, arithmetic::SUB), max, arithmetic::ADD);
+    assert(!big.exact & (big.ieee.bits == 0x43f0000000000000));
+    // The overflowed double then meets an exact literal on either side.
+    for literal in [one, max] {
+        assert(crate::expr_core::filter_accept(compare(big, literal, crate::expr_compare::GT)));
+        assert(crate::expr_core::filter_accept(compare(literal, big, crate::expr_compare::LT)));
+        assert(!crate::expr_core::filter_accept(compare(big, literal, crate::expr_compare::EQ)));
+    }
+    // A computed decimal against a float takes the binary32 image.
+    let two = known(true, 2, false, 0, 0, 0x40000000, 0x4000000000000000);
+    assert(crate::expr_core::filter_accept(compare(sum, two, crate::expr_compare::EQ)));
+    assert(!crate::expr_core::filter_accept(compare(sum, single, crate::expr_compare::EQ)));
 }
 
 #[test]
