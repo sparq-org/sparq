@@ -418,3 +418,56 @@ fn totals_are_exact_or_refused() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+#[test]
+fn absolute_order_is_exact_or_refused() {
+    let rdf = |x: &str, y: &str| {
+        let (x, y) = (typed(x), typed(y));
+        format!("<urn:a> <urn:p> {x} .\n<urn:b> <urn:p> {y} .\n")
+    };
+    for direction in ["ASC", "DESC"] {
+        let query = format!("SELECT ?s {{ ?s <urn:p> ?x }} ORDER BY {direction}(ABS(?x)) ?s");
+        for (x, y) in [
+            ("-9223372036854775808", "9223372036854775807"),
+            ("9223372036854775807", "-9223372036854775808"),
+            ("-9223372036854775809", "9223372036854775808"),
+            (MIN, MAX),
+            (MAX, MIN),
+            (MIN, "a^string"),
+        ] {
+            check(Engine, &query, &rdf(x, y)).unwrap();
+        }
+        check(Refused, &query, &rdf(OVER, "1")).unwrap();
+        check(Refused, &query, &rdf("a^string", OVER)).unwrap();
+    }
+    let raw = "SELECT ?s { ?s <urn:p> ?x } ORDER BY ?x";
+    check(Engine, raw, &rdf(OVER, MAX)).unwrap();
+}
+
+#[test]
+fn unordered_families_and_double_spelling_follow_the_engine() {
+    let iri = |v: &str| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#anyURI>");
+    for (x, y) in [
+        ("\"a\"@en".to_owned(), "\"b\"@en".to_owned()),
+        ("\"a\"@en".to_owned(), "\"b\"@fr".to_owned()),
+        ("\"a\"@en".to_owned(), "\"b\"".to_owned()),
+        (iri("urn:a"), iri("urn:b")),
+        (iri("urn:a"), iri("urn:a")),
+    ] {
+        let rdf = format!("<urn:s> <urn:p> {x} .\n<urn:s> <urn:q> {y} .\n");
+        for op in ["<", "<=", ">", ">="] {
+            for query in [
+                format!("SELECT ?r {{ ?s <urn:p> ?x . ?s <urn:q> ?y BIND(?x {op} ?y AS ?r) }}"),
+                format!("SELECT ?r {{ ?s <urn:p> ?x BIND(?x {op} {y} AS ?r) }}"),
+                format!("SELECT ?r {{ BIND({x} {op} {y} AS ?r) }}"),
+            ] {
+                check(Engine, &query, &rdf).unwrap();
+            }
+        }
+    }
+    everywhere(&[
+        ("xsd:string({x})", "1E10^double", "0", Engine),
+        ("xsd:string({x})", "10000000000^double", "0", Engine),
+        ("STR({x})", "1E10^double", "0", Engine),
+    ]);
+}

@@ -423,3 +423,9 @@ fn absolute_order_ignores_a_date_outside_the_timeline() {
 fn order_refuses_a_date_outside_the_timeline() {
     let _key = far_key(false);
 }
+
+#[test(should_fail_with="exact number range")]
+fn absolute_order_refuses_an_integer_outside_128_bits() {
+    let _key = typed("170141183460469231731687303715884105728".as_bytes(),
+        "http://www.w3.org/2001/XMLSchema#integer".as_bytes(), crate::suite_constants::DT_INTEGER, true);
+}

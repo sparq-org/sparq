@@ -164,8 +164,8 @@ fn finite(negative: bool, zero: bool, infinite: bool, magnitude: Magnitude) -> N
     Number { kind, magnitude }
 }
 
-// ABS has the engine's arithmetic domain. Raw ordering also admits valid
-// decimal/integer values whose written mantissa exceeds that domain.
+// ABS has the arithmetic domain and refuses a valid operand outside it. Raw
+// ordering also admits such decimal and integer values.
 fn arithmetic<let L: u32>(p: Parts<L>) -> (bool, bool) {
     let mut mantissa: u128 = 0;
     let limit: u128 = (1_u128 << 127) - (!p.negative) as u128;
@@ -182,8 +182,9 @@ fn arithmetic<let L: u32>(p: Parts<L>) -> (bool, bool) {
 
 fn exact<let L: u32, let M: u32>(
     p: Parts<L>, magnitude: Magnitude, absolute: bool, minima: [u64; M],
-) -> (bool, Number) {
-    let (valid, overflow) = if absolute { arithmetic(p) } else { (true, false) };
+) -> Number {
+    let (fits, overflow) = if absolute { arithmetic(p) } else { (true, false) };
+    assert(fits, "exact number range");
     let mut number = finite(p.negative & !absolute, p.significant == 0, false, magnitude);
     if overflow {
         // abs(i128::MIN) promotes to double. The last table entry
@@ -196,7 +197,7 @@ fn exact<let L: u32, let M: u32>(
         let (rounded_abs, infinite) = rounded(magnitude, bits, false);
         number = finite(false, bits == 0, infinite, rounded_abs);
     }
-    (valid, number)
+    number
 }
 
 // Both exact order and the IEEE rounding proof consume the same decimal
@@ -218,7 +219,7 @@ pub(crate) fn parse<let L: u32, let M: u32>(
     let x = lexical(digits, digits.effective);
     let mut result = empty();
     if !floating {
-        exact(p, x, absolute, minima)
+        (true, exact(p, x, absolute, minima))
     } else {
         if p.nan {
             assert(class == CLASS_UNREPRESENTABLE, "IEEE NaN");

@@ -462,9 +462,12 @@ pub(crate) fn predicate<'a>(
 // The substrate's arithmetic tower is finite, unlike XSD lexical validity.
 // Comparison and unary plus also admit exact operands outside that tower.
 pub(crate) fn plain(l: &Literal) -> bool {
-    let dt = l.datatype();
-    (dt == xsd::DECIMAL || sparq_core::is_integer_datatype(dt.as_str()))
-        && sparq_core::numeric_literal_valid(l.value(), dt.as_str())
+    plain_parts(l.value(), l.datatype().as_str())
+}
+
+pub(crate) fn plain_parts(value: &str, datatype: &str) -> bool {
+    (datatype == xsd::DECIMAL.as_str() || sparq_core::is_integer_datatype(datatype))
+        && sparq_core::numeric_literal_valid(value, datatype)
 }
 
 pub(crate) fn evaluate(op: Op, input: &Term, extra: Option<&Term>) -> Result<Option<Term>, Error> {

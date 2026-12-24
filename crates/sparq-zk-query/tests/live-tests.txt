@@ -180,3 +180,8 @@ live tests/solid_paths.rs::pq_checks_released_key
 live tests/solid_paths.rs::pq_checks_signed_holder_literal
 live tests/solid_paths.rs::pq_checks_issuer_membership
 live tests/execution.rs::term_test_on_four_full_credentials_releases_sixty_four_rows
+live tests/value_controls.rs::integer_arithmetic_is_exact_or_refused
+live tests/value_controls.rs::integer_totals_are_exact_or_refused
+live tests/value_controls.rs::casts_to_integer_are_exact_or_refused
+live tests/value_controls.rs::a_date_outside_the_timeline_cannot_fail_a_comparison
+live tests/value_controls.rs::a_date_outside_the_timeline_has_no_position

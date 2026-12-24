@@ -296,6 +296,9 @@ impl<'a> ReleasedKey<'a> {
         use key_class::*;
         let dt = cell.opening.parts()[1];
         let number = Num::of_parts(lexical, dt).map(|n| if absolute { n.abs() } else { n });
+        if absolute && number.is_none() && crate::numeric::plain_parts(lexical, dt) {
+            return Err(crate::numeric::beyond());
+        }
         // The suite comparison payload can omit valid instants, including
         // timezone-bearing dates and the end-of-day spelling of midnight.
         // A value without an instant has no position at all.

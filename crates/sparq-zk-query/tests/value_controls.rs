@@ -1,0 +1,254 @@
+//! Live programs for numbers and instants outside a range. Each program
+//! accepts the honest witness and refuses the answer of a different reading.
+#[path = "support/authenticated.rs"]
+mod authenticated;
+#[path = "support/fixture.rs"]
+mod fixture_support;
+#[path = "../../sparq-zk-compose/tests/support/mod.rs"]
+mod support;
+
+use fixture_support::{assert_execution_refused, dataset, Workspace};
+use oxrdf::{Literal, NamedNode, Term};
+use sparq_zk_compose::driver::{DriverError, ProgramProver};
+use sparq_zk_query::{
+    capacity::Bounds,
+    codegen::generate_suite_fixture,
+    credential::{Credential, SuiteEncoder},
+    interp::{evaluate, Cell, EncodeTerm, ResultValue, Trace},
+    lower::lower,
+    plan::Plan,
+    witness::prover_toml_suite_fixture,
+};
+
+const MAX: &str = "170141183460469231731687303715884105727";
+const FAR: &str = "999999999999-01-01";
+
+struct Program {
+    query: String,
+    plan: Plan,
+    prover: ProgramProver,
+    _workspace: Workspace,
+}
+
+fn typed(value: &str, datatype: &str) -> Term {
+    let datatype = NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{datatype}"));
+    Literal::new_typed_literal(value, datatype).into()
+}
+
+fn data(objects: &[&Term]) -> String {
+    let triple = |(i, o)| format!("<urn:s{i}> <urn:p> {o} .\n");
+    objects.iter().enumerate().map(triple).collect()
+}
+
+/// Replace every occurrence of one cell in the tables and in the answer.
+fn replace(trace: &mut Trace, from: Cell, to: Cell) {
+    let ResultValue::Select { rows, .. } = &mut trace.result else {
+        panic!("SELECT program")
+    };
+    let tables = trace.tables.iter_mut().flat_map(|t| &mut t.rows);
+    let mut found = false;
+    for cell in tables.chain(rows).flat_map(|row| row.iter_mut()) {
+        if cell.bound && cell.same_term(from) {
+            *cell = to;
+            found = true;
+        }
+    }
+    assert!(found, "the trace has no such term");
+}
+
+impl Program {
+    fn new(query: &str) -> Self {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 2,
+            rows_per_table: 2,
+        };
+        let plan = lower(query, bounds).unwrap();
+        let package = generate_suite_fixture(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let prover = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        Self {
+            query: query.into(),
+            plan,
+            prover,
+            _workspace: workspace,
+        }
+    }
+
+    fn trace(&self, objects: &[&Term]) -> (Credential, Trace) {
+        let rdf = data(objects);
+        let credential = authenticated::sign(&rdf, 0);
+        let mut trace = evaluate(&self.plan, &[credential.cells(0).unwrap()], &SuiteEncoder)
+            .unwrap_or_else(|e| panic!("{}: {e}\n{rdf}", self.query));
+        let terms = dataset(&rdf).1;
+        trace.release(&self.plan, &terms, &SuiteEncoder).unwrap();
+        (credential, trace)
+    }
+
+    fn input(&self, credential: &Credential, trace: &Trace) -> String {
+        prover_toml_suite_fixture(
+            &self.plan,
+            std::slice::from_ref(credential),
+            trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap()
+    }
+
+    /// The honest witness is accepted. The same witness with another value
+    /// in place of a computed one is refused.
+    fn exact(&self, objects: &[&Term], value: &Term, other: &Term) {
+        let (credential, mut trace) = self.trace(objects);
+        self.prover
+            .execute(&self.input(&credential, &trace), "honest")
+            .unwrap_or_else(|e| panic!("{}: {e}", self.query));
+        let cell = |term| SuiteEncoder.encode(term).unwrap();
+        replace(&mut trace, cell(value), cell(other));
+        let altered = self.input(&credential, &trace);
+        let error = self.prover.execute(&altered, "altered").unwrap_err();
+        assert!(
+            matches!(&error, DriverError::Tool { tool, stderr }
+                if tool == "nargo execute" && !stderr.is_empty()),
+            "{error}"
+        );
+    }
+
+    /// A witness cannot answer as if an unsupported value were malformed.
+    fn refuses(&self, valid: &Term, malformed: &Term, other: &[&Term], diagnostic: &str) {
+        let objects = |first| [&[first], other].concat();
+        let (_, mut trace) = self.trace(&objects(malformed));
+        let rdf = data(&objects(valid));
+        let credential = authenticated::sign(&rdf, 0);
+        let cells = credential.cells(0).unwrap();
+        assert!(matches!(
+            evaluate(&self.plan, std::slice::from_ref(&cells), &SuiteEncoder),
+            Err(sparq_zk_query::Error::Capacity(_))
+        ));
+        let cell = |term| SuiteEncoder.encode(term).unwrap();
+        let actual = cells
+            .quads
+            .iter()
+            .flatten()
+            .find(|c| c.same_term(cell(valid)))
+            .unwrap();
+        replace(&mut trace, cell(malformed), *actual);
+        let input = self.input(&credential, &trace);
+        assert_execution_refused(&self.prover, &input, "forged", diagnostic);
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn integer_arithmetic_is_exact_or_refused() {
+    let Some(gate) = support::gate("integer_arithmetic_is_exact_or_refused", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program =
+        Program::new("SELECT ?x ?r { ?s <urn:p> ?x BIND(?x + 9223372036854775807 AS ?r) }");
+    program.exact(
+        &[&typed("5", "integer")],
+        &typed("9223372036854775812", "integer"),
+        &typed("9.223372036854776E18", "double"),
+    );
+    program.refuses(
+        &typed(MAX, "integer"),
+        &typed(&MAX.replace('7', "x"), "integer"),
+        &[],
+        "exact number range",
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn integer_totals_are_exact_or_refused() {
+    let Some(gate) = support::gate("integer_totals_are_exact_or_refused", &["nargo", "bb"]) else {
+        return;
+    };
+    let program = Program::new("SELECT (SUM(?x) AS ?t) { ?s <urn:p> ?x }");
+    let near = typed("9223372036854775807", "integer");
+    program.exact(
+        &[&near, &near],
+        &typed("18446744073709551614", "integer"),
+        &typed("1.8446744073709552E19", "double"),
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn casts_to_integer_are_exact_or_refused() {
+    let Some(gate) = support::gate("casts_to_integer_are_exact_or_refused", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program = Program::new(
+        "SELECT ?x ?r { ?s <urn:p> ?x BIND(<http://www.w3.org/2001/XMLSchema#integer>(?x) AS ?r) }",
+    );
+    program.exact(
+        &[&typed("1E19", "double")],
+        &typed("10000000000000000000", "integer"),
+        &typed("9223372036854775807", "integer"),
+    );
+    program.refuses(
+        &typed("1E39", "double"),
+        &typed("1x39", "double"),
+        &[],
+        "exact number range",
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn a_date_outside_the_timeline_cannot_fail_a_comparison() {
+    let Some(gate) = support::gate(
+        "a_date_outside_the_timeline_cannot_fail_a_comparison",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let program = Program::new(
+        "SELECT ?x ?r { ?s <urn:p> ?x BIND(?x > \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> AS ?r) }",
+    );
+    program.exact(
+        &[&typed("123456-01-01", "date")],
+        &typed("true", "boolean"),
+        &typed("false", "boolean"),
+    );
+    program.refuses(
+        &typed(FAR, "date"),
+        &typed(&FAR.replace("01-01", "13-01"), "date"),
+        &[],
+        "calendar range",
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn a_date_outside_the_timeline_has_no_position() {
+    let Some(gate) = support::gate(
+        "a_date_outside_the_timeline_has_no_position",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let program = Program::new("SELECT ?x { ?s <urn:p> ?x } ORDER BY ?x");
+    let near = typed("2024-01-01", "date");
+    let (credential, trace) = program.trace(&[&typed("-0044-03-15", "date"), &near]);
+    program
+        .prover
+        .execute(&program.input(&credential, &trace), "honest")
+        .unwrap();
+    program.refuses(
+        &typed(FAR, "date"),
+        &typed(&FAR.replace("01-01", "13-01"), "date"),
+        &[&near],
+        "calendar range",
+    );
+    support::complete(gate);
+}
