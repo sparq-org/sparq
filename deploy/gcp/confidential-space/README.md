@@ -19,9 +19,12 @@ attested release with the existing `local` key provider, before a native atteste
 
 Attestation adds a way in for the workload; it takes no access away from anyone. **An owner of
 `KEY_PROJECT` can decrypt or replace the KEK directly, without a VM or attestation.** The separation is
-what keeps the VM's operators out, so check for access inherited from a shared folder or organisation
-too. After setup, remove project-level owners from `KEY_PROJECT` if an organisation administrator can
-still manage its policy.
+what keeps the VM's operators out, so check for access inherited from a shared folder or organisation,
+or granted on the key ring, too.
+
+The steps below assign `setup.sh key`, `policy.sh` and `teardown.sh key` to the `KEY_PROJECT` owner. If an
+organisation administrator can still manage the project's policy, they can remove its owners between
+those steps, and must restore one for each later allow, revoke, switch of hardware and teardown.
 
 The scripts refuse one project for both roles. `ALLOW_SINGLE_PROJECT_DEMO=1` overrides that and prints
 what is lost: the run then shows the mechanism working, and protects nothing from the project's owners.
@@ -50,11 +53,16 @@ what is lost: the run then shows the mechanism working, and protects nothing fro
 | `policy.sh` | Allows or revokes one image digest. |
 | `run.sh` | Creates one VM. |
 | `check-operator.sh` | Checks that the signed-in VM operator cannot use the KEK. |
-| `teardown.sh` | Deletes the VMs (`vms`), or everything in one project (`vm`, `key`). |
+| `teardown.sh` | Lists, then deletes, the recipe's VMs (`vms`) or everything it created in one project (`vm`, `key`). |
 | `common.sh` | Project checks and helpers shared by the scripts. |
 | `test_attested_kek.py`, `test_scripts.py` | Offline tests; run each with `python3`. |
 
 `setup.sh`, `policy.sh` and `teardown.sh` are written to be rerun after a partial failure.
+
+Everything the scripts create is marked `sparq-confidential-space`, in a `created-by` label or, where a
+resource has no labels, in its description. `setup.sh` stops at an existing resource without the mark
+instead of adopting it, and `teardown.sh` never deletes one. The key ring can carry no mark, so an existing
+`sparq-lws` ring is used as it is, and never removed.
 
 ## Steps
 
@@ -106,9 +114,11 @@ A release that succeeds proves little unless everything else is refused. Each ch
    has propagated, the operator starts another VM, opens the tunnel it prints and probes `/readyz`.
 3. **The operator's own decrypt (both).** The key owner copies out the wrapped KEK, which is ciphertext:
    `gcloud storage cp "gs://$KEY_PROJECT-sparq-lws-kek/sparq-lws-kek.wrapped" wrapped`. The operator,
-   signed in as themselves, runs `"$RECIPE/check-operator.sh" wrapped`. It must report three refusals. If
-   it reports anything else, the operator can reach the key without attestation, or the check was
-   inconclusive; do not rely on the setup. It covers that account's use of the key, not its right to
+   signed in as themselves, runs `"$RECIPE/check-operator.sh" "$KMS_KEY" wrapped`, where `KMS_KEY` is the
+   full name that `setup.sh key` printed for the build. It must report three refusals. If it reports
+   anything else, the operator can reach the key without attestation, or the check was inconclusive; do
+   not rely on the setup. Google's refusal reads the same for a key or bucket that does not exist, so
+   the key owner must compare the two names it prints with the ones in the running image. It covers that account's use of the key, not its right to
    change policy, so also confirm that it holds no role in `KEY_PROJECT`.
 4. **Revoked image (both).** The key owner runs `"$RECIPE/policy.sh" revoke sha256:<digest>`. After the
    change has propagated, a third VM should be refused. The second VM keeps serving until it is
@@ -130,6 +140,7 @@ off-host snapshots.
 
 If the old image is withdrawn for a security defect, revoking it is not enough, because it may have
 exposed the KEK. Delete its VMs, run `teardown.sh key` and then `setup.sh key`, and allow the good digest.
+Use the `REGION` that holds the key: `teardown.sh key` fails, without deleting anything, if the key is not there.
 That destroys the old key versions and wrapped KEK, and the next boot creates a new KEK.
 
 ## Conformance leg
@@ -143,10 +154,13 @@ server on confidential hardware; the steps above cover key release. Neither cove
 ## Remove
 
 ```sh
-"$RECIPE/teardown.sh" vm    # VM_PROJECT owner: VMs, disks, network, registry, account
+"$RECIPE/teardown.sh" vm    # VM_PROJECT owner: VMs, network, registry and its images, account
 "$RECIPE/teardown.sh" key   # KEY_PROJECT owner: grants, bucket, identity pool, key versions
 ```
 
-Both skip what is already gone, try every step, and exit non-zero if any step failed. Cloud KMS keeps the
+Each prints every command it will run and then runs them; set `LIST_ONLY=1` to stop after the list. They
+skip what is already gone, leave unmarked resources and a bucket of another project alone, try every
+step, and exit non-zero if anything failed or was left. A VM's boot disk goes with it. A data disk that
+you attached stays, unless you set it to be deleted with the VM. Cloud KMS keeps the
 empty key and key ring, which cannot be deleted, and destroys key versions after its scheduled delay.
 A deleted identity pool keeps its name reserved for a while; `setup.sh key` restores it.

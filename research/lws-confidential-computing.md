@@ -243,8 +243,8 @@ owns timing and failure rules only.
 - **`check_kek` and `rewrap` must be forwarded explicitly.** If the wrapper inherits the defaults, a
   KEK mismatch passes unnoticed, and rotation is refused on backends that support it.
 - **The AWS backend refuses `rewrap`.** Wrapping an existing DEK needs `Encrypt` or `ReEncrypt`, which
-  cannot be attested. KEK rotation there creates new DEKs instead; see
-  [the AWS key policy](#the-aws-key-policy).
+  cannot be attested. KEK rotation there creates new DEKs instead, and the backend needs a
+  [previous, unwrap-only key](#rotating-the-aws-key) to open the old ones meanwhile.
 - **Async throughout.** The evidence helpers in `proof-methods/tee` are synchronous and take
   `&mut self`; adapters run them on a blocking thread.
 - **Plain mode is not a fallback.** If attestation is configured and fails, the server must not
@@ -282,15 +282,40 @@ Rules for writing it:
 - Express these as explicit `Deny` statements, so that a later `Allow` cannot reopen them. Use one
   `Deny` per PCR: conditions for two PCRs inside one statement are ANDed, so the statement would deny
   only when both are wrong. The per-version `Allow` statements then tie each PCR4 to its PCR12.
+- Each `Deny` must also match when the attestation key is **missing** from the request, which is the
+  case for every unattested call. A plain negated operator (`StringNotEquals`) is expected to match then.
+  Adding a `Null` condition that requires the key to be present would let unattested calls past the `Deny`,
+  and an `…IfExists` operator in an `Allow` would admit them. Task 10 tests this case by itself.
 - Leave out the usual statement that delegates the key to the account's IAM policies, or an account
   administrator can grant the missing permissions there.
 - `PutKeyPolicy` undoes all of this. Name the few principals that hold it, keep them out of the VM's
   account, require two people, and alert on every use. The same people are trusted with the data.
 
-**Rotation.** To retire a KEK, create a new KMS key under the same policy, obtain fresh DEKs through
-attested `GenerateDataKey`, reseal the blobs, and replace the volume key as in §5. KMS's own rotation
-changes the key material behind the same key and leaves old ciphertext readable, so it is not a
-response to a leak. Every rule above needs a refusal test before the design is relied on (§9, task 10).
+Every rule above needs a refusal test before the design is relied on (§9, task 10).
+
+#### Rotating the AWS key
+
+KMS's own rotation changes the key material behind the same key and leaves old ciphertext readable, so it
+is not a response to a leak. Retiring a KEK means a new KMS key and new DEKs. Resealing must still open the
+old DEKs, and boot validates every stored record, while the provider in #7559 holds one key and answers
+`WrongKek` for records that name another. The AWS backend therefore takes an optional **previous key**
+that it uses only to unwrap, as the `local` provider does in #7556:
+
+- Records that name either key are accepted, by the server and by the volume unlock step. Any other key
+  is still `WrongKek`. New DEKs come only from the current key.
+- For the window, both keys carry the policy above. On the previous key, only the measurement that does
+  the resealing may call `Decrypt`, attested. Nothing may call `GenerateDataKey` there any more.
+
+The procedure is:
+
+1. create the new key, start the server with both, then restrict the previous key as above. Where key
+   names are part of the measured configuration, this is an upgrade to a new measurement;
+2. rotate every DEK through attested `GenerateDataKey` on the new key and reseal the blobs. Replace the
+   volume key and the generation record's key, and take new snapshots, as in §5;
+3. remove retired wrapped records, and check that no record on the volume, in the object store or in a
+   retained snapshot names the previous key;
+4. start the server without the previous key, then disable that key in KMS. A server that still finds an
+   old record refuses to start, which shows the miss while the key can still be enabled again.
 
 ### Errors
 
@@ -382,13 +407,16 @@ image trusted.
 **Withdrawing a defective measurement.** A defective image may have exposed any key it held. A rewrap
 keeps the same DEKs under a new KEK, so it does not help. Under `NEW`, with `OLD` removed and stopped:
 
-1. create a new KEK version, or a new KMS key on AWS;
+1. create a new KEK version. On AWS, create a new KMS key and keep the old one as the
+   [previous key](#rotating-the-aws-key), with attested `Decrypt` for `NEW` only;
 2. rotate every pod's DEK and reseal the stored blobs (`rotate_dek` and the re-encryption pass in
    #7556), repeating until each pass is logged as complete;
-3. replace the sealed volume's key by moving to a fresh volume, or by re-encrypting in place;
+3. replace the sealed volume's key by moving to a fresh volume, or by re-encrypting in place, and replace
+   the key that authenticates the generation record;
 4. take a new snapshot or sealed export, then expire the older ones. They still hold blobs and wrapped
    records under the old DEKs, and online snapshots pin those blobs;
-5. disable the old KEK version. Until then, anyone who can use it can still open old wrapped keys.
+5. remove the retired wrapped records, start the server without the old KEK, then disable that version or
+   key. Until then, anyone who can use it can still open old wrapped keys.
    Anything not resealed becomes unreadable, backups included, so check steps 2 to 4 first.
 
 This protects data written or resealed afterwards. It cannot protect ciphertext that someone already
@@ -483,6 +511,9 @@ The design adds a **generation record**, kept outside both the volume and the sn
   the latest index generation). It is authenticated under a key released only to an allowed measurement.
 - The server updates it under a compare-and-set condition after a manifest upload completes. Only then
   does the export count as complete for the loss window and for readiness.
+- For a volume, the server updates it after recovery and before serving, then at a configured interval,
+  and at a clean stop, each time with a generation that is already durable on the volume. Readiness
+  reports the age of the last update.
 - A restore, `restore-snapshot` included, accepts exactly the manifest the record names. A volume is
   accepted at that generation or newer, never older.
 - If the record is missing, unreadable, or names something the store no longer has, freshness is
@@ -492,11 +523,17 @@ The design adds a **generation record**, kept outside both the volume and the sn
   snapshot. The administrators of the key's project issue it, not the VM's operators, and it is logged
   outside the VM. Afterwards, review access changes made since that snapshot.
 
-**What remains.** The record is only as fresh as its store. Whoever can roll back both the record and
-the snapshots can still present a consistent old state, so the record belongs with the KEK, under other
-administrators than the VM and the snapshots, with versioning and a retention lock. The server cannot
-detect the rollback of both. Until the record exists, any restore must be treated as a possible
-rollback. The evaluation recipe keeps nothing across boots, so it neither has this problem nor tests it.
+**What remains for a volume.** Between two updates the record lags behind the disk. Whoever controls the
+volume can present any copy taken since the last update, and it is accepted, so access revoked since then
+comes back. The update interval bounds this window only while updates succeed. Waiting for the record
+before acknowledging a change that removes access would close it for revocations, but would make those
+writes fail whenever the record's store is down. Task 11 decides between the two.
+
+**What remains in every case.** The record is only as fresh as its store. Whoever can roll back both the
+record and the snapshots can still present a consistent old state, so the record belongs with the KEK, under
+other administrators than the VM and the snapshots, with versioning and a retention lock. The server cannot
+detect the rollback of both. Until the record exists, any restore must be treated as a possible rollback.
+The evaluation recipe keeps nothing across boots, so it neither has this problem nor tests it.
 
 ## 6. Threat model
 
@@ -557,8 +594,9 @@ Subject to a correct policy, an image without a login path, and the platform beh
 ### Not addressed
 
 Denial of service, deletion of keys or volumes, traffic analysis, a rollback of both the generation
-record and the data it covers (§5), and metadata visible to storage and KMS audit logs. This design is
-not query over encrypted data; #2567 covers that.
+record and the data it covers, a rollback of a volume to a copy made since the last record update (§5),
+and metadata visible to storage and KMS audit logs. This design is not query over encrypted data; #2567
+covers that.
 
 ### Wording for users
 
@@ -580,12 +618,15 @@ Choices within the recipe:
 - **The KEK has its own project.** The scripts take `KEY_PROJECT` and `VM_PROJECT` and refuse the same
   value for both, unless a demo flag is set, which prints what is lost. The identity pool sits with the
   key, because whoever edits it decides which images count. A separate check has the VM operator try
-  to use the key directly, which must be refused.
+  to use the key directly, which must be refused. Google words a refusal the same way for a key that does
+  not exist, so the key's owner has to confirm the tested name.
 - **All settings are baked into the image**, so the digest that the KMS binding names also covers the
   issuer and base URL. The launch policy refuses changes to the command, environment, capabilities,
   cgroup access, mounts and log redirection. Other launcher metadata stays with the operator, such as
   the shared-memory size, non-root mode and additional service accounts **[R]**
   [launch spec][gcp-launcher].
+- **The scripts mark what they create.** Setup refuses an existing resource without the mark, and teardown
+  lists what it will delete and leaves anything unmarked alone.
 - **The VM has its own network**, whose only ingress rule admits Identity-Aware Proxy. Administrators of
   the VM's project can change that rule and see the plain HTTP traffic.
 - **The provider condition checks the platform; an IAM binding checks the digest.** Allowing and
@@ -633,13 +674,13 @@ Each is scoped to one crate or directory. File them as issues after this record 
 | 3 | new `crates/sparq-attest`, `proof-methods/tee` | Extract the platform verifiers. | Existing vectors pass in both places and the crate has no proof dependency. |
 | 4 | `crates/sparq-lws-crypt` | `attested` module: traits, wrapper, errors, cache. | Fake-clock tests cover renewal, single flight, expiry, denial, and forwarding of `check_kek` and, where supported, `rewrap`. |
 | 5 | `crates/sparq-lws-crypt` | Cloud KMS provider and Confidential Space release backend. | Stub-server tests pass and context mismatch is refused. |
-| 6 | `crates/sparq-lws-crypt` | AWS instance credentials, `Recipient` and CMS decryption, NitroTPM source. | A null `Plaintext` is required when attestation is on; malformed CMS is refused; `rewrap` is refused and rotation issues new DEKs. |
+| 6 | `crates/sparq-lws-crypt` | AWS instance credentials, `Recipient` and CMS decryption, NitroTPM source. | A null `Plaintext` is required when attestation is on; malformed CMS is refused; `rewrap` is refused and rotation issues new DEKs. An optional previous key only unwraps: records under either key open, a third key is `WrongKek`, and no data key is requested from the previous one. |
 | 7 | `crates/sparq-lws-crypt` | Azure release backend with local wrapping. | Live claim paths are recorded first; a separate provider id is used. |
 | 8 | `crates/sparq-lws-core` | Settings, release-check mode, grant and export age in readiness. | A refused measurement stops startup before the data directory is opened. |
 | 9 | `crates/sparq-lws-core` | Sealed snapshot export and restore over `sparq-lws-blob-object`. | Truncated, reordered and mixed snapshots are refused; referenced blobs are retained; a restore whose freshness is unknown is refused. |
-| 10 | `deploy/aws` | Attestable image with sealed volume and the key policy in §4. | Reboot recovers acknowledged writes; an unlisted image cannot unlock the volume. An administrator and the server's role, both unattested, are each refused `Decrypt`, `GenerateDataKey`, `Encrypt`, `ReEncrypt`, `CreateGrant` and `ReplicateKey`. |
-| 11 | `crates/sparq-lws-core` | Generation record for volumes and snapshots. | Refused: an older snapshot, an older volume, a missing record and an unapproved empty start. An approved older restore is logged. |
-| 12 | `crates/sparq-lws-core`, `deploy/aws` | Procedure for withdrawing a defective measurement. | After it, neither the old KEK version nor a DEK or volume key from before it opens any live data or retained snapshot. |
+| 10 | `deploy/aws` | Attestable image with sealed volume and the key policy in §4. | Reboot recovers acknowledged writes; an unlisted image cannot unlock the volume. An administrator and the server's role, both without an attestation document, are each refused `Decrypt`, `GenerateDataKey`, `Encrypt`, `ReEncrypt`, `CreateGrant` and `ReplicateKey`; so is a document with one wrong PCR. |
+| 11 | `crates/sparq-lws-core` | Generation record for volumes and snapshots. | Refused: an older snapshot, a volume older than the record, a missing record and an unapproved empty start. An approved older restore is logged. The volume window is measured, and whether revocations wait for the record is decided. |
+| 12 | `crates/sparq-lws-core`, `deploy/aws` | Procedure for withdrawing a defective measurement. | On AWS, a server with the new and previous keys boots on old records, reseals them, and then boots without the previous key. After it, neither the old KEK nor a DEK or volume key from before it opens any live data or retained snapshot. |
 
 Tasks 4 to 6 and 12 depend on #7556 and #7559. Task 9 builds on #7557, which has merged, and is not safe to
 rely on before task 11. Task 10 depends on #7548.

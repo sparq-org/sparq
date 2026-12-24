@@ -24,7 +24,9 @@ fi
 
 BUCKET=$KEY_PROJECT-sparq-lws-kek
 WORKLOAD=sparq-lws-cs@$VM_PROJECT.iam.gserviceaccount.com
-VM_LABEL=sparq-recipe=confidential-space
+# On everything setup.sh and run.sh create: a `created-by` label, or the
+# description where a resource has no labels. Only the key ring can carry neither.
+MARK=sparq-confidential-space
 FAILED=0
 
 key() { gcloud --project "$KEY_PROJECT" --quiet "$@"; }
@@ -41,7 +43,56 @@ tolerate() {
     return 1
   fi
 }
-create() { tolerate 'already (exists|own)|ALREADY_EXISTS' "$@" >/dev/null; }
+ABSENT='not.?found|does not exist'
+
+# describe RESOURCE: print its name and mark, separated by a tab.
+describe() {
+  local labelled='value(name,labels.created-by)' described='value(name,description)'
+  case $1 in
+    account) vm iam service-accounts describe "$WORKLOAD" --format "$described" ;;
+    registry) vm artifacts repositories describe sparq-lws --location "$REGION" --format "$labelled" ;;
+    network) vm compute networks describe sparq-lws --format "$described" ;;
+    subnet) vm compute networks subnets describe sparq-lws --region "$REGION" --format "$described" ;;
+    firewall) vm compute firewall-rules describe sparq-lws-iap --format "$described" ;;
+    kek) key kms keys describe kek --keyring sparq-lws --location "$REGION" --format "$labelled" ;;
+    bucket) key storage buckets describe "gs://$BUCKET" --raw \
+      --format 'value(name,projectNumber,labels.created-by)' ;;
+    pool) key iam workload-identity-pools describe sparq-lws --location global --format "$described" ;;
+    provider) key iam workload-identity-pools providers describe attestation --location global \
+      --workload-identity-pool sparq-lws --format "$described" ;;
+  esac
+}
+
+# state_of RESOURCE: print absent, ours or foreign. Fails if Google does not say.
+state_of() {
+  local found number wanted=$'\t'$MARK
+  if [[ $1 == bucket ]]; then
+    # Bucket names are global, so an existing one may belong to another project.
+    number=$(key projects describe "$KEY_PROJECT" --format 'value(projectNumber)') || return
+    wanted=$'\t'$number$wanted
+  fi
+  found=$(tolerate "$ABSENT" describe "$1") || return
+  case $found in
+    '') echo absent ;;
+    *"$wanted") echo ours ;;
+    *) echo foreign ;;
+  esac
+}
+
+# A deleted pool stays visible, and keeps its name, for a while.
+pool_state() { key iam workload-identity-pools describe sparq-lws --location global --format 'value(state)'; }
+
+# A key that is absent usually means a wrong REGION, not one already removed:
+# Cloud KMS never deletes a key.
+require_kek() {
+  local state
+  state=$(state_of kek)
+  if [[ $state != ours ]]; then
+    echo "no key created by this recipe in $KEY_PROJECT, $REGION ($state); nothing changed" >&2
+    exit 1
+  fi
+}
+
 # Removal carries on past a failure, so one refused step cannot leave the others
 # undone; the script then exits with $FAILED.
-remove() { tolerate 'not.?found|does not exist|matched no objects' "$@" >/dev/null || FAILED=1; }
+remove() { tolerate "$ABSENT|matched no objects" "$@" >/dev/null || FAILED=1; }

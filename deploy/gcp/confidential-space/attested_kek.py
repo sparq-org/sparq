@@ -50,6 +50,7 @@ def fetch(method, url, body=None, token=None):
         with urllib.request.build_opener(NoRedirect).open(request, timeout=TIMEOUT_SECS) as reply:
             return reply.status, reply.read(MAX_RESPONSE)
     except urllib.error.HTTPError as error:
+        error.close()
         return error.code, b""
     except (OSError, http.client.HTTPException):
         raise ReleaseRefused("network failure") from None

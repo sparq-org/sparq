@@ -8,6 +8,7 @@
 # Each digest is its own binding, so an upgrade allows the new digest, hands
 # over, then revokes the old one. Both are safe to rerun. Revocation takes effect
 # after IAM propagation and does not recall a key that a process already holds.
+# Both stop if REGION has no key of this recipe, so a revoke cannot miss it.
 # shellcheck source=deploy/gcp/confidential-space/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 : "${REGION:?region}"
@@ -20,6 +21,7 @@ esac
 DIGEST=${2:-}
 [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "expected sha256:<64 hex>" >&2; exit 2; }
 
+require_kek
 NUMBER=$(key projects describe "$KEY_PROJECT" --format 'value(projectNumber)')
 MEMBER=principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/sparq-lws/attribute.image_digest/$DIGEST
 apply kms keys "$VERB-iam-policy-binding" kek --keyring sparq-lws --location "$REGION" \

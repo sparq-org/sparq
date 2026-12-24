@@ -20,7 +20,7 @@ VM=sparq-lws-cs-$(date +%s)
 
 vm compute instances create "$VM" \
   --zone "$ZONE" \
-  --labels "$VM_LABEL" \
+  --labels "created-by=$MARK" \
   --subnet sparq-lws \
   --machine-type "${MACHINE_TYPE:-c3-standard-4}" \
   --confidential-compute-type "${CC_TYPE:-TDX}" \
