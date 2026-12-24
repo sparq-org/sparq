@@ -14,7 +14,7 @@
 // OVERRIDE: flip tier/built/group via GRAPH_VIEW_TOOL_OVERRIDE — never by editing data/tools.ts.
 
 import * as React from "react";
-import { Play, Loader2, Network } from "lucide-react";
+import { Play, Loader2, Network, Undo2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -33,6 +33,8 @@ export { GRAPH_VIEW_TOOL_OVERRIDE } from "@/components/workbench/graph-view-tool
 /** The default CONSTRUCT query the tool opens with — broad enough to show the sample graph. */
 const DEFAULT_CONSTRUCT = `CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100`;
 
+const EDITOR_ID = "graph-view-query";
+
 export function GraphViewTool() {
   const { run, status, entailedTripleKeys, inferenceMode, inferenceStatus } = useEngine();
   const [query, setQuery] = React.useState(DEFAULT_CONSTRUCT);
@@ -40,6 +42,8 @@ export function GraphViewTool() {
   const [outcome, setOutcome] = React.useState<QueryOutcome | null>(null);
   // [GPT-5.6] The standalone Graph tool owns its proof overlay just as QueryWorkbench does.
   const [explainTarget, setExplainTarget] = React.useState<ExplainTarget | null>(null);
+  /** The result is a handed-over query's, cut at the number of statements it was allowed. */
+  const [limited, setLimited] = React.useState(false);
   const abortRef = React.useRef<AbortController | null>(null);
 
   // [GPT-5.6] Exact closure-minus-base membership; an asserted edge never gains why().
@@ -56,6 +60,23 @@ export function GraphViewTool() {
     setExplainTarget(null);
   }
 
+  const handoff = useHandoff("graph-view");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  const [handedQuery, setHandedQuery] = React.useState<string | null>(null);
+  /** Text a handed-over query replaced, latest last. */
+  const [replaced, setReplaced] = React.useState<readonly string[]>([]);
+  if (handoff && handoff.seq !== appliedHandoff) {
+    setAppliedHandoff(handoff.seq);
+    if (query !== handedQuery && query !== handoff.query) setReplaced([...replaced, query]);
+    setHandedQuery(handoff.query);
+    setQuery(handoff.query);
+  }
+  const restoreQuery = () => {
+    setQuery(replaced[replaced.length - 1]);
+    setReplaced(replaced.slice(0, -1));
+    document.getElementById(EDITOR_ID)?.focus();
+  };
+
   const onRun = React.useCallback(async () => {
     // A run already in flight: ignore (no parallel runs for this tool).
     if (abortRef.current) return;
@@ -71,25 +92,24 @@ export function GraphViewTool() {
     try {
       const result = await run(query, { signal: controller.signal });
       setOutcome(result.outcome);
+      setLimited(
+        query === handoff?.query &&
+          result.outcome.kind === "graph" &&
+          result.outcome.tripleCount > handoff.limit,
+      );
     } finally {
       abortRef.current = null;
       setRunning(false);
     }
-  }, [run, query]);
+  }, [run, query, handoff]);
 
-  // A query from another tool is shown and run at once: opening it here asks for the picture.
-  const handoff = useHandoff("graph-view");
-  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
-  if (handoff && handoff.seq !== appliedHandoff) {
-    setAppliedHandoff(handoff.seq);
-    setQuery(handoff.query);
-  }
+  // A query from another tool is shown and run at once, after any run already in flight.
   const ranHandoff = React.useRef(0);
   React.useEffect(() => {
-    if (!handoff || handoff.seq === ranHandoff.current) return;
+    if (!handoff || handoff.seq === ranHandoff.current || running) return;
     ranHandoff.current = handoff.seq;
-    void onRun();
-  }, [handoff, onRun]);
+    if (query === handoff.query) queueMicrotask(() => void onRun());
+  }, [handoff, onRun, running, query]);
 
   // (sq-plqfs) [SONNET-4.6] ⌘/Ctrl-Enter fires Run from within the editor.
   const onKeyDown = React.useCallback(
@@ -114,6 +134,17 @@ export function GraphViewTool() {
           LOCAL · in-tab WASM
         </Badge>
         <div className="ml-auto flex items-center gap-1.5">
+          {replaced.length > 0 ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={restoreQuery}
+              title="Put back the text that a query from another tool replaced"
+              data-graph-view-restore
+            >
+              <Undo2 className="size-3.5" aria-hidden /> Restore previous query
+            </Button>
+          ) : null}
           <Button
             size="sm"
             onClick={() => void onRun()}
@@ -133,7 +164,7 @@ export function GraphViewTool() {
           compact so the result graph fills most of the panel. */}
       <div className="flex h-28 flex-col border-b">
         <WorkbenchSparqlEditor
-          id="graph-view-query"
+          id={EDITOR_ID}
           value={query}
           onChange={setQuery}
           onKeyDown={onKeyDown}
@@ -150,7 +181,7 @@ export function GraphViewTool() {
               : "Waiting for the engine to warm…"}
           </p>
         ) : outcome.kind === "graph" ? (
-          <GraphView ntriples={outcome.ntriples} inferred={inferred} />
+          <GraphView ntriples={outcome.ntriples} inferred={inferred} moreMatch={limited} />
         ) : outcome.kind === "error" ? (
           <pre
             className="overflow-auto whitespace-pre-wrap p-3 font-mono text-xs text-destructive"
