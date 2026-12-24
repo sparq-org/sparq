@@ -149,9 +149,14 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
     let wide = if value.ieee.ty == FLOAT { widen_float(bits) } else { bits };
 
     let mut out = [unbound(); N];
-    let plain = wants(ops, DECIMAL) | wants(ops, SINGLE) | wants(ops, DOUBLE) | wants(ops, STRING);
+    let numeric = wants(ops, DECIMAL) | wants(ops, SINGLE) | wants(ops, DOUBLE);
+    // Without a numeric target, the plain spelling is already the string.
+    let direct = wants(ops, STRING) & !numeric;
+    let plain = numeric | direct;
     let mut long: Shortest = std::mem::zeroed();
-    if plain { long = digits(wide, false, scales); }
+    if plain {
+        long = if direct { digits(bits, value.ieee.ty == FLOAT, scales) } else { digits(wide, false, scales) };
+    }
 
     let mut narrow = 0;
     if wants(ops, SINGLE) {
@@ -160,7 +165,7 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
     }
     if float { narrow = bits; }
     let mut short: Shortest = std::mem::zeroed();
-    if wants(ops, SINGLE) | wants(ops, STRING) {
+    if wants(ops, SINGLE) | (wants(ops, STRING) & numeric) {
         // binary32 values print their own shortest digits as a string, and
         // so does a string cast to float. No other row reads this spelling.
         short = digits(narrow, true, scales);
@@ -171,11 +176,11 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
     // The plain spelling shared by the numeric targets.
     let mut text: BoundedVec<u8, W> = BoundedVec::new();
     if plain {
-        let n = if string { least } else { number };
+        let n = if string | direct { least } else { number };
         let (negative, mantissa, exponent, fraction) = if boolean { (false, yes as u128, 0, true) }
             else if real { (long.negative, long.mantissa, long.exponent, long.integral) }
             else { (n.negative, n.magnitude, -(n.scale as i32), string | (n.integer & (n.magnitude != 0))) };
-        text = render(negative, mantissa, exponent, fraction, false);
+        text = render(negative, mantissa, exponent, fraction & !direct, false);
     }
     // The spelling shared by the two IEEE targets, except for a string
     // which prints its own shortest exponential digits in either width.
@@ -228,7 +233,7 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
             }
         } else {
             assert(op == STRING, "cast operation");
-            out[i] = string_cast(value, text, least, long, short, boolean, yes);
+            out[i] = string_cast(value, text, direct, least, long, short, boolean, yes);
         }
     }
     out
@@ -237,19 +242,19 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
 fn long_nan(bits: u64) -> bool { (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 }
 
 fn string_cast<let L: u32, let W: u32>(
-    value: Parsed<L>, plain: BoundedVec<u8, W>, least: fixed::Value, long: Shortest, short: Shortest,
-    boolean: bool, yes: bool,
+    value: Parsed<L>, plain: BoundedVec<u8, W>, direct: bool, least: fixed::Value, long: Shortest,
+    short: Shortest, boolean: bool, yes: bool,
 ) -> TermCell {
     let single = value.cell.dt == DT_FLOAT;
     let real = value.valid & !value.exact;
     // A double drops the decimal point which a numeric cast adds to a
     // whole value. Such a value has at most fifteen digits and a sign.
-    let whole = real & !single & long.integral;
+    let whole = !direct & real & !single & long.integral;
     let mut bytes = plain.storage();
     let len = plain.len() - if whole { 2 } else { 0 };
     for i in 0..18 { if whole & (i >= len) { bytes[i] = 0; } }
     let mut text: BoundedVec<u8, W> = BoundedVec::from_parts_unchecked(bytes, len);
-    if !real | single {
+    if !direct & (!real | single) {
         let (negative, mantissa, exponent) = if value.exact {
             (least.negative, least.magnitude, -(least.scale as i32))
         } else { (short.negative, short.mantissa, short.exponent) };
@@ -365,6 +370,8 @@ fn casts_print_each_floating_width_once() {
     same(cells[2][0], typed("1.100000023841858".as_bytes(), XSD_FLOAT));
     same(cells[3][0], typed("1.100000023841858".as_bytes(), XSD_DOUBLE));
     same(cells[4][0], typed("1.1".as_bytes(), XSD_STRING));
+    let alone = project::<1, 65, 1, 328, 65>(row, [87], one_binade());
+    same(alone[0][0], cells[4][0]);
     let row = checked("-INF".as_bytes(), XSD_DOUBLE);
     let cells = project::<1, 65, 4, 328, 65>(row, [82, 83, 84, 87], one_binade());
     same(cells[0][0], unbound());
