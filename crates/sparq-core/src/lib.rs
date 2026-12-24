@@ -5445,8 +5445,8 @@ impl FreshFile {
     /// Makes the written bytes durable and puts them at the target path: sync the file
     /// (`fsync`, or `FlushFileBuffers` on Windows), [`publish_rename`] it over the target, then
     /// [`fsync_dir`] the directory. Every publication error is returned; removing the temporary
-    /// file after a failure is best effort. In a staged base the syncs wait for its barrier
-    /// ([`staged_sync`]).
+    /// file after a failure is best effort. In a staged base the syncs are left to its barrier,
+    /// except that the file's write-out is started here ([`staged_sync::sync_contents`]).
     pub(crate) fn commit(self) -> std::io::Result<()> {
         self.commit_with(publish_rename)
     }
@@ -5470,17 +5470,20 @@ impl FreshFile {
             },
             _ => file,
         };
-        if !staged_sync::covers_file(&self.path) {
-            if let Err(e) = file.sync_all() {
-                drop(file);
+        let step = staged_sync::sync_contents(&file, &self.path);
+        drop(file);
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => {
                 std::fs::remove_file(&self.tmp).ok();
                 return Err(e);
             }
-            #[cfg(test)]
+        };
+        #[cfg(test)]
+        if step == "file-synced" {
             crash::synced(&self.tmp);
-            fault_point("file-synced", &self.path)?;
         }
-        drop(file);
+        fault_point(step, &self.path)?;
         if let Err(e) = publish(&self.tmp, &self.path) {
             std::fs::remove_file(&self.tmp).ok();
             return Err(e);
@@ -7149,7 +7152,9 @@ where
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
     create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
-    // From here to `finish`, every sync below `new_dir` is left to one barrier (`staged_sync`).
+    // From here to `finish`, every sync below `new_dir` is left to one barrier (`staged_sync`),
+    // which knows only the files written as a `FreshFile`: `write_new_base` may put no others
+    // there, save empty ones.
     let sync = staged_sync::StagedSync::begin(&new_dir).map_err(unchanged)?;
     write_marker(&new_dir, role, &id).map_err(unchanged)?;
     write_new_base(&new_dir, role).map_err(unchanged)?;
@@ -7161,9 +7166,6 @@ where
         None
     };
     sync.finish().map_err(unchanged)?;
-    // Also where an aborted ext4 journal or a shut-down xfs answers with an error that older
-    // kernels drop from `syncfs`.
-    fsync_dir(&new_dir).map_err(unchanged)?;
     Ok(StagedBase {
         dir: dir.to_path_buf(),
         new_dir,

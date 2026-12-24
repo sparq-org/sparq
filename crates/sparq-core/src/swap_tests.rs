@@ -845,6 +845,9 @@ impl Drop for Barrier {
     }
 }
 
+/// Whether the platform syncs directories (`fsync_dir`): Windows writes the renames through.
+const SYNCS_DIRS: bool = !cfg!(windows);
+
 /// How many syncs a compaction of `graphs` small named graphs makes with one of them changed.
 fn compaction_syncs(graphs: usize) -> usize {
     let root = scratch(&format!("sync-count-{graphs}"));
@@ -880,12 +883,48 @@ fn one_filesystem_sync_covers_any_number_of_named_graphs() {
     assert_eq!(compaction_syncs(2), compaction_syncs(40));
 }
 
-/// Without a filesystem-wide barrier, each packed graph costs one sync each of its base, its
-/// marker and its directory.
+/// Without a filesystem-wide barrier, each packed graph costs one sync each of its base and its
+/// marker, and of its directory where the platform syncs those.
 #[test]
-fn the_file_by_file_barrier_syncs_nothing_twice() {
+fn the_file_by_file_barrier_costs_each_graph_its_own_syncs() {
     let _barrier = Barrier::force(false);
-    assert_eq!(compaction_syncs(12) - compaction_syncs(2), 10 * 3);
+    let each = if SYNCS_DIRS { 3 } else { 2 };
+    assert_eq!(compaction_syncs(12) - compaction_syncs(2), 10 * each);
+}
+
+/// Either barrier syncs each staged file and directory exactly once, the staging directory
+/// itself included, and `syncfs` runs once.
+#[test]
+fn a_barrier_syncs_nothing_twice() {
+    for &whole in Barrier::ALL {
+        let root = scratch(&format!("staged-once-{whole}"));
+        let dir = root.join("g");
+        let mut g = open_with_logged_update(&dir);
+        let _barrier = Barrier::force(whole);
+        let staged = staging_path(&dir, "compact-new");
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (log, live) = (seen.clone(), dir.clone());
+        let mut publishing = false;
+        fault::observe(move |step, path| {
+            publishing |= step == "rename" && path == live;
+            let synced = matches!(step, "file-synced" | "dir-synced" | "filesystem-synced");
+            // The staging record is synced as the directory is made.
+            if !publishing && synced && path.starts_with(&staged) && !path.ends_with(STAGING_MARKER)
+            {
+                log.borrow_mut().push((step.to_owned(), path.to_owned()));
+            }
+        });
+        g.compact().unwrap();
+        fault::disarm();
+        let mut seen = seen.take();
+        let steps = seen.len();
+        assert!(steps > 0);
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), steps, "synced twice");
+        drop(g);
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
 
 /// Every file and directory in `dir`, itself included; `true` for a directory.
@@ -926,6 +965,9 @@ fn a_staged_base_is_durable_before_the_first_rename() {
                     whole
                 );
                 for (is_dir, path) in tree(&staged) {
+                    if is_dir && !SYNCS_DIRS {
+                        continue;
+                    }
                     // The record is synced before the staging directory gets its name, and
                     // the lock file has no contents.
                     if path.ends_with(STAGING_MARKER) || path.ends_with(dir_lock::INSIDE_LOCK) {
@@ -941,6 +983,12 @@ fn a_staged_base_is_durable_before_the_first_rename() {
                         "{} was synced too early",
                         path.display()
                     );
+                    // The barrier reports no failure to allocate a file's blocks: that is
+                    // asked for through the descriptor that wrote it.
+                    let started = seen[..synced]
+                        .iter()
+                        .any(|(s, p)| s == "writeback-started" && *p == path);
+                    assert_eq!(started, whole && !is_dir, "{}", path.display());
                 }
                 done.set(true);
             }
@@ -975,9 +1023,12 @@ fn a_crash_around_the_staged_barrier_leaves_the_old_or_the_new_base() {
             let fresh = Graph::load_dataset(nq, "nquads").unwrap();
             let _barrier = Barrier::force(whole);
             let new_dir = staging_path(&dir, "compact-new");
+            let child = new_dir.join("named").join("0");
             let (step, path) = match at {
-                "child-synced" => ("dir-synced", new_dir.join("named").join("0")),
-                "root-synced" => ("dir-synced", new_dir),
+                "child-synced" if SYNCS_DIRS => ("dir-synced", child),
+                "root-synced" if SYNCS_DIRS => ("dir-synced", new_dir),
+                "child-synced" => ("file-synced", child.join(STORE_MARKER)),
+                "root-synced" => ("file-synced", new_dir.join("dict-meta.bin")),
                 "first-rename" => ("rename", dir.clone()),
                 _ => ("rename", new_dir),
             };
@@ -1002,27 +1053,37 @@ fn a_crash_around_the_staged_barrier_leaves_the_old_or_the_new_base() {
     }
 }
 
-/// A failed barrier refuses the compaction and leaves the graph as it was; the syncs of what
-/// is written next are not postponed.
+/// A failed sync of a staged file, or of a directory by the barrier, refuses the compaction and
+/// leaves the graph as it was; the syncs of what is written next are not postponed.
 #[test]
-fn a_failed_staged_barrier_keeps_the_old_base_and_ends_the_postponement() {
+fn a_failed_staged_sync_keeps_the_old_base_and_ends_the_postponement() {
     for &whole in Barrier::ALL {
-        let root = scratch(&format!("staged-fail-{whole}"));
-        let dir = root.join("g");
-        let mut g = open_with_logged_update(&dir);
-        let new_dir = staging_path(&dir, "compact-new");
-        let barrier = Barrier::force(whole);
-        let child = new_dir.join("named").join("1");
-        fault::fail_when(move |step, p| step == "dir-synced" && p == child);
-        assert!(g.compact().is_err());
-        assert_eq!(fault::disarm(), 1);
-        assert!(!g.is_frozen());
-        assert!(!staged_sync::covers_dir(&new_dir) && !staged_sync::covers_file(&new_dir));
-        drop(barrier);
-        g.compact().unwrap();
-        drop(g);
-        assert_intact(&dir);
-        std::fs::remove_dir_all(&root).ok();
+        for of_file in [true, false] {
+            if !of_file && !SYNCS_DIRS {
+                continue;
+            }
+            let root = scratch(&format!("staged-fail-{whole}-{of_file}"));
+            let dir = root.join("g");
+            let mut g = open_with_logged_update(&dir);
+            let new_dir = staging_path(&dir, "compact-new");
+            let barrier = Barrier::force(whole);
+            let child = new_dir.join("named").join("1");
+            let (at, path) = match (of_file, whole) {
+                (true, true) => ("writeback-started", child.join(STORE_MARKER)),
+                (true, false) => ("file-synced", child.join(STORE_MARKER)),
+                (false, _) => ("dir-synced", child),
+            };
+            fault::fail_when(move |step, p| step == at && p == path);
+            assert!(g.compact().is_err());
+            assert_eq!(fault::disarm(), 1);
+            assert!(!g.is_frozen());
+            assert!(!staged_sync::covers_dir(&new_dir));
+            drop(barrier);
+            g.compact().unwrap();
+            drop(g);
+            assert_intact(&dir);
+            std::fs::remove_dir_all(&root).ok();
+        }
     }
 }
 
