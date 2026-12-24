@@ -17,6 +17,8 @@ use crate::{load, Fault, LogFile, LogKind};
 pub struct Agent {
     pub subject: String,
     pub client: Option<String>,
+    /// Who authenticated `subject`.
+    pub issuer: Option<String>,
     pub origin: Option<String>,
 }
 

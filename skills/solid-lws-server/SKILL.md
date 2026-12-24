@@ -580,7 +580,9 @@ ETags, so equal bodies need not have equal tags.
 ## Authenticate requests
 
 Except for public reads and discovery/health routes, requests pass through
-Solid-OIDC access-token verification and DPoP proof verification, then WAC.
+Solid-OIDC access-token verification and DPoP proof verification, then WAC (or, in a build with
+the default-off `acp` feature and `SOLID_SERVER_ACCESS_CONTROL=acp`, Access Control Policy: see
+[access-control-policy.md](references/access-control-policy.md)).
 Supply both headers:
 
 ```text

@@ -2339,6 +2339,7 @@ async fn crdt_room_appends_keep_their_feed_through_background_selection() {
                 sparq_lws_ysync::Agent {
                     subject: test_store::OWNER.into(),
                     client: None,
+                    issuer: None,
                     origin: None,
                 },
             )

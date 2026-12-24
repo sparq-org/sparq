@@ -109,6 +109,16 @@ pub enum ServerError {
     /// included. Maps to 503 + `Retry-After` if a bounded restart still loses the race.
     #[error("resource changed during read")]
     ResourceChanged,
+
+    /// An access decision could not be made now (a store fault, or a policy evaluation that ran out
+    /// of time). Neither a grant nor a denial: 503 + `Retry-After`.
+    #[error("authorization unavailable: {0}")]
+    AuthorizationUnavailable(String),
+
+    /// An access control document this server could not evaluate, refused before it is stored
+    /// because storing it would withhold every grant below it, its writer's Control included.
+    #[error("unusable access control document: {0}")]
+    UnusableAccessControl(String),
 }
 
 impl ServerError {
@@ -126,7 +136,9 @@ impl ServerError {
             ServerError::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
             ServerError::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             ServerError::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
-            ServerError::UnprocessablePatch(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ServerError::UnprocessablePatch(_) | ServerError::UnusableAccessControl(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             ServerError::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ServerError::Storage(_)
             | ServerError::InvalidMetadata(_)
@@ -134,7 +146,9 @@ impl ServerError {
             ServerError::InsufficientStorage | ServerError::ServicePoolFull => {
                 StatusCode::INSUFFICIENT_STORAGE
             }
-            ServerError::ResourceChanged => StatusCode::SERVICE_UNAVAILABLE,
+            ServerError::ResourceChanged | ServerError::AuthorizationUnavailable(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 }
@@ -172,8 +186,11 @@ impl IntoResponse for ServerError {
             _ => "bad request",
         };
         let mut resp = (status, public_body).into_response();
-        if matches!(self, ServerError::ResourceChanged) {
-            // The resource is being rewritten right now; an immediate retry will normally succeed.
+        if matches!(
+            self,
+            ServerError::ResourceChanged | ServerError::AuthorizationUnavailable(_)
+        ) {
+            // The condition is expected to pass; an immediate retry will normally succeed.
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static("1"),

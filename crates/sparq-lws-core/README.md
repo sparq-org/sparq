@@ -76,7 +76,8 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
   JSON-LD `profile` parameter (expanded / compacted forms echoed in `Content-Type`;
   compaction is local and context-free — nothing fetched).
 - **Access control** — WAC (`acl:`) evaluated against the SPARQ-authoritative
-  store, with an ACL decision cache; public-read fast path.
+  store, with an ACL decision cache; public-read fast path. Access Control Policy (`.acr`)
+  instead, with the `acp` feature.
 - **WAC-scoped query endpoint** — default-on, query-only
   `GET`/`POST /sparql` for SELECT, ASK, and CONSTRUCT. Each request rebuilds a
   named-graph-per-readable-resource dataset; the default graph is empty and
@@ -104,6 +105,7 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
   - `odrl-authz` (off, sq-elg47) — the native ODRL policy gate seam on the
     read/query path (`authz::odrl`, via `LdpState::set_odrl_gate`; deny-overrides /
     permit-extends over the WAC decision, fail-closed).
+  - `acp` (off) — Access Control Policy on the Solid surface, decided by `sparq-solid`'s engine (`authz::acp`); `SOLID_SERVER_ACCESS_CONTROL=acp` selects it over WAC. See [Access Control Policy](../../skills/solid-lws-server/references/access-control-policy.md).
   - `trust-graph` (off, sq-hed3q) — the LIBRARY-only trust-graph admission seam (`authz::trust_admit`); NOT handler-wired. Research prototype (sq-qhy4).
 
 ## 📚 Learn more

@@ -155,3 +155,11 @@
   crate: "sparq-lws-core"
   features: "crdt-sync,odrl-authz"
   test: true
+
+# Access Control Policy on the Solid surface (src/authz/acp.rs): parity with the engine over
+# random ACR trees, and tests/acp_http.rs, which puts every authorizing path under it. With
+# crdt-sync, so that the collaboration relay is one of them.
+- name: "sparq-lws-core (acp + crdt-sync)"
+  crate: "sparq-lws-core"
+  features: "acp,crdt-sync"
+  test: true

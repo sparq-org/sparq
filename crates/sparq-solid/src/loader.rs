@@ -405,7 +405,7 @@ fn speaks_for(t: &[Term; 3], graph_iri: &str) -> bool {
 
 /// The ACP edges along which a control document depends on the document defining the
 /// object: the access controls, policies and matchers ACP evaluation reads.
-const ACP_DEPENDENCY_PREDICATES: [&str; 6] = [
+pub const ACP_DEPENDENCY_PREDICATES: [&str; 6] = [
     "http://www.w3.org/ns/solid/acp#accessControl",
     "http://www.w3.org/ns/solid/acp#memberAccessControl",
     "http://www.w3.org/ns/solid/acp#apply",

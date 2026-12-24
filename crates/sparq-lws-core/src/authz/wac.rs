@@ -60,7 +60,7 @@ use super::acl::{
     agent_group_iris, group_document_iri, group_has_member, modes_for, satisfies, AclScope,
     Requester,
 };
-use super::mode::{is_acl_resource, AccessMode, ACL_SUFFIX};
+use super::mode::{AccessMode, ACL_SUFFIX};
 use super::wac_allow::EffectivePermissions;
 
 /// The outcome of an authorization decision.
@@ -358,19 +358,7 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
     /// ACL-resource authorization. Exactly the candidates the (private, sequential)
     /// `resolve_effective_acl` walk visits, in the same order.
     pub fn read_plan_candidates(&self, target: &str) -> Vec<AclCandidate> {
-        let protected = self.protected_resource(target);
-        let mut candidates = Vec::with_capacity(4);
-        candidates.push(AclCandidate {
-            acl: self.acl_for(&protected),
-            governed: protected.clone(),
-        });
-        for ancestor in self.ancestors_nearest_first(&protected) {
-            candidates.push(AclCandidate {
-                acl: self.acl_for(&ancestor),
-                governed: ancestor,
-            });
-        }
-        candidates
+        acl_candidates(&self.base_url, target)
     }
 
     /// Single-pass READ authorization over an ALREADY-FETCHED read plan (read-2): identical
@@ -849,20 +837,13 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
     /// (pre-1970, impossible in practice) yields 0 — the cache then treats every entry as old (a miss),
     /// which is the SAFE direction (re-read + re-parse, never a stale hit).
     fn now_secs() -> i64 {
-        crate::clock::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
+        crate::clock::epoch_secs()
     }
 
     /// The protected resource an `.acl` target governs: for an `.acl` IRI, strip the trailing `.acl`
     /// (Control of the governed resource gates its ACL); otherwise the target itself.
     fn protected_resource(&self, target: &str) -> String {
-        if is_acl_resource(target) {
-            target[..target.len() - ACL_SUFFIX.len()].to_string()
-        } else {
-            target.to_string()
-        }
+        protected_resource(target)
     }
 
     /// The ACL identifier for a resource: `<document>.acl` and `<container>/.acl`. For a container
@@ -876,26 +857,62 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
     /// container `https://pod/a/b/`: `[https://pod/a/, https://pod/]` (its own ACL is checked
     /// separately, so its PARENT is the first ancestor). The root has no ancestors.
     fn ancestors_nearest_first(&self, resource: &str) -> Vec<String> {
-        let root = format!("{}/", self.base_url.trim_end_matches('/'));
-        let mut ancestors: Vec<String> = Vec::new();
-        if resource == root {
-            return ancestors;
-        }
-        // The immediate parent of `resource`. For a container, drop its own trailing slash first.
-        let mut current = resource.strip_suffix('/').unwrap_or(resource);
-        while current.len() > root.len() {
-            let Some(slash) = current.rfind('/') else {
-                break;
-            };
-            ancestors.push(current[..=slash].to_owned());
-            current = &current[..slash];
-        }
-        // Ensure the root is included (the loop stops once `current` reaches the root length).
-        if ancestors.last().map(String::as_str) != Some(root.as_str()) {
-            ancestors.push(root);
-        }
-        ancestors
+        ancestors_nearest_first(&self.base_url, resource)
     }
+}
+
+/// See [`WacAuthorizer::protected_resource`].
+fn protected_resource(target: &str) -> String {
+    target
+        .strip_suffix(ACL_SUFFIX)
+        .unwrap_or(target)
+        .to_string()
+}
+
+/// See [`WacAuthorizer::read_plan_candidates`].
+pub(super) fn acl_candidates(base_url: &str, target: &str) -> Vec<AclCandidate> {
+    control_chain(base_url, protected_resource(target), ACL_SUFFIX)
+}
+
+/// The control documents that can govern `protected`, nearest first: its own, then its ancestors'.
+/// Both access control systems name them alike, `<resource>` plus `suffix`.
+pub(super) fn control_chain(base_url: &str, protected: String, suffix: &str) -> Vec<AclCandidate> {
+    let ancestors = ancestors_nearest_first(base_url, &protected);
+    let mut candidates = Vec::with_capacity(4);
+    candidates.push(AclCandidate {
+        acl: format!("{protected}{suffix}"),
+        governed: protected,
+    });
+    for ancestor in ancestors {
+        candidates.push(AclCandidate {
+            acl: format!("{ancestor}{suffix}"),
+            governed: ancestor,
+        });
+    }
+    candidates
+}
+
+/// See [`WacAuthorizer::ancestors_nearest_first`].
+fn ancestors_nearest_first(base_url: &str, resource: &str) -> Vec<String> {
+    let root = format!("{}/", base_url.trim_end_matches('/'));
+    let mut ancestors: Vec<String> = Vec::new();
+    if resource == root {
+        return ancestors;
+    }
+    // The immediate parent of `resource`. For a container, drop its own trailing slash first.
+    let mut current = resource.strip_suffix('/').unwrap_or(resource);
+    while current.len() > root.len() {
+        let Some(slash) = current.rfind('/') else {
+            break;
+        };
+        ancestors.push(current[..=slash].to_owned());
+        current = &current[..slash];
+    }
+    // Ensure the root is included (the loop stops once `current` reaches the root length).
+    if ancestors.last().map(String::as_str) != Some(root.as_str()) {
+        ancestors.push(root);
+    }
+    ancestors
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use axum::response::Response;
 use oxrdf::NamedNode;
 
 use crate::auth::VerifiedToken;
-use crate::authz::{is_acl_resource, AccessMode, ReadDecision, WacAuthorizer};
+use crate::authz::{AccessMode, Caller, ReadDecision};
 use crate::error::ServerError;
 use crate::ldp::content::{classify, parse_to_triples};
 use crate::ldp::handler::LdpState;
@@ -111,43 +111,28 @@ async fn assemble_authorized_dataset<S: Store>(
         }
     }
 
-    // ACL auxiliaries are deliberately absent from `ldp:contains`; derive each
-    // candidate so a Control-holder sees the same ACL resource that LDP GET does.
+    // Access control documents are deliberately absent from `ldp:contains`; derive each
+    // candidate so a Control-holder sees the same document that LDP GET does.
     let mut candidates = contained.clone();
     for resource in contained {
-        if !is_acl_resource(&resource) {
-            candidates.insert(format!("{resource}.acl"));
+        if !state.access_control().is_control_document(&resource) {
+            candidates.insert(state.access_control().control_document_of(&resource));
         }
     }
 
-    let wac = WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
+    let caller = Caller::new(token, origin);
     let mut nquads = String::new();
     let mut graph_names = Vec::new();
     'candidates: for (scope, resource) in candidates.into_iter().enumerate() {
-        let required = if is_acl_resource(&resource) {
-            AccessMode::Control
-        } else {
-            AccessMode::Read
-        };
-        let acl_candidates = wac.read_plan_candidates(&resource);
-        let acl_iris = acl_candidates
-            .iter()
-            .map(|candidate| candidate.acl.clone())
-            .collect::<Vec<_>>();
+        let required = state.required_mode(&resource, AccessMode::Read);
         let mut restarts = 0;
         let (format, body) = 'attempt: loop {
-            let Ok(plan) = state.store.read_plan(&resource, &acl_iris).await else {
-                continue 'candidates;
+            let planned = match state.plan_read(&resource).await {
+                Ok(planned) => planned,
+                Err(e @ ServerError::AuthorizationUnavailable(_)) => return Err(e),
+                Err(_) => continue 'candidates,
             };
-            let decision = wac
-                .authorize_read_planned(
-                    required,
-                    token.web_id.as_deref(),
-                    origin,
-                    &acl_candidates,
-                    &plan.acls,
-                )
-                .await;
+            let decision = state.decide_read(&planned, required, &caller).await;
             // A governing ACL rewritten (and its bytes reclaimed) under the walk surfaces as
             // `ResourceChanged`. That is NOT a denial: treating it as one would silently drop a
             // readable graph from a successful answer (wrong counts, false ASK). Restart this
@@ -157,7 +142,10 @@ async fn assemble_authorized_dataset<S: Store>(
                     restarts += 1;
                     continue 'attempt;
                 }
-                Err(ServerError::ResourceChanged) => return Err(ServerError::ResourceChanged),
+                // Undecided for now is no denial either.
+                Err(
+                    e @ (ServerError::ResourceChanged | ServerError::AuthorizationUnavailable(_)),
+                ) => return Err(e),
                 other => other,
             };
             let admitted = matches!(decision, Ok(ReadDecision::Allow(_)));
@@ -181,7 +169,7 @@ async fn assemble_authorized_dataset<S: Store>(
             if !admitted {
                 continue 'candidates;
             }
-            let Some(meta) = plan.target else {
+            let Some(meta) = planned.plan.target else {
                 continue 'candidates;
             };
             // RDF eligibility from the authorized metadata BEFORE any byte fetch: a readable

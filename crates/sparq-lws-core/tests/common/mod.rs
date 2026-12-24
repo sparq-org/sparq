@@ -88,13 +88,23 @@ pub fn mint_access_token(issuer_key: &KeyKit, cnf_jkt: &str) -> String {
 /// cross-visitor overwrite/delete, where the grant is `acl:AuthenticatedAgent` so the
 /// identities must genuinely differ for the assertion to mean anything).
 pub fn mint_access_token_for(issuer_key: &KeyKit, cnf_jkt: &str, webid: &str) -> String {
+    mint_access_token_from(issuer_key, cnf_jkt, webid, CLIENT_ID)
+}
+
+/// As [`mint_access_token_for`], obtained through the client `client_id`.
+pub fn mint_access_token_from(
+    issuer_key: &KeyKit,
+    cnf_jkt: &str,
+    webid: &str,
+    client_id: &str,
+) -> String {
     let header = json!({ "alg": "ES256", "typ": "at+jwt" });
     let iat = now();
     let claims = json!({
         "iss": ISSUER,
         "sub": webid,
         "jti": format!("at-{}", next_id()),
-        "client_id": CLIENT_ID,
+        "client_id": client_id,
         "aud": BASE_URL,
         "webid": webid,
         "cnf": { "jkt": cnf_jkt },

@@ -437,6 +437,10 @@ odrl-authz = ["dep:sparq-policy"]
 # `ldp::handler`; hot-path wiring is a separate soundness-sensitive follow-up. RESEARCH prototype,
 # clear path: no privacy / unlinkability / anonymity / ZK-soundness claim (sq-qhy4).
 trust-graph = ["dep:sparq-solid", "dep:sparq-trust", "dep:sparq-zk"]
+# Opt-in Access Control Policy (ACP) for the Solid surface: `.acr` documents decided by
+# `sparq-solid`'s engine (`authz::acp`). `SOLID_SERVER_ACCESS_CONTROL=acp` selects it; Web Access
+# Control stays the default. OFF by default, so `sparq-solid` stays out of the default build.
+acp = ["dep:sparq-solid", "dep:sparq-core"]
 # Opt-in REMOTE backend (sq-gg0qq.3): the live `HttpSparqClient` (`src/store/http.rs`) — a SPARQL
 # 1.1 Protocol client over a remote SPARQ `/sparql` endpoint, selected at runtime by
 # `PSS_SPARQ_BACKEND=http`. OFF by default: in-workspace builds talk to the engine in-process

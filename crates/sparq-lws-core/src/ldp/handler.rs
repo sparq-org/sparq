@@ -39,7 +39,10 @@ use oxrdf::{NamedNode, Triple};
 
 use crate::acl_cache::AclCache;
 use crate::auth::VerifiedToken;
-use crate::authz::wac::{Decision, ReadDecision, WacAuthorizer};
+#[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+use crate::authz::acp::AcpAuthorizer;
+use crate::authz::system::{AccessControl, Caller, Planned};
+use crate::authz::wac::{AclCandidate, Decision, ReadDecision, WacAuthorizer};
 use crate::authz::wac_allow::wac_allow_header;
 use crate::authz::{mode_for_operation, AccessMode};
 use crate::error::ServerError;
@@ -178,6 +181,9 @@ pub struct LdpState<S: Store> {
     /// `SOLID_SERVER_ACL_CACHE_CAPACITY=0` ([`AclCache::disabled`]) yields byte-identical pre-cache
     /// behaviour. Configured at router assembly via [`set_acl_cache`](Self::set_acl_cache).
     pub acl_cache: AclCache,
+    /// The access control system every authorizing path of this server uses (see
+    /// [`access_control`](Self::access_control)).
+    access_control: AccessControl,
     /// [SONNET-4.6] sq-elg47: the opt-in ODRL policy gate consulted AFTER the WAC decision on the
     /// read/query path (deny-overrides, permit-extends — see [`crate::authz::odrl`]). `None` (the
     /// default) is behaviour-identical to the feature being off; attached at router assembly via
@@ -242,6 +248,7 @@ impl<S: Store> LdpState<S> {
                 base_url,
                 www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),
                 acl_cache: AclCache::new(crate::acl_cache::DEFAULT_ACL_CACHE_CAPACITY),
+                access_control: AccessControl::default(),
                 discovery_link_values,
             }
         }
@@ -267,6 +274,7 @@ impl<S: Store> LdpState<S> {
             // Default-on: the ACL cache is enabled at the default capacity. `main.rs` overrides this
             // from `SOLID_SERVER_ACL_CACHE_CAPACITY` at router assembly (`=0` ⇒ disabled).
             acl_cache: AclCache::new(crate::acl_cache::DEFAULT_ACL_CACHE_CAPACITY),
+            access_control: AccessControl::default(),
             #[cfg(feature = "odrl-authz")]
             odrl_gate: None,
             discovery_link_values,
@@ -284,6 +292,17 @@ impl<S: Store> LdpState<S> {
     /// capacity / disable it). The default constructors already enable it at the default capacity.
     pub fn set_acl_cache(&mut self, acl_cache: AclCache) {
         self.acl_cache = acl_cache;
+    }
+
+    /// Select the access control system (router assembly). The default is Web Access Control.
+    pub fn set_access_control(&mut self, access_control: AccessControl) {
+        self.access_control = access_control;
+    }
+
+    /// The access control system in force. Naming a control document, or asking what a name may
+    /// do, goes through this; a decision goes through [`decide`](Self::decide) and its siblings.
+    pub fn access_control(&self) -> &AccessControl {
+        &self.access_control
     }
 
     /// [SONNET-4.6] sq-elg47: attach the ODRL read/query gate (router assembly / embedder seam).
@@ -325,13 +344,161 @@ impl<S: Store> LdpState<S> {
         self.discovery_link_values = build_discovery_link_values(&self.base_url);
     }
 
-    /// Invalidate the cached parse of an ACL resource after a successful WRITE / DELETE of it (belt-and-
-    /// braces — the `(acl-iri, etag)` gate already prevents serving a rotated ACL stale, but freeing the
-    /// slot on a mutation is cheap and makes a delete take effect immediately). A no-op for a
-    /// non-`.acl` target or a disabled cache.
-    fn invalidate_acl_if_acl(&self, target_iri: &str) {
-        if crate::authz::is_acl_resource(target_iri) {
+    /// Drop what is cached of an access control document after a successful WRITE / DELETE of it
+    /// (belt-and-braces — the version gate already prevents serving a rotated document stale, but
+    /// freeing the slot on a mutation is cheap and makes a delete take effect immediately). A no-op
+    /// for any other target.
+    fn invalidate_if_control_document(&self, target_iri: &str) {
+        if self.access_control.is_control_document(target_iri) {
             self.acl_cache.invalidate(target_iri);
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            if let AccessControl::Acp(views) = &self.access_control {
+                views.invalidate(target_iri);
+            }
+        }
+    }
+
+    /// The mode an operation needing `mode` requires on `iri`: Control when `iri` names an access
+    /// control document, whatever the operation.
+    pub(crate) fn required_mode(&self, iri: &str, mode: AccessMode) -> AccessMode {
+        if self.access_control.is_control_document(iri) {
+            AccessMode::Control
+        } else {
+            mode
+        }
+    }
+
+    /// Whether `granted` lets the requester read `target_iri`'s representation: Control for an
+    /// access control document, else Read.
+    fn may_read(&self, target_iri: &str, granted: &std::collections::BTreeSet<AccessMode>) -> bool {
+        granted.contains(&self.required_mode(target_iri, AccessMode::Read))
+    }
+
+    /// Fetch, in ONE round-trip, `target`'s metadata and the presence of every document that can
+    /// govern it.
+    pub(crate) async fn plan_read(&self, target: &str) -> Result<Planned, ServerError> {
+        let candidates = self.access_control.candidates(&self.base_url, target);
+        self.plan(target, candidates).await
+    }
+
+    async fn plan(
+        &self,
+        target: &str,
+        candidates: Vec<AclCandidate>,
+    ) -> Result<Planned, ServerError> {
+        let documents: Vec<String> = candidates.iter().map(|c| c.acl.clone()).collect();
+        let plan = self.store.read_plan(target, &documents).await;
+        #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+        let plan = match self.access_control {
+            AccessControl::Acp(_) => plan.map_err(crate::authz::acp::unavailable),
+            AccessControl::Wac => plan,
+        };
+        Ok(Planned {
+            candidates,
+            plan: plan?,
+        })
+    }
+
+    /// Decide a read over [`plan_read`](Self::plan_read)'s answer, with both `WAC-Allow` audiences.
+    pub(crate) async fn decide_read(
+        &self,
+        planned: &Planned,
+        required: AccessMode,
+        caller: &Caller<'_>,
+    ) -> Result<ReadDecision, ServerError> {
+        match &self.access_control {
+            AccessControl::Wac => {
+                WacAuthorizer::with_cache(&self.store, &self.base_url, &self.acl_cache)
+                    .authorize_read_planned(
+                        required,
+                        caller.web_id,
+                        caller.origin,
+                        &planned.candidates,
+                        &planned.plan.acls,
+                    )
+                    .await
+            }
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            AccessControl::Acp(views) => {
+                AcpAuthorizer::new(&self.store, &self.base_url, views)
+                    .authorize_read(required, caller, &planned.candidates, &planned.plan.acls)
+                    .await
+            }
+        }
+    }
+
+    /// Decide `required` on `target` for a path that is not the LDP request path itself
+    /// (notifications, collaboration). WAC walks its candidates one by one here, which decides the
+    /// same as the planned walk.
+    pub(crate) async fn decide(
+        &self,
+        target: &str,
+        required: AccessMode,
+        caller: &Caller<'_>,
+    ) -> Result<Decision, ServerError> {
+        match &self.access_control {
+            AccessControl::Wac => {
+                WacAuthorizer::with_cache(&self.store, &self.base_url, &self.acl_cache)
+                    .authorize(target, required, caller.web_id, caller.origin)
+                    .await
+            }
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            AccessControl::Acp(_) => self.authorize_planned_iri(target, required, caller).await,
+        }
+    }
+
+    /// Append the `Link: <document>; rel="acl"` that names the access control document of `iri`
+    /// (Solid Protocol §4.3.1): `…/c/` → `…/c/.acl`, `…/r` → `…/r.acl`, or `.acr` under ACP. An
+    /// access control resource is typed as one besides (ACP §7.2). Skipped if the value cannot be
+    /// header-encoded.
+    fn add_acl_link(&self, headers: &mut HeaderMap, iri: &str) {
+        let value = format!(
+            "<{}>; rel=\"acl\"",
+            self.access_control.control_document_of(iri)
+        );
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            headers.append(header::LINK, v);
+        }
+        #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+        if self.names_acr(iri) {
+            headers.append(header::LINK, crate::authz::acp::LINK_TYPE_ACR);
+        }
+    }
+
+    /// [`add_acl_link`](Self::add_acl_link) on a response to something other than a read: ACP
+    /// §7.1 asks for it on every response, WAC on reads only.
+    fn advertise_access_control(&self, response: &mut Response, iri: &str) {
+        if !matches!(self.access_control, AccessControl::Wac) {
+            self.add_acl_link(response.headers_mut(), iri);
+        }
+    }
+
+    /// Whether `iri` names an access control resource the system in force reads.
+    #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+    fn names_acr(&self, iri: &str) -> bool {
+        matches!(self.access_control, AccessControl::Acp(_))
+            && iri.ends_with(crate::authz::acp::ACR_SUFFIX)
+    }
+
+    /// Refuse to store a document as the access control document `iri` when the system in force
+    /// could not evaluate it. WAC reads such a document as one that grants nothing.
+    async fn check_control_document(
+        &self,
+        iri: &str,
+        content_type: &str,
+        body: &Bytes,
+    ) -> Result<(), ServerError> {
+        let _ = (iri, content_type, body);
+        match &self.access_control {
+            AccessControl::Wac => Ok(()),
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            AccessControl::Acp(views) if self.names_acr(iri) => {
+                AcpAuthorizer::new(&self.store, &self.base_url, views)
+                    .check_document(iri, content_type, body)
+                    .await
+            }
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            AccessControl::Acp(_) => Ok(()),
         }
     }
 
@@ -391,27 +558,17 @@ impl<S: Store> LdpState<S> {
         token: &VerifiedToken,
         origin: Option<&str>,
     ) -> Result<(crate::authz::EffectivePermissions, Option<ResourceMeta>), ServerError> {
-        // The required read mode, with the `.acl`→Control override (an `.acl` is governed by Control
-        // regardless of the operation) — matching `authorize`/`authorize_mode` exactly.
-        let required = if crate::authz::is_acl_resource(&target.iri) {
-            AccessMode::Control
-        } else {
-            mode_for_operation(method, &target.iri, target.is_container)
-        };
-        let wac = WacAuthorizer::with_cache(&self.store, &self.base_url, &self.acl_cache);
-        // ONE combined round-trip: the target row is the RAW target (the bytes to serve); the ACL
+        // The required read mode, with the control-document→Control override — matching
+        // `authorize`/`authorize_mode` exactly.
+        let required = self.required_mode(
+            &target.iri,
+            mode_for_operation(method, &target.iri, target.is_container),
+        );
+        // ONE combined round-trip: the target row is the RAW target (the bytes to serve); the
         // candidates derive from the PROTECTED resource (the design's two IRI roles).
-        let candidates = wac.read_plan_candidates(&target.iri);
-        let acl_iris: Vec<String> = candidates.iter().map(|c| c.acl.clone()).collect();
-        let plan = self.store.read_plan(&target.iri, &acl_iris).await?;
-        let decision = wac
-            .authorize_read_planned(
-                required,
-                token.web_id.as_deref(),
-                origin,
-                &candidates,
-                &plan.acls,
-            )
+        let planned = self.plan_read(&target.iri).await?;
+        let decision = self
+            .decide_read(&planned, required, &Caller::new(token, origin))
             .await?;
         // [SONNET-4.6] sq-elg47: compose the opt-in ODRL gate's verdict AFTER the WAC decision
         // (deny-overrides, permit-extends — see `crate::authz::odrl`). Compiled out entirely when
@@ -420,7 +577,7 @@ impl<S: Store> LdpState<S> {
         let decision =
             self.compose_odrl_read(&target.iri, required, token.web_id.as_deref(), decision);
         match decision {
-            ReadDecision::Allow(perms) => Ok((perms, plan.target)),
+            ReadDecision::Allow(perms) => Ok((perms, planned.plan.target)),
             ReadDecision::Unauthenticated => Err(self.unauthenticated()),
             ReadDecision::Forbidden => Err(ServerError::Forbidden),
         }
@@ -478,14 +635,10 @@ impl<S: Store> LdpState<S> {
         token: &VerifiedToken,
         origin: Option<&str>,
     ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
-        // An `.acl` resource is governed by Control regardless of the operation/content.
-        let required = if crate::authz::is_acl_resource(&target.iri) {
-            AccessMode::Control
-        } else {
-            required
-        };
+        // A control document is governed by Control regardless of the operation/content.
+        let required = self.required_mode(&target.iri, required);
         match self
-            .authorize_planned_iri(&target.iri, required, token, origin)
+            .authorize_planned_iri(&target.iri, required, &Caller::new(token, origin))
             .await?
         {
             Decision::Allow(modes) => Ok(modes),
@@ -507,7 +660,7 @@ impl<S: Store> LdpState<S> {
         origin: Option<&str>,
     ) -> Result<(), ServerError> {
         match self
-            .authorize_planned_iri(target_iri, required, token, origin)
+            .authorize_planned_iri(target_iri, required, &Caller::new(token, origin))
             .await?
         {
             Decision::Allow(_) => Ok(()),
@@ -543,22 +696,31 @@ impl<S: Store> LdpState<S> {
         &self,
         target_iri: &str,
         required: AccessMode,
-        token: &VerifiedToken,
-        origin: Option<&str>,
+        caller: &Caller<'_>,
     ) -> Result<Decision, ServerError> {
-        let wac = WacAuthorizer::with_cache(&self.store, &self.base_url, &self.acl_cache);
-        let candidates = wac.read_plan_candidates(target_iri);
-        let acl_iris: Vec<String> = candidates.iter().map(|c| c.acl.clone()).collect();
-        // candidates[0] always exists (the chain starts at the protected resource's own ACL).
-        let plan = self.store.read_plan(&acl_iris[0], &acl_iris).await?;
-        wac.authorize_planned(
-            required,
-            token.web_id.as_deref(),
-            origin,
-            &candidates,
-            &plan.acls,
-        )
-        .await
+        let candidates = self.access_control.candidates(&self.base_url, target_iri);
+        // The chain always starts at the protected resource's own document.
+        let first = candidates[0].acl.clone();
+        let planned = self.plan(&first, candidates).await?;
+        match &self.access_control {
+            AccessControl::Wac => {
+                WacAuthorizer::with_cache(&self.store, &self.base_url, &self.acl_cache)
+                    .authorize_planned(
+                        required,
+                        caller.web_id,
+                        caller.origin,
+                        &planned.candidates,
+                        &planned.plan.acls,
+                    )
+                    .await
+            }
+            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+            AccessControl::Acp(views) => {
+                AcpAuthorizer::new(&self.store, &self.base_url, views)
+                    .authorize(required, caller, &planned.candidates, &planned.plan.acls)
+                    .await
+            }
+        }
     }
 
     /// WAC container-modification authorization for a CREATE (the missing half of the WAC create rule).
@@ -594,7 +756,7 @@ impl<S: Store> LdpState<S> {
         origin: Option<&str>,
     ) -> Result<(), ServerError> {
         // An `.acl` auxiliary is not a contained child — no container-modification right is required.
-        if crate::authz::is_acl_resource(target_iri) {
+        if self.access_control.is_control_document(target_iri) {
             return Ok(());
         }
         if let Some(container) = self.nearest_existing_container(target_iri).await? {
@@ -653,7 +815,7 @@ impl<S: Store> LdpState<S> {
                     crate::http_date::single_line(headers, header::IF_UNMODIFIED_SINCE),
                 )
                 .is_some());
-        if has_etag_conditional && !may_read(target_iri, granted) {
+        if has_etag_conditional && !self.may_read(target_iri, granted) {
             return Err(if token.web_id.is_none() {
                 self.unauthenticated()
             } else {
@@ -713,14 +875,9 @@ impl<S: Store> LdpState<S> {
         granted: &std::collections::BTreeSet<AccessMode>,
         token: &VerifiedToken,
     ) -> Result<(), ServerError> {
-        // The mode that governs reading THIS target's representation/existence: Control for an `.acl`
-        // (Control does NOT imply Read), else Read — identical to `guard_conditional_requires_read`.
-        let read_mode = if crate::authz::is_acl_resource(target_iri) {
-            AccessMode::Control
-        } else {
-            AccessMode::Read
-        };
-        if !granted.contains(&read_mode) {
+        // The mode that governs reading THIS target's representation/existence — identical to
+        // `guard_conditional_requires_read`.
+        if !self.may_read(target_iri, granted) {
             return Err(if token.web_id.is_none() {
                 self.unauthenticated()
             } else {
@@ -955,7 +1112,7 @@ async fn serve_read_once<S: Store>(
     // ACL discovery (`Link: <…>; rel="acl"`, Solid Protocol §4.3.1): every resource advertises the URL
     // of its access-control document (the conventional `<resource>.acl` / `<container>/.acl`). The
     // conformance harness reads this at bootstrap to locate where to write the test container's ACL.
-    add_acl_link(&mut out, &target);
+    state.add_acl_link(&mut out, &target.iri);
     // WAC-Allow (Solid Protocol): advertise the requester's + the public's effective access modes for
     // this target. Both audiences were resolved by `authorize_read` above in the SAME pass as the
     // access decision (no second ACL walk/read/parse) — `perms` is serialised directly.
@@ -1200,12 +1357,16 @@ pub async fn put_handler<S: Store>(
         write_precondition_time(&target, current.as_ref().and_then(|m| m.last_modified)),
     ))?;
 
+    state
+        .check_control_document(&target.iri, &stored_type, &body)
+        .await?;
+
     let parent = parent_container(&target);
 
     let meta = if existed {
         // A replace: rewrite the bytes in place; containment is unchanged.
         state.store.write(&target.iri, body, &stored_type).await?
-    } else if crate::authz::is_acl_resource(&target.iri) {
+    } else if state.access_control.is_control_document(&target.iri) {
         // A CREATE of an AUXILIARY `.acl` resource: it is NOT a contained child. Store it via a plain
         // `write` (no `ldp:contains` edge on the parent, and a later DELETE mutates no parent
         // containment) — the Solid auxiliary-resource model. Auth for `.acl` is Control (above).
@@ -1253,7 +1414,7 @@ pub async fn put_handler<S: Store>(
         } else {
             ActivityType::Create
         };
-        let emit_parent = if existed || crate::authz::is_acl_resource(&target.iri) {
+        let emit_parent = if existed || state.access_control.is_control_document(&target.iri) {
             None
         } else {
             parent.clone()
@@ -1266,11 +1427,13 @@ pub async fn put_handler<S: Store>(
 
     // A PUT to an `.acl` resource changed the access rules: invalidate the cached parse so the NEXT
     // read resolves against the new ACL immediately (belt-and-braces over the etag gate; see
-    // `invalidate_acl_if_acl`).
-    state.invalidate_acl_if_acl(&target.iri);
+    // `invalidate_if_control_document`).
+    state.invalidate_if_control_document(&target.iri);
 
-    let reader = may_read(&target.iri, &granted);
-    Ok(write_response(existed, &meta, &target, reader))
+    let reader = state.may_read(&target.iri, &granted);
+    let mut response = write_response(existed, &meta, &target, reader);
+    state.advertise_access_control(&mut response, &target.iri);
+    Ok(response)
 }
 
 /// `POST /{path}` — create a child resource inside a container.
@@ -1392,7 +1555,7 @@ pub async fn post_handler<S: Store>(
     if let Some(s) = &stem {
         // Check the `.acl` suffix on the bare stem (a leaf segment with no scheme/slashes). A trailing
         // `/` is not part of a sanitised stem, so this catches `secret.acl`/`secret.ACL` directly.
-        if crate::authz::is_acl_auxiliary_suffix(s) {
+        if state.access_control.reserves_name(s) {
             return Err(if token.web_id.is_none() {
                 state.unauthenticated()
             } else {
@@ -1485,7 +1648,7 @@ pub(crate) async fn delete_resource<S: Store>(
     //    check below is skipped — deleting an ACL only restores the inherited ACL, not containment).
     //  - PLUS `acl:Write` on the nearest existing PARENT container (DELETE mutates containment), unless
     //    the target is an `.acl`.
-    let is_acl = crate::authz::is_acl_resource(&target.iri);
+    let is_acl = state.access_control.is_control_document(&target.iri);
     // An `.acl` target and a CONTAINER target both require `acl:Control`; a plain document requires
     // `acl:Write`.
     let target_mode = if is_acl || target.is_container {
@@ -1517,7 +1680,7 @@ pub(crate) async fn delete_resource<S: Store>(
     // and "Bob can DELETE plain W inherited" retain absent denial versus present success.
     // Whether a container may go depends on what it holds (a non-empty one is a 409), so deleting
     // one also needs Read on it: without, the requester gets the denial, whatever it holds.
-    if target.is_container && !may_read(&target.iri, &granted) {
+    if target.is_container && !state.may_read(&target.iri, &granted) {
         return Err(if token.web_id.is_none() {
             state.unauthenticated()
         } else {
@@ -1603,7 +1766,9 @@ pub(crate) async fn delete_resource<S: Store>(
                     .notifications
                     .notify(&target.iri, ActivityType::Delete, parent.as_deref())
                     .await;
-                Ok(StatusCode::NO_CONTENT.into_response())
+                let mut response = StatusCode::NO_CONTENT.into_response();
+                state.advertise_access_control(&mut response, &target.iri);
+                Ok(response)
             }
             DeleteOutcome::NotEmpty => Err(ServerError::Conflict(
                 "cannot delete a non-empty container".into(),
@@ -1625,7 +1790,7 @@ pub(crate) async fn delete_resource<S: Store>(
                             original: target.iri.clone(),
                             trashed_at: crate::clock::now(),
                             deleted_by: token.web_id.clone(),
-                            deleter_could_read: may_read(&target.iri, &granted),
+                            deleter_could_read: state.may_read(&target.iri, &granted),
                         },
                     )
                     .await?,
@@ -1637,7 +1802,7 @@ pub(crate) async fn delete_resource<S: Store>(
         // A DELETE of an `.acl` removed the access rules (the resource now inherits): invalidate the
         // cached parse so the NEXT read no longer sees the deleted ACL's grants (the `meta` probe will
         // now report it absent and the walk inherits — invalidating frees the slot at once).
-        state.invalidate_acl_if_acl(&target.iri);
+        state.invalidate_if_control_document(&target.iri);
         // EMIT: Delete on the resource + a derived Remove on its parent container.
         #[cfg(not(target_arch = "wasm32"))]
         state
@@ -1645,6 +1810,7 @@ pub(crate) async fn delete_resource<S: Store>(
             .notify(&target.iri, ActivityType::Delete, parent.as_deref())
             .await;
         let mut response = StatusCode::NO_CONTENT.into_response();
+        state.advertise_access_control(&mut response, &target.iri);
         if let Some(member) = trashed.filter(|_| trash_post) {
             *response.status_mut() = StatusCode::CREATED;
             let id = member
@@ -1745,7 +1911,7 @@ pub async fn patch_handler<S: Store>(
     // own. An unconditional (no-`where`) patch is unaffected.
     // `solid:deletes` reads the target as much as `solid:where` does: a patch whose deletes are
     // not all there is refused (409), so its outcome says which triples the target holds.
-    if (!patch.conditions.is_empty() || has_deletes) && !may_read(&target.iri, &granted) {
+    if (!patch.conditions.is_empty() || has_deletes) && !state.may_read(&target.iri, &granted) {
         return Err(if token.web_id.is_none() {
             state.unauthenticated()
         } else {
@@ -1758,7 +1924,7 @@ pub async fn patch_handler<S: Store>(
     // header, BEFORE the target read.
     state.guard_conditional_requires_read(&target.iri, &headers, &granted, &token)?;
 
-    if !may_read(&target.iri, &granted) {
+    if !state.may_read(&target.iri, &granted) {
         let denial = || {
             if token.web_id.is_none() {
                 state.unauthenticated()
@@ -1827,7 +1993,9 @@ pub async fn patch_handler<S: Store>(
             .await;
         #[cfg(target_arch = "wasm32")]
         let _ = created_in;
-        return Ok(StatusCode::NO_CONTENT.into_response());
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        state.advertise_access_control(&mut response, &target.iri);
+        return Ok(response);
     }
 
     let current = match state.store.read(&target.iri).await {
@@ -1872,15 +2040,20 @@ pub async fn patch_handler<S: Store>(
         new_body.extend(named_graph_nquads(&res.body)?);
     }
 
+    let new_body = Bytes::from(new_body);
+    state
+        .check_control_document(&target.iri, stored_as.media_type(), &new_body)
+        .await?;
+
     let existed = current.is_some();
     let parent = parent_container(&target);
 
     let meta = if existed {
         state
             .store
-            .write(&target.iri, Bytes::from(new_body), stored_as.media_type())
+            .write(&target.iri, new_body, stored_as.media_type())
             .await?
-    } else if crate::authz::is_acl_resource(&target.iri) {
+    } else if state.access_control.is_control_document(&target.iri) {
         // Create-on-PATCH of an AUXILIARY `.acl` resource: it is NOT a contained child. Storing it via
         // `create_in_container` would add an `ldp:contains` edge to the parent (and a later DELETE would
         // skip parent-write authorization while still mutating containment). An `.acl` is an auxiliary
@@ -1888,7 +2061,7 @@ pub async fn patch_handler<S: Store>(
         // containment edge. (Auth for `.acl` ops is Control, already enforced above.)
         state
             .store
-            .write(&target.iri, Bytes::from(new_body), stored_as.media_type())
+            .write(&target.iri, new_body, stored_as.media_type())
             .await?
     } else {
         // Create-on-PATCH: like PUT, create intermediate containers + wire the new resource into its
@@ -1906,18 +2079,13 @@ pub async fn patch_handler<S: Store>(
             Some(p) => {
                 state
                     .store
-                    .create_in_container(
-                        p,
-                        &target.iri,
-                        Bytes::from(new_body),
-                        stored_as.media_type(),
-                    )
+                    .create_in_container(p, &target.iri, new_body, stored_as.media_type())
                     .await?
             }
             None => {
                 state
                     .store
-                    .write(&target.iri, Bytes::from(new_body), stored_as.media_type())
+                    .write(&target.iri, new_body, stored_as.media_type())
                     .await?
             }
         }
@@ -1937,7 +2105,7 @@ pub async fn patch_handler<S: Store>(
         } else {
             ActivityType::Create
         };
-        let emit_parent = if existed || crate::authz::is_acl_resource(&target.iri) {
+        let emit_parent = if existed || state.access_control.is_control_document(&target.iri) {
             None
         } else {
             parent.clone()
@@ -1950,9 +2118,11 @@ pub async fn patch_handler<S: Store>(
 
     // A PATCH to an `.acl` resource edited the access rules: invalidate the cached parse so the NEXT
     // read resolves against the patched ACL immediately.
-    state.invalidate_acl_if_acl(&target.iri);
+    state.invalidate_if_control_document(&target.iri);
 
-    Ok(write_response(existed, &meta, &target, true))
+    let mut response = write_response(existed, &meta, &target, true);
+    state.advertise_access_control(&mut response, &target.iri);
+    Ok(response)
 }
 
 /// `OPTIONS /{path}` — advertise the methods + write media types for a target (RFC 9110 §9.3.7 +
@@ -1973,10 +2143,16 @@ pub async fn options_handler<S: Store>(
     uri: axum::http::Uri,
 ) -> Result<Response, ServerError> {
     // What no other method may address is not advertised either (see [`parse_target`]).
-    let is_container = parse_target(&state.base_url, uri.path())?.is_container;
+    let target = parse_target(&state.base_url, uri.path())?;
     let mut out = HeaderMap::new();
-    add_method_advertisement(&mut out, is_container);
-    Ok((StatusCode::NO_CONTENT, out).into_response())
+    add_method_advertisement(&mut out, target.is_container);
+    #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+    if state.names_acr(&target.iri) {
+        crate::authz::acp::add_support_links(&mut out);
+    }
+    let mut response = (StatusCode::NO_CONTENT, out).into_response();
+    state.advertise_access_control(&mut response, &target.iri);
+    Ok(response)
 }
 
 /// The LDP method-advertisement headers (`Allow` + `Accept-Post` on containers + `Accept-Patch`),
@@ -2409,16 +2585,6 @@ async fn reject_slash_semantics_conflict<S: Store>(
     Ok(())
 }
 
-/// Whether `granted` lets the requester read `target_iri`'s representation: Control for an `.acl`,
-/// else Read.
-fn may_read(target_iri: &str, granted: &std::collections::BTreeSet<AccessMode>) -> bool {
-    granted.contains(&if crate::authz::is_acl_resource(target_iri) {
-        AccessMode::Control
-    } else {
-        AccessMode::Read
-    })
-}
-
 /// The shared 201/204 + ETag (+ Location on create) response for PUT / PATCH writes.
 ///
 /// Residual: RFC 9110 section 9.3.4 and CTH write-access-bob.feature,
@@ -2674,25 +2840,6 @@ fn add_type_links(headers: &mut HeaderMap, target: &LdpTarget, base_url: &str) {
     }
 }
 
-/// Append the `Link: <acl-url>; rel="acl"` ACL-discovery header (Solid Protocol §4.3.1).
-///
-/// The ACL URL follows the conventional sibling-document layout: a container `…/c/` → `…/c/.acl`; a
-/// plain resource `…/r` → `…/r.acl`. Skipped if the value cannot be header-encoded.
-fn add_acl_link(headers: &mut HeaderMap, target: &LdpTarget) {
-    let acl_url = acl_url_for(target);
-    let value = format!("<{acl_url}>; rel=\"acl\"");
-    if let Ok(v) = HeaderValue::from_str(&value) {
-        headers.append(header::LINK, v);
-    }
-}
-
-/// The conventional ACL document URL for a target: `…/c/.acl` for a container `…/c/` (its IRI ends in
-/// `/`, so `{iri}.acl` is `…/c/.acl`), and `…/r.acl` for a resource `…/r`. The same `{iri}.acl`
-/// suffix yields both.
-fn acl_url_for(target: &LdpTarget) -> String {
-    format!("{}.acl", target.iri)
-}
-
 /// Whether `iri` is a storage-root container: a container that is a DIRECT child of the server base
 /// (`<base>/<segment>/`, exactly one interior path segment). The seeded per-user pods (`…/alice/`,
 /// `…/bob/`) are storage roots; deeper containers (`…/alice/profile/`) are not.
@@ -2810,6 +2957,11 @@ mod tests {
             .collect()
     }
 
+    fn link_state() -> LdpState<CompositeStore<InMemorySparqClient, InMemoryBlobStore>> {
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        LdpState::new(store, "https://localhost:3000")
+    }
+
     #[test]
     fn storage_root_is_a_direct_base_child_container() {
         let base = "https://localhost:3000";
@@ -2831,12 +2983,12 @@ mod tests {
     fn acl_url_is_the_dot_acl_sibling() {
         // Container: …/c/ → …/c/.acl
         assert_eq!(
-            acl_url_for(&target("https://localhost:3000/alice/test/")),
+            AccessControl::Wac.control_document_of("https://localhost:3000/alice/test/"),
             "https://localhost:3000/alice/test/.acl"
         );
         // Resource: …/r → …/r.acl
         assert_eq!(
-            acl_url_for(&target("https://localhost:3000/alice/profile/card")),
+            AccessControl::Wac.control_document_of("https://localhost:3000/alice/profile/card"),
             "https://localhost:3000/alice/profile/card.acl"
         );
     }
@@ -2891,7 +3043,7 @@ mod tests {
     #[test]
     fn acl_link_header_is_emitted() {
         let mut h = HeaderMap::new();
-        add_acl_link(&mut h, &target("https://localhost:3000/alice/test/"));
+        link_state().add_acl_link(&mut h, "https://localhost:3000/alice/test/");
         let links = link_values(&h);
         assert!(
             links
@@ -2911,10 +3063,10 @@ mod tests {
     fn acl_link_is_per_target_never_shared_across_resources() {
         // Resource A.
         let mut ha = HeaderMap::new();
-        add_acl_link(&mut ha, &target("https://localhost:3000/alice/secret"));
+        link_state().add_acl_link(&mut ha, "https://localhost:3000/alice/secret");
         // Resource B — a DIFFERENT target.
         let mut hb = HeaderMap::new();
-        add_acl_link(&mut hb, &target("https://localhost:3000/bob/notes"));
+        link_state().add_acl_link(&mut hb, "https://localhost:3000/bob/notes");
 
         let a = link_values(&ha);
         let b = link_values(&hb);
@@ -6374,7 +6526,8 @@ mod tests {
         // sq-10ty4: an honoured JSON-LD `profile` changes which bytes are served, so it changes
         // the validator too — exactly when the bytes differ.
         let stored = "\"5-abc123\"";
-        const EXPANDED: &str = "application/ld+json;profile=\"http://www.w3.org/ns/json-ld#expanded\"";
+        const EXPANDED: &str =
+            "application/ld+json;profile=\"http://www.w3.org/ns/json-ld#expanded\"";
         const COMPACTED: &str =
             "application/ld+json;profile=\"http://www.w3.org/ns/json-ld#compacted\"";
         // Compacted output differs from the default JSON-LD serialisation ⇒ its own variant tag.
@@ -6427,10 +6580,7 @@ mod tests {
         let resp = get_with(&state, owner_token(), "/alice/doc", accept.clone()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         // The honoured profile is echoed back in the Content-Type (JSON-LD 1.1 IANA registration).
-        assert_eq!(
-            resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            COMPACTED
-        );
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), COMPACTED);
         let compacted_tag = etag_of(&resp);
         assert_ne!(
             compacted_tag, plain_tag,
@@ -6478,7 +6628,8 @@ mod tests {
         // sq-10ty4: the serialiser's default output IS the expanded document form, so the expanded
         // profile is honoured with byte-identical output — same variant ETag, but the Content-Type
         // echoes the honoured profile.
-        const EXPANDED: &str = "application/ld+json;profile=\"http://www.w3.org/ns/json-ld#expanded\"";
+        const EXPANDED: &str =
+            "application/ld+json;profile=\"http://www.w3.org/ns/json-ld#expanded\"";
         let state = state_with_owner_resource("/alice/doc", COND_DOC).await;
 
         let mut accept_plain = HeaderMap::new();
@@ -6523,10 +6674,7 @@ mod tests {
         accept.insert(header::ACCEPT, HeaderValue::from_static(COMPACTED));
         let resp = get_with(&state, owner_token(), "/alice/c/", accept).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            COMPACTED
-        );
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), COMPACTED);
         assert_ne!(etag_of(&resp), plain_tag);
         // The single-subject container listing compacts to the bare node object; its containment
         // triple compacts to a single node reference.

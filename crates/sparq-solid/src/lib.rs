@@ -97,6 +97,10 @@ pub(crate) use model_checked::ModelChecked;
 /// The Solid slash-semantics parent container of an IRI (`None` at or above the authority
 /// root): the one container traversal the auth view and the store's provenance use.
 pub use loader::parent_iri as parent_container;
+/// The ACP predicates along which one `.acr` depends on the document that defines the object.
+/// A caller that loads part of a pod loads those documents too: a document that uses a node of
+/// one that is not loaded is withheld, with what it governs.
+pub use loader::ACP_DEPENDENCY_PREDICATES;
 // sq-ysv3u: the ACP `acp:vc` trusted verified-credential channel. Always
 // compiled (it adds no dependency); the `acp-vc` feature adds the sparq-vc-backed
 // trust-the-issuer verification that populates it.

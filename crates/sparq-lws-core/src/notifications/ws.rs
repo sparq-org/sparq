@@ -39,7 +39,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::VerifiedToken;
-use crate::authz::{is_acl_resource, AccessMode, Decision, WacAuthorizer};
+use crate::authz::{AccessControl, AccessMode, Caller, Decision, Subscriber};
+use crate::error::ServerError;
 use crate::ldp::handler::{request_origin, LdpState};
 use crate::notifications::activity::{AS2_CONTEXT, NOTIFICATIONS_CONTEXT};
 use crate::notifications::NotificationHub;
@@ -108,7 +109,8 @@ fn topic_denied() -> Response {
 }
 
 /// The response when the ACL chain could NOT be resolved (a store fault). A backend failure must
-/// never read as a grant, so it is a `500` — never an accept.
+/// never read as a grant, so it is a `500` — never an accept. (Under ACP it is the `503` every
+/// other path answers.)
 pub(crate) fn authorization_unavailable() -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -269,12 +271,12 @@ impl<S: Store> NotifyState<S> {
     ///
     /// A change notification discloses that — and when — the topic changed, so watching a resource is
     /// a READ of it: the required mode is [`AccessMode::Read`], overridden to
-    /// [`AccessMode::Control`] for an `.acl` topic exactly as the LDP read path overrides it
+    /// [`AccessMode::Control`] for an access control document as topic exactly as the LDP read path overrides it
     /// (managing access rules is always Control) — i.e. the same mode
     /// [`mode_for_operation`](crate::authz::mode_for_operation) yields for a `GET` of the topic.
     /// `origin` is threaded so an `acl:origin`-restricted grant is honoured, identically to a GET.
     ///
-    /// It uses the SEQUENTIAL [`WacAuthorizer::authorize`] rather than the read path's planned
+    /// Under WAC it uses the SEQUENTIAL walk ([`LdpState::decide`]) rather than the read path's planned
     /// variant: subscribe/connect are not the hot path, and the planned walk exists only to collapse
     /// the per-candidate probes into one round-trip — the two are differentially tested to produce
     /// identical decisions, so the gate is the same, just without the batching machinery.
@@ -288,29 +290,25 @@ impl<S: Store> NotifyState<S> {
     /// **Existence non-disclosure** (`research/lws-design-records.md` §6): this resolves the ACL
     /// chain ONLY — it never probes the topic resource — so the `403` is byte-identical whether the
     /// topic exists or not, and it adds no new existence oracle on the topic IRI.
-    async fn deny_unless_may_read(
-        &self,
-        topic: &str,
-        web_id: &str,
-        origin: Option<&str>,
-    ) -> Option<Response> {
-        match self.read_access(topic, web_id, origin).await {
+    async fn deny_unless_may_read(&self, topic: &str, caller: &Caller<'_>) -> Option<Response> {
+        match self.read_access(topic, caller).await {
             ReadAccess::Allowed => None,
             ReadAccess::Denied => Some(topic_denied()),
-            ReadAccess::Undecided => Some(authorization_unavailable()),
+            ReadAccess::Undecided => Some(match self.ldp.access_control() {
+                AccessControl::Wac => authorization_unavailable(),
+                #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+                AccessControl::Acp(_) => {
+                    ServerError::AuthorizationUnavailable(topic.to_string()).into_response()
+                }
+            }),
         }
     }
 
-    /// Whether `web_id` may watch `topic` ([`NotifyState::deny_unless_may_read`]'s decision),
+    /// Whether `caller` may watch `topic` ([`NotifyState::deny_unless_may_read`]'s decision),
     /// telling a decision that could not be made (a backend fault) apart from a denial.
-    async fn read_access(&self, topic: &str, web_id: &str, origin: Option<&str>) -> ReadAccess {
-        let required = if is_acl_resource(topic) {
-            AccessMode::Control
-        } else {
-            AccessMode::Read
-        };
-        let wac = WacAuthorizer::with_cache(&self.ldp.store, &self.base_url, &self.ldp.acl_cache);
-        let allowed = match wac.authorize(topic, required, Some(web_id), origin).await {
+    async fn read_access(&self, topic: &str, caller: &Caller<'_>) -> ReadAccess {
+        let required = self.ldp.required_mode(topic, AccessMode::Read);
+        let allowed = match self.ldp.decide(topic, required, caller).await {
             Ok(Decision::Allow(_)) => true,
             Ok(Decision::Forbidden | Decision::Unauthenticated) => false,
             // A backend fault resolving the ACL chain must never read as a grant.
@@ -323,7 +321,7 @@ impl<S: Store> NotifyState<S> {
         let allowed = crate::authz::odrl::compose(
             self.ldp.odrl_gate.as_deref(),
             topic,
-            Some(web_id),
+            caller.web_id,
             required,
             allowed,
         );
@@ -454,9 +452,13 @@ pub async fn subscribe_handler<S: Store>(
     headers: HeaderMap,
     Json(req): Json<SubscriptionRequest>,
 ) -> Response {
-    // Fail-closed: no anonymous subscriptions. After this check `web_id` is `Some`.
-    let web_id = match &token.web_id {
-        Some(w) => w.clone(),
+    // Fail-closed: no anonymous subscriptions. After this check there is a WebID.
+    let subscriber = match &token.web_id {
+        Some(web_id) => Subscriber {
+            web_id: web_id.clone(),
+            client: token.client_id.clone(),
+            issuer: token.issuer.clone(),
+        },
         None => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -509,7 +511,7 @@ pub async fn subscribe_handler<S: Store>(
     // Per-resource WAC: this authenticated WebID must be able to READ the topic. A denial returns
     // before anything is minted or registered.
     if let Some(denial) = state
-        .deny_unless_may_read(topic, &web_id, request_origin(&headers))
+        .deny_unless_may_read(topic, &subscriber.caller(request_origin(&headers)))
         .await
     {
         return denial;
@@ -518,7 +520,7 @@ pub async fn subscribe_handler<S: Store>(
     // Mint the receive token: unguessable, short-lived, bound to (this authenticated WebID, topic).
     // Without it the receive endpoint refuses the upgrade — so only this authenticated subscriber of
     // this topic can connect. The token (never logged) is embedded in `receiveFrom`.
-    let receive_token = state.hub.mint_receive_token(&web_id, topic).await;
+    let receive_token = state.hub.mint_receive_token(subscriber, topic).await;
     let receive_from = state.receive_from_url(topic, &receive_token);
 
     // The channel description: per WebSocketChannel2023, `receiveFrom` is the ws(s):// URL the client
@@ -602,11 +604,11 @@ pub async fn receive_handler<S: Store + 'static>(
     // the socket is then registered under. A topic with no canonical form had no token minted for
     // it, and is answered as an invalid token is.
     let topic = state.canonical_topic(&topic).ok();
-    let web_id = match &topic {
+    let subscriber = match &topic {
         Some(topic) => state.hub.authorize_receive_token(&token, topic).await,
         None => None,
     };
-    let (Some(topic), Some(web_id)) = (topic, web_id) else {
+    let (Some(topic), Some(subscriber)) = (topic, subscriber) else {
         return (
             StatusCode::UNAUTHORIZED,
             "a valid receive token is required",
@@ -616,7 +618,7 @@ pub async fn receive_handler<S: Store + 'static>(
     // The token validated and named its subscriber. Re-run the SAME per-resource WAC gate subscribe
     // ran, so a grant revoked since the mint cannot be replayed for the rest of the token's TTL.
     if let Some(denial) = state
-        .deny_unless_may_read(&topic, &web_id, request_origin(&headers))
+        .deny_unless_may_read(&topic, &subscriber.caller(request_origin(&headers)))
         .await
     {
         return denial;
@@ -641,7 +643,9 @@ pub async fn receive_handler<S: Store + 'static>(
     };
     // Only AFTER the token validates do we upgrade + register a subscriber.
     let origin = request_origin(&headers).map(str::to_string);
-    ws.on_upgrade(move |socket| stream_notifications(socket, state, topic, web_id, origin, claim))
+    ws.on_upgrade(move |socket| {
+        stream_notifications(socket, state, topic, subscriber, origin, claim)
+    })
 }
 
 /// The receive loop's frame transport, also exercised with an always-ready input in tests.
@@ -752,7 +756,7 @@ async fn stream_notifications<S: Store + 'static, W>(
     mut socket: W,
     state: Arc<NotifyState<S>>,
     topic: String,
-    web_id: String,
+    subscriber: Subscriber,
     origin: Option<String>,
     _claim: crate::notifications::SocketClaim,
 ) where
@@ -764,10 +768,11 @@ async fn stream_notifications<S: Store + 'static, W>(
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Each check is given one timer period at most, and one that has not answered by then is
     // undecided: a store that never answers cannot hold the socket past the next tick.
+    let caller = subscriber.caller(origin.as_deref());
     let access = || {
         Box::pin(tokio::time::timeout(
             every,
-            state.read_access(&topic, &web_id, origin.as_deref()),
+            state.read_access(&topic, &caller),
         ))
     };
     // At most one check runs. A due tick drops an event/lag check and notes the gap,
@@ -1314,11 +1319,8 @@ mod tests {
         );
         // The token is bound to the canonical topic, not to the form sent.
         assert_eq!(
-            s.hub
-                .authorize_receive_token(token, canonical)
-                .await
-                .as_deref(),
-            Some(ALICE)
+            s.hub.authorize_receive_token(token, canonical).await,
+            Some(ALICE.into())
         );
         let app = axum::Router::new()
             .route(RECEIVE_PATH, axum::routing::get(receive_handler))
@@ -1419,7 +1421,10 @@ mod tests {
         let topic = "https://pod.example/shared";
         // Bob holds Read via the root ACL, so subscribe succeeds and mints a token.
         let token = s.hub.mint_receive_token(BOB, topic).await;
-        assert!(s.deny_unless_may_read(topic, BOB, None).await.is_none());
+        assert!(s
+            .deny_unless_may_read(topic, &Subscriber::from(BOB).caller(None))
+            .await
+            .is_none());
 
         // The owner rewrites the root ACL, revoking Bob.
         s.ldp
@@ -1501,7 +1506,10 @@ mod tests {
         ldp.odrl_gate = Some(Arc::new(DenyAll));
         let state = Arc::new(NotifyState::new(Arc::new(ldp)));
         let denial = state
-            .deny_unless_may_read("https://pod.example/a", ALICE, None)
+            .deny_unless_may_read(
+                "https://pod.example/a",
+                &Subscriber::from(ALICE).caller(None),
+            )
             .await;
         assert_eq!(denial.map(|r| r.status()), Some(StatusCode::FORBIDDEN));
     }
@@ -1514,8 +1522,8 @@ mod tests {
         let topic = "https://pod.example/a";
         let token = hub.mint_receive_token(BOB, topic).await;
         assert_eq!(
-            hub.authorize_receive_token(&token, topic).await.as_deref(),
-            Some(BOB)
+            hub.authorize_receive_token(&token, topic).await,
+            Some(BOB.into())
         );
         assert_eq!(
             hub.authorize_receive_token(&token, "https://pod.example/b")
@@ -2260,11 +2268,13 @@ mod tests {
                 received: received.clone(),
                 sent: sent.clone(),
             };
-            stream_notifications(socket, s, topic, BOB.to_string(), None, claim).await;
-            assert!(matches!(sent.lock().unwrap().as_slice(),
+            stream_notifications(socket, s, topic, BOB.into(), None, claim).await;
+            assert!(
+                matches!(sent.lock().unwrap().as_slice(),
                              [Message::Close(Some(frame))]
                                  if frame.code == 1008 && frame.reason == REVOKED),
-                    "a ready frame backlog starved the timer or its decision");
+                "a ready frame backlog starved the timer or its decision"
+            );
             assert_eq!(
                 received.load(Ordering::SeqCst),
                 0,
@@ -2305,7 +2315,7 @@ mod tests {
                 },
                 s.clone(),
                 topic.clone(),
-                BOB.to_string(),
+                BOB.into(),
                 None,
                 claim,
             ));

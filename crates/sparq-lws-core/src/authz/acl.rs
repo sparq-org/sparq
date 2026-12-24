@@ -643,7 +643,10 @@ mod tests {
     fn agent_group_iris_lists_the_groups_worth_resolving() {
         let t = parse(&group_acl());
         let bob = Requester::authenticated(BOB);
-        assert_eq!(agent_group_iris(&t, RES, &bob, AclScope::AccessTo), vec![TEAM]);
+        assert_eq!(
+            agent_group_iris(&t, RES, &bob, AclScope::AccessTo),
+            vec![TEAM]
+        );
 
         // A rule that does not apply to the resource contributes nothing to resolve.
         let other = "https://pod.example/alice/test/other";
@@ -680,7 +683,10 @@ mod tests {
 
         // Alice matches neither rule directly, so the first rule's group is worth resolving too.
         let alice = Requester::authenticated(ALICE);
-        assert_eq!(agent_group_iris(&t, RES, &alice, AclScope::AccessTo).len(), 2);
+        assert_eq!(
+            agent_group_iris(&t, RES, &alice, AclScope::AccessTo).len(),
+            2
+        );
 
         // And the group grant does widen: resolved into TEAM, Bob picks up Write from rule 2 on top
         // of the Read his direct rule already gave him.

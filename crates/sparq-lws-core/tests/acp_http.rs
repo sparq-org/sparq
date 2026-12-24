@@ -1,0 +1,786 @@
+//! Access Control Policy as the access control system of the Solid surface, over HTTP: every path
+//! that authorizes decides by the `.acr`s in the store, and none by an `.acl`.
+#![cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body, Bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use common::{jwks_provider, mint_access_token_from, mint_dpop_proof, KeyKit, BASE_URL, ISSUER};
+use solid_oidc_verifier::config::VerifierConfig;
+use solid_oidc_verifier::replay::InMemoryReplayStore;
+use solid_oidc_verifier::verifier::Verifier;
+use sparq_lws_core::app::{build_router, AppState};
+use sparq_lws_core::auth::AuthContext;
+use sparq_lws_core::authz::AccessControl;
+use sparq_lws_core::error::{ServerError, ServerResult};
+use sparq_lws_core::ldp::handler::LdpState;
+use sparq_lws_core::store::history::HistoryConfig;
+use sparq_lws_core::store::{
+    CompositeStore, DeleteOutcome, InMemoryBlobStore, InMemorySparqClient, Resource, ResourceMeta,
+    Store, ValidatedChildIri,
+};
+use tower::ServiceExt;
+
+const OWNER: &str = common::WEBID;
+const BOB: &str = "https://bob.example/#me";
+const CAROL: &str = "https://carol.example/#me";
+const APP: &str = "https://app.example/id";
+const OTHER_APP: &str = "https://other.example/id";
+const TURTLE: (&str, &str) = ("content-type", "text/turtle");
+const PREFIXES: &str = "@prefix acp: <http://www.w3.org/ns/solid/acp#>.\n\
+                        @prefix acl: <http://www.w3.org/ns/auth/acl#>.\n";
+
+type Memory = CompositeStore<InMemorySparqClient, InMemoryBlobStore>;
+
+/// A policy that applies to the resource (`accessControl`) or to what is in it
+/// (`memberAccessControl`), allowing `modes` to whoever `matcher` describes.
+fn policy(name: &str, property: &str, modes: &str, matcher: &str) -> String {
+    format!(
+        "<> acp:{property} <#{name}-control>. <#{name}-control> acp:apply <#{name}>.\n\
+         <#{name}> acp:allow {modes}; acp:anyOf <#{name}-matcher>.\n\
+         <#{name}-matcher> {matcher}.\n"
+    )
+}
+
+fn reads(who: &str) -> String {
+    policy(
+        "reads",
+        "accessControl",
+        "acl:Read",
+        &format!("acp:agent <{who}>"),
+    )
+}
+
+/// The root container, governed by an ACR that gives the owner everything everywhere. The `.acl`
+/// beside it opens the whole pod to anyone: a path that still read it would let them in.
+async fn seeded(store: Memory) -> Memory {
+    let root = format!("{BASE_URL}/");
+    let everything = "acl:Read, acl:Write, acl:Append, acl:Control";
+    let owner = format!("acp:agent <{OWNER}>");
+    let acr = PREFIXES.to_string()
+        + &policy("own", "accessControl", everything, &owner)
+        + &policy("own-members", "memberAccessControl", everything, &owner);
+    let acl = format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+         <#anyone> a acl:Authorization; acl:agentClass <http://xmlns.com/foaf/0.1/Agent>;\n\
+           acl:accessTo <{root}>; acl:default <{root}>;\n\
+           acl:mode acl:Read, acl:Write, acl:Control."
+    );
+    for (iri, body) in [
+        (root.clone(), String::new()),
+        (format!("{root}.acr"), acr),
+        (format!("{root}.acl"), acl),
+    ] {
+        store
+            .write(&iri, Bytes::from(body), "text/turtle")
+            .await
+            .unwrap();
+    }
+    store
+}
+
+fn memory() -> Memory {
+    CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new())
+}
+
+struct World {
+    app: axum::Router,
+    issuer: KeyKit,
+    client: KeyKit,
+}
+
+type Answer = (StatusCode, HeaderMap, String);
+
+impl World {
+    async fn new() -> Self {
+        Self::over(seeded(memory()).await)
+    }
+
+    fn over<S: Store + 'static>(store: S) -> Self {
+        let issuer = KeyKit::generate();
+        let config = VerifierConfig::new(vec![ISSUER.to_string()], BASE_URL);
+        let replay = InMemoryReplayStore::with_window(config.replay_ttl());
+        let verifier = Verifier::new(config, jwks_provider(&issuer), replay).unwrap();
+        let mut ldp = LdpState::new(store, BASE_URL);
+        ldp.set_access_control(AccessControl::from_setting("acp", 64, 300).unwrap());
+        Self {
+            app: build_router(AppState::new(AuthContext::new(verifier, BASE_URL), ldp)),
+            issuer,
+            client: KeyKit::generate(),
+        }
+    }
+
+    async fn call(
+        &self,
+        who: Option<&str>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Answer {
+        self.call_through(APP, who, method, path, headers, body)
+            .await
+    }
+
+    async fn call_through(
+        &self,
+        client: &str,
+        who: Option<&str>,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Answer {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(who) = who {
+            let path = uri.split('?').next().unwrap();
+            let token = mint_access_token_from(&self.issuer, &self.client.thumbprint, who, client);
+            let proof = mint_dpop_proof(&self.client, method, &format!("{BASE_URL}{path}"), &token);
+            request = request
+                .header("authorization", format!("DPoP {token}"))
+                .header("dpop", proof);
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let (parts, body) = self
+            .app
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        (parts.status, parts.headers, body)
+    }
+
+    async fn status(&self, who: Option<&str>, method: &str, path: &str) -> StatusCode {
+        self.call(who, method, path, &[], "").await.0
+    }
+
+    /// The owner stores `body` at `path`.
+    async fn put(&self, path: &str, body: &str) {
+        let body = format!("{PREFIXES}{body}");
+        let (status, ..) = self.call(Some(OWNER), "PUT", path, &[TURTLE], &body).await;
+        assert!(status.is_success(), "PUT {path}: {status}");
+    }
+}
+
+fn links(headers: &HeaderMap) -> Vec<&str> {
+    headers
+        .get_all("link")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_grant_written_by_the_owner_opens_the_resource_until_it_is_removed() {
+    let world = World::new().await;
+    world.put("/note", "<#it> acl:label \"hello\".").await;
+    for who in [Some(BOB), Some(CAROL)] {
+        assert_eq!(
+            world.status(who, "GET", "/note").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    world.put("/note.acr", &reads(BOB)).await;
+    for method in ["GET", "HEAD"] {
+        let (status, headers, _) = world.call(Some(BOB), method, "/note", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["wac-allow"], "user=\"read\",public=\"\"");
+        assert_eq!(world.status(Some(CAROL), method, "/note").await, 403);
+        let (status, headers, _) = world.call(None, method, "/note", &[], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers.contains_key("www-authenticate"));
+    }
+    // Reading is all Bob was given.
+    let write = world
+        .call(Some(BOB), "PUT", "/note", &[TURTLE], "<#a> <#b> <#c>.")
+        .await;
+    assert_eq!(write.0, StatusCode::FORBIDDEN);
+    assert_eq!(world.status(Some(BOB), "DELETE", "/note").await, 403);
+    // The root ACR's grant to the owner is still in force beside the resource's own ACR.
+    let (_, headers, _) = world.call(Some(OWNER), "GET", "/note", &[], "").await;
+    assert_eq!(
+        headers["wac-allow"],
+        "user=\"read write append control\",public=\"\""
+    );
+
+    // Opening it to everyone shows in both audiences.
+    let public = policy(
+        "all",
+        "accessControl",
+        "acl:Read",
+        "acp:agent acp:PublicAgent",
+    );
+    world.put("/note.acr", &public).await;
+    let (status, headers, _) = world.call(None, "GET", "/note", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["wac-allow"], "user=\"read\",public=\"read\"");
+
+    // Taking the grant away works at once, by a rewrite and by a delete alike.
+    world.put("/note.acr", &reads(CAROL)).await;
+    assert_eq!(world.status(Some(BOB), "GET", "/note").await, 403);
+    assert_eq!(world.status(None, "GET", "/note").await, 401);
+    assert_eq!(world.status(Some(CAROL), "GET", "/note").await, 200);
+    assert_eq!(world.status(Some(OWNER), "DELETE", "/note.acr").await, 204);
+    assert_eq!(world.status(Some(CAROL), "GET", "/note").await, 403);
+}
+
+#[tokio::test]
+async fn member_policies_reach_everything_below_and_a_deny_wins() {
+    let world = World::new().await;
+    world.put("/c/d/r", "<#a> <#b> <#c>.").await;
+    let members = policy(
+        "m",
+        "memberAccessControl",
+        "acl:Read, acl:Write",
+        &format!("acp:agent <{BOB}>, <{CAROL}>"),
+    );
+    world.put("/c/.acr", &members).await;
+    // Not the container the policy is written in, but all there is in it, at any depth.
+    assert_eq!(world.status(Some(BOB), "GET", "/c/").await, 403);
+    assert_eq!(world.status(Some(BOB), "GET", "/c/d/").await, 200);
+    assert_eq!(world.status(Some(BOB), "GET", "/c/d/r").await, 200);
+    // An own ACR adds to what is inherited, and a deny in it takes away from one agent only.
+    let deny = format!(
+        "<> acp:accessControl <#c>. <#c> acp:apply <#p>.\n\
+         <#p> acp:deny acl:Read; acp:anyOf <#m>. <#m> acp:agent <{BOB}>.\n"
+    );
+    world.put("/c/d/r.acr", &deny).await;
+    assert_eq!(world.status(Some(BOB), "GET", "/c/d/r").await, 403);
+    assert_eq!(world.status(Some(CAROL), "GET", "/c/d/r").await, 200);
+
+    // Whoever may write may append, unless denied just that.
+    let post = |who| {
+        let headers = [TURTLE];
+        let world = &world;
+        async move { world.call(Some(who), "POST", "/c/d/", &headers, "").await.0 }
+    };
+    assert_eq!(post(BOB).await, StatusCode::CREATED);
+    let deny = deny.replace("acl:Read", "acl:Append");
+    world.put("/c/d/.acr", &deny).await;
+    assert_eq!(post(BOB).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(CAROL).await, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn the_client_and_issuer_of_the_token_are_matched() {
+    let world = World::new().await;
+    world.put("/note", "<#a> <#b> <#c>.").await;
+    let through_app = format!("acp:agent <{BOB}>; acp:client <{APP}>; acp:issuer <{ISSUER}>");
+    let acr = policy("app", "accessControl", "acl:Read", &through_app);
+    world.put("/note.acr", &acr).await;
+    let get =
+        |client: &'static str, who| world.call_through(client, Some(who), "GET", "/note", &[], "");
+    assert_eq!(get(APP, BOB).await.0, StatusCode::OK);
+    assert_eq!(get(OTHER_APP, BOB).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(APP, CAROL).await.0, StatusCode::FORBIDDEN);
+    let acr = acr.replace(ISSUER, "https://another-idp.example/");
+    world.put("/note.acr", &acr).await;
+    assert_eq!(get(APP, BOB).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn control_documents_need_control_whatever_the_operation() {
+    let world = World::new().await;
+    world.put("/c/r", "<#a> <#b> <#c>.").await;
+    let writer = policy(
+        "w",
+        "memberAccessControl",
+        "acl:Read, acl:Write, acl:Append",
+        &format!("acp:agent <{BOB}>"),
+    );
+    let on_container = writer
+        .replace("memberAccessControl", "accessControl")
+        .replace("#w", "#own");
+    world.put("/c/.acr", &(writer + &on_container)).await;
+    world.put("/c/r.acr", &reads(CAROL)).await;
+    assert_eq!(world.status(Some(BOB), "GET", "/c/r").await, 200);
+
+    let insert = "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n\
+                  _:p a solid:InsertDeletePatch; solid:inserts { <#x> <#y> <#z>. }.";
+    let patch = [("content-type", "text/n3")];
+    // Bob may write anything in the container but the documents that say who may, there or not,
+    // of this system or of the other.
+    for path in [
+        "/c/.acr",
+        "/c/r.acr",
+        "/c/new.acr",
+        "/c/r.acl",
+        "/c/r.acr.acr",
+    ] {
+        for method in ["GET", "HEAD", "DELETE"] {
+            let status = world.status(Some(BOB), method, path).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+            assert_eq!(
+                world.status(None, method, path).await,
+                401,
+                "{method} {path}"
+            );
+        }
+        for (method, headers, body) in [("PUT", [TURTLE], ""), ("PATCH", patch, insert)] {
+            let (status, ..) = world.call(Some(BOB), method, path, &headers, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+    // Nor may a create name one.
+    for name in [
+        ".acr",
+        "x.acr",
+        "x.ACR",
+        "x.acl",
+        ".acl",
+        "x.acr.",
+        "x.acr.acl",
+    ] {
+        for who in [BOB, OWNER] {
+            let headers = [TURTLE, ("slug", name)];
+            let (status, ..) = world.call(Some(who), "POST", "/c/", &headers, "").await;
+            // A stem that only resembles one is free to use: nothing reads what it names.
+            let reserved = AccessControl::from_setting("acp", 0, 1)
+                .unwrap()
+                .reserves_name(name);
+            let expected = if reserved { 403 } else { 201 };
+            assert_eq!(status, expected, "{who} {name}");
+            assert!(reserved || name.ends_with('.'), "{name}");
+        }
+    }
+    // They are no members of the container, and the holder of Control edits them in place.
+    let (_, _, listing) = world.call(Some(OWNER), "GET", "/c/", &[], "").await;
+    assert!(!listing.contains(".acr"), "{listing}");
+    let (status, ..) = world
+        .call(Some(OWNER), "PATCH", "/c/r.acr", &patch, insert)
+        .await;
+    assert!(status.is_success());
+    let (status, _, body) = world.call(Some(OWNER), "GET", "/c/r.acr", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("r.acr#x") || body.contains("#x"), "{body}");
+}
+
+#[tokio::test]
+async fn every_response_names_the_access_control_resource() {
+    let world = World::new().await;
+    world.put("/c/r", "<#a> <#b> <#c>.").await;
+    world.put("/c/r.acr", &reads(BOB)).await;
+    let acl = |iri: &str| format!("<{BASE_URL}{iri}.acr>; rel=\"acl\"");
+    let typed = "<http://www.w3.org/ns/solid/acp#AccessControlResource>; rel=\"type\"";
+
+    let (_, headers, _) = world.call(Some(OWNER), "GET", "/c/r", &[], "").await;
+    let etag = headers["etag"].to_str().unwrap().to_string();
+    let not_modified = [("if-none-match", etag.as_str())];
+    let n3 = [("content-type", "text/n3")];
+    let insert = "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n\
+                  _:p a solid:InsertDeletePatch; solid:inserts { <#x> <#y> <#z>. }.";
+    for (method, path, headers, body, expected) in [
+        ("GET", "/c/r", &[][..], "", 200),
+        ("HEAD", "/c/r", &[], "", 200),
+        ("GET", "/c/r", &not_modified, "", 304),
+        ("OPTIONS", "/c/r", &[], "", 204),
+        ("PUT", "/c/r", &[TURTLE], "", 204),
+        ("PATCH", "/c/r", &n3, insert, 204),
+        ("DELETE", "/c/r", &[], "", 204),
+        ("GET", "/c/", &[], "", 200),
+        ("OPTIONS", "/c/", &[], "", 204),
+        ("DELETE", "/c/", &[], "", 204),
+    ] {
+        let (status, headers, _) = world.call(Some(OWNER), method, path, headers, body).await;
+        assert_eq!(status, expected, "{method} {path}");
+        let links = links(&headers);
+        let named = links.iter().filter(|l| l.contains("rel=\"acl\""));
+        assert_eq!(named.collect::<Vec<_>>(), [&acl(path)], "{method} {path}");
+        assert!(!links.contains(&typed), "{method} {path}");
+    }
+
+    // An ACR is governed by itself, and says what it is.
+    for (method, headers, body) in [
+        ("GET", &[][..], ""),
+        ("HEAD", &[], ""),
+        ("OPTIONS", &[], ""),
+        ("PUT", &[TURTLE], ""),
+        ("PATCH", &n3, insert),
+        ("DELETE", &[], ""),
+    ] {
+        let path = "/c/r.acr";
+        let (status, headers, _) = world.call(Some(OWNER), method, path, headers, body).await;
+        assert!(status.is_success(), "{method} {status}");
+        let links = links(&headers);
+        assert!(links.contains(&acl("/c/r").as_str()), "{method} {links:?}");
+        assert!(links.contains(&typed), "{method} {links:?}");
+        // OPTIONS also says what a policy written in it may use.
+        for (rel, names) in [
+            (
+                "grant",
+                &[
+                    "auth/acl#Read",
+                    "auth/acl#Write",
+                    "auth/acl#Append",
+                    "auth/acl#Control",
+                ][..],
+            ),
+            (
+                "attribute",
+                &["solid/acp#agent", "solid/acp#client", "solid/acp#issuer"],
+            ),
+        ] {
+            let rel = format!("rel=\"http://www.w3.org/ns/solid/acp#{rel}\"");
+            let listed = links.iter().filter(|l| l.ends_with(&rel));
+            let expected = names
+                .iter()
+                .map(|n| format!("<http://www.w3.org/ns/{n}>; {rel}"));
+            let expected = if method == "OPTIONS" {
+                expected.collect()
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                listed.collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// Stored without the check a request goes through, as documents written before it existed are.
+#[tokio::test]
+async fn what_cannot_be_evaluated_grants_nothing() {
+    let store = Arc::new(seeded(memory()).await);
+    let world = World::over(Shared(store.clone(), Default::default()));
+    let store_acr = |path: &'static str, body: String| {
+        let store = store.clone();
+        async move {
+            let body = Bytes::from(format!("{PREFIXES}{body}"));
+            let iri = format!("{BASE_URL}{path}");
+            store.write(&iri, body, "text/turtle").await.unwrap();
+        }
+    };
+    let elsewhere = "<> acp:accessControl <#c>. <#c> acp:apply ";
+    let bob = reads(BOB);
+    let matcher = format!("<#reads-matcher> acp:agent <{BOB}>");
+    assert!(bob.contains(&matcher));
+    for (why, body) in [
+        ("not RDF", "this is not Turtle".to_string()),
+        (
+            "a policy of another origin",
+            format!("{bob}{elsewhere}<https://elsewhere.example/p.acr#p>."),
+        ),
+        (
+            "a policy of a resource that is no ACR",
+            format!("{bob}{elsewhere}<{BASE_URL}/policies#p>."),
+        ),
+        (
+            "a policy of an ACR that is not there",
+            format!("{bob}{elsewhere}<{BASE_URL}/missing.acr#p>."),
+        ),
+        (
+            "a matcher attribute this server does not know",
+            bob.replace(&matcher, &format!("{matcher}; acp:weather acp:Sunny")),
+        ),
+        (
+            "an agent this server does not know",
+            bob.replace(&matcher, &format!("{matcher}, acp:NeighbourAgent")),
+        ),
+        (
+            "a matcher that says nothing",
+            bob.replace(&matcher, "<#reads-matcher> a acp:Matcher"),
+        ),
+    ] {
+        store_acr("/note.acr", bob.clone()).await;
+        store_acr("/note", String::new()).await;
+        assert_eq!(world.status(Some(BOB), "GET", "/note").await, 200, "{why}");
+        store_acr("/note.acr", body.clone()).await;
+        assert_eq!(world.status(Some(BOB), "GET", "/note").await, 403, "{why}");
+        assert_eq!(world.status(None, "GET", "/note").await, 401, "{why}");
+        // The owner still gets at the documents above it, and a request is told before it stores
+        // such a document (which would lock its own writer out).
+        if why != "a matcher that says nothing" {
+            let body = format!("{PREFIXES}{body}");
+            let (status, ..) = world
+                .call(Some(OWNER), "PUT", "/other.acr", &[TURTLE], &body)
+                .await;
+            assert!(
+                status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::BAD_REQUEST,
+                "{why}: {status}"
+            );
+        }
+        assert_eq!(world.status(Some(OWNER), "GET", "/").await, 200, "{why}");
+    }
+    let (status, ..) = world
+        .call(
+            Some(OWNER),
+            "PUT",
+            "/other.acr",
+            &[("content-type", "image/png")],
+            "png",
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_policy_may_live_in_another_acr_of_the_storage() {
+    let world = World::new().await;
+    world.put("/note", "").await;
+    world.put("/shared.acr", &reads(BOB)).await;
+    let uses = format!("<> acp:accessControl <{BASE_URL}/shared.acr#reads-control>.");
+    world.put("/note.acr", &uses).await;
+    assert_eq!(world.status(Some(BOB), "GET", "/note").await, 200);
+    // A change there, and its disappearance, are seen here at once.
+    world.put("/shared.acr", &reads(CAROL)).await;
+    assert_eq!(world.status(Some(BOB), "GET", "/note").await, 403);
+    assert_eq!(world.status(Some(CAROL), "GET", "/note").await, 200);
+    assert_eq!(
+        world.status(Some(OWNER), "DELETE", "/shared.acr").await,
+        204
+    );
+    assert_eq!(world.status(Some(CAROL), "GET", "/note").await, 403);
+}
+
+#[tokio::test]
+async fn the_identity_namespace_is_refused_before_access_is_judged() {
+    let world = World::new().await;
+    for path in [
+        "/.identity/alice",
+        "/.identity/alice.acr",
+        "/.identity/.acr",
+    ] {
+        for method in ["GET", "PUT", "DELETE"] {
+            let refused = world.call(Some(OWNER), method, path, &[TURTLE], "").await;
+            let anonymous = world.call(None, method, path, &[TURTLE], "").await;
+            assert_eq!(refused.0, anonymous.0, "{method} {path}");
+            assert_eq!(refused.0, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscriptions_are_decided_for_the_client_that_asked() {
+    let world = World::new().await;
+    world.put("/note", "").await;
+    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>");
+    let acr = policy("app", "accessControl", "acl:Read", &matcher);
+    world.put("/note.acr", &acr).await;
+    let subscribe = |client: &'static str, who, topic: &'static str| {
+        let body = format!(
+            r#"{{"type":"http://www.w3.org/ns/solid/notifications#WebSocketChannel2023","topic":"{BASE_URL}{topic}"}}"#
+        );
+        let world = &world;
+        async move {
+            let headers = [("content-type", "application/json")];
+            let path = "/.notifications/WebSocketChannel2023/";
+            world
+                .call_through(client, Some(who), "POST", path, &headers, &body)
+                .await
+        }
+    };
+    assert_eq!(subscribe(OTHER_APP, BOB, "/note").await.0, 403);
+    assert_eq!(subscribe(APP, CAROL, "/note").await.0, 403);
+    assert_eq!(subscribe(APP, BOB, "/note.acr").await.0, 403);
+    assert_eq!(subscribe(APP, OWNER, "/note.acr").await.0, 200);
+    let (status, _, body) = subscribe(APP, BOB, "/note").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Opening the socket asks again, for the same client: these requests are no WebSocket
+    // handshakes, which is only found out once access is granted.
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let receive = body["receiveFrom"].as_str().unwrap();
+    let receive = receive.strip_prefix("wss://pod.example").unwrap();
+    let opened = world.status(None, "GET", receive).await;
+    assert!(
+        opened.is_client_error() && opened != 401 && opened != 403,
+        "{opened}"
+    );
+    world.put("/note.acr", &acr.replace(APP, OTHER_APP)).await;
+    assert_eq!(world.status(None, "GET", receive).await, 403);
+}
+
+#[tokio::test]
+async fn versions_are_listed_to_readers_only() {
+    let history = HistoryConfig {
+        versions: true,
+        trash: true,
+        ..Default::default()
+    };
+    let store = seeded(memory().with_history(history).unwrap()).await;
+    let world = World::over(store);
+    world.put("/note", "<#a> <#b> 1.").await;
+    world.put("/note", "<#a> <#b> 2.").await;
+    world.put("/note.acr", &reads(BOB)).await;
+    let versions = format!("/.versions/?resource={BASE_URL}/note");
+    assert_eq!(world.status(Some(BOB), "GET", &versions).await, 200);
+    assert_ne!(world.status(Some(CAROL), "GET", &versions).await, 200);
+    assert_ne!(world.status(None, "GET", &versions).await, 200);
+}
+
+#[cfg(feature = "sparql-endpoint")]
+#[tokio::test]
+async fn a_query_sees_what_its_requester_may_read() {
+    let world = World::new().await;
+    world.put("/open", "<urn:open> <urn:p> 1.").await;
+    world.put("/shut", "<urn:shut> <urn:p> 1.").await;
+    world.put("/open.acr", &reads(BOB)).await;
+    let ask = |who| {
+        let headers = [
+            ("content-type", "application/sparql-query"),
+            ("accept", "application/sparql-results+json"),
+        ];
+        let query = "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }";
+        let world = &world;
+        async move { world.call(who, "POST", "/sparql", &headers, query).await }
+    };
+    let graphs = |(status, _, body): Answer| {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rows = body["results"]["bindings"].as_array().unwrap().clone();
+        let mut graphs: Vec<String> = rows
+            .iter()
+            .map(|row| row["g"]["value"].as_str().unwrap().replace(BASE_URL, ""))
+            .collect();
+        graphs.sort();
+        graphs
+    };
+    assert_eq!(graphs(ask(Some(BOB)).await), ["/open"]);
+    assert_eq!(graphs(ask(Some(CAROL)).await), [""; 0]);
+    // Control over an ACR is what it takes to query it.
+    let all = graphs(ask(Some(OWNER)).await);
+    assert_eq!(all, ["/.acr", "/open", "/open.acr", "/shut"]);
+}
+
+#[cfg(feature = "crdt-sync")]
+#[tokio::test]
+async fn a_room_is_joined_by_its_readers() {
+    let world = World::new().await;
+    world.put("/room/", "").await;
+    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>");
+    let acr = policy("app", "accessControl", "acl:Read", &matcher);
+    world.put("/room/.acr", &acr).await;
+    let ticket = |client: &'static str, who| {
+        let body = format!(r#"{{"room":"{BASE_URL}/room/"}}"#);
+        let headers = [("content-type", "application/json")];
+        let world = &world;
+        async move {
+            world
+                .call_through(client, Some(who), "POST", "/.crdt/tickets", &headers, &body)
+                .await
+                .0
+        }
+    };
+    assert!(ticket(APP, BOB).await.is_success());
+    assert_eq!(ticket(OTHER_APP, BOB).await, StatusCode::FORBIDDEN);
+    assert_eq!(ticket(APP, CAROL).await, StatusCode::FORBIDDEN);
+}
+
+/// No path answers about access while the ACRs cannot be read: not a 403, which says there is no
+/// grant, and never a 200.
+#[tokio::test]
+async fn a_store_fault_is_unavailable_on_every_path() {
+    let store = Arc::new(seeded(memory()).await);
+    let down = Arc::new(AtomicBool::new(false));
+    let world = World::over(Shared(store, down.clone()));
+    world.put("/room/note", "").await;
+    world.put("/note.acr", &reads(BOB)).await;
+    // Warm: what was decided before the fault must not stand in for a decision during it.
+    assert_eq!(world.status(Some(OWNER), "GET", "/room/note").await, 200);
+    let json = ("content-type", "application/json");
+    let topic = format!(
+        r#"{{"type":"http://www.w3.org/ns/solid/notifications#WebSocketChannel2023","topic":"{BASE_URL}/room/note"}}"#
+    );
+    let versions = format!("/.versions/?resource={BASE_URL}/room/note");
+    let room = format!(r#"{{"room":"{BASE_URL}/room/"}}"#);
+    let mut requests = vec![
+        ("GET", "/room/note", TURTLE, ""),
+        ("HEAD", "/room/note", TURTLE, ""),
+        ("GET", "/note.acr", TURTLE, ""),
+        ("PUT", "/room/note", TURTLE, ""),
+        ("PUT", "/note.acr", TURTLE, ""),
+        ("POST", "/room/", TURTLE, ""),
+        ("DELETE", "/room/note", TURTLE, ""),
+        ("GET", versions.as_str(), TURTLE, ""),
+        (
+            "POST",
+            "/.notifications/WebSocketChannel2023/",
+            json,
+            topic.as_str(),
+        ),
+    ];
+    if cfg!(feature = "sparql-endpoint") {
+        let query = ("content-type", "application/sparql-query");
+        requests.push(("POST", "/sparql", query, "ASK { ?s ?p ?o }"));
+    }
+    if cfg!(feature = "crdt-sync") {
+        requests.push(("POST", "/.crdt/tickets", json, room.as_str()));
+    }
+    down.store(true, Ordering::SeqCst);
+    for (method, path, header, body) in &requests {
+        for who in [OWNER, CAROL] {
+            let (status, ..) = world.call(Some(who), method, path, &[*header], body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+    }
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(world.status(Some(OWNER), "GET", "/room/note").await, 200);
+    assert_eq!(world.status(Some(CAROL), "GET", "/room/note").await, 403);
+}
+
+/// A store a test keeps a handle on, whose access control documents cannot be read while the flag
+/// is up.
+struct Shared(Arc<Memory>, Arc<AtomicBool>);
+
+impl Shared {
+    fn reach(&self, iri: &str) -> ServerResult<()> {
+        if self.1.load(Ordering::SeqCst) && iri.ends_with(".acr") {
+            return Err(ServerError::Storage("the index does not answer".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Shared {
+    async fn read(&self, iri: &str) -> ServerResult<Resource> {
+        self.reach(iri)?;
+        self.0.read(iri).await
+    }
+    async fn meta(&self, iri: &str) -> ServerResult<Option<ResourceMeta>> {
+        self.reach(iri)?;
+        self.0.meta(iri).await
+    }
+    async fn exists(&self, iri: &str) -> ServerResult<bool> {
+        self.0.exists(iri).await
+    }
+    async fn write(&self, iri: &str, body: Bytes, media: &str) -> ServerResult<ResourceMeta> {
+        self.0.write(iri, body, media).await
+    }
+    async fn create_in_container(
+        &self,
+        container: &str,
+        child: &str,
+        body: Bytes,
+        media: &str,
+    ) -> ServerResult<ResourceMeta> {
+        self.0
+            .create_in_container(container, child, body, media)
+            .await
+    }
+    async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
+        self.0.delete(iri, parent).await
+    }
+    async fn delete_container_if_empty(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> ServerResult<DeleteOutcome> {
+        self.0.delete_container_if_empty(iri, parent).await
+    }
+    async fn list_children(&self, iri: &str) -> ServerResult<Vec<ValidatedChildIri>> {
+        self.0.list_children(iri).await
+    }
+}

@@ -539,7 +539,7 @@ impl<S: Store> Context for Solid<'_, S> {
         if entry.member.ends_with('/') {
             return Ok(false);
         }
-        Ok(self
+        let controls = match self
             .state
             .authorize_iri(
                 &format!("{}/", self.base()),
@@ -548,7 +548,13 @@ impl<S: Store> Context for Solid<'_, S> {
                 self.origin,
             )
             .await
-            .is_ok()
+        {
+            Ok(()) => true,
+            // Undecided for now is no denial.
+            Err(e @ ServerError::AuthorizationUnavailable(_)) => return Err(e),
+            Err(_) => false,
+        };
+        Ok(controls
             || (entry.fields.deleter_could_read
                 && self.token.web_id.is_some()
                 && entry.fields.deleted_by == self.token.web_id))
@@ -762,18 +768,15 @@ pub(crate) fn spawn_solid_sweep<S: Store + 'static>(
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            let _ = tokio::time::timeout(
-                HISTORY_SWEEP_TIMEOUT,
-                async {
-                    #[cfg(feature = "sparql-endpoint")]
-                    let _snapshot_guard = state.sparql_snapshot_write().await;
+            let _ = tokio::time::timeout(HISTORY_SWEEP_TIMEOUT, async {
+                #[cfg(feature = "sparql-endpoint")]
+                let _snapshot_guard = state.sparql_snapshot_write().await;
 
-                    state
-                        .store
-                        .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
-                        .await
-                },
-            )
+                state
+                    .store
+                    .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
+                    .await
+            })
             .await;
         }
     });

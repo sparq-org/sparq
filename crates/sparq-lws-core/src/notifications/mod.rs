@@ -70,6 +70,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, Mutex};
 
+use crate::authz::Subscriber;
+
 pub use activity::{ActivityType, AS2_CONTEXT, NOTIFICATIONS_CONTEXT};
 
 /// How long a minted receive token stays valid after the authenticated subscribe (make-the-call
@@ -98,10 +100,10 @@ const RECEIVE_TOKEN_BYTES: usize = 32;
 struct ReceiveTokenBinding {
     /// The topic IRI this token authorizes RECEIVE on. The requested `?topic=` MUST equal this.
     topic: String,
-    /// The authenticated WebID that subscribed (minted the token). Read back by
+    /// The authenticated requester that subscribed (minted the token). Read back by
     /// [`NotificationHub::authorize_receive_token`] so the receive endpoint can re-run the
     /// per-resource WAC check against the SUBSCRIBER's identity, not merely against the token.
-    web_id: String,
+    subscriber: Subscriber,
     /// When the token stops connecting.
     expiry: TokenExpiry,
     /// Whether a socket opened with this token is open: at most one is at a time (see
@@ -196,18 +198,22 @@ impl NotificationHub {
         }
     }
 
-    /// Mint a fresh receive token for `(web_id, topic)`, valid for `RECEIVE_TOKEN_TTL`. Called by
+    /// Mint a fresh receive token for `(subscriber, topic)`, valid for `RECEIVE_TOKEN_TTL`. Called by
     /// the authenticated subscribe handler; the token is embedded in the returned `receiveFrom` URL.
     ///
     /// The token is 256 bits from a cryptographically-secure RNG (the in-tree rustls/aws-lc-rs
     /// `SecureRandom`, NO new crate), base64url-encoded so it is URL-safe ⇒ unguessable. We
     /// opportunistically prune expired tokens while we hold the lock so the map cannot grow without
     /// bound from never-connected subscriptions.
-    pub async fn mint_receive_token(&self, web_id: &str, topic: &str) -> String {
+    pub async fn mint_receive_token(
+        &self,
+        subscriber: impl Into<Subscriber>,
+        topic: &str,
+    ) -> String {
         let token = generate_receive_token();
         let binding = ReceiveTokenBinding {
             topic: topic.to_string(),
-            web_id: web_id.to_string(),
+            subscriber: subscriber.into(),
             expiry: TokenExpiry::new(Instant::now() + RECEIVE_TOKEN_TTL),
             open: Default::default(),
         };
@@ -224,14 +230,14 @@ impl NotificationHub {
     #[cfg(test)]
     pub(crate) async fn mint_receive_token_for(
         &self,
-        web_id: &str,
+        subscriber: impl Into<Subscriber>,
         topic: &str,
         ttl: Duration,
     ) -> String {
         let token = generate_receive_token();
         let binding = ReceiveTokenBinding {
             topic: topic.to_string(),
-            web_id: web_id.to_string(),
+            subscriber: subscriber.into(),
             expiry: TokenExpiry::new(Instant::now() + ttl),
             open: Default::default(),
         };
@@ -255,21 +261,21 @@ impl NotificationHub {
 
     /// The identity half of the token gate: validate exactly as
     /// [`validate_receive_token`](Self::validate_receive_token) does AND return the authenticated
-    /// WebID the token was minted for. `None` on any failure (absent / unknown / expired /
+    /// requester the token was minted for. `None` on any failure (absent / unknown / expired /
     /// topic-mismatched) — fail-closed; an expired entry stays refused (its latch is set) until
     /// the next mint's sweep drops it.
     ///
-    /// The receive endpoint needs the SUBSCRIBER's WebID, not just a yes/no, so it can re-run the
+    /// The receive endpoint needs the SUBSCRIBER's identity, not just a yes/no, so it can re-run the
     /// per-resource WAC check at connect time (see [`ws::receive_handler`]): the token proves *who*
     /// subscribed, and WAC then decides whether that WebID may STILL read the topic. Never logs the
     /// token.
-    pub async fn authorize_receive_token(&self, token: &str, topic: &str) -> Option<String> {
+    pub async fn authorize_receive_token(&self, token: &str, topic: &str) -> Option<Subscriber> {
         let tokens = self.receive_tokens.lock().await;
         match tokens.get(token) {
             // Expired (latched, so it is refused from now on): not pruned here, so the binding
             // keeps its latch until the next mint's sweep drops it.
             Some(b) if b.expiry.expired() => None,
-            Some(b) if b.topic == topic => Some(b.web_id.clone()),
+            Some(b) if b.topic == topic => Some(b.subscriber.clone()),
             // Present but bound to a DIFFERENT topic, or absent entirely.
             _ => None,
         }
@@ -318,7 +324,9 @@ impl NotificationHub {
     pub async fn notify(&self, resource: &str, activity: ActivityType, parent: Option<&str>) {
         #[cfg(feature = "crdt-sync")]
         if activity == ActivityType::Create {
-            if let Some(room) = parent { self.crdt_changes.created(room, resource); }
+            if let Some(room) = parent {
+                self.crdt_changes.created(room, resource);
+            }
         }
         // 1. The resource's own subscribers: the resource-level activity, `object` = the resource.
         let resource_body: Arc<str> = Arc::from(activity::build_notification_string(

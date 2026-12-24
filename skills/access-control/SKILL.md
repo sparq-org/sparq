@@ -762,6 +762,10 @@ describe is a **known-empty** access control, policy or matcher and decides as A
 says (an attribute-free matcher never matches, so an empty `noneOf` blocks nothing). An
 absent document is not known-empty — it is unknown.
 
+A caller that loads part of a pod per decision (as `sparq-lws-core`'s `acp` feature does) can
+follow the same edges: `sparq_solid::ACP_DEPENDENCY_PREDICATES` lists the predicates whose object
+names a node of another document.
+
 Referencing another document delegates policy semantics to its editors. Keep mandatory
 denies and all their dependencies under owner control.
 
