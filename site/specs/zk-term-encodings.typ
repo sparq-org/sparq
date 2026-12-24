@@ -494,14 +494,17 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTHL1`],[`0x4558414354484c31`],[`P`],[COL-41, EXACT-26],[Holder message for the request],
   [`EXACTHN1`],[`0x4558414354484e31`],[`P`],[COL-41, EXACT-26],[Holder Schnorr nonce],
   [`EXACTHC1`],[`0x4558414354484331`],[`P`],[COL-41, EXACT-26],[Holder Schnorr challenge],
-  [`EXACTSL1`],[`0x4558414354534c31`],[`P`],[EXACT-27],[Leaf for a status bit],
-  [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-27],[Empty leaf for snapshot padding],
-  [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-27],[Internal node of a status snapshot],
-  [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-27],[Status snapshot header digest],
+  [`EXACTSL1`],[`0x4558414354534c31`],[`P`],[EXACT-51],[Leaf for a status bit of exact version 1],
+  [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-51],[Empty leaf for snapshot padding of exact version 1],
+  [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-51],[Internal node of a status snapshot of exact version 1],
+  [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-51],[Status snapshot header digest of exact version 1],
+  [`EXACTSH2`],[`0x4558414354534832`],[`P`],[EXACT-27],[Status snapshot digest of exact version 2],
   [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
   [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
-  [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-41, PQX-26],[Issuer authorization row digest],
-  [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Public input for the hidden statement],
+  [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-51, PQX-26],[Issuer authorization row digest of exact version 1],
+  [`EXACTAU2`],[`0x4558414354415532`],[`P`],[EXACT-41],[High bits of the first word of an issuer authorization row digest],
+  [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Binding word of the hidden statement],
+  [`EXACTPI1`],[`0x4558414354504931`],[`P`],[EXACT-42],[Folded public input],
   [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43, PQX-3],[Header digest, separated by the framed suite],
   [`LINKKEY1`],[`0x4c494e4b4b455931`],[`SHA-256`],[COL-43],[Native issuer key digest],
   [`LINKMSG2`],[`0x4c494e4b4d534732`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
@@ -528,7 +531,8 @@ outside this registry.]
 #table(columns: (auto,auto,1fr), inset: 3pt,
   table.header([Prefix],[Hash],[Construction]),
   [`sparq/exact-g16/commit/v1`],[`SHA-256`],[Commitment bases (EXACT-28)],
-  [`sparq/exact-g16/matrices/v1`],[`SHA-256`],[Matrix digest (EXACT-18)],
+  [`sparq/exact-g16/matrices/v2`],[`SHA-256`],[Matrix digest (EXACT-18)],
+  [`sparq/exact-g16/matrices/v1`],[`SHA-256`],[Matrix digest of exact version 1 (EXACT-51)],
   [`sparq/exact-g16/blinding/v3`],[`SHAKE256`],[Prover-local randomness (EXACT-43)],
   [`sparq-whir/circuit/v2`],[`SHA-256`],[Circuit hash (PQX-16)],
   [`sparq-whir/key`, zero byte],[`SHA-256`],[Key digest (PQX-17)],
@@ -722,7 +726,8 @@ The later changes of that day limited DPI to signature operations, defined the m
 identifier of the key leaf and took the scalar names, encoding and verification of
 #rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
 suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
-remaining labels with the same prefixes.
+remaining labels with the same prefixes. Exact method version 2 (24 December 2026)
+added `EXACTAU2`, `EXACTSH2`, `EXACTPI1` and the prefix `sparq/exact-g16/matrices/v2`.
 
 = References <sec-enc-refs>
 

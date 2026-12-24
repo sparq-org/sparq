@@ -604,7 +604,8 @@ def exact(specs):
         "words": schema_words,
         "sources": [src, col],
     }
-    yield IRI.search(entry).group(), facts
+    for iri in dict.fromkeys(IRI.findall(entry)):
+        yield iri, facts
 
     # The linkable method: COL-42 to COL-47 state the differences.
     request = col.requirement("COL-44")
@@ -612,12 +613,13 @@ def exact(specs):
         raise ReadError("cannot read the policy form and mode in COL-44")
     suites = find_table(col, "ed25519-columns-link-v3")
     linkable_words = re.search(r"[Tt]he linkable method \([^)]*\) requires? `(\w+)`", src.text).group(1)
-    yield IRI.search(request).group(), facts | {
-        "suites": {(profile, r[0], None): (checks, {("IssuerKeys", "revealed")}) for r in suites.rows},
-        "words": [linkable_words],
-        "unmet": unmet(col),
-        "sources": [src, col],
-    }
+    for iri in dict.fromkeys(IRI.findall(request)):
+        yield iri, facts | {
+            "suites": {(profile, r[0], None): (checks, {("IssuerKeys", "revealed")}) for r in suites.rows},
+            "words": [linkable_words],
+            "unmet": unmet(col),
+            "sources": [src, col],
+        }
 
 
 def exact_pq(specs):
@@ -1096,7 +1098,13 @@ def main():
         family = name if name in tries else name.rpartition(":")[0]
         check(family in tries, f"{name}: this script has sample parameters")
         if family in tries:
-            try_samples(name, schema, *tries[family])
+            # A method version fixes its own algebra profile, which replaces the one of the samples.
+            fixed = schema["properties"].get("profile", {}).get("const", "")
+            good, bad = tries[family]
+            if fixed.startswith("algebra-"):
+                good, bad = ([change(v, profile=fixed) if isinstance(v, dict) and v.get("profile") == "algebra-bn254-v12"
+                              else v for v in vs] for vs in (good, bad))
+            try_samples(name, schema, good, bad)
     extra = sorted(p.name for p in set((args.ns / "parameters").iterdir()) - used)
     check(not extra, "each file in parameters/ belongs to a method in use", str(extra))
 

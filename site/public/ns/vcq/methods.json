@@ -408,6 +408,65 @@
       "vectors": "none"
     },
     {
+      "iri": "urn:sparq:vcq:method:exact-g16:v2",
+      "label": "Exact Proof Method, version 2 (provisional)",
+      "status": "provisional",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration",
+      "resultKinds": [
+        "exact"
+      ],
+      "queryForms": [
+        "SELECT",
+        "ASK",
+        "CONSTRUCT"
+      ],
+      "reuseModes": [
+        "freshProof"
+      ],
+      "issuance": [
+        {
+          "profile": "Columns",
+          "cryptosuite": "schnorr-poseidon2-columns-v3",
+          "policies": {
+            "IssuerKeys": [
+              "hidden"
+            ],
+            "TrustListReference": [
+              "hidden"
+            ]
+          },
+          "credentialChecks": [
+            "holderBinding",
+            "statusPolicy",
+            "validityTime",
+            "earliestCreated"
+          ]
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": [
+        "urn:sparq:vcq:hash:sha-256"
+      ],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-v2.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-security",
+      "unmet": [
+        {
+          "requirement": "VCQ-STM-1",
+          "adversary": "all"
+        },
+        {
+          "requirement": "VCQ-STM-2",
+          "adversary": "all"
+        },
+        {
+          "requirement": "VCQ-STM-4",
+          "adversary": "all"
+        }
+      ],
+      "vectors": "none"
+    },
+    {
       "iri": "urn:sparq:vcq:method:exact-whir:v1",
       "label": "Post-Quantum Exact Proof Method",
       "status": "provisional",
@@ -473,6 +532,77 @@
         {"requirement": "VCQ-STM-1", "adversary": "all"},
         {"requirement": "VCQ-STM-2", "adversary": "all"},
         {"requirement": "VCQ-STM-4", "adversary": "all"}
+      ],
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:exact-g16-linkable:compact:v3",
+      "label": "Exact Proof Method version 2, linkable (provisional)",
+      "status": "provisional",
+      "specification": "https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link",
+      "resultKinds": [
+        "exact"
+      ],
+      "queryForms": [
+        "SELECT",
+        "ASK",
+        "CONSTRUCT"
+      ],
+      "reuseModes": [
+        "freshProof"
+      ],
+      "issuance": [
+        {
+          "profile": "Columns",
+          "cryptosuite": "ed25519-columns-link-v3",
+          "policies": {
+            "IssuerKeys": [
+              "revealed"
+            ]
+          },
+          "credentialChecks": [
+            "holderBinding",
+            "statusPolicy",
+            "validityTime",
+            "earliestCreated"
+          ]
+        },
+        {
+          "profile": "Columns",
+          "cryptosuite": "mldsa44-columns-link-v3",
+          "policies": {
+            "IssuerKeys": [
+              "revealed"
+            ]
+          },
+          "credentialChecks": [
+            "holderBinding",
+            "statusPolicy",
+            "validityTime",
+            "earliestCreated"
+          ]
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": [
+        "urn:sparq:vcq:hash:sha-256"
+      ],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-linkable-compact-v3.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link",
+      "unmet": [
+        {
+          "requirement": "VCQ-STM-1",
+          "adversary": "all"
+        },
+        {
+          "requirement": "VCQ-STM-2",
+          "adversary": "all"
+        },
+        {
+          "requirement": "VCQ-STM-4",
+          "adversary": "all"
+        }
       ],
       "vectors": "none"
     },

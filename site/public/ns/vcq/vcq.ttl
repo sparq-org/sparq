@@ -345,6 +345,9 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:exact-g16:v1> rdfs:label "Exact Proof Method"@en ;
   rdfs:comment "A Groth16 proof of a constraint system derived from one query over columnar credentials."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
+<urn:sparq:vcq:method:exact-g16:v2> rdfs:label "Exact Proof Method, version 2 (provisional)"@en ;
+  rdfs:comment "Version 2 of the exact proof method, with one public input per statement word and fixed-depth status snapshots. Provisional identifier."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
 <urn:sparq:vcq:method:exact-whir:v1> rdfs:label "Post-Quantum Exact Proof Method"@en ;
   rdfs:comment "A transparent hash-based proof of a constraint system derived from one query over columnar credentials in ML-DSA-44 signed registries."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-pq-method/#sec-pqx-declaration> .
@@ -354,6 +357,9 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-entry> .
 <urn:sparq:vcq:method:exact-g16-linkable:compact:v2> rdfs:label "Exact Proof Method, linkable (provisional)"@en ;
   rdfs:comment "The exact proof method with issuer signatures that the verifier checks. Provisional identifier."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link> .
+<urn:sparq:vcq:method:exact-g16-linkable:compact:v3> rdfs:label "Exact Proof Method version 2, linkable (provisional)"@en ;
+  rdfs:comment "Version 2 of the exact proof method with issuer signatures that the verifier checks. Provisional identifier."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link> .
 <urn:sparq:vcq:method:full-disclosure:v1> rdfs:label "Full Disclosure Proof Method, version 1"@en ;
   rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;

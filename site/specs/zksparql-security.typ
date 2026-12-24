@@ -240,13 +240,15 @@ Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
 
 = Exact proof method <sec-sec-exact>
 
-#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis refers to profile `algebra-bn254-v12`. All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis covers version 1 (profile `algebra-bn254-v12`) and version 2 (profile `algebra-bn254-v13`). All its steps are assumed. The `+` entries below hold only if V adopts the stated bound and its assumed steps. #mreq("VCQ-REQ-15") lets V list the method only when V’s policy names it for use without these requirements.
 
 Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts. X is the generic-group extractor of #cite("GROTH16"), with error εKS. No published proof of knowledge soundness covers the auxiliary elements `[τ^i]₁`, `[τ]₂` and `[τ^N]₂` of EXACT-18. The bound also assumes exhaustive honest projections under COL-38 (CA1), on which duplicate and status checks rely, binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
 
 For classical chosen issuance with n distinct authorized issuer keys among 1–16 rows, assume
 `Pr[E] ≤ εKS + εenc + εcom + n·εiss + εH`.
 Here εKS bounds extraction failure. For the adversary and extractor together, εenc covers collisions under CR-SHA256 and CR-P2, truncated identities (CA2) and input overlaps (CA3). The term εcom covers conflicting openings under independent EXACT-28 bases and DL-BJJ. Under CA6, εiss bounds forgery per issuer key and εH covers forgery across unknown scoped holder keys, zero when none apply.
+
+Version 2 keeps the bound. Each statement word is its own public input, or a list above 256 words is folded into one under CR-P2. Each input has its own appended row in EXACT-18, so the verifying key fixes the number of inputs and their IC points. The binding word b still covers every statement word. CA1 also covers the agreement of identity, kind and value within each signed cell and the preimages of hashed terms (EXACT-50). A cell that breaks this agreement affects only the answers that depend on its issuer's credential. Scoped identities assume that the dataset digest d, a P digest over the signed messages, behaves as a random function towards signed words, so that no signed word equals a term of another sort or slot. Collisions there, and in the fixed-depth snapshot tree of Appendix E, fall under εenc. The linkable method `compact:v3` adds each m to the public inputs. COL-46 already discloses every m, so its observations are unchanged.
 
 #table(
   columns: (1fr,2.4fr,1.6fr),

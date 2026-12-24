@@ -721,11 +721,11 @@ For `NUMERIC4` keys, require all-zero words at every all-zero row.
 position up to the page-0 capacity, including padding.
 Require each nonzero code to precede position
 `n` and represent a valid proleptic Gregorian `YYYYMMDD` with year 1–9999.
-Recompute the #rref("COL-12") digest.
+Recompute the #rref("COL-12") digest. Exact version 2 applies #exact("EXACT-50") instead.
 
 #rid("COL-28") O combining rows across credentials MUST hash signed rows
 before adding `j+1` to every blank-node identity in credential slot `j`
-(#enc("ENC-8")). O MUST NOT admit more than 15 slots.
+(#enc("ENC-8")), or the scope of #exact("EXACT-50") in exact version 2. O MUST NOT admit more than 15 slots.
 
 #rid("COL-29") O MUST use identities after the #rref("COL-28") slot
 addition for term equality (#enc("ENC-8")) and read values only as Table 7 permits.
@@ -802,7 +802,10 @@ identifier as `suite` in #rref("COL-15") and below.
 #rid("COL-44") H/V MUST accept a request for a native suite only under
 all three conditions. H/V MUST NOT fall back to the hidden method.
 
-+ The request names `urn:sparq:vcq:method:exact-g16-linkable:compact:v2` and mode `revealed`.
++ The request names mode `revealed` and either
+  `urn:sparq:vcq:method:exact-g16-linkable:compact:v3`, which builds on exact
+  version 2 (#exact("EXACT-42")), or `urn:sparq:vcq:method:exact-g16-linkable:compact:v2`,
+  which builds on version 1 (#exact("EXACT-51")).
 + It pins one issuer, one verification method IRI and one valid
   issuer key of type `NativeIssuerKey` (#mreq("VCQ-REQ-10")) for that suite, which `cryptosuite` lists. The key uses
   `publicKeyMultibase="u"||base64url(rawKey)` without padding.
@@ -826,7 +829,7 @@ Let `pairs` be their concatenation.
 + Compute the #exact("EXACT-40") context digest `Ctx` with the selected
   method, suite, profile and `revealed` mode. Replace it with
   `SHA-256("LINKCTX1"||fieldBytes(Ctx_hi)||fieldBytes(Ctx_lo)||frame(pairs))`.
-+ In the #exact("EXACT-42") public input, use the new digest halves,
++ In the #exact("EXACT-42") binding word, use the new digest halves,
   replace `EXACTST2` with `LINKSTM1` and insert each recomputed `m` in
   order before the release words.
 

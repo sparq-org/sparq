@@ -49,11 +49,13 @@
 
 #sotd() <sec-exact-status>
 
-No external audit covers this research prototype (`e1bba45cd`). The statement, public input derivation and holder key check are STABLE across profiles. All other choices are PROVISIONAL. Parser limits, credential contexts and setup distribution remain open.
+No external audit covers this research prototype (version 2 `6cf5fb319`, version 1 `143ff5606`). The statement, public input derivation and holder key check are STABLE within each version. All other choices, including Appendix E, are PROVISIONAL. Parser limits, credential contexts and setup distribution remain open.
 
 = Introduction <sec-exact-intro>
 
 Notation follows #cite("ZKSPARQL-ANSWERS") (Answers), #msec("sec-terminology") and Definitions 1–3 and 6. COL, ENC and SIG denote #cite("ZK-COLUMNAR-CREDENTIALS"), #cite("ZK-TERM-ENCODINGS") and #cite("ZK-SIGNATURE-ALGORITHMS").
+
+This document specifies version 2 of the method. @sec-exact-v1 states the replacements that give version 1.
 
 COL defines page, cell, family and column opening. Let S=`maxCredentials`. The first `|C|` of S credential #dfn[slots] are #dfn[live].
 
@@ -65,7 +67,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
 
 == Method declaration <sec-exact-declaration>
 
-#rid("EXACT-2") For #iri("urn:sparq:vcq:method:exact-g16:v1"), ResultKind MUST return `exact` for `vcq:hidden` over whole `vcq:Columns` credentials and fail otherwise. Accept only `freshProof` (#mreq("VCQ-REQ-24")). Reject entries with `parameters.inProofHash`. Only the query answer conveys credential claims. Derive is inapplicable. Proofs use Groth16 #cite("GROTH16") over BN254 with an approved verifying key (VK).
+#rid("EXACT-2") For #iri("urn:sparq:vcq:method:exact-g16:v2") and version 1 #iri("urn:sparq:vcq:method:exact-g16:v1"), ResultKind MUST return `exact` for `vcq:hidden` over whole `vcq:Columns` credentials and fail otherwise. Accept only `freshProof` (#mreq("VCQ-REQ-24")). Reject entries with `parameters.inProofHash`. Only the query answer conveys credential claims. Derive is inapplicable. Proofs use Groth16 #cite("GROTH16") over BN254 with an approved verifying key (VK).
 
 == Proof method entry <sec-exact-entry>
 
@@ -73,7 +75,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
 
 #table(columns: (32%,1fr),
   table.header([Member],[Required value]),
-  [`profile`],[`algebra-bn254-v12`],
+  [`profile`],[`algebra-bn254-v13` (version 1: `algebra-bn254-v12`)],
   [`schema`],[T is #iri("https://licensing.example/vocab#DrivingLicence").],
   [`columnSchema`],[Array of eight integers, the ASCII bytes of one #dfn[schema word] from COL Table 3. A #dfn[wide] schema word is any except `LICENCE3`. A pinned trust list (#rref("EXACT-6")) and the linkable method (Appendix B) require `LICENCE3`.],
   [`allowedTypes`],[`[T]`],
@@ -81,7 +83,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
   [`minCredentials`],[Integer minimum (0–S) under #rref("EXACT-9")],
 )
 
-All other profile names that start with `algebra-` and the method IRI #iri("urn:sparq:vcq:method:exact-g16-linkable:v1") are reserved. Implementations MUST refuse them.
+All other profile names that start with `algebra-`, each profile with the IRI of the other version and the method IRI #iri("urn:sparq:vcq:method:exact-g16-linkable:v1") are reserved. Implementations MUST refuse them.
 
 == Limits and encodings <sec-exact-limits>
 
@@ -99,7 +101,7 @@ All other profile names that start with `algebra-` and the method IRI #iri("urn:
   [G,L],[Baby Jubjub generator and order under SIG],
 )
 
-Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC-11")) prefixes SHA input with its eight ASCII bytes or supplies their big-endian integer as P’s first argument.
+Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC-11")) prefixes SHA input with its eight ASCII bytes or supplies their big-endian integer as P’s first argument, which for `EXACTAU2` also packs row fields (#rref("EXACT-41")).
 
 #table(columns: (28%,1fr),
   table.header([Input],[Limits]),
@@ -133,7 +135,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 #table(columns: (29%,18%,1fr),
   table.header([Input],[If absent],[If present]),
   [`validityTime`, `earliestCreated`],[Unchecked],[Use independent signed Unix milliseconds, UTC years 0001–9999 with `Z` and three fractional digits only for nonzero milliseconds.],
-  [`holderBinding`],[None],[`{}` covers all. Otherwise 1–16 issuer IRIs form a set, whose supplied sequence #rref("EXACT-40") hashes.],
+  [`holderBinding`],[None],[`{}` covers all. Otherwise 1–16 issuer IRIs of resolved rows form a set, whose supplied sequence #rref("EXACT-40") hashes.],
   [`statusPolicy`],[Disabled],[Preserve 1–16 distinct snapshot digests in supplied order as canonical words below r. Default `allowMissingStatus` to false.],
   [`inputCommitment`],[Fresh],[Decode under #rref("EXACT-28").],
 )
@@ -350,7 +352,7 @@ Compile `+` over a `?` or `*` path as `*`. Reject other nullable children of `+`
 
 #table(columns: (24%,1fr),
   table.header([Shape test],[Fields]),
-  [Required],[S, hidden mode, holder/status/SELECT presence, ordering, output indices, J, parameter count],
+  [Required],[S, hidden mode, holder/status/SELECT presence, ordering, output indices, J, parameter count, which parameters are IRIs, blank-capable result columns and label capacity (#rref("EXACT-37"))],
   [Program],[Schema word and shared specialized shape, or full indexed tree including pages, UNDEF positions, directions, separators and cuts],
   [Ignored],[Names, spelling, parameter values, minimum-selection flag],
 )
@@ -469,24 +471,24 @@ Compile the table form, and every query under `LICENCE3`, as algebra. With a wid
   [Last byte, bits 7,6],[`y>−y` (compare c1 first), infinity (zero x and sign). Reject if both bits are set.],
   [Vector prefix],[Little-endian 64-bit element count],
   [`proof.proofValue` (#mreq("VCQ-DOC-8"))],[Encode nonidentity points `π_A,π_B,π_C` in G1, G2 and G1 respectively (32+64+32=128 bytes).],
-  [Unprepared VK],[α₁,β₂,γ₂,δ₂, vector IC (two G1 points for 1 and the public input u of #rref("EXACT-42")). Require nonzero γ₂ and `IC[1]`.],
+  [Unprepared VK],[α₁,β₂,γ₂,δ₂, vector IC (G1 points for 1 and each of the ℓ public inputs `x₁…x_ℓ` of #rref("EXACT-42")). Require nonzero γ₂ and `IC[1]…IC[ℓ]`.],
 )
 
 == Setup and EstablishKey <sec-exact-key>
 
-#rid("EXACT-18") Setup MUST compile local rank-one constraints for the relation using `LibsnarkReduction` on v variables (1, u, private assignments). Append two rows selecting 1,u in A alone. Zero-pad and interpolate A,B,C columns over the arkworks general domain of size N for constraints+2. Sample independent cryptographic secrets α,β,γ,δ,τ with τ outside that domain. At τ compute aᵢ,bᵢ,cᵢ, `Z=τ^N−1` and `tᵢ=βaᵢ+αbᵢ+cᵢ`. Destroy secrets.
+#rid("EXACT-18") Setup MUST compile local rank-one constraints for the relation using `LibsnarkReduction` on v variables (1, `x₁…x_ℓ`, private assignments). Append ℓ+1 rows, each selecting one of `1,x₁…x_ℓ` in A alone. Zero-pad and interpolate A,B,C columns over the arkworks general domain of size N for constraints+ℓ+1. Sample independent cryptographic secrets α,β,γ,δ,τ with τ outside that domain. At τ compute aᵢ,bᵢ,cᵢ, `Z=τ^N−1` and `tᵢ=βaᵢ+αbᵢ+cᵢ`. Destroy secrets.
 
-The profile does not fix the matrices. If those of H and V differ, the artifact fails #rref("EXACT-19") and H MUST refuse the entry. The #dfn[matrix digest] `SHA("sparq/exact-g16/matrices/v1"‖u64(v)‖u64(N)‖bytes)` identifies the matrices.
+The profile does not fix the matrices. If those of H and V differ, the artifact fails #rref("EXACT-19") and H MUST refuse the entry. The #dfn[matrix digest] `SHA("sparq/exact-g16/matrices/v2"‖u64(ℓ+1)‖u64(v)‖u64(N)‖bytes)` identifies the matrices.
 
-+ Take the matrices A, B and C as setup uses them, without the two appended rows.
++ Take the matrices A, B and C as setup uses them, without the appended rows.
 + Write the number 3 and then each matrix as its row count and rows, and each row as its count of nonzero entries and these entries in increasing column order. An entry is its coefficient and its zero-based column.
 + Write numbers, counts and columns as 64-bit and coefficients as 256-bit little-endian integers.
 
 #table(columns: (28%,1fr),
   table.header([Artifact order],[Encoding with `[x]ⱼ` denoting generator multiplication]),
   [Header],[`u8(S)‖u8(holderPresent)‖u8(flags)` #linebreak() `‖u16(queryBytes)‖u16(limit)‖query`. Use template source and limit max(1,J) for algebra (#rref("EXACT-12")). Set length and limit to zero for specialization. `flags` adds 1 for status, 2 for the linkable method, 8 for the Credential subject age case and 0, 4, 16, 32, 64 or 80 for the schema words in COL Table 3 order.],
-  [Proving key],[VK (`ICᵢ=[tᵢ/γ]₁` for i=0,1), β₁,δ₁],
-  [Query vectors],[`A₁=[aᵢ]₁,B₁=[bᵢ]₁,B₂=[bᵢ]₂` (length v each), `H₁=[τ^j·Z/δ]₁` (j=0…N−2), `L₁=[tᵢ/δ]₁` (i=2…v−1)],
+  [Proving key],[VK (`ICᵢ=[tᵢ/γ]₁` for i=0…ℓ), β₁,δ₁],
+  [Query vectors],[`A₁=[aᵢ]₁,B₁=[bᵢ]₁,B₂=[bᵢ]₂` (length v each), `H₁=[τ^j·Z/δ]₁` (j=0…N−2), `L₁=[tᵢ/δ]₁` (i=ℓ+1…v−1)],
   [Auxiliary],[Vector `Tᵢ=[τ^i]₁` (i=0…N), `D=[τ]₂,E=[τ^N]₂`],
 )
 
@@ -498,7 +500,7 @@ The profile does not fix the matrices. If those of H and V differ, the artifact 
   [Nonzero],[`α₁,β₁,β₂,γ₂,δ₁,δ₂,D,E,IC[1]`],
   [Exponents],[`e(β₁,g₂)=e(g,β₂)`, `e(δ₁,g₂)=e(g,δ₂)`, `e(T₁,g₂)=e(g,D)`, `e(T_N,g₂)=e(g,E)`],
   [Recurrence],[`e(〈z,T[1…N]〉,g₂)=e(〈z,T[0…N−1]〉,D)`],
-  [Matrices],[Multiply local matrix M by z. Append z₀,z₁ for A only. Zero-pad to N, apply the inverse transform and combine with `T[0…N−1]` to obtain `F_M`. Check `〈z,A₁〉=F_A` and `〈z,B₁〉=F_B` separately.],
+  [Matrices],[Multiply local matrix M by z. Append z₀…z_ℓ for A only. Zero-pad to N, apply the inverse transform and combine with `T[0…N−1]` to obtain `F_M`. Check `〈z,A₁〉=F_A` and `〈z,B₁〉=F_B` separately.],
   [Groups],[`e(〈z,B₁〉,g₂)=e(g,〈z,B₂〉)`],
   [Quotients],[Set z to zero outside private indices for `(Y,d)=(L₁,δ₂)`. Repeat with z zero outside public indices for `(IC,γ₂)`. Require `e(〈z,Y〉,d)=e(〈z,A₁〉,β₂)·e(α₁,〈z,B₂〉)·e(F_C,g₂)`.],
   [Vanishing polynomial],[`e(〈z,H₁〉,δ₂)=e(〈z,T[0…N−2]〉,E−g₂)`],
@@ -548,18 +550,7 @@ The profile does not fix the matrices. If those of H and V differ, the artifact 
   [Response],[`sₕ=(kₙ+ea) mod L`, so that `sₕG=R+eA`],
 )
 
-#rid("EXACT-27") H MUST supply validated snapshots (#mreq("VCQ-CHK-6")). With status enabled, authenticate all entries and padding (#col("COL-14")). Enforce #mreq("VCQ-CHK-4") and #mreq("VCQ-CHK-5") with a path from a zero bit for every entry.
-
-#table(columns: (22%,1fr),
-  table.header([Snapshot],[Construction]),
-  [Bits],[1≤l≤2²⁰, leftmost first, zero low padding, depth d=bitLength(l−1)],
-  [Nonzero mask b],[Revocation (1), suspension (2), both (3)],
-  [Leaves],[`P(EXACTSL1,bit)`, `empty₀=P(EXACTSP1)`],
-  [Parents],[`node(x,y)=P(EXACTSN2,x,y)`, `emptyⱼ₊₁=node(emptyⱼ,emptyⱼ)`],
-  [Root],[At layer j append `emptyⱼ` for odd counts above one. Hash ordered pairs until one remains.],
-  [Path],[Read index bits lowest first, zero indicating left. Zero-fill unused siblings through 32.],
-  [Digest],[`P(EXACTSH1,u_hi,u_lo,b,l,d,root)` uses the URL digest u from #col("COL-13").],
-)
+#rid("EXACT-27") H MUST supply validated snapshots (#mreq("VCQ-CHK-6")). With status enabled, authenticate all entries and padding (#col("COL-14")). Enforce #mreq("VCQ-CHK-4") and #mreq("VCQ-CHK-5") with a path from a zero bit for every entry. Appendix E defines the snapshot digest and path.
 
 == Commit <sec-exact-commit>
 
@@ -619,6 +610,16 @@ Subject keys under #col("COL-49") replace the IRI offset.
 
 #rid("EXACT-35") CONSTRUCT MUST allocate fresh template blanks per solution. Break ties by one bit per template triple in template order, 1 if the triple is produced, and by variable identities, using zeros on failure.
 
+#rid("EXACT-50") The relation MUST treat signed cells as this table states, in place of #col("COL-27") and the slot addition of #col("COL-28"). Under CA1 the issuer attests that the identity, kind and value of each cell it signs agree and that each hashed term matches its preimage.
+
+#table(columns: (22%,1fr),
+  table.header([Item],[Rule]),
+  [Scoped identities],[After hashing, add 64·d (#rref("EXACT-28")) to every IRI identity that a table opens, to IRI parameters and to computed IRIs. Add (j+1)·d to a blank identity in slot j, counted from zero. Literals and credential graph names keep their identities. Release words use unscoped identities.],
+  [Signed objects],[Refuse an object identity in 0…S in a live row.],
+  [Date column],[Require `cutoff−2²⁷<code≤cutoff+2²⁷` for every code. Require a valid #col("COL-27") date only for the first nonzero code at or before the cutoff, which decides a true answer, and for the subject date.],
+  [Values],[Check numeric value ranges only if the program reads values or the page holds quantities.],
+)
+
 == Canonical result and EncodeResult <sec-exact-result>
 
 #rid("EXACT-36") Both parties MUST apply #msec("sec-canonical-result") to a single result matching Q. For CONSTRUCT round-trip canonical default-graph N-Quads under #cite("RDF-CANON").
@@ -633,8 +634,8 @@ Subject keys under #col("COL-49") replace the IRI offset.
   [Specialized ASK],[None],
   [Algebra prefix (complete for ASK)],[(identity,family,value) per parameter],
   [`TEXTMAP1` constants],[For strings, big-endian integers of successive 31-byte chunks of s. STRENDS takes the view 11 words of s from the first that contains a byte of s. LANGMATCHES takes lowercase s then uppercase s. A `*` range and case and cast views have none. For single characters, their codes (lowercase then uppercase for flag `i`). For SUBSTR, `min(n,128)+1`.],
-  [SELECT, CONSTRUCT],[Append total count and J records with zero padding. Each record contains a marker then W projected identities or subject,predicate,object (W=3), or the released cell of #rref("EXACT-48"). Encode absence as zero and blank i as i+1.],
-  [Unordered marker],[Multiplicity per maximal equal run (one per triple)],
+  [SELECT, CONSTRUCT],[Append total count and J records with zero padding. Each record contains a marker then W projected identities or subject,predicate,object (W=3), or the released cell of #rref("EXACT-48"). Encode absence as zero and blank i as i+1. A blank in a column that cannot hold one (#rref("EXACT-14")) is an encoding failure. The label capacity is 0 with `TEXTMAP1` constants, products or a resolver. Otherwise it sums, over blank-capable columns, the lesser of J and the column's bound on distinct values.],
+  [Unordered marker],[1 per row. Programs with the `IRIPATH2` BASE resolver or `NUMERIC4` products use the multiplicity per maximal equal run (one per triple).],
   [Ordered marker],[2 per strict public row-key descent, 1 otherwise per occurrence],
 )
 
@@ -665,7 +666,7 @@ Subject keys under #col("COL-49") replace the IRI offset.
   [Scope],[Frame IRIs without a count. `{}` sets hasHolder without frames.],
 )
 
-#rid("EXACT-41") Both parties MUST compute `authᵢ=P(EXACTAU1,I_hi,I_lo,K_x,K_y,schemaWord,class,scope,sel)` in resolved row order. Pad to 16 with zeros.
+#rid("EXACT-41") Both parties MUST compute `authᵢ=P(f,I_hi,I_lo,K_x,K_y,sel)` with `f=EXACTAU2·2⁷²+schemaWord·2⁸+2·class+scope` in resolved row order. Pad to 16 with zeros.
 
 #table(columns: (23%,1fr),
   table.header([Field],[Source]),
@@ -677,7 +678,7 @@ Subject keys under #col("COL-49") replace the IRI offset.
   [`sel`],[Issuer IRI identity for algebra, for specialization a bit that is 1 if the scope is nonempty and any issuer restriction matches],
 )
 
-#rid("EXACT-42") Both parties MUST derive the sole Groth16 input `u=P(words)`.
+#rid("EXACT-42") Both parties MUST derive the #dfn[binding word] `b=P(words)` and the Groth16 inputs `x₁…x_ℓ`.
 
 #table(columns: (12%,1fr),
   table.header([Order],[Words]),
@@ -686,6 +687,22 @@ Subject keys under #col("COL-49") replace the IRI offset.
   [3],[With status, append `allowMissingStatus` and 16 ordered (snapshot,present) pairs padded with (0,0). A listed zero digest keeps `present=1`.],
   [4],[Release words, answer bit, K.y and `bit(K.x>−K.x)`],
 )
+
+The inputs are these words in order. Omit a row whose condition fails.
+
+#table(columns: (12%,1fr),
+  table.header([Order],[Inputs]),
+  [1],[b],
+  [2],[`P(EXACTHL1,h_hi,h_lo)` with `holderBinding`],
+  [3],[`timeCode(validityTime),timeCode(earliestCreated),minCredentials`],
+  [4],[`cutoff` for a specialized ASK, then `issuerOnly` unless it is the Credential subject age case],
+  [5],[With status, `allowMissingStatus` and the 16 snapshot digests, zero padded],
+  [6],[`auth₀,…,auth₁₅`],
+  [7],[For the linkable method, one m per slot through S, zero padded (#col("COL-47"))],
+  [8],[Release words, answer bit, K.x, K.y],
+)
+
+If the list exceeds 256 words, the sole input is `x₁=P(EXACTPI1,words)` over the list.
 
 == Prove <sec-exact-prove>
 
@@ -699,8 +716,8 @@ Subject keys under #col("COL-49") replace the IRI offset.
 
 #rid("EXACT-44") After Answers Verify 1–12, V MUST check x and decoded proof against its established VK.
 
-+ Repeat admission, compilation, pin, agreement, codec and result checks and recompute u.
-+ Succeed exactly when `e(π_A,π_B)=e(α₁,β₂)·e(IC[0]+u·IC[1],γ₂)·e(π_C,δ₂)`.
++ Repeat admission, compilation, pin, agreement, codec and result checks and recompute `x₁…x_ℓ`.
++ Require that IC holds ℓ+1 points. Succeed exactly when `e(π_A,π_B)=e(α₁,β₂)·e(IC[0]+Σᵢxᵢ·IC[i],γ₂)·e(π_C,δ₂)`.
 
 Only then run Answers Accept (#mreq("VCQ-ALG-13")) and accept only in the session that sent the request.
 
@@ -708,13 +725,40 @@ Only then run Answers Accept (#mreq("VCQ-ALG-13")) and accept only in the sessio
 
 #rid("EXACT-45") Services MUST report the first failure under Answers Table 8 and #mreq("VCQ-ALG-14"). A failed EncodeResult raises `PROOF_CREATION_ERROR` in Create and `METHOD_PROOF_ERROR` in Verify 13.
 
+= Version 1 <sec-exact-v1>
+
+#rid("EXACT-51") Version 1 MUST apply this document with these replacements.
+
+#table(columns: (22%,1fr),
+  table.header([Rule],[Version 1]),
+  [#rref("EXACT-2"), #rref("EXACT-3")],[IRI #iri("urn:sparq:vcq:method:exact-g16:v1"), profile `algebra-bn254-v12`],
+  [#rref("EXACT-16")],[Omit IRI parameters and blank-capable columns.],
+  [#rref("EXACT-17")–#rref("EXACT-19"), #rref("EXACT-44")],[ℓ=1. The matrix digest is `SHA("sparq/exact-g16/matrices/v1"‖u64(v)‖u64(N)‖bytes)`.],
+  [#rref("EXACT-27")],[The table below replaces Appendix E.],
+  [#rref("EXACT-37")],[A blank may occupy any column. A nonzero label capacity is the greater of 5 and the number of blank-capable columns times J. Every unordered marker is the multiplicity per maximal equal run.],
+  [#rref("EXACT-41")],[`authᵢ=P(EXACTAU1,I_hi,I_lo,K_x,K_y,schemaWord,class,scope,sel)`],
+  [#rref("EXACT-42")],[The sole input is `u=b`.],
+  [#rref("EXACT-50")],[Not applicable],
+)
+
+#table(columns: (22%,1fr),
+  table.header([Snapshot],[Construction]),
+  [Bits],[1≤l≤2²⁰, leftmost first, zero low padding, depth d=bitLength(l−1)],
+  [Nonzero mask],[Revocation (1), suspension (2), both (3)],
+  [Leaves],[`P(EXACTSL1,bit)`, `empty₀=P(EXACTSP1)`],
+  [Parents],[`node(x,y)=P(EXACTSN2,x,y)`, `emptyⱼ₊₁=node(emptyⱼ,emptyⱼ)`],
+  [Root],[At layer j append `emptyⱼ` for odd counts above one. Hash ordered pairs until one remains.],
+  [Path],[Read index bits lowest first, zero indicating left. Zero-fill unused siblings through 32.],
+  [Digest],[`P(EXACTSH1,u_hi,u_lo,mask,l,d,root)` uses the URL digest u from #col("COL-13").],
+)
+
 = Security considerations <sec-exact-security>
 
 This section is non-normative.
 
 The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). All steps of the argument are *Assumed* (#mreq("VCQ-MTH-6")). #cite("ZKSPARQL-SECURITY"), section “Exact proof method”, gives the conditions of each property for classical and quantum adversaries.
 
-Soundness needs honest setup and destroyed secrets (#rref("EXACT-18")). CA1, the honest and complete issuer projection, is also needed for S1, where duplicate checks compare graph digests, and for S4, where status is checked (#col("COL-37"), #col("COL-38")).
+Soundness needs honest setup and destroyed secrets (#rref("EXACT-18")). CA1, the honest and complete issuer projection, is also needed for S1, where duplicate checks compare graph digests, and for S4, where status is checked (#col("COL-37"), #col("COL-38")). In version 2 CA1 also covers the cell agreement of #rref("EXACT-50"), and the scoped identities rest on the hash that gives d.
 
 = Privacy considerations <sec-exact-privacy>
 
@@ -728,7 +772,7 @@ Any recurring observation makes the configuration *linkable*. Otherwise presenta
 
 This section is non-normative.
 
-Use COL A.2 with listed issuer `urn:authority:1` and verification method `urn:key:1`. Omit checks, lists and agreement.
+Use version 2, COL A.2, listed issuer `urn:authority:1` and verification method `urn:key:1`. Omit checks, lists and agreement.
 
 #table(columns: (32%,1fr),
   table.header([Input],[Test value]),
@@ -748,7 +792,7 @@ ASK { ?s <https://schema.org/birthDate> ?d FILTER(?d <= "2009-05-23"^^<http://ww
 
 Expect result bytes `{"boolean":true,"head":{}}`, cutoff 20090523, issuerOnly 0, header `01000000000000` and no release words. Field values are big-endian. B₀–B₂ and k are wire bytes. M, R and sₕ form a holder vector for a=1 in SIG-2 byte order.
 
-List SHA covers `[[suite,"urn:authority:1","urn:key:1",K]]` with the COL Appendix A Multikey K (204 bytes). Snapshot uses `https://example.org/list`, both purposes, l=3, hexadecimal byte 80 and d=2.
+List SHA covers `[[suite,"urn:authority:1","urn:key:1",K]]` with the COL Appendix A Multikey K (204 bytes). Snapshot uses `https://example.org/list`, both purposes, l=3 and hexadecimal byte 80, with d=2 in version 1.
 
 #block[
 #set text(size: 8pt)
@@ -757,31 +801,51 @@ List SHA covers `[[suite,"urn:authority:1","urn:key:1",K]]` with the COL Appendi
   [B₀ (j=1)],[`d1edfe2c35eb9b2a69aa31d41d25f6cc3e77ff989f5e9e2b59d544606ce56392`],
   [B₁ (j=36)],[`53be71c51a7ebd61fc510a18a82feda96f3a855d1f4e570343c84b31307feb0d`],
   [B₂ (j=17)],[`69212bcfb0f426553afdc08297100aa172cbbbb2df2bfb5dbeeba023b01e8a96`],
-  [f],[`876b8cd85e6f39f31ccff8263fbba9d117ff085b2fc313519a8d096f620d8b42`],
-  [Matrix digest],[`accd107713f6b838f80154a3e936c186a1540f5829f452204411631e7787ad4f`],
+  [f],[`f7c60a0c77ffe34238f23cd0d1ddd4ab47a507600b6bcd9288ddbf1a35419864`],
   [m (COL A.2)],[`06d141f6ccd9e3039b14ac30b831a6d3486b184fca31ce187f67e5bc6c537b8a`],
-  [auth₀ (#rref("EXACT-41"))],[`26b0806e12e77572dcf62796964e8fdde18b37b591f6dd4fb11af309663e0188`],
+  [auth₀ (#rref("EXACT-41"))],[`1afe5d5826ec009de63e6b77d6b1c1820708f70d182987475ba647b40128ac0e`],
   [d],[`164f8c7b4da402398a783896870f9ceddcf2e3336b865a11d7f95c95bdd50a80`],
   [k],[`7c7c5d0fc4aa6ef4990b635ccfb124bc6425a1dfe4c405d9dcdb53c9197d0084`],
-  [Ctx],[`d1e93175f3add69405405356f648bd2de16c3610c094c2d33fd465667e2f931d`],
-  [u],[`0ab4039769904d5dd5c300be5bd7396ca6edff09e43a59c59b1dff245cf3445f`],
+  [K.x],[`1a26499b4782fdb1e38fcaea5fe670a73f98acdcd5ced088a6e5ea980631651a`],
+  [Ctx],[`e6f6f2c19b10bf60a89b8d035120950e027cc8835684ec2b51bae6c54f99355d`],
+  [b],[`19d59b5159cc9bc74877ee1b037513a47a15995bb351f954a309c96440363369`],
+  [`P(EXACTPI1,x₁…x₂₅)`],[`02620bfc7bb328829b172a3a48cbe02a9713bbf1ecd510dfa6128c84baa9fc14`],
   [M],[`05ff2fdda53cbcec8f23702ea8ca0e732aa0cdf701b7852974d79df61c7293f9`],
   [R],[`e10d8e7186fbc51389602200f235ede871b43897b50071ef1b2f19b1e3828a14`],
   [sₕ],[`fde778edea354cd172937c0926465b41377d74100611e65c79d7aa9673b88600`],
   [List SHA],[`3df2d9eea526cd2d3428f806e15efb3f2e9f651905d9573da20570c6c86a789c`],
-  [Snapshot],[`162ecbf6ada80187909ee3e843d71aa52370953af6da95d3a761f12aa806f87c`],
+  [Snapshot],[`2a9bd8d24602aa8f396ca9bb8ed7cd547b01cf0c83dc36cd49d7a588993ed5e4`],
+  [Version 1 f],[`876b8cd85e6f39f31ccff8263fbba9d117ff085b2fc313519a8d096f620d8b42`],
+  [Version 1 matrix digest],[`accd107713f6b838f80154a3e936c186a1540f5829f452204411631e7787ad4f`],
+  [Version 1 auth₀],[`26b0806e12e77572dcf62796964e8fdde18b37b591f6dd4fb11af309663e0188`],
+  [Version 1 Ctx],[`d1e93175f3add69405405356f648bd2de16c3610c094c2d33fd465667e2f931d`],
+  [Version 1 u],[`0ab4039769904d5dd5c300be5bd7396ca6edff09e43a59c59b1dff245cf3445f`],
+  [Version 1 snapshot],[`162ecbf6ada80187909ee3e843d71aa52370953af6da95d3a761f12aa806f87c`],
 )
 ]
 
-For `SELECT ?x WHERE { VALUES ?x { 1 1 UNDEF } }`, `maxResultSize=3` and `Iₙ=2²³⁶+2¹²⁶+nU` expect the release words `[I₁,3,U,I₁,3,U,3,1,0,2,I₁,0,0]`. With the inputs above the following query has the parameters `schema:name` and `5`, J=1, result 1, release words `[id(schema:name),1,0,I₅,3,5U,1,1,I₁]` and the listed Ctx and u.
+The 25 inputs are b, 0, 0, 1, 20090523, 0, auth₀, 15 zeros, 1, K.x and K.y. The fold row tests `P` on that list. With status for the snapshot above and `holderBinding: {}`, auth₀ has scope 1 and the 43 inputs add `P(EXACTHL1,h_hi,h_lo)=M` after b and, after issuerOnly, `allowMissingStatus=0`, the snapshot and 15 zeros.
+
+#text(size: 8pt)[
+```
+auth₀  064e2cc979bbf54eb76e46fc85d0f0761644110f6d856ac63723e13a3bc16b4e
+Ctx    e09f6415bacc1fc92719cff2989b822ba0174bd8d583ccd37bfe3371c0e1fe5e
+b      2ecc62ed747cc6856ce1342f1d693783f2083c18bf815401189de5f1ba982b21
+```
+]
+
+For `SELECT ?x WHERE { VALUES ?x { 1 1 UNDEF } }`, `maxResultSize=3` and `Iₙ=2²³⁶+2¹²⁶+nU` expect the release words `[I₁,3,U,I₁,3,U,3,1,0,1,I₁,1,I₁]` (version 1: `[I₁,3,U,I₁,3,U,3,1,0,2,I₁,0,0]`). With the inputs above the following query has the parameters `schema:name` and `5`, J=1, result 1, release words `[id(schema:name),1,0,I₅,3,5U,1,1,I₁]`, 32 inputs and the listed values.
 
 #text(size: 8pt)[
 ```
 SELECT ?r { { SELECT (COUNT(*) AS ?c) { { SELECT ?n { ?s <https://schema.org/name> ?n } ORDER BY CONCAT(?n, "a") } } } BIND(IF(true, COALESCE(?c, 5, 6), 7) AS ?r) }
 
 id(schema:name)  000268747470733a2f2f736368656d612e6f72672f6e616d6500000000000000
-Ctx              3847e10a3ae0bbda22a0c9d62f0921c1c68f99ea930570ce8c69409f8f3fdb94
-u                05b469b496dd08922ae5734f4cc22242d87f6a478ec62a1fab38d8a39b351b88
+auth₀            2adba40e49ea7559cda5ecdd7ac713432ea84af543a29c24e30738d0d3e3ede0
+Ctx              ca9818d79b182a53f314b90833f5bd350445f7054567f565e99b1501e021ed53
+b                0e76150aac81f1850d4021b5d2d28d38b61ec4529f7ceee36992c1e3f2d8b074
+Version 1 Ctx    3847e10a3ae0bbda22a0c9d62f0921c1c68f99ea930570ce8c69409f8f3fdb94
+Version 1 u      05b469b496dd08922ae5734f4cc22242d87f6a478ec62a1fab38d8a39b351b88
 ```
 ]
 
@@ -796,7 +860,7 @@ This section is non-normative.
 
 The method supports no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")). The #link("../zksparql-implementation-report/#impl-exact-status")[implementation report] covers `sparq-zk-exact` #cite("ENGINE").
 
-#col("COL-42")–#col("COL-47") specify the PROVISIONAL linkable method #iri("urn:sparq:vcq:method:exact-g16-linkable:compact:v2") in revealed mode. H refuses it without the consent of #col("COL-45").
+#col("COL-42")–#col("COL-47") specify the PROVISIONAL linkable methods #iri("urn:sparq:vcq:method:exact-g16-linkable:compact:v3") on version 2 and #iri("urn:sparq:vcq:method:exact-g16-linkable:compact:v2") on version 1, in revealed mode. H refuses them without the consent of #col("COL-45").
 
 = Appendix C. Requirement index <sec-exact-req-index>
 
@@ -819,20 +883,35 @@ This section is non-normative.
   [#rref("EXACT-23"), #rref("EXACT-24")],[@sec-exact-dataset],[Both],
   [#rref("EXACT-25")–#rref("EXACT-27")],[@sec-exact-checks],[Both],
   [#rref("EXACT-28")],[@sec-exact-commit],[H],
-  [#rref("EXACT-29")–#rref("EXACT-35")],[@sec-exact-relation],[Both],
+  [#rref("EXACT-29")–#rref("EXACT-35"), #rref("EXACT-50")],[@sec-exact-relation],[Both],
   [#rref("EXACT-36")–#rref("EXACT-38")],[@sec-exact-result],[Both],
   [#rref("EXACT-39")],[@sec-exact-refusals],[Both],
   [#rref("EXACT-40")–#rref("EXACT-42")],[@sec-exact-statement],[Both],
   [#rref("EXACT-43")],[@sec-exact-prove],[H],
   [#rref("EXACT-44")],[@sec-exact-verify],[V],
   [#rref("EXACT-45")],[@sec-exact-errors],[Both],
+  [#rref("EXACT-51")],[@sec-exact-v1],[Both],
 )
 
 = Appendix D. Revision history <sec-exact-revisions>
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds `columnSchema` and #rref("EXACT-46")–#rref("EXACT-49") and changes numeric identities, ranges and tie rules.
+The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds `columnSchema` and #rref("EXACT-46")–#rref("EXACT-49") and changes numeric identities, ranges and tie rules. Version 2 (profile `algebra-bn254-v13`, 24 December 2026) adds public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E, and #rref("EXACT-51") keeps version 1.
+
+= Appendix E. Version 2 status snapshots <sec-exact-snapshot>
+
+This appendix is normative and PROVISIONAL.
+
+#table(columns: (22%,1fr),
+  table.header([Snapshot],[Construction]),
+  [Bits],[1≤l≤2²⁰, leftmost first, zero low padding. Positions from l read as 1.],
+  [Nonzero mask],[Revocation (1), suspension (2), both (3)],
+  [Leaves],[Leaf w is `Σᵢ bit(81w+i)·2ⁱ` over `i<81`, for ⌈l/81⌉ leaves. `fill₀=2⁸¹−1`.],
+  [Tree],[Nine times, pad the level to a multiple of three with `fillₖ` and replace each triple by `P(x,y,z)` without a label. Set `fillₖ₊₁=P(fillₖ,fillₖ,fillₖ)`.],
+  [Digest],[`P(EXACTSH2,u_hi,u_lo,mask,root)` uses the URL digest u from #col("COL-13").],
+  [Path],[Write the index in 13 base-3 digits, lowest first. Four select the bit within its leaf, nine the child positions from the leaves up.],
+)
 
 = References <sec-exact-refs>
 
@@ -855,5 +934,5 @@ The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds 
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. `zksparql-security`.]),
-  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `e1bba45cd`.]),
+  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revisions `6cf5fb319` (version 2) and `143ff5606` (version 1).]),
 ))
