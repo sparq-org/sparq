@@ -415,6 +415,58 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 //
 // Only a top-level projection over a plain BGP can opt into indexed execution.
 
+/// A single row with one free slot fixes its key in every solution.
+/// Test just the next smallest range before planning. Leave large
+/// scans to the parallel planner and never decode or sort a range here.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn singleton_misses(graph: &Graph, prepared: &[Prepared]) -> bool {
+    use sparq_core::store::Perm;
+
+    let Some(i) = prepared.iter().position(|p| p.est == 1) else {
+        return false;
+    };
+    let seed = &prepared[i];
+    let key = match &seed.pos_vars {
+        [Some(key), None, None] | [None, Some(key), None] | [None, None, Some(key)] => key,
+        _ => return false,
+    };
+    let Some((_, other)) = prepared
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != i)
+        .min_by_key(|(_, p)| p.est)
+    else {
+        return false;
+    };
+    if other.est >= PAR_THRESHOLD
+        || !matches!(other.id_pat, [None, Some(_), None])
+        || !graph.has_raw_memory_indexes()
+        || !graph.store().has_exact_pred_stats()
+    {
+        return false;
+    }
+    let order = match other.var_pos(key) {
+        Some(0) => Perm::Pso,
+        Some(2) => Perm::Pos,
+        _ => return false,
+    };
+    let seed = graph.store().scan(&seed.id_pat);
+    let [[_, _, id]] = seed.rows.as_ref() else {
+        return false;
+    };
+    let Some(scan) = graph.store().scan_perm(&other.id_pat, order) else {
+        return false;
+    };
+    // An unbound key needs compatibility matching. It sorts first.
+    *id != NO_ID
+        && scan.rows.first().is_none_or(|row| row[1] != NO_ID)
+        && scan.rows.binary_search_by_key(id, |row| row[1]).is_err()
+}
+
 /// Plans and evaluates a BGP with the DP enumerator, or returns `None` to fall back
 /// to greedy GOO (see `crate::dp::plan` for the fall-back conditions). The prepared
 /// patterns are assumed already satisfiable (the caller short-circuits an
@@ -431,8 +483,15 @@ pub(super) fn eval_bgp_dp(
         BgpOutput::PlainSelect(vars) => {
             // Only this root has all required ranges and restores the header
             // itself. Reuse their counts without building input columns.
-            if budget::active() && prepared.iter().any(|p| p.est == 0) {
-                return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
+            if budget::active() {
+                #[cfg(test)]
+                bind_join_run_grouping::RANGE_CHECKED.set(true);
+                let empty = prepared.iter().any(|p| p.est == 0);
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                let empty = empty || singleton_misses(graph, prepared);
+                if empty {
+                    return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
+                }
             }
             Some(vars)
         }

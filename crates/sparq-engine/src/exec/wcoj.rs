@@ -864,7 +864,7 @@ pub(super) fn hash_join_with_parallelism(
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn probe_unique_batches(probe: &[Row], emit: impl Fn(&[Row], &mut Vec<Row>)) -> Vec<Row> {
+fn probe_unique_batches<T>(probe: &[T], emit: impl Fn(&[T], &mut Vec<Row>)) -> Vec<Row> {
     #[cfg(test)]
     indexed_probe_tests::BATCHED_PROBE.set(true);
     if budget::exhausted(0) {
@@ -888,6 +888,12 @@ fn probe_unique_batches(probe: &[Row], emit: impl Fn(&[Row], &mut Vec<Row>)) -> 
 /// Skip a gap between successive bind keys. Exponential search keeps adjacent
 /// probes cheap and avoids walking the intervening rows of a sparse index.
 pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+    #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+    if col == 2 {
+        wcoj_tests::LAST_COLUMN_SEEKS.set(wcoj_tests::LAST_COLUMN_SEEKS.get() + 1);
+    } else {
+        wcoj_tests::PAYLOAD_SEEK.set(true);
+    }
     let mut start = 0;
     let mut step = 1;
     while start + step <= rows.len() && rows[start + step - 1][col] < key {
@@ -1711,7 +1717,7 @@ fn subject_runs(mut keys: Vec<Id>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
     let mut cursor = 0;
     for group in keys.chunks(8) {
         let base = cursor;
-        let starts = subject_starts(group, &data[base..]);
+        let starts = subject_starts::<1>(group, &data[base..], PROBE_BATCH);
         for (i, &id) in group.iter().enumerate() {
             cursor = match starts {
                 Some(offsets) => base + offsets[i],
@@ -1733,47 +1739,101 @@ fn subject_runs(mut keys: Vec<Id>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn subject_starts(keys: &[Id], rows: &[[Id; 3]]) -> Option<[usize; 8]> {
+fn subject_starts<const COL: usize>(
+    keys: &[Id],
+    rows: &[[Id; 3]],
+    mut len: usize,
+) -> Option<[usize; 8]> {
     let keys: &[Id; 8] = keys.try_into().ok()?;
-    let mut len = PROBE_BATCH;
-    if rows.get(len - 1)?[1] >= keys[7] {
+    debug_assert!(keys.is_sorted());
+    if rows.get(len - 1)?[COL] >= keys[7] {
         return None;
     }
     #[cfg(test)]
     indexed_probe_tests::GROUPED_SEEKS.set(true);
+    // Sorted probes can share a walk over block ends. Fall back to
+    // exponential search if the group spans too many blocks per key.
+    const BLOCK: usize = 32;
+    let limit = 4 * keys.len() * BLOCK;
+    if len >= BLOCK && rows.get(limit - 1).is_none_or(|row| row[COL] >= keys[7]) {
+        #[cfg(test)]
+        indexed_probe_tests::BLOCK_SEEKS.set(true);
+        let mut start = 0;
+        let mut starts = [0; 8];
+        for i in 0..8 {
+            while start + BLOCK < rows.len() && rows[start + BLOCK - 1][COL] < keys[i] {
+                start += BLOCK;
+            }
+            // Back up for a partial tail. Every extra row is below this key.
+            starts[i] = start.min(rows.len() - BLOCK);
+        }
+        return Some(lower_bounds::<COL>(keys, rows, starts, BLOCK));
+    }
     // Grow only to cover this group. The last key advances the cursor
     // past at least half the window, even when every lookup misses.
-    while len < rows.len() && rows[len - 1][1] < keys[7] {
+    while len < rows.len() && rows[len - 1][COL] < keys[7] {
         len *= 2;
     }
-    Some(lower_bounds(keys, &rows[..len.min(rows.len())]))
+    Some(lower_bounds::<COL>(keys, rows, [0; 8], len.min(rows.len())))
 }
 
-/// Each key has its own interval in the same nonempty, sorted slice.
+/// Refine equal-width, nonempty search intervals in the same sorted slice.
 /// The queries themselves need not be ordered or distinct.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn lower_bounds(keys: &[Id; 8], rows: &[[Id; 3]]) -> [usize; 8] {
-    let mut len = rows.len();
+#[inline(always)]
+fn lower_bounds<const COL: usize>(
+    keys: &[Id; 8],
+    rows: &[[Id; 3]],
+    mut starts: [usize; 8],
+    mut len: usize,
+) -> [usize; 8] {
     // Keep all intervals the same width. On an odd split the halves
     // overlap at the midpoint. Resolve the final element separately.
     // Avoid a data-dependent branch between consecutive probes.
-    let mut starts = [0; 8];
     while len > 1 {
         let half = len / 2;
         for i in 0..8 {
             let mid = starts[i] + half;
-            starts[i] = std::hint::select_unpredictable(rows[mid][1] < keys[i], mid, starts[i]);
+            starts[i] = std::hint::select_unpredictable(rows[mid][COL] < keys[i], mid, starts[i]);
         }
         len -= half;
     }
     for i in 0..8 {
-        starts[i] += usize::from(rows[starts[i]][1] < keys[i]);
+        starts[i] += usize::from(rows[starts[i]][COL] < keys[i]);
     }
     starts
+}
+
+/// Test a group of sorted probes against a subject-ordered anchor. Return
+/// misses too so the caller can charge each probe to the query budget.
+/// Keep the last lower bound for ties across groups. On decline neither
+/// cursor moves.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[inline]
+pub(super) fn sparse_subjects<'a, const COL: usize>(
+    probes: &mut &'a [[Id; 3]],
+    subjects: &mut &'a [[Id; 3]],
+) -> Option<impl Iterator<Item = (&'a [Id; 3], bool)>> {
+    let (group, tail) = probes.split_first_chunk::<8>()?;
+    let keys = group.map(|row| row[COL]);
+    let anchor = *subjects;
+    let starts = subject_starts::<2>(&keys, anchor, keys.len() * BIND_PROBE_COST)?;
+    *probes = tail;
+    *subjects = &anchor[starts[7]..];
+    Some(
+        group
+            .iter()
+            .zip(starts)
+            .map(move |(row, i)| (row, anchor.get(i).is_some_and(|r| r[2] == row[COL]))),
+    )
 }
 
 /// For two predicate scans linked object-to-subject, a unique build key
@@ -1872,7 +1932,7 @@ fn project_unique_chain(
                     break;
                 }
                 // The last build key is hi, so each lower bound is in the slice.
-                let starts = lower_bounds(&objects, &keys.rows);
+                let starts = lower_bounds::<1>(&objects, &keys.rows, [0; 8], keys.rows.len());
                 for (&[_, s, o], pos) in group.iter().zip(starts) {
                     let [_, key, value] = keys.rows[pos];
                     if key == o && value != NO_ID {
@@ -2513,6 +2573,8 @@ mod indexed_probe_tests {
     thread_local! {
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static GROUPED_SEEKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static BLOCK_SEEKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static OBJECT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -3246,6 +3308,122 @@ mod indexed_probe_tests {
 
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     #[test]
+    fn sorted_probe_blocks_preserve_first_matches_and_decline_wide_gaps() {
+        // Equal subjects straddle block ends. The last block can overlap
+        // its predecessor, including when the final probe misses.
+        let rows: Vec<_> = (0..4099).map(|i| [1, 2 * (i / 5), i]).collect();
+        let check = |n: usize, keys: [Id; 8], blocked| {
+            let rows = &rows[..n];
+            BLOCK_SEEKS.take();
+            let starts = subject_starts::<1>(&keys, rows, 64).unwrap();
+            assert_eq!(BLOCK_SEEKS.take(), blocked, "{n} {keys:?}");
+            assert_eq!(starts, keys.map(|key| bind_seek(rows, 1, key)));
+        };
+        let boundary = rows[1023][1];
+        for last in [boundary, boundary + 1, Id::MAX] {
+            let keys = [0, 12, 12, 13, 24, 25, 38, last];
+            check(rows.len(), keys, last == boundary);
+        }
+        let mut seed = 93_u64;
+        for n in 65..1024 {
+            let mut keys = [0; 8];
+            for key in &mut keys {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *key = (seed >> 32) as Id % (rows[n - 1][1] + 3);
+            }
+            keys.sort_unstable();
+            keys[7] = keys[7].max(rows[63][1] + 1);
+            check(n, keys, true);
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn sparse_star_batches_match_scalar_merge_in_order() {
+        let right: Vec<_> = (1..=512).map(|i| [1, 2, i * 2]).collect();
+        let mut seed = 79_u64;
+        for n in 0..=65 {
+            for step in [2, 32] {
+                let mut left = Vec::new();
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                for i in 1..=n {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let r = (seed >> 32) as Id;
+                    let key = i * step + r % step;
+                    left.push([1, 2, key]);
+                    // Misses, repeated payloads, and probes beyond the anchor.
+                    x.extend((0..r % 4).map(|j| [3, key, j + 1]));
+                    y.extend((0..r % 3).map(|j| [4, key, j + 1]));
+                }
+                GROUPED_SEEKS.take();
+                let expected = merge_star::<false>(&left, &right, &x, Some(&y));
+                assert!(!GROUPED_SEEKS.take());
+                let actual = merge_keyed_star(&left, &right, &x, Some(&y));
+                let grouped = GROUPED_SEEKS.take();
+                if step == 2 || !(8..=64).contains(&n) {
+                    assert!(!grouped, "{step} {n}");
+                } else if n >= 16 {
+                    assert!(grouped, "{step} {n}");
+                }
+                assert_eq!(actual, expected, "{step} {n}");
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "dp-planner",
+        feature = "algebra-rewrite",
+        not(feature = "yannakakis"),
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn sparse_predicate_batches_keep_ties_and_decline_clusters() {
+        use sparq_core::store::Perm;
+        let mut ttl = String::from("@prefix : <urn:> .");
+        for i in 0..1100 {
+            // Keep the all-variable lookup above the bind crossover.
+            ttl.push_str(&format!(" :s{i} a :T ; :pad 0,1,2,3,4,5,6,7 ."));
+            if i % 100 == 0 {
+                ttl.push_str(&format!(" :s{i} :spread 1 . :x{i} :miss 1 ."));
+            }
+            if i < 8 {
+                ttl.push_str(&format!(" :s{i} :cluster 1 ."));
+            }
+        }
+        // The eighth and ninth probes have the same subject.
+        ttl.push_str(" :s700 :spread 2 . :outside :spread 3 .");
+        let graph = Graph::load_str(&ttl, "trig").unwrap();
+        let general = QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        };
+        for (predicate, len, grouped) in [
+            ("spread", 12, true),
+            ("miss", 0, true),
+            ("cluster", 8, false),
+        ] {
+            for projection in ["?s", "?v ?s ?p"] {
+                let query = crate::PreparedQuery::parse_source(&format!(
+                    "PREFIX : <urn:> SELECT {projection} WHERE {{ ?s a :T . ?s ?p ?v FILTER(?p = :{predicate}) }}"
+                )).unwrap();
+                let expected = crate::query_prepared_with_budget(&graph, &query, &general).unwrap();
+                GROUPED_SEEKS.take();
+                let actual = crate::query_prepared(&graph, &query).unwrap();
+                assert_eq!(
+                    GROUPED_SEEKS.take(),
+                    grouped && graph.store().has_perm(Perm::Pso),
+                    "{predicate} {projection}"
+                );
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.len(), len);
+                assert_eq!(actual.rows, expected.rows);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
     fn restricted_unique_probes_share_a_fold_only_for_two_batches() {
         use crate::dp::JoinTree::Leaf;
         use crate::{BudgetExceeded, QueryFailure};
@@ -3777,6 +3955,9 @@ pub(super) fn try_keyed_star(
     let (a, b, x, y) = match (l.as_ref(), r.as_ref()) {
         // An ordered payload pair and an independent key intersection.
         (Join(x, y), Join(a, b)) => (leaf(a)?, leaf(b)?, leaf(x)?, Some(leaf(y)?)),
+        // The key lists join first. Their actual intersection determines
+        // which side builds the hash table for the incoming edges.
+        (Join(a, b), Leaf(i)) => (leaf(a)?, leaf(b)?, &prepared[*i], None),
         // Two serial hash joins below a final leaf lookup.
         (Leaf(i), Join(x, b)) => (&prepared[*i], leaf(b)?, leaf(x)?, None),
         _ => return None,
@@ -3794,6 +3975,18 @@ pub(super) fn try_keyed_star(
     {
         return None;
     }
+    // Check the leading unbound column in each required order. An
+    // unbound join key would require a compatibility join.
+    let range = |p: &Prepared, perm| {
+        let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+        let std::borrow::Cow::Borrowed(rows) = scan.rows else {
+            return None;
+        };
+        let col = p.id_pat.iter().flatten().count();
+        rows.first()
+            .is_none_or(|row| row[col] != NO_ID)
+            .then_some(rows)
+    };
     let (order, vars, sorted_by) = if let Some(y) = y {
         // The smaller key range bounds the number of seeks on either side.
         let n = a.est.min(b.est);
@@ -3809,29 +4002,50 @@ pub(super) fn try_keyed_star(
         let vars = vec![key.clone(), x.pos_vars[2].clone()?, y.pos_vars[2].clone()?];
         (Perm::Pso, vars, Some(key.clone()))
     } else {
-        // Even if every triple matches, x builds both hash tables and
-        // the unique subjects probe them in ascending order. Within
-        // a key the original PSO postings are in subject order, just as
-        // in POS. Keep the hash result's column order and metadata.
         if x.pos_vars[2].as_ref() != Some(key)
             || x.est >= a.est.min(b.est)
             || a.est.max(b.est) >= PAR_THRESHOLD
         {
             return None;
         }
-        (Perm::Pos, vec![x.pos_vars[0].clone()?, key.clone()], None)
-    };
-    // The common key is first in the unbound suffix. The unbound
-    // sentinel would require a compatibility join.
-    let range = |p: &Prepared, perm| {
-        let scan = graph.store().scan_perm(&p.id_pat, perm)?;
-        let std::borrow::Cow::Borrowed(rows) = scan.rows else {
-            return None;
-        };
-        let col = p.id_pat.iter().flatten().count();
-        rows.first()
-            .is_none_or(|row| row[col] != NO_ID)
-            .then_some(rows)
+        let source = x.pos_vars[0].clone()?;
+        if matches!(r.as_ref(), Leaf(_)) {
+            // Only probe PSO directly when a single batch of unique keys
+            // can build the table. Reuse a larger intersection in the
+            // original join, which may build on the incoming edges instead.
+            // POS checks the shared object for unbound values. PSO is
+            // the original scan order when the subject lists build.
+            let edges = range(x, Perm::Pso)?;
+            if edges.len() <= PROBE_BATCH {
+                return None;
+            }
+            range(x, Perm::Pos)?;
+            let keys = try_project_scans(graph, prepared, l, &[], None, None)?;
+            if keys.rows.len() > PROBE_BATCH {
+                let edges = eval_join_tree(graph, prepared, r, &[], None);
+                return Some(join_bindings(keys, edges));
+            }
+            let vars = vec![key.clone(), source];
+            #[cfg(test)]
+            wcoj_tests::KEYED_STAR_STEPS.set(Some(0)); // Direct probe, no merge steps.
+            if keys.rows.is_empty() {
+                return Some(Bindings::unsorted(vars, Vec::new()));
+            }
+            let subjects: FxHashSet<_> = keys.rows.iter().map(|row| row[0]).collect();
+            let rows = probe_unique_batches(edges, |chunk, out| {
+                for &[_, source, target] in chunk {
+                    if subjects.contains(&target) {
+                        out.push(Row::from_slice(&[target, source]));
+                    }
+                }
+            });
+            return Some(Bindings::unsorted(vars, rows));
+        }
+        // Even if every triple matches, x builds both hash tables and
+        // the unique subjects probe them in ascending order. Within
+        // a key the original PSO postings are in subject order, just as
+        // in POS. Keep the hash result's column order and metadata.
+        (Perm::Pos, vec![source, key.clone()], None)
     };
     let left = range(a, Perm::Pos)?;
     let right = range(b, Perm::Pos)?;
@@ -3844,6 +4058,21 @@ pub(super) fn try_keyed_star(
     Some(Bindings::new(vars, rows, sorted_by))
 }
 
+/// Advance an ordered merge after comparing its two heads. The first
+/// row is already below the target, so start at its neighbour and gallop
+/// only if that key also falls short.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[inline]
+fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
+    #[cfg(test)]
+    if col == 2 {
+        wcoj_tests::SUBJECT_SKIPS.set(wcoj_tests::SUBJECT_SKIPS.get() + 1);
+    }
+    let below = |row: &[Id; 3]| row[col] < key;
+    debug_assert!(below(&rows[0]));
+    &rows[equal_run_len(rows, below)..]
+}
+
 /// Intersect the two unique subject ranges and all required payloads.
 /// Seek the payloads when both subject ranges agree and expand in the
 /// original left-major order.
@@ -3853,8 +4082,30 @@ pub(super) fn try_keyed_star(
     not(target_arch = "wasm32")
 ))]
 pub(super) fn merge_keyed_star(
-    mut left: &[[Id; 3]],
-    mut right: &[[Id; 3]],
+    left: &[[Id; 3]],
+    right: &[[Id; 3]],
+    payload: &[[Id; 3]],
+    second: Option<&[[Id; 3]]>,
+) -> Vec<Row> {
+    // The subject lists are sets. Advance the shorter one first on
+    // incoming edges. Keep the two-payload probe order unchanged.
+    if second.is_none() && right.len() < left.len() {
+        merge_star::<false>(right, left, payload, second)
+    } else if second.is_some() && left.len() <= right.len() / BIND_PROBE_COST {
+        merge_star::<true>(left, right, payload, second)
+    } else {
+        merge_star::<false>(left, right, payload, second)
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn merge_star<'a, const SPARSE: bool>(
+    mut left: &'a [[Id; 3]],
+    mut right: &'a [[Id; 3]],
     mut payload: &[[Id; 3]],
     mut second: Option<&[[Id; 3]]>,
 ) -> Vec<Row> {
@@ -3865,26 +4116,56 @@ pub(super) fn merge_keyed_star(
         steps += 1;
         steps.is_multiple_of(1024) && budget::exhausted(n)
     };
-    'keys: while let (Some(u), Some(v), Some(p)) = (left.first(), right.first(), payload.first()) {
+    let mut batch = None;
+    'keys: while let Some(p) = payload.first() {
         if stop(rows.len()) {
             break;
         }
-        let key = u[2].max(v[2]).max(p[1]);
-        // The second payload can rule out a whole gap before we seek
-        // through the other ranges, even when those ranges agree.
-        let key = match second {
-            Some([q, ..]) => key.max(q[1]),
+        // Either payload can rule out a gap, including the remaining
+        // probes in a batch that was started before the last seek.
+        let payload_key = match second {
+            Some([q, ..]) => p[1].max(q[1]),
             Some([]) => break,
-            None => key,
+            None => p[1],
         };
-        if u[2] < key {
-            left = &left[bind_seek(left, 2, key)..];
-            continue;
-        }
-        if v[2] < key {
-            right = &right[bind_seek(right, 2, key)..];
-            continue;
-        }
+        let probe: Option<(&[Id; 3], bool)> = batch.as_mut().and_then(Iterator::next);
+        let key = if let Some((&[_, _, key], found)) = probe {
+            if !found || key < payload_key {
+                continue;
+            }
+            key
+        } else {
+            let (Some(u), Some(v)) = (left.first(), right.first()) else {
+                break;
+            };
+            let key = u[2].max(v[2]).max(payload_key);
+            // Incoming edges are the shortest range. Let them skip
+            // gaps before advancing either subject list.
+            if second.is_none() && p[1] < key {
+                payload = skip_below(payload, 1, key);
+                continue;
+            }
+            if u[2] < key {
+                left = skip_below(left, 2, key);
+                continue;
+            }
+            if v[2] < key {
+                // Only batch once the leading probe has caught up to
+                // the payload. A large payload gap can skip probes too.
+                if SPARSE {
+                    batch = sparse_subjects::<2>(&mut left, &mut right);
+                    if batch.is_some() {
+                        continue;
+                    }
+                }
+                right = skip_below(right, 2, key);
+                continue;
+            }
+            left = &left[1..];
+            right = &right[1..];
+            key
+        };
+
         // Seek both payloads before testing either hit. Even when the
         // first misses, the second can skip a whole gap of candidate keys.
         let seek = |range: &mut &[[Id; 3]]| {
@@ -3897,8 +4178,6 @@ pub(super) fn merge_keyed_star(
             continue;
         }
 
-        left = &left[1..];
-        right = &right[1..];
         let (matches, rest) = payload.split_at(equal_run_len(payload, |r| r[1] == key));
         payload = rest;
         if let Some(rhs) = &mut second {
@@ -4040,14 +4319,18 @@ pub(super) fn try_project_scans(
     let (Leaf(i), Leaf(j)) = (l, r) else {
         return None;
     };
-    // A generic tree may materialise a large PSO leaf even for a small
-    // key list. Merge borrowed ranges unless probes could save a full
-    // parallel scan. An indexed plan already made its own probe decision.
+    // A generic tree would materialise both small leaves. Merge the
+    // borrowed ranges when the payload is no larger than the key list.
+    // Respect indexed probes and probes that save a full parallel scan.
     #[cfg(feature = "parallel")]
     let planned_merge = prepared[*i].est >= PAR_THRESHOLD
         || indexed_merge.unwrap_or_else(|| {
-            prepared[*j].est >= PAR_THRESHOLD
-                && !prepared[*j].saves_parallel_scan(prepared[*i].est, BIND_PROBE_COST)
+            if prepared[*j].est < PAR_THRESHOLD {
+                return prepared[*j].est <= prepared[*i].est
+                    && graph.has_raw_memory_indexes()
+                    && graph.store().has_exact_pred_stats();
+            }
+            !prepared[*j].saves_parallel_scan(prepared[*i].est, BIND_PROBE_COST)
                 && !graph.store().is_compressed()
                 && !graph.store().has_overlay()
         });
@@ -4087,6 +4370,10 @@ pub(super) fn try_project_scans(
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
+    // Keep the neighbour-first search for merges with a unique key list.
+    // Two payload ranges can both repeat keys. Use the ordinary exponential
+    // seek across gaps between their runs.
+    let key_list = lk == 2 || rk == 2;
     // A key-only scan cannot multiply its partner. Keep ordinary checks
     // for intersections and for payloads bounded by a single batch.
     const BATCH: usize = 4096;
@@ -4119,6 +4406,8 @@ pub(super) fn try_project_scans(
             break;
         }
         match a[lk].cmp(&b[rk]) {
+            Ordering::Less if key_list => l = skip_below(l, lk, b[rk]),
+            Ordering::Greater if key_list => r = skip_below(r, rk, a[lk]),
             Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
             Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
             Ordering::Equal => {

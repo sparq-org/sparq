@@ -1157,6 +1157,7 @@ thread_local! {
     pub(super) static SPARSE_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) static SPARSE_BITMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static RANGE_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
     pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2662,6 +2663,118 @@ fn dp_interruptible_select_matches_generic_bags() {
                 run(&QueryBudget::cancelled_by(Default::default()), joins),
                 expected
             );
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn empty_range_check_is_confined_to_plain_joins_before_projection() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b . :b :q :c . :c :r :d .",
+        "turtle",
+    )
+    .unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let query = |s: &str| format!("PREFIX : <urn:> {s}");
+
+    RANGE_CHECKED.take();
+    for (pattern, hit) in [
+        ("{ :a :p :b }", true),
+        ("{ :a :p :c }", false),
+        ("{ { :a :p :c } UNION { :b :q :c } }", true),
+    ] {
+        let q = query(&format!("ASK {pattern}"));
+        assert_eq!(crate::ask_with_budget(&g, &q, &live).unwrap(), hit);
+        assert!(!RANGE_CHECKED.take(), "{q}");
+    }
+    for (object, n) in [(":b", 1), (":c", 0)] {
+        let q = query(&format!("SELECT ?s WHERE {{ ?s :p {object} }}"));
+        assert_eq!(crate::query_with_budget(&g, &q, &live).unwrap().len(), n);
+        assert_eq!(crate::count_with_budget(&g, &q, &live).unwrap(), n);
+        assert!(!RANGE_CHECKED.take(), "{q}");
+    }
+
+    // The terms exist, but the last object never appears with this predicate.
+    let extra = (0..128).map(|i| format!(" ?v{i}")).collect::<String>();
+    let q = query(&format!(
+        "SELECT ?s{extra} WHERE {{ ?s :p ?t . ?t :q ?u . ?u :r :a }}"
+    ));
+    let prepared = crate::PreparedQuery::parse(&q).unwrap();
+    let spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = prepared.query()
+    else {
+        panic!()
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        panic!()
+    };
+    let input = budget::with_budget(&live, || {
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+    })
+    .unwrap();
+    assert!(RANGE_CHECKED.take());
+    assert!(input.rows.is_empty() && input.vars.is_empty());
+    let result = crate::query_prepared_with_budget(&g, &prepared, &live).unwrap();
+    assert!(RANGE_CHECKED.take());
+    assert_eq!(&result.vars, variables);
+    assert!(result.is_empty());
+}
+
+/// A singleton input can disprove a required join, but a hit alone
+/// says nothing about the remaining patterns or their multiplicities.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_singleton_miss_matches_materialized_joins() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> .
+         :pick :hit :s ; :miss :t ; :both :s, :t .
+         :edge :s :one ; :t :two .
+         :s :single :t ; :tag :yes ; :value 1, 2 ; :more 3, 4, 5 .
+         :t :tag :no ; :more 6 .
+         :a :link :s . :b :link :s .",
+        "turtle",
+    )
+    .unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let capped = crate::QueryBudget {
+        max_rows: Some(1024),
+        ..Default::default()
+    };
+    for g in [g.fork(), g.into_compressed()] {
+        for (body, rows, miss) in [
+            ("?s :more ?y ; :value ?x . :pick :miss ?s", 0, true),
+            ("?x :link ?s . ?s :tag :no ; :more ?y", 0, true),
+            (":pick :hit ?s . ?s :value ?x ; :more ?y", 6, false),
+            ("?x :link ?s . ?s :tag :yes ; :more ?y", 6, false),
+            (":edge ?s :two . ?s :value ?x ; :more ?y", 0, true),
+            (":edge ?s :one . ?s :value ?x ; :more ?y", 6, false),
+            (":pick :both ?s . ?s :value ?x ; :more ?y", 6, false),
+            // A single row with two variables does not identify the key slot.
+            ("?s :single ?o ; :value ?x ; :more ?y", 6, false),
+            // The selected join succeeds but the last pattern rejects the key.
+            (
+                ":pick :miss ?s . ?s :tag ?x ; :more ?y . ?s :value ?z",
+                0,
+                false,
+            ),
+        ] {
+            let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {body} }}");
+            DP_PLAN.take();
+            let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+            assert_eq!(expected.rows.len(), rows, "{body}");
+            assert!(DP_PLAN.take().is_some(), "{body}");
+            let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows, "{body}");
+            let eligible = miss && g.has_raw_memory_indexes() && BUILT.contains(&Perm::Pso);
+            assert_eq!(DP_PLAN.take().is_none(), eligible, "{body}");
         }
     }
 }

@@ -539,6 +539,12 @@ std::thread_local! {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static SUBJECT_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static LAST_COLUMN_SEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static PAYLOAD_SEEK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static KEYED_STAR_STEPS: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -558,7 +564,7 @@ pub(super) fn observe_scan(_pattern: IdPattern) {
     not(target_arch = "wasm32")
 ))]
 #[test]
-fn small_key_list_merges_only_with_a_planned_large_scan() {
+fn key_list_merge_preserves_payload_order_and_selective_probes() {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::{Perm, BUILT};
 
@@ -571,6 +577,7 @@ fn small_key_list_merges_only_with_a_planned_large_scan() {
             ttl.push_str(&format!(" :s{i} :key 3 ."));
         }
     }
+    ttl.push_str("\n:s0 :small 2, 3 . :s1 :small 4 ; :other 7 . :s22 :small 5, 6 .");
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
     let pso = BUILT.contains(&Perm::Pso);
@@ -582,6 +589,12 @@ fn small_key_list_merges_only_with_a_planned_large_scan() {
     let compressed = graph.fork().into_compressed();
     let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
     for (graph, keys, data, filter, direct) in [
+        (&graph, "?s :key 3", "?s :small ?o", None, pso),
+        (&graph, "?s :key 1", "?s :other ?o", None, pso),
+        (&graph, "?s :key 1", "?s :small ?o", None, false),
+        (&graph, "?s :key 3", "?s :small ?o", gt, false),
+        (&updated, "?s :key 3", "?s :small ?o", None, false),
+        (&compressed, "?s :key 3", "?s :small ?o", None, false),
         (&graph, "?s :key 1", "?s :p ?o", None, pso),
         (&graph, "?s :key 2", "?s :p ?o", None, pso),
         (&graph, "?s :key 3", "?s :p ?o", None, pso),
@@ -694,20 +707,37 @@ fn merged_scans_match_materialised_leaves_in_order() {
         let compare = |body: &str, filters: &[Option<(usize, ScanCmp)>], expected: [bool; 2]| {
             let prepared = prepare(body);
             assert!(prepared.iter().all(|p| !p.unsatisfiable));
+            let mut payload_seeks = [false; 2];
             for (i, j) in [(0, 1), (1, 0)] {
                 let leaf = |k| eval_join_tree(&g, &prepared, &Leaf(k), filters, None);
                 let reference = join_bindings(leaf(i), leaf(j));
                 let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
                 MERGED_SCANS.take();
+                LAST_COLUMN_SEEKS.take();
+                PAYLOAD_SEEK.take();
                 let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
+                payload_seeks[i] = PAYLOAD_SEEK.take();
                 assert_eq!(MERGED_SCANS.take(), usize::from(expected[i]), "{body}");
+                if expected[i] {
+                    assert_eq!(LAST_COLUMN_SEEKS.take(), 0, "{body}");
+                }
                 assert_eq!(actual.vars, reference.vars, "{body}");
                 assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
                 assert_eq!(actual.rows, reference.rows, "{body}");
             }
+            payload_seeks
         };
+        // :b has only :q and :n1 has only :p. Each merge must seek exactly
+        // one side to exhaustion, and reversing the scans swaps that side.
+        let seeks = compare(":b ?k ?a . :n1 ?k ?b", &[], [true; 2]);
+        assert_eq!(seeks, [true; 2]);
+        // The two payloads have gaps and duplicate subjects. Check the
+        // ordinary seek in both orientations as well as the full product.
+        let seeks = compare("?k :p ?a . ?k :q ?b", &[], [pso; 2]);
+        if pso {
+            assert_eq!(seeks, [true; 2]);
+        }
         for (body, expected) in [
-            ("?k :p ?a . ?k :q ?b", pso),
             ("?k :p 1 . ?k :q 4", true),
             ("?k :p 1 . ?k :q 6", true),
             ("?k :p 6 . ?k :q 4", true),
@@ -724,7 +754,13 @@ fn merged_scans_match_materialised_leaves_in_order() {
             compare(body, &[], [expected; 2]);
         }
         // Only the reverse orientation can check PSO on the first scan.
-        compare("?k :p 1 . ?k :q ?b", &[], [false, pso]);
+        // Distinct keys force at least one gap in that payload range.
+        for body in ["?k :p 1 . ?k :q ?b", "?k :p 7 . ?k :q ?b"] {
+            let seeks = compare(body, &[], [false, pso]);
+            if pso {
+                assert!(!seeks[1], "{body}");
+            }
+        }
         let body = ":a ?k ?a . :z ?k ?b";
         compare(body, &[Some((2, ScanCmp::Num(NumCmp::Gt(2.0))))], [false; 2]);
         for budget in [
@@ -1519,6 +1555,103 @@ fn keyed_star_skips_gaps_in_the_second_payload() {
     // Neither gap should require visiting each candidate key.
     let steps = KEYED_STAR_STEPS.take().unwrap();
     assert!(steps <= 12, "{steps} merge steps");
+
+    // A denser second subject range starts a sparse batch. A gap may
+    // discard the rest of that batch but must skip subsequent batches.
+    let dense: Vec<_> = (1..=65_536).map(|i| [1, 2, i]).collect();
+    assert_eq!(merge_keyed_star(&keys, &dense, &x, Some(&y)), rows);
+    let steps = KEYED_STAR_STEPS.take().unwrap();
+    assert!(steps <= 12 + 2 * 8, "{steps} batched merge steps");
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn keyed_star_incoming_probe_matches_both_hash_orders() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    let tree = Join(
+        Box::new(Join(Box::new(Leaf(0)), Box::new(Leaf(1)))),
+        Box::new(Leaf(2)),
+    );
+    let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :a 1 ; :b 1 . ?u :edge ?s }");
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let pso = BUILT.contains(&Perm::Pso);
+    let mut state = 53_u64;
+    for (common, edges, direct) in [
+        (0, 513, true),
+        (1, 513, true),
+        (256, 257, true),
+        (256, 256, false),
+        (257, 513, false),
+        (513, 513, false),
+        (600, 513, false),
+    ] {
+        let mut ttl = String::from("@prefix : <urn:> .");
+        for i in 0..700 {
+            let j = if i < common { i } else { i + 700 };
+            ttl.push_str(&format!(" :s{i} :a 1 . :s{j} :b 1 ."));
+        }
+        // Repeated targets, interleaved misses and a source order
+        // different from target order, including across probe batches.
+        for i in 0..edges {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let target = (state >> 32) % 313;
+            ttl.push_str(&format!(" :u{i} :edge :s{target} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let prepared = prepare_bgp(&g, &patterns).unwrap();
+        budget::with_budget(&live, || {
+            let general = || eval_join_tree(&g, &prepared, &tree, &[], None);
+            let expected = general();
+            KEYED_STAR_STEPS.take();
+            let actual = try_keyed_star(&g, &prepared, &tree).unwrap_or_else(general);
+            assert_eq!(
+                KEYED_STAR_STEPS.take().is_some(),
+                direct && pso,
+                "{common} {edges}"
+            );
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+        });
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn keyed_star_skips_known_gaps_without_reprobing_subjects() {
+    // The incoming gap jumps past the short list. The longer one
+    // should never have to catch up, in either orientation.
+    let long: Vec<_> = (2..=512).map(|i| [1, 2, i]).collect();
+    let short = [1, 2, 3, 4].map(|i| [1, 2, i]);
+    for (a, b) in [(&long[..], &short[..]), (&short[..], &long[..])] {
+        SUBJECT_SKIPS.take();
+        assert!(merge_keyed_star(a, b, &[[3, 1, 9], [3, 500, 7]], None).is_empty());
+        assert_eq!(SUBJECT_SKIPS.take(), 1);
+    }
+
+    let left: Vec<_> = (1..=1026).map(|i| [1, 2, i]).collect();
+    let right = [[1, 2, 1], [1, 2, 1025], [1, 2, 1026]];
+    let payload = [[3, 1025, 7], [3, 1025, 8], [3, 1026, 9]];
+    for (a, b) in [(&left[..], &right[..]), (&right[..], &left[..])] {
+        LAST_COLUMN_SEEKS.take();
+        let i = bind_seek(a, 2, payload[0][1]);
+        let j = bind_seek(b, 2, payload[0][1]);
+        assert_eq!(LAST_COLUMN_SEEKS.take(), 2);
+        let expected = merge_keyed_star(&a[i..], &b[j..], &payload, None);
+        assert_eq!(expected.len(), payload.len());
+        assert_eq!(merge_keyed_star(a, b, &payload, None), expected);
+        assert_eq!(LAST_COLUMN_SEEKS.take(), 0);
+    }
 }
 
 #[cfg(all(
