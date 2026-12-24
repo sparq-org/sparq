@@ -351,8 +351,168 @@ fn deleted_cache_graph_snapshot_retains_warm_generation() {
     }
 }
 
-// Default-off must preserve main's representation and linear-count
-// behavior, not merely return the same rows after allocating a hidden projection.
+#[cfg(not(feature = "overlay-deleted-projections"))]
+thread_local! {
+    pub(super) static DELETIONS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
+    use crate::compress::DECODED_BLOCKS;
+    use std::ops::ControlFlow;
+
+    let refreshed: Vec<_> = (1..=8192).map(|s| [s, 1, s]).collect();
+    let live: Vec<_> = (1..=512).map(|s| [s, 2, s]).collect();
+    let base = [refreshed.as_slice(), &live].concat();
+    for mut store in [
+        TripleStore::from_triples(base.clone()),
+        TripleStore::from_triples_compressed(base),
+    ] {
+        // The deletion table keeps its large allocation after the refresh.
+        store.apply_delta(&refreshed[80..], &refreshed);
+        assert_eq!(store.overlay_len(), 80);
+        let pat = [None, Some(2), None];
+        DELETIONS_SCANNED.take();
+        DECODED_BLOCKS.take();
+        assert_eq!(store.estimate(&pat), live.len());
+        assert_eq!(DELETIONS_SCANNED.take(), 80);
+        assert!(DECODED_BLOCKS.take() <= 2, "only boundary blocks are needed");
+
+        let scan = store.scan(&pat);
+        assert!(scan
+            .rows
+            .iter()
+            .map(|row| scan.to_spo(row))
+            .eq(live.iter().copied()));
+        assert_eq!(DELETIONS_SCANNED.take(), 80);
+        let flow = store.scan_batches(&pat, None, |batch| {
+            assert_eq!(batch.to_spo(&batch.rows[0]), live[0]);
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+        assert_eq!(DELETIONS_SCANNED.take(), 80);
+
+        // Point reads must distinguish a remaining deletion from a reinsertion.
+        for s in [1, 81, 8192] {
+            let pat = [Some(s), Some(1), None];
+            let expected: Vec<_> = (s > 80).then_some([s, 1, s]).into_iter().collect();
+            assert_eq!(store.estimate(&pat), expected.len());
+            assert_eq!(store.scan(&pat).rows, expected);
+            let mut rows = Vec::new();
+            let flow = store.scan_batches(&pat, None, |batch| {
+                rows.extend_from_slice(&batch.rows);
+                ControlFlow::Continue(())
+            });
+            assert!(flow.is_continue());
+            assert_eq!(rows, expected);
+        }
+    }
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn compressed_multiblock_estimates_include_overlay_changes() {
+    let width = (crate::compress::BLOCK * 2 + 1) as Id;
+    let mut deleted: Vec<_> = (1..=width * 16).map(|s| [s, 1, s]).collect();
+    let mut base = deleted.clone();
+    for s in 1..=4 {
+        base.extend((1..=width).map(|o| [s, 2, o]));
+        // Cover a partial deletion, a fully deleted range and an untouched one.
+        deleted.extend(
+            (1..=width)
+                .filter(|o| s == 2 || (s == 1 && o % 3 == 0))
+                .map(|o| [s, 2, o]),
+        );
+    }
+    let mut store = TripleStore::from_triples_compressed(base);
+    store.apply_delta(&[[3, 2, width + 1]], &deleted);
+    for (s, expected) in [(1, width - width / 3), (2, 0), (3, width + 1), (4, width)] {
+        assert_eq!(store.estimate(&[Some(s), Some(2), None]), expected as usize);
+    }
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn range_counts_scan_deletions_when_the_range_is_comparable() {
+    let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
+    let mut base = deleted.clone();
+    base.extend((1..=3072).map(|s| [s, 2, s]));
+    let mut store = TripleStore::from_triples(base);
+    store.apply_delta(&[], &deleted);
+    let pat = [None, Some(2), None];
+    DELETIONS_SCANNED.take();
+    assert_eq!(store.estimate(&pat), 3072);
+    assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+    assert!(matches!(store.scan(&pat).rows, Cow::Borrowed(_)));
+    assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn broad_compressed_batches_count_unrelated_deletions_once() {
+    use crate::compress::DECODED_BLOCKS;
+    use std::ops::ControlFlow;
+
+    let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
+    let live: Vec<_> = (1..=8192).map(|s| [s, 2, s]).collect();
+    let mut store = TripleStore::from_triples_compressed([&deleted[..], &live[..]].concat());
+    let scan = |store: &TripleStore| {
+        DECODED_BLOCKS.take();
+        let mut rows = Vec::new();
+        let flow = store.scan_batches(&[None, Some(2), None], None, |batch| {
+            rows.extend(batch.rows.iter().map(|row| batch.to_spo(row)));
+            ControlFlow::Continue(())
+        });
+        assert!(flow.is_continue());
+        assert_eq!(rows, live);
+        DECODED_BLOCKS.take()
+    };
+    let clean = scan(&store);
+    store.apply_delta(&[], &deleted);
+    DELETIONS_SCANNED.take();
+    assert_eq!(scan(&store), clean);
+    assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn bound_lookups_after_deletions_match_a_rebuild() {
+    use std::ops::ControlFlow;
+
+    let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s + 10000]).collect();
+    let live: Vec<_> = (1..=8192).map(|s| [s, 1, s + 20000]).collect();
+    let base = [live.as_slice(), &deleted].concat();
+    let reference = TripleStore::from_triples(live);
+    for mut store in [
+        TripleStore::from_triples(base.clone()),
+        TripleStore::from_triples_compressed(base),
+    ] {
+        store.apply_delta(&[], &deleted);
+        for s in [1, 16, 4096, 4097, 8192, 8193] {
+            for pat in [
+                [Some(s), Some(1), None],
+                [None, Some(1), Some(s + 10000)],
+                [None, Some(1), Some(s + 20000)],
+                [Some(s), None, Some(s + 10000)],
+            ] {
+                let expected = reference.scan(&pat);
+                assert_eq!(store.scan(&pat).rows, expected.rows);
+                let mut rows = Vec::new();
+                let flow = store.scan_batches(&pat, None, |batch| {
+                    rows.extend_from_slice(&batch.rows);
+                    ControlFlow::Continue(())
+                });
+                assert!(flow.is_continue());
+                assert_eq!(rows, *expected.rows);
+                assert_eq!(store.estimate(&pat), expected.rows.len());
+            }
+        }
+        assert_eq!(store.estimate(&[None, Some(1), None]), reference.len());
+    }
+}
+
+// Default reads must not allocate a hidden deletion projection.
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
 fn deleted_projection_feature_off_preserves_main_layout_and_heap() {
