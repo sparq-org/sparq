@@ -70,11 +70,21 @@ let publisher = SecretSigningKey::generate();
 let g = base_grant(RepoId::random(), BranchId::random(), Epoch(0), TopicId::random(),
                    Validity { not_before: 0, not_after: u64::MAX }, vec!["wss://b".into()]);
 
-let read  = Capability::new_read(g.clone(), Secret32::random())?;          // {read}
+let mut read = Capability::new_read(g.clone(), Secret32::random())?;       // {read}
 let write = Capability::new_write(g.clone(), Secret32::random(), &publisher)?; // {read,publish}
 let adm   = Capability::new_admin(g, &admin)?;                             // {admin}, distinct sk_admin
-read.validate()?; write.validate()?; adm.validate()?;                     // separation invariants
+write.validate()?; adm.validate()?;                                       // separation invariants
+
+read.grant.sign(&admin);              // after construction: it covers the read-secret digests
+read.verify(&admin.public())?;        // well formed, signed by this admin, right secrets
 # Ok::<(), sparq_e2ee_ng::Error>(())
+```
+
+Send it to a member. Both ends name the admin key they expect:
+
+```rust
+let wrapped = wrap_capability(&read, &admin.public(), &recipient.public())?;
+let opened = unwrap_capability(&recipient, &wrapped, &admin_key_known_beforehand, Limits::default())?;
 ```
 
 ## Talk to a broker
@@ -151,18 +161,20 @@ sees them, with sizes, timing and which topic replaces which.
 ## Features / public API surface
 
 - **`ids`** — 32-byte public identifiers (`RepoId`/`BranchId`/`TopicId`/`BlockId`/
-  `ObjectId`/`CommitId`/`CapId`/`AuthorKeyId`), `Epoch`, and the zeroizing
+  `ObjectId`/`CommitId`/`CapId`/`AuthorKeyId`), `ReadSecretDigest`, `Epoch`, and the zeroizing
   `Secret32`. Every "random" id is drawn from a CSPRNG and is **not** derived from
   plaintext/ciphertext (no convergent-encryption leakage).
 - **`cbor`** — a minimal **deterministic** CBOR codec (RFC 8949 core deterministic:
   shortest ints, definite lengths, strictly-ascending map keys) with a fail-closed
-  `Reader` enforcing explicit `Limits` (max string/array/map/depth), rejecting
+  `Reader` enforcing explicit `Limits` (max string/array/map/depth; the same on 32-bit
+  and 64-bit targets), rejecting
   non-canonical encodings + trailing bytes, and skipping negative-int extension keys
   while rejecting unknown mandatory ones.
 - **`suite`** — algorithm agility with one bound v0 suite (`SUITE_V0`) and
   `check_suite`; `aead_seal`/`aead_open` (XChaCha20-Poly1305).
 - **`keyschedule`** — domain-separated HKDF-SHA-256: `object_key` (binds K_read to
-  repo/branch/epoch/object), `block_key`, `wrap_key`.
+  repo/branch/epoch/object), `block_key`, `wrap_key`, and `read_secret_digest`, which names
+  the read secret of a repo/branch/epoch inside admin-signed records.
 - **`sign`** — `SecretSigningKey` / `PublicVerifyingKey` (Ed25519) for the three
   separated authorities.
 - **`wrap`** — recipient-wrapped secrets: `wrap`/`unwrap` + `WrappedSecret`
@@ -173,9 +185,9 @@ sees them, with sizes, timing and which topic replaces which.
   admin `sign`/`verify`, exercise-time `check_epoch`, and a **branch set**: `ScopedBranch` +
   `branch_scope`/`set_branch_scope`/`covers_branch`), `Capability`
   (`new_read`/`new_write`/`new_admin`, `new_read_set`/`new_write_set` for a branch set with
-  one `BranchReadSecret` each, `read_secret_for(&BranchId)`, `validate`,
-  `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret`),
-  `wrap_capability`/`unwrap_capability` (the
+  one `BranchReadSecret` each, `read_secret_for(&BranchId)`, `validate`, `verify(&admin)`,
+  `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret(bytes, &admin, limits)`),
+  `wrap_capability(&cap, &admin, &recipient)`/`unwrap_capability(&sk, &wrapped, &admin, limits)` (the
   typed §4.2 secret-transfer path: encode-secret + recipient-wrap under the fixed
   `CAPABILITY_WRAP_AAD`, plaintext never handed to the caller), `delegate`
   (narrow-only, on a grant), and `delegate_capability` (the same on a whole capability,
@@ -204,6 +216,7 @@ sees them, with sizes, timing and which topic replaces which.
   `Cursor`; the signed `AdmissionGrant`/`OpenAuth`/`PublishEvent`/`EpochAdvance`; and
   `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`.
 - **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
+  `new_read_secret_digest` with `verify_read_secret(&admin, &k_read)`,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
 
 ## Gotchas
@@ -218,12 +231,25 @@ sees them, with sizes, timing and which topic replaces which.
   `wrap_capability`/`unwrap_capability`: same two steps, but the AAD is the fixed
   `CAPABILITY_WRAP_AAD` (so a capability wrapping cannot be confused with a DEK or
   bare-`K_read` wrapping made under a caller-chosen label), the capability is
-  `validate`d before it is wrapped, and the plaintext is zeroized rather than
+  `verify`-ed before it is wrapped, and the plaintext is zeroized rather than
   handed to you. `PublicGrant::encode`
   carries **no** secret field and `PublicGrant::decode` **rejects** a
   secret field if one is present.
 - **`PublicGrant` and `EpochTransition` are for members, not for a broker.** Both name the
-  repository and branch. Give a broker an `AdmissionGrant` and an `EpochAdvance` instead.
+  repository and branch, and carry stable read-secret digests. Give a broker an
+  `AdmissionGrant` and an `EpochAdvance` instead.
+- **Opening a capability needs the expected admin key.** `decode_secret` and
+  `unwrap_capability` run `Capability::verify(&admin)` and return nothing unless the grant is
+  signed by that admin and every secret is the one that signature covers. A wrong read secret is
+  `Error::Integrity`, a missing or extra one `Error::Separation`, another signer
+  `Error::BadSignature`. Take the admin key from somewhere other than the capability. You still
+  check the repository, `validity` against the current time, and `check_epoch`.
+- **Sign a grant last.** The capability constructors fill in `read_secret_digests` from the
+  secrets, and `set_branch_scope` clears them; both change the signed bytes. A grant with `read`
+  authority and no digests is malformed.
+- **A new epoch's read secret is checked against the transition.** Call
+  `EpochTransition::verify_read_secret(&admin, &k_read)` with the secret you received; it checks
+  the signature too.
 - **The opaque header is AD-bound, not serialized.** `open_block` needs the same
   `BlockContext` (repo/branch/epoch/kind) used to seal; those fields are
   authenticated but never appear in `BlockEnvelope` (design §5). A wrong context
@@ -250,7 +276,8 @@ sees them, with sizes, timing and which topic replaces which.
   already obtained. `HistoryPolicy` is an honest disclosure of that, not a secrecy
   guarantee.
 - **Delegation only narrows.** `delegate` rejects any child grant that widens the
-  branch set, authority set, validity window, or epoch bound relative to its parent.
+  branch set, authority set, validity window, or epoch bound relative to its parent, and any
+  parent that the signing admin did not sign.
   The epoch bound is the child's own signed `PublicGrant::max_epoch` ceiling — the
   child keeps the parent's exact `epoch`, so a narrowed grant never claims an epoch
   that disagrees with the topics it carries.
@@ -269,8 +296,8 @@ sees them, with sizes, timing and which topic replaces which.
   in scope, all different. Build one with `new_read_set`/`new_write_set`; `new_read`/
   `new_write` take one secret and fail with `Error::Separation` on a multi-branch grant,
   as does decoding one that lacks secrets. The secrets are only in `encode_secret`
-  output, never in the public grant or `cap_id`. A single-branch capability omits both
-  fields and encodes as it always did.
+  output; the public grant, and so `cap_id`, has their digests. A single-branch capability
+  omits both branch-set fields.
 - **Delegate capabilities with `delegate_capability`.** `delegate` returns only a public
   grant; pairing it with the parent's secrets by hand risks handing over a dropped
   branch's secret. `admin` cannot be delegated this way: the child would hold the

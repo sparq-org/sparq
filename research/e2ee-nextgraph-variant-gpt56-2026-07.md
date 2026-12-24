@@ -3,8 +3,9 @@
 # E2EE-queryable RDF, variant NG: encrypted local-first repositories
 
 **Status:** design and embedded specification draft, partly implemented as an opt-in,
-research-grade crate, `crates/sparq-e2ee-ng`: the `capability`, `envelope`, `object` and
-`epoch` modules (§4, §8.2, §8.3). None of it has been externally reviewed (`sq-qhy4`).
+research-grade crate, `crates/sparq-e2ee-ng`: the `capability`, `envelope`, `object`,
+`epoch` and `broker_protocol` modules (§4, §8.2–§8.4), with the broker itself in
+`crates/sparq-e2ee-ng-broker`. None of it has been externally reviewed (`sq-qhy4`).
 **Date:** 2026-07-11.
 **Program:** `sq-tag1q`. This is a complementary design to the client-only survey in
 [`e2ee-queryable-options.md`](./e2ee-queryable-options.md), not a claim about shipped
@@ -159,9 +160,15 @@ logs, URLs, or topic messages. A capability has a canonical CBOR representation 
 which includes the random capability nonce (§8.2). The secret-bearing serialization is never
 used as an identifier.
 
+The admin signature covers which read secret belongs to each branch and epoch, through a
+digest of the secret. A recipient MUST NOT use a capability, or a read secret delivered for a
+new epoch, before it has checked it against the signature of the admin it expects
+(§8.2, §8.3).
+
 Delegation creates a new capability wrapper with constraints no broader than its parent:
 branch set, operations (`read`, `publish`, `admin`), `not_before`, `not_after`, and an
-optional maximum epoch. The admin signature authenticates the public grant. Cryptographic
+optional maximum epoch. The parent must itself be signed by the admin that signs the child.
+The admin signature authenticates the public grant. Cryptographic
 key possession remains necessary; the signed grant alone is not a decryption key. A
 capability delegated to fewer branches or operations MUST NOT contain the secrets of what it
 dropped.
@@ -274,7 +281,9 @@ The profile identifier is `urn:jeswr:w3id:e2ee-ng:draft:2026-07`. Protocol struc
 MUST use deterministic CBOR (RFC 8949 core deterministic encoding). Integers are
 unsigned unless stated; byte strings have the exact lengths below. Unknown mandatory
 fields cause rejection; extension keys are negative integers and are ignored unless a
-negotiated extension says otherwise. Maximum message/block sizes are deployment limits
+negotiated extension says otherwise. A decoder compares the full 64-bit value of each declared
+length and count with its limit, so the outcome does not depend on the platform's
+integer width. Maximum message/block sizes are deployment limits
 advertised by `HelloAck`, never assumed from NextGraph's limits.
 
 Implementations MUST provide algorithm agility. v0 suite names are placeholders pending
@@ -304,19 +313,21 @@ MUST NOT silently substitute algorithms.
   16: h'<32-byte parent cap_id>',       / optional; delegated grant /
   17: uint,                             / optional; last usable epoch /
   18: [{1: h'<branch id>', 2: h'<topic id>'}, ...],     / optional; more branches /
-  19: [{1: h'<branch id>', 2: h'<read secret>'}, ...]   / secret; one per entry of 18 /
+  19: [{1: h'<branch id>', 2: h'<read secret>'}, ...],  / secret; one per entry of 18 /
+  20: [h'<32-byte read-secret digest>', ...]            / with "read" only; one per branch /
 }
 ```
 
-**Public and secret fields.** The public grant is fields 1–9, 13 and 14, plus 15–18 when
-they apply. Fields 10, 11, 12 and 19 are secret: they MUST be recipient-wrapped or
+**Public and secret fields.** The public grant is fields 1–9, 13 and 14, plus 15–18 and 20
+when they apply. "Public" means that it contains no secret: it is for members only, and is
+never sent to a broker, because it names the repository and branches and, in field 20, values
+that stay the same wherever they appear. Fields 10, 11, 12 and 19 are secret: they MUST be recipient-wrapped or
 transferred by an out-of-band protected channel, and a decoder of a public grant MUST reject
-them. A broker receives `topic_id`, public publisher/admin verification keys, grant bounds
-necessary for admission, and signatures—never a secret field.
+them. A broker receives the separate admission grant of §8.4.
 
 **What is signed.** The admin signature (14) covers, and `cap_id` is the SHA-256 of, the
 canonical encoding of the map holding exactly the public fields other than 14 that are
-present. Fields 15–18 are therefore authenticated and part of the grant's identity; the
+present. Fields 15–18 and 20 are therefore authenticated and part of the grant's identity; the
 secret fields are in neither. An extension (negative) key is ignored on decode and is not
 authenticated.
 
@@ -335,6 +346,21 @@ normalizing it.
   set (field 3 followed by the branches of field 18) is strictly ascending by branch ID, so
   field 3 is always the lowest, and no two branches share a topic.
 - Field 19 is likewise omitted, never empty, and its branch IDs are strictly ascending.
+- Field 20 is present exactly when field 6 contains `read`, and is otherwise omitted, never
+  empty. It has one digest per branch of the branch set, in the order of that set.
+
+**Read-secret digest.** Field 20 says which read secret each branch has in the epoch of
+field 4. For a read secret `K_read`,
+
+```text
+digest = HKDF-SHA-256(IKM = K_read, salt = label, info, L = 32)
+label  = "urn:jeswr:w3id:e2ee-ng:draft:2026-07 read-secret-digest v0"   (ASCII)
+info   = u16(32) || repo_id || u16(32) || branch_id || u16(8) || u64(epoch)
+```
+
+with all integers big-endian. The label separates it from every key derived from `K_read`.
+Whoever has the digest can test a guess of the secret, so `K_read` MUST be 32 uniformly random
+bytes.
 
 **Secrets match authority.** A full capability is valid only if:
 
@@ -347,10 +373,22 @@ normalizing it.
   could still read the other;
 - field 11 is present exactly when field 6 contains `publish`, and is the private key of
   field 15; and
-- field 12 is present exactly when field 6 contains `admin`; 11 and 12 never occur together.
+- field 12 is present exactly when field 6 contains `admin`; 11 and 12 never occur together;
+  and
+- the digest of every read secret, computed with fields 2 and 4 and its own branch, is the one
+  in field 20.
 
 All read secrets are for the epoch in field 4. A single-branch capability has neither field
-18 nor 19 and encodes as it did before they were allocated.
+18 nor 19.
+
+**What a recipient checks.** The recipient needs the admin's verification key from somewhere
+other than the capability. Before it uses any field, it MUST check that the capability is
+canonical and valid as above, that field 14 is present and verifies under that key, and that
+field 12, when present, is that admin's own private key. It rejects the whole capability if any
+check fails. Every secret in an accepted capability is then covered by the signature: read
+secrets through field 20, the publisher key through field 15. The recipient separately checks
+that the repository is the one it expects and that the current time and epoch are within
+fields 4, 7 and 17.
 
 ### 8.3 Encrypted block and commit envelope
 
@@ -391,11 +429,29 @@ The decrypted root object is:
 ```
 
 `CommitId = SHA-256(canonical encrypted root envelope)`. Signatures bind the plaintext
-commit fields and the root block ID. An epoch-transition commit additionally binds the
-old/new epoch, old/new topics, new verification-key set, history policy, and an admin
-signature. Implementations reject nonce reuse, duplicate `(object, chunk)` positions, a
-chunk index not below the chunk count, wrong associated data, invalid signatures, unknown epochs, missing causal parents after
-repair, or invalid CRDT operations.
+commit fields and the root block ID. Implementations reject nonce reuse, duplicate
+`(object, chunk)` positions, a chunk index not below the chunk count, wrong associated data,
+invalid signatures, unknown epochs, missing causal parents after repair, or invalid CRDT
+operations.
+
+An epoch-transition commit additionally carries this record, for members only:
+
+```cbor-diag
+{
+  1: 0, 2: h'<repo id>', 3: h'<branch id>',
+  4: uint, 5: uint,             / old epoch, new epoch /
+  6: h'<old topic id>', 7: h'<new topic id>',
+  8: [h'<publisher public key>', ...],          / the whole new set /
+  9: "forward-only",            / or "history-rekeyed" /
+  10: h'<admin signature over fields 1..9 and 11>',
+  11: h'<32-byte read-secret digest>'
+}
+```
+
+The new epoch is greater than the old one. Field 11 is the digest of §8.2 for the branch's new
+read secret, with the repository, the branch and the **new** epoch. The secret itself is not in
+the record. A member that receives it MUST check the record's admin signature and this digest
+before using it.
 
 ### 8.4 Client/broker messages
 
