@@ -77,7 +77,7 @@ pub(crate) fn update_events<'e>(
     }
     // An update that only adds to graphs already stored changes no resource; most do.
     let stored = |name: &str| {
-        graph.named_graph(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(name))).is_some()
+        graph.named_graph_index(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(name))).is_some()
     };
     let changes = |e: &GraphEvent| match e {
         GraphEvent::Added(n) => !stored(n),
@@ -139,7 +139,7 @@ pub(crate) fn provenance_after(
         return Ok(None);
     }
     let stored = |name: &str| {
-        before.named_graph(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(name))).is_some()
+        before.named_graph_index(&Term::NamedNode(oxrdf::NamedNode::new_unchecked(name))).is_some()
     };
     replay(
         ResourceGraphs::of(before),

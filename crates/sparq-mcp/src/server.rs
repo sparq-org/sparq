@@ -163,6 +163,9 @@ impl McpServer {
     }
 
     /// Build a server over `graph` with an explicit [`ServerConfig`].
+    ///
+    /// Some tools read every named graph. For a directory-backed `graph`, call
+    /// [`Graph::open_all_named`] first: those tools panic on one that cannot be opened.
     pub fn with_config(graph: Graph, config: ServerConfig) -> Self {
         McpServer {
             graph,

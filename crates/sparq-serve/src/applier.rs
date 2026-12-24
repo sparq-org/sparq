@@ -94,7 +94,7 @@ impl ApplyUpdates for GraphApplier {
     /// O(pending delta): the structural fork — shared immutable base, copied
     /// delta. (One-time O(n) freeze on the first-ever fork of a flat graph.)
     fn fork(&mut self, base: &Graph) -> Result<Graph, String> {
-        Ok(base.fork())
+        base.try_fork().map_err(|e| e.to_string())
     }
 
     /// O(batch): the T17 delta-overlay path. On `Err` the graph may hold a
@@ -189,7 +189,7 @@ impl ApplyUpdates for PreparedGraphApplier {
 
     /// O(pending delta): identical to [`GraphApplier::fork`] — see the module docs.
     fn fork(&mut self, base: &Graph) -> Result<Graph, String> {
-        Ok(base.fork())
+        base.try_fork().map_err(|e| e.to_string())
     }
 
     /// O(batch): the same T17 delta-overlay path as [`GraphApplier::apply`]

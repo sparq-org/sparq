@@ -763,7 +763,7 @@ fn extend_named_graph(graph: &mut Graph, name: &str, additions: &[[Term; 3]]) ->
 fn reset_auth_view(graph: &mut Graph, terms: Vec<[Term; 3]>, preserve_empty_marker: bool) -> Result<(), String> {
     if terms.is_empty() && preserve_empty_marker {
         let g_name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
-        if graph.named_graph(&g_name).is_some() {
+        if graph.named_graph_index(&g_name).is_some() {
             crate::loader::install_named_view(graph, g_name, Graph::new())?;
         }
         return Ok(());
