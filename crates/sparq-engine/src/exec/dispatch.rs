@@ -2792,7 +2792,7 @@ fn eval_graph_pattern_inner(
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
-fn eval_graph_pattern_unsubstituted(
+pub(super) fn eval_graph_pattern_unsubstituted(
     graph: &Graph,
     local: &mut LocalVocab,
     p: &GraphPattern,
@@ -2860,13 +2860,7 @@ fn eval_graph_pattern_unsubstituted(
                 return Ok(b);
             }
             let mut b = eval_filter_input(graph, local, inner, expr)?;
-            #[cfg(feature = "id-filter-fastpath")]
-            {
-                let cols = nonliteral_filter_cols(graph, inner, &b);
-                with_idfast_nonlit_cols(cols, || apply_filter(graph, local, &mut b, expr))?;
-            }
-            #[cfg(not(feature = "id-filter-fastpath"))]
-            apply_filter(graph, local, &mut b, expr)?;
+            filter_solutions(graph, local, inner, &mut b, expr)?;
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
@@ -2978,6 +2972,24 @@ fn eval_graph_pattern_unsubstituted(
         | GraphPattern::Group { .. } => eval_modified(graph, local, p),
         other => Err(format!("unsupported graph pattern: {other:?}")),
     }
+}
+
+/// Apply a FILTER to the solutions of `inner`, from which the static term-kind
+/// analysis learns the columns whose equality is ID equality.
+pub(super) fn filter_solutions(
+    graph: &Graph,
+    local: &LocalVocab,
+    _inner: &GraphPattern,
+    b: &mut Bindings,
+    expr: &Expression,
+) -> Result<(), String> {
+    #[cfg(feature = "id-filter-fastpath")]
+    {
+        let cols = nonliteral_filter_cols(graph, _inner, b);
+        with_idfast_nonlit_cols(cols, || apply_filter(graph, local, b, expr))
+    }
+    #[cfg(not(feature = "id-filter-fastpath"))]
+    apply_filter(graph, local, b, expr)
 }
 
 /// Pass the projection only to its immediate input. A modifier between
