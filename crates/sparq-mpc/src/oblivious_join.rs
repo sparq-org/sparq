@@ -242,6 +242,8 @@
 //!   on the fully-oblivious one;
 //! - the input sharings of the selectors, tags and payload limbs, and the `2t + 1`
 //!   re-sharings inside each degree reduction;
+//! - the degree reduction of each shuffle switch multiplication
+//!   ([`ObliviousOutputCost::degree_reductions`] counts the selected elements only);
 //! - agreeing on the shuffle's secret control bits, which the simulation samples in the
 //!   clear.
 

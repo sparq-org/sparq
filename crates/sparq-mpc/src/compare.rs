@@ -1570,8 +1570,9 @@ mod tests {
     //! sq-rrz4 + sq-g7t5 acceptance suite. The load-bearing ones are:
     //! - `differential_*`: across many (a,b)/(sum,threshold) pairs incl. edges,
     //!   the reconstructed verdict equals the plaintext `a > b` / `sum > threshold`.
-    //! - `disclosure_minimisation_*` / `disclose_threshold_in_mpc_*`: only the
-    //!   1-bit verdict ever LEAVES the computation. sq-g7t5: the
+    //! - `disclosure_minimisation_*` / `disclose_threshold_in_mpc_*`: a run
+    //!   that completes outputs the 1-bit verdict and nothing else about the sum (an
+    //!   out-of-range sum aborts, which is a second observable). sq-g7t5: the
     //!   `disclose_threshold_verdict` path now bit-decomposes the EXISTING sum
     //!   sharing IN-MPC (`secure_bit_decompose`) and NEVER calls
     //!   `reconstruct(sum_shares)` — the local-reconstruct shortcut is GONE. The

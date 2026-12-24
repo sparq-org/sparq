@@ -60,9 +60,10 @@ Read these; this record extends, does not duplicate, them:
   end-to-end federated pipeline driver (`pipeline.rs`, `sq-6y92`) composes holder → share →
   join → secure-threshold → ProofStatement for the four-flatmates scenario.
 - **Malicious-security (IT-MAC) is in flight, fully decomposed.** `authenticated.rs`
-  (`sq-km34.1`, CLOSED) lands the authenticated-sharing type + shared MAC key; the remaining
-  IT-MAC work (MAC-carrying mult, batched MAC-check, malicious equality/comparison, registry
-  wiring, adversarial catch-tests, the bench AXIS-1 lift) is beaded as `sq-km34.2–.9` (OPEN).
+  (`sq-km34.1`, CLOSED) lands the authenticated-sharing type + shared MAC key. The MAC-carrying
+  multiplication, the batched MAC check that verifies every gate, the checked comparison and
+  threshold disclosure, and their tamper tests are built too, in the trusted-dealer model. The
+  equality join, the registry wiring and the bench AXIS-1 lift remain, under `sq-km34.*`.
 - **The 3-axis configurable security model is BUILT** (`backend.rs`: AdversaryModel ×
   OutputGuarantee × CorruptionThreshold), with Cleve (no fairness/GOD without honest
   majority) enforced as a *type invariant*. Robust reconstruct (Berlekamp–Welch), oblivious

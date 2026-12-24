@@ -300,7 +300,8 @@ impl BoundedPathPlan {
     ///    which this planner does not have — it plans over the hop structure, not
     ///    over the payload bytes — so the counter charges the tag column only and
     ///    is a lower bound on the output stage. The stage's own
-    ///    [`crate::oblivious_join::ObliviousOutputCost`] reports the full count.
+    ///    [`crate::oblivious_join::ObliviousOutputCost`] counts the payload limbs
+    ///    too, within the scope its module docs state.
     ///
     /// `bound` is the PUBLIC padded output bound `B` (the operator reveals exactly
     /// `B` slots). `parties` is the compute-party count `n`.

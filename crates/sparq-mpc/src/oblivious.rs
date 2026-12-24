@@ -107,10 +107,12 @@
 //! ## Communication / round complexity (MODELLED — the crate is an in-process
 //! ## simulation; these are counted, NOT measured)
 //!
-//! [`ShuffleCost`] / [`SortCost`] report the cost a REAL deployment would pay, per
-//! the design record §5.2 metric triple (rounds, bytes/party, switch/compare
-//! count). The simulation runs in one process so wall-clock here is NOT an MPC
-//! latency; only these counts are load-bearing:
+//! [`ShuffleCost`] / [`SortCost`] model the switches (or comparators) of the
+//! DEPLOYED network, per the design record §5.2 metric triple (rounds, bytes/party,
+//! switch/compare count). They leave out the input sharings, the degree reduction of
+//! each switch multiplication, the multiplications inside each sort comparison, and
+//! agreeing on the secret control bits. The simulation runs in one process so
+//! wall-clock here is NOT an MPC latency; only these counts are load-bearing:
 //!
 //! - **Shuffle (Waksman/Beneš, `n` items):** `O(n log n)` conditional swaps;
 //!   network **depth** `2·⌈log₂ n⌉ − 1` layers → that many communication rounds

@@ -462,8 +462,10 @@ The directive asks the cost of hardening each operator. Per primitive:
 **Headline:** at **honest majority**, malicious security is **close to free** (Goyal–Song /
 Goyal–Song–Liu) for the arithmetic operators *once the primitives exist* — and
 **[RECONCILED 2026-06-16] those primitives (P4 `degree_reduce`/P5 comparator) now exist**, so
-this lift is now realisable rather than hypothetical; the IT-MAC machinery that delivers it is
-in flight (`authenticated.rs`, `sq-km34.1` CLOSED + `sq-km34.2–.9` OPEN). The cost is in the
+this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]** The IT-MAC
+machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
+(`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`); the equality join and the registry
+wiring remain (`sq-km34.*`). The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell
 pays the SPDZ preprocessing tax (Beaver triples + MACs), and — critically — **no published
@@ -665,9 +667,11 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
 5. **IT-MAC for the degree-2t equality open at minimal N=2t+1.** Promotes `secure_equal` from
    semi-honest-only to detect/abort at minimal N; also closes the coZK-2025/1026 confidentiality
    interaction. **[RECONCILED 2026-06-16] Now beaded and IN FLIGHT:** the authenticated-sharing
-   foundation (`authenticated.rs`, **`sq-km34.1` CLOSED**) has landed; the remaining IT-MAC work
-   (MAC-carrying mult, batched MAC-check, malicious equality/comparison, registry wiring,
-   adversarial catch-tests, the bench AXIS-1 lift) is decomposed into **`sq-km34.2–.9` (OPEN)**.
+   foundation (`authenticated.rs`, **`sq-km34.1` CLOSED**) has landed, and the work is decomposed
+   into **`sq-km34.2–.9`**. **[RECONCILED 2026-12-24]** The MAC-carrying multiplication, the
+   batched MAC check that verifies every gate, the checked comparison and threshold disclosure,
+   and their tamper tests are built, in the trusted-dealer model. The equality join, the registry
+   wiring and the bench AXIS-1 lift remain.
 6. **Distributed randomness (PRSS / dealer-less VSS).** Replace the single-dealer simulation so
    masks/correlated randomness are jointly generated — prerequisite for any real federation and
    for P4/P5 correlated randomness. **Design + seam DONE** (bead **sq-yyro**:
