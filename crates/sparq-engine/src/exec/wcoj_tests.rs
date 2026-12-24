@@ -539,6 +539,8 @@ std::thread_local! {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static SUBJECT_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static LAST_COLUMN_SEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static KEYED_STAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1506,7 +1508,71 @@ fn keyed_star_matches_materialized_joins_in_order() {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn keyed_star_incoming_probe_matches_both_hash_orders() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    let tree = Join(
+        Box::new(Join(Box::new(Leaf(0)), Box::new(Leaf(1)))),
+        Box::new(Leaf(2)),
+    );
+    let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :a 1 ; :b 1 . ?u :edge ?s }");
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let pso = BUILT.contains(&Perm::Pso);
+    let mut state = 53_u64;
+    for (common, edges, direct) in [
+        (0, 513, true),
+        (1, 513, true),
+        (256, 257, true),
+        (256, 256, false),
+        (257, 513, false),
+        (513, 513, false),
+        (600, 513, false),
+    ] {
+        let mut ttl = String::from("@prefix : <urn:> .");
+        for i in 0..700 {
+            let j = if i < common { i } else { i + 700 };
+            ttl.push_str(&format!(" :s{i} :a 1 . :s{j} :b 1 ."));
+        }
+        // Repeated targets, interleaved misses and a source order
+        // different from target order, including across probe batches.
+        for i in 0..edges {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let target = (state >> 32) % 313;
+            ttl.push_str(&format!(" :u{i} :edge :s{target} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let prepared = prepare_bgp(&g, &patterns).unwrap();
+        budget::with_budget(&live, || {
+            let general = || eval_join_tree(&g, &prepared, &tree, &[], None);
+            let expected = general();
+            KEYED_STAR.take();
+            let actual = try_keyed_star(&g, &prepared, &tree).unwrap_or_else(general);
+            assert_eq!(KEYED_STAR.take(), direct && pso, "{common} {edges}");
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+        });
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn keyed_star_skips_known_gaps_without_reprobing_subjects() {
+    // The incoming gap jumps past the short list. The longer one
+    // should never have to catch up, in either orientation.
+    let long: Vec<_> = (2..=512).map(|i| [1, 2, i]).collect();
+    let short = [1, 2, 3, 4].map(|i| [1, 2, i]);
+    for (a, b) in [(&long[..], &short[..]), (&short[..], &long[..])] {
+        SUBJECT_SKIPS.take();
+        assert!(merge_keyed_star(a, b, &[[3, 1, 9], [3, 500, 7]], None).is_empty());
+        assert_eq!(SUBJECT_SKIPS.take(), 1);
+    }
+
     let left: Vec<_> = (1..=1026).map(|i| [1, 2, i]).collect();
     let right = [[1, 2, 1], [1, 2, 1025], [1, 2, 1026]];
     let payload = [[3, 1025, 7], [3, 1025, 8], [3, 1026, 9]];

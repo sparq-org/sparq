@@ -864,7 +864,7 @@ pub(super) fn hash_join_with_parallelism(
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn probe_unique_batches(probe: &[Row], emit: impl Fn(&[Row], &mut Vec<Row>)) -> Vec<Row> {
+fn probe_unique_batches<T>(probe: &[T], emit: impl Fn(&[T], &mut Vec<Row>)) -> Vec<Row> {
     #[cfg(test)]
     indexed_probe_tests::BATCHED_PROBE.set(true);
     if budget::exhausted(0) {
@@ -3897,6 +3897,9 @@ pub(super) fn try_keyed_star(
     let (a, b, x, y) = match (l.as_ref(), r.as_ref()) {
         // An ordered payload pair and an independent key intersection.
         (Join(x, y), Join(a, b)) => (leaf(a)?, leaf(b)?, leaf(x)?, Some(leaf(y)?)),
+        // The key lists join first. Their actual intersection determines
+        // which side builds the hash table for the incoming edges.
+        (Join(a, b), Leaf(i)) => (leaf(a)?, leaf(b)?, &prepared[*i], None),
         // Two serial hash joins below a final leaf lookup.
         (Leaf(i), Join(x, b)) => (&prepared[*i], leaf(b)?, leaf(x)?, None),
         _ => return None,
@@ -3914,6 +3917,18 @@ pub(super) fn try_keyed_star(
     {
         return None;
     }
+    // Check the leading unbound column in each required order. An
+    // unbound join key would require a compatibility join.
+    let range = |p: &Prepared, perm| {
+        let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+        let std::borrow::Cow::Borrowed(rows) = scan.rows else {
+            return None;
+        };
+        let col = p.id_pat.iter().flatten().count();
+        rows.first()
+            .is_none_or(|row| row[col] != NO_ID)
+            .then_some(rows)
+    };
     let (order, vars, sorted_by) = if let Some(y) = y {
         // The smaller key range bounds the number of seeks on either side.
         let n = a.est.min(b.est);
@@ -3929,29 +3944,50 @@ pub(super) fn try_keyed_star(
         let vars = vec![key.clone(), x.pos_vars[2].clone()?, y.pos_vars[2].clone()?];
         (Perm::Pso, vars, Some(key.clone()))
     } else {
-        // Even if every triple matches, x builds both hash tables and
-        // the unique subjects probe them in ascending order. Within
-        // a key the original PSO postings are in subject order, just as
-        // in POS. Keep the hash result's column order and metadata.
         if x.pos_vars[2].as_ref() != Some(key)
             || x.est >= a.est.min(b.est)
             || a.est.max(b.est) >= PAR_THRESHOLD
         {
             return None;
         }
-        (Perm::Pos, vec![x.pos_vars[0].clone()?, key.clone()], None)
-    };
-    // The common key is first in the unbound suffix. The unbound
-    // sentinel would require a compatibility join.
-    let range = |p: &Prepared, perm| {
-        let scan = graph.store().scan_perm(&p.id_pat, perm)?;
-        let std::borrow::Cow::Borrowed(rows) = scan.rows else {
-            return None;
-        };
-        let col = p.id_pat.iter().flatten().count();
-        rows.first()
-            .is_none_or(|row| row[col] != NO_ID)
-            .then_some(rows)
+        let source = x.pos_vars[0].clone()?;
+        if matches!(r.as_ref(), Leaf(_)) {
+            // Only probe PSO directly when a single batch of unique keys
+            // can build the table. Reuse a larger intersection in the
+            // original join, which may build on the incoming edges instead.
+            // POS checks the shared object for unbound values. PSO is
+            // the original scan order when the subject lists build.
+            let edges = range(x, Perm::Pso)?;
+            if edges.len() <= PROBE_BATCH {
+                return None;
+            }
+            range(x, Perm::Pos)?;
+            let keys = try_project_scans(graph, prepared, l, &[], None, None)?;
+            if keys.rows.len() > PROBE_BATCH {
+                let edges = eval_join_tree(graph, prepared, r, &[], None);
+                return Some(join_bindings(keys, edges));
+            }
+            let vars = vec![key.clone(), source];
+            #[cfg(test)]
+            wcoj_tests::KEYED_STAR.set(true);
+            if keys.rows.is_empty() {
+                return Some(Bindings::unsorted(vars, Vec::new()));
+            }
+            let subjects: FxHashSet<_> = keys.rows.iter().map(|row| row[0]).collect();
+            let rows = probe_unique_batches(edges, |chunk, out| {
+                for &[_, source, target] in chunk {
+                    if subjects.contains(&target) {
+                        out.push(Row::from_slice(&[target, source]));
+                    }
+                }
+            });
+            return Some(Bindings::unsorted(vars, rows));
+        }
+        // Even if every triple matches, x builds both hash tables and
+        // the unique subjects probe them in ascending order. Within
+        // a key the original PSO postings are in subject order, just as
+        // in POS. Keep the hash result's column order and metadata.
+        (Perm::Pos, vec![source, key.clone()], None)
     };
     let left = range(a, Perm::Pos)?;
     let right = range(b, Perm::Pos)?;
@@ -3973,6 +4009,10 @@ pub(super) fn try_keyed_star(
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[inline]
 fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
+    #[cfg(test)]
+    if col == 2 {
+        wcoj_tests::SUBJECT_SKIPS.set(wcoj_tests::SUBJECT_SKIPS.get() + 1);
+    }
     let below = |row: &[Id; 3]| row[col] < key;
     debug_assert!(below(&rows[0]));
     &rows[equal_run_len(rows, below)..]
@@ -3992,9 +4032,11 @@ pub(super) fn merge_keyed_star(
     payload: &[[Id; 3]],
     second: Option<&[[Id; 3]]>,
 ) -> Vec<Row> {
-    // Keep the ordinary three-way merge free of batch state. With two
-    // payloads the planner already bounds both probes by the smaller set.
-    if second.is_some() && left.len() <= right.len() / BIND_PROBE_COST {
+    // The subject lists are sets. Advance the shorter one first on
+    // incoming edges. Keep the two-payload probe order unchanged.
+    if second.is_none() && right.len() < left.len() {
+        merge_star::<false>(right, left, payload, second)
+    } else if second.is_some() && left.len() <= right.len() / BIND_PROBE_COST {
         merge_star::<true>(left, right, payload, second)
     } else {
         merge_star::<false>(left, right, payload, second)
@@ -4039,6 +4081,12 @@ fn merge_star<'a, const SPARSE: bool>(
                 break;
             };
             let key = u[2].max(v[2]).max(p[1]);
+            // Incoming edges are the shortest range. Let them skip
+            // gaps before advancing either subject list.
+            if second.is_none() && p[1] < key {
+                payload = skip_below(payload, 1, key);
+                continue;
+            }
             if u[2] < key {
                 left = skip_below(left, 2, key);
                 continue;
