@@ -8,6 +8,7 @@
 
 use crate::CrdtError;
 use crate::codec::{b64url_decode, b64url_encode};
+use std::sync::Arc;
 
 /// Hard upper bound on a replica identifier's raw byte length. The design
 /// recommends 128- or 256-bit random identifiers (research §4.1); 64 bytes
@@ -18,9 +19,10 @@ pub const MAX_REPLICA_ID_BYTES: usize = 64;
 pub const MAX_DATASET_IRI_BYTES: usize = 4096;
 
 /// Opaque, globally unique identifier of one durable counter lineage
-/// (research §4.1). Wire form is unpadded base64url of the raw bytes.
+/// (research §4.1). Wire form is unpadded base64url of the raw bytes. Cloning
+/// shares the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ReplicaId(Vec<u8>);
+pub struct ReplicaId(Arc<[u8]>);
 
 impl ReplicaId {
     /// Wraps raw identifier bytes. Rejects an empty identifier and one longer
@@ -40,7 +42,7 @@ impl ReplicaId {
                 max: MAX_REPLICA_ID_BYTES,
             });
         }
-        Ok(ReplicaId(bytes))
+        Ok(ReplicaId(bytes.into()))
     }
 
     /// The raw identifier bytes.

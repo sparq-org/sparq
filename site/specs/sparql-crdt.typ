@@ -360,7 +360,9 @@ context was observed and removed, so it is not retained.
 
 == Primitive delta mutators
 
-`add(q)` reserves a fresh dot `d`, and returns the delta state `({q: {d}}, {d})`.
+`add(q)` reads `D = store[q]` from one origin snapshot, reserves a fresh dot `d`, and returns the
+delta state `({q: {d}}, {d} ∪ D)`: the new assertion replaces the ones the origin observed. `D` is
+empty when `q` is not visible.
 `remove(q)` reads `D = store[q]` from one origin snapshot and returns `(empty, D)`, where `D`
 is encoded as a causal context. Removing an absent quad therefore returns the bottom/empty
 delta. Batch add/remove composes these fragments with `join`.
@@ -369,9 +371,17 @@ delta. Batch add/remove composes these fragments with `join`.
   One concrete insertion intent #strong[MUST] mint exactly one fresh dot for each distinct
   inserted quad, even if that quad is already visible at the origin. Multiple identical
   instantiations within one SPARQL operation #strong[MUST] be deduplicated before dot minting.
+  The delta's removal context #strong[MUST] contain exactly the dots live under each inserted
+  quad in the origin snapshot, so the fresh dot replaces them.
   This metadata-only assertion is what makes that insertion win over a concurrent remove;
   it does not create RDF multiplicity.
 ]
+
+Replacement does not change what is visible: the fresh dot asserts the same quad, and a dot the
+origin has not observed stays live. It has two effects. The live dots of a quad are bounded by the
+number of concurrent additions instead of growing with every repeated insertion. And a removal
+that observed only the fresh dot is not undone by the late arrival of an older dot the fresh one
+replaced, because the insertion already placed that older dot in the context.
 
 #proposal("CRDT-MUT-2")[
   One concrete removal #strong[MUST] place exactly the dots visible under its quad in the
@@ -382,7 +392,8 @@ delta. Batch add/remove composes these fragments with `join`.
 
 #proposal("CRDT-MUT-3")[
   When one origin operation both deletes and inserts the same quad, its delta #strong[MUST]
-  remove the old observed dots and carry a fresh live addition dot. The new dot #strong[MUST
+  be that of the insertion alone: it removes the old observed dots and carries a fresh live
+  addition dot. The new dot #strong[MUST
   NOT] appear in that operation's removal context. Joining the delta therefore leaves the
   quad visible with the new dot.
 ]
@@ -417,8 +428,9 @@ the delta payload.
 ]
 
 SPARQL permits an implementation to process an already-present triple with no visible action.
-This profile chooses to mint a new invisible add dot, as `CRDT-MUT-1` requires, so an explicit
-concurrent insertion has add-wins meaning.
+This profile chooses to mint a new invisible add dot that replaces the observed ones, as
+`CRDT-MUT-1` requires, so an explicit concurrent insertion has add-wins meaning. The envelope of an
+`INSERT DATA` therefore has a `removes` entry for each inserted quad that was already visible.
 
 == DELETE DATA
 
@@ -446,8 +458,8 @@ make replicas diverge.
 ]
 
 #proposal("CRDT-UPD-WHERE-2")[
-  For each quad in `D`, the origin-evaluator #strong[MUST] collect the live dots present in the
-  origin snapshot. For each distinct quad in `I`, it #strong[MUST] mint one fresh add dot after
+  For each quad in `D` or `I`, the origin-evaluator #strong[MUST] collect the live dots present in
+  the origin snapshot. For each distinct quad in `I`, it #strong[MUST] mint one fresh add dot after
   applying `CRDT-BNODE-3`. It #strong[MUST] form one atomic delta whose store contains the new
   add dots and whose removal context contains the collected old dots. If a quad is in both
   sets, `CRDT-MUT-3` applies.
@@ -545,7 +557,8 @@ The media type proposed for a single envelope is
 replica components use unpadded base64url. Epochs are unsigned decimal integers; sequence and
 dot counters are non-zero unsigned decimal integers. All are encoded as JSON strings, avoiding
 host-language JSON number limits. `quad` is one blank-node-free canonical N-Quads line. `basis`
-is the complete data causal context observed before evaluation. The data delta joined at a
+is the complete data causal context observed before evaluation. One quad may occur in both `adds` and
+`removes`: its fresh dot then replaces the observed ones (`CRDT-MUT-1`). The data delta joined at a
 receiver is derived only as follows:
 
 ```text
@@ -578,7 +591,9 @@ delta.context = union(all adds[i].dot, all removes[i].dots)
   identifier, membership epoch, origin/sequence identity, canonical encoding, quad grammar,
   blank-node absence, dot uniqueness, and all state invariants. An envelope whose `epoch` is
   not the receiver's current membership epoch #strong[MUST] be rejected. An add dot
-  #strong[MUST NOT] also occur in that envelope's remove set. If a received dot is already
+  #strong[MUST NOT] also occur in that envelope's remove set, and its replica component
+  #strong[MUST] equal the envelope's `origin`: an origin mints dots only in its own counter
+  lineage. One dot #strong[MUST NOT] occur under two quads of the remove set. If a received dot is already
   known under another quad, the envelope #strong[MUST] be rejected. Authentication and replica
   authorisation are deployment responsibilities outside the CRDT algebra; unauthorised
   envelopes #strong[MUST] be rejected before this validation path.
@@ -607,8 +622,29 @@ This separate namespace records delete-only and no-op envelopes, which mint no d
   causal context needed to suppress removed dots.
 ]
 
-The envelope epoch is an admission discriminator; no protocol for establishing or advancing
-membership epochs, or for causal stability, is standardised here. A deployment that cannot
+== Membership epochs
+
+The envelope epoch is an admission discriminator; no protocol for agreeing on a membership epoch or
+its members, or for causal stability, is standardised here. What a replica does when its deployment
+moves it to a later epoch is.
+
+#proposal("CRDT-EPOCH-1")[
+  A replica #strong[MUST] move only to a strictly later epoch, durably and atomically: after a
+  crash it is wholly in the old epoch or wholly in the new one. The change #strong[MUST NOT] alter
+  the dot store, the causal context, or the journal frontier. A replica #strong[MUST NOT] serve
+  envelopes of an earlier epoch, since `CRDT-WIRE-4` obliges its peers to reject them. A peer that
+  missed one #strong[MUST] be able to catch up from a snapshot of the current epoch.
+]
+
+#proposal("CRDT-EPOCH-2")[
+  An origin #strong[MAY] re-issue one of its own envelopes of an earlier epoch under a fresh
+  sequence and the current epoch. The re-issued envelope #strong[MUST] carry the same `basis`,
+  `adds` and `removes`, including the same dots. This is not dot reuse under `CRDT-DOT-1`: each dot
+  still names the same quad-addition event, so joining both envelopes, in either order or after a
+  removal of those dots, has the effect of joining one.
+]
+
+A deployment that cannot
 prove a stronger safe-compaction condition retains the compressed context. Replica identifiers
 are never recycled, so a retired replica cannot resurrect an old counter lineage.
 
@@ -751,7 +787,7 @@ implementation beads must supply before any sparq build claims conformance.
   [`CRDT-DATA`, `CRDT-BNODE`, `CRDT-DOT`, `CRDT-CTX`, `CRDT-STATE`, `CRDT-JOIN`, `CRDT-MUT`],
     [@sec-data-model], [dataset state, identity, merge, and primitive deltas],
   [`CRDT-UPD`], [@sec-update], [SPARQL Update evaluate-at-origin compilation],
-  [`CRDT-WIRE`, `CRDT-JOURNAL`], [@sec-interchange], [canonical sidecar, relay, and recovery],
+  [`CRDT-WIRE`, `CRDT-JOURNAL`, `CRDT-EPOCH`], [@sec-interchange], [canonical sidecar, relay, and recovery],
   [`CRDT-SEC`, `CRDT-INTENT`], [@sec-convergence], [precise guarantees and exclusions],
   [`CRDT-CLASS`], [@sec-classes], [replica, delta-relay, and origin-evaluator classes],
   [`CRDT-TEST`], [@sec-tests], [minimum conformance fixture families],
