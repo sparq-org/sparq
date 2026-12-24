@@ -3,12 +3,6 @@
 //! were generated locally for these tests and sign nothing else. Real tokens
 //! are checked on a Confidential Space VM.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents};
 use serde_json::{Value, json};
 use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Request};
@@ -19,118 +13,12 @@ use sparq_vcq_tee::confidential_space::{
 use sparq_vcq_tee::protocol::{self, Attester, EnclaveRequest, EnclaveResponse};
 use sparq_vcq_tee::{Rejected, Statement, TeeProof, http, statement_digest};
 
+#[path = "support/confidential_space.rs"]
+mod cs_support;
+use cs_support::*;
+
 const SALT: [u8; 32] = [0xa5; 32];
 const NONCE: [u8; 32] = [7; 32];
-const AUDIENCE: &str = "https://verifier.example/vcq";
-const DIGEST: &str = "sha256:4242424242424242424242424242424242424242424242424242424242424242";
-const KID: &str = "test-key-a";
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn key(der: &[u8]) -> RsaKeyPair {
-    RsaKeyPair::from_pkcs8(der).unwrap()
-}
-
-fn key_a() -> RsaKeyPair {
-    key(include_bytes!("fixtures/rs256-test-a.pk8"))
-}
-
-fn key_b() -> RsaKeyPair {
-    key(include_bytes!("fixtures/rs256-test-b.pk8"))
-}
-
-fn b64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn jwk(kid: &str, key: &RsaKeyPair) -> Value {
-    let public = RsaPublicKeyComponents::<Vec<u8>>::from(key.public());
-    json!({"kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid,
-           "n": b64(&public.n), "e": b64(&public.e)})
-}
-
-fn jwks() -> Jwks {
-    Jwks::from_json(&serde_json::to_vec(&json!({"keys": [jwk(KID, &key_a())]})).unwrap()).unwrap()
-}
-
-fn policy() -> TrustPolicy {
-    TrustPolicy::new(jwks(), AUDIENCE, vec![DIGEST.into()])
-}
-
-/// Signs `header.claims` with RS256 under `key`, whatever `header` says.
-fn sign(key: &RsaKeyPair, header: &Value, claims: &Value) -> String {
-    let input = format!(
-        "{}.{}",
-        b64(&serde_json::to_vec(header).unwrap()),
-        b64(&serde_json::to_vec(claims).unwrap())
-    );
-    let mut signature = vec![0; key.public().modulus_len()];
-    key.sign(
-        &RSA_PKCS1_SHA256,
-        &SystemRandom::new(),
-        input.as_bytes(),
-        &mut signature,
-    )
-    .unwrap();
-    format!("{input}.{}", b64(&signature))
-}
-
-fn header() -> Value {
-    json!({"alg": "RS256", "kid": KID, "typ": "JWT"})
-}
-
-/// Claims shaped like a Confidential Space custom OIDC token.
-fn claims(audience: &str, nonces: &[String], now_s: u64) -> Value {
-    json!({
-        "aud": audience,
-        "iss": cs::ISSUER,
-        "sub": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/i",
-        "iat": now_s,
-        "nbf": now_s,
-        "exp": now_s + 3600,
-        "eat_nonce": nonces,
-        "eat_profile": "https://cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims",
-        "secboot": true,
-        "oemid": 11129,
-        "hwmodel": "GCP_AMD_SEV",
-        "swname": "CONFIDENTIAL_SPACE",
-        "swversion": ["250101"],
-        "dbgstat": "disabled-since-boot",
-        "submods": {
-            "confidential_space": {"support_attributes": ["LATEST", "STABLE", "USABLE"]},
-            "container": {
-                "image_reference": "europe-west2-docker.pkg.dev/p/r/i@sha256:42",
-                "image_digest": DIGEST,
-                "restart_policy": "Never",
-                "image_id": DIGEST,
-                "env": {},
-                "args": ["/usr/local/bin/sparq-vcq-tee-cs"],
-            },
-            "gce": {"zone": "europe-west2-a", "project_id": "p", "instance_name": "i"},
-        },
-        "google_service_accounts": ["workload@p.iam.gserviceaccount.com"],
-    })
-}
-
-/// The launcher, signing what it is asked for with key A.
-#[derive(Default)]
-struct FakeLauncher {
-    bodies: Vec<Vec<u8>>,
-}
-
-impl TokenTransport for FakeLauncher {
-    fn post_token(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        self.bodies.push(body.to_vec());
-        let request: TokenRequest = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        let claims = claims(&request.audience, &request.nonces, now_ms() / 1000);
-        Ok(format!("{}\n", sign(&key_a(), &header(), &claims)).into_bytes())
-    }
-}
 
 /// Records what the Nitro path asks the Nitro Secure Module to attest.
 #[derive(Default)]

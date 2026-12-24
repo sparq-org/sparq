@@ -1,0 +1,5 @@
+# LUBM Q7 per holder. holder: grad. primary: StudentRecordCredential. tier: entailed.
+# The teacher constant is kept when the holder takes a course of AssociateProfessor0, else the teacher of one of the holder's courses. The record lists each course's teacher.
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#>
+SELECT ?X ?Y WHERE { ?X rdf:type ub:Student . ?Y rdf:type ub:Course . ?X ub:takesCourse ?Y . {{teacher=<http://www.Department0.University0.edu/AssociateProfessor0>}} ub:teacherOf ?Y . }

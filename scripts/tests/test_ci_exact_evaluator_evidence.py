@@ -269,7 +269,7 @@ class EvidenceGuards(unittest.TestCase):
         source = (Path(__file__).parents[2]
                   / "zk/sparql-evaluator/host/tests/actual_authenticated_rdf.rs").read_text()
         reasons = re.findall(r'#\[ignore = "([^"]+)"\]', source)
-        self.assertEqual(len(reasons), 7)
+        self.assertEqual(len(reasons), 8)
         self.assertEqual(source.count("#[test]"), len(reasons))
         self.assertIn("fn actual_authrdf_guest_checks_p256_inside_the_image()", source)
         self.assertIn("fn actual_authrdf_guest_checks_mldsa44_inside_the_image()", source)

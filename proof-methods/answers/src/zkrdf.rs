@@ -1,15 +1,79 @@
 //! Positive answers over a holder-selected, BBS-authenticated RDF view.
 use super::*;
-use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, QueryRequest};
+use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, Profile, QueryRequest, Selection};
 
 /// Open-world selective disclosure with hidden joins and integer or date bounds.
 pub struct ZkRdf;
 
+/// Single-witness ASK with fixed-width presentation framing.
+pub struct ZkRdfAskV3;
+
+/// Individually authenticated matches under a separate method and result kind.
+pub struct ZkRdfMatches;
+
+impl ZkRdfMatches {
+    /// Let the holder omit solutions with an unwitnessed OPTIONAL or an
+    /// unsupported operand. Use the ordinary matches declaration and verifier.
+    pub fn available(self) -> impl ProofMethod {
+        struct Available;
+        impl MaskedMethod for Available {
+            const PROFILE: Profile = Profile::Matches;
+            const SELECTION: Selection = Selection::Available;
+        }
+        Available
+    }
+
+    /// Omit rows that need incompatible visibility for a shared position.
+    /// Use separate placeholders for independent hidden terms, even if equal.
+    /// Like [`Self::available`], this changes only the holder's selection.
+    pub fn separate_masks(self) -> impl ProofMethod {
+        struct Separate;
+        impl MaskedMethod for Separate {
+            const PROFILE: Profile = Profile::Matches;
+            const SELECTION: Selection = Selection::SeparateMasks;
+        }
+        Separate
+    }
+}
+
+pub(super) const HOLDER_REFUSAL: Rejection = Rejection::ZkRdf(Error::ResultNotProvable);
+
+trait MaskedMethod {
+    const PROFILE: Profile;
+    const SELECTION: Selection = Selection::Strict;
+}
+impl MaskedMethod for ZkRdf {
+    const PROFILE: Profile = Profile::Ask;
+}
+impl MaskedMethod for ZkRdfAskV3 {
+    const PROFILE: Profile = Profile::AskV3;
+}
+impl MaskedMethod for ZkRdfMatches {
+    const PROFILE: Profile = Profile::Matches;
+}
+
+// A request fixes all envelope fields except the answer and the proof.
+// Keep the measured room local to this call, including during bag retries.
+fn cached_budget(measure: impl Fn(&NativeAnswer) -> usize) -> impl Fn(&NativeAnswer) -> usize {
+    let rooms = std::cell::RefCell::new(std::collections::HashMap::new());
+    move |answer| {
+        let mut rooms = rooms.borrow_mut();
+        if let Some(&room) = rooms.get(answer) {
+            return room;
+        }
+        let room = measure(answer);
+        rooms.insert(answer.clone(), room);
+        room
+    }
+}
+
 fn refusal(error: Error) -> Rejection {
     match error {
-        Error::FalseAsk | Error::NoSolutions | Error::UnsupportedComparison => {
-            Rejection::ZkRdf(error)
-        }
+        // `ResultNotProvable` is the specification's RESULT_NOT_PROVABLE_ERROR.
+        Error::ResultNotProvable
+        | Error::FalseAsk
+        | Error::NoSolutions
+        | Error::UnsupportedComparison => Rejection::ZkRdf(error),
         Error::AbsenceDependent | Error::Aggregate => Rejection::RequiresCompleteDataset,
         Error::UnsupportedQuery => Rejection::UnsupportedQuery,
         Error::InvalidKey | Error::UntrustedIssuer => Rejection::Issuer,
@@ -18,27 +82,44 @@ fn refusal(error: Error) -> Rejection {
         Error::Capacity => Rejection::Capacity,
         Error::WrongAnswer => Rejection::ResultMismatch,
         Error::InvalidProof | Error::Evaluation => Rejection::InvalidProof,
+        Error::SelectionLimit { limit } => Rejection::SelectionLimit { limit },
     }
 }
 
-fn inner(req: &Request, digest: Digest) -> QueryRequest {
+pub(super) fn admit(method: &Declaration, query: &str) -> Outcome<()> {
+    let profile = if method == &ZkRdf.declaration() {
+        Profile::Ask
+    } else if method == &ZkRdfAskV3.declaration() {
+        Profile::AskV3
+    } else if method == &ZkRdfMatches.declaration() {
+        Profile::Matches
+    } else {
+        return Err(Rejection::Pin);
+    };
+    profile.declaration().admit(query).map_err(refusal)
+}
+
+fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
     // The RDF request is a set. Give the view's issuer indices a stable order.
     let issuers: BTreeMap<_, _> = req
         .keys
         .iter()
-        .filter_map(|k| match k.key {
-            Key::Bbs(pk) => Some((
+        .filter_map(|k| match (profile, &k.key) {
+            (Profile::Ask, Key::Bbs(pk))
+            | (Profile::AskV3, Key::BbsAskV3(pk))
+            | (Profile::Matches, Key::BbsMatches(pk)) => Some((
                 &k.verification_method,
                 sparq_zkrdf::IssuerKey {
                     issuer: k.issuer.clone(),
                     verification_method: k.verification_method.clone(),
-                    key: pk,
+                    key: *pk,
                 },
             )),
             _ => None,
         })
         .collect();
     QueryRequest {
+        profile,
         query: req.query.clone(),
         trusted_issuers: issuers.into_values().collect(),
         domain: req.audience.clone(),
@@ -52,6 +133,7 @@ fn inner(req: &Request, digest: Digest) -> QueryRequest {
 fn answer(result: NativeAnswer) -> Answer {
     match result {
         NativeAnswer::Ask(value) => Answer::Ask(value),
+        NativeAnswer::Construct { nquads } => Answer::Construct { nquads },
         NativeAnswer::Select { variables, rows } => Answer::Select {
             variables,
             rows: rows
@@ -62,9 +144,9 @@ fn answer(result: NativeAnswer) -> Answer {
     }
 }
 
-impl ProofMethod for ZkRdf {
+impl<T: MaskedMethod> ProofMethod for T {
     fn declaration(&self) -> Declaration {
-        let native = sparq_zkrdf::declaration();
+        let native = T::PROFILE.declaration();
         Declaration {
             iri: native.method,
             suite: native.cryptosuite,
@@ -85,9 +167,44 @@ impl ProofMethod for ZkRdf {
         _: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
-        let p = sparq_zkrdf::prove(&inner(req, digest), &wallet.zkrdf).map_err(refusal)?;
+        let request = inner(T::PROFILE, req, digest);
+        // Keep original ASK's precise errors and compact envelope check.
+        if T::PROFILE == Profile::Ask {
+            let p = sparq_zkrdf::prove(&request, &wallet.zkrdf).map_err(refusal)?;
+            return Ok(Evidence {
+                proof: p.encode().map_err(refusal)?,
+                commitment: p.input_commitment,
+                result: answer(p.result),
+            });
+        }
+        // The outer digest and commitment have fixed-width encodings. The
+        // empty proof already includes the multibase prefix. Its unpadded
+        // base64url payload needs ceil(4 * bytes / 3) additional characters.
+        let declaration = self.declaration();
+        let budget = cached_budget(|candidate| {
+            let frame = envelope(
+                req,
+                digest,
+                &declaration,
+                Evidence {
+                    commitment: [0; 32],
+                    result: answer(candidate.clone()),
+                    proof: Vec::new(),
+                },
+            );
+            let room = (req.max_presentation_bytes as usize).saturating_sub(frame.encode().len());
+            room / 4 * 3 + room % 4 * 3 / 4
+        });
+        let p = T::SELECTION
+            .prove_with_budget(&request, &wallet.zkrdf, budget)
+            .map_err(|error| match error {
+                // The native request rejects a repeated public key before
+                // inspecting even the first credential.
+                Error::InvalidKey => Rejection::Issuer,
+                _ => HOLDER_REFUSAL,
+            })?;
         Ok(Evidence {
-            proof: p.encode().map_err(refusal)?,
+            proof: p.encode().map_err(|_| HOLDER_REFUSAL)?,
             commitment: p.input_commitment,
             result: answer(p.result),
         })
@@ -100,12 +217,35 @@ impl ProofMethod for ZkRdf {
         proof: &[u8],
         _: &dyn Fn() -> u64,
     ) -> Outcome<()> {
-        let expected = inner(req, p.request_digest);
+        let expected = inner(T::PROFILE, req, p.request_digest);
         let view = Presentation::decode(&expected, proof).map_err(refusal)?;
         let kind = sparq_zkrdf::verify(&expected, &view).map_err(refusal)?;
         if kind != p.result_kind {
             return Err(Rejection::ResultForm);
         }
         p.check_result(view.input_commitment, answer(view.result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_room_is_reused_only_for_the_same_answer() {
+        let calls = std::cell::Cell::new(0);
+        let budget = cached_budget(|_| {
+            calls.set(calls.get() + 1);
+            calls.get()
+        });
+        let ask = NativeAnswer::Ask(true);
+        let graph = NativeAnswer::Construct {
+            nquads: "<urn:x> <urn:p> <urn:y> .".into(),
+        };
+        assert_eq!(budget(&ask), 1);
+        assert_eq!(budget(&graph), 2);
+        assert_eq!(budget(&ask), 1);
+        assert_eq!(budget(&graph.clone()), 2);
+        assert_eq!(calls.get(), 2);
     }
 }

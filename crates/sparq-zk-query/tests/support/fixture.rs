@@ -126,6 +126,23 @@ pub fn assert_engine_with_encoder(
     assert_engine_on_graph(query, &graph, actual, encoder);
 }
 
+#[allow(dead_code)]
+pub fn assert_engine_graph(query: &str, rdf: &str, actual: &sparq_zk_query::answer::Answer) {
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    let quads = sparq_engine::construct(&graph, query)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
+        .collect::<Vec<_>>();
+    let ntriples =
+        sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None).unwrap();
+    assert_eq!(
+        actual,
+        &sparq_zk_query::answer::Answer::Construct { ntriples },
+        "{query}"
+    );
+}
+
 pub fn assert_engine_on_graph(
     query: &str,
     graph: &sparq_core::Graph,
@@ -136,6 +153,7 @@ pub fn assert_engine_on_graph(
     let expected: serde_json::Value =
         serde_json::from_str(&sparq_engine::query_json(graph, query).unwrap()).unwrap();
     match actual {
+        ResultValue::Construct(_) => panic!("compare the released graph with the graph oracle"),
         ResultValue::Ask(value) => {
             assert_eq!(Some(*value), expected["boolean"].as_bool(), "{query}")
         }
@@ -245,6 +263,14 @@ pub fn assert_result_refused(
     use sparq_zk_query::interp::ResultValue;
     let mut changed = trace.clone();
     let diagnostic = match &mut changed.result {
+        ResultValue::Construct(rows) => {
+            if rows.pop().is_some() {
+                "CONSTRUCT missing triple"
+            } else {
+                rows.push(vec![FixtureEncoder.encode(&iri("urn:extra")).unwrap(); 3]);
+                "CONSTRUCT extra triple"
+            }
+        }
         ResultValue::Ask(value) => {
             *value = !*value;
             "ASK result"

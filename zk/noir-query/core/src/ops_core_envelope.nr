@@ -31,7 +31,7 @@ fn selected_status_property<let N:u32>(quads:[[crate::term::TermCell;4];N],count
     selected[2]
 }
 
-fn status_evidence<let N:u32,let T:u32,let D:u32,let A:u32>(
+pub(crate) fn status_evidence<let N:u32,let T:u32,let D:u32,let A:u32>(
     c:crate::suite_metadata::OpenedCredential<N>,raw:[RawStatus<D,A>;T]) -> [SlotStatusEvidence<D,A>;T] {
     let absent=SlotStatusEvidence {row:0,status:BoundedStatusEvidence {depth:0,present:false,
         snapshot:Snapshot {list:crate::term::padding(),purpose:crate::term::padding(),bit_len:0,root:0},

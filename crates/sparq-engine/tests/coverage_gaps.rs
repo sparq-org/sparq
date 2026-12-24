@@ -663,6 +663,48 @@ fn xsd_datetime_from_invalid() {
     );
 }
 
+// ─── XSD date cast ───────────────────────────────────────────────────────────
+
+/// `xsd:date` (XPath F&O §19.1.6): a string must be a valid date lexical, a date
+/// passes through, a dateTime keeps its local date and timezone (24:00:00 rolls
+/// to the next day), and anything else is an error (UNBOUND).
+#[test]
+fn xsd_date_cast() {
+    let pfx = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+    let cases: &[(&str, Option<&str>)] = &[
+        (r#""2026-01-01""#, Some("2026-01-01")),
+        (r#"" 2026-01-01 ""#, Some("2026-01-01")),
+        (r#""2026-01-01Z""#, Some("2026-01-01Z")),
+        (r#""2026-01-01-05:00""#, Some("2026-01-01-05:00")),
+        (r#""-0044-03-15""#, Some("-0044-03-15")),
+        (r#""2026-01-01"^^xsd:date"#, Some("2026-01-01")),
+        (r#""2026-01-01T13:45:00"^^xsd:dateTime"#, Some("2026-01-01")),
+        (r#""2026-01-01T13:45:00+02:00"^^xsd:dateTime"#, Some("2026-01-01+02:00")),
+        (r#""2026-12-31T24:00:00Z"^^xsd:dateTime"#, Some("2027-01-01Z")),
+        (r#""2026-01-01T00:00:00Z"^^xsd:dateTimeStamp"#, Some("2026-01-01Z")),
+        (r#""2026-02-30""#, None),
+        (r#""2026-01-01T00:00:00""#, None),
+        (r#""not-a-date""#, None),
+        (r#""2026-01-01"@en"#, None),
+        ("42", None),
+        ("<urn:x>", None),
+    ];
+    for (arg, want) in cases {
+        assert_eq!(
+            sel(&format!("{pfx}SELECT (xsd:date({arg}) AS ?v) WHERE {{}}")),
+            want.map(|lex| typed_lit(lex, "date")),
+            "xsd:date({arg})"
+        );
+    }
+    // The cast result compares as a date.
+    assert_eq!(
+        sel(&format!(
+            r#"{pfx}SELECT (xsd:date("2026-01-01") < "2026-06-01"^^xsd:date AS ?v) WHERE {{}}"#
+        )),
+        Some(typed_lit("true", "boolean"))
+    );
+}
+
 // ─── XSD integer / decimal cast: float source ────────────────────────────────
 
 /// `xsd:integer` from a finite xsd:float: truncates toward zero.

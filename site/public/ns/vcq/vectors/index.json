@@ -1,0 +1,482 @@
+{
+  "description": "Test vectors of the sparq ZK SPARQL specifications, keyed to requirement identifiers. Each set of the main specification's Table 12 and of each method or cryptosuite document's vector appendix has one entry; status is 'published' when at least one file exists, and coverage 'partial' marks a set of which only some vectors are published.",
+  "base": "https://w3id.org/sparq/vcq/vectors/",
+  "fileFormat": {
+    "set": "string",
+    "document": "specification slug",
+    "requirements": "requirement identifiers the file's vectors exercise",
+    "description": "string",
+    "vectors": "[{id, description, input, expected, requirements?, provenance?}]",
+    "provenance": "per vector, a map from a path into the vector (input.x or expected.y) to {spec: {document, section, part?}, fixtures: [repository paths], generated: key in the output of the generator}"
+  },
+  "generator": "cargo run --release --manifest-path site/scripts/vcq-vectors-gen/Cargo.toml",
+  "checker": "python3 site/scripts/check-vcq-vectors.py <specification sources directory>",
+  "sets": [
+    {
+      "set": "Request digest",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-ALG-2"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "No sparq implementation of Compute Request Digest exists yet, so no digest is published."
+    },
+    {
+      "set": "Request validation",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [],
+      "requirementGroups": [
+        "DOC",
+        "REQ"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Entry listing",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-REQ-15"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Evaluation",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-REQ-5",
+        "VCQ-ANS-7"
+      ],
+      "files": [
+        "zksparql-answers-evaluation.json"
+      ],
+      "status": "published",
+      "coverage": "partial",
+      "note": "The nine recognized-datatype ASK queries of the implementation report; requests with answers over given credentials are not yet published."
+    },
+    {
+      "set": "Issuance",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [],
+      "requirementGroups": [
+        "ISS"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Result forms",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-ALG-10",
+        "VCQ-PRE-3",
+        "VCQ-ANS-2"
+      ],
+      "files": [
+        "zksparql-answers-result-forms.json"
+      ],
+      "status": "published",
+      "coverage": "partial",
+      "note": "Two canonical-result cases (VCQ-ALG-10); the cases of VCQ-PRE-3 and VCQ-ANS-2 are not yet published."
+    },
+    {
+      "set": "Status",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-CHK-4"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Validity",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-CHK-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "String comparison",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-DOC-11"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Revealed records",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-PRE-5",
+        "VCQ-PRE-6"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Verification order",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-ALG-11",
+        "VCQ-DOC-13"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Creation order",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-ALG-5",
+        "VCQ-ALG-6",
+        "VCQ-ANS-6",
+        "VCQ-DAT-5"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Acceptance",
+      "document": "zksparql-answers",
+      "section": "sec-vectors",
+      "requirements": [
+        "VCQ-ALG-13"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Appendix A: component vectors (A.1 to A.4)",
+      "document": "zk-merkle-cryptosuite",
+      "section": "sec-mrk-vectors",
+      "requirements": [
+        "MRK-15",
+        "MRK-16",
+        "MRK-17",
+        "MRK-18",
+        "MRK-21",
+        "MRK-22",
+        "MRK-43",
+        "MRK-46",
+        "MRK-48",
+        "MRK-53",
+        "MRK-58",
+        "ENC-10"
+      ],
+      "files": [
+        "zk-merkle-cryptosuite-appendix-a.json"
+      ],
+      "status": "published"
+    },
+    {
+      "set": "Test-vector plan, cases 1 to 8 (complete credentials per member)",
+      "document": "zk-merkle-cryptosuite",
+      "section": "sec-mrk-status",
+      "requirements": [],
+      "files": [],
+      "status": "not yet published",
+      "note": "Planned in the implementation report (part zk-merkle-cryptosuite); each case names its requirements there."
+    },
+    {
+      "set": "Appendix A: Poseidon2 values and comparison keys (A.1, A.2)",
+      "document": "zk-term-encodings",
+      "section": "sec-enc-vectors",
+      "requirements": [
+        "ENC-3",
+        "ENC-4",
+        "ENC-9",
+        "ENC-10"
+      ],
+      "files": [
+        "zk-term-encodings-appendix-a.json"
+      ],
+      "status": "published"
+    },
+    {
+      "set": "Merkle test-vector plan cases 2, 4 and 7 (signature algorithms)",
+      "document": "zk-signature-algorithms",
+      "section": "sec-sig-vectors",
+      "requirements": [
+        "SIG-1",
+        "SIG-2",
+        "SIG-3",
+        "SIG-4",
+        "SIG-5",
+        "SIG-6"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "This document gives no vectors of its own; its cases belong to the plan for zk-merkle-cryptosuite."
+    },
+    {
+      "set": "R1",
+      "document": "zksparql-circuit-method",
+      "section": "sec-circ-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "R2",
+      "document": "zksparql-circuit-method",
+      "section": "sec-circ-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "R3",
+      "document": "zksparql-circuit-method",
+      "section": "sec-circ-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "R4",
+      "document": "zksparql-circuit-method",
+      "section": "sec-circ-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "R5",
+      "document": "zksparql-circuit-method",
+      "section": "sec-circ-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "R6",
+      "document": "zksparql-circuit-method",
+      "section": "sec-circ-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Opened-scan cases",
+      "document": "zksparql-circuit-opened-scans",
+      "section": "sec-os-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P1",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P2",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P3",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P4",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P5",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P6",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P7",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Negative and guest approval cases",
+      "document": "zksparql-zkvm-method",
+      "section": "sec-zkvm-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Per configuration, every operation",
+      "document": "zksparql-zkrdf-method",
+      "section": "sec-zkrdf-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "Includes the accepted exchange with every intermediate value and the two witnesses with equal masked views (code N of Table 13)."
+    },
+    {
+      "set": "Planned set per configuration",
+      "document": "zksparql-disclosure-methods",
+      "section": "sec-disc-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P1",
+      "document": "zksparql-tee-method",
+      "section": "sec-tee-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "P2",
+      "document": "zksparql-tee-method",
+      "section": "sec-tee-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Negative",
+      "document": "zksparql-tee-method",
+      "section": "sec-tee-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "Further",
+      "document": "zksparql-tee-method",
+      "section": "sec-tee-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published"
+    },
+    {
+      "set": "A",
+      "document": "zk-columnar-credentials",
+      "section": "sec-col-vectors",
+      "requirements": [
+        "COL-9",
+        "COL-10",
+        "COL-11",
+        "COL-12",
+        "COL-13",
+        "COL-14",
+        "COL-15",
+        "COL-16",
+        "COL-17"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "The appendix states its vectors inline; no JSON file yet."
+    },
+    {
+      "set": "A",
+      "document": "zksparql-exact-method",
+      "section": "sec-exact-vectors",
+      "requirements": [
+        "VCQ-MTH-7",
+        "EXACT-6",
+        "EXACT-10",
+        "EXACT-17",
+        "EXACT-22",
+        "EXACT-23",
+        "EXACT-26",
+        "EXACT-27",
+        "EXACT-28",
+        "EXACT-37",
+        "EXACT-40",
+        "EXACT-41",
+        "EXACT-42"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "The appendix states its vectors inline; no JSON file yet."
+    }
+  ]
+}

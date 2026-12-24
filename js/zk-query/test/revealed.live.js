@@ -12,7 +12,7 @@ test('revealed signature mode proves and verifies through the Node API', async (
     query: 'ASK {}',
     nonce: '0a'.repeat(32),
     policy: {
-      bounds: { credentials: 1, quadsPerCredential: 2, rowsPerTable: 1 },
+      bounds: { credentials: 1, quadsPerCredential: 3, rowsPerTable: 1 },
       trustedIssuers: [issuer.publicKey], trustMembers: trustMembers(issuer),
       audience: 'urn:sparq:test:verifier', signatureMode: 'revealed',
     },

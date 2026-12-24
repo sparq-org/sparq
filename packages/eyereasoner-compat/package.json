@@ -1,6 +1,6 @@
 {
   "name": "@sparq-org/eyereasoner-compat",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Drop-in migration package for eye-js (eyereasoner): the same n3reasoner API, backed by sparq's native Notation3 forward-chaining reasoner compiled to WebAssembly. Lighter browser payload, no SWI-Prolog.",
   "license": "MIT",
   "repository": {
@@ -61,7 +61,7 @@
   ],
   "devDependencies": {
     "@rdfjs/types": "^2.0.1",
-    "@types/node": "^26.6.4",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "typescript": "^6.0.3"
   }

@@ -1,7 +1,7 @@
 //! Canonical ground statements plus fixed term slots under one signature.
 use crate::bbs::{message, random, Parameters, PublicKey, SecretKey, Signature, RDF};
-use crate::query::number;
-use crate::{Error, Fact, Result};
+use crate::filters::number;
+use crate::{Error, Fact, Profile, Result};
 use bls12_381_plus::Scalar;
 use oxrdf::{
     vocab::{rdf, xsd},
@@ -9,9 +9,26 @@ use oxrdf::{
 };
 use oxttl::NTriplesParser;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 
-const HEADER: &[u8] = b"urn:sparq:vcq:zkrdf:ground-statements:v1";
+impl Profile {
+    fn api(self) -> &'static [u8] {
+        match self {
+            Self::Ask => RDF,
+            Self::AskV3 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
+            Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
+        }
+    }
+
+    fn header(self) -> &'static [u8] {
+        match self {
+            Self::Ask => b"urn:sparq:vcq:zkrdf:ground-statements:v1",
+            Self::AskV3 => b"urn:sparq:vcq:zkrdf:ground-statements:v3",
+            Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
+        }
+    }
+}
 pub(crate) const MAX_STATEMENTS: usize = 256;
 
 const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
@@ -34,23 +51,32 @@ fn line([s, p, o]: &Fact) -> String {
     format!("{s} {p} {o} .\n")
 }
 
-fn encode(t: &Term) -> Result<Scalar> {
+fn encode(profile: Profile, t: &Term) -> Result<Scalar> {
     match t {
-        Term::Literal(l) if l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE => {
+        Term::Literal(l)
+            if profile != Profile::Matches
+                && (l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE) =>
+        {
             let (kind, x) = number(l).ok_or(Error::UnsupportedRdf)?;
             Ok(kind.encode(x))
         }
-        Term::NamedNode(_) | Term::Literal(_) => Ok(message(RDF, t.to_string().as_bytes())),
+        Term::Literal(l) if profile == Profile::Matches => Ok(match number(l) {
+            Some((kind, x)) => kind.encode(x),
+            None => message(profile.api(), t.to_string().as_bytes()),
+        }),
+        Term::NamedNode(_) | Term::Literal(_) => {
+            Ok(message(profile.api(), t.to_string().as_bytes()))
+        }
         _ => Err(Error::UnsupportedRdf),
     }
 }
 
-fn messages(facts: &[Fact]) -> Result<Vec<Scalar>> {
+fn messages(profile: Profile, facts: &[Fact]) -> Result<Vec<Scalar>> {
     let mut values = Vec::with_capacity(4 * facts.len());
     for fact in facts {
-        values.push(message(RDF, line(fact).as_bytes()));
+        values.push(message(profile.api(), line(fact).as_bytes()));
         for t in fact {
-            values.push(encode(t)?);
+            values.push(encode(profile, t)?);
         }
     }
     Ok(values)
@@ -59,31 +85,62 @@ fn messages(facts: &[Fact]) -> Result<Vec<Scalar>> {
 /// An issuer-signed private graph. Only derived presentations go to the verifier.
 #[derive(Clone)]
 pub struct Credential {
+    pub(crate) profile: Profile,
     pub(crate) issuer: PublicKey,
     pub(crate) facts: Vec<Fact>,
     pub(crate) signature: Signature,
 }
 
-/// Issue one credential from ground N-Triples. Statements are sorted and deduplicated.
+impl Credential {
+    // These statements must be in every presentation of this credential.
+    pub(crate) fn check_issuer(&self, issuer: &str) -> Result<()> {
+        check_issuer(issuer, self.facts.iter().filter(|fact| required(fact)))
+    }
+
+    // Order a holder's credentials by their signed N-Triples.
+    pub(crate) fn document_hash(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        for fact in &self.facts {
+            hash.update(line(fact));
+        }
+        hash.finalize().into()
+    }
+}
+
+/// Issue a legacy ASK credential. Equivalent to calling [`Profile::issue`] on [`Profile::Ask`].
 pub fn issue(key: &SecretKey, triples: &str) -> Result<Credential> {
-    let mut facts = vec![];
-    for t in NTriplesParser::new().for_slice(triples) {
-        let t = t.map_err(|_| Error::UnsupportedRdf)?;
-        facts.push([t.subject.into(), t.predicate.into(), t.object]);
+    Profile::Ask.issue(key, triples)
+}
+
+impl Profile {
+    /// Sign deduplicated ground N-Triples for this profile only. The original
+    /// ASK profile uses lexical order. The others order by a keyed digest.
+    pub fn issue(self, key: &SecretKey, triples: &str) -> Result<Credential> {
+        let mut facts = vec![];
+        for t in NTriplesParser::new().for_slice(triples) {
+            let t = t.map_err(|_| Error::UnsupportedRdf)?;
+            facts.push([t.subject.into(), t.predicate.into(), t.object]);
+        }
+        facts.sort_by_cached_key(line);
+        facts.dedup();
+        if facts.is_empty() || facts.len() > MAX_STATEMENTS {
+            return Err(Error::Capacity);
+        }
+        if self != Profile::Ask {
+            let order = key.statement_order(self.header());
+            facts.sort_by_cached_key(|fact| order(&line(fact)));
+        }
+        let issuer = key.public_key();
+        let values = messages(self, &facts)?;
+        let signature =
+            Parameters::new(self.api(), issuer, self.header(), values.len()).sign(key, &values)?;
+        Ok(Credential {
+            profile: self,
+            issuer,
+            facts,
+            signature,
+        })
     }
-    facts.sort_by_cached_key(line);
-    facts.dedup();
-    if facts.is_empty() || facts.len() > MAX_STATEMENTS {
-        return Err(Error::Capacity);
-    }
-    let issuer = key.public_key();
-    let values = messages(&facts)?;
-    let signature = Parameters::new(RDF, issuer, HEADER, values.len()).sign(key, &values)?;
-    Ok(Credential {
-        issuer,
-        facts,
-        signature,
-    })
 }
 
 /// One graph in the view. The issuer indexes the verifier's key table.
@@ -102,33 +159,69 @@ pub(crate) struct Layout {
     pub links: Vec<Option<BlankNode>>,
 }
 
-impl View {
-    // Subjects may share a placeholder. Type and issuer objects must be visible.
-    pub(crate) fn check_issuer(&self, issuer: &str) -> Result<()> {
-        let mut root = None;
-        let mut issuer_subject = None;
-        for [subject, predicate, object] in self.statements.iter().flatten() {
-            if is_iri(predicate, rdf::TYPE.as_str()) {
-                if matches!(object, Term::BlankNode(_))
-                    || (is_iri(object, VC_TYPE) && root.replace(subject).is_some())
-                {
-                    return Err(Error::InvalidProof);
-                }
-            } else if is_iri(predicate, ISSUER) {
-                if !is_iri(object, issuer) || issuer_subject.replace(subject).is_some() {
-                    return Err(Error::UntrustedIssuer);
-                }
-            } else if is_iri(predicate, VERIFIED_ISSUER) {
+// Check the mandatory statements on the holder's input and every filled
+// position on the verifier's view. The root can be a shared placeholder.
+fn check_issuer<'a>(issuer: &str, statements: impl Iterator<Item = &'a Fact>) -> Result<()> {
+    let mut root = None;
+    let mut issuer_subject = None;
+    for [subject, predicate, object] in statements {
+        if is_iri(predicate, rdf::TYPE.as_str()) {
+            if matches!(object, Term::BlankNode(_))
+                || (is_iri(object, VC_TYPE) && root.replace(subject).is_some())
+            {
                 return Err(Error::InvalidProof);
             }
+        } else if is_iri(predicate, ISSUER) {
+            if !is_iri(object, issuer) || issuer_subject.replace(subject).is_some() {
+                return Err(Error::UntrustedIssuer);
+            }
+        } else if is_iri(predicate, VERIFIED_ISSUER) {
+            return Err(Error::InvalidProof);
         }
-        if root.is_none() || root != issuer_subject {
-            return Err(Error::UntrustedIssuer);
-        }
-        Ok(())
+    }
+    if root.is_none() || root != issuer_subject {
+        return Err(Error::UntrustedIssuer);
+    }
+    Ok(())
+}
+
+// A partially disclosed statement hides the statement message and
+// each masked slot. Omitting it hides all four messages.
+fn hidden_responses(fact: &Fact) -> usize {
+    let hidden = fact.iter().filter(|t| t.is_blank_node()).count();
+    hidden + usize::from(hidden > 0)
+}
+
+// Relative to a null statement and four hidden responses. A fully
+// visible short statement can actually shrink a fixed-width proof.
+// The exact frame check also handles an empty response array.
+pub(crate) fn statement_delta(fact: &Fact) -> i128 {
+    use std::sync::LazyLock;
+    static RESPONSE: LazyLock<usize> = LazyLock::new(|| {
+        crate::encode_presentation(&Scalar::ZERO)
+            .expect("serializable scalar")
+            .len()
+            + 1
+    });
+    let bytes = crate::encode_presentation(fact)
+        .expect("serializable fact")
+        .len();
+    bytes as i128 - b"null".len() as i128 - ((4 - hidden_responses(fact)) * *RESPONSE) as i128
+}
+
+impl View {
+    pub(crate) fn hidden_responses(&self) -> usize {
+        self.statements
+            .iter()
+            .map(|entry| entry.as_ref().map_or(4, hidden_responses))
+            .sum()
     }
 
-    pub(crate) fn layout(&self, key: PublicKey) -> Result<Layout> {
+    pub(crate) fn check_issuer(&self, issuer: &str) -> Result<()> {
+        check_issuer(issuer, self.statements.iter().flatten())
+    }
+
+    pub(crate) fn layout(&self, profile: Profile, key: PublicKey) -> Result<Layout> {
         if self.statements.len() > MAX_STATEMENTS || self.statements.iter().all(Option::is_none) {
             return Err(Error::InvalidProof);
         }
@@ -149,19 +242,19 @@ impl View {
                 disclosed.push(None);
                 links.push(None);
             } else {
-                disclosed.push(Some(message(RDF, line(fact).as_bytes())));
+                disclosed.push(Some(message(profile.api(), line(fact).as_bytes())));
             }
             for t in fact {
                 if let Term::BlankNode(node) = t {
                     disclosed.push(None);
                     links.push(Some(node.clone()));
                 } else {
-                    disclosed.push(Some(encode(t)?));
+                    disclosed.push(Some(encode(profile, t)?));
                 }
             }
         }
         Ok(Layout {
-            params: Parameters::new(RDF, key, HEADER, disclosed.len()),
+            params: Parameters::new(profile.api(), key, profile.header(), disclosed.len()),
             disclosed,
             links,
         })
@@ -174,7 +267,9 @@ impl Credential {
         view: &View,
         masks: &mut HashMap<BlankNode, Scalar>,
     ) -> Result<(crate::bbs::Pending, Vec<u8>)> {
-        let layout = view.layout(self.issuer)?;
+        #[cfg(test)]
+        crate::PROOF_STARTS.with(|count| count.set(count.get() + 1));
+        let layout = view.layout(self.profile, self.issuer)?;
         let mut links = layout.links.iter();
         let blindings: Vec<_> = layout
             .disclosed
@@ -192,7 +287,7 @@ impl Credential {
             .collect();
         layout.params.init(
             &self.signature,
-            &messages(&self.facts)?,
+            &messages(self.profile, &self.facts)?,
             &blindings,
             std::array::from_fn(|_| random()),
         )

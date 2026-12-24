@@ -65,18 +65,29 @@ pub fn open_suite_credential<let N: u32, let L: u32>(
 }
 /// Structural envelope restrictions over the complete authenticated table.
 pub fn check_credential<let N: u32>(c: OpenedCredential<N>) {
-    let rows = c.quads();
+    let _root = credential_root(c.quads(), c.count());
+}
+
+/// Convert Payload, steps 4 to 6, for both whole-credential input suites.
+/// The issuer is selected separately by the authorization check.
+pub(crate) fn credential_root<let N: u32>(rows: [[TermCell; 4]; N], count: u32) -> TermCell {
+    let root = crate::suite_metadata::credential_subject(rows, count);
+    let mut has_subject = false;
     for i in 0..N {
-        if i < c.count() {
+        if i < count {
             assert(rows[i][3].kind() == 0, "credential named graph");
             assert(
                 !same_term(rows[i][1], verified_issuer_predicate()),
                 "reserved issuer predicate",
             );
+            // Several values are legal. The holder check has its own cardinality rule.
+            has_subject = has_subject | (same_term(rows[i][0], root)
+                & same_term(rows[i][1], crate::term::iri_subject()) & rows[i][2].bound());
         }
     }
-    let subject = c.credential_subject();
-    assert(subject.bound() & (subject.kind() != 3), "credential root");
+    assert(root.bound() & ((root.kind() == 1) | (root.kind() == 2)), "credential root");
+    assert(has_subject, "credentialSubject absent on credential root");
+    root
 }
 pub fn from_suite_cell(cell: TermCell) -> crate::table::TermCell {
     if !cell.bound() | (cell.kind() == 0) {
@@ -1086,7 +1097,7 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[0] = 0x0a845faa4ea64651b38b59b526c347b3d2bdea2b334ca9987a154d12bb524dbd;
+        salts[0] = 0x1c626920a96a46b35498081a0cf83df2d5560a347fbf3e427c82816dbcae9c78;
         rows[1] = [
             raw(
                 1,
@@ -1111,7 +1122,7 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[1] = 0x141da10894efebf23d64d7057749fd50806335ba04bb7c24c8dd6673f848888b;
+        salts[1] = 0x0d8584c89aab8f6bfe5be69e1f60844023338d0bfb10b7e568cf78027e7c6cf7;
         rows[2] = [
             raw(
                 1,
@@ -1136,7 +1147,7 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[2] = 0x1536b237355f7230bdb01d3a05b8cfc78cf3ef772a4cfbfc0f56649734853935;
+        salts[2] = 0x167133d35cf00be54ea258a2b7e4714177f52349e741c107e1c0ef32104daaf7;
         rows[3] = [
             raw(
                 1,
@@ -1161,8 +1172,33 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[3] = 0x15e469943c9c1c82fd66018353dc543b33a23076177ad35c4c267e7795b4cb0a;
+        salts[3] = 0x2292fd882519d2bfec82a78910ce5093345396f2a20c2f5dad2cb29c86bbde4a;
         rows[4] = [
+            raw(
+                1,
+                "urn:credential".as_bytes(),
+                "".as_bytes(),
+                "".as_bytes(),
+                [0; 31],
+            ),
+            raw(
+                1,
+                "https://www.w3.org/2018/credentials#credentialSubject".as_bytes(),
+                "".as_bytes(),
+                "".as_bytes(),
+                [0; 31],
+            ),
+            raw(
+                1,
+                "urn:subject".as_bytes(),
+                "".as_bytes(),
+                "".as_bytes(),
+                [0; 31],
+            ),
+            raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+        ];
+        salts[4] = 0x1aab52a4187b6b764f07a53a017ef5856231a7b4e74541c6021f274b199357a1;
+        rows[5] = [
             raw(
                 1,
                 "urn:subject".as_bytes(),
@@ -1186,8 +1222,8 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[4] = 0x03bff45413336a47a4ace38258984c0dd09bb3f4e77b87357dc8952ecfae337a;
-        rows[5] = [
+        salts[5] = 0x2d27f7e4ad20d60205e0d92401ab3955b8facdb5e7f2c3a364279a97ee5dcffb;
+        rows[6] = [
             raw(
                 1,
                 "urn:credential".as_bytes(),
@@ -1211,8 +1247,8 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[5] = 0x2d6ac64036592573c76df594cf54d2cabf7a2d69679a8eb7236147b74189c555;
-        rows[6] = [
+        salts[6] = 0x1eae0113b0b48c440c41f5b1d3c23ae3f013a070659d3800b94acfb66d6c580f;
+        rows[7] = [
             raw(
                 1,
                 "urn:credential".as_bytes(),
@@ -1236,8 +1272,8 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[6] = 0x0c3d6e496122a8ac066ea6f128ec4c11f8b8f15687868d2f4e1c4ecdd9025a7a;
-        rows[7] = [
+        salts[7] = 0x126c3c97022f5bf097d3f77626062c8b3a580a75d8f7ecc7e60c61cd3607b704;
+        rows[8] = [
             raw(
                 1,
                 "urn:status:0".as_bytes(),
@@ -1264,8 +1300,8 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[7] = 0x03f6578610d053c4c3ec246fdb1ea631d1c540eec29522bc5f9537e052a7cc35;
-        rows[8] = [
+        salts[8] = 0x0852a84ef159972c0f92e8abd821266a5bd988f4c42e4e3b73ff666cf54c484d;
+        rows[9] = [
             raw(
                 1,
                 "urn:status:0".as_bytes(),
@@ -1292,12 +1328,12 @@ mod bounded_status_tests {
             ),
             raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
         ];
-        salts[8] = 0x0c3dfb14cda6e1e3915d1a8c4136a80ad63e07daf0b38982d3d68d2929e98f41;
+        salts[9] = 0x009e2fa8721aa2984cdba5c305cd9a1a2d76d6b9b4f26c0d12d87f8de4d30e99;
         CredentialOpening {
             raw: rows,
             salts,
-            salt: 0x297e6ca1cd19c915b7d424aa73c4542f7581c011d74bf672222f8c230973170f,
-            count: 9,
+            salt: 0x20618134302e6b6c5f10458cfe3f0283e27272f225791a91a7f9b533f2f1c2b3,
+            count: 10,
             configuration: [
                 286021852831425289605033915724327055018,
                 109278919710069188030686208432707155326,
@@ -1317,12 +1353,12 @@ mod bounded_status_tests {
             signature: Signature {
                 present: true,
                 r: Point {
-                    x: 0x0bcad2a85197bfbff9f6d94a5750b35bc5b908832a923dbde52676ba63d3f52e,
-                    y: 0x189dafb1a82257906d64863a0f97578acacc91920583155fcd1911b80ccd88a0,
+                    x: 0x1c4a0837e94b3f1e99068cd20e2e1f0996137efb15b9c83fa03acf2cd2f21dbb,
+                    y: 0x064b6a5184215973070ef7edff78b3e2001fa14520cbbc9175027967d8c5b0c7,
                 },
-                s: 0x04ba587da90a7adcf35a30748a9a9e17e8cb174e698cc258029af324e4d33370,
-                e: 0x04549acda5b418b06b8820aa9a8ce74d7e76249e63799e58cbae499dec4652a5,
-                e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+                s: 0x0241e58c2df241bc3df38822399f34f52506720001054808fe8187f95c83bd96,
+                e: 0x0519e731e79a872adf7aa9225ffd59e23f840b881c8846516db635d60ef03878,
+                e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
             },
         }
     }

@@ -25,6 +25,20 @@ fn corpus() -> Value {
         .unwrap(),
     )
     .unwrap();
+    // The shared SELECT/ASK profile uses this identity query as an admission
+    // negative. For the graph profile its exact answer is the entire source.
+    let identity = corpus["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "reject-construct")
+        .unwrap();
+    let source = include_str!("../../../zk/sparql-evaluator/fixtures/conformance/core.nt");
+    let mut lines: Vec<_> = source.lines().collect();
+    lines.sort_unstable();
+    identity["expected"] = serde_json::json!({
+        "kind": "result", "result": {"Graph": {"ntriples": lines.join("\n") + "\n"}}
+    });
     let local: Vec<Value> =
         serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
             .unwrap();
@@ -94,6 +108,17 @@ const B: Bounds = Bounds {
     quads_per_credential: 16,
     rows_per_table: 4,
 };
+
+fn bounds(fixture: &Value) -> Bounds {
+    if fixture["id"] == "reject-construct" {
+        Bounds {
+            rows_per_table: 16,
+            ..B
+        }
+    } else {
+        B
+    }
+}
 
 fn package_optional_cases() -> impl Iterator<Item = (Value, sparq_zk_query::plan::Plan)> {
     let bounds = Bounds {
@@ -200,10 +225,10 @@ fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
         match entry["status"].as_str().unwrap() {
             "passing" => {
                 assert_eq!(fixture["expected"]["kind"], "result");
-                lower(fixture["query"].as_str().unwrap(), B).unwrap();
+                lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
             }
             "refused" => assert_eq!(
-                lower(fixture["query"].as_str().unwrap(), B)
+                lower(fixture["query"].as_str().unwrap(), bounds(fixture))
                     .unwrap_err()
                     .to_string(),
                 entry["refusal"].as_str().unwrap()
@@ -416,6 +441,7 @@ fn assert_noir_reference(reference: &str, rejection: bool) {
 fn assert_expected(trace: &Trace, fixture: &Value) {
     let expected = &fixture["expected"]["result"];
     match &trace.result {
+        ResultValue::Construct(_) => unreachable!("graph oracle checks canonical bytes"),
         ResultValue::Ask(value) => assert_eq!(Some(*value), expected["Ask"].as_bool()),
         ResultValue::Select { variables, rows } => {
             let expected = &expected["Select"];
@@ -465,7 +491,7 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
     ) else {
         return;
     };
-    execute_corpus_cases(|fixture| !is_property_path_case(fixture));
+    execute_corpus_cases(|fixture| !is_property_path_case(fixture) && !is_construct(fixture));
     support::complete(gate);
 }
 
@@ -479,6 +505,23 @@ fn property_path_corpus_executes_with_altered_witness_controls() {
         return;
     };
     execute_corpus_cases(is_property_path_case);
+    support::complete(gate);
+}
+
+fn is_construct(fixture: &Value) -> bool {
+    fixture["expected"]["result"]["Graph"].is_object()
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn construct_corpus_executes_with_altered_witness_controls() {
+    let Some(gate) = support::gate(
+        "construct_corpus_executes_with_altered_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_corpus_cases(is_construct);
     support::complete(gate);
 }
 
@@ -516,7 +559,7 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
         if fixture["expected"]["kind"] != "result" {
             continue;
         }
-        let plan = match lower(query, B) {
+        let plan = match lower(query, bounds(fixture)) {
             Ok(plan) => plan,
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
@@ -586,7 +629,7 @@ fn compiler_agreement_for_every_passing_plan() {
             .iter()
             .find(|f| f["id"] == entry["id"])
             .unwrap();
-        let plan = lower(fixture["query"].as_str().unwrap(), B).unwrap();
+        let plan = lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
         programs.entry(plan.hash()).or_insert(plan);
     }
     assert!(
@@ -669,8 +712,25 @@ fn host_fixture(
         );
         vec![credential.cells(0).unwrap()]
     };
-    let trace = evaluate(plan, &cells, &FixtureEncoder)
+    let mut trace = evaluate(plan, &cells, &FixtureEncoder)
         .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+    if let Some(expected) = fixture["expected"]["result"]["Graph"]["ntriples"].as_str() {
+        let (_, vocabulary) = dataset(&rdf);
+        let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
+        assert_eq!(
+            answer,
+            sparq_zk_query::answer::Answer::Construct {
+                ntriples: expected.into(),
+            },
+            "{query}"
+        );
+        assert_eq!(
+            answer.encode_for_plan(plan).unwrap(),
+            trace.witness_result(plan).unwrap()
+        );
+        fixture_support::assert_engine_graph(query, &rdf, &answer);
+        return (cells, trace);
+    }
     if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
         // IRIs have no lexical order key in the proof table. Check the
         // complete ordered RDF release against the sequence oracle.
@@ -694,7 +754,7 @@ fn host_fixture(
 fn admitted_corpus_suite_inputs_match_both_host_oracles() {
     for fixture in corpus()["cases"].as_array().unwrap() {
         if fixture["expected"]["kind"] == "result" {
-            if let Ok(plan) = lower(fixture["query"].as_str().unwrap(), B) {
+            if let Ok(plan) = lower(fixture["query"].as_str().unwrap(), bounds(fixture)) {
                 let _checked = host_fixture(fixture, &plan);
             }
         }
