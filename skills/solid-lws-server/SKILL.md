@@ -567,6 +567,14 @@ Reinstate restores a held record only to its original resource, with or without
 without a recorded original IRI fail with a storage error when reinstated;
 they remain available for release.
 
+**Network lockdown.** No operator route returns resource bytes or index rows, an
+operator token opens no resource or query endpoint, and `/sparql` and
+`/.lws/sparql` answer only from resources the caller may read. The deployment
+supplies the rest: keep `/admin/*` off the public listener, let only the server's
+identity reach the data volume, bucket and key, and turn on audit logging.
+Follow the [lockdown guide](../../deploy/lws-network-lockdown.md), which has an S3 bucket
+policy to start from.
+
 Blob encryption protects lost/stolen volumes and snapshots, cloud/backup
 operators with byte-plane access and no KMS grant, and storage admins without
 the KEK. It does not protect a root admin dumping process memory or reading the
