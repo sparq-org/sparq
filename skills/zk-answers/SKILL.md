@@ -317,7 +317,7 @@ verifier relies on issuers deduplicating triples before signing.
 Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors on all exact shapes, including age and linkable answers. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
 The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
 Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It checks the size limit, exact compact JSON round trip, `QueryRequest` type and a single exact proof method with the current profile. Duplicate members fail this check.
-Use compact JSON with object keys recursively sorted in Rust string order, including inside arrays. In other languages compare Unicode code points. UTF-16 code unit sorting as used in JCS can give a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`.
+Use compact JSON with object keys recursively sorted as in RFC 8785 (by UTF-16 code units), including inside arrays. Sorting by code point gives a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`.
 Recreate any insertion-ordered requests with `StoredRequest::create` and produce fresh presentations. Reordering an old request by hand can leave a stale digest. After approval, always use `read` or `read_pinned` on the same bytes. `ReleaseSlot::receive` already screens incoming requests. Direct `prove_many` timing can reveal cache reuse.
 On a cache miss, `HolderCache::prefetch` checks the supplied verifier pin against the compressed verifier key after parsing the setup header and before decoding points. A mismatch returns `Error::Key`. A match still requires full decoding, a pin check on the decoded key and local validation. The cache lookup and `VerifierKey::register_own` use the digest of the entire setup.
 
@@ -340,7 +340,7 @@ issuer assertions and the unaudited disclosure target.
 For checked exact ASK, SELECT or CONSTRUCT use the draft carrier directly. Set the credential
 minimum and maximum (up to four), `checks: Checks::default()` with the
 desired `validity_time`, `earliest_created` (Unix milliseconds),
-`holder_binding` (issuer IRIs, empty means all) and `status` overrides.
+`holder_binding` (IRIs of listed issuers, empty means all) and `status` overrides.
 Construct a `StatusPolicy` with the digests of independently validated
 `Snapshot` values and explicitly set `allow_missing`. Keep `trust_list` and
 `input_commitment` absent unless requested. For a pinned list use
@@ -572,7 +572,8 @@ The following limits apply to private data.
   folds ASCII case. Wide schema:name projections also allow STR, LANG,
   STRDT to xsd:string, xsd:string, STRLANG, CONCAT and ENCODE_FOR_URI
   under the [final projection limits](references/exact-order.md#final-projections).
-  Longer strings allow equality. The compiler checks
+  Longer strings allow equality. As in the plain engine, a language-tagged
+  string is unequal to any other literal, not an error. The compiler checks
   predicate bounds and derived lengths, including concatenation separators,
   against the [signed schema](../merkle-credentials/SKILL.md#signed-tables).
 - STR accepts short text and short IRIs up to twelve bytes. Use LANG and

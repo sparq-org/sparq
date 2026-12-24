@@ -972,3 +972,23 @@ fn age_and_issuer_proofs_cover_empty_and_populated_name_views() {
         }
     }
 }
+
+#[test]
+fn holder_scope_names_listed_issuers() {
+    let mut r = policy(&snapshot());
+    for scope in [vec![], vec![r.issuers[0].iri.clone()]] {
+        r.checks.holder_binding = Some(scope);
+        assert!(r.admit(r.verification_key).is_ok());
+    }
+    for scope in [
+        vec!["https://unlisted.example/".into()],
+        vec![r.issuers[0].iri.clone(), "https://unlisted.example/".into()],
+        vec![format!("{}/", r.issuers[0].iri)],
+    ] {
+        r.checks.holder_binding = Some(scope);
+        assert_eq!(
+            r.admit(r.verification_key).err(),
+            Some(Error::UnsupportedChecks)
+        );
+    }
+}
