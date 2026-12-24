@@ -208,7 +208,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
     earlier ones. If one issuer choice cannot prove that answer it tries
     the others, then an ungrouped SELECT bag with fewer repeated rows.
   - With LIMIT it proves the first full slice in projection order that has
-    compatible witnesses and fits the byte cap.
+    compatible witnesses and fits the byte cap. It skips a CONSTRUCT slice
+    whose own solutions do not, even if another slice has the same graph.
   - For the chosen answer it minimises the views, then the encoded bytes,
     then the shown statements. Ties are drawn at random but not uniformly.
   - A CONSTRUCT shows one solution for each triple. Public statements can

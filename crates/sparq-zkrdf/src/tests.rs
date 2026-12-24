@@ -934,6 +934,44 @@ fn assignment_budget_counts_each_independent_choice() {
 }
 
 #[test]
+fn an_ask_query_has_no_solution_modifier() {
+    let pattern = "{ ?s <urn:p> ?n FILTER(?n > 3) }";
+    for profile in [Profile::Ask, Profile::AskV3] {
+        let declaration = profile.declaration();
+        for end in ["", " # HAVING(?n > 3)", " # }\n"] {
+            assert_eq!(declaration.admit(&format!("ASK {pattern}{end}")), Ok(()));
+        }
+        for end in [
+            "HAVING(?n > 3)",
+            "HAVING(?n > 3)#",
+            "having (?n > 3) (?n < 9)",
+            "HAVING(true)",
+            "HAVING(?n > 3) LIMIT 1",
+            "ORDER BY ?n",
+            "LIMIT 1",
+            "OFFSET 0",
+            "VALUES () { () }",
+        ] {
+            let query = format!("ASK {pattern} {end}");
+            assert!(declaration.admit(&query).is_err(), "{query}");
+            let query = format!("ASK {{ ?s <urn:p> ?n }} {end}");
+            assert!(declaration.admit(&query).is_err(), "{query}");
+        }
+    }
+    // In the other forms HAVING without a group is a filter.
+    let query = "SELECT ?s { ?s <urn:p> ?n } HAVING(?n > 3)";
+    assert_eq!(Profile::Matches.declaration().admit(query), Ok(()));
+}
+
+#[test]
+fn only_the_first_ask_method_refuses_a_separate_sign() {
+    let query = "ASK { ?s <urn:p> ?n FILTER(?n > - 3) }";
+    let admit = |profile: Profile| profile.declaration().admit(query);
+    assert_eq!(admit(Profile::Ask), Err(Error::UnsupportedComparison));
+    assert_eq!(admit(Profile::AskV3), Ok(()));
+}
+
+#[test]
 fn ask_admission_precedes_lowering_and_selects_only_one_witness() {
     for q in [
         "ASK { ?s <urn:p> ?n } LIMIT 10",

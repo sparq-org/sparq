@@ -313,6 +313,7 @@ struct Tally {
     proved: usize,
     refused: usize,
     wider: usize,
+    later: usize,
 }
 
 // Shapes in which rows differ only in what they link: joined operands of a
@@ -345,7 +346,8 @@ fn linking_query(random: &mut Random) -> String {
                 "_:b :is ?o",
                 "?s :is :y . :y :is ?o",
                 "_:b :is ?o . ?s :is :y",
-            ][random.draw(4)];
+                "_:b :is :y . ?s :is :y",
+            ][random.draw(5)];
             let body = [
                 "?s :p ?o",
                 "?s :n ?o",
@@ -353,7 +355,8 @@ fn linking_query(random: &mut Random) -> String {
                 "?s :p ?o . ?x :p ?o",
                 "{ ?s :p ?o } UNION { ?s :p ?o }",
                 "{ ?s :p ?o } UNION { ?x :p ?s . ?x :p ?o }",
-            ][random.draw(6)];
+                "{ ?s :p ?o } UNION { ?s :q ?o }",
+            ][random.draw(7)];
             format!("CONSTRUCT {{ {template} }} {{ {body} }} LIMIT {limit}")
         }
         _ => format!("SELECT DISTINCT ?s {{ {arms} }} LIMIT {limit}"),
@@ -411,6 +414,17 @@ fn compare_queries(
             };
             tally.cases += 1;
             match (&found, expected) {
+                // The holder skips a slice if its own solutions do not fit, also
+                // if those of another slice would give the same graph.
+                (Ok(candidate), Some((answer, _)))
+                    if candidate.result != *answer
+                        && matches!(answer, Answer::Construct { .. }) =>
+                {
+                    let cost = Some((candidate.cost().0, candidate.cost().1));
+                    let least = [false, true].map(|all| oracle.cheapest(&candidate.result, all));
+                    assert!(least.contains(&cost), "{}", context());
+                    tally.later += 1;
+                }
                 (Ok(candidate), Some((answer, cost))) => {
                     assert_eq!(&candidate.result, answer, "{}", context());
                     let found = (candidate.cost().0, candidate.cost().1);
@@ -724,6 +738,25 @@ fn a_sliced_construct_counts_each_solution_once() {
         ("{ ?s :p ?o } UNION { ?s :p ?o }", 3),
     ] {
         let query = format!("PREFIX : <urn:> CONSTRUCT {{ :y :is ?o }} {{ {body} }} LIMIT {limit}");
+        let req = cover_request(&query, &keys);
+        for _ in 0..20 {
+            assert_eq!(find(&req, &wallet).unwrap().1, 1, "{query}");
+        }
+    }
+}
+
+#[test]
+fn a_sliced_construct_needs_one_solution_for_a_shared_triple() {
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let lines =
+        "<urn:a> <urn:p> <urn:o1> .\n<urn:b> <urn:p> <urn:o3> .\n<urn:b> <urn:p> <urn:o4> .\n";
+    let wallet = [
+        cover_document(&keys, 0, lines),
+        cover_document(&keys, 1, "<urn:a> <urn:p> <urn:o2> .\n"),
+    ];
+    let wallet: Vec<_> = wallet.iter().collect();
+    for template in ["_:b :is :y . ?s :is :y", "_:b :is \"_:c\" . ?s :is \"_:c\""] {
+        let query = format!("PREFIX : <urn:> CONSTRUCT {{ {template} }} {{ ?s :p ?o }} LIMIT 3");
         let req = cover_request(&query, &keys);
         for _ in 0..20 {
             assert_eq!(find(&req, &wallet).unwrap().1, 1, "{query}");

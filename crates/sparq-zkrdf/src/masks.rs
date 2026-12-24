@@ -1397,29 +1397,33 @@ impl<'a> Search<'a, '_> {
     }
 
     // The solutions of another slice can add up to the same graph. Take any
-    // of them that add nothing else. With fresh nodes keep as many solutions
-    // of each kind, since every solution adds its own nodes.
+    // of them that add nothing else. Every solution adds its own fresh nodes,
+    // so keep as many solutions with the same triples of such nodes.
     fn slice_demands(&self, units: &[Unit], target: &Target) -> Option<Vec<Demand>> {
         let plan = self.model.plan;
-        let limit = plan.limit?;
-        let lines = |tuple: usize| plan.lines(&self.model.tuples[tuple]);
+        plan.limit?;
+        let parts = |tuple: usize| {
+            let lines = plan.lines(&self.model.tuples[tuple])?;
+            Some(lines.into_iter().partition(|line| has_blank_node(line)))
+        };
         let mut wanted = BTreeMap::<Vec<String>, usize>::new();
+        let mut graph = HashSet::new();
         for &(tuple, count) in target {
-            *wanted.entry(lines(tuple)?).or_default() += count;
+            let (fresh, shared): (_, Vec<_>) = parts(tuple)?;
+            *wanted.entry(fresh).or_default() += count;
+            graph.extend(shared);
         }
-        let graph: HashSet<_> = wanted.keys().flatten().cloned().collect();
+        let mut groups: BTreeMap<_, _> = wanted.keys().map(|fresh| (fresh, Vec::new())).collect();
         let mut chosen = Vec::new();
         for unit in units {
-            chosen.push((unit, lines(unit.tuple)?));
+            let (fresh, shared): (_, Vec<_>) = parts(unit.tuple)?;
+            if let Some(group) = groups.get_mut(&fresh) {
+                if shared.iter().all(|line| graph.contains(line)) {
+                    group.push(unit);
+                    chosen.push((unit, shared));
+                }
+            }
         }
-        if plan.has_fresh_nodes() {
-            let demand = |(lines, &count): (&Vec<String>, &usize)| Demand {
-                options: self.ranked(chosen.iter().filter(|(_, l)| l == lines).map(|c| c.0)),
-                count,
-            };
-            return Some(wanted.iter().map(demand).collect());
-        }
-        chosen.retain(|(_, lines)| lines.iter().all(|line| graph.contains(line)));
         // The slice always adds a triple that every solution adds.
         let mut rare = graph;
         rare.retain(|line| chosen.iter().any(|(_, lines)| !lines.contains(line)));
@@ -1427,10 +1431,10 @@ impl<'a> Search<'a, '_> {
             lines.retain(|line| rare.contains(line));
         }
         let mut demands = Self::suppliers(&chosen);
-        demands.push(Demand {
-            options: self.ranked(chosen.iter().map(|c| c.0)),
-            count: limit,
-        });
+        demands.extend(groups.into_iter().map(|(fresh, units)| Demand {
+            options: self.ranked(units.into_iter()),
+            count: wanted[fresh],
+        }));
         Some(demands)
     }
 
@@ -2078,6 +2082,12 @@ impl Prefer for Option<Error> {
             (old, next) => old.or(Some(next)),
         }
     }
+}
+
+// Whether a node of an N-Triples line is blank.
+fn has_blank_node(line: &str) -> bool {
+    let mut terms = line.splitn(3, ' ');
+    terms.any(|term| term.starts_with("_:"))
 }
 
 // Everything in the frame except the views, signatures and range proofs. The

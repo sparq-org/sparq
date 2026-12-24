@@ -5,8 +5,8 @@ use crate::filters::{filters, satisfies};
 use crate::patterns::Patterns;
 use crate::range::Bounds;
 use crate::{Answer, Error, Fact, Profile, Result, Selection, View};
-use oxrdf::{BlankNode, Term, Variable};
-use spargebra::algebra::GraphPattern as Pattern;
+use oxrdf::{BlankNode, Literal, Term, Variable};
+use spargebra::algebra::{Expression, GraphPattern as Pattern};
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
@@ -55,6 +55,23 @@ pub(crate) struct Plan {
     prepared: PreparedQuery,
     plaintext: Option<PreparedQuery>,
     patterns: Patterns,
+}
+
+// Whether a valid ASK query has a solution modifier. The algebra does not
+// tell a HAVING condition from a filter inside the pattern. Another condition
+// at the end of the text stays alone only if the query has no HAVING, and it
+// is no longer a query after any later modifier.
+fn ask_has_modifier(text: &str) -> bool {
+    let probe = SparqlParser::new().parse_query(&format!("{text}\nHAVING(true)"));
+    let Ok(Query::Ask {
+        pattern: Pattern::Project { inner, .. },
+        ..
+    }) = probe
+    else {
+        return true;
+    };
+    !matches!(&*inner, Pattern::Filter { expr: Expression::Literal(lit), .. }
+        if *lit == Literal::from(true))
 }
 
 impl Plan {
@@ -120,7 +137,7 @@ impl Plan {
                 return Err(Error::UnsupportedQuery);
             };
             while let Pattern::Filter { expr, inner: next } = *inner {
-                filters(&expr, Profile::Ask, &mut legacy)?;
+                filters(&expr, profile, &mut legacy)?;
                 inner = next;
             }
             let triples = match inner.as_ref() {
@@ -146,6 +163,9 @@ impl Plan {
                     TermPattern::Literal(lit) if profile.permits(lit) => {}
                     _ => return Err(Error::UnsupportedQuery),
                 }
+            }
+            if ask_has_modifier(text) {
+                return Err(Error::UnsupportedQuery);
             }
             Pattern::Project { variables, inner }
         } else {

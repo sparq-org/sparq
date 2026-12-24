@@ -145,7 +145,8 @@ fn constant(expr: &Expr, profile: Profile) -> Option<(Kind, i64)> {
                 _ => None,
             }
         }
-        Expr::UnaryMinus(inner) | Expr::UnaryPlus(inner) => {
+        // The first ASK method has no unary operator.
+        Expr::UnaryMinus(inner) | Expr::UnaryPlus(inner) if !profile.is_v1() => {
             let Expr::Literal(lit) = &**inner else {
                 return None;
             };
