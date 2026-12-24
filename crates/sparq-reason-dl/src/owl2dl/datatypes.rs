@@ -10,12 +10,15 @@
 
 use std::cmp::Ordering;
 
+mod temporal;
+pub use temporal::TemporalValue;
+
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 
-/// A datatype of the OWL 2 datatype map.
+/// A datatype of the OWL 2 map or its opt-in temporal extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[allow(missing_docs)]
 pub enum Builtin {
@@ -57,6 +60,11 @@ pub enum Builtin {
     DateTime,
     DateTimeStamp,
     XmlLiteral,
+    Date,
+    Time,
+    GYear,
+    GYearMonth,
+    Duration,
 }
 
 const BUILTINS: &[(&str, &str, Builtin)] = &[
@@ -97,6 +105,56 @@ const BUILTINS: &[(&str, &str, Builtin)] = &[
     (RDF, "XMLLiteral", Builtin::XmlLiteral),
 ];
 
+/// The datatypes available to the reasoner. The profile checker always uses the OWL 2 map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DatatypeMap {
+    /// The standard OWL 2 datatype map.
+    #[default]
+    Owl2,
+    /// Also recognise xsd:date, xsd:time, xsd:gYear, xsd:gYearMonth and xsd:duration.
+    /// Their named ranges and literals are supported. Facet restrictions on them are undecided.
+    Extended,
+}
+
+const TEMPORAL: &[(&str, Builtin)] = &[
+    ("date", Builtin::Date),
+    ("time", Builtin::Time),
+    ("gYear", Builtin::GYear),
+    ("gYearMonth", Builtin::GYearMonth),
+    ("duration", Builtin::Duration),
+];
+
+pub(crate) const TEMPORAL_SORTS: usize = TEMPORAL.len();
+
+impl DatatypeMap {
+    /// The datatype named by `iri`, if recognised by this map.
+    #[must_use]
+    pub fn builtin(self, iri: &str) -> Option<Builtin> {
+        if self == Self::Extended {
+            if let Some(local) = iri.strip_prefix(XSD) {
+                if let Some((_, b)) = TEMPORAL.iter().find(|(name, _)| *name == local) {
+                    return Some(*b);
+                }
+            }
+        }
+        builtin(iri)
+    }
+
+    /// Resolve a literal using this map. See [`parse_value`] for error meanings.
+    ///
+    /// # Errors
+    /// Unknown datatype, ill-typed literal or a value outside the supported representation.
+    pub fn parse_value(
+        self,
+        lex: &str,
+        datatype: &str,
+        lang: Option<&str>,
+    ) -> Result<Value, ValueError> {
+        let b = self.builtin(datatype).ok_or(ValueError::UnknownDatatype)?;
+        parse_builtin(lex, b, lang)
+    }
+}
+
 /// The datatype-map datatype named by `iri`, if any.
 #[must_use]
 pub fn builtin(iri: &str) -> Option<Builtin> {
@@ -111,6 +169,9 @@ pub fn builtin(iri: &str) -> Option<Builtin> {
 /// The IRI of a datatype-map datatype.
 #[must_use]
 pub fn builtin_iri(b: Builtin) -> String {
+    if let Some((local, _)) = TEMPORAL.iter().find(|(_, x)| *x == b) {
+        return format!("{XSD}{local}");
+    }
     let (ns, local, _) = BUILTINS
         .iter()
         .find(|(_, _, x)| *x == b)
@@ -197,9 +258,18 @@ pub enum Family {
     AnyUri,
     DateTime,
     XmlLiteral,
+    Date,
+    Time,
+    GYear,
+    GYearMonth,
+    Duration,
 }
 
 impl Builtin {
+    pub(crate) fn temporal_sort(self) -> Option<usize> {
+        TEMPORAL.iter().position(|(_, b)| *b == self)
+    }
+
     /// The families whose values this datatype's value space contains (one family for every
     /// datatype but `rdfs:Literal` and `rdf:PlainLiteral`).
     #[must_use]
@@ -218,6 +288,11 @@ impl Builtin {
                 Family::AnyUri,
                 Family::DateTime,
                 Family::XmlLiteral,
+                Family::Date,
+                Family::Time,
+                Family::GYear,
+                Family::GYearMonth,
+                Family::Duration,
             ],
             OwlReal | OwlRational | Decimal | Integer | NonNegativeInteger | NonPositiveInteger
             | PositiveInteger | NegativeInteger | Long | Int | Short | Byte | UnsignedLong
@@ -235,6 +310,11 @@ impl Builtin {
             AnyUri => &[Family::AnyUri],
             DateTime | DateTimeStamp => &[Family::DateTime],
             XmlLiteral => &[Family::XmlLiteral],
+            Date => &[Family::Date],
+            Time => &[Family::Time],
+            GYear => &[Family::GYear],
+            GYearMonth => &[Family::GYearMonth],
+            Duration => &[Family::Duration],
         }
     }
 
@@ -273,7 +353,8 @@ impl Builtin {
             }
             HexBinary | Base64Binary => BINARY,
             PlainLiteral => PLAIN,
-            RdfsLiteral | LangString | Boolean | XmlLiteral => &[],
+            RdfsLiteral | LangString | Boolean | XmlLiteral | Date | Time | GYear | GYearMonth
+            | Duration => &[],
         }
     }
 }
@@ -460,6 +541,8 @@ pub enum Value {
     AnyUri(String),
     /// An `xsd:dateTime` / `xsd:dateTimeStamp`.
     DateTime(DateTimeValue),
+    /// A value in one of the five opt-in XSD temporal datatypes.
+    Temporal(TemporalValue),
     /// An `rdf:XMLLiteral`, by its lexical form.
     XmlLiteral(String),
 }
@@ -479,6 +562,7 @@ impl Value {
             Value::Base64Binary(_) => Family::Base64Binary,
             Value::AnyUri(_) => Family::AnyUri,
             Value::DateTime(_) => Family::DateTime,
+            Value::Temporal(v) => v.datatype().families()[0],
             Value::XmlLiteral(_) => Family::XmlLiteral,
         }
     }
@@ -737,6 +821,68 @@ fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
+fn valid_year_digits(year: &str) -> bool {
+    year.len() >= 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && (year.len() == 4 || !year.starts_with('0'))
+}
+
+fn valid_day(year: i64, month: i64, day: i64) -> bool {
+    let limit = match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    (1..=limit).contains(&day)
+}
+
+fn split_timezone(lex: &str) -> Option<(&str, Option<i16>)> {
+    if let Some(local) = lex.strip_suffix('Z') {
+        return Some((local, Some(0)));
+    }
+    // A numeric timezone has exactly six characters, including its sign.
+    if let Some(i) = lex.len().checked_sub(6) {
+        if matches!(lex.as_bytes()[i], b'+' | b'-') && lex.as_bytes()[i + 3] == b':' {
+            let h = two_digits(lex.get(i + 1..i + 3)?)?;
+            let m = two_digits(lex.get(i + 4..)?)?;
+            if h > 14 || m > 59 || (h == 14 && m != 0) {
+                return None;
+            }
+            let offset = (h * 60 + m) as i16;
+            return Some((
+                &lex[..i],
+                Some(if lex.as_bytes()[i] == b'-' {
+                    -offset
+                } else {
+                    offset
+                }),
+            ));
+        }
+    }
+    Some((lex, None))
+}
+
+fn clock_parts(clock: &str) -> Option<(i64, i64, i64, &str)> {
+    let (hour, rest) = clock.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    let (hour, minute) = (two_digits(hour)?, two_digits(minute)?);
+    let (whole, fraction) = match second.split_once('.') {
+        Some((whole, frac)) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => {
+            (whole, frac)
+        }
+        Some(_) => return None,
+        None => (second, ""),
+    };
+    let second = two_digits(whole)?;
+    (minute < 60
+        && second < 60
+        && (hour < 24
+            || (hour == 24 && minute == 0 && second == 0 && fraction.bytes().all(|b| b == b'0'))))
+    .then_some((hour, minute, second, fraction))
+}
+
 fn datetime_value(lex: &str, need_tz: bool) -> Result<DateTimeValue, ValueError> {
     let s = collapse(lex);
     let (date, time) = s.split_once('T').ok_or(ValueError::IllTyped)?;
@@ -750,10 +896,7 @@ fn datetime_value(lex: &str, need_tz: bool) -> Result<DateTimeValue, ValueError>
     let (Some(ys), Some(ms), Some(ds)) = (ys, ms, ds) else {
         return Err(ValueError::IllTyped);
     };
-    if ys.len() < 4
-        || !ys.bytes().all(|b| b.is_ascii_digit())
-        || (ys.len() > 4 && ys.starts_with('0'))
-    {
+    if !valid_year_digits(ys) {
         return Err(ValueError::IllTyped);
     }
     // A year beyond i64 is not represented, but the rest of the form is still validated
@@ -771,65 +914,15 @@ fn datetime_value(lex: &str, need_tz: bool) -> Result<DateTimeValue, ValueError>
     }
     let month = two_digits(ms).ok_or(ValueError::IllTyped)?;
     let day = two_digits(ds).ok_or(ValueError::IllTyped)?;
-    let mdays = [
-        31,
-        if is_leap(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if !(1..=12).contains(&month) || day < 1 || day > mdays[(month - 1) as usize] {
+    if !valid_day(year, month, day) {
         return Err(ValueError::IllTyped);
     }
     // time: hh:mm:ss(.s+)?(Z|(+|-)hh:mm)?
-    let (clock, tz) = if let Some(c) = time.strip_suffix('Z') {
-        (c, Some(0i16))
-    } else if let Some(i) = time.rfind(['+', '-']).filter(|&i| i >= 8) {
-        let off = &time[i + 1..];
-        let (h, m) = off.split_once(':').ok_or(ValueError::IllTyped)?;
-        let (h, m) = (
-            two_digits(h).ok_or(ValueError::IllTyped)?,
-            two_digits(m).ok_or(ValueError::IllTyped)?,
-        );
-        if h > 14 || m > 59 || (h == 14 && m != 0) {
-            return Err(ValueError::IllTyped);
-        }
-        let mut minutes = (h * 60 + m) as i16;
-        if &time[i..=i] == "-" {
-            minutes = -minutes;
-        }
-        (&time[..i], Some(minutes))
-    } else {
-        (time, None)
-    };
+    let (clock, tz) = split_timezone(time).ok_or(ValueError::IllTyped)?;
     if need_tz && tz.is_none() {
         return Err(ValueError::IllTyped);
     }
-    let mut cp = clock.splitn(3, ':');
-    let (Some(hs), Some(mis), Some(ss)) = (cp.next(), cp.next(), cp.next()) else {
-        return Err(ValueError::IllTyped);
-    };
-    let hour = two_digits(hs).ok_or(ValueError::IllTyped)?;
-    let minute = two_digits(mis).ok_or(ValueError::IllTyped)?;
-    let (sec_int, sec_frac) = ss.split_once('.').unwrap_or((ss, ""));
-    let sec = two_digits(sec_int).ok_or(ValueError::IllTyped)?;
-    if !sec_frac.bytes().all(|b| b.is_ascii_digit()) || (ss.contains('.') && sec_frac.is_empty()) {
-        return Err(ValueError::IllTyped);
-    }
-    let frac_zero = sec_frac.bytes().all(|b| b == b'0');
-    if minute > 59
-        || sec > 59
-        || (hour > 23 && !(hour == 24 && minute == 0 && sec == 0 && frac_zero))
-    {
-        return Err(ValueError::IllTyped);
-    }
+    let (hour, minute, sec, sec_frac) = clock_parts(clock).ok_or(ValueError::IllTyped)?;
     if too_big {
         return Err(ValueError::Unsupported);
     }
@@ -910,8 +1003,11 @@ pub fn integer_range(b: Builtin) -> Option<(Option<i128>, Option<i128>)> {
 /// [`ValueError::UnknownDatatype`] for a datatype outside the OWL 2 datatype map, and
 /// [`ValueError::Unsupported`] for a value this implementation cannot represent exactly.
 pub fn parse_value(lex: &str, datatype: &str, lang: Option<&str>) -> Result<Value, ValueError> {
+    DatatypeMap::Owl2.parse_value(lex, datatype, lang)
+}
+
+fn parse_builtin(lex: &str, b: Builtin, lang: Option<&str>) -> Result<Value, ValueError> {
     use Builtin::*;
-    let b = builtin(datatype).ok_or(ValueError::UnknownDatatype)?;
     if lang.is_some() && b != LangString {
         return Err(ValueError::IllTyped);
     }
@@ -1032,6 +1128,9 @@ pub fn parse_value(lex: &str, datatype: &str, lang: Option<&str>) -> Result<Valu
         AnyUri => Value::AnyUri(lex.to_string()),
         DateTime => Value::DateTime(datetime_value(lex, false)?),
         DateTimeStamp => Value::DateTime(datetime_value(lex, true)?),
+        Date | Time | GYear | GYearMonth | Duration => {
+            Value::Temporal(temporal::parse(lex, b).ok_or(ValueError::IllTyped)?)
+        }
         XmlLiteral => Value::XmlLiteral(lex.to_string()),
         _ => unreachable!("every builtin is handled above"),
     })

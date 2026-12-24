@@ -35,8 +35,8 @@ use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 
-/// A cooperative-cancellation poll the join kernels call once per key-group /
-/// probe-row / distinct-value so a long join can be bounded without the kernel
+/// A cooperative-cancellation poll the join kernels call between key groups,
+/// probe rows or distinct values and optionally during large merge groups, without the kernel
 /// knowing *how* the caller bounds it.
 ///
 /// This is a **generic type parameter** on each kernel, NOT a trait object: the
@@ -47,10 +47,17 @@ use std::cmp::Ordering;
 /// so the probe loop pays no vtable.
 pub trait Budget {
     /// Whether the join has produced enough output to stop (a sticky row/byte/time
-    /// cap, or an external cancellation). `rows` is the current output length, so a
-    /// caller can price the working set. Returning `true` cleanly truncates the
+    /// cap, or an external cancellation). `rows` is the output length through
+    /// the last completed group. Returning `true` cleanly truncates the
     /// result at a key-group boundary.
     fn exhausted(&self, rows: usize) -> bool;
+
+    /// Allow extra `exhausted` calls during a merge group using the row count
+    /// at group entry. Leave this off when the completed group must be charged
+    /// before a concurrent interruption can take effect.
+    fn poll_within_group(&self) -> bool {
+        false
+    }
 }
 
 /// An unbounded [`Budget`]: never stops the join. Zero-sized; its `exhausted`
@@ -205,16 +212,16 @@ pub fn key_hash(key: &Key) -> u64 {
     h.finish()
 }
 
-/// Number of radix partitions for the parallel hash-join build. 64 spreads well at
-/// high thread counts while keeping the per-partition tag-scan cheap.
+/// Number of radix partitions shared by the hash-join build and probe.
+/// Each table holds the keys with the same [`key_hash`] modulo this count.
 pub const JOIN_PARTS: usize = 64;
 
 /// The hash table type for hash-join build-side storage: a [`hashbrown::HashMap`] keyed on
-/// [`Key`] (the equi-join projection), mapping to the sorted posting list of matching
+/// [`Key`] (the equi-join projection), mapping to the ordered posting list of matching
 /// build-row indices, backed by [`FxBuildHasher`].
 ///
-/// Using `hashbrown::HashMap` (rather than `std::collections::HashMap`) lets [`probe_emit`]
-/// and [`probe_gather_indices`] call `raw_entry().from_hash` to skip the second internal
+/// Using `hashbrown::HashMap` lets [`probe_matches`] call
+/// `raw_entry().from_hash` to skip the second internal
 /// re-hash on the partitioned probe path — a single [`key_hash`] call derives the radix
 /// partition **and** performs the table lookup. The `FxBuildHasher` keeps the stored hash
 /// identical to the explicit [`key_hash`] computation so the precomputed hash hits the
@@ -230,9 +237,8 @@ pub type JoinTable = HashMap<Key, Posting, FxBuildHasher>;
 /// row plus the `right_only` columns — per matching pair into `out`.
 ///
 /// The inputs are plain row slices; the caller owns the output buffer and the
-/// `out_vars` layout. `budget` is polled once per key group so a capped query
-/// truncates cleanly at a group boundary (identical to the engine's pre-move
-/// per-group check).
+/// `out_vars` layout. Polls between groups and optionally within large products. If a poll
+/// stops the join mid-group, only previously completed groups are retained.
 // The column-layout arguments are the price of operating on plain row slices instead of the
 // engine's private `Bindings` struct — the whole point of the move (zero-overhead, shareable).
 #[allow(clippy::too_many_arguments)]
@@ -267,8 +273,20 @@ pub fn merge_join<B: Budget>(
                 while j2 < r.len() && r[j2][rk] == rv {
                     j2 += 1;
                 }
-                for lrow in l.iter().take(i2).skip(i) {
-                    for rrow in r.iter().take(j2).skip(j) {
+                let start = out.len();
+                let mut until_poll = 1024;
+                for lrow in &l[i..i2] {
+                    for rrow in &r[j..j2] {
+                        // Count candidate pairs even if another shared column
+                        // rejects most of them. Keep the group boundary contract.
+                        if until_poll == 0 {
+                            if budget.poll_within_group() && budget.exhausted(start) {
+                                out.truncate(start);
+                                return;
+                            }
+                            until_poll = 1024;
+                        }
+                        until_poll -= 1;
                         if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
                             let mut row = lrow.clone();
                             for &rc in right_only {
@@ -285,53 +303,69 @@ pub fn merge_join<B: Budget>(
     }
 }
 
-/// Builds the serial hash table for a hash join: maps each build-side key to the
-/// ascending list of build-row indices sharing it. Returns a [`JoinTable`]
-/// (`hashbrown::HashMap<Key, Posting, FxBuildHasher>`) so that the probe path can
-/// call `raw_entry().from_hash` with the precomputed [`key_hash`] value.
+/// Build one [`JoinTable`] for all rows, mapping each key to its matching
+/// row indices in ascending order.
 #[inline]
 pub fn build_table(build: &[Row], keys: &JoinKeys) -> JoinTable {
-    let mut t = JoinTable::default();
-    for (ri, row) in build.iter().enumerate() {
-        t.entry(keys.left_key(row)).or_default().push(ri);
+    let mut table = JoinTable::default();
+    for (i, row) in build.iter().enumerate() {
+        add_posting(&mut table, keys, row, i);
     }
-    t
+    table
 }
 
-/// Builds the radix-partitioned hash tables for a parallel hash join: `JOIN_PARTS`
-/// private maps, each over the build rows whose key-hash falls in that partition.
-/// Within a partition rows are scanned in ascending index, so each posting list
-/// stays in ascending build-row order — exactly the serial build — and the probe
-/// output is byte-identical. Requires the `parallel` feature (the inner rayon
-/// import is the caller's; this returns the per-partition maps). Returns
-/// `Vec<`[`JoinTable`]`>` so the probe path can use `raw_entry().from_hash`.
+#[inline(always)]
+fn add_posting(table: &mut JoinTable, keys: &JoinKeys, row: &Row, i: usize) {
+    table.entry(keys.left_key(row)).or_default().push(i);
+}
+
+/// Index selected build rows in the supplied order, retaining original indices
+/// and duplicates. Use ascending indices to match [`build_table`] order.
+///
+/// # Panics
+/// Panics if an index is outside `build` or a key column is missing.
+#[inline]
+pub fn build_table_from_indices(
+    build: &[Row],
+    keys: &JoinKeys,
+    indices: impl IntoIterator<Item = usize>,
+) -> JoinTable {
+    let mut table = JoinTable::default();
+    for i in indices {
+        add_posting(&mut table, keys, &build[i], i);
+    }
+    table
+}
+
+/// Build [`JOIN_PARTS`] ordered tables from per-row tags, ignoring out-of-range
+/// tags. For pre-grouped indices use [`build_table_from_indices`] per partition.
 #[inline]
 pub fn build_partitioned(build: &[Row], keys: &JoinKeys, parts: &[u8]) -> Vec<JoinTable> {
-    (0..JOIN_PARTS)
-        .map(|p| {
-            let mut t = JoinTable::default();
-            for (ri, row) in build.iter().enumerate() {
-                if parts[ri] as usize == p {
-                    t.entry(keys.left_key(row)).or_default().push(ri);
-                }
-            }
-            t
-        })
-        .collect()
+    let mut tables: Vec<_> = (0..JOIN_PARTS).map(|_| JoinTable::default()).collect();
+    for (i, row) in build.iter().enumerate() {
+        if let Some(table) = tables.get_mut(usize::from(parts[i])) {
+            add_posting(table, keys, row, i);
+        }
+    }
+    tables
 }
 
-/// Emits, for one probe row, every combined output row (its build-side matches
-/// from `tables`, each extended with the probe-only columns). Shared by the serial
-/// and parallel probe paths so they are byte-identical. `tables` is either one
-/// serial [`JoinTable`] or `JOIN_PARTS` radix partitions; `probe_only` are the probe
-/// columns appended after the build row.
-///
-/// **Single-hash optimisation (sq-7d3dj.19):** the join key is hashed
-/// ONCE via [`key_hash`]; the hash bits select the radix partition and
-/// `raw_entry().from_hash` performs the table lookup without a second internal
-/// re-hash. `out.reserve(matches.len())` allocates for all matches in one call —
-/// the **batch-emission contract** the sq-pntvh M4 morsel pipeline inherits:
-/// reserve then materialise once per key group, not per match.
+/// Borrow matching indices in posting order, or an empty slice on a miss.
+/// Supply one serial table or all [`JOIN_PARTS`] partitions.
+#[inline]
+pub fn probe_matches<'a>(prow: &Row, keys: &JoinKeys, tables: &'a [JoinTable]) -> &'a [usize] {
+    let key = keys.right_key(prow);
+    let h = key_hash(&key);
+    probe_table(tables, h)
+        .raw_entry()
+        .from_hash(h, |k| probe_key_eq(k, &key))
+        .map_or(&[], |(_, matches)| matches.as_slice())
+}
+
+/// Append each matching build row extended by the `probe_only` columns.
+/// [`probe_matches`] shares one hash between routing and lookup (sq-7d3dj.19).
+/// Serial and parallel probes both reserve space for the entire posting
+/// before materializing its rows (sq-pntvh M4).
 #[inline]
 pub fn probe_emit(
     prow: &Row,
@@ -341,24 +375,13 @@ pub fn probe_emit(
     probe_only: &[usize],
     out: &mut Vec<Row>,
 ) {
-    let key: Key = keys.right_key(prow);
-    // sq-7d3dj.19: hash ONCE — partition selection and raw_entry lookup
-    // share this value; no second internal re-hash on the partitioned probe path.
-    let h = key_hash(&key);
-    let table = probe_table(tables, h);
-    let Some((_, matches)) = table.raw_entry().from_hash(h, |k| probe_key_eq(k, &key)) else {
+    let matches = probe_matches(prow, keys, tables);
+    if matches.is_empty() {
         return;
-    };
-    // Reserve exact match count — one allocation for the entire key group.
-    // Batch-emission contract (sq-pntvh M4): materialise after reserve, not per match.
-    // sq-7d3dj.19
+    }
     out.reserve(matches.len());
     for &bi in matches {
-        let mut combined = build[bi].clone();
-        for &pi in probe_only {
-            combined.push(prow[pi]);
-        }
-        out.push(combined);
+        out.push(merge_rows(&build[bi], prow, &[], probe_only));
     }
 }
 
@@ -366,8 +389,7 @@ pub fn probe_emit(
 /// without materialising any output rows. This is the **M4 batch-emission contract**
 /// (sq-pntvh.7): a morsel pipeline calls this to gather `(build_idx, probe_row)`
 /// index runs, then materialises the combined output once per chunk — no per-match
-/// `Row` clone. The scalar [`probe_emit`] is the row-materialising wrapper over
-/// this primitive.
+/// `Row` clone. Both this function and [`probe_emit`] use [`probe_matches`].
 ///
 /// The join key is hashed ONCE via [`key_hash`]; the hash selects the radix
 /// partition and drives `raw_entry().from_hash` — the partitioned probe path pays
@@ -381,12 +403,7 @@ pub fn probe_gather_indices(
     tables: &[JoinTable],
     build_indices: &mut Vec<usize>,
 ) {
-    let key: Key = keys.right_key(prow);
-    let h = key_hash(&key);
-    let table = probe_table(tables, h);
-    if let Some((_, matches)) = table.raw_entry().from_hash(h, |k| probe_key_eq(k, &key)) {
-        build_indices.extend(matches.iter().copied());
-    }
+    build_indices.extend_from_slice(probe_matches(prow, keys, tables));
 }
 
 /// Serial **hash join** probe: for every probe row, emit its build-side matches.
@@ -441,8 +458,21 @@ pub fn bind_combine_rows(result_rows: &[Row], new_vals: &[Id], out: &mut Vec<Row
 // Indexed and contiguous groups share the same row construction.
 #[inline]
 fn bind_emit(row: &Row, new_vals: &[Id], out: &mut Vec<Row>) {
-    let mut combined = row.clone();
-    combined.extend(new_vals.iter().copied());
+    // The final width is known. Fill the inline buffer directly or
+    // allocate once for the whole tuple, including the new columns.
+    let width = row.len() + new_vals.len();
+    let mut inline = [NO_ID; 4];
+    let combined = if width <= inline.len() {
+        for (slot, &id) in inline.iter_mut().zip(row.iter().chain(new_vals)) {
+            *slot = id;
+        }
+        Row::from_buf_and_len(inline, width)
+    } else {
+        let mut wide = Row::with_capacity(width);
+        wide.extend_from_slice(row);
+        wide.extend_from_slice(new_vals);
+        wide
+    };
     out.push(combined);
 }
 
@@ -1349,18 +1379,49 @@ mod tests {
 
     #[test]
     fn budget_truncates_at_group_boundary() {
-        struct Cap(usize);
+        struct Cap(std::cell::Cell<usize>);
         impl Budget for Cap {
             fn exhausted(&self, rows: usize) -> bool {
-                rows >= self.0
+                self.0.set(self.0.get() + 1);
+                rows >= 1
             }
         }
-        let left = vec![row(&[1, 1]), row(&[2, 2]), row(&[3, 3])];
-        let right = vec![row(&[1, 1]), row(&[2, 2]), row(&[3, 3])];
+        let mut input = vec![row(&[1, 1]); 64];
+        input.push(row(&[2, 2]));
+        let cap = Cap(Default::default());
         let mut out = Vec::new();
-        // Cap at 1 row: the second key group's pre-check trips and stops.
-        merge_join(&left, 0, &right, 0, &[], &[], &Cap(1), &mut out);
-        assert_eq!(out.len(), 1);
+        // Even a large product gets just one poll at each group boundary by default.
+        merge_join(&input, 0, &input, 0, &[], &[], &cap, &mut out);
+        assert_eq!(out.len(), 64 * 64);
+        assert_eq!(cap.0.get(), 2);
+    }
+
+    #[test]
+    fn merge_cancels_inside_one_group_and_keeps_completed_groups() {
+        struct Cancel(std::cell::RefCell<Vec<usize>>);
+        impl Budget for Cancel {
+            fn poll_within_group(&self) -> bool {
+                true
+            }
+
+            fn exhausted(&self, rows: usize) -> bool {
+                let mut polls = self.0.borrow_mut();
+                polls.push(rows);
+                polls.len() == 3
+            }
+        }
+        for (m, n) in [(1, 5000), (5000, 1), (80, 80)] {
+            let group = |len: usize| {
+                let mut v = vec![row(&[1])];
+                v.resize(len + 1, row(&[2]));
+                v
+            };
+            let cancel = Cancel(Default::default());
+            let mut out = Vec::new();
+            merge_join(&group(m), 0, &group(n), 0, &[], &[], &cancel, &mut out);
+            assert_eq!(cancel.0.into_inner(), [0, 1, 1]);
+            assert_eq!(out, [row(&[1])]);
+        }
     }
 
     #[test]
@@ -1415,10 +1476,16 @@ mod tests {
     // rows and projections, and append-to-existing-output semantics.
     #[test]
     fn bind_combine_rows_matches_indexed_groups_and_tuple_concatenation() {
-        let result = vec![row(&[1, 10]), row(&[2, 20, 30, 40]), row(&[2, 20, 30, 40]), row(&[3])];
+        let result = vec![
+            row(&[1, 10]),
+            row(&[2, 20, 30, 40]),
+            row(&[2, 20, 30, 40]),
+            row(&[3]),
+            row(&[4, 5, 6, 7, 8]),
+        ];
         for start in 0..=result.len() {
             for end in start..=result.len() {
-                for new_vals in [&[][..], &[99][..], &[7, 8, 9][..]] {
+                for new_vals in [&[][..], &[99][..], &[6, 7][..], &[7, 8, 9][..]] {
                     let prefix = vec![row(&[42, 43])];
                     let mut sliced = prefix.clone();
                     bind_combine_rows(&result[start..end], new_vals, &mut sliced);
@@ -1430,6 +1497,11 @@ mod tests {
                     ).collect();
                     assert_eq!(sliced, expected, "slice {start}..{end}, projection {new_vals:?}");
                     assert_eq!(indexed, expected, "indexed {start}..{end}, projection {new_vals:?}");
+                    // Each completed tuple knows its final width. Growing an
+                    // already spilled driver can leave spare capacity per match.
+                    for joined in sliced.iter().chain(&indexed) {
+                        assert_eq!(joined.capacity(), joined.len().max(joined.inline_size()));
+                    }
                 }
             }
         }
@@ -1538,6 +1610,26 @@ mod tests {
         let left = vec![row(&[1, 10])];
         merge_join::<NoBudget>(&left, 0, &[], 0, &[], &[], &NoBudget, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn indexed_table_keeps_original_indices_and_multiplicity() {
+        let keys = JoinKeys {
+            key_cols: vec![(1, 0)],
+            right_only: vec![],
+        };
+        let build = [row(&[10, 1]), row(&[20, 2]), row(&[30, 1]), row(&[40, 3])];
+        let table = build_table_from_indices(&build, &keys, [2, 1, 2, 0]);
+        let tables = [table];
+        assert_eq!(probe_matches(&row(&[1]), &keys, &tables), &[2, 2, 0]);
+        assert_eq!(probe_matches(&row(&[2]), &keys, &tables), &[1]);
+        assert!(probe_matches(&row(&[3]), &keys, &tables).is_empty());
+        assert!(build_table_from_indices(&build, &keys, []).is_empty());
+
+        let tagged = build_partitioned(&build, &keys, &[3, 1, 3, u8::MAX]);
+        assert_eq!(tagged[3], build_table_from_indices(&build, &keys, [0, 2]));
+        assert_eq!(tagged[1], build_table_from_indices(&build, &keys, [1]));
+        assert_eq!(tagged.iter().map(JoinTable::len).sum::<usize>(), 2);
     }
 
     #[test]
@@ -1811,6 +1903,39 @@ mod tests {
 
     // sq-7d3dj.19 — DIRECT tests for `probe_gather_indices` (M4 batch-emission
     // contract) and the single-hash optimisation in `probe_emit`.
+
+    #[test]
+    fn probe_matches_borrows_ordered_indices_for_composite_keys() {
+        let build = vec![
+            row(&[1, 2]),
+            row(&[2, 1]),
+            row(&[1, 2]),
+            row(&[1, 3]),
+            row(&[1, 2]),
+        ];
+        let keys = JoinKeys {
+            key_cols: vec![(0, 1), (1, 0)],
+            right_only: vec![],
+        };
+        let parts: Vec<_> = build
+            .iter()
+            .map(|r| (key_hash(&keys.left_key(r)) % JOIN_PARTS as u64) as u8)
+            .collect();
+        for tables in [
+            vec![build_table(&build, &keys)],
+            build_partitioned(&build, &keys, &parts),
+        ] {
+            let matches = probe_matches(&row(&[2, 1]), &keys, &tables);
+            assert_eq!(matches, &[0, 2, 4]);
+            let stored = tables
+                .iter()
+                .find_map(|t| t.get(&keys.left_key(&build[0])))
+                .unwrap();
+            assert_eq!(matches.as_ptr(), stored.as_ptr());
+            assert_eq!(probe_matches(&row(&[1, 2]), &keys, &tables), &[1]);
+            assert!(probe_matches(&row(&[1, 1]), &keys, &tables).is_empty());
+        }
+    }
 
     #[test]
     fn probe_gather_indices_serial_table_finds_matching_build_indices() {

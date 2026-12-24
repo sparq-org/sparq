@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 
-use crate::error::{JsonLdError, JsonLdErrorCode};
+use crate::error::JsonLdError;
 
 /// Most context-processing work units one call may spend.
 #[cfg(not(test))]
@@ -26,8 +26,7 @@ thread_local! {
 /// Spends `n` units of the current call's budget (a no-op outside any entry point).
 pub(crate) fn charge(n: usize) -> Result<(), JsonLdError> {
     LEFT.with(|left| match left.get() {
-        Some(rem) if rem < n => Err(JsonLdError::with_detail(
-            JsonLdErrorCode::ContextOverflow,
+        Some(rem) if rem < n => Err(JsonLdError::limit(
             "context processing exceeds the per-call work budget",
         )),
         Some(rem) => {
@@ -54,6 +53,23 @@ pub(crate) fn with_budget<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Restrict a conversion to its own allowance without replenishing an outer
+/// call's budget (a document loader can itself call the processor).
+pub(crate) fn with_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEFT.set(Some(remaining() + self.0));
+        }
+    }
+    with_budget(|| {
+        let left = remaining();
+        let _restore = Restore(left.saturating_sub(limit));
+        LEFT.set(Some(left.min(limit)));
+        f()
+    })
+}
+
 /// How deeply the recursive document walks (expansion, compaction, frame matching) may
 /// nest on one thread before they fail with `context overflow` instead of exhausting the
 /// stack. Parsed documents nest at most [`MAX_DEPTH`](crate::json::MAX_DEPTH) deep.
@@ -64,13 +80,11 @@ thread_local! {
 }
 
 /// Snapshot inside `with_budget` for replaying a successful context fold.
-#[cfg(feature = "context-cache")]
 pub(super) fn remaining() -> usize {
     LEFT.get()
         .expect("context processing runs inside with_budget")
 }
 
-#[cfg(feature = "context-cache")]
 pub(super) fn depth() -> usize {
     NESTING.get()
 }
@@ -89,10 +103,7 @@ pub(crate) fn nest() -> Result<Nested, JsonLdError> {
     NESTING.with(|n| {
         let depth = n.get();
         if depth >= MAX_NESTING {
-            return Err(JsonLdError::with_detail(
-                JsonLdErrorCode::ContextOverflow,
-                "the document nests too deeply",
-            ));
+            return Err(JsonLdError::limit("the document nests too deeply"));
         }
         n.set(depth + 1);
         Ok(Nested(()))

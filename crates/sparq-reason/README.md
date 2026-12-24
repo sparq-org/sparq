@@ -46,13 +46,15 @@ let g = Graph::from_parts(dict, triples);
   `rdf:langString`) with **correct typed value-space equality** (`"1"^^xsd:integer` =
   `"1.0"^^xsd:decimal`, never f64). Fail-closed: unmapped datatypes/facet-invalid literals
   rejected; `xsd:time`, durations, XML datatypes deferred.
-- **Notation3** — user-supplied `{ … } => { … }` rules with EYE-validated builtins. The exact
-  `math:` add/subtract/multiply/negate/abs core is the SHARED `sparq-substrate::numeric` `Dec`
-  tower, so the N3 chainer and the SPARQL engine never diverge on exact-decimal arithmetic; the
-  EYE-specific edges (quotient scale/type rule, divisor-sign remainder, integer-quotient,
-  exponentiation, floor/ceiling rendering, `i128` tier) stay in a thin adapter — closures
-  byte-identical (`sq-pbz04.5.1`). `reason_n3_pass_all` = EYE `--pass-all`/`-ground` (closure **plus rules**, `sq-xqchl.2`);
-  `reason_n3_query` = `--query` (`sq-xqchl.1`): a query rule evaluated over the closure by the chainer's OWN matcher — builtins/formulae/lists work there too. Every forward closure is bounded by `ClosureLimits` (GH #6771); what is sized and what is not: [`skills/inference/SKILL.md`](../../skills/inference/SKILL.md).
+- **Notation3** — `{ … } => { … }` rules with EYE-validated builtins and shared exact
+  decimal arithmetic. A premise-local `@forAll` requires an independent universal from
+  the current document or closure. Inline `log:conclusion` and `log:supports` apply outer
+  bindings before closing the formula. Enclosing universals stay fixed during that run.
+  A formula supplied by a variable keeps its stored terms.
+  Quantified implications match only asserted rules, including those with an empty premise.
+  Use `reason_n3_terms` for universal facts, `reason_n3_query` for projections and
+  `reason_n3_pass_all` for closure plus rules. See the [inference guide](../../skills/inference/SKILL.md)
+  for containment, proof trees and `ClosureLimits`.
 - **RIF-Core** (opt-in `rif-core`) — W3C RIF **Core** dialect (monotone Horn subset of
   RIF-BLD/PRD) as `rif::Document` over the N3 chainer. Atoms: frame/membership/subclass
   plus numeric/string/list builtins. **Range-restriction safety enforced** (unsafe rules
@@ -99,13 +101,11 @@ let g = Graph::from_parts(dict, triples);
   exact mixed-tier numeric ties, NaN totalised first (see the substrate `compare` docs).
   Monomorphic (no trait object on the sort loop) and purely additive — no materialiser calls
   it, so the entailed closure and its emission order are unchanged. Off by default.
-- **Compiled rules** (opt-in `compiled-rules`) — `n3::compiled`: lower N3 rule text ONCE to
-  an id-level IR (constants pre-interned into the caller's `Dict`) and run the semi-naive
-  fixpoint DIRECTLY over `[Id; 3]` facts on the shared substrate join kernels — no per-call
-  text round-trip. Scoped to the access-control subset (`log:notIncludes`/`log:uri`/`log:(not)equalTo`,
-  `string:` concat/encodeForUri/scrape/notGreaterThan, plus RDF 1.2 `<< s p o >>` triple terms
-  in premises, matched by component-indexed id unpacking); everything else is a loud compile error.
-  Closure set-equality vs `reason_n3` is pinned by `tests/compiled_equivalence.rs`. Off by default.
+- **Compiled rules** (opt-in `compiled-rules`) — `n3::compiled` evaluates rules over
+  `[Id; 3]` facts using shared join kernels. Supports store-scoped `log:includes` and
+  `log:notIncludes`, selected `log:` and `string:` builtins and RDF 1.2 triple terms
+  (`<<( s p o )>>`). A single quantified implication with a ground head is checked
+  against asserted rules at compile time. See `tests/compiled_equivalence.rs`.
 
 ## 📚 Learn more
 

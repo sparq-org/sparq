@@ -59,8 +59,21 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(all(feature = "value-join", feature = "dp-planner"))]
+mod filter_probe;
 #[cfg(feature = "value-join")]
 pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+
+/// Filter pushdown can change intermediate sizes and which operands are
+/// evaluated. Retain the original plan when either is observable.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
+fn filter_reordering_allowed() -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+}
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -248,7 +261,7 @@ pub(crate) mod multiplicity;
 // `Copy`) and re-install it around each item exactly like the `functions` / `view`
 // / `spatial` registries above, restoring the previous value on drop (rayon runs
 // some items on the installing thread itself).
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 pub(crate) mod query_now;
 
 // ---- Spatial index (sq-mg9) ----------------------------------------------------
@@ -290,9 +303,9 @@ const PAR_THRESHOLD: usize = 50_000;
 
 /// Maximum `offset + limit` (row budget) for the bounded-heap ORDER BY path.
 /// When the requested budget k is at most this threshold AND k < n (total rows),
-/// the `Slice{...OrderBy{...}}` pattern uses bounded selection O(n + k log k)
-/// instead of a full stable sort O(n log n). The threshold avoids heap overhead
-/// when k is large relative to n. sq-7d3dj.30.2
+/// the `Slice{...OrderBy{...}}` pattern uses a bounded heap for plain strings
+/// or partial selection for general sort keys. The threshold limits the
+/// overhead of maintaining the heap. sq-7d3dj.30.2
 const TOP_K_ORDER_BY_THRESHOLD: usize = 1_024;
 
 /// A join / group key (the ids of the shared or grouping columns). Inlined up to
@@ -319,21 +332,10 @@ impl sjoin::Budget for EngineBudget {
     fn exhausted(&self, rows: usize) -> bool {
         budget::exhausted(rows)
     }
-}
 
-/// sq-hknqs: the parallel hash-join's per-worker exhaustion snapshot. Wraps the
-/// flattened [`budget::Limits`] (the installing thread's sticky flag is invisible to rayon
-/// workers) so a worker that hits the limits stops adding to its accumulator; the caller's next
-/// on-thread check raises the actual error. Generic ([`sjoin::BudgetSnapshot`]), so the rayon
-/// fold carries no vtable.
-#[cfg(feature = "parallel")]
-struct EngineSnapshot(budget::Limits);
-
-#[cfg(feature = "parallel")]
-impl sjoin::BudgetSnapshot for EngineSnapshot {
     #[inline]
-    fn hit(&self, rows: usize) -> bool {
-        self.0.hit(rows)
+    fn poll_within_group(&self) -> bool {
+        !budget::working_set_limited()
     }
 }
 
@@ -388,18 +390,44 @@ pub struct LocalVocab<'dataset> {
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
     dataset: Option<&'dataset Graph>,
+    blank_nodes: Option<view::BlankNodes<'dataset>>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
+    /// A surrounding projection or OPTIONAL also governs nested tests,
+    /// even if this level has no bound captures to substitute.
+    substitute_nested_exists: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
-    fn for_query() -> Self {
-        Self { ebv_semantics: budget::ebv_semantics(), ..Self::default() }
+    fn for_dataset(dataset: &'dataset Graph) -> Self {
+        Self::for_evaluation(dataset, None)
     }
 
-    fn for_dataset(dataset: &'dataset Graph) -> Self {
-        Self { dataset: Some(dataset), ..Self::for_query() }
+    fn for_evaluation(dataset: &'dataset Graph, destination: Option<&'dataset Graph>) -> Self {
+        // USING and read views only narrow the input. Every blank node
+        // visible to WHERE also occurs in the destination graph store.
+        let blank_nodes = match destination {
+            Some(store) => view::BlankNodes::new(store, view::State::default()),
+            None => view::BlankNodes::new(dataset, view::snapshot()),
+        };
+        Self {
+            ebv_semantics: budget::ebv_semantics(),
+            dataset: Some(dataset),
+            blank_nodes: Some(blank_nodes),
+            ..Self::default()
+        }
     }
+
+    /// A new ID space within the same query.
+    fn nested(&self) -> Self {
+        Self {
+            ebv_semantics: self.ebv_semantics,
+            dataset: self.dataset,
+            blank_nodes: self.blank_nodes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
@@ -483,6 +511,36 @@ struct Bindings {
     vars: Vec<Variable>,
     rows: Vec<Row>,
     sorted_by: Option<Variable>,
+    /// Consecutive BINDs extend the same solutions. A new set of bindings
+    /// gets its own namespace even if it reuses an earlier row allocation.
+    bnode_scope: std::sync::OnceLock<BnodeScope>,
+}
+
+struct BnodeScope {
+    id: u64,
+    // Positions map to themselves until solutions move or some are dropped.
+    // OPTIONAL may examine more candidates than fit in a 32-bit row buffer.
+    original_rows: Vec<u64>,
+}
+
+impl BnodeScope {
+    fn row(&self, index: usize) -> u64 {
+        self.original_rows.get(index).copied().unwrap_or(index as u64)
+    }
+
+    /// Allocate the identity prefix only when the first row moves.
+    fn set_row(&mut self, position: usize, original: u64) {
+        if let Some(slot) = self.original_rows.get_mut(position) {
+            *slot = original;
+        } else if position as u64 != original {
+            self.original_rows.extend(self.original_rows.len() as u64..position as u64);
+            self.original_rows.push(original);
+        }
+    }
+
+    fn remap(&mut self, indices: impl Iterator<Item = usize>) {
+        self.original_rows = indices.map(|i| self.row(i)).collect();
+    }
 }
 
 impl Bindings {
@@ -490,7 +548,38 @@ impl Bindings {
         self.vars.iter().position(|x| x == v)
     }
     fn unsorted(vars: Vec<Variable>, rows: Vec<Row>) -> Self {
-        Bindings { vars, rows, sorted_by: None }
+        Self::new(vars, rows, None)
+    }
+    fn new(vars: Vec<Variable>, rows: Vec<Row>, sorted_by: Option<Variable>) -> Self {
+        Self { vars, rows, sorted_by, bnode_scope: Default::default() }
+    }
+    fn bnode_solution(&self, index: usize) -> (u64, u64) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scope = self.bnode_scope.get_or_init(|| BnodeScope {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            original_rows: Vec::new(),
+        });
+        (scope.id, scope.row(index))
+    }
+
+    /// Keep each surviving solution's BNODE(str) identity. Compaction only
+    /// writes earlier positions, so it can reuse an existing mapping in place.
+    fn retain_rows(&mut self, mut keep: impl FnMut(&Row) -> bool) {
+        let Some(scope) = self.bnode_scope.get_mut() else {
+            return self.rows.retain(keep);
+        };
+        let mut input = 0;
+        let mut output = 0;
+        self.rows.retain(|row| {
+            let retain = keep(row);
+            if retain {
+                scope.set_row(output, scope.row(input));
+                output += 1;
+            }
+            input += 1;
+            retain
+        });
+        scope.original_rows.truncate(output);
     }
 }
 
@@ -541,6 +630,9 @@ use self::yannakakis::*;
 mod planning;
 pub(crate) use self::planning::*;
 
+#[cfg(feature = "parallel")]
+mod partition;
+
 mod wcoj;
 pub(crate) use self::wcoj::*;
 // sq-hknqs (epic sq-qonbz, Phase 3): the id-tuple combine/compatibility helpers
@@ -549,8 +641,7 @@ pub(crate) use self::wcoj::*;
 // fallbacks and the hash-join build/probe call them under these private aliases, so every
 // existing `Bindings`-side call site is unchanged.
 use sjoin::{any_unbound, compatible, merge_rows};
-// The join hash (`key_hash` / `JOIN_PARTS`) is only reached by the radix-partitioned PARALLEL
-// hash-join build (native only); the wasm / serial build computes the table without them.
+// The parallel build routes rows to the same partitions as the probe.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
 /// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
@@ -615,7 +706,10 @@ pub fn is_builtin_cast(iri: &str) -> bool {
 /// per thread per process), rayon workers get independent streams, and `EXISTS`
 /// re-entry merely draws the next value — there is no layout- or query-dependent
 /// state to leak. Deliberately NOT deterministic or query-constant.
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+///
+/// The module also generates the UUID()/STRUUID() values. On wasm32 (feature
+/// `wasm-volatile-builtins`) both draw entropy from getrandom's `wasm_js` backend.
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 mod rand_unit;
 /// Per-thread `REGEX()`/`REPLACE()` compile memo (sq-98w7z.1).
 ///

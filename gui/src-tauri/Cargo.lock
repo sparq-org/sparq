@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -3606,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "md-5",
  "oxiri",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -3637,7 +3637,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf",
  "quick-xml 0.41.0",
@@ -3649,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-forms"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf",
@@ -3660,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-gui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bzip2",
  "flate2",
@@ -3677,12 +3677,12 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-fs",
- "zstd",
+ "zstd 0.13.3",
 ]
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bzip2",
  "crc",
@@ -3690,16 +3690,16 @@ dependencies = [
  "hdt",
  "rayon",
  "sparq-core",
- "zstd",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "sparq-policy"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf",
  "sparq-core",
@@ -3708,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -3737,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-solid"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -3756,12 +3756,12 @@ dependencies = [
  "oxrdf",
  "peg 0.8.6",
  "rand 0.9.4",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf",
@@ -5635,7 +5635,16 @@ version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
 dependencies = [
- "zstd-safe",
+ "zstd-safe 7.2.4",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -5648,10 +5657,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
+name = "zstd-safe"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

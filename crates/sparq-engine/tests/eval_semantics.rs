@@ -1454,3 +1454,99 @@ mod numeric_fast_slow_path_agreement {
         );
     }
 }
+
+#[test]
+fn arithmetic_chains_in_ask_respect_precedence_and_parentheses() {
+    let graph = Graph::load_str("", "ntriples").unwrap();
+    for (expression, expected) in [
+        (r#""5"^^xsd:int - 2 - 1 = 2"#, true),
+        (r#""5"^^xsd:int - (2 - 1) = 2"#, false),
+        ("5 - 2 + 1 = 4", true),
+        ("8 / 2 / 2 = 2", true),
+        ("8 / (2 / 2) = 8", true),
+        ("8 / 2 * 2 = 8", true),
+        ("8 / (2 * 2) = 2", true),
+        ("8 - 2 * 3 - 1 = 1", true),
+    ] {
+        let query = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ASK {{ FILTER ({expression}) }}"
+        );
+        assert_eq!(
+            sparq_engine::ask(&graph, &query).unwrap(),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn signed_numeric_tokens_and_unary_operators_in_ask() {
+    let graph = Graph::load_str("", "ntriples").unwrap();
+    for token in ["+1", "-01", "+1.00", "-1.00", "+1e0", "-1e0"] {
+        let query = format!(r#"ASK {{ FILTER (STR({token}) = "{token}") }}"#);
+        assert!(sparq_engine::ask(&graph, &query).unwrap(), "{query}");
+    }
+    for expr in ["1 - - -2 = -1", "1 - # binary\n - # unary\n -2 = -1"] {
+        assert!(sparq_engine::ask(&graph, &format!("ASK {{ FILTER ({expr}) }}")).unwrap());
+    }
+    for sign in ["+", "-"] {
+        for number in ["1", "1.00", "1e0"] {
+            for gap in [" ", "# split\n"] {
+                let query = format!("ASK {{ FILTER (1 - - {sign}{gap}{number} = -1) }}");
+                assert!(sparq_engine::ask(&graph, &query).is_err(), "{query}");
+            }
+        }
+    }
+    assert!(sparq_engine::ask(&graph, "ASK { FILTER (1 - - - 2 = -1) }").is_err());
+}
+
+#[test]
+fn positive_numeric_objects_match_by_term_and_leave_path_modifiers_intact() {
+    for (number, datatype) in [
+        ("1", "integer"),
+        ("1.00", "decimal"),
+        (".5", "decimal"),
+        ("1e0", "double"),
+    ] {
+        let typed = |n: &str| format!(r#""{n}"^^<http://www.w3.org/2001/XMLSchema#{datatype}>"#);
+        let signed = format!("+{number}");
+        for (claim, expected) in [(number, false), (signed.as_str(), true)] {
+            let data = format!("<urn:a> <urn:p> {} .", typed(claim));
+            let graph = Graph::load_str(&data, "ntriples").unwrap();
+            for object in [signed.as_str(), &typed(&signed)] {
+                let query = format!("ASK {{ <urn:a> <urn:p> {object} }}");
+                assert_eq!(
+                    sparq_engine::ask(&graph, &query).unwrap(),
+                    expected,
+                    "{data} {query}"
+                );
+            }
+        }
+    }
+
+    // Only a path with at least two steps can reach either endpoint.
+    let graph = Graph::load_str(
+        r#"<urn:a> <urn:p> <urn:b> .
+           <urn:b> <urn:p> <urn:o> .
+           <urn:b> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "ntriples",
+    )
+    .unwrap();
+    for (suffix, expected) in [
+        ("+1", false),
+        ("+ 1", true),
+        ("+ ?o FILTER (?o = <urn:o>)", true),
+        ("+ <urn:o>", true),
+        (" + # comment\n1", true),
+        ("*1", true),
+        ("? 1", false),
+        ("?1", true),
+    ] {
+        let query = format!("ASK {{ <urn:a> <urn:p>{suffix} }}");
+        assert_eq!(
+            sparq_engine::ask(&graph, &query).unwrap(),
+            expected,
+            "{query}"
+        );
+    }
+}

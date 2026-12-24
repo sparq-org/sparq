@@ -32,9 +32,11 @@ an external cryptographic audit.
     has no `trustedIssuers`],
   [`urn:sparq:vcq:method:` \ `risc0-authenticated-rdf:v5` (RISC Zero program)], [The full
     result of SELECT, ASK and CONSTRUCT queries in its fragment], [`eddsa-rdfc-2022` against
-    listed keys, or open issuers in revealed mode through the low-level host],
+    listed keys, or open issuers in revealed mode through the low-level host.
+    The hidden answer profile also supports P-256 `ecdsa-rdfc-2019` and
+    `eddsa-sha256-merkle-2026`],
   [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK and SELECT],
-    [Listed, trust-list reference and open in Rust],
+    [Poseidon2 Merkle with listed, trust-list reference and open in Rust. P-256 `ecdsa-rdfc-2019` with listed issuers in Rust.],
   [`urn:sparq:vcq:method:` \ `noir-selected-support-unsigned:v2` (Noir circuits)], [Only that
     returned solutions are solutions: ASK when `true`, and SELECT over basic graph patterns
     with integer FILTERs; not usable with the data model yet (@sec-impl)], [Schnorr
@@ -44,10 +46,17 @@ an external cryptographic audit.
     checks the signatures and evaluates the query itself. Its dataset commitment is the one
     `risc0-authenticated-rdf:v5` computes, so one agreed commitment serves both. A baseline
     that hides nothing.], [`eddsa-rdfc-2022` against `IssuerKeys`, by the verifier],
+  [`full-disclosure:v1` (answer comparison)], [Reevaluation of the full credentials],
+    [`eddsa-rdfc-2022` or P-256 `ecdsa-rdfc-2019`],
+  [`selective-disclosure:v1` (answer comparison)], [Reevaluation of the disclosed claims],
+    [P-256 `ecdsa-sd-2023` or baseline `bbs-2023`],
+  [`zkrdf:v1` (answer comparison)], [Positive answers from a disclosed view],
+    [BBS-based by construction, using `zkrdf-bbs-sha256-v1`],
   [`urn:sparq:vcq:method:` \ `tee-attestation:v1` (`proof-methods/tee`)], [The full result,
-    attested by a program in an AWS Nitro Enclave whose attestation document carries the
-    statement digest. Only the `aws-nitro` platform is built.], [`eddsa-rdfc-2022`, inside the
-    enclave; hidden mode only],
+    attested by a program in an AWS Nitro Enclave or a Google Cloud Confidential Space
+    container whose attestation evidence carries the statement digest. The `aws-nitro` and
+    `gcp-confidential-space` platforms are built.], [`eddsa-rdfc-2022`, inside the
+    enclave or container; hidden mode only],
 )
 
 A prototype of `vole-designated-verifier:v1`, an interactive proof based on vector oblivious
@@ -60,12 +69,6 @@ following methods are proposed and not built. Their IRIs use the same prefix and
   columns: (1.5fr, 1fr, 2fr),
   align: (left, left, left),
   table.header[Name][Evidence kind][What it is],
-  [`selective-disclosure-reevaluation`], [disclosed credentials, selectively], [The holder
-    discloses, with `bbs-2023` or `ecdsa-sd-2023`, the claims each returned solution uses,
-    together with any claims the issuer made mandatory to disclose and the structure the
-    cryptosuite needs; the verifier checks them and evaluates the query over them. It can
-    show only that returned solutions are solutions, so it supports the same results as the
-    Noir method above.],
   [`vole-designated-verifier`], [zero-knowledge proof, interactive, designated-verifier],
   [An interactive proof based on VOLE. It convinces only the verifier that took part.],
   [`tee-attestation` on other platforms], [attestation], [The `parameters` name the platform:
@@ -74,7 +77,15 @@ following methods are proposed and not built. Their IRIs use the same prefix and
 
 = Implementation status <sec-impl>
 
-This section compares the data model with the code in the sparq repository on 2026-10-10.
+The current Rust adapter in `proof-methods/answers` computes the request digest with
+SHA-256 over the RDFC-1.0 canonical form of its request RDF. The digest binds the
+audience, validity period, accepted methods and signature modes. Changing the audience
+or the set of accepted modes changes the digest. Within its bounds, `noir-query:v1`
+proves the exact SELECT result or either ASK result, including `false` when no solution
+exists in the authenticated dataset.
+
+The following historical comparison describes the binary adapters and selected-support
+circuits as of 2026-10-10.
 
 What matches: the two RISC Zero proof methods (`zk/sparql-evaluator`) prove the full result
 of a query over an input dataset and bind a request digest, the dataset commitment, whether
@@ -91,11 +102,11 @@ What differs or is missing:
   context and vocabulary are not yet published at their `w3id.org` IRIs. The
   adapters pass Rust values, and the presentation is a descriptor digest plus the serialized
   receipt.
-+ The request digest is computed over a project-specific binary encoding of the Rust values,
-  not over RDFC-1.0. Two implementations could not yet agree on a digest.
-+ The code still carries an answer kind (Supported or Exact), which the data model no longer
-  has. The RISC Zero methods implement what is here the only kind; the Noir method implements
-  only the "returned solutions are solutions" results of §9 of the data model.
++ The binary adapters compute the request digest over a project-specific binary encoding
+  of the Rust values.
++ The binary protocol distinguishes Supported and Exact answers. The selected-support
+  method (`noir-selected-support-unsigned:v2`) checks each returned solution without
+  proving completeness. It supports ASK only when the result is `true`.
 + Results are in the proof's own canonical form (N-Triples term strings), not SPARQL Query
   Results JSON or a JSON-LD graph; the conversion of §5.1 of the data model is not written.
 + The evaluator implements SPARQL 1.1 and has no triple terms. The adapters also reject
@@ -113,9 +124,9 @@ What differs or is missing:
   defined.
 + The code names methods by an identifier without the `:vN` suffix plus a separate version
   number; the data model folds the version into the IRI.
-+ The methods in `proof-methods/` work on the internal version 5 request and statement, which
-  do not bind the domain, the validity period, the accepted methods or the signature mode,
-  and they define no canonical statement or proof encoding yet.
++ The internal version 5 binary request and statement alone do not bind the domain,
+  validity period, accepted methods or signature mode. This interface defines no
+  canonical statement or proof encoding.
 + The RISC Zero methods' image ID is eight 32-bit words; the code encodes it as the words in
   order, each little-endian.
 + Only one end-to-end proof of the version 5 adapter has been made and independently checked
@@ -198,6 +209,12 @@ provenance. Both parties derive the plan and verification key from the request. 
 refuses an entry whose key differs from its independently derived key. The verifier uses its
 stored query and domain, never a query or key chosen by the presentation. Trust in these
 components is required in addition to any issuer claims about the world.
+
+The Rust Noir compiler selects the opening per plan. For `ecdsa-rdfc-2019`,
+`rdfc.nr` checks the complete canonical document and assertion proof configuration.
+`ecdsa.nr` authenticates their SHA-256 hashes and binds the P-256 key to the issuer
+tree. Both byte capacities enter the request and the compiled plan. This opening
+is separate from the Node catalogue.
 
 == Statement, layout and disclosures
 

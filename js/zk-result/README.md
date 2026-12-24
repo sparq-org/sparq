@@ -49,7 +49,6 @@ IRI and a typed boolean are supported; unsupported cases reject.
 `FILTER(?value IN ("BSc", "MSc"))` is accepted when `?value` is projected,
 including inside an issuer-scoped GRAPH block. The list contains up to sixteen
 constant IRIs, strings, canonical unsigned integers or timezone-free dates.
-Scoped IN queries admit one triple pattern per graph variable.
 The raw query text must fit the admission budget. Admitted lists can contain up
 to sixteen constants under a single issuer's GRAPH scope, including compact
 integer syntax and prefixed timezone-free dates.
@@ -137,15 +136,16 @@ SELECT DISTINCT ?x WHERE {
 ```
 
 The scoped WHERE contains only issuer-declaration triples and variable-named
-GRAPH blocks whose bodies use the admitted positive BGP/JOIN/FILTER fragment.
+GRAPH blocks with a single triple pattern and optional FILTERs.
 Every graph variable must have a declaration, occur in a GRAPH name, and appear
 nowhere else, including projection, triple positions and FILTER operands.
 All declarations must name the same issuer IRI. Multiple graph variables with
 that IRI may draw facts from separate credentials of that issuer; graph variables
 do not identify individual credentials. FILTERs belong inside their GRAPH block
 and must reference variables bound by that block's own input.
-If prefix expansion puts the lowered text over the query budget, each graph
-variable must have exactly one triple pattern.
+Use exactly one GRAPH block with one triple pattern per graph variable.
+Preparation and verification both reject multi-pattern blocks and repeated
+uses of the same graph name because the relation chooses a credential per pattern.
 
 The Rust adapter shares admission and lowering between proving and verification.
 It lowers the scoped query to the existing flat relation, proves using only

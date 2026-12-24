@@ -13,14 +13,37 @@ pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, 
     // executes morsel-by-morsel (VEC_MORSEL rows per decode buffer), now with tri-mask
     // delegation for tie/unknown lanes. Declines (→ scalar path) for anything not provably
     // byte-identical to `apply_filter_scalar`. I5 probe counters updated on each call.
+    // The columnar path returns only the surviving rows. Once BNODE(str)
+    // has run we also need their original indices from the scalar mask.
     #[cfg(feature = "vectorized")]
-    if local.correlation.is_empty() {
+    if local.correlation.is_empty() && b.bnode_scope.get().is_none() {
         if let Some(rows) = columnar_filter(graph, local, b, expr)? {
             b.rows = rows;
             return Ok(());
         }
     }
     apply_filter_scalar(graph, local, b, expr)
+}
+
+/// Both capped and full BGP evaluation can consume every filter in
+/// the scan. Without a residual comparison no column needs classifying.
+#[cfg(feature = "id-filter-fastpath")]
+pub(super) fn residual_filter_cols(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    b: &Bindings,
+    residual: &[Expression],
+) -> FxHashSet<usize> {
+    if residual.is_empty() || b.rows.is_empty() {
+        return FxHashSet::default();
+    }
+    nonliteral_filter_cols(
+        graph,
+        &GraphPattern::Bgp {
+            patterns: patterns.to_vec(),
+        },
+        b,
+    )
 }
 
 /// (sq-7d3dj.30.11) The set of `b` column indices proven NON-LITERAL by the static
@@ -46,7 +69,11 @@ pub(super) fn nonliteral_filter_cols(graph: &Graph, inner: &GraphPattern, b: &Bi
         // triple, so the object variable is unbound — treating it as literal-risk simply declines
         // the fast path (safe, and correct: an unbound operand is a type error, not id equality).
         let has_lit = match graph.id_of(&oxrdf::Term::NamedNode(pred.clone())) {
-            Some(pid) => graph.predicate_has_literal_object(pid),
+            Some(pid) => {
+                #[cfg(all(test, feature = "value-join"))]
+                eqjoin::CLASSIFICATIONS.set(eqjoin::CLASSIFICATIONS.get() + 1);
+                graph.predicate_has_literal_object(pid)
+            }
             None => true,
         };
         memo.borrow_mut().insert(pred.clone(), has_lit);
@@ -139,7 +166,7 @@ pub(super) fn columnar_filter(
             return Ok(None);
         }
         Some((v, ScanCmp::Num(c))) => (v, c),
-        Some((_, ScanCmp::Temp(..))) => {
+        Some(_) => {
             vec_dispatch::record_decline();
             return Ok(None);
         }
@@ -493,8 +520,6 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     }
     #[cfg(feature = "scalar-program")]
     let compiled = scalar_program::compile(graph, &compiled, b.rows.len());
-    // Parallel or serial, BNODE(str) needs the solution's row identity (see ROW_SCOPE).
-    let scope = b.rows.as_ptr() as usize;
     #[cfg(feature = "parallel")]
     let keep: Vec<bool> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
@@ -525,14 +550,14 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
                 #[cfg(not(target_arch = "wasm32"))]
                 let _qn = query_now::worker_install(qn);
                 let _qb = query_base_worker_install(&qb);
-                ROW_SCOPE.set((scope, i));
+                let _row = RowIndex::enter(i);
                 Ok(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics))
             })
             .collect::<Result<Vec<bool>, String>>()?
     } else {
         let mut keep = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
-            ROW_SCOPE.set((scope, i));
+            let _row = RowIndex::enter(i);
             keep.push(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics));
         }
         keep
@@ -541,7 +566,7 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     let keep: Vec<bool> = {
         let mut keep = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
-            ROW_SCOPE.set((scope, i));
+            let _row = RowIndex::enter(i);
             keep.push(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics));
         }
         keep
@@ -569,12 +594,8 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
             .collect();
         crate::zk::record_filter(format!("{expr:?}"), &b.vars, memo.operands, rows);
     }
-    let mut i = 0;
-    b.rows.retain(|_| {
-        let k = keep[i];
-        i += 1;
-        k
-    });
+    let mut keep = keep.into_iter();
+    b.retain_rows(|_| keep.next().expect("one FILTER verdict per row"));
     Ok(())
 }
 

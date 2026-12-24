@@ -16,7 +16,7 @@ impl Plan {
         require(proofs.len() <= 64, "proof count exceeds 64")?;
         let mut ids = BTreeMap::new();
         for (index, proof) in proofs.iter().enumerate() {
-            validate_proof(proof, purpose)?;
+            validate_proof(proof, purpose, false)?;
             if let Some(id) = proof.get("id").and_then(Value::as_str) {
                 require(ids.insert(id, index).is_none(), "duplicate proof id")?;
             }

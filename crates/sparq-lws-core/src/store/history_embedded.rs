@@ -1,6 +1,7 @@
 //! History transactions executed as one embedded actor job and one journal commit.
 use super::*;
 use crate::store::history::{self, TrashEntry, TrashFields, VersionEntry, VersionFields};
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 fn field_update(member: &str, fields: &[(&str, String)]) -> Result<String, SparqError> {
@@ -127,20 +128,29 @@ pub(super) fn versions(
     let Some(original) = original else {
         return versions_selected(graph, None);
     };
+    versions_for(graph, [original])
+}
+
+fn versions_for<'a>(
+    graph: &ActorGraph,
+    originals: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<VersionEntry>, SparqError> {
     // The version directory defines ownership even when the stored original differs.
     // The engine's general prefix index is invalidated on each graph insertion/drop.
     // Seek in the actor's ordered names instead, then fork only those exact graphs.
-    let prefix = history::version_dir(original);
-    let names: Vec<_> = graph
-        .version_members
-        .range(prefix.clone()..)
-        .take_while(|name| {
-            #[cfg(test)]
-            CANDIDATE_NAMES.with(|count| count.set(count.get() + 1));
-            name.starts_with(&prefix)
-        })
-        .map(|name| oxrdf::NamedNode::new_unchecked(name).into())
-        .collect();
+    let mut names = Vec::new();
+    for original in originals {
+        let prefix = history::version_dir(original);
+        let members = graph
+            .version_members
+            .range(prefix.clone()..)
+            .take_while(|name| {
+                #[cfg(test)]
+                CANDIDATE_NAMES.with(|count| count.set(count.get() + 1));
+                name.starts_with(&prefix)
+            });
+        names.extend(members.map(|name| oxrdf::NamedNode::new_unchecked(name).into()));
+    }
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -271,27 +281,68 @@ fn commit_rekey(
     mut updates: Vec<String>,
     op: &str,
 ) -> Result<(), SparqError> {
-    let mut moved = Vec::new();
+    let mut changed = HashSet::new();
     for entry in versions(graph, Some(from))? {
-        let member = history::rekey_member(&entry.member, to);
-        updates.push(meta_update(&member, &entry.meta)?);
-        updates.push(field_update(
-            &member,
-            &[
-                ("original", to.to_string()),
-                ("commitOrder", entry.order.to_string()),
-            ],
-        )?);
-        updates.push(sparql::update_delete_resource(&entry.member)?);
-        moved.push((entry.member, member));
+        rekey_version(&mut updates, &mut changed, entry, to)?;
     }
-    commit(graph, &updates.join(";\n"), op)?;
-    for (old, new) in moved {
-        graph.refresh_version_member(&old);
-        graph.refresh_version_member(&new);
+    commit_version_changes(graph, &updates, op, changed, None)
+}
+
+fn commit_version_changes(
+    graph: &mut ActorGraph,
+    updates: &[String],
+    op: &str,
+    changed: HashSet<String>,
+    scope: Option<Vec<oxrdf::Term>>,
+) -> Result<(), SparqError> {
+    commit_in(graph, &updates.join(";\n"), op, scope)?;
+    for member in changed {
+        graph.refresh_version_member(&member);
     }
     Ok(())
 }
+
+fn rekey_version(
+    updates: &mut Vec<String>,
+    changed: &mut HashSet<String>,
+    entry: VersionEntry,
+    to: &str,
+) -> Result<(), SparqError> {
+    let member = history::rekey_member(&entry.member, to);
+    updates.push(meta_update(&member, &entry.meta)?);
+    updates.push(field_update(
+        &member,
+        &[
+            ("original", to.to_string()),
+            ("commitOrder", entry.order.to_string()),
+        ],
+    )?);
+    updates.push(sparql::update_delete_resource(&entry.member)?);
+    // Multiple snapshot slots can share a name. Writing them to one new
+    // record would overwrite a retained version, so refuse the whole move.
+    if !changed.insert(member) {
+        return Err(SparqError::Backend(
+            "Conflict: duplicate version destination".into(),
+        ));
+    }
+    changed.insert(entry.member);
+    Ok(())
+}
+
+fn trash_fields(member: &str, fields: TrashFields) -> Result<String, SparqError> {
+    let at = timestamp::to_xsd_datetime(fields.trashed_at)
+        .ok_or_else(|| SparqError::Backend("invalid trash date".into()))?;
+    field_update(
+        member,
+        &[
+            ("original", fields.original),
+            ("trashedAt", at),
+            ("deletedBy", fields.deleted_by.unwrap_or_default()),
+            ("deleterCouldRead", fields.deleter_could_read.to_string()),
+        ],
+    )
+}
+
 pub(super) fn move_to_trash(
     graph: &mut ActorGraph,
     iri: &str,
@@ -302,19 +353,9 @@ pub(super) fn move_to_trash(
     let r = sparq_engine::query(graph, &sparql::select_meta(iri)?)
         .map_err(|e| engine_err("trash/current", e))?;
     let meta = meta_from_result(&r)?;
-    let at = timestamp::to_xsd_datetime(fields.trashed_at)
-        .ok_or_else(|| SparqError::Backend("invalid trash date".into()))?;
     let updates = vec![
         meta_update(member, &meta)?,
-        field_update(
-            member,
-            &[
-                ("original", fields.original),
-                ("trashedAt", at),
-                ("deletedBy", fields.deleted_by.unwrap_or_default()),
-                ("deleterCouldRead", fields.deleter_could_read.to_string()),
-            ],
-        )?,
+        trash_fields(member, fields)?,
         copy_body(iri, member)?,
         sparql::update_delete_resource_with_parent(iri, parent)?,
     ];
@@ -330,7 +371,7 @@ pub(super) fn restore(
         sparq_engine::ask(graph, &sparql::ask_exists(iri)?)
             .map_err(|e| engine_err("restore/exists", e))
     };
-    if exists(target)? || !exists(parent)? {
+    if member.ends_with('/') || exists(target)? || !exists(parent)? {
         return Err(SparqError::Backend(
             "Conflict: restore target or parent".into(),
         ));
@@ -343,6 +384,124 @@ pub(super) fn restore(
         sparql::update_delete_resource(member)?,
     ];
     commit_rekey(graph, member, target, updates, "restore_from_trash")
+}
+
+pub(super) fn change_subtree(
+    graph: &mut ActorGraph,
+    tree: &history::Subtree,
+    op: history::SubtreeOp,
+) -> Result<Vec<String>, SparqError> {
+    use history::SubtreeOp;
+    // Moves also check the destination for history from a different lifetime.
+    // Purging private records must leave a reused live URL alone.
+    let originals = tree.nodes.iter().flat_map(|node| {
+        std::iter::once(node.private.as_str())
+            .chain((op != SubtreeOp::Purge).then_some(node.live.as_str()))
+    });
+    let versions = versions_for(graph, originals)?;
+    let plan = tree.plan(
+        op,
+        trash_entry(graph, tree.member())?.as_ref(),
+        |key| {
+            let r = sparq_engine::query(graph, &sparql::select_meta(key)?)
+                .map_err(|e| engine_err("subtree/meta", e))?;
+            match meta_from_result(&r) {
+                Ok(m) => Ok(Some(m)),
+                Err(SparqError::NotFound) => Ok(None),
+                Err(e) => Err(e),
+            }
+        },
+        |key| {
+            let r = sparq_engine::query(graph, &sparql::select_children(key)?)
+                .map_err(|e| engine_err("subtree/children", e))?;
+            r.rows
+                .iter()
+                .map(|row| cell(&r, row, "child").ok_or(SparqError::NotFound))
+                .collect()
+        },
+        versions.iter(),
+    )?;
+    let mut updates = Vec::new();
+    let mut retired = Vec::new();
+    for (from, to, meta) in plan.records {
+        if op == SubtreeOp::Purge {
+            retired.push(meta.blob_key);
+        } else {
+            updates.push(meta_update(&to, &meta)?);
+            updates.push(copy_body(&from, &to)?);
+        }
+        updates.push(sparql::update_delete_resource(&from)?);
+    }
+    let mut changed = HashSet::new();
+    for (entry, to) in plan.versions {
+        if op == SubtreeOp::Purge {
+            retired.push(entry.meta.blob_key);
+            updates.push(sparql::update_delete_resource(&entry.member)?);
+            changed.insert(entry.member);
+        } else {
+            rekey_version(&mut updates, &mut changed, entry, &to)?;
+        }
+    }
+    if let Some(parent_meta) = plan.parent {
+        updates.push(meta_update(&tree.parent, &parent_meta)?);
+        let mut edges = plan.edges;
+        let root = &tree.entry.fields.original;
+        if op == SubtreeOp::Trash {
+            updates.push(sparql::update_remove_child(&tree.parent, root)?);
+            updates.push(trash_fields(tree.member(), tree.entry.fields.clone())?);
+        } else {
+            edges.push((tree.parent.clone(), root.clone()));
+        }
+        for (parent, child) in edges {
+            updates.push(format!(
+                "INSERT DATA {{ GRAPH {} {{ <{}> <{}> {} . }} }}",
+                sparql::iri(&parent)?,
+                sparql::s_record(),
+                sparql::LDP_CONTAINS,
+                sparql::iri(&child)?
+            ));
+        }
+    }
+    // Run the reference checks after the drops, in the same journal commit.
+    // Recovery can then finish even if the caller never sees the result.
+    let scope = reclaim_scope(graph, &updates, &retired)?;
+    updates.extend(retired.iter().map(|key| sparql::update_begin_reclaim(key)));
+    commit_version_changes(graph, &updates, "change_subtree", changed, scope)?;
+    Ok(retired)
+}
+
+/// The named graphs a request of `updates` followed by the reference checks of `retired` can
+/// observe or change, when that is fewer than every graph.
+///
+/// The checks read every graph, but only a graph that names one of the keys now, or that
+/// `updates` names, can name one once `updates` has run. A fork of those graphs (every slot of
+/// each name) gives the checks the answer the whole dataset would. An in-memory graph updates in
+/// place and takes no fork, so it gets no scope.
+fn reclaim_scope(
+    graph: &ActorGraph,
+    updates: &[String],
+    retired: &[String],
+) -> Result<Option<Vec<oxrdf::Term>>, SparqError> {
+    if retired.is_empty() || !graph.is_directory_backed() {
+        return Ok(None);
+    }
+    let request = sparq_engine::parse_update_rec2013(&updates.join(";\n"))
+        .map_err(|e| engine_err("subtree/scope", e))?;
+    let Some(written) = sparq_engine::update_graph_scope(&request) else {
+        return Ok(None);
+    };
+    let r = sparq_engine::query(graph, &sparql::select_blob_referencing_graphs(retired))
+        .map_err(|e| engine_err("subtree/references", e))?;
+    let reclaiming = oxrdf::NamedNode::new_unchecked(sparql::RECLAIMING).into();
+    let mut seen = HashSet::new();
+    Ok(Some(
+        written
+            .into_iter()
+            .chain(r.rows.into_iter().flatten().flatten())
+            .chain([reclaiming])
+            .filter(|name| seen.insert(name.clone()))
+            .collect(),
+    ))
 }
 
 pub(super) fn expired(

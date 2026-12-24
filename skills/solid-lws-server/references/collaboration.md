@@ -3,7 +3,7 @@
 Build the native server with `--features crdt-sync`. This default-off feature
 mounts the same Yjs service in both modes; the native container image enables it.
 It is independent of the RDF CRDT capability crates. A mounted service advertises
-`https://jeswr.org/ns/solid-sd#CrdtSyncService`, with `profile` pointing to
+`https://jeswr.org/ns/solid-sd#CrdtSyncService`, with `dcterms:conformsTo` naming
 `https://jeswr.org/ns/solid-sd#y-protocol-v1`, its ticket URL as `serviceEndpoint`
 and its socket template as `roomTemplate`.
 
@@ -129,7 +129,17 @@ Loading and compaction do not hold the service-wide room admission lock during
 storage operations. Reload also reads storage outside the room lock, so connected
 peers can edit, exchange awareness and sync while a listing is pending. Its refreshed
 inventory preserves files recorded during the read and recomputes retained bytes
-and update counts. A room being unloaded refuses new joins until retirement ends.
+and update counts. If a listed member read returns `Fault::NotFound`, the room
+loader refreshes the listing once to pick up any replacement snapshot. After
+reading the refreshed listing, it checks omitted names from both the room's
+inventory and the entire first listing, even on initial join. Each readable
+log counts once toward `MAX_LOG_FILES`. Other read failures and a second
+missing listed member end the attempt. If a retry cannot fit after a refresh,
+the relay keeps the attempted keys and checks again after backoff.
+Compaction reuses a lone snapshot only when merging the live document into
+it leaves the snapshot unchanged, including its deletions. Otherwise the
+relay writes the merged state before cleanup.
+A room being unloaded refuses new joins until retirement ends.
 
 Limits can be set before router assembly. Library embedders may set
 `LdpState::crdt_limits` or `LwsConfig::crdt_limits` using

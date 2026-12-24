@@ -142,6 +142,16 @@ jsonld-contexts = ["jsonld", "dep:oxjsonld", "dep:js-sys"]
 # `sparq-engine/regex` and get them back (CONTAINS/STRSTARTS/STRENDS/LCASE/... are always
 # present — they are not behind this feature). OFF by default; the lean bundle is unchanged.
 regex = ["sparq-engine/regex"]
+# OPT-IN `MD5` / `SHA1` / `SHA256` / `SHA384` / `SHA512` in the browser. Same story as
+# `regex`: `sparq-engine`'s `digest` feature is default-ON for native but off here, so the
+# hash builtins are compiled OUT by default. Turn this on to forward to `sparq-engine/digest`.
+# OFF by default; the lean bundle is unchanged.
+digest = ["sparq-engine/digest"]
+# OPT-IN `NOW()` / `RAND()` / `UUID()` / `STRUUID()` in the browser. wasm32 has no std clock
+# or OS RNG, so the engine reads the clock from js-sys `Date` and entropy from getrandom's
+# `wasm_js` backend (crypto.getRandomValues) — both already in this crate's wasm graph. OFF by
+# default; the lean bundle is unchanged.
+volatile-builtins = ["sparq-engine/wasm-volatile-builtins"]
 # sq-fe1s: expose `sparq-engine`'s pretty Turtle / TriG writers as the
 # `Store::serialize(format, …)` wasm binding (so a browser store can emit a readable
 # Turtle/TriG document of its contents, not just the flat N-Triples `queryQuads` returns).

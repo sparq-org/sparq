@@ -181,12 +181,16 @@ pub fn trust_member_digest(member: &TrustMember) -> Result<Word, Error> {
     if !member.key.is_prime_order() {
         return Err(Error::Invalid("issuer key".into()));
     }
-    let assertion = NamedNode::new_unchecked("https://w3id.org/security#assertionMethod");
     let key = poseidon2::hash(&[suite::suite_id(), member.key.0.x, member.key.0.y]);
+    trust_leaf(&member.issuer, &member.verification_method, key)
+}
+
+pub(crate) fn trust_leaf(issuer: &NamedNode, method: &NamedNode, key: Fr) -> Result<Word, Error> {
+    let assertion = NamedNode::new_unchecked("https://w3id.org/security#assertionMethod");
     Ok(suite::field_bytes(poseidon2::hash(&[
         Fr::from(KEY_SET_LEAF),
-        field(issuer_encoding(&member.issuer)?)?,
-        field(issuer_encoding(&member.verification_method)?)?,
+        field(issuer_encoding(issuer)?)?,
+        field(issuer_encoding(method)?)?,
         key,
         field(issuer_encoding(&assertion)?)?,
     ])))
@@ -524,7 +528,7 @@ mod tests {
     #[test]
     fn issued_credential_trust_member_matches_noir_vector() {
         let key = suite::keypair_from_seed(&[1; 32]);
-        let document = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:1> .\n";
+        let document = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:1> .\n";
         let configuration = "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <urn:method:1> .\n<urn:proof> <http://purl.org/dc/terms/created> \"1970-01-01T00:00:00.101Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n";
         let credential =
             suite::issue_deterministic(document, configuration, &key, &[31; 32]).unwrap();

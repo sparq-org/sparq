@@ -1,4 +1,8 @@
-//! Executor-only native journal comparison for the production exact image.
+//! Executor-only native journal comparison for the exact and authenticated images.
+#[cfg(feature = "authenticated-rdf")]
+#[path = "../tests/support/authenticated_rdf.rs"]
+mod fixture;
+
 use risc0_zkvm::{Executor, ExecutorEnv, ExternalProver};
 use serde::Serialize;
 use serde_json::json;
@@ -6,8 +10,7 @@ use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model as model;
 use std::path::PathBuf;
 
-fn execute<T: Serialize, J: Serialize>(version: u32, witness: &T, native: &J) {
-    let artifact = sparq_proved_evaluator_methods::SPARQ_EXACT_GUEST_ELF;
+fn execute<T: Serialize, J: Serialize>(artifact: &[u8], version: u32, witness: &T, native: &J) {
     let words = risc0_zkvm::serde::to_vec(witness).unwrap();
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let expected: Vec<u8> = risc0_zkvm::serde::to_vec(native)
@@ -37,6 +40,7 @@ fn execute<T: Serialize, J: Serialize>(version: u32, witness: &T, native: &J) {
 }
 
 fn main() {
+    let exact = sparq_proved_evaluator_methods::SPARQ_EXACT_GUEST_ELF;
     let witness = model::Witness {
         request: model::Request {
             version: model::VERSION,
@@ -53,6 +57,7 @@ fn main() {
         },
     };
     execute(
+        exact,
         model::VERSION,
         &witness,
         &model::evaluate(&witness).unwrap(),
@@ -75,8 +80,20 @@ fn main() {
         },
     };
     execute(
+        exact,
         model::v2::VERSION,
         &witness,
         &model::v2::evaluate(&witness).unwrap(),
     );
+
+    #[cfg(feature = "authenticated-rdf")]
+    {
+        let witness = fixture::p256_witness([47; 32]);
+        execute(
+            sparq_proved_evaluator::embedded_authrdf_artifact(),
+            model::authenticated_rdf::VERSION,
+            &witness,
+            &model::authenticated_rdf::evaluate(&witness).unwrap(),
+        );
+    }
 }

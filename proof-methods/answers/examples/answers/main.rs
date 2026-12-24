@@ -11,25 +11,16 @@ fn main() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("sparq_noir_query_crs"));
     let host = args.next().map(std::path::PathBuf::from);
-    let image = args.next().map_or(IMAGE, |path| {
-        #[derive(serde::Deserialize)]
-        struct Pin {
-            image_id: [u32; 8],
-        }
-        let file = std::fs::File::open(path).expect("read approved image pin");
-        serde_json::from_reader::<_, Pin>(file)
-            .expect("parse approved image pin")
-            .image_id
+    let image = args.next().map_or_else(example_image, |path| {
+        image_pin(std::fs::File::open(path).expect("read approved image pin"))
     });
-    let vm = ZkVm::new(
-        image,
-        host.clone().unwrap_or_else(|| {
-            std::env::current_exe()
-                .unwrap()
-                .with_file_name("answer_receipt")
-        }),
-    );
-    let dev = ZkVm::development();
+    let helper = host.clone().unwrap_or_else(|| {
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name("answer_receipt")
+    });
+    let vm = VM_SUITES.map(|suite| ZkVm::new(image, &helper).with_suite(suite));
+    let dev = VM_SUITES.map(|suite| ZkVm::development().with_suite(suite));
     let tmp = tempfile::tempdir().unwrap();
     let compiler = compiler(tmp.path(), &crs);
     let (wallet, keys) = bank();
@@ -42,54 +33,81 @@ fn main() {
             Q1,
         ),
         ("Positive · any amount above 1300?", POSITIVE),
+        ("SELECT · payment amounts", AMOUNTS),
     ] {
         println!(
-            "\n{name}\n{:<52} {:<10} {:<36} {:>9}  learned",
-            "method", "result", "decision", "bytes"
+            "\n{name}\n{:<52} {:<30} {:<10} {:<36} {:>9}  learned",
+            "method", "cryptosuite", "result", "decision", "bytes"
         );
-        let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
+        let merkle = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
+        let circuit = Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES);
         let mut methods = DISCLOSURE_METHODS.to_vec();
-        methods.push(&vm);
-        if host.is_none() {
-            methods.push(&dev);
+        for method in &vm {
+            methods.push(method);
         }
-        match &circuit {
-            Ok(m) => methods.push(m),
-            Err(e) => println!(
-                "{:<52} {:<10} {:<36} {:>9}  -",
-                sparq_zk_query::request::METHOD,
-                "-",
-                format!("refused {e:?}"),
-                0
-            ),
+        if host.is_none() {
+            for method in &dev {
+                methods.push(method);
+            }
+        }
+        for method in [&merkle, &circuit].into_iter().flatten() {
+            methods.push(method);
         }
         let req = request(q, &keys, &methods);
-        for method in methods {
-            let d = method.declaration();
-            let (result, decision, bytes, learned) = match prove(method, &req, &wallet, &options())
-            {
-                Err(e) => ("-".into(), format!("refused {e:?}"), 0, "-"),
-                Ok(p) => {
-                    let encoded = p.encode();
-                    let decision =
-                        match verify(method, &req, &encoded, &verifier(&Store::default())) {
-                            Ok(_) => "accepted".into(),
-                            Err(e) => format!("refused {e:?}"),
-                        };
-                    let learned = match d.disclosure {
-                        Disclosure::Credentials => "credentials",
-                        Disclosure::OnlyResult => "only R",
-                        Disclosure::Signatures => "R and signatures",
-                        Disclosure::MatchingStatements => "disclosed statements",
-                        Disclosure::MaskedStatements => "masked statements and bounds",
+        let mut iris = std::collections::BTreeSet::from([sparq_zk_query::request::METHOD]);
+        iris.extend(req.methods.iter().map(|d| d.iri));
+        for iri in iris {
+            for issuer in &keys {
+                let suite = issuer.key.suite();
+                let method = methods
+                    .iter()
+                    .zip(&req.methods)
+                    .find(|(_, d)| d.iri == iri && d.suite == suite)
+                    .map(|(method, _)| *method);
+                let Some(method) = method else {
+                    let error = match (&issuer.key, iri) {
+                        (Key::Schnorr(_), sparq_zk_query::request::METHOD) => merkle.as_ref().err(),
+                        (Key::P256Rdfc(_), sparq_zk_query::request::METHOD) => {
+                            circuit.as_ref().err()
+                        }
+                        _ => None,
                     };
-                    (format!("{:?}", p.result), decision, encoded.len(), learned)
-                }
-            };
-            println!(
-                "{:<52} {:<10} {:<36} {:>9}  {learned}",
-                d.iri, result, decision, bytes
-            );
+                    let reason =
+                        error.map_or_else(|| "UnsupportedCryptosuite".into(), |e| format!("{e:?}"));
+                    println!(
+                        "{iri:<52} {suite:<30} {:<10} {:<36} {:>9}  -",
+                        "-",
+                        format!("refused {reason}"),
+                        0
+                    );
+                    continue;
+                };
+                let (result, decision, bytes, learned) =
+                    match prove(method, &req, &wallet, &options()) {
+                        Err(e) => ("-".into(), format!("refused {e:?}"), 0, "-"),
+                        Ok(p) => {
+                            let encoded = p.encode();
+                            let decision = match verify(
+                                method,
+                                &req,
+                                &encoded,
+                                &verifier(&Store::default()),
+                            ) {
+                                Ok(checked) => format!("accepted {:?}", checked.result_kind),
+                                Err(e) => format!("refused {e:?}"),
+                            };
+                            let learned = match method.declaration().disclosure {
+                                Disclosure::Credentials => "credentials",
+                                Disclosure::OnlyResult => "only R",
+                                Disclosure::Signatures => "R and signatures",
+                                Disclosure::MatchingStatements => "disclosed statements",
+                                Disclosure::MaskedStatements => "masked statements and bounds",
+                            };
+                            (format!("{:?}", p.result), decision, encoded.len(), learned)
+                        }
+                    };
+                println!("{iri:<52} {suite:<30} {result:<10} {decision:<36} {bytes:>9}  {learned}");
+            }
         }
     }
 }

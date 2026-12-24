@@ -5,8 +5,7 @@
 //! each rejection here is enforced by the guest image itself. A rejection counts
 //! only when one SDK error-chain entry equals the guest's own abort exactly, after
 //! a positive execution on the same executor. Any other executor failure,
-//! including the session ceiling, fails the test. Not yet run at the current
-//! checkpoint; the V5 guest is unbuilt.
+//! including the session ceiling, fails the test.
 #![cfg(feature = "authenticated-rdf")]
 
 #[path = "support/authenticated_rdf.rs"]
@@ -25,9 +24,7 @@ use std::path::PathBuf;
 const AUTH_ABORT: &str = "Guest panicked: bounded authenticated-RDF relation rejected";
 /// The exact V1–V3 guest's abort (`methods/guest`), rendered the same way.
 const EXACT_ABORT: &str = "Guest panicked: bounded exact-dataset relation rejected";
-/// The production prover's limits: `1 << 25` session cycles, `2^20` segments.
-///
-/// Whether valid V5 witnesses fit this ceiling has not been measured.
+/// Existing controls use the ordinary prover budget.
 const SESSION_LIMIT: u64 = 1 << 25;
 const SEGMENT_LIMIT_PO2: u32 = 20;
 const NONCE: [u8; 32] = [0x4b; 32];
@@ -53,9 +50,9 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-fn environment(input: &[u8]) -> ExecutorEnv<'_> {
+fn environment(input: &[u8], limit: u64) -> ExecutorEnv<'_> {
     ExecutorEnv::builder()
-        .session_limit(Some(SESSION_LIMIT))
+        .session_limit(Some(limit))
         .segment_limit_po2(SEGMENT_LIMIT_PO2)
         .write_slice(input)
         .build()
@@ -64,8 +61,12 @@ fn environment(input: &[u8]) -> ExecutorEnv<'_> {
 
 /// Executes raw input; requires `Halted(0)` and returns the committed journal bytes.
 fn accepted(input: &[u8], artifact: &[u8], label: &str) -> risc0_zkvm::Journal {
+    accepted_in(environment(input, SESSION_LIMIT), artifact, label)
+}
+
+fn accepted_in(env: ExecutorEnv<'_>, artifact: &[u8], label: &str) -> risc0_zkvm::Journal {
     let session = executor()
-        .execute(environment(input), artifact)
+        .execute(env, artifact)
         .unwrap_or_else(|error| panic!("{label}: positive execution failed: {error:#}"));
     assert_eq!(session.exit_code, ExitCode::Halted(0), "{label}");
     session.journal
@@ -73,7 +74,11 @@ fn accepted(input: &[u8], artifact: &[u8], label: &str) -> risc0_zkvm::Journal {
 
 /// Requires one error-chain entry to equal `abort`; any other failure fails.
 fn rejected(input: &[u8], artifact: &[u8], abort: &str, label: &str) {
-    let Some(error) = executor().execute(environment(input), artifact).err() else {
+    rejected_in(environment(input, SESSION_LIMIT), artifact, abort, label);
+}
+
+fn rejected_in(env: ExecutorEnv<'_>, artifact: &[u8], abort: &str, label: &str) {
+    let Some(error) = executor().execute(env, artifact).err() else {
         panic!("{label}: produced a journal");
     };
     // Not a substring: an IPC error, timeout, session limit, OOM or another
@@ -219,7 +224,7 @@ fn actual_authrdf_guest_rejects_forged_spliced_and_unauthorized_credentials() {
     cases.push(("verification_method_mismatch", other_method));
     let mut rekeyed = base();
     rekeyed.request.policy.authorization[0].public_key =
-        fixture::hex(fixture::RFC8032_TEST1_PUBLIC_KEY);
+        fixture::hex::<32>(fixture::RFC8032_TEST1_PUBLIC_KEY).to_vec();
     cases.push(("other_authorized_key", rekeyed));
     // Anchors and blinding.
     let mut wrong_anchor = base();
@@ -304,7 +309,7 @@ fn actual_authrdf_guest_rejects_noncanonical_and_foreign_wire_forms() {
     invalid.push(("truncated".into(), truncated));
     // One word past the raw bound; the guest must refuse it before decoding.
     let mut oversized = bytes(&original);
-    oversized.resize(auth::MAX_WITNESS_BYTES + 4, 0);
+    oversized.resize(auth::MAX_WITNESS_BYTES.max(auth::MAX_SD_WITNESS_BYTES) + 4, 0);
     invalid.push(("oversized".into(), oversized));
     for short in [Vec::new(), vec![5], vec![5, 0, 0], vec![5, 0, 0, 0, 0]] {
         invalid.push((format!("unframed_{}_bytes", short.len()), short));
@@ -343,6 +348,7 @@ fn actual_exact_guest_rejects_v5_input_and_still_accepts_v3() {
 #[test]
 #[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
 fn actual_authrdf_guest_binds_open_signing_keys() {
+    use sha2::{Digest, Sha256};
     use sparq_proved_evaluator::authenticated_rdf::OpenIssuerRequest;
 
     let mut witness = fixture::witness(fixture::ASK_ISSUER, DatasetAuthority::HolderDeclared, NONCE);
@@ -376,4 +382,111 @@ fn actual_authrdf_guest_binds_open_signing_keys() {
     let mut changed = disclosed;
     changed[0].verification_method = fixture::OTHER_VM.into();
     assert!(auth::bind_journal(&journal, &request.guest_request(&changed).unwrap()).is_err());
+
+    // Check the revealed message itself against independently escaped N-Quads.
+    witness.request.authority = DatasetAuthority::HolderDeclared;
+    witness.dataset.credentials[0]
+        .document
+        .push_str("_:x <urn:p> \"\u{fffe}\u{ffff}\" .\n");
+    let canonical = format!(
+        "{}_:c14n0 <urn:p> \"\\uFFFE\\uFFFF\" .\n",
+        fixture::W3C_DOCUMENT
+    );
+    let expected = [
+        Sha256::digest(fixture::W3C_PROOF),
+        Sha256::digest(canonical),
+    ]
+    .concat();
+    let journal: auth::Journal = accepted(
+        &bytes(&words(&witness)),
+        embedded_authrdf_artifact(),
+        "Appendix A",
+    )
+    .decode()
+    .unwrap();
+    assert_eq!(journal.signed_messages[0].message, expected);
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+}
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_checks_p256_inside_the_image() {
+    let mut witness = fixture::p256_witness(NONCE);
+    let artifact = embedded_authrdf_artifact();
+    let journal: auth::Journal = accepted(&bytes(&words(&witness)), artifact, "P-256")
+        .decode()
+        .unwrap();
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+    for (label, bytes_for_key) in fixture::other_p256_encodings() {
+        let mut changed = witness.clone();
+        changed.request.policy.authorization[0].public_key = bytes_for_key;
+        rejected(&bytes(&words(&changed)), artifact, AUTH_ABORT, label);
+    }
+    let mut altered = witness.clone();
+    altered.dataset.credentials[0].document = fixture::W3C_DOCUMENT.replace("School", "College");
+    let mut forged = witness.clone();
+    forged.dataset.credentials[0].signature[0] ^= 1;
+    witness.request.policy.authorization[0].public_key[0] ^= 1;
+    for (label, bad) in [
+        ("document", altered),
+        ("signature", forged),
+        ("key", witness),
+    ] {
+        rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
+    }
+}
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_checks_mldsa44_inside_the_image() {
+    let witness = fixture::insurance(3, NONCE);
+    let artifact = embedded_authrdf_artifact();
+    let journal: auth::Journal = accepted(&bytes(&words(&witness)), artifact, "ML-DSA-44")
+        .decode()
+        .unwrap();
+    fixture::check_insurance(&witness, &journal, true);
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+
+    let mut altered = witness.clone();
+    let document = &mut altered.dataset.credentials[0].document;
+    *document = document.replace("\"3\"", "\"4\"");
+    assert_ne!(*document, witness.dataset.credentials[0].document);
+    let mut forged = witness;
+    forged.dataset.credentials[1].signature[0] ^= 1;
+    for (label, bad) in [("document", altered), ("signature", forged)] {
+        rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
+    }
+}
+
+#[path = "../../model/tests/support/issuance.rs"]
+mod issuance;
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_checks_compact_and_base_proofs() {
+    let artifact = embedded_authrdf_artifact();
+    for witness in issuance::cases() {
+        let suite = witness.request.policy.cryptosuite;
+        let label = suite.name();
+        let limit = sparq_proved_evaluator::authenticated_rdf::session_limit(suite);
+        let journal: auth::Journal = accepted_in(
+            environment(&bytes(&words(&witness)), limit),
+            artifact,
+            label,
+        )
+        .decode()
+        .unwrap();
+        assert_eq!(journal, auth::evaluate(&witness).unwrap());
+        assert_eq!(journal.result, Expect::Ask(true).result());
+        for bad in issuance::controls(&witness) {
+            rejected_in(
+                environment(&bytes(&words(&bad)), limit),
+                artifact,
+                AUTH_ABORT,
+                label,
+            );
+        }
+    }
 }

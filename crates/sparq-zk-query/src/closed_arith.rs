@@ -1,10 +1,11 @@
 //! Host mirror of the shared exact expression bucket over checked suite keys.
 //! Values use signed scaled magnitudes; errors and capacity refusals remain distinct.
 use crate::{
-    interp::{Cell, Word},
+    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES, LANGUAGE_STRING_DATATYPE},
     plan::{Compare, Slot, Var},
     Error,
 };
+use sparq_merkle_suite::keys::key_class;
 use sparq_zk::field::{field_from_hex_str_strict, field_to_be_bytes_32, Fr};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Integer {
@@ -47,6 +48,14 @@ fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
     let magnitude = u128::from_be_bytes(bytes[16..].try_into().unwrap()) as i128;
     checked(if negative { -magnitude } else { magnitude })
 }
+// Comparisons consume a scaled value, never a materialized numeric literal.
+// Keep raw term kinds until we know whether the consumer is arithmetic or '='.
+enum Operand {
+    Number(i128),
+    NonNumeric,
+    Error,
+}
+
 impl Integer {
     pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
         match self {
@@ -78,7 +87,7 @@ impl Integer {
         else {
             return;
         };
-        let Ok((n, false)) = self.evaluate(&[], &[], &params) else {
+        let Ok(Operand::Number(n)) = self.evaluate(&[], &[], &params) else {
             return;
         };
         let magnitude = Fr::from(n.unsigned_abs());
@@ -112,7 +121,7 @@ impl Integer {
         vars: &[Var],
         row: &[Cell],
         params: &[Option<Cell>],
-    ) -> Result<(i128, bool), Error> {
+    ) -> Result<Operand, Error> {
         Ok(match self {
             Self::Term(s) => {
                 let c = match s {
@@ -123,19 +132,23 @@ impl Integer {
                     Slot::Parameter(p) => params[*p as usize].expect("term"),
                 };
                 if !c.bound {
-                    return Ok((0, true));
+                    return Ok(Operand::Error);
                 }
-                if c.key_class == 127 {
+                if c.key_class == key_class::UNREPRESENTABLE {
                     return Err(Error::Capacity("numeric capacity".into()));
                 }
-                let types =
-                    crate::interp_closed_group::IntegerCodec::new(crate::credential::SuiteEncoder)?;
-                use crate::interp_closed_group::NumericCodec;
-                if c.kind != 3
-                    || c.key_class != 1
-                    || ![types.types().integer_dt, types.types().decimal_dt].contains(&c.dt)
+                if c.key_class == key_class::DOUBLE {
+                    return Err(Error::Unsupported("floating-point arithmetic".into()));
+                }
+                if matches!(c.kind, 1 | 2)
+                    || c.dt == *LANGUAGE_STRING_DATATYPE
+                    || matches!(c.key_class, 3..=8)
                 {
-                    return Ok((0, true));
+                    return Ok(Operand::NonNumeric);
+                }
+                let integer = INTEGER_DATATYPES.contains(&c.dt);
+                if c.key_class != key_class::DECIMAL || !(integer || c.dt == *DECIMAL_DATATYPE) {
+                    return Ok(Operand::Error);
                 }
                 let mut key = c.key;
                 if key[0] != 0 || key[1] != 1 {
@@ -145,28 +158,26 @@ impl Integer {
                 let negative = key < field_to_be_bytes_32(&offset());
                 let n = field(key) - offset();
                 let n = signed(if negative { -n } else { n }, negative)?;
-                if c.dt == types.types().integer_dt && n % SCALE != 0 {
+                if integer && n % SCALE != 0 {
                     return Err(Error::Invalid("fractional integer key".into()));
                 }
-                (n, false)
+                Operand::Number(n)
             }
             Self::Add(a, b) | Self::Subtract(a, b) | Self::Multiply(a, b) => {
-                let (a, ae) = a.evaluate(vars, row, params)?;
-                let (b, be) = b.evaluate(vars, row, params)?;
-                if ae || be {
-                    (0, true)
-                } else {
-                    let value = match self {
-                        Self::Add(..) => checked(a + b)?,
-                        Self::Subtract(..) => checked(a - b)?,
-                        _ => {
-                            let magnitude = Fr::from(a.unsigned_abs()) * Fr::from(b.unsigned_abs())
-                                / Fr::from(SCALE as u128);
-                            signed(magnitude, (a < 0) ^ (b < 0))?
-                        }
-                    };
-                    (value, false)
-                }
+                let a = a.evaluate(vars, row, params)?;
+                let b = b.evaluate(vars, row, params)?;
+                let (Operand::Number(a), Operand::Number(b)) = (a, b) else {
+                    return Ok(Operand::Error);
+                };
+                Operand::Number(match self {
+                    Self::Add(..) => checked(a + b)?,
+                    Self::Subtract(..) => checked(a - b)?,
+                    _ => {
+                        let magnitude = Fr::from(a.unsigned_abs()) * Fr::from(b.unsigned_abs())
+                            / Fr::from(SCALE as u128);
+                        signed(magnitude, (a < 0) ^ (b < 0))?
+                    }
+                })
             }
         })
     }
@@ -210,8 +221,18 @@ impl Comparison {
         row: &[Cell],
         params: &[Option<Cell>],
     ) -> Result<(bool, bool), Error> {
-        let (a, ae) = self.left.evaluate(vars, row, params)?;
-        let (b, be) = self.right.evaluate(vars, row, params)?;
+        let a = self.left.evaluate(vars, row, params)?;
+        let b = self.right.evaluate(vars, row, params)?;
+        let (a, b) = match (a, b) {
+            (Operand::Number(a), Operand::Number(b)) => (a, b),
+            (Operand::NonNumeric, Operand::Number(_))
+            | (Operand::Number(_), Operand::NonNumeric)
+                if self.op == Compare::Equal =>
+            {
+                return Ok((false, false))
+            }
+            _ => return Ok((false, true)),
+        };
         Ok((
             match self.op {
                 Compare::Equal => a == b,
@@ -220,7 +241,7 @@ impl Comparison {
                 Compare::Greater => a > b,
                 Compare::GreaterOrEqual => a >= b,
             },
-            ae || be,
+            false,
         ))
     }
 }

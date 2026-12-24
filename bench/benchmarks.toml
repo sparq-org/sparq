@@ -2203,3 +2203,17 @@ pinning = "draft-irtf-cfrg-bbs-signatures-15 and Cargo.lock"
 records_to = "test output"
 featured = false
 status = "ok"
+
+[[benchmark]]
+id = "vc-holder"
+name = "Standard benchmarks as per-holder credentials (LUBM, WatDiv) across the proof methods"
+category = "zk"
+measures = "per query and credential set: each proof method's admission or refusal reason; when timed, issuer, holder and verifier time and presentation bytes, circuit proving and verification, and plain-engine baselines over the same data and over the whole dataset"
+invoke = "see bench/vc-holder/README.md (credentialise.py, then the bench_holder example, circuit.py and baseline.py)"
+source = "bench/vc-holder/{credentialise.py,baseline.py,circuit.py,queries/*/*.rq,README.md}; proof-methods/answers/examples/bench_holder/main.rs"
+dataset = "LUBM(1) seed 0 (bench/lubm/gen.sh) and WatDiv SF=1 seed 1 (bench/watdiv/gen.sh), partitioned into issuer-signed per-entity credentials; regenerable, outside the tree"
+quiet_box_sensitive = true
+pinning = "the generators' pins, credentialise.py's deterministic holder choice, Cargo.lock, pinned nargo/bb, pyoxigraph and engine image digests"
+records_to = "stdout SPARQ-BENCH-RESULT JSON lines"
+featured = false
+status = "ok"

@@ -101,6 +101,9 @@ pub struct Program {
 /// Emit a plan alone for key derivation, or solve it using authorized inputs.
 /// This low-level interface performs no request authentication.
 pub fn emit(plan: &Plan, input: Option<BackendWitness<'_>>) -> Result<Program, Error> {
+    if plan.opening_profile().ecdsa_bounds().is_some() {
+        return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+    }
     if let Some(w) = &input {
         w.evidence.check_slots(plan, w.credentials)?;
     }
@@ -160,15 +163,16 @@ impl Backend {
         pin()?;
         let source = work.join("program.json");
         fs::write(&source, program.artifact.to_string()).map_err(infra)?;
-        let mut cmd = Command::new("bb");
         if let Some(witness) = &program.witness {
             let path = work.join("witness.gz");
             fs::write(&path, witness).map_err(infra)?;
-            cmd.arg("prove").arg("-w").arg(path).arg("--write_vk");
-        } else {
-            cmd.arg("write_vk");
+            return CircuitProver::new(work)
+                .with_crs_path(&self.0)
+                .prove_witness_into(&source, &path, work)
+                .map_err(|_| infra("ACIR proof generation failed"));
         }
-        let out = cmd
+        let out = Command::new("bb")
+            .arg("write_vk")
             .arg("-b")
             .arg(source)
             .arg("-o")

@@ -126,6 +126,23 @@ pub fn assert_engine_with_encoder(
     assert_engine_on_graph(query, &graph, actual, encoder);
 }
 
+#[allow(dead_code)]
+pub fn assert_engine_graph(query: &str, rdf: &str, actual: &sparq_zk_query::answer::Answer) {
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    let quads = sparq_engine::construct(&graph, query)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
+        .collect::<Vec<_>>();
+    let ntriples =
+        sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None).unwrap();
+    assert_eq!(
+        actual,
+        &sparq_zk_query::answer::Answer::Construct { ntriples },
+        "{query}"
+    );
+}
+
 pub fn assert_engine_on_graph(
     query: &str,
     graph: &sparq_core::Graph,
@@ -136,6 +153,7 @@ pub fn assert_engine_on_graph(
     let expected: serde_json::Value =
         serde_json::from_str(&sparq_engine::query_json(graph, query).unwrap()).unwrap();
     match actual {
+        ResultValue::Construct(_) => panic!("compare the released graph with the graph oracle"),
         ResultValue::Ask(value) => {
             assert_eq!(Some(*value), expected["boolean"].as_bool(), "{query}")
         }
@@ -204,6 +222,38 @@ pub fn assert_engine_on_graph(
     }
 }
 
+/// Change one filter's cardinality independently of the answer and request.
+#[allow(dead_code)]
+pub fn assert_filter_controls(
+    prover: &sparq_zk_compose::driver::ProgramProver,
+    plan: &sparq_zk_query::plan::Plan,
+    trace: &sparq_zk_query::interp::Trace,
+    honest: &str,
+    render: impl Fn(&sparq_zk_query::interp::Trace, u8) -> String,
+) {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let (filter, node) = plan
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(n.operator, Operator::Closed(ClosedOperator::Filter { .. })))
+        .max_by_key(|(i, _)| trace.tables[*i].rows.len())
+        .unwrap();
+    let mut changed = trace.clone();
+    let rows = &mut changed.tables[filter].rows;
+    if rows.pop().is_none() {
+        rows.push(vec![Cell::default(); node.output.variables.len()]);
+    }
+    assert_execution_refused(
+        prover,
+        &render(&changed, 7),
+        "altered_filter",
+        "operator length",
+    );
+    assert_result_refused(prover, trace, |changed| render(changed, 7));
+    assert_digest_refused(prover, honest, &render(trace, 8));
+}
+
 #[allow(dead_code)]
 pub fn assert_result_refused(
     prover: &sparq_zk_compose::driver::ProgramProver,
@@ -213,6 +263,14 @@ pub fn assert_result_refused(
     use sparq_zk_query::interp::ResultValue;
     let mut changed = trace.clone();
     let diagnostic = match &mut changed.result {
+        ResultValue::Construct(rows) => {
+            if rows.pop().is_some() {
+                "CONSTRUCT missing triple"
+            } else {
+                rows.push(vec![FixtureEncoder.encode(&iri("urn:extra")).unwrap(); 3]);
+                "CONSTRUCT extra triple"
+            }
+        }
         ResultValue::Ask(value) => {
             *value = !*value;
             "ASK result"
@@ -424,7 +482,7 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
             for (left, right) in [(lhs, rhs), (rhs, lhs)] {
                 cases.push((
                     format!("ASK {{ FILTER(!({left} = {right})) }}"),
-                    expected && rhs != "\"a\"@en",
+                    true,
                     expected,
                 ));
             }
@@ -445,9 +503,18 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
     ] {
         cases.push((
             format!("ASK {{ FILTER(!({lhs} = {rhs})) }}"),
-            expected && !lhs.ends_with("@en"),
+            expected,
             expected,
         ));
     }
     cases
 }
+
+#[allow(dead_code)]
+pub const LANGUAGE_FILTERS: [&str; 5] = [
+    "?x != 1",
+    "?x NOT IN (2)",
+    r#"! (?x = "a")"#,
+    r#"! (?x IN (1, "a"))"#,
+    r#"! (?x = 1 && ?x = "a")"#,
+];

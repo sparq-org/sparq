@@ -61,6 +61,20 @@ fn hash_is_bucket_independent_and_length_bound() {
     assert((a == b) & (b == c));
     assert(a != hash_bytes(TERM_DOMAIN, BoundedVec::<u8, crate::suite_constants::LEXICAL_SHORT>::from_array([97, 98, 99, 0])));
 }
+#[test(should_fail_with = "duplicate credential content")]
+fn different_tree_salts_and_capacities_still_give_one_credential() {
+    let qs = sorted();
+    let (root_a, a) = crate::suite::credential_root_and_content(qs,
+        [leaf_salt(7, 0), leaf_salt(7, 1)], 7, 2);
+    let larger = [qs[0], qs[1], [padding(); 4], [padding(); 4]];
+    let (root_b, b) = crate::suite::credential_root_and_content(larger,
+        [leaf_salt(8, 0), leaf_salt(8, 1), 0, 0], 8, 2);
+    let m = signed_message(7, 2, root_a, config(), 0);
+    let n = signed_message(8, 2, root_b, config(), 0);
+    assert((root_a != root_b) & (m != n) & (a == b));
+    crate::ops_core_statement::check_suite_dataset([m, n], [1, 1], [[a, 0], [b, 0]], 2, [0; 32], [0; 32]);
+}
+
 #[test]
 fn tree_root_is_capacity_independent() {
     let qs = sorted();

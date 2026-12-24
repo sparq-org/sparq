@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-19
+
+A patch release that makes the published `@sparq-org/sparq` wasm and wasm-node bundles
+evaluate REGEX/REPLACE, the hash builtins, NOW/RAND/UUID/STRUUID and the `xsd:date` cast. It
+also carries every change merged since 0.1.8, listed below. This entry does not mean the
+release is published: verify the tagged run and every registry and release artifact.
+crates.io publication still waits on the bootstrap.
+
 ### Added
+
+- **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
+  `REGEX`/`REPLACE`, `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512` and
+  `NOW`/`RAND`/`UUID`/`STRUUID`. New opt-in features: `sparq-wasm` `digest` and
+  `volatile-builtins`, and `sparq-engine` `wasm-volatile-builtins`, which reads
+  the clock from the host `Date` and entropy from `crypto.getRandomValues`. The
+  lean bundle is unchanged.
+
+- **sparq-engine:** the `xsd:date` constructor cast. A string must be a valid
+  date lexical; a dateTime keeps its local date and timezone.
 
 - **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
   magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
@@ -27,6 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-server / sparq-engine:** the server's default build enables the equality-FILTER
+  value join. `FILTER(?a = ?b)` across otherwise disconnected pattern groups (the SP2Bench
+  q05a/q12a shape) runs as a hash join under the query deadline instead of a cross product,
+  including for ASK and LIMIT. The join polls the deadline and cancellation flag; a row or
+  byte budget still selects the original plan.
+
 - **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
   precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
   numeric cache rebuilds it in memory from the dictionary.
@@ -35,6 +59,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paths. Short walks use balanced constant-graph branches; longer walks retain
   the VALUES plan. Embedded reads retain one actor snapshot; both clients retain
   metadata validation and candidate order.
+
+- **sparq-lws-core:** an insert that races a fold retries once with the same blob
+  when the index records the original key as the current key's direct fold
+  predecessor. Other inserts can change the validators before or after the fold.
+  A failed fold switch briefly defers another attempt on that snapshot. Insert-only
+  PATCH without Read uses atomic child creation and appends if another writer wins.
 
 - **sparq-lws-core:** metadata writes, resource deletes, containment removals and
   append/fold publication use fenced HTTP updates. Resource deletion detaches its
@@ -70,15 +100,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Store::append` and `SparqClient::publish_append` support
   merged reads, replacement, put-back and reclamation. Reader-triggered folding uses
   `SparqClient::fold_appends` to replace a matching snapshot with merged bytes while
-  preserving its validators; merged snapshots are cached and insert fetches overlap.
+  preserving its validators. `SparqClient::fold_successor` lets a pending insert
+  retry after a direct fold. The public `store::APPEND_FOLD_THRESHOLD` sets
+  when readers attempt a fold. Merged snapshots are cached and insert fetches overlap.
+  `store::append_dir` names an insert directory, and
+  `SparqClient::begin_reclaim_with_appends` reports its presence with a reclaim claim.
+  The public SPARQL helpers include `sparql::select_append_receipt`,
+  `sparql::p_append_seq` for the sequence predicate, and
+  `sparql::select_reclaim_with_appends`. `update_put_meta` and
+  `update_put_meta_fenced` now write `appendSeq 0`.
   Individual inserts and layout-only folds do not create history versions.
   The wasm persistence journal
   records and replays stored inserts.
   **Breaking:** `ResourceMeta` gains the public `append_seq: u64` field; downstream
-  struct literals must initialize it. Insert-only PATCH on a container by a writer
+  struct literals must initialize it. Insert-only PATCH creation without Read
+  changes from `201 Created` to `204 No Content`. Insert-only PATCH on a container by a writer
   without Read now returns `403` (`401` for anonymous callers), whether present or
   absent. All `If-Match` and `If-None-Match` headers on that path require Read,
   including `*`. The unused metadata-only `bump_append` API has been removed.
+  `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent`
+  expose conditional creation to storage adapters.
 - **Breaking — sparq-lws-core:** the public `update_create_child_fenced` and
   `update_delete_container_if_empty_fenced` builders take an `epoch` parameter after
   their nonce. Other public `*_fenced` builders also require the epoch. The internal
@@ -2194,7 +2235,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/sparq-org/sparq/compare/v0.1.5...v0.1.6

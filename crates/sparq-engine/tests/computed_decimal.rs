@@ -33,7 +33,7 @@ fn arithmetic_and_numeric_functions_trim_fractional_zeros() {
         ("1 / 2", "0.5"),
         ("-1.50 * 1.50", "-2.25"),
         ("-0.00 * 1.0", "0.0"),
-        ("-0.00", "0.0"),
+        ("- 0.00", "0.0"),
         ("ABS(-2.2500)", "2.25"),
         ("CEIL(2.50)", "3"),
         ("FLOOR(-2.50)", "-3"),
@@ -116,6 +116,8 @@ fn decimal_casts_keep_their_source_type_spellings() {
 
 #[test]
 fn asserted_and_query_literals_and_selected_aggregate_terms_keep_their_spelling() {
+    decimal("SELECT (+1.50 AS ?x) {}", "+1.50");
+    decimal("SELECT (-0.00 AS ?x) {}", "-0.00");
     let g = Graph::load_str(
         "<urn:s> <urn:p> \"1.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
         "turtle",
@@ -129,7 +131,7 @@ fn asserted_and_query_literals_and_selected_aggregate_terms_keep_their_spelling(
         "SELECT ?x { ?s ?p ?x }",
         "SELECT ?x { VALUES ?x { 1.50 } }",
         "SELECT (1.50 AS ?x) {}",
-        "SELECT (+1.50 AS ?x) {}",
+        "SELECT (+ 1.50 AS ?x) {}",
         "SELECT (MIN(?v) AS ?x) { ?s ?p ?v }",
         "SELECT (MAX(?v) AS ?x) { ?s ?p ?v }",
         "SELECT (SAMPLE(?v) AS ?x) { ?s ?p ?v }",

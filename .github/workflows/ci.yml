@@ -149,7 +149,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # Dep cache for THIS build-once job. The `test` shards no longer
           # restore a rust-cache entry at all — they download the prebuilt
@@ -174,7 +174,7 @@ jobs:
       # item 2) lets a residual transient binary race self-heal. SHA-pinned install
       # action (a pin already vetted elsewhere in this workflow).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       # Build + ARCHIVE the whole workspace test set once. `--all-targets`
@@ -349,7 +349,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       - name: Download nextest archive
@@ -461,7 +461,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: wasm32-targets
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -811,7 +811,7 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # = the former job-derived key, which ci-fast.yml's `lint` job also resolves to.
           shared-key: lint
@@ -960,7 +960,7 @@ jobs:
           rustup toolchain install 1.88 --profile minimal --no-self-update
           rustup default 1.88
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: msrv-floor
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1034,7 +1034,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # = the former job-derived key, which ci-fast.yml's `conformance` job also resolves to.
           shared-key: conformance
@@ -1179,7 +1179,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: shacl-conformance
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1316,7 +1316,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # CACHE-KEY HYGIENE (#5214): every rust-cache step in this file declares an explicit
           # `shared-key`. `shared-key` REPLACES the job-id component of the key; `key` is only an
@@ -1473,7 +1473,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1575,7 +1575,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1673,7 +1673,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1774,7 +1774,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1864,7 +1864,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -2012,7 +2012,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: service-federation
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -2166,7 +2166,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: inference-conformance
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -2634,7 +2634,7 @@ jobs:
       # NOT affected: the shard PARTITION is chosen by the COVERAGE_SHARD env var below,
       # which coverage.sh maps to SHARD_GROUPS[n-1]. Nothing reads the cache key, so which
       # crates each shard measures is unchanged by this.
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # REPLACES the former per-shard `key: coverage-shard-<n>` for the reason
           # spelled out in the note above this step — the two are mutually exclusive,
@@ -2652,7 +2652,7 @@ jobs:
         # sq-tool-pin: taiki-e/install-action picks the tool from its @<tool> ref;
         # SHA-pinning (our code-scanning=0 policy) drops that ref, so an explicit `with: tool:`
         # is MANDATORY — without it install-action installs NOTHING and `cargo llvm-cov` ENOENTs.
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Measure + enforce per-crate coverage (shard ${{ matrix.shard }}, max-remeasure gate)
@@ -2760,7 +2760,7 @@ jobs:
       # the ACTIVE (pinned) toolchain. Idempotent, and a no-op if it is already there.
       - name: Ensure llvm-tools-preview on the pinned toolchain
         run: rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # One dep cache for the three run partitions AND coverage-engine-merge (#5213). The old
           # `key:` pair never matched across jobs because rust-cache still appends the job id to
@@ -2773,7 +2773,7 @@ jobs:
         # sq-tool-pin: explicit `with: tool:` is MANDATORY when SHA-pinning
         # install-action (the @<tool> ref is dropped by the pin). Both tools are needed:
         # llvm-cov for instrumentation, nextest for the partitioning.
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov,nextest
       - name: Fetch W3C fixtures (engine tests need them)
@@ -2830,13 +2830,13 @@ jobs:
       - name: Ensure llvm-tools-preview on the pinned toolchain
         run: rustup component add llvm-tools-preview
       # Shares the run partitions' dep cache (see the coverage-engine-run cache note).
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: coverage-engine
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-llvm-cov + nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov,nextest
       - name: Build instrumented engine objects (for `report`, no test run)
@@ -3020,7 +3020,7 @@ jobs:
       # the ACTIVE (pinned) toolchain. Idempotent, and a no-op if it is already there.
       - name: Ensure llvm-tools-preview on the pinned toolchain
         run: rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: coverage-nightly
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -3029,7 +3029,7 @@ jobs:
         # sq-tool-pin: explicit `with: tool:` is MANDATORY when SHA-pinning
         # install-action — the @<tool> ref is dropped by the SHA pin, so without this the
         # tool is silently NOT installed and `cargo llvm-cov` ENOENTs (see per-commit job).
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Test-presence gate
@@ -3443,13 +3443,13 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: mutants-nightly
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-mutants
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-mutants
         with:
           tool: cargo-mutants@25.3.1
       - name: Run cargo-mutants for this crate + ratchet against the baseline
@@ -3607,13 +3607,13 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: geiger
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-geiger
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-geiger
         continue-on-error: true

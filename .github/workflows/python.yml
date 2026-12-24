@@ -71,7 +71,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # sq-3sbrr save-if discipline: SAVE only from main; a branch-scoped save is
           # unreachable from main and only churns the shared 10 GB Actions-cache budget.
@@ -121,7 +121,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # sq-3sbrr save-if discipline: SAVE only from main; a branch-scoped save is
           # unreachable from main and only churns the shared 10 GB Actions-cache budget.

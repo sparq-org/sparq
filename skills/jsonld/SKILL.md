@@ -148,6 +148,37 @@ Blank-node subjects, objects, types and ordinary/reverse predicates share the sa
 identifier issuer, preserving their identity when relabeled.
 The CLI/server and `Graph::load_str(doc, "jsonld")` continue to use oxjsonld.
 
+To bound conversion, pass a `ToRdfLimits` value as the final argument to
+`to_rdf_with_limits`. The ordinary `to_rdf` call uses `ToRdfLimits::default()`.
+For example, to restrict the number of quads produced by a document, including
+list cells and compound literals before deduplication, use
+
+```rust
+use sparq_jsonld::to_rdf::{to_rdf_with_limits, ToRdfLimits};
+let limits = ToRdfLimits { max_quads: 4096, ..Default::default() };
+let quads = to_rdf_with_limits(&input, &options, &NoopLoader, limits)?;
+```
+
+The defaults bound input container depth to 64, context work and emitted quads
+to `1 << 22` each, and each payload stage to `256 << 20` bytes. The processor's
+recursion and context ceilings still apply when callers raise limits.
+`max_context_work` charges term definitions and table copies, including cached
+context applications. `max_bytes` counts keys and scalar bytes plus one per JSON
+value, with separate allowances for input (including the expansion context,
+base and loader bodies), expansion and RDF term text. Expansion counts each
+retained property name once per object, even when aliases merge. An `@index`
+map that adds the same index to several items pays for each copy. During expansion,
+the processor counts retained value objects, graph wrappers and list wrappers.
+If a loader validates a response with `expand` or `to_rdf`, that temporary
+expansion uses none of the caller's expanded byte allowance. Context work
+remains shared, including cache hits. The returned body still counts against
+the caller's input byte and depth limits.
+These logical limits exclude allocator overhead. Bound raw input before calling `Json::parse`.
+Exhaustion returns a `JsonLdError` with the `ContextOverflow` code and a
+diagnostic, including when loading a scoped context. The dataset is discarded.
+Errors returned by a context loader keep the usual context error mapping
+regardless of their diagnostic text.
+
 For compacted flattening, call
 `flatten::flatten_with_context(&input, Some(&context), &options, &loader)`.
 It retains the graph envelope while honoring property-level `compact_arrays`.
@@ -328,6 +359,10 @@ Reproduce after fetching the pinned suites:
 ```sh
 cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite
 ```
+
+The same test binary runs a non-EARL ingest differential. Add
+`differential -- --nocapture` to the command above to see per-case disagreements.
+The repository and fuzz corpora run offline even without the W3C checkout.
 
 ## See also
 

@@ -519,6 +519,24 @@ impl<B: RoomStore + Authorizer> Relay<B> {
 
     async fn read_room(&self, room: &str, known: &BTreeSet<String>) -> Result<Loaded, Fault> {
         let files = self.0.backend.list(room).await?;
+        match self.read_listed_room(&files, known).await {
+            Err(Fault::NotFound) => {
+                // A refresh may reveal a replacement snapshot but omit other
+                // members, including names we hadn't reached on the first pass.
+                let refreshed = self.0.backend.list(room).await?;
+                let mut known = known.clone();
+                known.extend(files);
+                self.read_listed_room(&refreshed, &known).await
+            }
+            result => result,
+        }
+    }
+
+    async fn read_listed_room(
+        &self,
+        files: &[String],
+        known: &BTreeSet<String>,
+    ) -> Result<Loaded, Fault> {
         if files.len() > self.0.limits.max_log_files {
             return Err(Fault::Capacity);
         }
@@ -544,6 +562,9 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             };
             if !body.starts_with(b"JYU1") && !body.starts_with(b"JYS1") {
                 continue;
+            }
+            if logs.len() >= self.0.limits.max_log_files {
+                return Err(Fault::Capacity);
             }
             bytes = bytes.saturating_add(body.len());
             if body.len() > self.0.limits.document_bytes.saturating_add(16)
@@ -748,7 +769,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 let result = match change {
                     Ok(file) => relay.ingest(&listener_name, &room, &file).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        relay.reload(&listener_name, &room).await
+                        relay.reload(&listener_name, &room).await.map(drop)
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
@@ -776,7 +797,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 if Instant::now() >= retry {
                     let needs_reload = room.lock().await.needs_reload;
                     let result = if needs_reload {
-                        relay.reload(&name, &room).await
+                        relay.reload(&name, &room).await.map(drop)
                     } else {
                         relay.flush(&name, &room).await;
                         Ok(())
@@ -852,7 +873,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             return Ok(false);
         };
         // Only an eligible compactor refreshes the folded set.
-        self.reload(name, room).await?;
+        let lone_snapshot = self.reload(name, room).await?;
         // Preserve the current-authority check after the refresh as well.
         if !self
             .0
@@ -879,6 +900,18 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             let guard = room.lock().await;
             if !guard.pending.is_empty() || guard.needs_reload {
                 return Ok(false);
+            }
+            if let Some((name, state)) = lone_snapshot {
+                // Check the current document after the authority check. Merge into
+                // the snapshot so block boundaries are stable and deletions count.
+                if guard.files.len() == 1
+                    && guard.files.contains_key(&name)
+                    && merge_updates_v1([state.as_slice(), &guard.doc.state])
+                        .map_err(|_| Fault::Malformed)?
+                        == state
+                {
+                    return Ok(true);
+                }
             }
             let key = match guard.cutoff {
                 Some((ms, suffix)) => match suffix.checked_add(1) {
@@ -1099,7 +1132,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         }
         let bytes = match self.0.backend.read(file).await {
             Ok(bytes) => bytes,
-            Err(_) => return self.reload(name, room).await,
+            Err(_) => return self.reload(name, room).await.map(drop),
         };
         if !bytes.starts_with(b"JYU1") && !bytes.starts_with(b"JYS1") {
             return Ok(());
@@ -1140,9 +1173,19 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         Ok(())
     }
 
-    async fn reload(&self, name: &str, room: &Arc<Mutex<Room>>) -> Result<(), Fault> {
+    // Return a lone snapshot for the compactor to compare with the live document.
+    async fn reload(
+        &self,
+        name: &str,
+        room: &Arc<Mutex<Room>>,
+    ) -> Result<Option<(String, Vec<u8>)>, Fault> {
         let started: BTreeSet<_> = room.lock().await.files.keys().cloned().collect();
         let mut loaded = self.read_room(name, &started).await?;
+        let snapshot = if loaded.update_files == 0 && loaded.files.len() == 1 {
+            loaded.files.keys().next().cloned()
+        } else {
+            None
+        };
         let mut guard = room.lock().await;
         // Retain files committed and recorded after this read's starting inventory.
         for (file, retained) in &guard.files {
@@ -1173,15 +1216,17 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             .doc
             .merge(&loaded.state, true, self.0.limits.document_bytes)?
         {
-            guard.broadcast(
-                0,
-                Message::Sync(SyncMessage::Update(loaded.state)).encode_v1(),
-            );
+            let update = if snapshot.is_some() {
+                loaded.state.clone()
+            } else {
+                std::mem::take(&mut loaded.state)
+            };
+            guard.broadcast(0, Message::Sync(SyncMessage::Update(update)).encode_v1());
         }
         guard.cutoff = guard.cutoff.max(loaded.cutoff);
         guard.needs_reload = false;
         guard.newest_ms = guard.newest_ms.max(loaded.newest);
-        Ok(())
+        Ok(snapshot.map(|name| (name, loaded.state)))
     }
 }
 

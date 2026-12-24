@@ -2,25 +2,139 @@ use super::*;
 
 // ---- Modifiers ----------------------------------------------------------------
 
-pub(super) fn project_bindings(b: Bindings, vars: &[Variable]) -> Bindings {
+pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
+    // A selective filter can leave the entire join allocation live while
+    // a sibling subquery runs. Keep ordinary growth slack, but compact
+    // buffers less than a quarter full, even for an identity projection.
+    if b.rows.capacity() > b.rows.len().saturating_mul(4) {
+        b.rows.shrink_to_fit();
+    }
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
     // A join can already emit the requested columns in order. Reuse its
     // rows instead of copying the full fan-out into a second buffer.
     if cols.len() == b.vars.len() && cols.iter().enumerate().all(|(i, c)| *c == Some(i)) {
         return b;
     }
-    let rows = b
-        .rows
-        .iter()
-        .map(|row| cols.iter().map(|c| c.map(|i| row[i]).unwrap_or(NO_ID)).collect())
-        .collect();
-    let sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
-    Bindings { vars: vars.to_vec(), rows, sorted_by }
+    let recycle = cols.len() == b.vars.len() && cols.len() > Row::new().inline_size();
+    #[cfg(feature = "parallel")]
+    let projected = try_parallel_project(&mut b.rows, &cols, recycle);
+    #[cfg(not(feature = "parallel"))]
+    let projected = false;
+    if !projected {
+        project_block(&mut b.rows, &cols, recycle);
+    }
+    b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
+    b.vars = vars.to_vec();
+    b
+}
+
+#[cfg(test)]
+thread_local! {
+    #[cfg(feature = "parallel")]
+    pub(super) static PARALLEL_PROJECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "dp-planner")]
+    pub(super) static NARROW_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Extra synchronous submissions can wait behind unrelated work past a
+// deadline or cancellation. Keep the original passes for budgeted queries.
+#[cfg(feature = "parallel")]
+pub(super) fn extra_rayon_pass_allowed() -> bool {
+    !budget::active() && rayon::current_num_threads() > 1
+}
+
+#[cfg(feature = "parallel")]
+fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
+    use rayon::prelude::*;
+
+    if rows.len() < PAR_THRESHOLD || !extra_rayon_pass_allowed() {
+        return false;
+    }
+    #[cfg(test)]
+    PARALLEL_PROJECTS.set(PARALLEL_PROJECTS.get() + 1);
+    // Each block owns its scratch row. Rewriting disjoint slots in place
+    // preserves solution order and the associated blank-node identities.
+    rows.par_chunks_mut(2048)
+        .for_each(|block| project_block(block, cols, recycle));
+    true
+}
+
+#[inline]
+fn project_block(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) {
+    // Read every source cell before overwriting the row (permutations and
+    // repeated columns). For wide permutations recycle the previous row's
+    // allocation. A narrowing projection should release its excess storage.
+    let mut scratch = Row::new();
+    for row in rows {
+        let cells = cols.iter().map(|c| c.map_or(NO_ID, |i| row[i]));
+        if recycle {
+            scratch.clear();
+            scratch.extend(cells);
+            std::mem::swap(row, &mut scratch);
+        } else {
+            *row = cells.collect();
+        }
+    }
+}
+
+/// Trim private columns before the final join replicates them across
+/// matches. Keep every shared key in its original order on both sides.
+/// Projection preserves row counts, including duplicate keys.
+#[cfg(feature = "dp-planner")]
+pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+    let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
+    // Shared columns appear only once in the combined row.
+    let limit = Row::new().inline_size() + shared;
+    if left.vars.len() + right.vars.len() <= limit {
+        return join_bindings(left, right);
+    }
+    let keep = |side: &Bindings, other: &Bindings| {
+        side.vars
+            .iter()
+            .filter(|v| vars.contains(v) || other.vars.contains(v))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let left_vars = keep(&left, &right);
+    let right_vars = keep(&right, &left);
+    if left_vars.len() + right_vars.len() > limit {
+        return join_bindings(left, right);
+    }
+    #[cfg(test)]
+    NARROW_JOINS.set(NARROW_JOINS.get() + 1);
+    // If one projection suffices, avoid rewriting a large probe input
+    // whose rows might mostly miss. Never swap the join's input order.
+    let left_only = left_vars.len() + right.vars.len() <= limit;
+    let right_only = left.vars.len() + right_vars.len() <= limit;
+    if left_only && (!right_only || left.rows.len() <= right.rows.len()) {
+        return join_bindings(project_bindings(left, &left_vars), right);
+    }
+    if right_only {
+        return join_bindings(left, project_bindings(right, &right_vars));
+    }
+    join_bindings(
+        project_bindings(left, &left_vars),
+        project_bindings(right, &right_vars),
+    )
 }
 
 pub(super) fn distinct_bindings(b: &mut Bindings) {
+    // All rows share one width. For narrow solutions the pair is the
+    // complete key, including NO_ID for unbound cells. Retain the first
+    // occurrence in input order, including its BNODE(str) identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    if b.vars.len() <= 2 {
+        let mut seen = FxHashSet::default();
+        b.retain_rows(|r| {
+            seen.insert((
+                r.first().copied().unwrap_or(NO_ID),
+                r.get(1).copied().unwrap_or(NO_ID),
+            ))
+        });
+        return;
+    }
     let mut seen = WorkSet::new();
-    b.rows.retain(|r| seen.insert(r.clone()));
+    b.retain_rows(|r| seen.insert(r.clone()));
 }
 
 pub(super) fn slice_bindings(b: &mut Bindings, start: usize, length: Option<usize>) {
@@ -29,6 +143,13 @@ pub(super) fn slice_bindings(b: &mut Bindings, start: usize, length: Option<usiz
     }
     if let Some(l) = length {
         b.rows.truncate(l);
+    }
+    if let Some(scope) = b.bnode_scope.get_mut() {
+        if start > 0 {
+            scope.remap(start..start + b.rows.len());
+        } else {
+            scope.original_rows.truncate(b.rows.len());
+        }
     }
 }
 
@@ -391,6 +512,225 @@ pub(super) fn cmp_strid_val(graph: &Graph, a: Id, vclass: u8, vkind: u8, vkey: O
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn string_sample<T>(rows: &[T], mut plain: impl FnMut(&T) -> bool) -> bool {
+    let stride = rows.len().div_ceil(8).max(1);
+    rows.iter()
+        .step_by(stride)
+        .chain(rows.last())
+        .all(&mut plain)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_best<K: Ord>(heap: &mut std::collections::BinaryHeap<K>, k: usize, entry: K) {
+    if heap.len() < k {
+        heap.push(entry);
+    } else if heap.peek().is_some_and(|worst| entry < *worst) {
+        *heap.peek_mut().expect("full heap") = entry;
+    }
+}
+
+/// A plain string's lexical bytes are its complete sort key. Retain only
+/// the best k borrowed keys, breaking ties by original position even for
+/// DESC. Leave the rows untouched on the first non-string or computed ID.
+#[cfg(not(target_arch = "wasm32"))]
+fn string_top_k<'a, K: Ord>(
+    graph: &'a Graph,
+    b: &mut Bindings,
+    col: usize,
+    k: usize,
+    key: impl Fn(&'a str) -> K,
+) -> Result<bool, String> {
+    let string_value = |row: &Row| {
+        let id = row[col];
+        if id == NO_ID || is_local(id) {
+            return None;
+        }
+        graph.dict().plain_string_value(id)
+    };
+    // A later UNION arm can change the key type. Sample across the input
+    // and always check the tail before allocating a heap. Still check every
+    // key below, since an isolated non-string can fall between samples.
+    if !string_sample(&b.rows, |row| string_value(row).is_some()) {
+        budget::check(0)?;
+        return Ok(false);
+    }
+    #[cfg(test)]
+    STRING_HEAP_STARTED.set(true);
+    let mut heap = std::collections::BinaryHeap::with_capacity(k);
+    for (i, row) in b.rows.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget::check(0)?;
+        }
+        let Some(value) = string_value(row) else {
+            return Ok(false);
+        };
+        keep_best(&mut heap, k, (key(value), i));
+    }
+    reorder_rows(b, heap.into_sorted_vec());
+    Ok(true)
+}
+
+/// A single open predicate range is already in the ordinary scan's row
+/// order. Select on it directly, retaining the same position tiebreaker.
+/// Only a strictly losing block can be skipped: none of its entries would
+/// change the heap. All other comparisons (including long ties and every
+/// replacement) therefore follow the ordinary heap in exactly the same order.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub(super) fn try_string_scan(
+    graph: &Graph,
+    local: &LocalVocab,
+    inner: &GraphPattern,
+    order: &[OrderExpression],
+    k: usize,
+) -> Result<Option<Bindings>, String> {
+    use sparq_core::store::Perm;
+
+    let GraphPattern::Bgp { patterns } = inner else {
+        return Ok(None);
+    };
+    let [tp] = patterns.as_slice() else {
+        return Ok(None);
+    };
+    let (TermPattern::Variable(s), NamedNodePattern::NamedNode(_), TermPattern::Variable(o)) =
+        (&tp.subject, &tp.predicate, &tp.object)
+    else {
+        return Ok(None);
+    };
+    let desc = match order {
+        [OrderExpression::Asc(Expression::Variable(v))] if v == o => false,
+        [OrderExpression::Desc(Expression::Variable(v))] if v == o => true,
+        _ => return Ok(None),
+    };
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    let store = graph.store();
+    if k == 0
+        || s == o
+        || local.substitute_exists_domains
+        || !local.correlation.is_empty()
+        || trace::enabled()
+        || view::default_is_empty()
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+        || store.has_overlay()
+        || store.is_compressed()
+        || !store.has_perm(Perm::Pso)
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let (pat, vars, _) = prepare_pattern(graph, tp)?;
+    let Some(p) = pat[1] else {
+        return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], vec![])));
+    };
+    let scan = store.scan(&pat);
+    let n = scan.rows.len();
+    let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
+    if trial
+        && string_sample(&scan.rows, |row| {
+            graph.dict().plain_string_value(row[2]).is_some()
+        })
+    {
+        let rows = if desc {
+            string_rows(
+                graph,
+                p,
+                &scan.rows,
+                k,
+                std::cmp::Reverse,
+                |block, worst| block.compare(worst.0) == Ordering::Less,
+            )?
+        } else {
+            string_rows(
+                graph,
+                p,
+                &scan.rows,
+                k,
+                std::convert::identity,
+                |block, worst| block.compare(worst) == Ordering::Greater,
+            )?
+        };
+        if let Some(rows) = rows {
+            #[cfg(test)]
+            STRING_HEAP_USED.set(true);
+            return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], rows)));
+        }
+    }
+    // Reuse the prepared pattern. An unsampled non-string has already
+    // ended the ordinary string trial, so enter general selection directly.
+    budget::check(0)?;
+    let mut b = scan_to_bindings(
+        graph,
+        &pat,
+        &vars,
+        None,
+        None,
+        None,
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    );
+    budget::check(0)?;
+    if trial {
+        order_general(
+            graph,
+            local,
+            &mut b,
+            &[(desc, CompiledExpr::Var(Some(1)))],
+            Some(k),
+        )?;
+    } else {
+        order_bindings(graph, local, &mut b, order, (k < n).then_some(k))?;
+    }
+    Ok(Some(b))
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn string_rows<'a, K: Ord + Copy>(
+    graph: &'a Graph,
+    predicate: Id,
+    rows: &[[Id; 3]],
+    k: usize,
+    key: impl Fn(&'a str) -> K,
+    loses: impl Fn(&sparq_core::store::StringBounds, K) -> bool,
+) -> Result<Option<Vec<Row>>, String> {
+    let mut heap = std::collections::BinaryHeap::<(K, usize)>::with_capacity(k);
+    let complete = graph.scan_string_objects(
+        predicate,
+        &mut heap,
+        |heap, bounds| {
+            budget::check(0)?;
+            Ok::<_, String>(
+                heap.len() == k && bounds.is_some_and(|b| loses(b, heap.peek().unwrap().0)),
+            )
+        },
+        |heap, i, v| {
+            #[cfg(test)]
+            STRING_SCAN_VISITS.set(STRING_SCAN_VISITS.get() + 1);
+            keep_best(heap, k, (key(v), i));
+        },
+    )?;
+    Ok(complete.then(|| {
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|(_, i)| Row::from_slice(&rows[i][1..]))
+            .collect()
+    }))
+}
+
+fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
+    if let Some(scope) = b.bnode_scope.get_mut() {
+        scope.remap(keyed.iter().map(|(_, i)| *i));
+    }
+    b.rows = keyed
+        .into_iter()
+        .map(|(_, i)| std::mem::take(&mut b.rows[i]))
+        .collect();
+    b.sorted_by = None;
+}
+
 /// Sort or bounded-select the bindings according to `exprs`.
 ///
 /// When `row_budget` is `Some(k)` AND `k < b.rows.len()`, uses bounded selection
@@ -421,6 +761,41 @@ pub(super) fn order_bindings(
         })
         .collect();
 
+    if row_budget == Some(0) {
+        b.rows.clear();
+        b.sorted_by = None;
+        return Ok(());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(k), [(desc, CompiledExpr::Var(Some(col)))]) =
+        (row_budget, compiled_order.as_slice())
+    {
+        if k < b.rows.len() && !budget::evaluation_capacity_active() {
+            let sorted = if *desc {
+                string_top_k(graph, b, *col, k, std::cmp::Reverse)?
+            } else {
+                string_top_k(graph, b, *col, k, std::convert::identity)?
+            };
+            if sorted {
+                #[cfg(test)]
+                STRING_HEAP_USED.set(true);
+                return Ok(());
+            }
+        }
+    }
+
+    order_general(graph, local, b, &compiled_order, row_budget)
+}
+
+fn order_general(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    compiled_order: &[(bool, CompiledExpr)],
+    row_budget: Option<usize>,
+) -> Result<(), String> {
+    let n = b.rows.len();
     // The sort key cell for one compiled ORDER expression of one row. Numeric keys use the
     // numerics cache; temporal keys borrow prevalidated exact cache entries. IRI
     // terms precompute the IRI string once (SortCell::Iri) — eliminating per-comparison
@@ -474,134 +849,21 @@ pub(super) fn order_bindings(
         // ties exactly — the same order `cmp_expr` and MIN/MAX give (#3198).
         Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?))
     };
-    // The sort key (vector of (descending, SortCell)) for one row.
-    let key_of = |row: &Row| -> Result<Vec<(bool, SortCell)>, String> {
+    // Carry the input index with each key so both sorts can gather rows
+    // and their BNODE(str) identities in the same order.
+    let key_of = |(i, row): (usize, &Row)| -> Result<_, String> {
+        let _row = RowIndex::enter(i);
         let mut key = Vec::with_capacity(compiled_order.len());
-        for (desc, ce) in &compiled_order {
+        for (desc, ce) in compiled_order {
             key.push((*desc, cell_of(row, ce)?));
         }
-        Ok(key)
+        Ok((key, i))
     };
 
-    let n = b.rows.len();
-
-    // Top-k bounded-selection path: O(n + k log k) instead of O(n log n).
-    // Activated when the caller supplies a row_budget k < n. The comparator
-    // adds `input_idx` as a tiebreaker so the partition and final sort reproduce
-    // the stable-sort tie semantics exactly (smaller input_idx appears first).
-    // sq-7d3dj.30.2
-    if let Some(k) = row_budget {
-        // LIMIT 0 (k == 0) is legal SPARQL and is exercised by the W3C conformance
-        // suite. The result is empty regardless of order, so short-circuit here:
-        // `select_nth_unstable_by(k - 1)` below would underflow `k - 1` to
-        // `usize::MAX` and abort the process (SIGABRT). sq-7d3dj.30.2
-        if k == 0 {
-            b.rows.clear();
-            b.sorted_by = None;
-            return Ok(());
-        }
-        // Invariant for the bounded-selection path below: 0 < k < n, so
-        // `k - 1 < n = keyed.len()` and `select_nth_unstable_by(k - 1)` is in range.
-        if k < n {
-            // Build (key, input_idx) — parallel for large sets. INDEX-CARRY: the keyed
-            // vector holds only the sort key + the original `b.rows` index, NOT a cloned
-            // `Row`. `key_of` borrows each row read-only (via `cell_of`, which touches
-            // `graph`/`local` but never `b.rows`), so `b.rows` is still owned + intact
-            // after this build; only the k surviving rows are cloned when we gather the
-            // output below. This eliminates the n up-front `Row::clone`s of the previous
-            // `(key, input_idx, Row)` tuple — only k clones happen (n=17663 → k=60 on the
-            // SP2Bench q11 residual). Byte-identical output: the tuple index reproduces the
-            // same stable-sort tie order, and the gathered row is `b.rows[i]` unchanged.
-            // sq-7d3dj.30.23
-            // Use Vec<_> to avoid the clippy::type_complexity lint on the explicit type.
-            #[cfg(feature = "parallel")]
-            let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-                use rayon::prelude::*;
-                // sq-6aefu: mirror FILTER/BIND worker_install pattern — key_of -> eval_compiled
-                // can re-enter EXISTS / custom extension functions / spatial expressions on rayon
-                // workers; without the snapshot+reinstall the workers see NO view (named-graph
-                // leak) and NO function registry (spurious error).
-                let fns = functions::snapshot();
-                let vw = view::snapshot();
-                let spx = spatial::snapshot();
-                // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-                // a worker that missed the registry would dial the IRI instead of answering it.
-                #[cfg(feature = "service-local")]
-                let lsv = local_services::snapshot();
-                #[cfg(not(target_arch = "wasm32"))]
-                let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-                let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-                b.rows
-                    .par_iter()
-                    .enumerate()
-                    .map(|(i, row)| {
-                        let _fns = functions::worker_install(&fns);
-                        let _vw = view::worker_install(&vw);
-                        let _spx = spatial::worker_install(&spx);
-                        #[cfg(feature = "service-local")]
-                        let _lsv = local_services::worker_install(&lsv);
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let _qn = query_now::worker_install(qn);
-                        let _qb = query_base_worker_install(&qb);
-                        Ok((key_of(row)?, i))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-            } else {
-                b.rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| Ok((key_of(row)?, i)))
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-            #[cfg(not(feature = "parallel"))]
-            let mut keyed: Vec<_> = b
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(i, row)| Ok((key_of(row)?, i)))
-                .collect::<Result<_, String>>()?;
-
-            // Strict total-order comparator: sort key first (descending as flagged),
-            // then input_idx as tiebreaker (smaller index = appears earlier in the
-            // stable sort, so it sorts LESS here — reproduces the stable sort exactly).
-            let cmp_total = |a: &(Vec<(bool, SortCell)>, usize), c: &(Vec<(bool, SortCell)>, usize)| {
-                for ((desc, av), (_, cv)) in a.0.iter().zip(c.0.iter()) {
-                    let ord = cmp_sort_cells(graph, local, av, cv);
-                    let ord = if *desc { ord.reverse() } else { ord };
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                // Tiebreak: smaller input_idx wins (matches stable sort input order).
-                a.1.cmp(&c.1)
-            };
-
-            // Partition: after select_nth_unstable_by(k-1), keyed[..k] holds the k
-            // smallest elements by cmp_total (not yet sorted within that prefix).
-            // select_nth_unstable_by requires k > 0 and k-1 < len, both guaranteed here.
-            debug_assert!(k > 0 && k <= keyed.len());
-            keyed.select_nth_unstable_by(k - 1, |a, c| cmp_total(a, c));
-
-            // Sort the selected prefix into the correct final order.
-            keyed[..k].sort_by(|a, c| cmp_total(a, c));
-
-            // Gather the k surviving rows by index — the ONLY `Row::clone`s in this path.
-            // `keyed[..k]` is now in final sorted order, so the gathered rows land in that
-            // exact order. sq-7d3dj.30.23
-            b.rows = keyed[..k].iter().map(|(_, i)| b.rows[*i].clone()).collect();
-            b.sorted_by = None;
-            return Ok(());
-        }
-        // k >= n: top-k budget covers all rows, fall through to full stable sort.
-    }
-
-    // Full stable sort path (unchanged). Precompute the keys (independent, read-only)
-    // — in parallel for large result sets.
     #[cfg(feature = "parallel")]
-    let mut keyed: Vec<(Vec<(bool, SortCell)>, Row)> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+    let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // sq-6aefu: mirror FILTER/BIND worker_install pattern — same rationale as the
-        // top-k path above: key_of -> eval_compiled can re-enter EXISTS / custom
+        // sq-6aefu: mirror FILTER/BIND worker_install because key_of can re-enter EXISTS,
         // extension functions / spatial on rayon workers.
         let fns = functions::snapshot();
         let vw = view::snapshot();
@@ -615,7 +877,8 @@ pub(super) fn order_bindings(
         let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
         b.rows
             .par_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|entry| {
                 let _fns = functions::worker_install(&fns);
                 let _vw = view::worker_install(&vw);
                 let _spx = spatial::worker_install(&spx);
@@ -624,17 +887,16 @@ pub(super) fn order_bindings(
                 #[cfg(not(target_arch = "wasm32"))]
                 let _qn = query_now::worker_install(qn);
                 let _qb = query_base_worker_install(&qb);
-                Ok((key_of(row)?, row.clone()))
+                key_of(entry)
             })
             .collect::<Result<_, String>>()?
     } else {
-        b.rows.iter().map(|row| Ok((key_of(row)?, row.clone()))).collect::<Result<_, String>>()?
+        b.rows.iter().enumerate().map(key_of).collect::<Result<_, String>>()?
     };
     #[cfg(not(feature = "parallel"))]
-    let mut keyed: Vec<(Vec<(bool, SortCell)>, Row)> =
-        b.rows.iter().map(|row| Ok((key_of(row)?, row.clone()))).collect::<Result<_, String>>()?;
+    let mut keyed: Vec<_> = b.rows.iter().enumerate().map(key_of).collect::<Result<_, String>>()?;
 
-    let cmp = |a: &(Vec<(bool, SortCell)>, Row), c: &(Vec<(bool, SortCell)>, Row)| {
+    let cmp = |a: &(Vec<(bool, SortCell)>, usize), c: &(Vec<(bool, SortCell)>, usize)| {
         for ((desc, av), (_, cv)) in a.0.iter().zip(c.0.iter()) {
             let ord = cmp_sort_cells(graph, local, av, cv);
             let ord = if *desc { ord.reverse() } else { ord };
@@ -644,28 +906,685 @@ pub(super) fn order_bindings(
         }
         Ordering::Equal
     };
-    // ORDER BY tie handling: `cmp` returns `Ordering::Equal` only for rows that
-    // tie on *every* ORDER BY key (no secondary tie-breaker), and SPARQL leaves the relative
-    // order of ORDER BY-tied solutions unspecified, so any tie order is conformant. We still
-    // keep it *deterministic at a fixed thread count*: both branches use a STABLE sort
-    // (`rayon::par_sort_by` is a stable parallel merge sort, same guarantee as `slice::sort_by`),
-    // so ties retain their `b.rows` (scan) input order rather than being shuffled by the
-    // parallel partitioning. The only residual cross-thread-count variation is that `b.rows`
-    // itself is in dict-id (scan) order, which is thread-count-dependent — that is the
-    // umbrella dict-id-order property (research/dict-id-order-determinism-audit.md), not a
-    // tie-break defect in this sort. So no total-order tie-breaker is added: it would cost a
-    // term materialisation per tied row for an order the spec does not constrain.
-    #[cfg(feature = "parallel")]
-    if keyed.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-        use rayon::prelude::*;
-        keyed.par_sort_by(cmp);
+    if let Some(k) = row_budget.filter(|&k| k < n) {
+        // Partitioning is unstable, so break ties by input position even
+        // at the cutoff. LIMIT 0 was handled before key evaluation.
+        let total = |a: &_, c: &_| cmp(a, c).then_with(|| a.1.cmp(&c.1));
+        keyed.select_nth_unstable_by(k - 1, total);
+        keyed.truncate(k);
+        keyed.sort_by(total);
     } else {
+        // Stable sorting preserves the input order of tied solutions.
+        #[cfg(feature = "parallel")]
+        if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+            use rayon::prelude::*;
+            keyed.par_sort_by(cmp);
+        } else {
+            keyed.sort_by(cmp);
+        }
+        #[cfg(not(feature = "parallel"))]
         keyed.sort_by(cmp);
     }
-    #[cfg(not(feature = "parallel"))]
-    keyed.sort_by(cmp);
 
-    b.rows = keyed.into_iter().map(|(_, r)| r).collect();
-    b.sorted_by = None;
+    reorder_rows(b, keyed);
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    #[cfg(feature = "parallel")]
+    static STRING_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STRING_HEAP_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
+    let mut ttl = String::from(r#"<urn:a> <urn:alias> "alias"@en ; <urn:last> "last" ."#);
+    for i in 0..512 {
+        ttl.push_str(&format!(r#" <urn:s{i}> <urn:name> "{i}" ."#));
+    }
+    for i in 0..16 {
+        ttl.push_str(&format!(r#" <urn:s{i}> <urn:tagged> "{i}"@en ."#));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    for (left, right, suffix, starts) in [
+        ("name", "alias", "", false),
+        ("alias", "name", "", false),
+        // Both ends are plain strings, but the middle sample is tagged.
+        ("name", "tagged", "UNION { ?s <urn:name> ?v }", false),
+        // A final plain string places the tagged key between samples.
+        ("name", "alias", "UNION { ?s <urn:last> ?v }", true),
+    ] {
+        let q = format!(
+            "SELECT ?s ?v WHERE {{
+                {{ ?s <urn:{left}> ?v }} UNION {{ ?s <urn:{right}> ?v }} {suffix}
+            }} ORDER BY DESC(?v)"
+        );
+        let full = crate::query(&g, &q).unwrap();
+        STRING_HEAP_STARTED.set(false);
+        STRING_HEAP_USED.set(false);
+        let limited = crate::query(&g, &format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(limited.rows, full.rows[..10]);
+        assert_eq!(STRING_HEAP_STARTED.take(), starts, "{q}");
+        assert!(!STRING_HEAP_USED.take(), "{q}");
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn string_blocks_match_stable_slices_and_do_not_retry_a_late_miss() {
+    use sparq_core::store::Perm;
+
+    let mut dict = dict::Dict::new();
+    let p = dict.intern_iri("urn:p");
+    let mixed = dict.intern_iri("urn:mixed");
+    let non_string = dict.intern_iri("urn:value");
+    let mut triples = Vec::new();
+    // Partial final block. The best keys share truncated prefixes, including
+    // a split UTF-8 code point and NUL padding. Show ties via the subject.
+    let n = 50_037;
+    let mut seed = 99_u32;
+    for i in 0..n {
+        let s = dict.intern_iri(&format!("urn:s{i}"));
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let value = match i % 709 {
+            0 => "".to_string(),
+            1 => "\0".to_string(),
+            2 => format!("zzzzzzzzzzzzzzzé{}", seed % 3),
+            3 => format!("zzzzzzzzzzzzzzzè{}", seed % 3),
+            _ => format!("k{}", seed % 1000),
+        };
+        let v = dict.intern_lit(&value, xsd::STRING.as_str(), None);
+        triples.push([s, p, v]);
+        triples.push([s, mixed, if i == n - 2 { non_string } else { v }]);
+    }
+    let mut g = Graph::from_parts(dict, triples);
+    let pso = g.store().has_perm(Perm::Pso);
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let check = |g: &Graph, pred: &str, dir: &str, offset, len| {
+        let text = format!("SELECT ?s ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY {dir}(?v)");
+        let full = crate::query(g, &text).unwrap();
+        let q = format!("{text} OFFSET {offset} LIMIT {len}");
+        STRING_SCAN_VISITS.take();
+        STRING_HEAP_STARTED.take();
+        let got = crate::query_with_budget(g, &q, &live).unwrap();
+        assert_eq!(got.vars, full.vars);
+        assert_eq!(got.rows, full.rows[offset..offset + len], "{q}");
+        let visits = STRING_SCAN_VISITS.take();
+        if visits != 0 {
+            assert!(!STRING_HEAP_STARTED.take(), "repeated the string trial");
+        }
+        visits
+    };
+    assert_eq!(check(&g, "p", "DESC", 53, 17), if pso { n } else { 0 });
+    for (dir, offset, len) in [("ASC", 60, 70), ("DESC", 75, 25), ("ASC", 0, 1)] {
+        let visits = check(&g, "p", dir, offset, len);
+        assert_eq!(visits > 0 && visits < n, pso);
+    }
+    assert_eq!(check(&g, "mixed", "ASC", 0, 3), if pso { n - 2 } else { 0 });
+    let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+    let limited = crate::QueryBudget {
+        max_rows: Some(10),
+        ..Default::default()
+    };
+    assert!(crate::query_with_budget(&g, q, &limited)
+        .unwrap_err()
+        .contains("max-rows"));
+    assert_eq!(STRING_SCAN_VISITS.take(), 0);
+    g.insert_triple(
+        oxrdf::NamedNode::new("urn:extra").unwrap(),
+        oxrdf::NamedNode::new("urn:p").unwrap(),
+        Literal::new_simple_literal("zzz〜"),
+    )
+    .unwrap();
+    assert!(g.store().has_overlay());
+    assert_eq!(check(&g, "p", "DESC", 0, 1), 0);
+    g.compact().unwrap();
+    assert_eq!(check(&g, "p", "DESC", 0, 1), if pso { n + 1 } else { 0 });
+    assert_eq!(check(&g.into_compressed(), "p", "DESC", 0, 3), 0);
+}
+
+#[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
+mod string_block_mutations {
+    use super::*;
+    use sparq_core::store::Perm;
+
+    const BEST: usize = PAR_THRESHOLD;
+
+    fn graph(best: usize) -> Graph {
+        let mut dict = dict::Dict::new();
+        let p = dict.intern_iri("urn:p");
+        let triples = (0..=PAR_THRESHOLD)
+            .map(|i| {
+                let s = dict.intern_iri(&format!("urn:s{i}"));
+                let value = match i {
+                    0 => "b",
+                    _ if i == best => "a",
+                    _ => "z",
+                };
+                [s, p, dict.intern_lit(value, xsd::STRING.as_str(), None)]
+            })
+            .collect();
+        Graph::from_parts(dict, triples)
+    }
+
+    fn update(op: &str) -> String {
+        format!(r#"{op} DATA {{ <urn:s{BEST}> <urn:p> "a" }}"#)
+    }
+
+    fn first(g: &Graph, expected: usize) -> usize {
+        let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+        let live = crate::QueryBudget::cancelled_by(Default::default());
+        STRING_SCAN_VISITS.take();
+        let result = crate::query_with_budget(g, q, &live).unwrap();
+        let s = oxrdf::NamedNode::new(format!("urn:s{expected}")).unwrap();
+        assert_eq!(result.rows, [[Some(Term::NamedNode(s))]]);
+        STRING_SCAN_VISITS.take()
+    }
+
+    fn check_warm(g: &Graph, best: usize) {
+        let visits = first(g, best);
+        assert_eq!(
+            visits > 0 && visits < g.len(),
+            g.store().has_perm(Perm::Pso)
+        );
+    }
+
+    fn warm(g: &Graph, best: usize) {
+        let pso = g.store().has_perm(Perm::Pso);
+        assert_eq!(first(g, best), if pso { g.len() } else { 0 });
+        check_warm(g, best);
+    }
+
+    #[test]
+    fn deletion_reversal_and_named_replacement_keep_bounds_local() {
+        let mut g = graph(BEST);
+        warm(&g, BEST);
+        let snapshot = g.snapshot();
+        warm(&snapshot, BEST);
+        crate::update_in_place(&mut g, &update("DELETE")).unwrap();
+        assert_eq!(first(&g, 0), 0);
+        check_warm(&snapshot, BEST);
+        crate::update_in_place(&mut g, &update("INSERT")).unwrap();
+        assert!(!g.store().has_overlay());
+        check_warm(&g, BEST);
+
+        // Same predicate ID and range length, but the winning block moves.
+        let name = Term::NamedNode(oxrdf::NamedNode::new("urn:g").unwrap());
+        let mut dataset = Graph::new();
+        dataset.add_named(name.clone(), g).unwrap();
+        let old = dataset
+            .set_named(name.clone(), graph(BEST / 2))
+            .unwrap()
+            .unwrap();
+        warm(dataset.named_graph(&name).unwrap(), BEST / 2);
+        check_warm(&old, BEST);
+    }
+
+    #[cfg(feature = "txn")]
+    #[test]
+    fn transaction_commit_and_rollback_preserve_reader_bounds() {
+        let manager = crate::txn::TransactionManager::new(graph(BEST));
+        let reader = manager.begin_read();
+        warm(&reader, BEST);
+        for commit in [false, true] {
+            let mut tx = manager.begin_write();
+            warm(tx.graph(), BEST);
+            tx.update(&update("DELETE")).unwrap();
+            assert_eq!(first(tx.graph(), 0), 0);
+            if commit {
+                tx.commit().unwrap();
+                assert_eq!(first(&manager.begin_read(), 0), 0);
+            } else {
+                tx.rollback();
+                warm(&manager.begin_read(), BEST);
+            }
+            check_warm(&reader, BEST);
+        }
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn string_slice_prepares_its_input_once() {
+    let mut dict = dict::Dict::new();
+    let [early, late, mixed, single] =
+        ["urn:early", "urn:late", "urn:mixed", "urn:single"].map(|p| dict.intern_iri(p));
+    let long = dict.intern_lit(&"z".repeat(300), xsd::STRING.as_str(), None);
+    let longer = dict.intern_lit(&"z".repeat(301), xsd::STRING.as_str(), None);
+    let number = dict.intern_lit("1", xsd::INTEGER.as_str(), None);
+    let losers = [4096, 4097].map(|n| dict.intern_lit(&"a".repeat(n), xsd::STRING.as_str(), None));
+    let mut triples = Vec::new();
+    for i in 0..60_000 {
+        let s = dict.intern_blank(&format!("s{i}"));
+        let label = dict.intern_lit(&format!("item{i:05}"), xsd::STRING.as_str(), None);
+        // Subject order makes each successive label a better DESC candidate.
+        // Each run starts with long, nearly identical losers. A separate
+        // heap per partition would needlessly compare them to one another.
+        let loser = losers[i % 2];
+        let early_value = match i {
+            1 => long,
+            _ if i % 2048 < 256 => loser,
+            _ => label,
+        };
+        triples.push([s, early, early_value]);
+        triples.push([s, single, if i % 2 == 0 { loser } else { label }]);
+        triples.push([s, late, if i == 55_000 { long } else { label }]);
+        let value = match i {
+            0..7_500 => [long, longer][i % 2],
+            59_999 => label,
+            _ => number,
+        };
+        triples.push([s, mixed, value]);
+    }
+    let graph = Graph::from_parts(dict, triples);
+    // An interruptible query skips the integer-only index probe.
+    let budget = crate::QueryBudget::cancelled_by(Default::default());
+    let preparations =
+        [("late", 4), ("early", 4), ("mixed", 1), ("single", 1)].map(|(pred, workers)| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let q = format!("SELECT ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY DESC(?v)");
+                let full = crate::query_with_budget(&graph, &q, &budget).unwrap();
+                PATTERN_PREPARATIONS.take();
+                STRING_SCAN_VISITS.take();
+                STRING_HEAP_USED.take();
+                let actual =
+                    crate::query_with_budget(&graph, &format!("{q} LIMIT 100"), &budget).unwrap();
+                assert_eq!(actual.rows, full.rows[..100], "{q}");
+                assert_eq!(STRING_HEAP_USED.take(), pred != "mixed", "{q}");
+                let direct =
+                    pred != "mixed" && graph.store().has_perm(sparq_core::store::Perm::Pso);
+                assert_eq!(
+                    STRING_SCAN_VISITS.take(),
+                    if direct { 60_000 } else { 0 },
+                    "{q}"
+                );
+                PATTERN_PREPARATIONS.take()
+            })
+        });
+    assert_eq!(preparations, [1, 1, 1, 1], "late, early, mixed, single");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_heap_matches_stable_slices_and_declines_mixed_columns() {
+    // Include equal keys on both sides of the cutoff and distinguish them by subject.
+    let data = r#"<urn:a> <urn:p> "z" . <urn:b> <urn:p> "" .
+        <urn:c> <urn:p> "é" . <urn:d> <urn:p> "10" . <urn:e> <urn:p> "2" .
+        <urn:f> <urn:p> "10" . <urn:g> <urn:p> "10" ."#;
+    for extra in ["", "1", "<urn:t>", r#""abc"@en"#] {
+        let mut ttl = data.to_owned();
+        if !extra.is_empty() {
+            ttl.push_str(&format!(" <urn:h> <urn:p> {extra} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for dir in ["ASC", "DESC"] {
+            let q = format!("SELECT ?s WHERE {{ ?s <urn:p> ?v }} ORDER BY {dir}(?v)");
+            let full = crate::query(&g, &q).unwrap();
+            for (offset, len) in [(0, 1), (1, 2), (3, 2)] {
+                STRING_HEAP_USED.set(false);
+                let slice = crate::query(&g, &format!("{q} OFFSET {offset} LIMIT {len}")).unwrap();
+                assert_eq!(STRING_HEAP_USED.take(), extra.is_empty(), "{q} {extra}");
+                assert_eq!(slice.rows, full.rows[offset..offset + len], "{q} {extra}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn projected_join_keeps_all_keys_and_duplicate_matches() {
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let side = |cols: &[usize], values: &[[Id; 4]], sorted: bool| {
+            Bindings::new(
+                cols.iter().map(|&i| vars[i].clone()).collect(),
+                values.iter().map(|row| Row::from_slice(row)).collect(),
+                sorted.then(|| vars[0].clone()),
+            )
+        };
+        for (sorted, unbound) in [(true, false), (false, false), (false, true)] {
+            // Distinct payloads for the same key expose a change in match
+            // order. A near miss agrees on just the primary key.
+            let key = if unbound { NO_ID } else { 1 };
+            let left = || {
+                side(
+                    &[0, 1, 2, 3],
+                    &[[key, 8, 1, 2], [1, 8, 6, 3], [1, 9, 7, 5], [2, 7, 4, 5]],
+                    sorted,
+                )
+            };
+            let right = || {
+                side(
+                    &[4, 1, 0, 5],
+                    &[[9, 8, 1, 6], [5, 8, 1, 3], [9, 7, 1, 7], [3, 7, 2, 8]],
+                    sorted,
+                )
+            };
+            for (cols, narrow) in [
+                (&[2, 4][..], true),
+                (&[4, 2, 6], true),
+                (&[1], true),
+                (&[2, 3, 4], false),
+            ] {
+                let selected: Vec<_> = cols.iter().map(|&i| vars[i].clone()).collect();
+                let expected = project_bindings(join_bindings(left(), right()), &selected);
+                let joined = join_projected(left(), right(), &selected);
+                assert_eq!(joined.vars.len() <= Row::new().inline_size(), narrow);
+                let actual = project_bindings(joined, &selected);
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.rows, expected.rows);
+                assert_eq!(actual.sorted_by, expected.sorted_by);
+            }
+        }
+    }
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn projected_join_leaves_the_larger_input_intact_when_one_side_suffices() {
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let small = || Bindings::unsorted(vars[..4].to_vec(), vec![Row::from_slice(&[1, 2, 3, 4])]);
+        let large = || {
+            Bindings::unsorted(
+                vars[3..].to_vec(),
+                vec![
+                    Row::from_slice(&[4, 5, 6, 7]),
+                    Row::from_slice(&[4, 8, 9, 0]),
+                ],
+            )
+        };
+        let selected = &vars[3..4];
+        for (left, right) in [(small(), large()), (large(), small())] {
+            let joined = join_projected(left, right, selected);
+            assert_eq!(joined.vars, large().vars);
+            assert_eq!(joined.rows, large().rows);
+            assert_eq!(
+                project_bindings(joined, selected).rows,
+                vec![Row::from_slice(&[4]); 2]
+            );
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_projection_preserves_cells_and_solution_positions() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let n = PAR_THRESHOLD + 13;
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        pool.install(|| {
+            // Reorder, repeat and omit columns across block boundaries. Include
+            // absent variables, unbound values, and rows on both sides of a spill.
+            for (width, indices) in [
+                (3, &[1, 2][..]),
+                (4, &[2, 0, 2, 6]),
+                (3, &[]),
+                (3, &[2, 1, 0, 6, 0]),
+                (6, &[3, 5, 0]),
+                (6, &[5, 4, 3, 2, 1, 0]),
+            ] {
+                let rows: Vec<Row> = (0..n as Id)
+                    .map(|i| Row::from_slice(&[i, i % 5, NO_ID, 0, Id::MAX - i, i % 13][..width]))
+                    .collect();
+                let cols: Vec<_> = indices.iter().map(|&i| (i < width).then_some(i)).collect();
+                let projection: Vec<_> = indices.iter().map(|&i| vars[i].clone()).collect();
+                let mut serial = rows.clone();
+                let recycle = width == indices.len() && width > Row::new().inline_size();
+                project_block(&mut serial, &cols, recycle);
+                let mut parallel = rows.clone();
+                assert!(try_parallel_project(&mut parallel, &cols, recycle));
+                assert_eq!(parallel, serial);
+
+                let input_vars = vars[..width].to_vec();
+                let mut input = Bindings::new(input_vars, rows, Some(vars[0].clone()));
+                let scope = input.bnode_solution(0).0;
+                input.bnode_scope.get_mut().unwrap().remap((0..n).rev());
+                let buffer = input.rows.as_ptr();
+                let output = project_bindings(input, &projection);
+                assert_eq!(output.rows.as_ptr(), buffer);
+                assert_eq!(output.vars, projection);
+                assert_eq!(output.sorted_by.is_some(), indices.contains(&0));
+                assert_eq!(output.rows, serial);
+                for i in 0..n {
+                    assert_eq!(output.bnode_solution(i), (scope, (n - i - 1) as u64));
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_projection_declines_before_writing() {
+        use crate::QueryBudget;
+
+        let free = QueryBudget::unlimited();
+        let limited = QueryBudget {
+            max_bytes: Some(1 << 24),
+            ..free.clone()
+        };
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..free.clone()
+        };
+        let cancellable = QueryBudget::cancelled_by(Default::default());
+        let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
+        for (workers, n, limits) in [
+            (2, PAR_THRESHOLD - 1, &free),
+            (1, PAR_THRESHOLD, &free),
+            (2, PAR_THRESHOLD, &limited),
+            (2, PAR_THRESHOLD, &strict),
+            (2, PAR_THRESHOLD, &cancellable),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                budget::with_budget(limits, || {
+                    let mut b =
+                        Bindings::unsorted(vars.to_vec(), vec![Row::from_slice(&[1, 2]); n]);
+                    assert!(!try_parallel_project(&mut b.rows, &[Some(1)], false));
+                    assert!(b.rows.iter().all(|r| r.as_slice() == [1, 2]));
+                    let out = project_bindings(b, &vars[1..]);
+                    assert_eq!(out.rows.len(), n);
+                    assert!(out.rows.iter().all(|r| r.as_slice() == [2]));
+                })
+            });
+        }
+    }
+
+    #[test]
+    fn projection_releases_filtered_rows_before_the_next_subquery() {
+        let x = Variable::new("x").unwrap();
+        let y = Variable::new("y").unwrap();
+        let vars = vec![x.clone(), y.clone()];
+        for keep in [0, 1, 8, 255, 256, 512, 1024] {
+            for projection in [std::slice::from_ref(&x), vars.as_slice()] {
+                let rows = (0..1024).map(|i| Row::from_slice(&[i, i % 2])).collect();
+                let mut input = Bindings::new(vars.clone(), rows, Some(x.clone()));
+                let scope = input.bnode_solution(0).0;
+                input.retain_rows(|row| row[0] >= 1024 - keep);
+                let capacity = input.rows.capacity();
+                let projected = project_bindings(input, projection);
+
+                assert_eq!(projected.vars, projection);
+                assert_eq!(projected.sorted_by.as_ref(), Some(&x));
+                assert_eq!(projected.rows.len(), keep as usize);
+                for (i, row) in projected.rows.iter().enumerate() {
+                    let original = 1024 - keep + i as Id;
+                    assert_eq!(row.as_slice(), &[original, original % 2][..projection.len()]);
+                    assert_eq!(projected.bnode_solution(i), (scope, u64::from(original)));
+                }
+                let expected_capacity = if keep < 256 { keep as usize } else { capacity };
+                assert_eq!(projected.rows.capacity(), expected_capacity);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_reuses_rows_and_distinct_keeps_the_first_solution() {
+        // Include repeated, absent and reordered columns, both sides of the
+        // compact key cutoff, and rows that spill their inline storage.
+        let vars: Vec<_> = (0..6)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let rows: Vec<Row> = (0..256)
+            .map(|i| Row::from_slice(&[i % 7, i % 3, i % 2, i % 5, NO_ID, u32::MAX - i % 3]))
+            .collect();
+        for columns in [
+            &[][..],
+            &[0],
+            &[0, 1],
+            &[1, 0],
+            &[5, 5],
+            &[6, 0],
+            &[0, 1, 2],
+            &[5, 3, 2, 1, 0],
+            &[5, 3, 2, 1, 0, 6],
+        ] {
+            let input = Bindings::new(vars.clone(), rows.clone(), Some(vars[0].clone()));
+            let scope_id = input.bnode_solution(0).0;
+            let buffer = input.rows.as_ptr();
+            let spill = input.rows[0].as_ptr();
+            let projection: Vec<_> = columns
+                .iter()
+                .map(|&i| Variable::new(format!("v{i}")).unwrap())
+                .collect();
+            let mut b = project_bindings(input, &projection);
+            assert_eq!(b.rows.as_ptr(), buffer);
+            assert_eq!(b.vars, projection);
+            assert_eq!(b.sorted_by.is_some(), columns.contains(&0));
+            if columns.len() == vars.len() {
+                assert_eq!(b.rows[1].as_ptr(), spill);
+            }
+
+            let mut seen = WorkSet::new();
+            let mut expected = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                let key: Row = columns
+                    .iter()
+                    .map(|&c| row.get(c).copied().unwrap_or(NO_ID))
+                    .collect();
+                assert_eq!(b.rows[i], key);
+                if seen.insert(key.clone()) {
+                    expected.push((key, (scope_id, i as u64)));
+                }
+            }
+            distinct_bindings(&mut b);
+            assert_eq!(b.rows.len(), expected.len());
+            for (i, (key, scope)) in expected.iter().enumerate() {
+                assert_eq!(&b.rows[i], key);
+                assert_eq!(b.bnode_solution(i), *scope);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn distinct_preserves_first_positions_across_blocks() {
+        let block = usize::from(u16::MAX) + 1;
+        let n = block * 2 + 7;
+        let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // Keys repeat within and across blocks. Include a hot unbound
+            // key, high IDs, and distinct pairs that agree in just one cell.
+            for (width, period) in [(1, 1), (1, block + 1), (2, 97), (2, block - 1), (2, n)] {
+                let rows: Vec<Row> = (0..n)
+                    .map(|i| {
+                        let k = (i % period) as Id;
+                        let cells = [
+                            if k.is_multiple_of(7) { NO_ID } else { k % 257 },
+                            Id::MAX - k / 257,
+                        ];
+                        Row::from_slice(&cells[..width])
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                let mut seen = WorkSet::new();
+                for (i, row) in rows.iter().enumerate() {
+                    if seen.insert(row.clone()) {
+                        expected.push((row.clone(), (n - i - 1) as u64));
+                    }
+                }
+                let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
+                let scope = b.bnode_solution(0).0;
+                b.bnode_scope.get_mut().unwrap().remap((0..n).rev());
+                distinct_bindings(&mut b);
+                assert_eq!(b.rows.len(), expected.len());
+                for (i, (key, original)) in expected.iter().enumerate() {
+                    assert_eq!(&b.rows[i], key);
+                    assert_eq!(b.bnode_solution(i), (scope, *original));
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn distinct_across_thresholds_and_budgets() {
+        use crate::QueryBudget;
+
+        let vars: Vec<_> = (0..3)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let limited = QueryBudget {
+            max_rows: Some(PAR_THRESHOLD),
+            ..QueryBudget::unlimited()
+        };
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..QueryBudget::unlimited()
+        };
+        for (workers, width, n, limits) in [
+            (2, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 0, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 3, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD - 1, QueryBudget::unlimited()),
+            (1, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD, limited),
+            (2, 2, PAR_THRESHOLD, strict),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                budget::with_budget(&limits, || {
+                    let first = Row::from_slice(&[NO_ID, 1, 2][..width]);
+                    let last = Row::from_slice(&[NO_ID, 1, 3][..width]);
+                    let mut rows = vec![first.clone(); n];
+                    rows[n - 1] = last.clone();
+                    let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
+                    distinct_bindings(&mut b);
+                    let expected = if first == last {
+                        vec![first]
+                    } else {
+                        vec![first, last]
+                    };
+                    assert_eq!(b.rows, expected);
+                })
+            });
+        }
+    }
 }

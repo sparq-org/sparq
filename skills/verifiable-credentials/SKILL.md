@@ -1,6 +1,6 @@
 ---
 name: verifiable-credentials
-description: Verify and sign RDF graphs with W3C Data Integrity (eddsa-rdfc-2022 — standard Ed25519 over RDFC-1.0 + SHA-256) and resolve did:key/did:web to a verification key, with the opt-in sparq-vc crate. Use when you trust the SIGNER's key but need tamper-evidence / non-repudiation over an RDF answer (audit trails, data marketplaces, journalistic provenance, agent-to-agent exchange) — the standards-interop, vetted-crypto complement to the in-circuit ZK estate (sparq-zk). Covers sign/verify (sign_graph/verify_graph), ProofConfig binding, DidKeyResolver, and the pluggable did:web DidDocumentFetcher.
+description: Sign and verify RDF graphs with W3C Data Integrity (mldsa44-rdfc-2024 or eddsa-rdfc-2022) and verify ecdsa-rdfc-2019 with SEC1 issuer keys or resolve did:key/did:web to an Ed25519 verification key, with the opt-in sparq-vc crate. Use when you trust the SIGNER's key but need tamper-evidence / non-repudiation over an RDF answer (audit trails, data marketplaces, journalistic provenance, agent-to-agent exchange) — the standards-interop, vetted-crypto complement to the in-circuit ZK estate (sparq-zk). Covers sign/verify (sign_graph/verify_graph), ProofConfig binding, DidKeyResolver, and the pluggable did:web DidDocumentFetcher.
 license: MIT
 metadata:
   version: "0.1.0"
@@ -8,6 +8,11 @@ metadata:
 ---
 
 # sparq verifiable-credentials (Data Integrity)
+
+For the research-grade, externally unaudited **answer comparison**, use
+[zk-answers](../zk-answers/SKILL.md) for `verify_vc_jwt` with a pinned ES256
+key, or `sd::issue` and `sd::issue_bbs` with private issuer base proofs.
+These adapters live in the detached proof-methods workspace.
 
 **`sparq-vc`** implements the W3C [Data Integrity](https://www.w3.org/TR/vc-data-integrity/)
 [`eddsa-rdfc-2022`](https://www.w3.org/TR/vc-di-eddsa/) cryptosuite: **standard Ed25519**
@@ -23,8 +28,8 @@ whose Schnorr-over-Baby-JubJub signatures are deliberately non-interoperable.
 > non-repudiation only** — **NOT** confidentiality, **NOT** zero-knowledge, **NOT**
 > selective disclosure. It proves *who signed* and *that nothing changed*, and reveals
 > the full signed content to the verifier. This surface makes **no privacy claim**.
-> Unlinkable / selective-disclosure presentation is the ZK estate's job (or a later
-> `bbs-2023` phase). `did:key` is self-certifying (the DID *is* the key) — a stable
+> The [answer methods](../zk-answers/SKILL.md) handle selective disclosure
+> with `ecdsa-sd-2023` and baseline `bbs-2023`. `did:key` is self-certifying (the DID *is* the key) — a stable
 > identifier, not a trust anchor; `did:web`'s root of trust is whoever controls the host.
 
 ## Prerequisites
@@ -71,6 +76,77 @@ let verified = verify(&triples, &proof, &DidKeyResolver).unwrap();
 assert_eq!(verified.verification_method, cfg.verification_method);
 ```
 
+## Sign and verify an ML-DSA-44 credential
+
+This research-grade, externally unaudited profile follows the
+[Quantum-Resistant Cryptosuites FPWD](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/).
+The Ed25519 entry points remain suite-specific.
+
+```rust
+use sparq_vc::{MlDsa44SigningKey, ProofConfig, did::DidKeyResolver, sign_mldsa44, verify_mldsa44};
+
+let key = MlDsa44SigningKey::generate();
+let cfg = ProofConfig::new(key.did_key())
+    .with_created("2026-06-16T12:00:00Z")
+    .with_expires("2027-06-16T12:00:00Z");
+let proof = sign_mldsa44(&triples, &key, &cfg)?;
+let verified = verify_mldsa44(&triples, &proof, &DidKeyResolver)?;
+```
+
+Use `sign_mldsa44_graph` and `verify_mldsa44_graph` with a store graph.
+`MlDsa44SigningKey::from_seed` takes a 32-byte seed. `verifying_key()`
+returns the 1312 raw bytes. `did::mldsa44_multikey` prefixes them with
+`90 24` (multicodec `0x1210`) and uses unpadded base64url Multibase (`u`).
+Use `did::decode_mldsa44_multikey` for a Multikey. Import `did::MlDsa44Resolver`
+to call `DidKeyResolver.resolve_mldsa44` on a DID. A DID fragment must repeat
+the Multikey. Implement that trait for a verifier-owned key table. The
+resolver receives the complete verification method IRI.
+Pass the full `u`-prefixed unpadded base64url `proof.proof_value` to
+`decode_mldsa44_proof_value` to obtain the raw 2420-byte signature.
+`mldsa::verify` accepts an authorized raw key, the 64 bytes from
+`rdfc_hash_data::<Sha256>` and the raw signature. Signing uses deterministic
+pure ML-DSA with empty context. The suite constant is `MLDSA44_RDFC_2024`.
+
+Use `ProofConfig::new` when constructing options. The added `expires` field
+maps to `sec:expiration` typed as `xsd:dateTime`. Invalid lexical forms return
+`ProofOptionError::Expires`. Check the clock, issuer authorization, domain
+and challenge separately.
+
+## Verify an ECDSA credential
+
+For [`ecdsa-rdfc-2019`](https://www.w3.org/TR/vc-di-ecdsa/), resolve and authorize
+the SEC1 public key for the named verification method independently. The key
+selects P-256 with SHA-256 or P-384 with SHA-384. Both compressed and
+uncompressed points are supported. Supply the base58btc multibase proof value
+over the fixed-width `r || s` signature. Keep Ed25519 DID resolution separate.
+
+```rust
+use sparq_vc::{DataIntegrityProof, ECDSA_RDFC_2019, PROOF_TYPE, ProofConfig, verify_ecdsa};
+
+let proof = DataIntegrityProof {
+    proof_type: PROOF_TYPE.into(),
+    cryptosuite: ECDSA_RDFC_2019.into(),
+    config: ProofConfig::new(method).with_created(created),
+    proof_value,
+};
+let verified = verify_ecdsa(&triples, &proof, &issuer_key)?;
+```
+
+Map the actual proof type, suite and options exactly. Check expected options
+and issuer authorization as for Ed25519. `ProofConfig::to_triples(suite)`
+validates the options and builds their unsigned RDF. For bridges which already
+validated and hashed both graphs, `verify_ecdsa_hash_data` accepts SEC1 bytes,
+configuration hash followed by document hash, and the raw signature.
+Use `rdfc_hash_data::<sha2::Sha384>(&triples, &config_triples)?` for P-384
+or `Sha256` for P-256. The digest selects both RDFC blank-node labeling and
+the hashes over canonical bytes. `ecdsa::p256_key` accepts raw compressed
+or uncompressed SEC1. For Multikey payloads and the answer methods, use
+`ecdsa::compressed_p256_key` (prefix `02` or `03`) before `ecdsa::verify_p256`.
+
+For Ed25519, ML-DSA-44 and ECDSA, `rdfc_hash_data` applies RDFC-1.0 Appendix A
+to the document and proof configuration, including blank-node hashing.
+Re-sign proofs that used unescaped U+FFFE or U+FFFF in literal values.
+
 ## Signing a stored graph / store
 
 `sign_graph` / `verify_graph` take a `sparq_core::Graph` directly (materialize a named
@@ -93,13 +169,13 @@ canonical RDF encoding) and `sign` the triples.
 
 ## What binds, and what fails closed
 
-The signature covers `SHA-256(canon(proofConfig)) ‖ SHA-256(canon(document))` (proof
+For Ed25519 and P-256 the signature covers `SHA-256(canon(proofConfig)) ‖ SHA-256(canon(document))` (proof
 config first, per the spec). Consequences you can rely on:
 
 - **Isomorphism-stable.** A blank-node relabelling or triple reorder of the same graph
   canonicalizes identically, so the proof still verifies — order/labels do not matter.
 - **Tamper-evident.** Any content change (one literal, one triple) ⇒ `SignatureInvalid`.
-- **Config-bound.** The `ProofConfig` (verificationMethod, purpose, created, domain,
+- **Config-bound.** The `ProofConfig` (verificationMethod, purpose, created, expires, domain,
   challenge) is hashed in too, so a verifier expecting a different `challenge`/`domain`
   than was signed also gets `SignatureInvalid` — replay / audience binding.
 - **Key-bound.** A signature from a key other than the one the `verificationMethod`
@@ -123,8 +199,8 @@ config first, per the spec). Consequences you can rely on:
 
 ## Scope (v1, honest)
 
-- **Cryptosuite:** `eddsa-rdfc-2022` only. `bbs-2023` (selective disclosure) is out of
-  scope — it is the ZK estate's selective-disclosure story.
+- **Suites** include Ed25519 and ML-DSA-44 signing and verification and ECDSA verification.
+  Selective disclosure belongs to the detached answer methods.
 - **Inputs are RDF datasets.** `sparq-vc` operates over the RDF-dataset form of a
   credential + its proof config (exactly what RDFC-1.0 canonicalizes). Transforming a
   JSON-LD credential to RDF (context expansion) is the caller's job — e.g. via the
@@ -136,15 +212,15 @@ config first, per the spec). Consequences you can rely on:
   Proofs signed by earlier releases (`sec:created`, plain `cryptosuite` literal) **no
   longer verify** — there is no legacy fallback; re-sign them.
 - **Typed subset only.** `ProofConfig` carries type, cryptosuite, verificationMethod,
-  proofPurpose, created, domain and challenge. Unknown JSON-LD proof options and
+  proofPurpose, created, expires, domain and challenge. Unknown JSON-LD proof options and
   `@context` mappings are not representable, so a caller mapping a JSON-LD `proof`
   node must reject what this subset cannot carry — nothing here validates JSON.
 
 ## Proof-option validation (runs first)
 
-`sign`, `sign_graph`, `verify` and `verify_graph` all run
-`ProofConfig::validate` **before** graph materialization, RDFC-1.0 canonicalization,
-signing or DID resolution, and fail with `VcError::InvalidProofOption(ProofOptionError)`:
+The triple and graph APIs check proof options before graph materialization,
+RDFC-1.0 canonicalization, signing or DID resolution. A rejected option returns
+`VcError::InvalidProofOption(ProofOptionError)`.
 
 - **`verification_method`** — must be an absolute IRI (oxrdf/RFC 3987); hashed verbatim.
 - **`proof_purpose`** — one of `SUPPORTED_PURPOSE_TERMS`, hashed as the `@id` the
@@ -167,11 +243,16 @@ signing or DID resolution, and fail with `VcError::InvalidProofOption(ProofOptio
   verify — no fallback; re-sign them. Only the `assertionMethod` configuration is
   checked against a published W3C vector; the other four rows are unit-tested
   against the `@context` text, not against published vectors.
-- **`created`** — an XSD 1.1 `xsd:dateTime` (vc-di-eddsa §3.3.5 requires rejecting
-  invalid values): year `0000` (leap) and negative years, `24:00:00` with a zero
-  fraction, any number of fraction digits, optional timezone within `±14:00`, real
-  calendar dates. Signed exactly as written — never normalized, no whitespace trimming.
-  The Data Integrity core's `dateTimeStamp` (timezone-required) profile is **not** enforced.
+- **`created` and `expires`** follow the XSD 1.1 calendar rules, including year
+  `0000`, negative years and `24:00:00` with a zero fraction. For Ed25519 and
+  ML-DSA-44 issuance, include `Z` or a numeric offset within `±14:00` on each
+  supplied time, as required by [Data Integrity](https://www.w3.org/TR/vc-data-integrity/#proofs).
+  The signed RDF keeps the original spelling and `xsd:dateTime` datatype.
+  Verification, `ProofConfig::validate` and `sparq_vc::validate_created(value)?`
+  accept legacy timestamps without an offset. Interpret those as UTC for time
+  comparisons and preserve the original spelling for verification. Use
+  `sparq_vc::validate_created_zoned(value)?` where a reader must refuse them, as
+  the circuit query method does for `ecdsa-rdfc-2019` credentials.
 
 ```rust
 use sparq_vc::{ProofConfig, ProofOptionError};
@@ -189,7 +270,7 @@ expect, nor credential status. Check those yourself on `VerifiedProof::config`.
 
 ## See also
 
-- [`zk-answers`](../zk-answers/SKILL.md) — compare full Ed25519 disclosure with a detached P-256 `ecdsa-sd-2023` profile. Research grade and externally unaudited.
+- [`zk-answers`](../zk-answers/SKILL.md) — compare Ed25519, ML-DSA-44 and ECDSA full disclosure with `ecdsa-sd-2023` and baseline `bbs-2023`. Research grade and externally unaudited.
 - [`zk-query-proofs`](../zk-query-proofs/SKILL.md) — the zero-knowledge / selective-disclosure complement (in-circuit, `nargo`/`bb`).
 - [`rdf-canon`](../rdf-canon/SKILL.md) — the RDFC-1.0 canonical unit the proof binds to.
 - [`prov-lineage`](../prov-lineage/SKILL.md) — W3C PROV-O lineage for derived graphs.

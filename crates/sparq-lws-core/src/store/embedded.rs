@@ -667,6 +667,17 @@ thread_local! {
 /// Preserve atomic in-memory updates; journal captured effects for directory-backed graphs.
 /// Never publish a durable graph's fork: it carries neither WAL nor transaction journal.
 fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqError> {
+    commit_in(graph, sparql, op, None)
+}
+
+/// [`commit`], evaluating a request that needs a full fork on a fork of `scope` instead: the
+/// named graphs the caller has shown are the only ones that can change its outcome.
+fn commit_in(
+    graph: &mut ActorGraph,
+    sparql: &str,
+    op: &str,
+    scope: Option<Vec<oxrdf::Term>>,
+) -> Result<(), SparqError> {
     if graph.stopped {
         return Err(SparqError::Backend(ACTOR_STOPPED.into()));
     }
@@ -681,7 +692,7 @@ fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqErr
     {
         Some(effects) => effects,
         None => {
-            let mut working = match sparq_engine::update_graph_scope(&update) {
+            let mut working = match sparq_engine::update_graph_scope(&update).or(scope) {
                 Some(names) => graph.graph.fork_scoped(&names),
                 None => graph.graph.fork(),
             };
@@ -948,6 +959,15 @@ impl SparqClient for EmbeddedSparqClient {
         })
         .await
     }
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        let tree = tree.clone();
+        self.dispatch(move |g| history_ops::change_subtree(g, &tree, op))
+            .await
+    }
     async fn restore_from_trash(
         &self,
         member: &str,
@@ -1017,6 +1037,8 @@ impl SparqClient for EmbeddedSparqClient {
             modified.as_deref(),
             0,
         )?;
+        let lineage = sparql::insert_fold_predecessor(iri, &expected.blob_key)?;
+        let update = format!("{update}; {lineage}");
         let expected = expected.clone();
         self.dispatch(move |graph| {
             let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("fold/read", e))?;
@@ -1027,6 +1049,27 @@ impl SparqClient for EmbeddedSparqClient {
             }
             commit(graph, &update, "fold_appends")?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let query = sparql::select_fold_successor(iri, previous_key)?;
+        self.dispatch(move |graph| {
+            let result =
+                sparq_engine::query(graph, &query).map_err(|e| engine_err("fold/successor", e))?;
+            match result.rows.as_slice() {
+                [] => Ok(None),
+                [row] => term_value(row.first().and_then(Option::as_ref))
+                    .map(Some)
+                    .ok_or_else(|| SparqError::Backend("missing fold successor key".into())),
+                _ => Err(SparqError::Backend("multiple fold successors".into())),
+            }
         })
         .await
     }
@@ -1106,7 +1149,8 @@ impl SparqClient for EmbeddedSparqClient {
 
     async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
         let referenced = sparql::ask_blob_referenced(blob_key);
-        let update = sparql::update_begin_reclaim(blob_key);
+        // The ask just found no reference, and nothing commits in between.
+        let update = sparql::update_mark_reclaiming(blob_key);
         let appends = sparql::ask_exists(&super::append_dir(blob_key))?;
         self.dispatch(move |graph| {
             if sparq_engine::ask(graph, &referenced)
@@ -1125,7 +1169,7 @@ impl SparqClient for EmbeddedSparqClient {
     async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
         // Asked and named in ONE actor job: nothing commits in between.
         let referenced = sparql::ask_blob_referenced(blob_key);
-        let u = sparql::update_begin_reclaim(blob_key);
+        let u = sparql::update_mark_reclaiming(blob_key);
         self.dispatch(move |graph| {
             if sparq_engine::ask(graph, &referenced).map_err(|e| engine_err("referenced", e))? {
                 return Ok(false);
@@ -1279,6 +1323,34 @@ impl SparqClient for EmbeddedSparqClient {
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
         self.commit_child(container, child, meta, true).await
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let parent_q = sparql::ask_exists(container)?;
+        let child_q = sparql::ask_exists(child)?;
+        let update =
+            sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None)?;
+        self.dispatch(move |graph| {
+            if !sparq_engine::ask(graph, &parent_q)
+                .map_err(|e| engine_err("create_child_if_absent/parent", e))?
+            {
+                return Err(SparqError::NotFound);
+            }
+            if sparq_engine::ask(graph, &child_q)
+                .map_err(|e| engine_err("create_child_if_absent/child", e))?
+            {
+                return Ok(false);
+            }
+            commit(graph, &update, "create_child_if_absent")?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
