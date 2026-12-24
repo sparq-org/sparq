@@ -131,6 +131,21 @@ fn read_only_pod_server_advertises_read_tools_only() {
     );
 }
 
+/// They count or list over the whole store, so a session could learn about documents that it
+/// may not read.
+#[test]
+fn whole_store_discovery_tools_are_refused() {
+    let mut s = server_for(ALICE, false);
+    for (name, arguments) in [("facets", json!({})), ("complete", json!({"prefix": "a"}))] {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let reply = rpc(&mut s, &request.to_string());
+        assert_eq!(reply["error"]["code"], -32601, "{reply}");
+    }
+}
+
 #[test]
 fn write_enabled_pod_server_advertises_the_mutating_tools() {
     let mut s = server_for(ALICE, true);

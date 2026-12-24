@@ -57,6 +57,9 @@ fuzzy = []
 # sq-lsp7k.19: literal snippet extraction and match highlighting.
 # OFF by default so ordinary index/search builds carry no highlighting code.
 highlight = []
+# PageRank importance scores for completion ranking (`importance`), from sparq-algos.
+# OFF by default: callers can also inject their own scores without this dependency.
+rank = ["dep:sparq-algos"]
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
@@ -70,6 +73,8 @@ sparq-core = { path = "../sparq-core", version = "0.1.9", default-features = fal
 # sq-jbe6
 sparq-engine = { path = "../sparq-engine", version = "0.1.9", optional = true, default-features = false }
 spargebra = { workspace = true, optional = true }
+# Behind the `rank` feature only.
+sparq-algos = { path = "../sparq-algos", version = "0.1.9", optional = true }
 oxrdf.workspace = true
 rustc-hash.workspace = true
 rayon = { workspace = true, optional = true }

@@ -69,7 +69,8 @@
 # (template_list / template_invoke over sparq-engine's `templates` module — typed
 # fail-closed JSON binding; UPDATE templates behind the same allow_update gate as the raw
 # update tool) and `text` (text_search over sparq-text's BM25 literal index,
-# default-features = false: pure index, no rayon/engine seam). Both surfaces + the
+# default-features = false: pure index, no rayon/engine seam). `text` also lights the
+# `complete` tool, tested in tests/facets_complete.rs. Both surfaces + the
 # tests/templates_text.rs integration suite (`#![cfg(all(feature = "templates",
 # feature = "text"))]`: template invocation result-equivalence, fail-closed arguments,
 # the gated-update posture incl. the hostile-literal scenario, BM25 and/any/prefix search,

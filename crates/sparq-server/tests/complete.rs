@@ -131,3 +131,84 @@ async fn missing_q_is_400() {
         r#"{"error":"missing 'q' parameter"}"#
     );
 }
+
+async fn ranked(base: &str, prefix: &str, rank: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{base}/complete"))
+        .query(&[("q", prefix), ("rank", rank)])
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn labelled_blank_nodes_are_not_offered_as_iris() {
+    let base = spawn(true).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-update")
+        .body(format!(
+            r#"INSERT DATA {{ [] <{RDFS_LABEL}> "Zed A" . <http://ex/z> <{RDFS_LABEL}> "Zed B" }}"#
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    let response = reqwest::get(format!("{base}/complete?q=zed&limit=1")).await;
+    let rows: Value = response.unwrap().json().await.unwrap();
+    // The blank node sorts first and must not use up the limit.
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["iri"], "http://ex/z");
+}
+
+#[tokio::test]
+async fn unsupported_rank_is_400() {
+    let base = spawn(true).await;
+    assert_eq!(ranked(&base, "al", "random").await.status(), 400);
+    #[cfg(not(feature = "complete-rank"))]
+    assert_eq!(ranked(&base, "al", "importance").await.status(), 400);
+}
+
+#[cfg(feature = "complete-rank")]
+#[tokio::test]
+async fn importance_rank_orders_candidates_and_follows_updates() {
+    let base = spawn(true).await;
+    let update = |body: &'static str| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/sparql"))
+            .header("content-type", "application/sparql-update")
+            .body(body);
+        async move { assert_eq!(request.send().await.unwrap().status(), 204) }
+    };
+    let order = |rows: Value| -> Vec<String> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "localName")
+            .map(|row| row["iri"].as_str().unwrap().to_string())
+            .collect()
+    };
+    update(
+        "PREFIX ex: <http://ex/> INSERT DATA { ex:x ex:p ex:team-b . ex:y ex:p ex:team-b , ex:team-a }",
+    )
+    .await;
+    // Warm the cache unranked first: ranking must not depend on the entry being cold.
+    let plain: Value = candidates(&base, "team-").await.json().await.unwrap();
+    assert_eq!(order(plain), ["http://ex/team-a", "http://ex/team-b"]);
+    let response = ranked(&base, "team-", "importance").await;
+    assert_eq!(response.status(), 200);
+    let rows: Value = response.json().await.unwrap();
+    assert!(rows[0]["score"].as_f64().unwrap() > rows[1]["score"].as_f64().unwrap());
+    assert_eq!(order(rows), ["http://ex/team-b", "http://ex/team-a"]);
+
+    update(
+        "PREFIX ex: <http://ex/> INSERT DATA { ex:u ex:p ex:team-a . ex:v ex:p ex:team-a . ex:w ex:p ex:team-a }",
+    )
+    .await;
+    let rows = ranked(&base, "team-", "importance")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(order(rows), ["http://ex/team-a", "http://ex/team-b"]);
+}

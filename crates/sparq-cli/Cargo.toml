@@ -162,6 +162,10 @@ el = ["dep:sparq-reason-el", "sparq-reason-el/rbox"]
 # express negation as failure or aggregation, so downgrading would silently change semantics.
 # Enable with `cargo build -p sparq-cli --features datalog`.
 datalog = ["sparq-reason/datalog"]
+# `reason <f> <fmt> <rdfs|owl> --profile[=N]`: per-rule cost (derived, fired, time) and progress
+# on stderr. OFF by default: without it the reasoner carries no instrumentation and the flag is
+# an exit-2 error naming this feature. No new dependency.
+reason-profile = ["sparq-reason/profile"]
 
 [dependencies]
 # `version` alongside `path` on the sparq-* deps: cargo uses the path locally and the

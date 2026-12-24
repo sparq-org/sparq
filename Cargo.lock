@@ -6246,6 +6246,7 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.5",
  "serde_json",
+ "sparq-algos",
  "sparq-conformance-floors",
  "sparq-core",
  "sparq-engine",

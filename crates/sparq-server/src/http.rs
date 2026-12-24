@@ -2656,7 +2656,7 @@ pub struct AppState {
     /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
     /// is feature-gated so the default AppState layout and request path remain unchanged.
     #[cfg(feature = "complete")]
-    completion_index: Arc<std::sync::RwLock<Option<(u64, sparq_text::CompletionIndex)>>>,
+    completion_index: Arc<CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -3125,7 +3125,7 @@ impl AppState {
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             #[cfg(feature = "complete")]
-            completion_index: Arc::new(std::sync::RwLock::new(None)),
+            completion_index: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "change-stream")]
@@ -3585,14 +3585,14 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: a restored ring restarts at generation zero. Clear a cached
-        // generation-zero index from the prior lineage so equality on the numeric generation
-        // cannot reuse completion data from the replaced graph.
+        // sq-lsp7k.9.3: free the completion index of the replaced graph now, not at the next
+        // request. It is matched by the store version it was built from, not by number, so
+        // this is not needed for correctness.
         #[cfg(feature = "complete")]
         {
             *self
                 .completion_index
-                .write()
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
@@ -4332,43 +4332,83 @@ const COMPLETION_DEFAULT_LIMIT: usize = 20;
 #[cfg(feature = "complete")]
 const COMPLETION_MAX_LIMIT: usize = 100;
 
-/// sq-lsp7k.9.3: stable wire names for `sparq_text::CandidateKind`.
+/// One generation's completion index and importance scores. Each is computed by the first request
+/// that needs it; requests that arrive meanwhile wait for that result.
 #[cfg(feature = "complete")]
-fn completion_kind_name(kind: sparq_text::CandidateKind) -> &'static str {
-    match kind {
-        sparq_text::CandidateKind::Iri => "iri",
-        sparq_text::CandidateKind::LocalName => "localName",
-        sparq_text::CandidateKind::Label(_) => "label",
+#[derive(Default)]
+struct CachedCompletion {
+    index: std::sync::OnceLock<sparq_text::CompletionIndex>,
+    #[cfg(feature = "complete-rank")]
+    importance: std::sync::OnceLock<sparq_text::Scores>,
+}
+
+#[cfg(feature = "complete")]
+impl CachedCompletion {
+    /// Every candidate, by importance when `ranked` (a request that `complete-rank` allows).
+    fn candidates(&self, graph: &Graph, prefix: &str, ranked: bool) -> Vec<sparq_text::Candidate> {
+        #[cfg(feature = "complete-rank")]
+        let scores = ranked.then(|| {
+            self.importance
+                .get_or_init(|| sparq_text::importance(graph))
+        });
+        #[cfg(not(feature = "complete-rank"))]
+        let (scores, _) = (None, ranked);
+        self.index
+            .get_or_init(|| sparq_text::CompletionIndex::build(graph))
+            .complete(prefix, usize::MAX, scores)
+    }
+}
+
+/// The latest generation asked for, and its entry. A `Weak` identifies the generation without
+/// keeping its graph alive: a number would not do, because a restore starts again at zero.
+#[cfg(feature = "complete")]
+type CompletionCache =
+    std::sync::Mutex<Option<(std::sync::Weak<Generation<Graph>>, Arc<CachedCompletion>)>>;
+
+/// The entry for `pin`, replacing one for another generation. The lock is not held while the
+/// caller computes, and each response reads its own pin, so a racing older request can cost an
+/// extra rebuild but never a wrong answer.
+#[cfg(feature = "complete")]
+fn cached_completion(cache: &CompletionCache, pin: &PinnedGen) -> Arc<CachedCompletion> {
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*cached {
+        Some((generation, entry)) if generation.as_ptr() == Arc::as_ptr(pin) => entry.clone(),
+        _ => {
+            let entry = Arc::<CachedCompletion>::default();
+            *cached = Some((Arc::downgrade(pin), entry.clone()));
+            entry
+        }
     }
 }
 
 /// sq-lsp7k.9.3: materialises completion candidates into the endpoint's compact JSON
 /// array. Entity ids are resolved through the same pinned snapshot dictionary that the index was
-/// built against; IRI terms use their raw IRI string, while the defensive non-IRI fallback uses
-/// the term's N-Triples display form.
+/// built against. A labelled blank node is left out: its label means nothing to the client.
 #[cfg(feature = "complete")]
 fn completion_json(
     graph: &Graph,
-    index: &sparq_text::CompletionIndex,
+    completion: &CachedCompletion,
     prefix: &str,
     limit: usize,
+    ranked: bool,
 ) -> String {
-    let candidates: Vec<serde_json::Value> = index
-        .complete(prefix, limit, None)
+    let candidates: Vec<serde_json::Value> = completion
+        .candidates(graph, prefix, ranked)
         .into_iter()
-        .map(|candidate| {
-            let term = graph.dict().term(candidate.id);
-            let iri = match &term {
-                oxrdf::Term::NamedNode(node) => node.as_str().to_string(),
-                _ => term.to_string(),
+        .filter_map(|candidate| {
+            let oxrdf::Term::NamedNode(iri) = graph.dict().term(candidate.id) else {
+                return None;
             };
-            serde_json::json!({
-                "iri": iri,
+            Some(serde_json::json!({
+                "iri": iri.as_str(),
                 "key": candidate.key,
-                "kind": completion_kind_name(candidate.kind),
+                "kind": candidate.kind.name(),
                 "score": candidate.score,
-            })
+            }))
         })
+        .take(limit)
         .collect();
     serde_json::to_string(&candidates).expect("completion candidates are JSON-serializable")
 }
@@ -4376,11 +4416,15 @@ fn completion_json(
 /// sq-lsp7k.9.3: `GET /complete?q=<prefix>&limit=<k>` — case-insensitive prefix
 /// completion over graph IRIs, local names, and `rdfs:label`/`skos:prefLabel` values.
 ///
-/// The handler pins one immutable graph generation. A generation-matched AppState cache answers
-/// directly; otherwise `CompletionIndex::build` runs on the blocking pool and the resulting
-/// `(generation, index)` replaces the stale entry. Scores are intentionally `None` in v1 (wire
-/// score `0.0`); rank injection and incremental reconciliation are follow-ups. `limit` defaults to
-/// 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+/// The handler pins one immutable graph generation. The AppState cache holds one generation's
+/// entry; a request for another generation replaces it. The index is built on the blocking pool,
+/// once per entry and without holding the cache lock; incremental reconciliation is a follow-up.
+/// The dictionary keeps deleted terms, so a candidate may no longer occur in any triple.
+/// `limit` defaults to 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+///
+/// `rank=importance` (feature `complete-rank`) orders candidates by PageRank, computed on the
+/// first such request of a generation. Otherwise every score is `0.0`. Any other `rank`, or
+/// this one without the feature, is `400`.
 ///
 /// Double opt-in: the route is compiled only with `complete` and returns `404` unless
 /// [`ServerConfig::complete`] is set (`--complete` / `SPARQ_COMPLETE=1`). It is a read surface,
@@ -4407,37 +4451,17 @@ async fn complete_endpoint(
         },
         None => COMPLETION_DEFAULT_LIMIT,
     };
+    let ranked = match params.get("rank").map(String::as_str) {
+        None => false,
+        Some("importance") if cfg!(feature = "complete-rank") => true,
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "unsupported completion rank"),
+    };
 
     let pin = state.current();
-    let generation = pin.number();
     let cache = state.completion_index.clone();
     let task = tokio::task::spawn_blocking(move || {
-        {
-            let cached = cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((cached_generation, index)) = &*cached {
-                if *cached_generation == generation {
-                    return text_response(
-                        StatusCode::OK,
-                        "application/json; charset=utf-8",
-                        completion_json(pin.snapshot(), index, &prefix, limit),
-                        false,
-                    );
-                }
-            }
-        }
-
-        let rebuilt = sparq_text::CompletionIndex::build(pin.snapshot());
-        let body = completion_json(pin.snapshot(), &rebuilt, &prefix, limit);
-        let mut cached = cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Always replace a mismatched entry. Generations are monotonic within a ring, but an
-        // online restore starts a new lineage at zero; numeric ordering is therefore not a safe
-        // cross-lineage recency test. A racing older request can cause one extra rebuild, never a
-        // wrong response (each response uses its own pin).
-        *cached = Some((generation, rebuilt));
+        let completion = cached_completion(&cache, &pin);
+        let body = completion_json(pin.snapshot(), &completion, &prefix, limit, ranked);
         text_response(
             StatusCode::OK,
             "application/json; charset=utf-8",
@@ -14206,18 +14230,23 @@ mod from_env_tests {
 
     #[cfg(feature = "complete")]
     #[test]
-    fn completion_candidate_kinds_have_stable_wire_names() {
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Iri),
-            "iri"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::LocalName),
-            "localName"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Label(1_u32)),
-            "label"
-        );
+    fn requests_for_one_generation_share_a_completion_entry() {
+        use super::*;
+        let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
+        let (before, restored) = (ring(), ring());
+        let cache = CompletionCache::default();
+        // The entry is shared before anything is computed, so concurrent requests compute once.
+        let first = cached_completion(&cache, &before.current());
+        assert!(first.index.get().is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached_completion(&cache, &before.current())
+        ));
+        // A restored store has the same generation number but not the same data.
+        assert_eq!(before.current().number(), restored.current().number());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cached_completion(&cache, &restored.current())
+        ));
     }
 }
