@@ -506,7 +506,8 @@ pub const COMPLETE: ToolSpec = ToolSpec {
                   case. Use it to turn a name into the exact IRI to put in a query. Each \
                   candidate gives the `iri`, the lower-cased `key` that matched and its `kind` \
                   (iri, localName or label), in key order; `truncated` says that `limit` cut \
-                  the list, so give a longer prefix.",
+                  the list, so give a longer prefix. A candidate may no longer occur in any triple: \
+                  deleted IRIs stay listed.",
     input_schema: || {
         json!({
             "type": "object",

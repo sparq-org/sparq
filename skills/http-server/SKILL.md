@@ -1184,7 +1184,8 @@ An IRI used only as a predicate scores `0.0`. Any other `rank`, or this one in a
 feature, is `400`. The server pins one immutable generation, lazily builds its
 `CompletionIndex` on the blocking pool, caches it in `AppState`, and rebuilds when a later update
 publishes a different generation. Thus a successful update is visible to the next completion
-request without serving stale candidates.
+request without serving stale candidates. An IRI whose triples were all deleted can still appear,
+because the store's dictionary keeps it. Labelled blank nodes are left out.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete

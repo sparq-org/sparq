@@ -80,6 +80,16 @@ fn facets_count_the_subjects_that_match_every_filter() {
 }
 
 #[test]
+fn null_means_that_an_optional_argument_is_left_out() {
+    let mut server = server();
+    let nulls = json!({"class": null, "constraints": null, "predicates": null, "top_k": null});
+    assert_eq!(
+        tool(&mut server, "facets", nulls),
+        tool(&mut server, "facets", json!({}))
+    );
+}
+
+#[test]
 fn facets_default_to_the_values_of_the_top_predicates() {
     let mut server = server();
     let facets = tool(&mut server, "facets", json!({"top_k": 2})).unwrap();
@@ -182,6 +192,23 @@ mod complete {
         assert!(reply.contains("\"isError\":false"), "{reply}");
         let after = tool(&mut server, "complete", by_red).unwrap();
         assert_eq!(found(&after), [("http://ex/robot", "label")]);
+    }
+
+    #[test]
+    fn labelled_blank_nodes_are_left_out() {
+        let data = r#"
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            [] rdfs:label "Zed A" . <http://ex/z> rdfs:label "Zed B" .
+        "#;
+        let mut server = McpServer::new(Graph::load_str(data, "turtle").unwrap());
+        let out = tool(
+            &mut server,
+            "complete",
+            json!({"prefix": "zed", "limit": 1}),
+        )
+        .unwrap();
+        assert_eq!(found(&out), [("http://ex/z", "label")]);
+        assert_eq!(out["truncated"], false);
     }
 
     #[test]

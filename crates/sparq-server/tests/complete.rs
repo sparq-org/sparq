@@ -142,6 +142,26 @@ async fn ranked(base: &str, prefix: &str, rank: &str) -> reqwest::Response {
 }
 
 #[tokio::test]
+async fn labelled_blank_nodes_are_not_offered_as_iris() {
+    let base = spawn(true).await;
+    let response = reqwest::Client::new()
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-update")
+        .body(format!(
+            r#"INSERT DATA {{ [] <{RDFS_LABEL}> "Zed A" . <http://ex/z> <{RDFS_LABEL}> "Zed B" }}"#
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    let response = reqwest::get(format!("{base}/complete?q=zed&limit=1")).await;
+    let rows: Value = response.unwrap().json().await.unwrap();
+    // The blank node sorts first and must not use up the limit.
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["iri"], "http://ex/z");
+}
+
+#[tokio::test]
 async fn unsupported_rank_is_400() {
     let base = spawn(true).await;
     assert_eq!(ranked(&base, "al", "random").await.status(), 400);

@@ -92,7 +92,9 @@ empty answer.
 matches full IRIs, local names and `rdfs:label` / `skos:prefLabel` values, ignoring case.
 `kind` says which one matched (`iri`, `localName`, `label`); one IRI can appear once per
 match. Order is by key, `limit` is at most 100 and `truncated` says that more exist. The
-index is built on the first call and again on the first call after an update.
+index is built on the first call and again on the first call after an update. It lists the
+IRIs that the store has seen, so one whose triples were all deleted can still appear. Labelled
+blank nodes are left out.
 
 The pod server (`SolidMcpServer`) offers neither: both count or list over the whole store,
 which would disclose documents that the session may not read.

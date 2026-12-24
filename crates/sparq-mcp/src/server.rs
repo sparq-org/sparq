@@ -350,7 +350,11 @@ impl McpServer {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new(INVALID_PARAMS, "tools/call requires a string `name`"))?;
-        let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+        // Some clients send null for an optional argument that they leave out.
+        if let Value::Object(args) = &mut args {
+            args.retain(|_, value| !value.is_null());
+        }
 
         // Reject the mutating tool up front when it is not enabled, *before* parsing
         // args — so a disabled `update` is never even attempted.
@@ -711,19 +715,20 @@ impl McpServer {
         let index = self
             .completion_index
             .get_or_insert_with(|| sparq_text::CompletionIndex::build(&self.graph));
-        let mut found = index.complete(prefix, limit + 1, None);
-        let truncated = found.len() > limit;
-        found.truncate(limit);
-        let candidates: Vec<Value> = found
-            .iter()
-            .map(|c| {
-                let iri = match self.graph.dict().term(c.id) {
-                    oxrdf::Term::NamedNode(node) => node.into_string(),
-                    other => other.to_string(),
-                };
-                json!({ "iri": iri, "key": c.key, "kind": c.kind.name() })
+        let mut candidates: Vec<Value> = index
+            .complete(prefix, usize::MAX, None)
+            .into_iter()
+            .filter_map(|c| match self.graph.dict().term(c.id) {
+                oxrdf::Term::NamedNode(iri) => {
+                    Some(json!({ "iri": iri.as_str(), "key": c.key, "kind": c.kind.name() }))
+                }
+                // A blank node label would be a variable in a query.
+                _ => None,
             })
+            .take(limit + 1)
             .collect();
+        let truncated = candidates.len() > limit;
+        candidates.truncate(limit);
         let out = json!({ "candidates": candidates, "truncated": truncated });
         Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
     }
