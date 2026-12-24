@@ -1,16 +1,18 @@
 //! Sealing commits, and opening them again as far as that needs no history.
 
+use super::fetch::{name_blocks, read_object, Digest, Missing, Opened, Read};
 use super::Snapshot;
 use crate::cbor::Limits;
-use crate::envelope::{open_block, BlockContext, Commit, ObjectKind};
+use crate::envelope::{open_block, BlockContext, BlockEnvelope, Commit, ObjectKind};
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
 use crate::ids::{
-    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32,
+    AuthorKeyId, BlockId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId,
+    Secret32,
 };
 use crate::object::{seal_object, ObjectLimits, SealedObject};
 use crate::sign::SecretSigningKey;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// `crdt_kind` of a commit whose operation objects are CRDT deltas. It equals
 /// the format token of `sparq-crdt`, which this module otherwise knows nothing
@@ -40,6 +42,14 @@ pub const MAX_PUBLISHERS: usize = 4096;
 /// The largest encoded commit record or transition record, in bytes.
 pub const MAX_RECORD_LEN: usize = 256 * 1024;
 
+/// The most payload bytes in one operation object. A commit with a larger one
+/// counts, but its operations do not ([`OpenedCommit::unreadable`]).
+pub const MAX_OPERATION_LEN: usize = 1024 * 1024;
+
+/// The most blocks in a commit object or an operation object, with the same
+/// consequences as too many bytes.
+pub const MAX_OBJECT_BLOCKS: u64 = 512;
+
 /// How the two records are decoded. Spelled out, so that a change to
 /// `Limits::default` cannot change which commits are valid. The bounds on map
 /// entries and nesting concern extension fields, which decoders ignore.
@@ -49,6 +59,14 @@ const RECORD_LIMITS: Limits = Limits {
     max_map_len: 64,
     max_depth: 16,
 };
+const RECORD_OBJECT: ObjectLimits = ObjectLimits {
+    max_blocks: MAX_OBJECT_BLOCKS,
+    max_plaintext_len: MAX_RECORD_LEN,
+    max_level: 64,
+    cbor: RECORD_LIMITS,
+};
+const OPERATION_OBJECT: ObjectLimits =
+    ObjectLimits { max_plaintext_len: MAX_OPERATION_LEN, ..RECORD_OBJECT };
 const _: () = assert!(
     MAX_OPERATIONS == RECORD_LIMITS.max_array_len && MAX_PUBLISHERS == RECORD_LIMITS.max_array_len
 );
@@ -61,8 +79,8 @@ const _: () = assert!(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Rejection {
-    /// Its authenticated plaintext, or that of an operation object, is not
-    /// well-formed, or exceeds one of the format's fixed limits.
+    /// Its commit record, or the transition record of a transition commit, is
+    /// not well-formed or exceeds one of the format's fixed limits.
     Malformed(Error),
     /// The signed repository, branch or epoch is not the one it was sealed for,
     /// or not the one of this branch.
@@ -150,6 +168,9 @@ impl CommitDraft {
         if self.parents.len() > MAX_PARENTS || self.payloads.len() > MAX_OPERATIONS {
             return Err(Error::LimitExceeded("commit has too many parents or operations"));
         }
+        if self.payloads.iter().any(|p| p.len() > MAX_OPERATION_LEN) {
+            return Err(Error::LimitExceeded("operation too large"));
+        }
         if self.kind == EPOCH_TRANSITION_KIND {
             for record in &self.payloads {
                 decode_transition(record)?;
@@ -212,26 +233,21 @@ impl SealedCommit {
     }
 
     /// [`CommitHeader::open`] followed by [`CommitHeader::attach`].
-    pub fn open(
-        &self,
-        k_read: &Secret32,
-        scope: &CommitScope,
-        limits: ObjectLimits,
-    ) -> Result<OpenedCommit> {
-        CommitHeader::open(k_read, scope, &self.commit, limits)?.attach(
-            k_read,
-            &self.operations,
-            limits,
-        )
+    pub fn open(&self, k_read: &Secret32, scope: &CommitScope) -> Result<OpenedCommit> {
+        CommitHeader::open(k_read, scope, &self.commit)?.attach(k_read, &self.operations)
     }
 }
 
-/// Whether an error on blocks whose digests already matched can only come from
-/// whoever sealed them. Anything else (a missing, swapped or oversized block)
-/// may be the fault of the transport or of a local limit.
-fn is_authored(e: &Error) -> bool {
-    matches!(e, Error::Decrypt | Error::Malformed(_) | Error::NonCanonical(_))
+type Lookup<'a, 'b> = &'b dyn Fn(&Digest) -> Option<&'a BlockEnvelope>;
+
+fn by_digest<'a>(
+    objects: impl IntoIterator<Item = &'a SealedObject>,
+) -> HashMap<Digest, &'a BlockEnvelope> {
+    objects.into_iter().flat_map(|o| &o.blocks).map(|b| (b.digest(), b)).collect()
 }
+
+/// The blocks at hand are not all the signed ones. Another copy may be complete.
+const INCOMPLETE: Error = Error::Integrity("a block of the object is missing or damaged");
 
 /// A decrypted commit object whose operation objects are not fetched yet.
 #[derive(Debug, Clone)]
@@ -246,25 +262,33 @@ impl CommitHeader {
     /// operation objects nor the branch's history.
     ///
     /// `Err` means the *object* could not be opened (wrong key or epoch, missing
-    /// or substituted blocks, a local limit) and says nothing about the commit,
-    /// so another copy may still open. A commit that opens but is invalid is
-    /// `Ok`: pass it on, so that [`super::Repo::admit`] can remember the verdict.
-    pub fn open(
+    /// or substituted blocks) and says nothing about the commit, so another copy
+    /// may still open. A commit that opens but is invalid is `Ok`: pass it on, so
+    /// that [`super::Repo::admit`] can remember the verdict.
+    pub fn open(k_read: &Secret32, scope: &CommitScope, object: &SealedObject) -> Result<Self> {
+        let blocks = by_digest([object]);
+        let find = |digest: &Digest| blocks.get(digest).copied();
+        Self::read(k_read, scope, object.root()?, &find, &mut Opened::default())?
+            .map_err(|_| INCOMPLETE)
+    }
+
+    /// The outer error means that `k_read` does not open the root, the inner one
+    /// lists the blocks that are missing.
+    pub(super) fn read(
         k_read: &Secret32,
         scope: &CommitScope,
-        object: &SealedObject,
-        limits: ObjectLimits,
-    ) -> Result<Self> {
-        let id = object.commit_id()?;
+        root: &BlockEnvelope,
+        find: Lookup<'_, '_>,
+        opened: &mut Opened,
+    ) -> Result<core::result::Result<Self, Vec<(BlockId, Digest)>>> {
         let ctx = scope.context(ObjectKind::Commit);
-        // Opening the root alone proves the key and scope are right.
-        open_block(k_read, &ctx, object.root()?)?;
-        let commit = match object.open(k_read, &ctx, limits) {
-            Ok(plaintext) => check_commit(&plaintext, scope),
-            Err(e) if is_authored(&e) => Err(Rejection::Malformed(e)),
-            Err(e) => return Err(e),
+        open_block(k_read, &ctx, root)?;
+        let commit = match read_object(k_read, &ctx, root, find, RECORD_OBJECT, opened) {
+            Read::Plaintext(plaintext) => check_commit(&plaintext, scope),
+            Read::Unusable(e) => Err(Rejection::Malformed(e)),
+            Read::Incomplete(blocks) => return Ok(Err(blocks)),
         };
-        Ok(CommitHeader { id, scope: *scope, commit })
+        Ok(Ok(CommitHeader { id: root.commit_id(), scope: *scope, commit }))
     }
 
     /// The commit id.
@@ -272,50 +296,68 @@ impl CommitHeader {
         self.id
     }
 
+    pub(super) fn scope(&self) -> &CommitScope {
+        &self.scope
+    }
+
     /// The commit, or why it is invalid.
     pub fn commit(&self) -> core::result::Result<&Commit, &Rejection> {
         self.commit.as_ref()
     }
 
-    /// Open the operation objects, which must be exactly the ones the commit
-    /// names, in its order. For an invalid commit `operations` is ignored.
+    /// Open the operation objects, which must include the ones the commit names.
+    /// For an invalid commit `operations` is ignored.
     ///
-    /// As with [`Self::open`], `Err` is about the objects, not the commit.
-    pub fn attach(
-        self,
+    /// As with [`Self::open`], `Err` is about the objects, not the commit. An
+    /// object that *is* the signed one but cannot be read is no error: see
+    /// [`OpenedCommit::unreadable`].
+    pub fn attach(&self, k_read: &Secret32, operations: &[SealedObject]) -> Result<OpenedCommit> {
+        let blocks = by_digest(operations);
+        let find = |digest: &Digest| blocks.get(digest).copied();
+        self.read_operations(k_read, &find, &mut Opened::default()).map_err(|_| INCOMPLETE)
+    }
+
+    /// Like [`Self::attach`]; an error lists the blocks that are missing.
+    pub(super) fn read_operations(
+        &self,
         k_read: &Secret32,
-        operations: &[SealedObject],
-        limits: ObjectLimits,
-    ) -> Result<OpenedCommit> {
-        let CommitHeader { id, scope, commit } = self;
-        let commit = match commit {
+        find: Lookup<'_, '_>,
+        opened: &mut Opened,
+    ) -> core::result::Result<OpenedCommit, Vec<(Digest, Missing)>> {
+        let commit = match &self.commit {
             Ok(commit) => commit,
-            Err(why) => return Ok(OpenedCommit { id, body: Err(why) }),
+            Err(why) => return Ok(OpenedCommit { id: self.id, body: Err(why.clone()) }),
         };
-        if operations.len() != commit.operations.len() {
-            return Err(Error::Schema("operation objects do not match the commit"));
-        }
-        let ctx = scope.context(ObjectKind::Operation);
-        let mut payloads = Vec::with_capacity(operations.len());
-        for (object, signed) in operations.iter().zip(&commit.operations) {
-            if root_of(object)? != *signed {
-                return Err(Error::Integrity("operation object is not the signed one"));
-            }
-            match object.open(k_read, &ctx, limits) {
-                Ok(p) => payloads.push(p),
-                Err(e) if is_authored(&e) => {
-                    return Ok(OpenedCommit { id, body: Err(Rejection::Malformed(e)) })
+        let ctx = self.scope.context(ObjectKind::Operation);
+        let mut payloads = Vec::with_capacity(commit.operations.len());
+        let mut unreadable = None;
+        let mut missing = Vec::new();
+        for signed in &commit.operations {
+            let Some(root) = find(signed.as_bytes()) else {
+                missing.push((*signed.as_bytes(), Missing::Object(*signed)));
+                continue;
+            };
+            match read_object(k_read, &ctx, root, find, OPERATION_OBJECT, opened) {
+                Read::Plaintext(p) => payloads.push(p),
+                Read::Incomplete(blocks) => missing.extend(name_blocks(blocks)),
+                // This settles it, whatever else is missing.
+                Read::Unusable(e) => {
+                    unreadable = Some(e);
+                    break;
                 }
-                Err(e) => return Err(e),
             }
         }
-        let body = check_transition(&commit, &payloads).map(|transition| Body {
+        if unreadable.is_none() && !missing.is_empty() {
+            return Err(missing);
+        }
+        let payloads = unreadable.map_or(Ok(payloads), Err);
+        let body = check_transition(commit, &payloads).map(|transition| Body {
             content: commit.content_id(),
-            commit,
+            commit: commit.clone(),
             payloads,
             transition,
         });
-        Ok(OpenedCommit { id, body })
+        Ok(OpenedCommit { id: self.id, body })
     }
 }
 
@@ -323,9 +365,6 @@ fn check_commit(
     plaintext: &[u8],
     scope: &CommitScope,
 ) -> core::result::Result<Commit, Rejection> {
-    if plaintext.len() > MAX_RECORD_LEN {
-        return Err(Rejection::Malformed(Error::LimitExceeded("commit record too large")));
-    }
     let commit = Commit::decode(plaintext, RECORD_LIMITS).map_err(Rejection::Malformed)?;
     if (commit.repo, commit.branch, commit.epoch) != (scope.repo, scope.branch, scope.epoch) {
         return Err(Rejection::WrongScope);
@@ -350,12 +389,14 @@ fn decode_transition(record: &[u8]) -> Result<EpochTransition> {
 /// The transition a transition commit carries; `None` for a delta commit.
 fn check_transition(
     commit: &Commit,
-    payloads: &[Vec<u8>],
+    payloads: &Result<Vec<Vec<u8>>>,
 ) -> core::result::Result<Option<EpochTransition>, Rejection> {
     if commit.crdt_kind != EPOCH_TRANSITION_KIND {
         return Ok(None);
     }
-    let [record] = payloads else {
+    // Without its record, nothing would define the new epoch.
+    let payloads = payloads.as_ref().map_err(|e| Rejection::Malformed(e.clone()))?;
+    let [record] = &payloads[..] else {
         return Err(Rejection::BadTransition("not exactly one transition record"));
     };
     let t = decode_transition(record).map_err(Rejection::Malformed)?;
@@ -382,7 +423,8 @@ pub struct OpenedCommit {
 pub(super) struct Body {
     pub(super) commit: Commit,
     pub(super) content: ContentId,
-    pub(super) payloads: Vec<Vec<u8>>,
+    /// Or why they cannot be read.
+    pub(super) payloads: Result<Vec<Vec<u8>>>,
     pub(super) transition: Option<EpochTransition>,
 }
 
@@ -416,6 +458,13 @@ impl OpenedCommit {
         self.body.as_ref().err()
     }
 
+    /// Why the operations of a valid commit cannot be read, if they cannot. The
+    /// commit and its descendants count, and replay skips it, as on every other
+    /// replica: the author signed exactly these unreadable objects.
+    pub fn unreadable(&self) -> Option<&Error> {
+        self.body.as_ref().ok()?.payloads.as_ref().err()
+    }
+
     /// Open the snapshot object this commit names.
     ///
     /// A snapshot is a claim by the commit's author. Admission never looks at
@@ -426,14 +475,25 @@ impl OpenedCommit {
         object: &SealedObject,
         limits: ObjectLimits,
     ) -> Result<Snapshot> {
-        let commit = self.commit().ok_or(Error::Schema("commit is invalid"))?;
-        if Some(root_of(object)?) != commit.snapshot {
+        let (ctx, root) = self.snapshot_object()?;
+        if root_of(object)? != root {
             return Err(Error::Integrity("snapshot object is not the signed one"));
         }
+        self.check_snapshot(&object.open(k_read, &ctx, limits)?)
+    }
+
+    /// How the snapshot object is sealed, and its root digest.
+    pub(super) fn snapshot_object(&self) -> Result<(BlockContext, ObjectRoot)> {
+        let commit = self.commit().ok_or(Error::Schema("commit is invalid"))?;
         let scope =
             CommitScope { repo: commit.repo, branch: commit.branch, epoch: commit.epoch };
-        let plaintext = object.open(k_read, &scope.context(ObjectKind::Snapshot), limits)?;
-        let snapshot = Snapshot::decode(&plaintext)?;
+        let root = commit.snapshot.ok_or(Error::Schema("commit names no snapshot"))?;
+        Ok((scope.context(ObjectKind::Snapshot), root))
+    }
+
+    pub(super) fn check_snapshot(&self, plaintext: &[u8]) -> Result<Snapshot> {
+        let commit = self.commit().ok_or(Error::Schema("commit is invalid"))?;
+        let snapshot = Snapshot::decode(plaintext)?;
         let label = snapshot.label();
         if (label.repo, label.branch, label.epoch) != (commit.repo, commit.branch, commit.epoch) {
             return Err(Error::Schema("snapshot is for another repo, branch or epoch"));

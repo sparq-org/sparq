@@ -51,8 +51,10 @@ impl BranchTrust {
 
 /// Who may publish in one epoch, and on which topic.
 ///
-/// For epoch 0 this comes from grants; for every later epoch it is what the
-/// transition into it says, and earlier grants add nothing to it.
+/// The set is fixed for the whole epoch: to add a publisher, start another epoch.
+/// For epoch 0 it comes from the admin, over a channel no relay controls, and
+/// must be the same for all members, or they accept different commits. For every
+/// later epoch it is what the transition says; earlier grants add nothing to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochAuthority {
     /// The epoch.
@@ -66,6 +68,11 @@ pub struct EpochAuthority {
 impl EpochAuthority {
     /// The publishers that `grants` name, each checked with
     /// [`BranchTrust::check_grant`] and required to carry publish authority.
+    ///
+    /// `grants` must be the grants of **all** publishers of the epoch. A grant
+    /// speaks only for itself, so this cannot be checked here: with one missing,
+    /// this replica rejects that publisher's commits and everything built on
+    /// them, for good.
     pub fn from_grants(
         trust: &BranchTrust,
         epoch: Epoch,

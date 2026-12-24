@@ -4,8 +4,8 @@
 //! [`Repo`] decides which commits count and in which order they are replayed.
 //! The payloads are opaque bytes; [`Materialized`] replays them into anything
 //! that implements [`Apply`]. There is no networking: the caller moves
-//! [`SealedCommit`]s, opens them, admits them in any order, and fetches what
-//! [`Repo::missing`] names.
+//! [`SealedCommit`]s or single blocks (see [`Inbox`]), admits the commits in any
+//! order, and fetches what [`Repo::missing`] names.
 //!
 //! ## Which commits count
 //!
@@ -22,8 +22,8 @@
 //!   Everything in the new epoch descends from the transition.
 //! * So a commit that arrives, or is written, too late for its epoch does not
 //!   count, even where it was accepted before the transition arrived
-//!   ([`Report::superseded`]). Its author has to issue the change again. This is
-//!   also what makes a removed publisher's old key useless for new history.
+//!   ([`Report::superseded`]). This is also what makes a removed publisher's old
+//!   key useless for new history.
 //! * Of several valid transitions out of one epoch the one with the smallest
 //!   [`ContentId`] counts; see [`Repo::conflicting_transitions`]. Only transitions
 //!   that descend from the same earlier transition compete, oldest first: what
@@ -31,6 +31,9 @@
 //!   same. Commits below a losing transition are superseded like late ones.
 //! * Whether a commit is valid depends on it, its ancestors and the format's
 //!   `MAX_*` constants, never on a local limit.
+//! * A commit whose operation objects are the signed ones but cannot be read
+//!   counts, with its descendants, and changes nothing. Otherwise one publisher
+//!   could cut off what others built on top.
 //!
 //! Replay goes by clock, then by [`ContentId`]. That order respects causality,
 //! and re-sealing a commit does not change it.
@@ -52,11 +55,15 @@
 //! grants with [`Repo::note_grant`]. Before the first write under a read secret
 //! that someone else supplied, call [`Repo::confirm_read_secret`].
 //!
+//! Nothing is written again automatically. An author whose commit is reported in
+//! [`Report::superseded`] can issue its change again in the current epoch. Ask
+//! the user first if there are [`Repo::conflicting_transitions`], or if the commit
+//! had already counted here: either can mean that the admin key was stolen.
+//!
 //! ## Example
 //!
 //! ```
 //! use sparq_e2ee_ng::ids::{BranchId, Epoch, RepoId, Secret32, TopicId};
-//! use sparq_e2ee_ng::object::ObjectLimits;
 //! use sparq_e2ee_ng::repo::{BranchTrust, EpochAuthority, Repo, RepoLimits, Status};
 //! use sparq_e2ee_ng::sign::SecretSigningKey;
 //!
@@ -79,7 +86,7 @@
 //! let draft = alice.draft(vec![b"payload".to_vec()])?;
 //! let sealed = draft.seal(&k_read, &publisher)?;
 //! for repo in [&mut alice, &mut bob] {
-//!     let opened = sealed.open(&k_read, &draft.scope, ObjectLimits::default())?;
+//!     let opened = sealed.open(&k_read, &draft.scope)?;
 //!     assert_eq!(repo.admit(opened).status, Status::Accepted);
 //! }
 //! assert_eq!(alice.label(), bob.label());
@@ -91,15 +98,18 @@
 
 mod commit;
 mod dag;
+mod fetch;
 mod replay;
 mod snapshot;
 mod trust;
 
 pub use commit::{
     CommitDraft, CommitHeader, CommitScope, OpenedCommit, Rejection, SealedCommit, DELTA_KIND,
-    EPOCH_TRANSITION_KIND, MAX_OPERATIONS, MAX_PARENTS, MAX_PUBLISHERS, MAX_RECORD_LEN,
+    EPOCH_TRANSITION_KIND, MAX_OBJECT_BLOCKS, MAX_OPERATIONS, MAX_OPERATION_LEN, MAX_PARENTS,
+    MAX_PUBLISHERS, MAX_RECORD_LEN,
 };
 pub use dag::{Repo, RepoLimits, ReplayCommit, Report, Status};
-pub use replay::{Apply, Materialized};
+pub use fetch::{Inbox, Missing};
+pub use replay::{Apply, Materialized, Skipped};
 pub use snapshot::{FrontierLabel, Snapshot};
 pub use trust::{BranchTrust, EpochAuthority};

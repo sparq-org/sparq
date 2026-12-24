@@ -8,7 +8,7 @@ use crate::capability::PublicGrant;
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
 use crate::ids::{AuthorKeyId, CommitId, ContentId, Epoch, Secret32, TopicId};
-use crate::object::{ObjectLimits, SealedObject};
+use crate::object::SealedObject;
 use crate::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -47,7 +47,7 @@ pub enum Status {
     Evicted,
     /// Valid, but it does not count: the transition that closed its epoch does
     /// not descend from it, or it lies below a transition that lost to a
-    /// competing one. Its author must issue the change again.
+    /// competing one. Its author can issue the change again.
     Superseded,
     /// It can never be part of the branch.
     Rejected(Rejection),
@@ -91,7 +91,7 @@ struct Node {
     clock: u64,
     author: AuthorKeyId,
     parents: Vec<ContentId>,
-    payloads: Vec<Vec<u8>>,
+    payloads: Result<Vec<Vec<u8>>>,
 }
 
 struct EpochInfo {
@@ -372,10 +372,10 @@ impl Repo {
         self.order.is_empty()
     }
 
-    /// The payloads of an unpruned commit, also of one that a transition
+    /// The payloads of an unpruned commit, if they can be read, also of one that a transition
     /// superseded, so that its author can issue the change again.
     pub fn payloads(&self, id: &CommitId) -> Option<&[Vec<u8>]> {
-        Some(&self.nodes.get(self.ids.get(id)?)?.payloads)
+        self.nodes.get(self.ids.get(id)?)?.payloads.as_deref().ok()
     }
 
     /// Transitions that did not take effect because a competing one out of the
@@ -420,12 +420,11 @@ impl Repo {
         grant: &PublicGrant,
         k_read: &Secret32,
         commit: &SealedObject,
-        limits: ObjectLimits,
     ) -> Result<()> {
         self.check_writable()?;
         let authority = self.authority();
         self.trust.check_grant(grant, authority.epoch, authority.topic)?;
-        let header = CommitHeader::open(k_read, &self.scope(authority.epoch), commit, limits)?;
+        let header = CommitHeader::open(k_read, &self.scope(authority.epoch), commit)?;
         let commit = header.commit().map_err(|_| Error::Schema("commit is invalid"))?;
         match self.fact(&commit.content_id()) {
             Some((root, _)) if root == self.tip => Ok(()),
@@ -778,7 +777,7 @@ impl Repo {
             author: commit.author,
             parents,
             // A transition's record is spent, and replay has no use for it.
-            payloads: if is_transition { Vec::new() } else { payloads },
+            payloads: if is_transition { Ok(Vec::new()) } else { payloads },
         };
         if !is_transition && root == self.tip {
             self.order.insert((clock, content));
@@ -875,7 +874,7 @@ impl Repo {
         evicted: &mut Vec<CommitId>,
     ) {
         // A parent id is kept in the commit, in `missing` and in `waiters`.
-        let payloads: usize = entry.body.payloads.iter().map(Vec::len).sum();
+        let payloads: usize = entry.body.payloads.iter().flatten().map(Vec::len).sum();
         let cost = 1024 + 256 * entry.body.commit.parents.len() + payloads;
         for p in &missing {
             self.waiters.entry(*p).or_default().insert(id);
@@ -1011,19 +1010,29 @@ impl Repo {
     }
 
     /// The commits to replay on top of the base, in order.
-    pub(super) fn replay(&self) -> impl Iterator<Item = (ContentId, ReplayCommit<'_>)> {
+    pub(super) fn replay(&self) -> impl Iterator<Item = Replay<'_>> {
         self.order.iter().map(|(clock, content)| {
             let node = &self.nodes[content];
-            let commit = ReplayCommit {
-                id: node.id,
-                epoch: self.epochs[&node.root].authority.epoch,
+            let (id, epoch) = (node.id, self.epochs[&node.root].authority.epoch);
+            let commit = node.payloads.as_ref().map(|payloads| ReplayCommit {
+                id,
+                epoch,
                 author: node.author,
                 clock: *clock,
-                payloads: &node.payloads,
-            };
-            (*content, commit)
+                payloads,
+            });
+            Replay { content: *content, id, epoch, commit }
         })
     }
+}
+
+/// One step of a replay.
+pub(super) struct Replay<'a> {
+    pub(super) content: ContentId,
+    pub(super) id: CommitId,
+    pub(super) epoch: Epoch,
+    /// The error is why its operations cannot be read.
+    pub(super) commit: core::result::Result<ReplayCommit<'a>, &'a Error>,
 }
 
 /// What lies at or below a frontier.

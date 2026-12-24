@@ -649,3 +649,29 @@ impl Opener<'_> {
         Ok(subtree_len)
     }
 }
+
+/// One Merkle node, for a caller that collects an object's blocks before it opens
+/// the object.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeLinks {
+    pub(crate) level: u64,
+    /// Plaintext bytes the node declares for everything below it.
+    pub(crate) plaintext_len: u64,
+    /// Id and digest of each child.
+    pub(crate) children: Vec<(BlockId, [u8; 32])>,
+}
+
+/// Decrypt one Merkle node.
+pub(crate) fn node_links(
+    k_read: &Secret32,
+    ctx: &BlockContext,
+    env: &BlockEnvelope,
+    limits: Limits,
+) -> Result<NodeLinks> {
+    let node = Node::decode(&open_block(k_read, ctx, env)?, limits)?;
+    Ok(NodeLinks {
+        level: node.level,
+        plaintext_len: node.subtree_len,
+        children: node.children.iter().map(|c| (c.block, c.digest)).collect(),
+    })
+}

@@ -20,7 +20,8 @@ pub trait Apply {
     fn restore(&mut self, base: Option<&Snapshot>) -> core::result::Result<(), Self::Error>;
 
     /// Apply all payloads of one commit, or fail and change **nothing**. The
-    /// verdict must depend only on the state and the commit.
+    /// verdict must depend only on the state and the commit, not on a local limit:
+    /// a commit that fails is skipped for good.
     fn apply(&mut self, commit: &ReplayCommit<'_>) -> core::result::Result<(), Self::Error>;
 
     /// Serialize the state for a snapshot with this label. `restore` accepts
@@ -28,10 +29,20 @@ pub trait Apply {
     fn save(&self, label: &FrontierLabel) -> core::result::Result<Vec<u8>, Self::Error>;
 }
 
+/// Why a commit that counts changed nothing in the state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skipped<E> {
+    /// Its operation objects are the signed ones, but cannot be read.
+    Unreadable(Error),
+    /// The state refused its payloads.
+    Refused(E),
+}
+
 /// A state together with the frontier it is current at.
 ///
-/// A commit whose payloads the state refuses stays in the history, and its
-/// descendants still count: it is skipped, on every replica alike.
+/// A commit whose payloads cannot be read, or are refused by the state, stays in
+/// the history, and its descendants still count: it is skipped, on every replica
+/// alike, and reported by [`Self::skipped`].
 #[derive(Debug, Clone)]
 pub struct Materialized<S: Apply> {
     state: S,
@@ -39,7 +50,7 @@ pub struct Materialized<S: Apply> {
     label: Option<FrontierLabel>,
     base: BTreeSet<ContentId>,
     applied: Vec<(ContentId, Epoch)>,
-    refused: Vec<(CommitId, S::Error)>,
+    skipped: Vec<(CommitId, Skipped<S::Error>)>,
 }
 
 impl<S: Apply> Materialized<S> {
@@ -50,7 +61,7 @@ impl<S: Apply> Materialized<S> {
             label: None,
             base: BTreeSet::new(),
             applied: Vec::new(),
-            refused: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 
@@ -75,20 +86,24 @@ impl<S: Apply> Materialized<S> {
                 .applied
                 .iter()
                 .filter(|(c, epoch)| !repo.is_below_base(c, *epoch))
-                .all(|(c, _)| rest.next().is_some_and(|(next, _)| next == *c));
+                .all(|(c, _)| rest.next().is_some_and(|next| next.content == *c));
         if !continues {
             self.label = None;
             self.applied.clear();
-            self.refused.clear();
+            self.skipped.clear();
             self.state.restore(snapshot)?;
             rest = repo.replay();
         }
         self.applied.retain(|(c, epoch)| !repo.is_below_base(c, *epoch));
-        for (content, commit) in rest {
-            if let Err(e) = self.state.apply(&commit) {
-                self.refused.push((commit.id, e));
+        for next in rest {
+            let applied = match &next.commit {
+                Ok(commit) => self.state.apply(commit).map_err(Skipped::Refused),
+                Err(e) => Err(Skipped::Unreadable((*e).clone())),
+            };
+            if let Err(why) = applied {
+                self.skipped.push((next.id, why));
             }
-            self.applied.push((content, commit.epoch));
+            self.applied.push((next.content, next.epoch));
         }
         self.base = frontier.clone();
         self.label = Some(label);
@@ -105,9 +120,9 @@ impl<S: Apply> Materialized<S> {
         self.label.as_ref()
     }
 
-    /// Commits the state refused since the last full replay.
-    pub fn refused(&self) -> &[(CommitId, S::Error)] {
-        &self.refused
+    /// Commits that were skipped since the last full replay.
+    pub fn skipped(&self) -> &[(CommitId, Skipped<S::Error>)] {
+        &self.skipped
     }
 
     /// A snapshot of this state, for [`Repo::prune`] or to publish with a commit
