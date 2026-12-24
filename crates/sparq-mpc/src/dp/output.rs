@@ -121,8 +121,8 @@ impl HiddenValueJoin {
     /// and the compute parties see the noised size in place of the true one. See [`crate::dp`]
     /// for the guarantee and its limits.
     ///
-    /// The sensitivity in `release` must be at least the largest number of rows on the other
-    /// side that one row can match. As with [`dp_join_output`], this includes the work of the
+    /// The sensitivity in `release` must count the matches of all input rows that come from one
+    /// record (see [`crate::dp`]). As with [`dp_join_output`], this includes the work of the
     /// relying party.
     pub fn dp_batched_join(
         &self,
@@ -267,6 +267,8 @@ fn release_through(
         (slots, None, 0)
     } else {
         let resized = resize(source, n, t, slots, &padding_bits, &dummy_block)?;
+        // Both numbers come from the same bits. They differ only when the source or a share was
+        // changed on the way.
         if resized.slots.len() != released {
             return Err(MpcError::Tampered {
                 detail: "the opened slot bits do not add up to the opened size".into(),
@@ -367,7 +369,8 @@ mod tests {
     use crate::batched::RowBinding;
     use crate::dp::noise::draws;
     use crate::dp::Ratio;
-    use crate::oblivious_join::{tag_opens, OutputSlot};
+    use crate::oblivious_join::{tag_opens, OutputSlot, MAX_PAYLOAD_TERM_BYTES};
+    use crate::randomness::test_sources::{ShuffleTampering, TamperingShuffleSource};
     use crate::shamir::dealer_mints;
     use oxrdf::{Literal, Term};
 
@@ -525,19 +528,19 @@ mod tests {
         let (release, mut ledger) = (release(20), ledger(2));
         let vars = vec![Variable::new_unchecked("x")];
         for done in 1..=2 {
-            draws::reset();
+            draws::take();
             let (result, cost) =
                 dp_join_output(&backend, &mut ledger, &input, &release, vars.clone()).unwrap();
             assert_eq!(result.rows, expected_rows(9));
             assert_eq!(result.holder, HolderId::new("federation"));
             assert!((3..=20).contains(&cost.released));
-            assert_eq!((draws::count(), charged(&ledger)), (2, done));
+            assert_eq!((draws::take().len(), charged(&ledger)), (2, done));
         }
-        draws::reset();
+        draws::take();
         dealer_mints::reset();
         let refused = dp_join_output(&backend, &mut ledger, &input, &release, vars).unwrap_err();
         assert!(refused.to_string().contains("privacy budget"), "{refused}");
-        assert_eq!((draws::count(), dealer_mints::count()), (0, 0));
+        assert_eq!((draws::take().len(), dealer_mints::count()), (0, 0));
         assert_eq!(charged(&ledger), 2);
     }
 
@@ -560,9 +563,9 @@ mod tests {
         let input = candidates(&backend, 6);
         let mut ledger = ledger(5);
         let mut refuse = |backend: &ShamirBackend, input: &[Candidate], plan: &DpRelease| {
-            draws::reset();
+            draws::take();
             let err = dp_set_output_to_recipient(backend, &mut ledger, input, plan).unwrap_err();
-            assert_eq!((draws::count(), charged(&ledger)), (0, 0));
+            assert_eq!((draws::take().len(), charged(&ledger)), (0, 0));
             err.to_string()
         };
 
@@ -581,6 +584,12 @@ mod tests {
         // The bound alone fits, but not together with the padding.
         let full = release(MAX_OUTPUT_BOUND);
         assert!(refuse(&backend, &input, &full).contains("above MAX_OUTPUT_BOUND"));
+        // The work for the bound alone fits, but not together with the padding.
+        let mut wide = release(6);
+        wide.widths = PayloadWidths::declare(16, MAX_PAYLOAD_TERM_BYTES).unwrap();
+        let (n, t) = (3, 1);
+        oblivious_join::check_output_entry_caps(&wide.widths, wide.bound, n, t).unwrap();
+        assert!(refuse(&backend, &input, &wide).contains("MAX_SLOT_WORK"));
     }
 
     #[test]
@@ -592,8 +601,9 @@ mod tests {
         assert_eq!(charged(&ledger), 0);
     }
 
-    #[test]
-    fn the_hidden_key_join_returns_the_rows_of_the_padded_join() {
+    /// A join in which row 2 on the left matches two rows, so that the sensitivity is two, and its
+    /// plan. The bound leaves room for all the padding of `n` parties, so no size is clamped.
+    fn join_case(n: usize) -> (HiddenValueJoin, [BatchedHiddenInput; 2], DpRelease) {
         let side = |holder: &str, var: &str, keys: &[u64]| {
             let rows = keys.iter().enumerate();
             BatchedHiddenInput::new(
@@ -604,30 +614,116 @@ mod tests {
             )
             .unwrap()
         };
-        let (left, right) = (side("a", "x", &[1, 2, 3]), side("b", "y", &[2, 2, 9]));
-        let backend = ShamirBackend::new_seeded(3, 10).unwrap();
-        let join = HiddenValueJoin::new(backend);
-        let mut plan = release(9);
+        let mut plan = release(0);
         plan.widths = PayloadWidths::declare(2, 16).unwrap();
-        // Row 2 on the left matches two rows, so the sensitivity is two.
         let (epsilon, delta) = (plan.params.epsilon(), plan.params.delta());
         plan.params = DpParams::new(epsilon, delta, 2).unwrap();
-        let mut ledger = ledger(1);
+        plan.bound = 9 + n.div_ceil(2) * 2 * plan.params.shift() as usize;
+        (
+            HiddenValueJoin::new(ShamirBackend::new_seeded(n, 10).unwrap()),
+            [side("a", "x", &[1, 2, 3]), side("b", "y", &[2, 2, 9])],
+            plan,
+        )
+    }
 
-        let (padded, _) = join.fully_oblivious_batched_join(&left, &right, 9).unwrap();
-        dealer_mints::reset();
-        let (noised, cost) = join
-            .dp_batched_join(&mut ledger, &left, &right, &plan)
-            .unwrap();
-        assert_eq!(dealer_mints::count(), 1);
-        assert_eq!(noised, padded);
-        assert_eq!(noised.rows.len(), 2);
-        assert!((2..=9).contains(&cost.released));
+    #[test]
+    fn the_hidden_key_join_adds_the_draw_of_every_party() {
+        for (n, parties) in [(3usize, 2usize), (5, 3)] {
+            let (join, [left, right], plan) = join_case(n);
+            let (padded, _) = join.fully_oblivious_batched_join(&left, &right, 9).unwrap();
+            let mut ledger = ledger(3);
+            for _ in 0..3 {
+                dealer_mints::reset();
+                draws::take();
+                let (noised, cost) = join
+                    .dp_batched_join(&mut ledger, &left, &right, &plan)
+                    .unwrap();
+                assert_eq!(dealer_mints::count(), 1);
+                assert_eq!(noised, padded);
+                assert_eq!(noised.rows.len(), 2);
+                let drawn = draws::take();
+                assert_eq!(drawn.len(), parties);
+                assert_eq!(cost.released as u64, 2 + drawn.iter().sum::<u64>());
+                let slots = parties * 2 * plan.params.shift() as usize;
+                assert_eq!(cost.padding_slots, slots);
+            }
 
-        dealer_mints::reset();
-        assert!(join
-            .dp_batched_join(&mut ledger, &left, &right, &plan)
-            .is_err());
-        assert_eq!((dealer_mints::count(), charged(&ledger)), (0, 1));
+            dealer_mints::reset();
+            assert!(join
+                .dp_batched_join(&mut ledger, &left, &right, &plan)
+                .is_err());
+            assert_eq!((dealer_mints::count(), draws::take().len()), (0, 0));
+            assert_eq!(charged(&ledger), 3);
+        }
+    }
+
+    #[test]
+    fn the_parties_do_not_share_a_draw() {
+        // With independent draws, all 200 pairs are equal with probability below 2^-200.
+        let backend = ShamirBackend::new_seeded(3, 10).unwrap();
+        let params = release(0).params;
+        let equal = |_: &i32| {
+            let padding = draw_padding(&backend, &params);
+            assert_eq!(draws::take(), *padding);
+            padding[0] == padding[1]
+        };
+        assert!((0..200).filter(equal).count() < 200);
+    }
+
+    #[test]
+    fn the_hidden_key_join_checks_its_plan_free_of_charge() {
+        let mut ledger = ledger(5);
+        let mut refuse = |n: usize, change: fn(&mut DpRelease)| {
+            let (join, [left, right], mut plan) = join_case(n);
+            change(&mut plan);
+            dealer_mints::reset();
+            draws::take();
+            let err = join
+                .dp_batched_join(&mut ledger, &left, &right, &plan)
+                .unwrap_err();
+            assert_eq!((dealer_mints::count(), draws::take().len()), (0, 0));
+            assert_eq!(charged(&ledger), 0);
+            err.to_string()
+        };
+        assert!(refuse(2, |_| ()).contains("three parties"));
+        let derived = refuse(3, |plan| plan.widths = PayloadWidths::derived(2));
+        assert!(derived.contains("must be declared"));
+        let columns = refuse(3, |plan| {
+            plan.widths = PayloadWidths::declare(1, 16).unwrap()
+        });
+        assert!(columns.contains("declares 1 columns"));
+        assert!(refuse(3, |plan| plan.bound = 8).contains("candidate count"));
+    }
+
+    #[test]
+    fn a_shared_bit_that_is_not_a_bit_stops_the_release() {
+        let backend = ShamirBackend::new_seeded(3, 12).unwrap();
+        let mut input = candidates(&backend, 6);
+        input[0].matched = MatchBit::SecretShared(backend.dealer().share(Fp::new(2)));
+        let err = release_through(
+            &mut backend.dealer(),
+            &backend,
+            &input,
+            &release(24),
+            &[1, 1],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("neither 0 nor 1"), "{err}");
+    }
+
+    #[test]
+    fn a_source_that_loses_kept_slots_is_refused() {
+        // Every element becomes 0 in both shuffles, so the opened size is the padding of three, but
+        // no slot is kept.
+        let backend = ShamirBackend::new_seeded(3, 13).unwrap();
+        let tampering = ShuffleTampering::ResharePast {
+            keep_prefix: 0,
+            value: 0,
+        };
+        let mut source = TamperingShuffleSource::new(backend.dealer(), tampering);
+        let input = candidates(&backend, 6);
+        let err =
+            release_through(&mut source, &backend, &input, &release(24), &[1, 2]).unwrap_err();
+        assert!(err.to_string().contains("do not add up"), "{err}");
     }
 }

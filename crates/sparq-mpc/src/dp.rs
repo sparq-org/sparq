@@ -12,10 +12,12 @@
 //! **Neighbouring inputs.** Two inputs are neighbours when everything public is equal (the
 //! number of candidates, the bound, the declared widths) and their true sizes differ by at most
 //! the [`sensitivity`](DpParams::sensitivity) `D`. The caller chooses `D`, and it must be at
-//! least the largest change that replacing one record can cause. For a join that is the largest
-//! number of rows on the other side that one record can match, which is often more than one.
-//! Nothing here checks the value. With a `D` that is too small, the stated `epsilon` and
-//! `delta` do not hold.
+//! least the largest change that replacing one record can cause. Nothing here checks the value.
+//! With a `D` that is too small, the stated `epsilon` and `delta` do not hold.
+//!
+//! For a join, count every input row that comes from the record, not only one. If a record gives
+//! at most `r` rows on one side, and each of them can match at most `m` rows on the other side,
+//! then `D = r * m`. If a record gives rows on both sides, add the two products.
 //!
 //! **What is covered.** The number of slots, as seen by up to `t` compute parties or by anyone
 //! who sees only that number. For every set `O` of outcomes and all neighbours,
@@ -78,6 +80,11 @@
 //! The other direction is the mirror image and gives the same number. [`DpParams::new`] looks
 //! for the smallest `k >= D` whose `delta(k)` is at most the requested `delta`. It bounds the
 //! powers of `a` with integers that are rounded in the safe direction.
+//!
+//! The same formula gives the number of times that `Z` is drawn for one padding. The average is
+//! `1 + 2 delta(k) / (e^epsilon - 1)`, which is below `1 + 2 delta / epsilon`. A `delta` far above
+//! `epsilon` would make the sampler run practically forever, so [`DpParams::new`] refuses a
+//! `delta` above `epsilon`. The average is then below 3.
 //!
 //! **Clamping.** The size that is released is `min(c + padding, B)`. This is computed from the
 //! noised size and the public `B` alone, so it is post-processing and adds nothing to

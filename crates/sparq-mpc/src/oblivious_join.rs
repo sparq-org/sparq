@@ -1254,7 +1254,8 @@ impl RecipientOutputShares {
         &self.recipient
     }
 
-    /// The public padded bound `B` — the number of slots carried.
+    /// The number of slots carried. This is the public padded bound `B`, or the released
+    /// size when the shares come from [`crate::dp`].
     pub fn bound(&self) -> usize {
         self.bound
     }

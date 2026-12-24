@@ -837,7 +837,7 @@ landed via **sq-sxm**; `transport.rs` (real loopback multi-process TCP transport
 Beads **[RECONCILED 2026-06-16]:** sq-pwr / sq-0jsc / sq-1s2 (epics — `sq-1s2` ZK-soundness
 17/17 CLOSED, re-audited SOUND); CLOSED gaps: sq-dvuc / sq-rrz4 / sq-py8h / sq-6y92 / sq-bwwl /
 sq-km34.1 / sq-18lk / sq-mq8q / sq-a6p1 / sq-uu0u / sq-m34i / sq-7q9i / sq-jnkm / sq-1vt /
-sq-sxm / sq-tg6b; OPEN gaps: sq-ujz8 / sq-shk5 / sq-yyro / sq-6d6g / sq-km34.2–.9 / sq-38zk /
+sq-sxm / sq-tg6b; built since: sq-shk5 (`dp.rs`); OPEN gaps: sq-ujz8 / sq-yyro / sq-6d6g / sq-km34.2–.9 / sq-38zk /
 sq-aaop / sq-4i39 / sq-hoaj (netem/EC2 scale-out) / sq-qhy4 (external audit, P0) /
 sq-f7bu (M4-v1 attestation gate) / sq-9hrn (collaborative coZK re-audit); DEFERRED: sq-bjl
 (collaborative-proof / distributed-attestation spike).

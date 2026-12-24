@@ -197,9 +197,10 @@ behind the off-by-default `insecure-test-rng` cargo feature.
 - **Done-definition:** design records + `BackendInfo.requires_preprocessing`/PQ/trusted-setup
   fields so a federation can budget the usually-hidden-dominant offline cost.
 - **Beaded:** `sq-j5ok` (DM backend design record), `sq-38zk` (WAN constant-round + Boolean),
-  `sq-4i39` (`requires_preprocessing` field), `sq-shk5` (DP cardinality), `sq-ox16` (covert/PVC
+  `sq-4i39` (`requires_preprocessing` field), `sq-ox16` (covert/PVC
   tier), `sq-aaop`/`sq-wj4k` (composition/UC records), `sq-yyro` (PRSS/dealer-less VSS) — all
-  OPEN, all beaded. No new bead.
+  OPEN, all beaded. No new bead. `sq-shk5` (DP cardinality) is built in
+  `crates/sparq-mpc/src/dp.rs`.
 
 ---
 

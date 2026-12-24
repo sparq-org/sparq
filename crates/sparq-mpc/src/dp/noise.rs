@@ -106,8 +106,9 @@ impl DpParams {
     /// `epsilon > 0`, `0 < delta < 1`, and the largest change `sensitivity >= 1` of the true
     /// size that replacing one record can cause (see the parent module).
     ///
-    /// Refuses parameters whose shift would exceed [`MAX_NOISE_SHIFT`], and fractions too large
-    /// for the integer arithmetic.
+    /// Refuses a `delta` above `epsilon`, because the sampler could then need very many attempts
+    /// (see the parent module). Also refuses parameters whose shift would exceed
+    /// [`MAX_NOISE_SHIFT`], and fractions too large for the integer arithmetic.
     pub fn new(epsilon: Ratio, delta: Ratio, sensitivity: u64) -> Result<Self, MpcError> {
         let refuse = |why: String| Err(MpcError::Protocol(format!("noised output size: {why}")));
         if epsilon.num == 0 {
@@ -117,6 +118,9 @@ impl DpParams {
             return refuse(format!(
                 "delta must be above zero and below one, not {delta}"
             ));
+        }
+        if delta > epsilon {
+            return refuse(format!("delta {delta} must not be above epsilon {epsilon}"));
         }
         if sensitivity == 0 {
             return refuse("the sensitivity must be at least one".into());
@@ -166,8 +170,6 @@ impl DpParams {
     /// One party's padding: `k + Z`, for `Z` a discrete Laplace value that is drawn again until
     /// `|Z| <= k`.
     pub(super) fn sample_padding<C: Coins>(&self, coins: &mut C) -> u64 {
-        #[cfg(test)]
-        draws::bump();
         // P[Z = z] is proportional to e^(-|z| * epsilon / D), which is Lap(t/s) in the paper.
         let (s, t) = (
             self.epsilon.num,
@@ -177,11 +179,14 @@ impl DpParams {
             let (negative, size) = discrete_laplace(coins, s, t);
             if size <= u128::from(self.shift) {
                 let size = size as u64;
-                return if negative {
+                let padding = if negative {
                     self.shift - size
                 } else {
                     self.shift + size
                 };
+                #[cfg(test)]
+                draws::record(padding);
+                return padding;
             }
         }
     }
@@ -318,6 +323,14 @@ fn exp_neg_small(x: Bounds) -> Bounds {
     }
 }
 
+/// A numerator that is not too small and a denominator that is not too large for
+/// `power (1 - e) / (1 + a - 2 power e)`, both in fixed point.
+fn delta_bound(power: Bounds, a: Bounds, e: Bounds) -> (u128, u128) {
+    let above = (power.hi * (ONE - e.lo)).div_ceil(ONE);
+    let below = (ONE + a.lo).saturating_sub(2 * power.times(e).hi);
+    (above, below)
+}
+
 /// The smallest `k` from the sensitivity `D` up to [`MAX_NOISE_SHIFT`] for which
 /// `a^(k-D+1) (1 - e^(-epsilon)) / (1 + a - 2 a^(k+1))` is certainly at most `delta`.
 fn smallest_shift(epsilon: &Ratio, delta: &Ratio, sensitivity: u64) -> Option<u64> {
@@ -326,8 +339,7 @@ fn smallest_shift(epsilon: &Ratio, delta: &Ratio, sensitivity: u64) -> Option<u6
     // Invariant: `power` bounds a^(k-D+1), and a^(k+1) = a^(k-D+1) * e^(-epsilon).
     let mut power = a;
     for k in sensitivity..=MAX_NOISE_SHIFT {
-        let above = (power.hi * (ONE - e.lo)).div_ceil(ONE);
-        let below = (ONE + a.lo).saturating_sub(2 * power.times(e).hi);
+        let (above, below) = delta_bound(power, a, e);
         // above / below <= delta. Both sides stay below 2^127.
         if below > 0 && above * delta.den <= below * delta.num {
             return Some(k);
@@ -337,25 +349,22 @@ fn smallest_shift(epsilon: &Ratio, delta: &Ratio, sensitivity: u64) -> Option<u6
     None
 }
 
-/// Test-only count of the padding draws on this thread.
+/// Test-only record of the padding draws on this thread.
 #[cfg(test)]
 pub(super) mod draws {
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
     thread_local! {
-        static DRAWS: Cell<usize> = const { Cell::new(0) };
+        static DRAWS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(crate) fn bump() {
-        DRAWS.with(|c| c.set(c.get() + 1));
+    pub(crate) fn record(padding: u64) {
+        DRAWS.with(|d| d.borrow_mut().push(padding));
     }
 
-    pub(crate) fn reset() {
-        DRAWS.with(|c| c.set(0));
-    }
-
-    pub(crate) fn count() -> usize {
-        DRAWS.with(Cell::get)
+    /// The draws since the last call, in order.
+    pub(crate) fn take() -> Vec<u64> {
+        DRAWS.with(RefCell::take)
     }
 }
 
@@ -621,18 +630,38 @@ mod tests {
     fn exponential_bounds_enclose_known_constants_tightly() {
         // e^-1, e^(-1/2), e^(-1/10) and e^-10, times 2^62 and rounded down.
         for (num, den, value) in [
-            (1u128, 1u128, 0.367_879_441_171_442_33_f64),
-            (1, 2, 0.606_530_659_712_633_4),
-            (1, 10, 0.904_837_418_035_959_6),
-            (10, 1, 0.000_045_399_929_762_484_85),
+            (1u128, 1u128, 1_696_544_475_317_221_318u128),
+            (1, 2, 2_797_128_963_144_291_324),
+            (1, 10, 4_172_826_069_706_372_352),
+            (10, 1, 209_370_221_323_236),
         ] {
             let bounds = exp_neg(num, den);
-            assert!(bounds.lo < bounds.hi && bounds.hi - bounds.lo < 200);
-            let expected = value * ONE as f64;
-            assert!((bounds.lo as f64 - expected).abs() <= 1024.0, "{num}/{den}");
+            assert!(bounds.lo <= value && value < bounds.hi, "{num}/{den}");
+            assert!(bounds.hi - bounds.lo < 200);
         }
         assert_eq!((exp_neg(0, 1).lo, exp_neg(0, 1).hi), (ONE, ONE));
         assert_eq!((exp_neg(64, 1).lo, exp_neg(64, 1).hi), (0, 1));
+    }
+
+    #[test]
+    fn every_step_to_delta_rounds_in_the_safe_direction() {
+        // Wide bounds, so that taking the wrong end shows, and odd numbers, so that no division
+        // is exact and rounding the wrong way shows too.
+        let tenth = (ONE / 10) | 1;
+        let bounds = |lo, hi| Bounds {
+            lo: lo * tenth,
+            hi: hi * tenth,
+        };
+        let (power, a, e) = (bounds(3, 5), bounds(6, 9), bounds(1, 3));
+        let product = power.times(e);
+        assert_eq!(product.lo, 3 * tenth * tenth / ONE);
+        assert_eq!(product.hi, 15 * tenth * tenth / ONE + 1);
+        let (above, below) = delta_bound(power, a, e);
+        assert_eq!(above, 5 * tenth * (ONE - tenth) / ONE + 1);
+        assert_eq!(below, ONE + 6 * tenth - 2 * product.hi);
+        // A series over a wide range must cover e^-0.9 below and e^-0.1 above.
+        let wide = exp_neg_small(bounds(1, 9));
+        assert!(wide.lo < exp_neg(9, 10).hi && wide.hi > exp_neg(1, 10).lo);
     }
 
     #[test]
@@ -661,9 +690,6 @@ mod tests {
         // A loose delta still leaves room for the overlap that the derivation needs.
         let loose = DpParams::new(ratio(1, 1), ratio(99, 100), 7).unwrap();
         assert_eq!(loose.shift(), 7);
-        // With epsilon near zero the padding is close to uniform, so delta is 1 / (2k + 1).
-        let flat = DpParams::new(ratio(1, 1 << 40), ratio(1, 1000), 1).unwrap();
-        assert_eq!(flat.shift(), 500);
     }
 
     #[test]
@@ -676,7 +702,12 @@ mod tests {
         assert!(DpParams::new(e, ratio(1, 1), 1).is_err());
         assert!(DpParams::new(e, d, 0).is_err());
         assert!(DpParams::new(e, d, MAX_NOISE_SHIFT + 1).is_err());
-        assert!(DpParams::new(ratio(1, 1 << 40), ratio(1, 1 << 20), 1).is_err());
+        // The shift would be too large.
+        assert!(DpParams::new(ratio(1, 1 << 40), ratio(1, 1 << 40), 1).is_err());
+        // The shift would be small, but nearly every attempt of the sampler would fail.
+        assert!(DpParams::new(ratio(1, 1 << 40), d, 1).is_err());
+        assert!(DpParams::new(ratio(999, 1_000_000), d, 1).is_err());
+        assert!(DpParams::new(d, d, 1).is_ok());
         assert!(DpParams::new(ratio(1, 1 << 63), d, 2).is_err());
         assert!(DpParams::new(ratio(1 << 64, 1), d, 1).is_err());
         assert!(DpParams::new(e, ratio(1, 1 << 64), 1).is_err());
