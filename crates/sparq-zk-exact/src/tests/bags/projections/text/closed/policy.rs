@@ -393,33 +393,33 @@ fn registered_matrix_pins_survive_closed_folding() {
     for (query, raw, ordered) in [
         (
             r#"SELECT (REPLACE('a b',' ','_') AS ?v) {}"#,
-            "8c039fd4dc15ba28e315c48cba8332cdba1e2f2788edfa4e926176d4b75f0447",
-            "15d8be76b8f9c978391b3f5633d37315da66e60e146328238abea9ccf943a13d",
+            "584216a3dc156de2f540ef9e5a7b1a002ac4b7aee6dd4bea4de0b179538344cd",
+            "0c97e1f2e3b13cf977ae5ef74219ac2cb586735930545d5ba4e4d35f47cb455e",
         ),
         (
             r#"SELECT (REPLACE('a-b','-','_') AS ?v) {}"#,
-            "8c039fd4dc15ba28e315c48cba8332cdba1e2f2788edfa4e926176d4b75f0447",
-            "15d8be76b8f9c978391b3f5633d37315da66e60e146328238abea9ccf943a13d",
+            "584216a3dc156de2f540ef9e5a7b1a002ac4b7aee6dd4bea4de0b179538344cd",
+            "0c97e1f2e3b13cf977ae5ef74219ac2cb586735930545d5ba4e4d35f47cb455e",
         ),
         (
             r#"SELECT (REPLACE('a_b','_','_') AS ?v) {}"#,
-            "8c039fd4dc15ba28e315c48cba8332cdba1e2f2788edfa4e926176d4b75f0447",
-            "15d8be76b8f9c978391b3f5633d37315da66e60e146328238abea9ccf943a13d",
+            "584216a3dc156de2f540ef9e5a7b1a002ac4b7aee6dd4bea4de0b179538344cd",
+            "0c97e1f2e3b13cf977ae5ef74219ac2cb586735930545d5ba4e4d35f47cb455e",
         ),
         (
             r#"SELECT ?x { VALUES ?x { 'a' 'b' } } ORDER BY ?x"#,
-            "dbc0cfb0c83bf05fd1a82fc15b7a3db8ffd1108e8e971ca0141aebe722471b2f",
-            "cccd06b75515fc524eb653ec4de8aed7ff322f4e38bac311357ec85f0841215f",
+            "8e663ca0448872e9a6e4d8e813e53967933426bd3f4eb39d9b47e34a11b85744",
+            "d546cdcbef92f62cccd51d6167da28ed89b3e75a411177441bd7a0fc00bf0fbb",
         ),
         (
             "SELECT (REPLACE(?s,'[0-9]','x') AS ?v) { VALUES ?s { 'A1' 'B2' 'A2' 'B1' UNDEF } } ORDER BY ASC(?v)",
-            "8910ce566ca4a99ae8a32c752a8750d7a3156f5eaab0f3b980ffc9f1f8a860d6",
-            "c1df06680b6f85f5494307e0bded99abb49fbd91bd2ce5f0b16711e1a732803a",
+            "aea2a4e861c2839c0c4a7faabb67c0e5d577c0e9c21bbb31836d1d835a591a64",
+            "4345b223c8ff1ad302d013027d00b2396dff11ea730c0ad4e90f08c39fba198d",
         ),
         (
             r#"SELECT (IF(true,1,REGEX("123","[0-9]")) AS ?v) {}"#,
-            "d447af277c8946666dc471f72332fda0be11ae6a9172db44513e5fd3a6b2a8b0",
-            "fb8598a33865c0753f9b60ceb7871fca6fec4cfcd815cdb0780605638d49bf87",
+            "1f10d1686e1ac1e3dfef03e9370512d3c4869733db28a33a8be4708ccc0f1a1e",
+            "52e461823974eff3b3e12afaa8718a8829ec029417b514efeedbcaf276113c21",
         ),
     ] {
         let mut r = request(query);

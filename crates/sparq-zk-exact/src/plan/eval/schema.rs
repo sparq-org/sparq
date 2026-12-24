@@ -66,7 +66,7 @@ pub(super) fn row(
     let kind = |k| w[4].is_eq(&constant(k));
     let compact = profile == SCHEMA;
     let name = named(page);
-    let iris = name.is_some_and(|name| ground(name)) || ordered_subject(page, profile);
+    let iris = name.is_some_and(ground) || ordered_subject(page, profile);
     let quantities = name.is_some_and(|name| quantity(name, profile));
     let mixed = |iri: Bit, blank: Wire| {
         Sort::Mixed(Wire::from(iri) * Fr::from(IRI_SCOPE) + blank * Fr::from(index as u64 + 1))

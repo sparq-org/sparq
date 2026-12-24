@@ -495,6 +495,8 @@ impl Database {
     // pass for an unbound cell (zero), for an unused row, for a blank node of
     // another credential, or for a term of another sort. Within one sort it
     // is one more term, which the issuer could have signed in regular form.
+    // The names of the credential graphs have no multiple, like literals, so
+    // the schema check refuses them as signed objects.
     fn scope(&mut self, r: &Wire) -> Result<()> {
         self.factor = Some(r.clone());
         let iris = self.iri_scope();
@@ -1170,10 +1172,10 @@ mod tests {
                 })
             };
             let live = alloc(cs, Fr::from(live))?.is_eq(&constant(1))?;
-            Ok(cell(a)?
+            cell(a)?
                 .compare(&Comparison::Lt, &cell(b)?, &live)?
                 .yes()
-                .value()?)
+                .value()
         };
         let cs = ConstraintSystem::new_ref();
         let proved = run(&cs).ok().filter(|_| cs.is_satisfied().unwrap_or(false));

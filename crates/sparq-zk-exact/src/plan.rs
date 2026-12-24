@@ -292,10 +292,8 @@ impl Node {
                     _ => left + right,
                 }
             }
-            Op::Extend(w, e, a) if *w == v => match e {
-                Expr::Term(Atom::Var(source)) => a.distinct(*source),
-                _ => self.bound,
-            },
+            Op::Extend(w, Expr::Term(Atom::Var(source)), a) if *w == v => a.distinct(*source),
+            Op::Extend(w, ..) if *w == v => self.bound,
             Op::Group(keys, _, a) if keys.contains(&v) => a.distinct(v),
             Op::Filter(_, a)
             | Op::Extend(_, _, a)
