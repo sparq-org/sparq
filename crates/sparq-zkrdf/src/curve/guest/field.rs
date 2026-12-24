@@ -427,21 +427,84 @@ impl Fp12 {
     /// "Faster squaring in the cyclotomic subgroup of sixth degree
     /// extensions", PKC 2010, as three squarings in Fp4.
     pub(crate) fn cyclotomic_square_into(&self, out: &mut Self) {
-        let [[z0, z4, z3], [z2, z1, z5]] = [&self.0[0].0, &self.0[1].0];
+        self.compressed_square_into(out);
+        let [z0, z1] = [&self.0[0].0[0], &self.0[1].0[1]];
+        let [o0, o1] = out.coefficients_01();
+        let [mut t0, mut t1] = [Fp2::ZERO; 2];
+        let mut scratch = [Fp2::ZERO; 2];
+        fp4_square(z0, z1, &mut t0, &mut t1, &mut scratch);
+        combine(&t0, z0, false, o0, &mut scratch);
+        combine(&t1, z1, true, o1, &mut scratch);
+    }
+
+    /// The four coefficients of the cyclotomic square other than those of 1
+    /// and w^3, which depend only on the same four of the value. The others
+    /// are left as they are, so that squarings can be repeated on these four
+    /// alone, as Karabina, "Squaring in cyclotomic subgroups", Mathematics of
+    /// Computation 82 (2013), does.
+    pub(crate) fn compressed_square_into(&self, out: &mut Self) {
+        let [[_, z4, z3], [z2, _, z5]] = [&self.0[0].0, &self.0[1].0];
         let [c0, c1] = &mut out.0;
-        let [o0, o4, o3] = &mut c0.0;
-        let [o2, o1, o5] = &mut c1.0;
+        let [_, o4, o3] = &mut c0.0;
+        let [o2, _, o5] = &mut c1.0;
         let [mut t0, mut t1, mut s] = [Fp2::ZERO; 3];
-        fp4_square(z0, z1, &mut t0, &mut t1);
-        combine(&t0, z0, false, o0);
-        combine(&t1, z1, true, o1);
-        fp4_square(z2, z3, &mut t0, &mut t1);
-        combine(&t0, z4, false, o4);
-        combine(&t1, z5, true, o5);
-        fp4_square(z4, z5, &mut t0, &mut t1);
-        combine(&t0, z3, false, o3);
+        let mut scratch = [Fp2::ZERO; 2];
+        fp4_square(z2, z3, &mut t0, &mut t1, &mut scratch);
+        combine(&t0, z4, false, o4, &mut scratch);
+        combine(&t1, z5, true, o5, &mut scratch);
+        fp4_square(z4, z5, &mut t0, &mut t1, &mut scratch);
+        combine(&t0, z3, false, o3, &mut scratch);
         t1.mul_xi_into(&mut s);
-        combine(&s, z2, true, o2);
+        combine(&s, z2, true, o2, &mut scratch);
+    }
+
+    /// Recovers the coefficients of 1 and w^3 of an element of the cyclotomic
+    /// subgroup from the other four. With c0 + c1 w = z0 + z4 v + z3 v^2 +
+    /// (z2 + z1 v + z5 v^2) w, the conjugate is the inverse, so c0^2 = 1 + v
+    /// c1^2, whose coefficients of v and v^2 are linear in z0 and z1:
+    /// 2 z4 z0 - 2 xi z5 z1 = z2^2 - xi z3^2 and
+    /// 2 z3 z0 - 2 z2 z1 = xi z5^2 - z4^2.
+    /// False, with nothing changed, if their determinant is zero.
+    pub(crate) fn decompress(&mut self) -> bool {
+        let [[_, z4, z3], [z2, _, z5]] = [&self.0[0].0, &self.0[1].0];
+        let [mut r1, mut r2, mut half, mut s, mut t] = [Fp2::ZERO; 5];
+        // r1 = z2^2 - xi z3^2 and r2 = xi z5^2 - z4^2.
+        z3.mul_into(z3, &mut s);
+        s.mul_xi_into(&mut t);
+        z2.mul_into(z2, &mut s);
+        s.sub_into(&t, &mut r1);
+        z5.mul_into(z5, &mut s);
+        s.mul_xi_into(&mut t);
+        z4.mul_into(z4, &mut s);
+        t.sub_into(&s, &mut r2);
+        // The determinant is -4 half, with half = z2 z4 - xi z3 z5.
+        z3.mul_into(z5, &mut s);
+        s.mul_xi_into(&mut t);
+        z2.mul_into(z4, &mut s);
+        s.sub_into(&t, &mut half);
+        half.add_into(&half, &mut s);
+        let Some(inverse) = s.invert() else {
+            return false;
+        };
+        // z0 = (z2 r1 - xi z5 r2) / (2 half) and z1 = (z3 r1 - z4 r2) / (2 half).
+        z5.mul_into(&r2, &mut s);
+        s.mul_xi_into(&mut t);
+        z2.mul_into(&r1, &mut s);
+        s.sub_into(&t, &mut half);
+        let mut z0 = Fp2::ZERO;
+        half.mul_into(&inverse, &mut z0);
+        z3.mul_into(&r1, &mut s);
+        z4.mul_into(&r2, &mut t);
+        s.sub_into(&t, &mut half);
+        let [o0, o1] = self.coefficients_01();
+        *o0 = z0;
+        half.mul_into(&inverse, o1);
+        true
+    }
+
+    fn coefficients_01(&mut self) -> [&mut Fp2; 2] {
+        let [c0, c1] = &mut self.0;
+        [&mut c0.0[0], &mut c1.0[1]]
     }
 
     /// The p^6 power, which inverts elements of the cyclotomic subgroup.
@@ -486,25 +549,24 @@ impl Fp12 {
 }
 
 // (a + b s)^2 = a^2 + xi b^2 + 2 a b s with s^2 = xi.
-fn fp4_square(a: &Fp2, b: &Fp2, c0: &mut Fp2, c1: &mut Fp2) {
-    let [mut s, mut t] = [Fp2::ZERO; 2];
-    b.mul_into(b, &mut s);
-    s.mul_xi_into(&mut t);
-    a.mul_into(a, &mut s);
-    s.add_into(&t, c0);
-    a.mul_into(b, &mut s);
-    s.add_into(&s, c1);
+// Scratch space is passed in to spare the zeroing of temporaries.
+fn fp4_square(a: &Fp2, b: &Fp2, c0: &mut Fp2, c1: &mut Fp2, [s, t]: &mut [Fp2; 2]) {
+    b.mul_into(b, s);
+    s.mul_xi_into(t);
+    a.mul_into(a, s);
+    s.add_into(t, c0);
+    a.mul_into(b, s);
+    s.add_into(s, c1);
 }
 
 // 3 t + 2 z or 3 t - 2 z.
-fn combine(t: &Fp2, z: &Fp2, plus: bool, out: &mut Fp2) {
-    let [mut s, mut u] = [Fp2::ZERO; 2];
+fn combine(t: &Fp2, z: &Fp2, plus: bool, out: &mut Fp2, [s, u]: &mut [Fp2; 2]) {
     if plus {
-        t.add_into(z, &mut s);
+        t.add_into(z, s);
     } else {
-        t.sub_into(z, &mut s);
+        t.sub_into(z, s);
     }
-    s.add_into(&s, &mut u);
+    s.add_into(s, u);
     u.add_into(t, out);
 }
 

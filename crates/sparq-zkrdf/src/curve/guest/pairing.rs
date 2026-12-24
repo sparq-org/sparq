@@ -199,8 +199,33 @@ pub(super) fn final_exponentiation(f: &Fp12) -> Option<Fp12> {
     Some(d.mul(&square).mul(&y))
 }
 
-// g^x for g in the cyclotomic subgroup.
+// g^x for g in the cyclotomic subgroup: compressed squarings, with a full
+// value only at each bit of x.
 pub(super) fn power(g: &Fp12) -> Fp12 {
+    compressed_power(g)
+        .unwrap_or_else(|| plain_power(g))
+        .conjugate()
+}
+
+fn compressed_power(g: &Fp12) -> Option<Fp12> {
+    let [mut a, mut b] = [*g, *g];
+    let (mut square, mut spare) = (&mut a, &mut b);
+    let mut out: Option<Fp12> = None;
+    for i in 1..64 {
+        square.compressed_square_into(spare);
+        std::mem::swap(&mut square, &mut spare);
+        if X >> i & 1 == 1 {
+            let mut full = *square;
+            if !full.decompress() {
+                return None;
+            }
+            out = Some(out.map_or(full, |out| out.mul(&full)));
+        }
+    }
+    out
+}
+
+pub(super) fn plain_power(g: &Fp12) -> Fp12 {
     let [mut a, mut b] = [*g, Fp12::ZERO];
     let (mut out, mut spare) = (&mut a, &mut b);
     for add in steps() {
@@ -211,5 +236,5 @@ pub(super) fn power(g: &Fp12) -> Fp12 {
             std::mem::swap(&mut out, &mut spare);
         }
     }
-    out.conjugate()
+    *out
 }

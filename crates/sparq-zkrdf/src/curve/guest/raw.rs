@@ -118,19 +118,20 @@ mod zkvm {
         AffinePoint::new_unchecked(p[0], p[1])
     }
 
-    /// The sum of two points of the curve of the first group with reduced
-    /// coordinates and distinct x. The zkVM checks that the result is reduced.
-    pub(in super::super) fn g1_add(p: &[Limbs; 2], q: &[Limbs; 2], out: &mut [Limbs; 2]) {
+    /// Adds to a point of the curve of the first group another with distinct
+    /// x, both with reduced coordinates. The zkVM checks that the result is
+    /// reduced.
+    pub(in super::super) fn g1_add(p: &mut [Limbs; 2], q: &[Limbs; 2]) {
         let mut sum = AffinePoint::IDENTITY;
         point(p).add(&point(q), &mut sum);
-        *out = *sum.as_u32s().expect("distinct x");
+        *p = *sum.as_u32s().expect("distinct x");
     }
 
-    /// The double of a point with reduced coordinates and y other than zero.
-    pub(in super::super) fn g1_double(p: &[Limbs; 2], out: &mut [Limbs; 2]) {
+    /// Doubles a point with reduced coordinates and y other than zero.
+    pub(in super::super) fn g1_double(p: &mut [Limbs; 2]) {
         let mut double = AffinePoint::IDENTITY;
         point(p).double(&mut double);
-        *out = *double.as_u32s().expect("y other than zero");
+        *p = *double.as_u32s().expect("y other than zero");
     }
 }
 
@@ -217,15 +218,15 @@ mod software {
         store_reduced(slope * (x1 - x) - y1, &mut out[1]);
     }
 
-    pub(in super::super) fn g1_add(p: &[Limbs; 2], q: &[Limbs; 2], out: &mut [Limbs; 2]) {
+    pub(in super::super) fn g1_add(p: &mut [Limbs; 2], q: &[Limbs; 2]) {
         let [x1, y1, x2, y2] = [&p[0], &p[1], &q[0], &q[1]].map(field);
         let slope = (y2 - y1) * (x2 - x1).invert().expect("distinct x");
-        affine(p, q, slope, out);
+        affine(&p.clone(), q, slope, p);
     }
 
-    pub(in super::super) fn g1_double(p: &[Limbs; 2], out: &mut [Limbs; 2]) {
+    pub(in super::super) fn g1_double(p: &mut [Limbs; 2]) {
         let [x, y] = [&p[0], &p[1]].map(field);
         let slope = x.square() * Fp::from(3u64) * y.double().invert().expect("y other than zero");
-        affine(p, p, slope, out);
+        affine(&p.clone(), &p.clone(), slope, p);
     }
 }

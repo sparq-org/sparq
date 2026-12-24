@@ -198,6 +198,23 @@ fn cyclotomic_squares_agree() {
     assert!(same(&g.conjugate().mul(&g), &Fp12::ONE));
 }
 
+#[test]
+fn compressed_squares_agree() {
+    let f = random12();
+    let f = f.conjugate().mul(&f.invert().unwrap());
+    let g = f.frobenius().frobenius().mul(&f);
+    let mut h = g;
+    h.0[0].0[0] = Fp2::ZERO;
+    h.0[1].0[1] = Fp2::ZERO;
+    assert!(h.decompress());
+    assert!(same(&h, &g));
+    let plain = pairing::plain_power(&g).conjugate();
+    assert!(same(&pairing::power(&g), &plain));
+    // One has a zero determinant and takes the plain way.
+    assert!(!Fp12::ONE.clone().decompress());
+    assert!(same(&pairing::power(&Fp12::ONE), &Fp12::ONE));
+}
+
 fn g1(point: &G1Affine) -> G1 {
     let bytes = point.to_uncompressed();
     let x = RFp::from_bytes(bytes[..48].try_into().unwrap()).unwrap();

@@ -47,33 +47,30 @@ impl Affine {
         Self(self.0.map(|[x, y]| [x, Fp(y).neg().canonical().limbs()]))
     }
 
-    pub(crate) fn double(&self) -> Self {
-        match self.0 {
-            Some(p) if p[1] != [0; 12] => {
-                let mut out = [[0; 12]; 2];
-                raw::g1_double(&p, &mut out);
-                Self(Some(out))
-            }
-            _ => Self::IDENTITY,
+    fn double_assign(&mut self) {
+        match &mut self.0 {
+            Some(p) if p[1] != [0; 12] => raw::g1_double(p),
+            _ => self.0 = None,
         }
     }
 
     // The exceptional cases are the identity, equal points and opposite
     // points.
-    pub(crate) fn add(&self, other: &Self) -> Self {
-        let (Some(p), Some(q)) = (self.0, other.0) else {
-            return Self(self.0.or(other.0));
+    fn add_assign(&mut self, other: &Self) {
+        let Some(q) = &other.0 else {
+            return;
         };
-        if p[0] == q[0] {
-            return if p[1] == q[1] {
-                self.double()
-            } else {
-                Self::IDENTITY
-            };
+        let Some(p) = &mut self.0 else {
+            self.0 = Some(*q);
+            return;
+        };
+        if p[0] != q[0] {
+            raw::g1_add(p, q);
+        } else if p[1] == q[1] {
+            self.double_assign();
+        } else {
+            self.0 = None;
         }
-        let mut out = [[0; 12]; 2];
-        raw::g1_add(&p, &q, &mut out);
-        Self(Some(out))
     }
 
     /// The product with x^2, (beta x, -y).
@@ -87,9 +84,9 @@ impl Affine {
     fn times_x(&self) -> Self {
         let mut t = *self;
         for i in (0..63).rev() {
-            t = t.double();
+            t.double_assign();
             if X >> i & 1 == 1 {
-                t = t.add(self);
+                t.add_assign(self);
             }
         }
         t
@@ -133,10 +130,12 @@ pub(crate) fn sum(terms: &[(Affine, [[u64; 5]; 2])]) -> Affine {
     let mut rows = Vec::with_capacity(2 * terms.len());
     let mut schedule: Vec<Vec<(usize, i8)>> = Vec::new();
     for (point, halves) in terms {
-        let twice = point.double();
+        let mut twice = *point;
+        twice.double_assign();
         let mut row = [*point; 8];
         for i in 1..8 {
-            row[i] = row[i - 1].add(&twice);
+            row[i] = row[i - 1];
+            row[i].add_assign(&twice);
         }
         let image = row.map(|p| p.times_square());
         for (row, half) in [row, image].into_iter().zip(halves) {
@@ -151,11 +150,14 @@ pub(crate) fn sum(terms: &[(Affine, [[u64; 5]; 2])]) -> Affine {
     }
     let mut total = Affine::IDENTITY;
     for steps in schedule.iter().rev() {
-        total = total.double();
+        total.double_assign();
         for &(row, digit) in steps {
-            let entry = rows[row][usize::from(digit.unsigned_abs() / 2)];
-            let entry = if digit < 0 { entry.neg() } else { entry };
-            total = total.add(&entry);
+            let entry = &rows[row][usize::from(digit.unsigned_abs() / 2)];
+            if digit < 0 {
+                total.add_assign(&entry.neg());
+            } else {
+                total.add_assign(entry);
+            }
         }
     }
     total
