@@ -124,29 +124,35 @@ pub enum CrdtError {
     /// * **The missing envelopes**, for everything to do with gaps. If they
     ///   cannot be had, because they are of an earlier epoch or of a replica not
     ///   yet known here, join a [`Snapshot`] of a peer that has them: it closes
-    ///   the gaps at once.
+    ///   the gaps at once. After an epoch change this can be the only way, even
+    ///   if the origin has [reissued](Replica::reissue) its envelopes.
     /// * **Removals**, for visible quads and live dots.
     /// * **Higher [`Limits`]**, for everything except [`MAX_SEQUENCE_GAP`]. Raise
     ///   them on every replica: one that raises them alone may build envelopes
     ///   its peers reject for good as [`CrdtError::Oversized`]. This is the only
     ///   way past a full causal clock, which never shrinks.
     ///
-    /// One faulty or hostile origin cannot fill the frontier or the causal
-    /// context for the others. With skipped sequences it blocks only its own
-    /// envelopes. With removals of dots nobody has minted it also blocks
-    /// envelopes that arrive before those they depend on, but only until these
-    /// have arrived. Two limits to that:
+    /// The envelopes of one faulty or hostile origin cannot fill the frontier or
+    /// the causal context, so they cannot keep new replicas out. If it skips
+    /// sequences, it blocks only its own envelopes. What needs an operator:
     ///
+    /// * **Forged removals**, of dots nobody has minted, use up the room for
+    ///   envelopes that arrive before those they depend on. If the origin fills
+    ///   one replica more than another, the first may refuse an envelope of that
+    ///   origin which the second accepts. It then refuses ordinary envelopes of
+    ///   the second that build on it, and those after them, and neither may be
+    ///   able to join the other's snapshot. Waiting does not help. Evict the
+    ///   origin, raise [`Limits::max_envelope_bytes`] on every replica, or
+    ///   [`Limits::max_clock_entries`] if the removals name unknown replicas,
+    ///   and join snapshots.
     /// * **Several origins together**, each skipping sequences up to its bound,
     ///   can fill the frontier. Replicas already known go on, but no new one can
     ///   join, and evicting the origins does not free the room. After evicting
     ///   them, raise [`Limits::max_hello_bytes`], and
     ///   [`Limits::max_cloud_dots`] if it is that which is full, on every
     ///   replica.
-    /// * **Different forged removals** sent to different replicas can keep two of
-    ///   them from joining each other's snapshots. Raise
-    ///   [`Limits::max_envelope_bytes`] on every replica, or
-    ///   [`Limits::max_clock_entries`] if the removals name unknown replicas.
+    /// * **A forged snapshot** can do the same alone, since it can name any
+    ///   number of origins. Join only snapshots of peers trusted that far.
     AtCapacity {
         /// What would grow too large (e.g. `"causal cloud dots"`).
         what: &'static str,

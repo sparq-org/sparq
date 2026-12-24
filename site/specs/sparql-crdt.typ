@@ -633,8 +633,9 @@ because of such a bound is not a rejection under `CRDT-WIRE-4`: the receiver doe
 to its journal frontier, and can accept it later, for example once other envelopes have filled the gaps
 in its causal context. Since each envelope carries the whole context as `basis`, a replica that bounds
 the size of envelopes ought to bound its context below that, or it can be left unable to commit. The
-bounds should not let one origin use up the room of the others. Two facts help: an honest origin's
-sequences have no gaps, and an envelope whose causes have all arrived adds no gap to the context.
+bounds should not let one origin use up the room of the others. Two facts help: within one membership
+epoch an honest origin's sequences have no gaps, and an envelope whose causes have all arrived adds no
+gap to the context.
 
 == Journal frontier, relay, and catch-up
 
@@ -680,6 +681,11 @@ moves it to a later epoch is.
   still names the same quad-addition event, so joining both envelopes, in either order or after a
   removal of those dots, has the effect of joining one.
 ]
+
+Re-issuing does not close the gap in the origin's sequences at a peer that never got the original,
+because the original is no longer served. A peer that bounds such gaps can therefore refuse the later
+envelopes of an origin that re-issued many, for lack of room. It then has to join a snapshot of the
+origin, or of another replica that has the originals, as `CRDT-EPOCH-1` provides.
 
 A deployment that cannot
 prove a stronger safe-compaction condition retains the compressed context. Replica identifiers

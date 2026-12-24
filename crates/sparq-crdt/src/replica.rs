@@ -291,6 +291,15 @@ impl Replica {
     /// again, a copy of the first alone leaves the quad visible at the peers and
     /// absent here, until they join a snapshot.
     ///
+    /// Reissuing is enough only for a few envelopes. A copy has a new sequence,
+    /// and the old one is never served again, so peers that did not get the
+    /// original keep a gap there. Once the originals they lack and all later
+    /// envelopes of this replica, copies included, exceed [`MAX_SEQUENCE_GAP`],
+    /// they refuse the rest as [`CrdtError::AtCapacity`], new edits too. They
+    /// must then join a [`Replica::snapshot`] of this replica, or of one that has
+    /// the originals. That delivers everything at once, with or without
+    /// reissuing.
+    ///
     /// Fails if `id` is not this replica's, is of the current epoch, or is no
     /// longer in the journal. So until the group has an envelope, keep it out of
     /// [`Replica::checkpoint`]'s `prunable`, and best all later ones of this
@@ -336,7 +345,8 @@ impl Replica {
     ///
     /// Envelopes journalled before the call are no longer served, because peers
     /// in the new epoch refuse them. A peer that missed one catches up by
-    /// advancing too and joining a [`Replica::snapshot`]. An envelope of this
+    /// advancing too and joining a [`Replica::snapshot`]. It has to if it missed
+    /// many: see [`MAX_SEQUENCE_GAP`]. An envelope of this
     /// replica that the group had not accepted can be
     /// [reissued](Replica::reissue). [`Replica::checkpoint`] prunes old
     /// envelopes like any others.
@@ -368,7 +378,8 @@ impl Replica {
     /// would outgrow what a snapshot, the `basis` of a commit or a [`SyncHello`]
     /// may hold, or the envelope is more than [`MAX_SEQUENCE_GAP`] ahead of the
     /// earlier ones of its origin. Nothing has changed, and the envelope is not
-    /// in the frontier, so peers will offer it again. An envelope that arrives
+    /// in the frontier, so peers will offer it again; the error's docs say when
+    /// that is not enough. An envelope that arrives
     /// after all it depends on, from a replica known here, is never deferred for
     /// the sake of the causal context or the frontier.
     ///
@@ -418,6 +429,10 @@ impl Replica {
     /// joined state is durable before it becomes visible. Refusals are those of
     /// [`Replica::receive`], [`CrdtError::AtCapacity`] included, and leave the
     /// replica unchanged.
+    ///
+    /// Join only snapshots of peers trusted to be honest: nothing in a snapshot
+    /// shows which origin a dot or an envelope came from, so a forged one can
+    /// remove any quad and use up the room of the frontier.
     pub fn join_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), CrdtError> {
         self.admission()
             .check(snapshot.dataset(), snapshot.epoch())?;
@@ -1452,6 +1467,101 @@ mod tests {
             a.receive(&removal).unwrap();
             assert!(!a.state().contains(&quad(7)));
         }
+    }
+
+    #[test]
+    fn many_reissued_envelopes_need_a_snapshot_at_peers_without_the_originals() {
+        let [dir_a, dir_b] = dirs();
+        let (mut a, mut b) = (open(&dir_a, 1), open(&dir_b, 2));
+        let edits = 600;
+        for n in 1..=edits {
+            edit(&mut a, &[n], &[]);
+        }
+        a.advance_epoch(4).unwrap();
+        b.advance_epoch(4).unwrap();
+        for n in 1..=edits {
+            a.reissue(&dot(1, n)).unwrap();
+        }
+        edit(&mut a, &[edits + 1], &[]);
+        // Offering them again changes nothing: B lacks the originals for good.
+        for round in 0..2 {
+            let mut accepted = 0;
+            for envelope in a.serve_missing(b.frontier(), usize::MAX).unwrap() {
+                match b.receive(&envelope) {
+                    Ok(_) => accepted += 1,
+                    Err(CrdtError::AtCapacity { what, .. }) => {
+                        assert_eq!(what, "gap in the sequences of one origin");
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let expected = if round == 0 {
+                MAX_SEQUENCE_GAP - edits
+            } else {
+                0
+            };
+            assert_eq!(accepted, expected);
+        }
+        assert!(b.state().len() < a.state().len());
+        let own = edit(&mut b, &[1000], &[]);
+        a.receive(&own).unwrap();
+        b.join_snapshot(&a.snapshot().unwrap()).unwrap();
+        assert_eq!(b.state().len() as u64, edits + 2);
+        assert_eq!(view(&a), view(&b));
+        // From here on envelopes are enough again.
+        let next = edit(&mut a, &[1001], &[1]);
+        let served = a.serve_missing(b.frontier(), 9).unwrap();
+        assert_eq!(served, [next]);
+        b.receive(&served[0]).unwrap();
+        assert_eq!(view(&a), view(&b));
+    }
+
+    #[test]
+    fn unevenly_forged_removals_split_two_replicas_until_limits_are_raised() {
+        let [dir_a, dir_b] = dirs();
+        let limits = Limits {
+            max_envelope_bytes: 8192,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir_a, 1, limits.clone()).unwrap();
+        let mut b = open_with(&dir_b, 2, limits.clone()).unwrap();
+        let forged = |n: u64| foreign(9, n, &[], &[], &[(100 + n, dot(8, 1000 + 2 * n))]);
+        let (taken, _) = fill(&mut a, (1..).map(forged));
+        let taken = taken as u64;
+        // B has a little more room, and so takes an addition that A cannot.
+        for n in 1..taken - 5 {
+            b.receive(&forged(n)).unwrap();
+        }
+        let split = foreign(9, taken + 1, &[], &[(1, u64::MAX - 1)], &[]);
+        let at_capacity = |result| {
+            matches!(
+                result,
+                Err::<AppendOutcome, _>(CrdtError::AtCapacity { .. })
+            )
+        };
+        assert!(at_capacity(a.receive(&split)));
+        b.receive(&split).unwrap();
+        // An ordinary edit of B that builds on it is refused, however often it
+        // is offered, and so is B's snapshot.
+        let replaced = edit(&mut b, &[1], &[]);
+        assert!(at_capacity(a.receive(&replaced)));
+        for envelope in b.serve_missing(a.frontier(), usize::MAX).unwrap() {
+            assert!(at_capacity(a.receive(&envelope)));
+        }
+        let joined = a.join_snapshot(&b.snapshot().unwrap());
+        assert!(at_capacity(joined.map(|()| AppendOutcome::Appended)));
+        // With higher limits at both, snapshots make them equal again.
+        drop((a, b));
+        let raised = Limits {
+            max_envelope_bytes: 2 * limits.max_envelope_bytes,
+            ..limits
+        };
+        let mut a = open_with(&dir_a, 1, raised.clone()).unwrap();
+        let mut b = open_with(&dir_b, 2, raised).unwrap();
+        a.join_snapshot(&b.snapshot().unwrap()).unwrap();
+        b.join_snapshot(&a.snapshot().unwrap()).unwrap();
+        assert_eq!(view(&a), view(&b));
+        assert!(a.state().contains(&quad(1)));
     }
 
     #[test]
