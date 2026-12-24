@@ -74,3 +74,16 @@ fn a_dataset_can_carry_its_shapes() {
     assert_eq!(code, 1);
     assert!(err.contains("no shapes"), "{err}");
 }
+
+/// The CLI always rewrites the algebra. A result without a value keeps its focus node.
+#[test]
+fn results_without_a_value_are_found_with_not_bound() {
+    let dir = Dir::new("unbound");
+    let data = dir.file("data.ttl", DATA);
+    let shapes = dir.file("shapes.ttl", SHAPES);
+    let query = "PREFIX sh: <http://www.w3.org/ns/shacl#> SELECT ?f WHERE { ?f <http://ex/team> ?t
+        OPTIONAL { SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f ; sh:value ?x } }
+        FILTER(!BOUND(?x)) }";
+    let (code, out, err) = run(&["query", &data, "turtle", query, "--shapes", &shapes, "--format", "tsv"]);
+    assert_eq!((code, out.as_str()), (0, "?f\n<http://ex/b>\n"), "{err}");
+}
