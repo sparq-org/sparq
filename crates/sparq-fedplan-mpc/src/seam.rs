@@ -113,6 +113,21 @@ pub enum SeamError {
         /// A short human-readable explanation of the inconsistency.
         detail: &'static str,
     },
+    /// More source-combinations are live than the caller allows, or finding them takes too many
+    /// steps. Returned by [`route_live_combinations`](crate::route_live_combinations).
+    TooManyCombinations {
+        /// The caller's limit.
+        limit: usize,
+    },
+    /// An operator reads a predicate that no pattern of the BGP asks for, so the selection for
+    /// that BGP can lack a source whose policy on the predicate counts. Returned by
+    /// [`route_live_combinations`](crate::route_live_combinations).
+    OperandOutsideBgp {
+        /// The label of the operator.
+        operator: String,
+        /// The predicate it reads.
+        predicate: String,
+    },
 }
 
 impl std::fmt::Display for SeamError {
@@ -134,6 +149,19 @@ impl std::fmt::Display for SeamError {
                 phase.label(),
                 source_id,
                 detail
+            ),
+            SeamError::TooManyCombinations { limit } => write!(
+                f,
+                "sparq-fedplan-mpc: more than {limit} live source-combinations, or too long a \
+                 search for them"
+            ),
+            SeamError::OperandOutsideBgp {
+                operator,
+                predicate,
+            } => write!(
+                f,
+                "sparq-fedplan-mpc: operator {operator} reads {predicate}, which no pattern of \
+                 this BGP asks for; route it over the selection of the whole query"
             ),
         }
     }

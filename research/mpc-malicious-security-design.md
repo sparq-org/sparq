@@ -30,10 +30,11 @@ half on the *adversary* axis (AXIS-1: semi-honest → malicious).
   majority").
 
 **Implementation status (2026-12-24).** §2.1 to §2.5 are implemented in `shamir.rs`,
-`authenticated.rs` and `coin.rs`, and used by the comparison and threshold-disclosure paths
-(`auth_compare.rs`, `auth_disclose.rs`). The equality join (§3) does not use them, and no backend
-advertises them. What is delivered is active security with **selective** abort *in the
-trusted-dealer model*, without external review (`sq-qhy4`); the unanimous-abort tier below is the
+`authenticated.rs` and `coin.rs`, and used by the comparison, threshold-disclosure and
+equality-join paths (`auth_compare.rs`, `auth_disclose.rs`, `auth_join.rs`). The backend's own
+equality join (§3) is still the semi-honest one, and no backend advertises the checked paths.
+What is delivered is active security with **selective** abort *in the trusted-dealer model*, which
+for a join includes the masks and the shuffle, without external review (`sq-qhy4`); the unanimous-abort tier below is the
 target, not the current state. `MacSession::mac_check_and_open` carries the exact statement.
 
 **The targeted tier, stated up front (and not over-claimed):** this design delivers
@@ -312,7 +313,7 @@ applies to this whole record: none of it carries external accredited-cryptograph
 backend would share).** Preprocess authenticated triples `([[u]],[[v]],[[w]])` with `w = u·v`.
 Online multiplication of `[[x]]·[[y]]`: open `ε = x−u` and `ρ = y−v` (both masked by fresh
 preprocessed randomness, so they leak nothing), then
-`[[z]] = [[w]] + ε·[[y]] + ρ·[[x]] + ε·ρ`, all **linear** post-opening → the MAC is carried for
+`[[z]] = [[w]] + ε·[[y]] + ρ·[[x]] − ε·ρ`, all **linear** post-opening → the MAC is carried for
 free by §2.3, and the two openings (`ε`,`ρ`) are themselves MAC-checked. This is the route that
 generalises to dishonest-majority (the triples come from OT/SHE then, not from honest-majority
 resharing) and is the natural home for the `requires_preprocessing` cost field (sq-4i39). For
@@ -509,37 +510,39 @@ this design:
 
 ## 5. Cost (qualitative; the harness measures it — no fabricated numbers)
 
-Authentication's overhead vs semi-honest, by mechanism (all **measurable** by the existing
-`metrics.rs` deterministic counters and `transport.rs` Tier-2/3 emulation — sq-5gnv/sq-sxm/
-sq-tg6b — so these are *predictions the harness will confirm*, not claims):
+**[UPDATED 2026-12-24]** The matrix has this axis now (`bench::Integrity`, sq-km34.9). The
+SUM aggregate and the all-pairs equality join each have a second cell for their form with
+IT-MACs, at the same `N` and scale, and `examples/mpc_bench_matrix.rs` prints both. The model
+behind those cells is compared in a test with counters kept by the dealer and the session while
+the real protocol runs: openings, gates, checks and dealt shares, but not rounds, which the
+protocol does not count. What the model counts, by mechanism:
 
-- **Share storage ≈ 2×.** Every authenticated value carries `([x], [m_x])` (§2.2) → roughly
-  doubles `field_elements_shared` and in-memory share storage. (One-time `[α]` sharing is
-  negligible.) Counted directly by `metrics.rs`'s `field_elements_shared`.
-- **Linear ops: no extra rounds, ~2× local work.** Add/scale/sub applied to value *and* MAC
-  (§2.3); still **zero communication rounds** for the SUM aggregate. `multiplications` counter
-  unchanged for linear ops (stays 0). The aggregate stays the zero-round sweet spot.
-- **Multiplication: ~2× the multiplication cost + 1 MAC-mult per product.** Route (a)
-  (§2.4): each secure product runs a second, independent `[α·x]·[y]` product → an extra
-  `mul_shares_raw` + `degree_reduce` per multiplication, roughly **doubling `multiplications`
-  and the degree-reduce rounds**. Route (b) (Beaver) shifts this into an **offline
-  preprocessing** phase (record it explicitly via the `requires_preprocessing` field, sq-4i39,
-  so it is not a hidden cost — the Ozdemir-Boneh / ORQ lesson). For the equality path
-  specifically: one product → one MAC-mult, so `secure_equal` roughly doubles its `multiplications`
-  and per-pair `field_elements_opened` (the masked product *and* its participation in the batched
-  MAC open).
-- **Output: one batched MAC-check.** §2.5 is **one coin toss, two masked opens and one reduce**
-  for an entire batch of gates and results (amortised — the all-pairs join's `|L|·|R|` equality
-  opens would share *one* batched check, not one each), plus local linear work. So the marginal `round_count`
-  cost is **O(1) per opened batch**, not O(per-value) — cheap relative to the per-pair opens
-  themselves.
+- **Shares: two sharings per value**, `([x], [m_x])` (§2.2), plus one sharing of `α` per
+  session.
+- **Linear operations: nothing.** Add, scale and subtract act on the value and on its MAC
+  (§2.3) and stay local, so the SUM aggregate still multiplies nothing itself.
+- **Multiplication: two secure multiplications** under route (a) (§2.4), one for the value and
+  one for its MAC, whose degree reductions share a round. In each reduction `2t + 1` parties
+  re-share to all `n`.
+- **Output: one batched check** (§2.5) for a whole batch of gates and results. It costs three
+  sharings (`ρ`, its MAC, `s`), one coin toss, two masked opens and one reduction, over five
+  rounds, whatever the batch size. The join also runs a check whenever a fixed number of
+  operands is waiting, to bound memory, so its number of checks grows with the number of pairs.
 
-**Headline (consistent with capability-matrix §4.4, do not contradict it):** at **honest
-majority** the malicious upgrade is **close to free** — linear ops free, multiplication ~2×,
-output +1 batched check, no preprocessing under route (a). The expensive regime is
-*dishonest-majority* (SPDZ preprocessing tax), which this design does **not** enter. The
-existing harness should add an AXIS-1 dimension (semi-honest vs malicious) to the
-(model × N × query) matrix so the lift is reported, never asserted.
+This record predicted that the malicious form would be close to free at honest majority. The
+counts support that in part for **rounds**: once independent pairs share a round, a query pays
+five rounds per check, which is one check for a small join and one more for every fixed number of
+pairs after that. They do not support it for **bytes**, for two reasons.
+
+1. The semi-honest equality test opens its product at degree `2t` and never reduces it. With
+   MACs, each test takes two reductions, and their traffic grows with `n`. That outweighs the
+   doubled shares, so the byte ratio of the join is above two and grows with `N`.
+2. The check has a fixed cost, which dominates a query as small as one SUM.
+
+The shuffle, sort and bounded-path cells have no counterpart, because no protocol with IT-MACs
+exists for them. Those cells also leave out the re-sharings of their own multiplications, so
+their byte figures are lower bounds. The expensive regime of dishonest majority (SPDZ
+preprocessing) is still outside this design.
 
 ---
 
@@ -587,8 +590,8 @@ sq-pwr — ids recorded in the report:
    (c) shares an inconsistent input, (d) biases the mask — each must `MacCheckFailed`-abort, and
    the honest path must still pass. The witness that the upgrade is real. Depends on (4)–(5).
 9. **Cost reporting: add AXIS-1 (semi-honest vs malicious) to the metrics matrix.** Extend
-   `metrics.rs`/`bench.rs` so the ~2× share / ~2× mult / +1 batched-check lift is *measured*
-   across (N × query), per §5. Depends on (5); independent of (6).
+   `metrics.rs`/`bench.rs` so the share, multiplication and batched-check lift is *counted*
+   across (N × query), per §5. Depends on (5); independent of (6). **Built** (§5).
 
 (Optional continuation, NOT this bead: route (b) authenticated Beaver triples + the
 `requires_preprocessing` field (sq-4i39) as the bridge toward the dishonest-majority SPDZ

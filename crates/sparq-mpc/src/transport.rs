@@ -985,7 +985,8 @@ impl<S: Read + Write> Coordinator<S> {
     /// Run the **cumulative-sum aggregate** over the parties: deal each holder's
     /// private value, instruct each party to sum-and-open, collect the opened
     /// shares, reconstruct the sum at degree `t`. Mirrors the in-process
-    /// `bench::check_aggregate` exactly, but over the wire.
+    /// `bench::check_aggregate` exactly, but over the wire. The sum is taken in the
+    /// field: the caller keeps the true sum of `values` below `p`.
     pub fn aggregate(
         &mut self,
         dealer: &mut ShamirDealer,

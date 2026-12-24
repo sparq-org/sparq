@@ -38,7 +38,9 @@
 //! (`mpc-malicious-security-design.md`, sq-km34.*) so a tampered share aborts. An
 //! IT-MAC on the final open **alone does NOT suffice**: it authenticates that `m`
 //! equals `[d · r]`, not that `r ≠ 0`, so a correctly-authenticated `r = 0` still
-//! opens `m = 0` and flips the verdict. That defense is a FOLLOW-ON bead;
+//! opens `m = 0` and flips the verdict. [`crate::auth_join`] checks the MACs of `r`, `d`
+//! and `m`, so a mask altered after it was dealt aborts there, but it still trusts the
+//! dealer to have drawn a nonzero one. The dealer-less defense is a FOLLOW-ON bead;
 //! [`DistributedRandomness::shared_nonzero_mask`] is documented semi-honest-only
 //! until it lands.
 //!

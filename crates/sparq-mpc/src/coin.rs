@@ -71,6 +71,10 @@ pub(crate) type Seed = [u8; SEED_BYTES];
 /// A broadcast commitment to one [`Seed`].
 pub(crate) type Commitment = [u8; 64];
 
+/// What one party broadcasts in one toss: its commitment, then its seed.
+pub(crate) const BROADCAST_BYTES_PER_PARTY: usize =
+    std::mem::size_of::<Commitment>() + std::mem::size_of::<Seed>();
+
 /// The public parameters one coin toss is bound to. Every party knows these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CoinContext {

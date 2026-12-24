@@ -159,13 +159,14 @@
 //! the distributed-coin-toss fallback (design §2.2 / §5 item 2) rather than
 //! silently building an impractical setup.
 
-use crate::chacha::ChaCha20Csprng;
 use crate::field::Fp;
 use crate::oblivious::{SecretColumn, ShuffleCost};
 use crate::partial::MpcError;
 use crate::randomness::{DistributedRandomness, RandomnessModel};
 use crate::rng::MpcRng;
 use crate::shamir::{eval_poly, lagrange_weights_at, lagrange_zero_weights, Share};
+use chacha20::rand_core::{Rng, SeedableRng};
+use chacha20::ChaCha20Rng;
 use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -951,8 +952,8 @@ fn prf_fp(key: &[u8; 32], ctr: u64) -> Fp {
 ///
 /// A domain-separated SHA-512 **key derivation** — `SHA-512(domain ‖ key ‖ ctr)`,
 /// with `key` and `ctr` fixed-length so no two distinct `(key, ctr)` pairs share
-/// a preimage — keys a fresh ChaCha20 stream ([`crate::chacha`], the same vetted
-/// generator the masking CSPRNG uses), from which uniform field elements are
+/// a preimage — keys a fresh ChaCha20 stream (the generator the masking CSPRNG
+/// uses, [`crate::rng::SecureRng`]), from which uniform field elements are
 /// drawn by [`MpcRng::next_fp`]'s rejection sampler (uniform over `F_p`, no
 /// modulo bias).
 ///
@@ -975,15 +976,15 @@ fn prf_stream(domain: &[u8], key: &[u8; 32], ctr: u64) -> PrfStream {
     digest[..].zeroize();
 
     PrfStream {
-        inner: ChaCha20Csprng::from_seed(*stream_key),
+        inner: ChaCha20Rng::from_seed(*stream_key),
     }
 }
 
 /// One PRF invocation's keystream, wrapped so the crate's uniform rejection
 /// sampler ([`MpcRng::next_fp`]) applies unchanged. The generator's key schedule
-/// is scrubbed when this is dropped (`ChaCha20Csprng` is `ZeroizeOnDrop`).
+/// is scrubbed when this is dropped (`ChaCha20Rng` is `ZeroizeOnDrop`).
 struct PrfStream {
-    inner: ChaCha20Csprng,
+    inner: ChaCha20Rng,
 }
 
 impl MpcRng for PrfStream {

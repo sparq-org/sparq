@@ -90,8 +90,8 @@ This matters because it bounds what the sketch can claim:
   dealer does, but now over a socket"). The coordinator therefore holds the cleartext and **is a
   trusted dealer**. The star gives real bytes-on-wire and real round latency; it does **not** give
   the mesh protocol whose views a standalone proof would simulate.
-- **Every open on the semi-honest path is unauthenticated.** `auth_disclose.rs` / `auth_compare.rs`
-  are the IT-MAC'd *malicious twins* of the same routines (the `sq-km34.*` line); the semi-honest
+- **Every open on the semi-honest path is unauthenticated.** `auth_disclose.rs` / `auth_compare.rs` / `auth_join.rs`
+  are the *IT-MAC twins* of the same routines (the `sq-km34.*` line); the semi-honest
   path this record models does not MAC-check before opening.
 
 So: the lemmas in §3 characterise the **public transcript** (the opened values) of each operator.
@@ -205,7 +205,7 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
-- **`auth_compare.rs` / `auth_disclose.rs`** — the IT-MAC'd malicious twins (§5 O5). A different
+- **`auth_compare.rs` / `auth_disclose.rs` / `auth_join.rs`** — the IT-MAC twins (§5 O5). A different
   adversary model with a different (check-then-open) discipline; out of the semi-honest scope.
 
 So: this record analyzes `run_federated`, **not** "all production semi-honest APIs". Extending it to
@@ -308,7 +308,7 @@ fail-closed if nonzero. Two consequences for the model: (i) the precondition is 
 not an assumption; (ii) the in-range bit is therefore **an output of the functionality** — see
 §3.5. (The test-only masked-open twin `secure_bit_decompose` has a weaker `2^{−40}` gap and an
 *unchecked* magnitude precondition; it is off the production path and is modelled only as the
-semi-honest reference for the `auth_disclose` malicious twin.)
+semi-honest reference for the `auth_disclose` IT-MAC twin.)
 
 ### 3.4 Lemma D — the output open
 
@@ -539,7 +539,7 @@ proposed here.
 - **Its scope is one entry point, not the crate.** `run_federated` in the §2.1 configuration is the
   analyzed protocol. The other production reconstruction surfaces — `reconstruct_disclosed`, the
   hidden-value and oblivious joins, `hidden_distinct`, batched opens, `transport.rs`, and the
-  authenticated malicious twins — are listed in §2.4 as **excluded**, not covered. Nothing here
+  IT-MAC twins — are listed in §2.4 as **excluded**, not covered. Nothing here
   should be read as an inventory of "all sparq-mpc opens".
 - **No security claim is made** about any sparq-mpc operator. sparq's MPC estate is
   **honest-majority, semi-honest only**; its ZK/MPC work is **research-grade and not externally

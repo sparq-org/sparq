@@ -52,7 +52,7 @@ pending *after* the PRSS generator landed, which is why no variant is `deployabl
 ## 0. Ground truth: where randomness comes from TODAY (verified against `origin/main`)
 
 - **The masking CSPRNG is honest at the single-dealer level (sq-1vt, CLOSED).**
-  `crate::rng::SecureRng` is an owned ChaCha20 CSPRNG seeded from OS entropy (`getrandom::fill`),
+  `crate::rng::SecureRng` is a ChaCha20 CSPRNG seeded from OS entropy (`getrandom::fill`),
   drawn as **uniform** `F_p` elements by rejection sampling (no modulo bias), with the key
   schedule `ZeroizeOnDrop`-scrubbed (sq-it50) and the deterministic `InsecureTestRng` gated out
   of default builds. **This is not the gap** — the *quality* of the randomness is fine.
@@ -319,7 +319,9 @@ caveat of §2.1 cons 2 applies unchanged, and `sq-qhy4` external sign-off is pen
 - **In-process simulation.** All `n` shares are computed in one process, which holds every seed.
   What is demonstrated is protocol *structure* — which seed may enter which share, and that the
   output is a correct degree-`t` sharing — never process or network isolation.
-- **Coin-toss (§5 item 2) and caller wiring (§5 item 5) are untouched.**
+- **Coin-toss (§5 item 2) and caller wiring (§5 item 5) are untouched.** `crate::coin` is not
+  that item: it tosses the public challenge of the batched IT-MAC check, not a secret-shared
+  mask.
 
 **Deployment status: unchanged.** `RandomnessModel::Prss.deployable()` is still `false`, so
 `require_deployable()` refuses this source exactly as it refuses the single-dealer simulation.
@@ -405,7 +407,7 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      sharings and the oblivious shuffle's permutation draws. It mints its own dealer from the
      backend, so `hidden_distinct` / `hidden_path` / the batched joins still reach the dealer
      there.
-   - The IT-MAC twins (`authenticated` / `auth_compare` / `auth_disclose`), which draw through
+   - The IT-MAC twins (`authenticated` / `auth_compare` / `auth_disclose` / `auth_join`), which draw through
      their `MacSession`.
    - `transport` and `bench`.
    - `ShamirDealer::draw_bit`, used only by the test-only reference generator
@@ -438,7 +440,8 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
 
 PRSS (Cramer–Damgård–Ishai TCC'05; eprint 2021/1223; IETF draft-thomson-ppm-prss); BGW VSS
 (STOC'88); Feldman VSS (FOCS'87); Pedersen VSS (CRYPTO'91); CDN (EUROCRYPT'01); Damgård–Nielsen
-DN07 (CRYPTO'07); Rabbit (eprint 2021/119); Canetti UC-without-setup for honest majority
-(FOCS'01). In-crate: `crate::rng` (sq-1vt/sq-it50), `crate::shamir` (sq-dvuc degree reduction),
+DN07 (CRYPTO'07); Rabbit (eprint 2021/119); Canetti UC for honest majority without a
+CRS/PKI, given ideal authenticated/private channels and broadcast where required (FOCS'01; see
+`mpc-composition-uc-posture.md` §1). In-crate: `crate::rng` (sq-1vt/sq-it50), `crate::shamir` (sq-dvuc degree reduction),
 `crate::robust` (sq-m34i), the square-protocol random bit (sq-mnv5/sq-bgsn), and
 `mpc-malicious-security-design.md` (sq-km34.*).

@@ -1426,7 +1426,22 @@ pub fn open_verdict(backend: &ShamirBackend, verdict: &[Share]) -> Result<bool, 
 ///
 /// `sum_shares` is the degree-`t` sharing of the cumulative aggregate (e.g. from
 /// [`crate::backend::MpcBackend::run_secure`]); `public_threshold` is the public
-/// bar (e.g. £100k). Only the 1-bit verdict ever leaves the computation.
+/// bar (e.g. £100k).
+///
+/// ## What a caller learns: the verdict, and whether the sum was in range
+///
+/// The sum is never opened, but a run has two observable outcomes, not one. Besides the
+/// verdict bit `1{sum > threshold}`, the range proof below either passes or aborts, and
+/// that reveals `1{sum < 2^60}`. For an honest run on an in-range sum the second bit is
+/// always `1` and tells nobody anything. It matters in two cases:
+///
+/// - a later stage composed with this one must model both outputs, not a one-bit
+///   functionality;
+/// - an adversary who can push the sum past the bound learns something from whether the run
+///   aborts (selective failure).
+///
+/// The formal version is `F_thresh` in `research/mpc-simulator-sketch.md` §3.5, and the
+/// open obligation is O6 in §5 there.
 ///
 /// ## sq-g7t5/sq-bgsn — the sum is bit-decomposed IN-MPC, never reconstructed
 ///
@@ -1555,8 +1570,9 @@ mod tests {
     //! sq-rrz4 + sq-g7t5 acceptance suite. The load-bearing ones are:
     //! - `differential_*`: across many (a,b)/(sum,threshold) pairs incl. edges,
     //!   the reconstructed verdict equals the plaintext `a > b` / `sum > threshold`.
-    //! - `disclosure_minimisation_*` / `disclose_threshold_in_mpc_*`: only the
-    //!   1-bit verdict ever LEAVES the computation. sq-g7t5: the
+    //! - `disclosure_minimisation_*` / `disclose_threshold_in_mpc_*`: a run
+    //!   that completes outputs the 1-bit verdict and nothing else about the sum (an
+    //!   out-of-range sum aborts, which is a second observable). sq-g7t5: the
     //!   `disclose_threshold_verdict` path now bit-decomposes the EXISTING sum
     //!   sharing IN-MPC (`secure_bit_decompose`) and NEVER calls
     //!   `reconstruct(sum_shares)` — the local-reconstruct shortcut is GONE. The

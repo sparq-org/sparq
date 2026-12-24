@@ -126,7 +126,10 @@
 //!   magnitude. (The masked-open path's `2^{-40}` gap, coupled to its 20-bit cap, applied
 //!   to the now test-only helpers.) The exact sum is never opened.
 //! - **Out-of-range sums are disclosed as such.** Refusing one is an observable outcome
-//!   beside the verdict.
+//!   beside the verdict, as on the semi-honest path
+//!   ([`crate::compare::disclose_threshold_verdict`]). Here the adversary is active, so a
+//!   party that can shift the sum it is handed can use the abort as a selective-failure
+//!   test (`research/mpc-simulator-sketch.md` §5, O6).
 //! - The dishonest-majority SPDZ regime (route (b) / sq-j5ok) is NOT entered.
 
 use crate::auth_compare::verdict_bit;
@@ -670,7 +673,7 @@ fn auth_bit_decompose_rabbit(
 /// decomposition returns EXACTLY [`RABBIT_VALUE_BITS`] bits, a faithful recomposition
 /// already lies in `[0, 2^RABBIT_VALUE_BITS)` — so this one zero-test IS the range
 /// check (no separate high-part clause is needed, unlike the wider masked-open
-/// decomposition's [`auth_verify_sum_in_range`]).
+/// decomposition's `auth_verify_sum_in_range`).
 ///
 /// On violation it returns a fail-closed [`MpcError::Protocol`] (abort) rather than
 /// feeding a truncated decomposition to the comparator; on a TAMPERED zero-test open it
@@ -1583,9 +1586,9 @@ mod tests {
     ///    residue class has a legal representative, so the explaining mask always
     ///    exists. (The residual `2^{-61}` non-uniformity is the field-size floor,
     ///    documented on `auth_bit_decompose_rabbit`, not a tunable slack.)
-    /// 2. **The disclosed surface is one bit.** Wildly different sums on the SAME side
-    ///    of the threshold produce the SAME disclosed output — the surface cannot
-    ///    distinguish them, so it carries the verdict and nothing else.
+    /// 2. **The disclosed output is one bit.** Wildly different in-range sums on the
+    ///    SAME side of the threshold produce the SAME disclosed output, so it carries
+    ///    the verdict and nothing else. (An out-of-range sum aborts instead.)
     #[test]
     fn the_rabbit_path_never_opens_the_exact_sum() {
         // (1) algebraic hiding of the single open.

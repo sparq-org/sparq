@@ -170,8 +170,8 @@
 //!   computed honestly, that a degree reduction re-shared the value it was handed,
 //!   or that the shuffle permuted anything. A deviation there produces a
 //!   well-formed degree-`t` sharing of a different value that no open can flag, so
-//!   the protocol stays **semi-honest only** (research record §4.1 D×A; bead
-//!   sq-6d6g IT-MAC is the named fix).
+//!   the protocol stays **semi-honest only** (research record §4.1 D×A).
+//!   [`crate::auth_join`] has a MAC-checked output stage of its own.
 //!
 //! ## The output-stage WIDTH caps — what is bounded, and what is not
 //!
@@ -221,7 +221,8 @@
 //!
 //! ## Communication / round cost (MODELLED — counted, not measured)
 //!
-//! [`ObliviousOutputCost`] reports what a real deployment would pay: `B` tag
+//! [`ObliviousOutputCost`] counts the multiplicative work of the OUTPUT STAGE, the part
+//! this module builds: `B` tag
 //! select multiplications plus `B · limb_capacity` payload-limb select
 //! multiplications — the payload is selected against the dummy encoding limb by
 //! limb, so a slot costs `1 + limb_capacity` multiplications, all still in ONE
@@ -231,8 +232,20 @@
 //! pays a conditional swap per field element per switch and the payloads ride
 //! through the shuffle as secret limbs (Copilot review #93) — plus one degree
 //! reduction per selected element, and `B · (1 + limb_capacity)` degree-`t`
-//! opens. No hard-coded numbers: derived from `B`, the payload width, and the
-//! built network (AGENTS.md).
+//! opens, of which [`ObliviousOutputCost::opens`] counts the `B` tag opens. No hard-coded
+//! numbers: derived from `B`, the payload width, and the built network (AGENTS.md).
+//!
+//! It is NOT the total cost of a deployed join. It leaves out:
+//!
+//! - computing the match bits the stage is given: the per-pair test and its open on the
+//!   batched path, or every multiplication inside [`crate::compare::secure_equal_to_bit`]
+//!   on the fully-oblivious one;
+//! - the input sharings of the selectors, tags and payload limbs, and the `2t + 1`
+//!   re-sharings inside each degree reduction;
+//! - the degree reduction of each shuffle switch multiplication
+//!   ([`ObliviousOutputCost::degree_reductions`] counts the selected elements only);
+//! - agreeing on the shuffle's secret control bits, which the simulation samples in the
+//!   clear.
 
 use crate::field::Fp;
 use crate::oblivious::{SecretColumn, ShuffleCost};
@@ -265,7 +278,7 @@ const PAD_BYTE: u8 = 0;
 
 /// One disclosed payload row — a column vector of nullable `oxrdf` terms, the same
 /// row shape `sparq_engine::QueryResult` / [`PartialResult`] use (`None` = unbound).
-type PayloadRow = Vec<Option<Term>>;
+pub(crate) type PayloadRow = Vec<Option<Term>>;
 
 /// Internal result of [`shuffle_with_payloads`]: the co-permuted tag column and the
 /// payload-limb SHARINGS (one block of `limb_capacity` degree-`t` sharings per slot,
@@ -960,7 +973,8 @@ pub(crate) fn check_candidate_pairs_within_bound(
 }
 
 /// MODELLED communication / round cost of one [`oblivious_set_output`] over `bound`
-/// output slots. Counted, never measured — see the module cost note. No hard-coded
+/// output slots. Counted, never measured, and for the output stage only: the module cost
+/// note lists what is left out. No hard-coded
 /// numbers: derived from `bound` and the built shuffle network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObliviousOutputCost {
@@ -1447,24 +1461,7 @@ fn open_and_decode_slots(
     // limbs of every slot ahead of the bad one before refusing.
     let mut classes: Vec<bool> = Vec::with_capacity(bound);
     for tag_share in tags {
-        let tag = open_tag(tag_share, t)?;
-        if tag == Fp::one() {
-            classes.push(true);
-        } else if tag == Fp::zero() {
-            classes.push(false);
-        } else {
-            return Err(MpcError::Tampered {
-                // The opened tag is a reconstructed quantity, so the refusal
-                // names the two values it was allowed to be — both public
-                // constants — and not the one it actually was.
-                detail: format!(
-                    "oblivious_set_output: an opened slot tag is neither REAL_TAG ({}) nor 0 — \
-                     malformed selector or corrupted share; refusing rather than dropping a match",
-                    Fp::one().value()
-                ),
-                cheaters: Vec::new(),
-            });
-        }
+        classes.push(classify_tag(open_tag(tag_share, t)?)?);
     }
 
     // --- Step 5b: open the payload limbs and decode. ---
@@ -1478,19 +1475,52 @@ fn open_and_decode_slots(
     let mut out: Vec<DecodedSlot> = Vec::with_capacity(bound);
     for (&is_real, limbs) in classes.iter().zip(limb_blocks) {
         let values = open_limb_block(limbs, t)?;
-        if !is_real && values != dummy_block {
-            return Err(MpcError::Tampered {
-                detail: "oblivious_set_output: a slot tagged as a dummy did not carry the dummy \
-                         limb block — the per-limb select against the dummy encoding did not \
-                         hold; refusing rather than emitting the slot"
-                    .to_string(),
-                cheaters: Vec::new(),
-            });
-        }
-        let bytes = limbs_to_bytes(&values)?;
-        out.push((is_real, decode_payload_row(&bytes, payload_arity)?));
+        let row = decode_opened_limbs(is_real, &values, dummy_block, payload_arity)?;
+        out.push((is_real, row));
     }
     Ok(out)
+}
+
+/// Read an opened slot tag: `true` for the real-row sentinel, `false` for `0`, and a
+/// refusal for anything else.
+pub(crate) fn classify_tag(tag: Fp) -> Result<bool, MpcError> {
+    if tag == Fp::one() {
+        Ok(true)
+    } else if tag == Fp::zero() {
+        Ok(false)
+    } else {
+        Err(MpcError::Tampered {
+            // The opened tag is a reconstructed quantity, so the refusal
+            // names the two values it was allowed to be — both public
+            // constants — and not the one it actually was.
+            detail: format!(
+                "oblivious_set_output: an opened slot tag is neither REAL_TAG ({}) nor 0 — \
+                 malformed selector or corrupted share; refusing rather than dropping a match",
+                Fp::one().value()
+            ),
+            cheaters: Vec::new(),
+        })
+    }
+}
+
+/// Decode one slot's opened limbs, refusing a dummy-tagged slot whose limbs are not
+/// exactly the dummy block.
+pub(crate) fn decode_opened_limbs(
+    is_real: bool,
+    values: &[Fp],
+    dummy_block: &[Fp],
+    payload_arity: usize,
+) -> Result<PayloadRow, MpcError> {
+    if !is_real && values != dummy_block {
+        return Err(MpcError::Tampered {
+            detail: "oblivious_set_output: a slot tagged as a dummy did not carry the dummy \
+                     limb block — the per-limb select against the dummy encoding did not \
+                     hold; refusing rather than emitting the slot"
+                .to_string(),
+            cheaters: Vec::new(),
+        });
+    }
+    decode_payload_row(&limbs_to_bytes(values)?, payload_arity)
 }
 
 /// Open one slot's TAG at degree `t`.
@@ -1625,7 +1655,7 @@ fn output_stage_shuffled_through(
     // and an upper bound guessed from the inputs' widest term refused runs this
     // stage accepts.
     let plan = SlotPlan::decide(
-        candidates,
+        candidates.iter().map(|c| c.payload.as_slice()).collect(),
         widths,
         bound,
         backend.parties(),
@@ -1913,10 +1943,10 @@ fn over_declared_width(arity: usize, term_bytes: usize) -> MpcError {
 /// It holds no candidate encoding. Each slot's bytes are produced on demand in the
 /// packing loop ([`Self::slot_limbs`]), so the stage's peak is one slot's encoding
 /// and not one per candidate.
-struct SlotPlan<'a> {
-    /// The candidates, borrowed — slot `i` below the candidate count is this
-    /// candidate's row, and any slot above it is a pure-dummy padding slot.
-    candidates: &'a [Candidate],
+pub(crate) struct SlotPlan<'a> {
+    /// The candidates' payload rows, borrowed — slot `i` below the candidate count is
+    /// this candidate's row, and any slot above it is a pure-dummy padding slot.
+    rows: Vec<&'a [Option<Term>]>,
     /// This run's resolved widths.
     widths: SlotWidths,
     /// The all-unbound row of that arity, encoded once — the byte stream
@@ -1925,7 +1955,7 @@ struct SlotPlan<'a> {
     dummy_encoded: Vec<u8>,
     /// The public dummy limb block, padded out to [`Self::limb_capacity`], that
     /// every slot's limbs are selected against.
-    dummy_block: Vec<Fp>,
+    pub(crate) dummy_block: Vec<Fp>,
 }
 
 impl<'a> SlotPlan<'a> {
@@ -1938,10 +1968,10 @@ impl<'a> SlotPlan<'a> {
     /// Slot `i`'s limbs, encoded on demand: its candidate's row, or the all-unbound
     /// dummy row for a pure-dummy padding slot. Shorter than the uniform width; the
     /// packing loop pads it.
-    fn slot_limbs(&self, i: usize) -> Result<Vec<Fp>, MpcError> {
-        match self.candidates.get(i) {
-            Some(c) => Ok(bytes_to_limbs(&encode_payload_row_checked(
-                &c.payload,
+    pub(crate) fn slot_limbs(&self, i: usize) -> Result<Vec<Fp>, MpcError> {
+        match self.rows.get(i) {
+            Some(row) => Ok(bytes_to_limbs(&encode_payload_row_checked(
+                row,
                 &self.widths,
             )?)),
             None => Ok(bytes_to_limbs(&self.dummy_encoded)),
@@ -1955,8 +1985,8 @@ impl<'a> SlotPlan<'a> {
     ///
     /// `bound` and the per-candidate arity agreement are the caller's checks and
     /// have already run.
-    fn decide(
-        candidates: &'a [Candidate],
+    pub(crate) fn decide(
+        rows: Vec<&'a [Option<Term>]>,
         widths: SlotWidths,
         bound: usize,
         parties: usize,
@@ -1976,7 +2006,7 @@ impl<'a> SlotPlan<'a> {
         let mut dummy_block = bytes_to_limbs(&dummy_encoded);
         dummy_block.resize(limb_capacity, Fp::new(PAD_LIMB));
         Ok(SlotPlan {
-            candidates,
+            rows,
             widths,
             dummy_encoded,
             dummy_block,
@@ -2166,7 +2196,7 @@ fn limbs_to_bytes(limbs: &[Fp]) -> Result<Vec<u8>, MpcError> {
 /// the public max payload length), with `PAD_LIMB` padding. Each limb is
 /// secret-shared, **selected against the dummy encoding** (below) and packed into
 /// the shuffle entry AFTER the tag shares:
-/// `[tag shares | limb₁ shares | … | limb_C shares]`. The substrate [`shuffle`]
+/// `[tag shares | limb₁ shares | … | limb_C shares]`. The substrate [`shuffle`](crate::oblivious::shuffle)
 /// permutes whole entries by a secret permutation; the limbs ride along locked to
 /// their tag. At reveal, the caller opens the tag AND the payload limbs IN
 /// SHUFFLED ORDER (never the permutation), then decodes the limbs back to the

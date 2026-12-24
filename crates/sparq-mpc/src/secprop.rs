@@ -63,6 +63,9 @@ pub const AUTH_COMPARE_V1: &str = "https://sparq.dev/ns/mpc#auth-compare-v1";
 /// `mpc:auth-disclose-threshold-v1` — the experimental IT-MAC threshold disclosure
 /// ([`crate::auth_disclose`]).
 pub const AUTH_DISCLOSE_THRESHOLD_V1: &str = "https://sparq.dev/ns/mpc#auth-disclose-threshold-v1";
+/// `mpc:auth-join-v1` — the IT-MAC equality test and hidden-value joins
+/// ([`crate::auth_join`]).
+pub const AUTH_JOIN_V1: &str = "https://sparq.dev/ns/mpc#auth-join-v1";
 /// `mpc:federated-pipeline-v1` — the end-to-end federated driver
 /// ([`crate::pipeline`]).
 pub const FEDERATED_PIPELINE_V1: &str = "https://sparq.dev/ns/mpc#federated-pipeline-v1";
@@ -75,6 +78,7 @@ pub const ANNOTATED_PROTOCOLS: &[&str] = &[
     HIDDEN_VALUE_JOIN_V1,
     AUTH_COMPARE_V1,
     AUTH_DISCLOSE_THRESHOLD_V1,
+    AUTH_JOIN_V1,
     FEDERATED_PIPELINE_V1,
 ];
 

@@ -482,7 +482,7 @@ notes = "RustCrypto/dalek AEAD+X25519 stack pulled in by the opt-in, publish=fal
 [[exemptions.chacha20]]
 version = "0.10.2"
 criteria = "safe-to-deploy"
-notes = "Yank-clearing patch upgrade from chacha20 0.10.0; the prior release is covered by the imported ISRG audit. [GPT-5.6]"
+notes = "Yank-clearing patch upgrade from chacha20 0.10.0; the prior release is covered by the imported ISRG audit. [GPT-5.6] Since #3708 also a direct dependency of the publish=false sparq-mpc crate, with the rng and zeroize features."
 
 [[exemptions.chacha20poly1305]]
 version = "0.10.1"

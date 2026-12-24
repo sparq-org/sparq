@@ -7,7 +7,7 @@
 // (sq-km34.7) is a SEPARATE bead that has NOT landed.
 //! Authenticated (IT-MAC) secret sharing over the honest-majority Shamir backend
 //! — the carrier that the checked paths ([`crate::auth_compare`],
-//! [`crate::auth_disclose`]) are built on.
+//! [`crate::auth_disclose`], [`crate::auth_join`]) are built on.
 //!
 //! Design (authoritative): `research/mpc-malicious-security-design.md` §2.1–2.2
 //! (the construction) and §2.3 (free linear ops). Skill `mpc-protocols`:
@@ -486,7 +486,8 @@ pub fn auth_add_constant(
 /// accredited-cryptographer sign-off is PENDING `sq-qhy4`.
 ///
 /// All addends must be authenticated under the SAME session key `α` and shared on
-/// the identical party-point set (as [`auth_add`] requires). An empty input is a
+/// the identical party-point set (as [`auth_add`] requires). The sum is taken in the
+/// field: the caller keeps the true sum below `p`. An empty input is a
 /// protocol error — like `run_secure`, there is no meaningful sum of zero addends
 /// to disclose, and we never invent one.
 pub fn auth_sum(shares: &[AuthenticatedShare]) -> Result<AuthenticatedShare, MpcError> {
