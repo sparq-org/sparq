@@ -197,6 +197,13 @@ async fn random_trees_decide_as_the_engine_does_over_the_whole_pod() {
                     !appends || holds(Mode::Append) || holds(Mode::Write),
                     "tree {tree}: {target}"
                 );
+                let denied_to_some = documents
+                    .iter()
+                    .any(|(_, body)| body.contains("acp:deny acl:Append"));
+                assert!(
+                    appends || denied_to_some || !holds(Mode::Write),
+                    "tree {tree}: {target}"
+                );
                 append_kept_from_a_writer += usize::from(!appends && holds(Mode::Write));
             }
         }
@@ -261,4 +268,33 @@ async fn the_documents_one_decision_reads_are_bounded() {
     };
     assert_eq!(held(1).await, BTreeSet::from([AccessMode::Read]));
     assert!(held(0).await.is_empty());
+}
+
+/// Another server on the same store writes without telling this one.
+#[tokio::test]
+async fn a_document_changed_behind_the_server_is_read_again() {
+    let state = state();
+    let shared = format!("{BASE}/shared.acr");
+    let policy = |web_id: &str| {
+        format!("<#p> acp:allow acl:Read; acp:anyOf <#m>. <#m> acp:agent <{web_id}>.")
+    };
+    let uses = format!("<> acp:accessControl <#c>. <#c> acp:apply <{shared}#p>.");
+    put(&state, &format!("{BASE}/note.acr"), &uses).await;
+    let note = format!("{BASE}/note");
+    let readers = || async {
+        let mut readers = Vec::new();
+        for web_id in [ALICE, BOB] {
+            if !modes(&state, &note, &agent(web_id)).await.is_empty() {
+                readers.push(web_id);
+            }
+        }
+        readers
+    };
+    assert!(readers().await.is_empty());
+    put(&state, &shared, &policy(ALICE)).await;
+    assert_eq!(readers().await, [ALICE]);
+    put(&state, &shared, &policy(BOB)).await;
+    assert_eq!(readers().await, [BOB]);
+    state.store.delete(&shared, None).await.unwrap();
+    assert!(readers().await.is_empty());
 }
