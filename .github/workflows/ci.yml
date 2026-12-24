@@ -788,6 +788,15 @@ jobs:
           fi
       - name: clippy (wasm32 target, sparq-vectors, deny warnings)
         run: cargo clippy -p sparq-vectors --target wasm32-unknown-unknown -- -D warnings
+      # sq-139hh (#3349): RUN the filesystem-free read path in a wasm runtime. `wasm-pack test`
+      # always builds every test target and the crate's other tests are native-only, so this uses
+      # the wasm-bindgen runner that the wasm-pack steps above downloaded for the locked version.
+      - name: Headless wasm test (sparq-vectors open_from_bytes + search)
+        run: |
+          runner=$(find ~/.cache/.wasm-pack -name wasm-bindgen-test-runner -print -quit)
+          [ -n "$runner" ] || { echo "::error::no wasm-bindgen-test-runner in the wasm-pack cache"; exit 1; }
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$runner \
+            cargo test -p sparq-vectors --target wasm32-unknown-unknown --test wasm
 
   # NOTE: sparq-py's pytest suite (incl. the new test_parity.py result-parity +
   # panic-surface tests) is run by the dedicated `python.yml` workflow ("Python
@@ -1970,6 +1979,17 @@ jobs:
           REMOTE_DOC_PASS=$(grep -E '^TOTAL remote-doc ' jsonld-conformance.out | awk '{print $3}' | head -1)
           [ -n "$HTML_PASS" ] && [ "$HTML_PASS" -ge "$HTML_FLOOR" ] || { echo "::error::JSON-LD HTML regressed below the ratchet"; exit 1; }
           [ -n "$REMOTE_DOC_PASS" ] && [ "$REMOTE_DOC_PASS" -ge "$REMOTE_DOC_FLOOR" ] || { echo "::error::JSON-LD remote documents regressed below the ratchet"; exit 1; }
+      # sq-oy1f.35 (#2910): an independent processor must read every compacted and framed suite
+      # output the way sparq does. The suites and PyLD are pinned, so this gates on full
+      # agreement. The test binary from the step above is reused.
+      - name: PyLD reads sparq's compacted and framed output identically
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyld"
+          "$RUNNER_TEMP/pyld/bin/pip" install --require-hashes -r .github/requirements/jsonld-pyld.txt
+          SPARQ_JSONLD_PYLD_OUT="$RUNNER_TEMP/jsonld-outputs.jsonl" \
+            cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite \
+            -- --exact gated::jsonld_conformance_ratchet
+          "$RUNNER_TEMP/pyld/bin/python" scripts/check-jsonld-pyld.py "$RUNNER_TEMP/jsonld-outputs.jsonl"
       - name: Emit consolidated conformance scoreboard
         # Render the ONE central scoreboard index (all suites + floors across crates)
         # into this job's step summary, so the JSON-LD job surfaces where it sits in

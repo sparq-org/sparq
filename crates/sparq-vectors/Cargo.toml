@@ -220,12 +220,17 @@ memmap2.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 
+# sq-139hh: the headless harness for `tests/wasm.rs`, the one test target built for wasm32.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
 # sq-88c6: DEV-only. The `hybrid_search` example/tests fuse this crate's ANN
 # (`VectorIndex::nearest_term`) with `sparq-sim`'s structural similarity
 # (`Sim::most_similar`) by `Term`. The fusion helper itself is generic over retriever
 # closures, so the LIBRARY stays decoupled — `sparq-sim` is a test/example dependency
 # only and never enters the published dependency graph.
-[dev-dependencies]
+# sq-139hh: native-only, because proptest does not compile for wasm32-unknown-unknown.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 proptest = "1"
 sparq-sim = { path = "../sparq-sim" }
 # sq-wlzi: DEV-only. The id-keyed-staleness-contract test (tests/staleness_contract.rs)

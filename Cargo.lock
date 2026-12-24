@@ -6356,6 +6356,7 @@ dependencies = [
  "sparq-shacl",
  "sparq-sim",
  "sparq-spargebra",
+ "wasm-bindgen-test",
 ]
 
 [[package]]
