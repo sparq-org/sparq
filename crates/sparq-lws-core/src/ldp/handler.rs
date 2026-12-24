@@ -149,6 +149,9 @@ pub struct LdpState<S: Store> {
     #[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
     pub crdt_limits: sparq_lws_ysync::Limits,
     pub store: S,
+    /// The process lifecycle, when served behind [`crate::drain::Drain::wrap`]: background store
+    /// maintenance stops once a drain or shutdown begins, before the final checkpoint.
+    pub drain: Option<crate::drain::Drain>,
     /// [GPT-5.6] sq-r1ei8: request-local snapshot barrier shared by LDP writes
     /// and the optional SPARQL endpoint. Queries hold a read guard while they
     /// assemble and evaluate; every mutation holds a write guard, so one server
@@ -259,6 +262,7 @@ impl<S: Store> LdpState<S> {
             #[cfg(feature = "crdt-sync")]
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             store,
+            drain: None,
             #[cfg(feature = "sparql-endpoint")]
             sparql_snapshot: async_lock::RwLock::new(()),
             base_url,

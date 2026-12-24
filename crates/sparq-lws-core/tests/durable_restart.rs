@@ -47,6 +47,77 @@ async fn clean_restart_lws() {
     bounded(clean_restart(Mode::Lws)).await;
 }
 
+/// A client that never finishes its request must not keep the server from compacting and
+/// exiting. The request timeout is far longer than the wait here, so it cannot end the request.
+#[tokio::test]
+async fn an_unfinished_request_does_not_hold_up_shutdown() {
+    bounded(async {
+        let f = Fixture::new(Mode::Solid).await;
+        let server = f.boot().await;
+        f.put("/kept.bin", payload(1, 64), BINARY).await;
+        let address = f.base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let header = format!("PUT /unfinished.bin HTTP/1.1\r\nHost: {address}\r\nContent-Type: {BINARY}\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n");
+        stream.write_all(header.as_bytes()).await.unwrap();
+        // The interim response proves that the handler is waiting for the body.
+        let mut interim = [0; 25];
+        stream.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        // Exit code 0 also means that the index was compacted.
+        server.stop_with_timeout(Duration::from_secs(40));
+        drop(stream);
+        let server = f.boot().await;
+        assert_eq!(f.snapshot("/kept.bin").await.body, payload(1, 64));
+        assert_eq!(f.snapshot("/unfinished.bin").await.status, 404);
+        server.stop();
+    })
+    .await;
+}
+
+/// The same client during a handover. The server cuts it off, answers it, and exits with the
+/// index compacted. Reads continue meanwhile, and the operator's snapshot is refused as a write.
+#[tokio::test]
+async fn a_stuck_client_does_not_hold_up_handover() {
+    bounded(async {
+        const TOKEN: &str = "operator-token-0123456789abcdef0123";
+        let f = Fixture::new(Mode::Solid).await;
+        let server = f
+            .boot_with(&[
+                ("SOLID_SERVER_DRAIN_TOKEN", TOKEN),
+                ("SOLID_SERVER_SNAPSHOT_TOKEN", TOKEN),
+            ])
+            .await;
+        f.put("/kept.bin", payload(1, 64), BINARY).await;
+        let operator = |path: &str| {
+            let request = f.client.post(format!("{}{path}", f.base));
+            async { request.bearer_auth(TOKEN).send().await.unwrap().status() }
+        };
+        assert_eq!(operator("/admin/snapshot").await, 201);
+        let address = f.base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let header = format!("PUT /unfinished.bin HTTP/1.1\r\nHost: {address}\r\nContent-Type: {BINARY}\r\nContent-Length: 64\r\n\r\npartial");
+        stream.write_all(header.as_bytes()).await.unwrap();
+        // The server reads requests as they arrive, so one on a later connection follows this one.
+        assert_eq!(f.snapshot("/kept.bin").await.status, 200);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(operator("/admin/drain").await, 202);
+        assert_eq!(operator("/admin/snapshot").await, 503);
+        assert_eq!(f.snapshot("/kept.bin").await.body, payload(1, 64));
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("retry-after: 2"), "{response}");
+        let output = tokio::task::spawn_blocking(|| server.finish()).await.unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let server = f.boot().await;
+        assert_eq!(f.snapshot("/kept.bin").await.body, payload(1, 64));
+        assert_eq!(f.snapshot("/unfinished.bin").await.status, 404);
+        server.stop();
+    })
+    .await;
+}
+
 #[derive(Clone, Debug)]
 struct Write {
     path: String,

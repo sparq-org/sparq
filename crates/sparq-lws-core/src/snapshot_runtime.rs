@@ -4,12 +4,12 @@ use std::io;
 use std::sync::Arc;
 
 use axum::extract::Request;
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use sparq_lws_core::operator::OperatorToken;
 use sparq_lws_core::store::{BlobStore, EmbeddedSparqClient};
-use subtle::ConstantTimeEq;
 
 use super::{invalid, validate_format, StorageConfig, ENV_DATA_DIR};
 
@@ -18,11 +18,14 @@ const SNAPSHOT_PATH: &str = "/admin/snapshot";
 impl StorageConfig {
     /// Answer the operator's POST ahead of `app`. Every other request passes through
     /// unchanged, so a resource allocated at this path stays reachable.
+    ///
+    /// The drain gate must wrap the result: it refuses this POST once a drain has begun. A
+    /// snapshot already started runs as one job on the index actor, ahead of the checkpoint.
     pub(crate) fn with_snapshot_route(&self, app: Router, client: EmbeddedSparqClient) -> Router {
-        let Some(token) = self.snapshot_token.clone() else {
+        let Some(token) = &self.snapshot_token else {
             return app;
         };
-        let operator = Arc::new((token, client));
+        let operator = Arc::new((OperatorToken::new(token), client));
         app.layer(from_fn(move |request: Request, next: Next| {
             let operator = operator.clone();
             async move {
@@ -74,23 +77,13 @@ impl StorageConfig {
     }
 }
 
-async fn take_snapshot(headers: &HeaderMap, token: &str, client: &EmbeddedSparqClient) -> Response {
-    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
-    let allowed = auth
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .is_some_and(|(scheme, value)| {
-            scheme.eq_ignore_ascii_case("Bearer")
-                && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
-        })
-        && auth.next().is_none();
-    if !allowed {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-            .into_response();
+async fn take_snapshot(
+    headers: &HeaderMap,
+    token: &OperatorToken,
+    client: &EmbeddedSparqClient,
+) -> Response {
+    if let Err(refused) = token.authorize(headers) {
+        return refused;
     }
     match client.snapshot().await {
         Ok(id) => (
