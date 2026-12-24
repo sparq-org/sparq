@@ -4,14 +4,17 @@
 import type { SparqlBinding, SparqlTerm } from "@sparq/client";
 
 import { resourcePattern, type Selection } from "./browse-query.js";
-import { iriToken, triplePattern, valuesClause } from "./explore-query.js";
+import { countOf, iriToken, triplePattern, valuesClause } from "./explore-query.js";
 
 const WGS84 = "http://www.w3.org/2003/01/geo/wgs84_pos#";
 const GEO = "http://www.opengis.net/ont/geosparql#";
+const XSD_DOUBLE = iriToken("http://www.w3.org/2001/XMLSchema#double");
 
 /**
  * Positions of the selected resources: `?lat`/`?long` from WGS84 vocabulary, or `?wkt` from a
- * `geo:wktLiteral` held directly or by the resource's geometry node.
+ * `geo:wktLiteral` held directly or by the resource's geometry node. `?lats` and `?longs` count
+ * the different numbers a resource has, since nothing says which latitude belongs to which
+ * longitude when there are several.
  */
 export function positionsQuery(
   { scope, filters, matches }: Selection,
@@ -19,9 +22,16 @@ export function positionsQuery(
 ): string {
   const triple = triplePattern(scope);
   const wkt = `FILTER(DATATYPE(?wkt) = ${iriToken(`${GEO}wktLiteral`)})`;
+  // Adding 0 writes equal numbers alike, so 10 and 10.0 are one latitude.
+  const axis = (name: "lat" | "long") => `{
+    SELECT ?s (SAMPLE(?value) AS ?${name}) (COUNT(DISTINCT ?number) AS ?${name}s) WHERE {
+      ${triple("?s", iriToken(`${WGS84}${name}`), "?value")}
+      BIND(COALESCE(${XSD_DOUBLE}(STR(?value)) + 0, STR(?value)) AS ?number)
+    } GROUP BY ?s
+  }`;
   const base = filters.length === 0 ? "" : `${resourcePattern(triple, filters, matches)}\n  `;
-  return `SELECT DISTINCT ?s ?lat ?long ?wkt WHERE {
-  ${base}{ ${triple("?s", iriToken(`${WGS84}lat`), "?lat")} ${triple("?s", iriToken(`${WGS84}long`), "?long")} }
+  return `SELECT DISTINCT ?s ?lat ?lats ?long ?longs ?wkt WHERE {
+  ${base}{ ${axis("lat")} ${axis("long")} }
   UNION { ${triple("?s", "?geoP", "?wkt")} ${wkt} }
   UNION {
     ${valuesClause("hasGeometry", [`${GEO}hasGeometry`, `${GEO}hasDefaultGeometry`, `${GEO}defaultGeometry`])}
@@ -36,13 +46,19 @@ export interface LatLong {
 }
 
 /** Why a position is not drawn. */
-export type SkipReason = "shape" | "crs" | "invalid";
+export type SkipReason = "shape" | "crs" | "invalid" | "ambiguous";
 
-const NUMBER = String.raw`[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?`;
+/** A point or a coordinate needs far fewer characters; anything longer is not read as one. */
+const MAX_POSITION_LENGTH = 1_000;
+
+// Each pattern can match a text in one way only, so a text that does not fit fails in one pass.
+const NUMBER = String.raw`[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?`;
+const POINT_START = String.raw`^(?:<([^<>]*)>\s*)?POINT\s*(?:(?:ZM|Z|M)\s*)?\(`;
 const POINT = new RegExp(
-  String.raw`^\s*(?:<([^<>]*)>)?\s*POINT\s*(?:(?:ZM|Z|M)\b)?\s*\(\s*(${NUMBER})\s+(${NUMBER})(?:\s+${NUMBER}){0,2}\s*\)\s*$`,
+  String.raw`${POINT_START}\s*(${NUMBER})\s+(${NUMBER})(?:\s+${NUMBER}){0,2}\s*\)$`,
   "i",
 );
+const STARTS_POINT = new RegExp(POINT_START, "i");
 const CRS84 = /\/OGC\/[^/]*\/CRS84$/i;
 const EPSG_4326 = /\/EPSG\/[^/]*\/4326$/i;
 
@@ -56,8 +72,9 @@ function position(lat: number, long: number): LatLong | "invalid" {
  * EPSG:4326 is latitude first. Any other CRS is refused rather than drawn in the wrong place.
  */
 export function parseWktPoint(lexical: string): LatLong | SkipReason {
-  const m = POINT.exec(lexical);
-  if (!m) return /^\s*(?:<[^<>]*>)?\s*POINT\s*(?:(?:ZM|Z|M)\b)?\s*\(/i.test(lexical) ? "invalid" : "shape";
+  const text = lexical.trim();
+  const m = text.length > MAX_POSITION_LENGTH ? null : POINT.exec(text);
+  if (!m) return STARTS_POINT.test(text.slice(0, MAX_POSITION_LENGTH)) ? "invalid" : "shape";
   const [first, second] = [Number(m[2]), Number(m[3])];
   if (m[1] === undefined || CRS84.test(m[1])) return position(second, first);
   if (EPSG_4326.test(m[1])) return position(first, second);
@@ -68,7 +85,7 @@ const COORDINATE = new RegExp(`^${NUMBER}$`);
 
 function coordinate(term: SparqlTerm | undefined): number {
   const text = term?.type === "literal" ? term.value.trim() : "";
-  return COORDINATE.test(text) ? Number(text) : Number.NaN;
+  return text.length <= MAX_POSITION_LENGTH && COORDINATE.test(text) ? Number(text) : Number.NaN;
 }
 
 /** One place on the map and every resource there. */
@@ -86,7 +103,7 @@ export interface PlaceSet {
 export function collectPlaces(rows: readonly SparqlBinding[]): PlaceSet {
   const places = new Map<string, Place>();
   const seen = new Set<string>();
-  const skipped: PlaceSet["skipped"] = { shape: 0, crs: 0, invalid: 0 };
+  const skipped: PlaceSet["skipped"] = { shape: 0, crs: 0, invalid: 0, ambiguous: 0 };
   for (const row of rows) {
     const resource = row["s"];
     if (!resource) continue;
@@ -94,7 +111,9 @@ export function collectPlaces(rows: readonly SparqlBinding[]): PlaceSet {
     const point =
       wkt?.type === "literal"
         ? parseWktPoint(wkt.value)
-        : position(coordinate(row["lat"]), coordinate(row["long"]));
+        : countOf(row, "lats") > 1 || countOf(row, "longs") > 1
+          ? "ambiguous"
+          : position(coordinate(row["lat"]), coordinate(row["long"]));
     if (typeof point === "string") {
       skipped[point]++;
       continue;

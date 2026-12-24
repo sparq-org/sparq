@@ -15,6 +15,7 @@ import {
   WORLD_VIEW,
   type PlaceSet,
 } from "@/lib/geo-points";
+import { abbreviateIri } from "@/lib/iri-label";
 import { cn } from "@/lib/utils";
 
 const WIDTH = 512;
@@ -50,6 +51,7 @@ export function BrowseMap({
     [skipped.shape, "not a point"],
     [skipped.crs, "in a coordinate system this map does not know"],
     [skipped.invalid, "with invalid coordinates"],
+    [skipped.ambiguous, "with more than one latitude or longitude"],
   ].filter(([n]) => (n as number) > 0);
 
   return (
@@ -119,7 +121,7 @@ export function BrowseMap({
             const only = place.resources[0];
             const what =
               n === 1 && only.type === "uri"
-                ? (labels.get(only.value) ?? only.value)
+                ? (labels.get(only.value) ?? abbreviateIri(only.value))
                 : `${n.toLocaleString()} ${n === 1 ? "resource" : "resources"}`;
             return (
               <g
@@ -158,7 +160,7 @@ export function BrowseMap({
             <ul className="flex flex-wrap gap-x-3">
               {selected.resources.slice(0, PLACE_RESOURCES).map((resource, i) => (
                 <li key={i} className="min-w-0">
-                  <TermView term={resource} labels={labels} onOpen={onOpen} />
+                  <TermView value={{ term: resource }} labels={labels} onOpen={onOpen} />
                 </li>
               ))}
               {selected.resources.length > PLACE_RESOURCES ? (

@@ -32,6 +32,20 @@ test("parseWktPoint: says why a value is not drawn", () => {
   assert.equal(parseWktPoint("POINT(1 2) }"), "invalid");
 });
 
+test("positions are read in one pass, however long the text is", () => {
+  const digits = "1".repeat(200_000);
+  const spaces = " ".repeat(200_000);
+  const started = performance.now();
+  assert.equal(parseWktPoint(`POINT(${digits}x`), "invalid");
+  assert.equal(parseWktPoint(`${spaces}x`), "shape");
+  assert.equal(parseWktPoint(`POINT${spaces}x`), "shape");
+  assert.equal(parseWktPoint(`LINESTRING(${digits} 1`), "shape");
+  assert.deepEqual(collectPlaces([wgs("a", `${digits}x`, "5")]).skipped.invalid, 1);
+  assert.deepEqual(parseWktPoint(`${spaces}POINT(2 1)${spaces}`), { lat: 1, long: 2 });
+  // Far above what one pass takes, far below what trying every split of the digits takes.
+  assert.ok(performance.now() - started < 2_000);
+});
+
 const uri = (value: string) => ({ type: "uri" as const, value });
 const lit = (value: string) => ({ type: "literal" as const, value });
 const wgs = (s: string, lat: string, long: string): SparqlBinding => ({ s: uri(s), lat: lat ? lit(lat) : uri("x"), long: lit(long) });
@@ -45,12 +59,14 @@ test("collectPlaces: groups resources by place, once each, and counts what it sk
     wgs("d", "north", "5"),
     wgs("e", "", "5"),
     { s: uri("f"), wkt: lit("LINESTRING(0 0, 1 1)") },
+    { ...wgs("g", "1", "2"), lats: lit("2"), longs: lit("1") },
+    { ...wgs("h", "1", "2"), lats: lit("1"), longs: lit("3") },
   ]);
   assert.deepEqual(places.map((p) => [p.lat, p.long, p.resources.map((r) => r.value)]), [
     [40, -5, ["c"]],
     [10, 20, ["a", "b"]],
   ]);
-  assert.deepEqual(skipped, { shape: 1, crs: 0, invalid: 2 });
+  assert.deepEqual(skipped, { shape: 1, crs: 0, invalid: 2, ambiguous: 2 });
 });
 
 test("fitView: holds every place with a margin and never leaves the world", () => {
