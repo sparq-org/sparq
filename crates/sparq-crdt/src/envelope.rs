@@ -42,6 +42,14 @@ pub const ENVELOPE_FORMAT_V1: &str = "sparq-crdt-delta/1";
 /// digest over the same bytes).
 const ENVELOPE_HASH_DOMAIN: &[u8] = b"sparq-crdt:envelope:v1\0";
 
+/// The share of [`Limits::max_envelope_bytes`] that a [`crate::Replica`] keeps
+/// free for data: one part in this many. Every commit carries the whole causal
+/// context as its `basis`, so a context that filled the envelope would stop all
+/// commits. The replica refuses to let it grow past the rest,
+/// [`Limits::max_basis_bytes`]. Under the default limits the reserve holds a
+/// quad of the largest size being replaced, with the most dots it may have.
+pub const DATA_RESERVE_DIVISOR: usize = 4;
+
 /// Resource bounds checked **before** allocation while decoding (research
 /// §6.1: "Resource limits are checked before allocation"). All fields are
 /// public so deployments can tighten them; [`Limits::default`] is the
@@ -85,6 +93,15 @@ impl Default for Limits {
             max_store_entries: 4_194_304,
             max_dots_per_quad: 1_024,
         }
+    }
+}
+
+impl Limits {
+    /// The most bytes a replica's causal context may take up as a `basis`:
+    /// [`Limits::max_envelope_bytes`] less the share kept for data
+    /// ([`DATA_RESERVE_DIVISOR`]).
+    pub fn max_basis_bytes(&self) -> usize {
+        self.max_envelope_bytes - self.max_envelope_bytes / DATA_RESERVE_DIVISOR
     }
 }
 
@@ -938,5 +955,62 @@ mod tests {
         assert!(a
             .check(&DatasetId::new("https://example.test/other").unwrap(), 3)
             .is_err());
+    }
+
+    /// The JSON example in the proposal is an envelope this crate accepts.
+    #[test]
+    fn the_example_in_the_proposal_decodes() {
+        // Sorted keys and no white space, whatever map type serde_json uses.
+        fn canonical(value: &Value, out: &mut String) {
+            let list = |out: &mut String, items: Vec<(Option<&String>, &Value)>| {
+                for (i, (key, item)) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(key) = key {
+                        write_json_string(out, key);
+                        out.push(':');
+                    }
+                    canonical(item, out);
+                }
+            };
+            match value {
+                Value::String(s) => write_json_string(out, s),
+                Value::Array(items) => {
+                    out.push('[');
+                    list(out, items.iter().map(|item| (None, item)).collect());
+                    out.push(']');
+                }
+                Value::Object(map) => {
+                    let mut items: Vec<_> = map.iter().map(|(k, v)| (Some(k), v)).collect();
+                    items.sort_by_key(|(key, _)| *key);
+                    out.push('{');
+                    list(out, items);
+                    out.push('}');
+                }
+                other => panic!("{other} does not occur in an envelope"),
+            }
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../site/specs/sparql-crdt.typ"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let example = text
+            .split("```json")
+            .skip(1)
+            .map(|block| block.split("```").next().unwrap())
+            .find(|block| block.contains(ENVELOPE_FORMAT_V1))
+            .unwrap();
+        let mut bytes = String::new();
+        canonical(&serde_json::from_str(example).unwrap(), &mut bytes);
+        let dataset = DatasetId::new("https://example.test/datasets/team").unwrap();
+        let envelope = DeltaEnvelope::decode(
+            bytes.as_bytes(),
+            &Admission::new(dataset, 3),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!((envelope.adds().len(), envelope.removes().len()), (1, 1));
     }
 }

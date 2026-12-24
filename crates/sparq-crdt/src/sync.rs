@@ -33,6 +33,11 @@ pub const HELLO_FORMAT_V1: &str = "sparq-crdt-hello/1";
 /// Upper bound on hello document bytes (a hello is one summary plus headers).
 const MAX_HELLO_BYTES: usize = 1 << 20;
 
+/// What a hello has left for its summary next to the longest dataset
+/// identifier. A [`crate::Replica`] keeps its frontier within this, so that it
+/// can always announce it.
+pub(crate) const MAX_HELLO_SUMMARY_BYTES: usize = MAX_HELLO_BYTES - 8 * 1024;
+
 /// The peer handshake: dataset identity, membership epoch, and this side's
 /// causal summary (research §6.2 step 1). The `summary` may be either
 /// namespace — a **journal frontier** (for envelope interval exchange) or a

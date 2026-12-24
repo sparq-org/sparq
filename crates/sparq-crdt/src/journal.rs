@@ -19,6 +19,14 @@
 //! are the exact canonical envelope bytes; append is acknowledged only after
 //! the record is written and fdatasync'd (`CRDT-UPD-1` step 5 durability).
 //!
+//! **Opening makes durable what it reads.** A complete final record may never
+//! have been synced: the process can stop, or the sync can fail, right after
+//! the write. Every earlier record was, since an append follows only a
+//! successful one. So before an opened journal is returned, its final record is
+//! written again in place and synced, and the directory entry after it. Writing
+//! again matters, because after a failed sync the operating system may take the
+//! bytes for clean, and a second sync alone would then write nothing.
+//!
 //! **Crash recovery**: on open, records are *streamed* in order — one frame at
 //! a time into a single reused payload buffer, so peak recovery memory is
 //! bounded by the largest single record rather than by the log size. A *torn
@@ -52,7 +60,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The version-1 journal header format tag.
@@ -305,8 +313,81 @@ fn decode_journal_header(
     Ok(pruned)
 }
 
+/// The file operations whose order and success durability depends on. Each goes
+/// through one of the functions below, so that a test can watch and fail them.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A write of this many bytes.
+    Write(usize),
+    SyncFile,
+    Rename,
+    SyncDir,
+}
+
+#[cfg(test)]
+pub(crate) mod steps {
+    use super::Step;
+    use std::cell::{Cell, RefCell};
+    use std::io;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+        static FAIL: Cell<Option<Step>> = const { Cell::new(None) };
+    }
+
+    /// The steps this thread has taken since the last call.
+    pub(crate) fn take() -> Vec<Step> {
+        SEEN.take()
+    }
+
+    /// Makes the next `step` of this thread fail without being carried out.
+    pub(crate) fn fail_next(step: Step) {
+        FAIL.set(Some(step));
+    }
+
+    pub(super) fn at(step: Step) -> io::Result<()> {
+        SEEN.with_borrow_mut(|seen| seen.push(step));
+        if FAIL.get() == Some(step) {
+            FAIL.set(None);
+            return Err(io::Error::other(format!("injected failure of {step:?}")));
+        }
+        Ok(())
+    }
+}
+
+fn write_all(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    steps::at(Step::Write(bytes.len()))?;
+    file.write_all(bytes)
+}
+
+fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    steps::at(Step::SyncFile)?;
+    file.sync_data()
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    steps::at(Step::Rename)?;
+    std::fs::rename(from, to)
+}
+
+/// An empty file to be renamed into place, replacing what a crash left there.
+fn create_temp(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
 #[cfg(unix)]
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), CrdtError> {
+    #[cfg(test)]
+    steps::at(Step::SyncDir)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             File::open(parent)?.sync_all()?;
@@ -317,6 +398,8 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), CrdtError> {
 
 #[cfg(not(unix))]
 pub(crate) fn sync_parent_dir(_path: &Path) -> Result<(), CrdtError> {
+    #[cfg(test)]
+    steps::at(Step::SyncDir)?;
     Ok(()) // directory fsync is a POSIX notion; other platforms rely on rename
 }
 
@@ -380,6 +463,12 @@ impl Journal {
     /// journal for a different dataset, or one whose current epoch is not
     /// `admission`'s, is rejected.
     ///
+    /// Everything in the returned journal is durable. If the last append or
+    /// rename was cut short before its sync, opening completes it first.
+    ///
+    /// Nothing here stops two holders of one path; [`crate::Replica`] locks its
+    /// directory for that.
+    ///
     /// The log is streamed one record at a time, so peak recovery memory is
     /// bounded by the largest single record and the resident index, not by
     /// the size of the log.
@@ -395,29 +484,10 @@ impl Journal {
         limits: Limits,
         mut visit: impl FnMut(DeltaEnvelope) -> Result<(), CrdtError>,
     ) -> Result<Self, CrdtError> {
-        if !path.exists() {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            let header = frame(REC_HEADER, &encode_journal_header(&admission, &CausalSummary::new()));
-            file.write_all(&header)?;
-            file.sync_data()?;
-            sync_parent_dir(path)?;
-            return Ok(Journal {
-                file,
-                path: path.to_owned(),
-                admission,
-                limits,
-                index: BTreeMap::new(),
-                pruned: CausalSummary::new(),
-                frontier: CausalSummary::new(),
-                end: header.len() as u64,
-                failed: false,
-            });
+        if !path.try_exists()? {
+            return Journal::create(path, admission, limits);
         }
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let log_len = file.metadata()?.len();
         // Streamed, not slurped: one bounded record buffer walks the log, so a
         // multi-GiB journal recovers without a proportional memory spike.
@@ -436,6 +506,7 @@ impl Journal {
         let pruned = decode_journal_header(&scan.payload, &admission, &limits)?;
         let mut index = BTreeMap::new();
         let mut frontier = pruned.clone();
+        let mut last_type = REC_HEADER;
         while let Some((record_type, payload_offset)) = scan.next_record()? {
             if record_type != REC_ENVELOPE {
                 return Err(CrdtError::CorruptJournal {
@@ -462,13 +533,19 @@ impl Journal {
                 });
             }
             frontier.insert(id);
+            last_type = record_type;
             visit(envelope)?;
         }
+        // The buffer still holds the last complete record's payload.
+        let last = frame(last_type, &scan.payload);
         let (valid_end, torn) = (scan.offset, scan.torn);
         if torn {
             file.set_len(valid_end)?;
-            file.sync_data()?;
         }
+        file.seek(SeekFrom::Start(valid_end - last.len() as u64))?;
+        write_all(&mut file, &last)?;
+        sync_file(&file)?;
+        sync_parent_dir(path)?;
         Ok(Journal {
             file,
             path: path.to_owned(),
@@ -478,6 +555,28 @@ impl Journal {
             pruned,
             frontier,
             end: valid_end,
+            failed: false,
+        })
+    }
+
+    /// Creates an empty journal. It appears at `path` whole or not at all.
+    fn create(path: &Path, admission: Admission, limits: Limits) -> Result<Self, CrdtError> {
+        let tmp_path = path.with_extension("log.tmp");
+        let mut file = create_temp(&tmp_path)?;
+        let header = frame(REC_HEADER, &encode_journal_header(&admission, &CausalSummary::new()));
+        write_all(&mut file, &header)?;
+        sync_file(&file)?;
+        rename(&tmp_path, path)?;
+        sync_parent_dir(path)?;
+        Ok(Journal {
+            file,
+            path: path.to_owned(),
+            admission,
+            limits,
+            index: BTreeMap::new(),
+            pruned: CausalSummary::new(),
+            frontier: CausalSummary::new(),
+            end: header.len() as u64,
             failed: false,
         })
     }
@@ -519,8 +618,8 @@ impl Journal {
         let record = frame(REC_ENVELOPE, canonical_bytes);
         self.begin_write()?;
         self.file.seek(SeekFrom::Start(self.end))?;
-        self.file.write_all(&record)?;
-        self.file.sync_data()?;
+        write_all(&mut self.file, &record)?;
+        sync_file(&self.file)?;
         self.failed = false;
         self.index.insert(
             id.clone(),
@@ -550,12 +649,6 @@ impl Journal {
             )));
         }
         Ok(())
-    }
-
-    /// Leaves the journal as a failed write would.
-    #[cfg(test)]
-    pub(crate) fn simulate_failed_write(&mut self) {
-        self.failed = true;
     }
 
     /// True iff the identity is in the frontier (present or pruned).
@@ -624,6 +717,13 @@ impl Journal {
     /// The caller is responsible for the retention rule: prune only what a
     /// durable snapshot incorporates and peers can re-obtain via that
     /// snapshot.
+    ///
+    /// The header names a contiguous run of an origin's pruned envelopes, from
+    /// its first, by one number, but every pruned envelope after a gap by an
+    /// entry of its own. If those would exceed [`Limits::max_cloud_dots`], so
+    /// that the journal could not be opened again, the result is
+    /// [`CrdtError::AtCapacity`] and nothing has changed. Cover less, preferably
+    /// a contiguous run per origin.
     pub fn compact(&mut self, covered: &CausalSummary) -> Result<usize, CrdtError> {
         let (dropped, keep): (Vec<_>, Vec<_>) = self
             .index
@@ -667,27 +767,26 @@ impl Journal {
         mut keep: Vec<(EnvelopeId, Record)>,
     ) -> Result<(), CrdtError> {
         keep.sort_by_key(|(_, record)| record.offset);
+        let header = encode_journal_header(&admission, &pruned);
+        // Replace the log only by one that will open again.
+        decode_journal_header(&header, &admission, &self.limits)
+            .map_err(CrdtError::or_at_capacity)?;
         let tmp_path = self.path.with_extension("log.tmp");
-        let mut tmp = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        let header = frame(REC_HEADER, &encode_journal_header(&admission, &pruned));
-        tmp.write_all(&header)?;
+        let mut tmp = create_temp(&tmp_path)?;
+        let header = frame(REC_HEADER, &header);
+        write_all(&mut tmp, &header)?;
         let mut index = BTreeMap::new();
         let mut end = header.len() as u64;
         for (id, record) in keep {
             let framed = frame(REC_ENVELOPE, &self.read_payload(record)?);
-            tmp.write_all(&framed)?;
+            write_all(&mut tmp, &framed)?;
             let offset = end + FRAME_OVERHEAD;
             index.insert(id, Record { offset, ..record });
             end += framed.len() as u64;
         }
-        tmp.sync_data()?;
+        sync_file(&tmp)?;
         self.begin_write()?;
-        std::fs::rename(&tmp_path, &self.path)?;
+        rename(&tmp_path, &self.path)?;
         self.file = tmp;
         self.admission = admission;
         self.index = index;
@@ -986,14 +1085,10 @@ impl Snapshot {
 /// the new one, never a torn mixture.
 pub fn write_snapshot_file(path: &Path, snapshot: &Snapshot) -> Result<(), CrdtError> {
     let tmp_path = path.with_extension("snapshot.tmp");
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-    tmp.write_all(&snapshot.encode())?;
-    tmp.sync_data()?;
-    std::fs::rename(&tmp_path, path)?;
+    let mut tmp = create_temp(&tmp_path)?;
+    write_all(&mut tmp, &snapshot.encode())?;
+    sync_file(&tmp)?;
+    rename(&tmp_path, path)?;
     sync_parent_dir(path)?;
     Ok(())
 }
@@ -1095,6 +1190,75 @@ mod tests {
         }
         let journal = Journal::open(&path, admission(), Limits::default()).unwrap();
         assert!(journal.is_empty());
+    }
+
+    #[test]
+    fn a_new_journal_appears_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crdt.log");
+        for step in [Step::SyncFile, Step::Rename] {
+            steps::fail_next(step);
+            assert!(Journal::open(&path, admission(), Limits::default()).is_err());
+            assert!(!path.exists(), "{step:?}");
+        }
+        steps::take();
+        Journal::open(&path, admission(), Limits::default()).unwrap();
+        let header = std::fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(
+            steps::take(),
+            [Step::Write(header), Step::SyncFile, Step::Rename, Step::SyncDir]
+        );
+    }
+
+    #[test]
+    fn an_append_is_synced_before_it_is_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crdt.log");
+        let mut journal = Journal::open(&path, admission(), Limits::default()).unwrap();
+        steps::take();
+        journal.append(&envelope(1)).unwrap();
+        let framed = frame(REC_ENVELOPE, &envelope(1)).len();
+        assert_eq!(steps::take(), [Step::Write(framed), Step::SyncFile]);
+        steps::fail_next(Step::SyncFile);
+        assert!(matches!(journal.append(&envelope(2)), Err(CrdtError::Io(_))));
+        assert!(!journal.contains(&dot(b"peer-a", 2)));
+    }
+
+    #[test]
+    fn opening_makes_the_last_record_and_the_directory_entry_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crdt.log");
+        let open = || {
+            steps::take();
+            Journal::open(&path, admission(), Limits::default())
+        };
+        let expected = |record: Vec<u8>| [Step::Write(record.len()), Step::SyncFile, Step::SyncDir];
+        drop(open());
+        let mut journal = open().unwrap();
+        let header = encode_journal_header(&admission(), &CausalSummary::new());
+        assert_eq!(steps::take(), expected(frame(REC_HEADER, &header)));
+        journal.append(&envelope(1)).unwrap();
+        // The second record is written, but its sync fails.
+        steps::fail_next(Step::SyncFile);
+        assert!(journal.append(&remove_envelope(1)).is_err());
+        drop(journal);
+        let log = std::fs::read(&path).unwrap();
+        // It is not handed out until both syncs have succeeded.
+        for step in [Step::SyncFile, Step::SyncDir] {
+            steps::fail_next(step);
+            assert!(matches!(open(), Err(CrdtError::Io(_))), "{step:?}");
+        }
+        let last = frame(REC_ENVELOPE, &remove_envelope(1));
+        assert_eq!(open().unwrap().len(), 2);
+        assert_eq!(steps::take(), expected(last.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), log);
+        // With a torn tail, the last record is the one before it.
+        for tail in [&last[..5], &last[..last.len() - 1]] {
+            std::fs::write(&path, [log.as_slice(), tail].concat()).unwrap();
+            assert_eq!(open().unwrap().len(), 2);
+            assert_eq!(steps::take(), expected(last.clone()));
+            assert_eq!(std::fs::read(&path).unwrap(), log);
+        }
     }
 
     #[test]
@@ -1418,6 +1582,43 @@ mod tests {
     }
 
     #[test]
+    fn compact_refuses_a_header_that_would_not_open_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crdt.log");
+        let limits = Limits {
+            max_cloud_dots: 2,
+            ..Limits::default()
+        };
+        let mut journal = Journal::open(&path, admission(), limits.clone()).unwrap();
+        for sequence in 1..=5 {
+            journal.append(&envelope(sequence)).unwrap();
+        }
+        let log = std::fs::read(&path).unwrap();
+        let mut covered = CausalSummary::new();
+        for sequence in 3..=5 {
+            covered.insert(dot(b"peer-a", sequence));
+        }
+        assert!(matches!(
+            journal.compact(&covered),
+            Err(CrdtError::AtCapacity { len: 3, max: 2, .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), log);
+        assert_eq!(journal.len(), 5);
+        journal.append(&envelope(6)).unwrap();
+        covered.insert(dot(b"peer-a", 1));
+        covered.insert(dot(b"peer-a", 2));
+        steps::take();
+        assert_eq!(journal.compact(&covered).unwrap(), 5);
+        // The replacement is durable before it takes the log's place.
+        assert!(matches!(
+            steps::take()[..],
+            [Step::Write(_), Step::Write(_), Step::SyncFile, Step::Rename, Step::SyncDir]
+        ));
+        drop(journal);
+        assert_eq!(Journal::open(&path, admission(), limits).unwrap().len(), 1);
+    }
+
+    #[test]
     fn compact_keeps_the_append_order_of_retained_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal.log");
@@ -1643,5 +1844,29 @@ mod tests {
         assert!(read_snapshot_file(&path, &admission(), &Limits::default()).is_ok());
         // No temp file is left behind.
         assert!(!path.with_extension("snapshot.tmp").exists());
+    }
+
+    #[test]
+    fn write_snapshot_file_syncs_the_file_before_the_rename_and_the_directory_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.snapshot");
+        let snapshot = sample_snapshot();
+        steps::take();
+        write_snapshot_file(&path, &snapshot).unwrap();
+        assert_eq!(
+            steps::take(),
+            [
+                Step::Write(snapshot.encode().len()),
+                Step::SyncFile,
+                Step::Rename,
+                Step::SyncDir
+            ]
+        );
+        std::fs::remove_file(&path).unwrap();
+        steps::fail_next(Step::SyncFile);
+        assert!(write_snapshot_file(&path, &snapshot).is_err());
+        assert!(!path.exists());
+        steps::fail_next(Step::SyncDir);
+        assert!(write_snapshot_file(&path, &snapshot).is_err());
     }
 }
