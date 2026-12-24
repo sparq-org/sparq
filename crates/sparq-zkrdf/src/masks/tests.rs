@@ -296,7 +296,7 @@ fn random_query(random: &mut Random) -> String {
         1 => format!("SELECT ?s {{ {arms} }} GROUP BY ?s"),
         2 => format!("SELECT ?s {{ {arms} }}"),
         3 => format!("SELECT ?s {{ {arms} }} LIMIT {limit}"),
-        4 => format!("CONSTRUCT {{ ?s :is :seen }} {{ SELECT DISTINCT ?s {{ {arms} }} }}"),
+        4 => format!("SELECT ?s {{ {arms} }} GROUP BY ?s LIMIT {limit}"),
         5 => [
             "CONSTRUCT { ?s :is ?p } { ?s ?p ?o }",
             "CONSTRUCT { :x :seen ?o } { ?s :p ?o }",

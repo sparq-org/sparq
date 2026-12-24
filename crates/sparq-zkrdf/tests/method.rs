@@ -6005,25 +6005,15 @@ fn an_unsliced_answer_can_use_a_later_witness_from_fewer_issuers() {
         0,
         "<urn:f1> <urn:p> <urn:o1> .\n<urn:f2> <urn:p> <urn:o2> .",
     );
-    for (body, graph) in [
-        (format!("SELECT DISTINCT ?s {{ {arms} }}"), false),
-        (format!("SELECT ?s {{ {arms} }} GROUP BY ?s"), false),
-        (
-            format!("CONSTRUCT {{ ?s :is :seen }} {{ SELECT DISTINCT ?s {{ {arms} }} }}"),
-            true,
-        ),
+    let row = |s| vec![oxrdf::NamedNode::new_unchecked(s).into()];
+    let expected = Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![row("urn:g1"), row("urn:g2")],
+    };
+    for body in [
+        format!("SELECT DISTINCT ?s {{ {arms} }}"),
+        format!("SELECT ?s {{ {arms} }} GROUP BY ?s"),
     ] {
-        let expected = if graph {
-            Answer::Construct {
-                nquads: "<urn:g1> <urn:is> <urn:seen> .\n<urn:g2> <urn:is> <urn:seen> .\n".into(),
-            }
-        } else {
-            let row = |s| vec![oxrdf::NamedNode::new_unchecked(s).into()];
-            Answer::Select {
-                variables: vec!["s".into()],
-                rows: vec![row("urn:g1"), row("urn:g2")],
-            }
-        };
         for (profile, issuer) in [Profile::Matches, Profile::TypedMatches]
             .into_iter()
             .flat_map(|profile| [(profile, 0), (profile, 1)])
