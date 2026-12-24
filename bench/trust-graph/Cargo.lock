@@ -968,6 +968,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "rustc-hash",
+ "sha2 0.10.9",
  "sparq-core",
  "sparq-substrate",
 ]
