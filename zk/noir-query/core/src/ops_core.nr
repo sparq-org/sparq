@@ -77,16 +77,31 @@ pub fn scan<let D: u32, let R: u32, let V: u32>(
     slots: [u32; 3], constants: [TermCell; 3], out: Table<R, V>,
     target: [u32; D], source: [u32; R],
 ) {
-    check_table(out);
-    for r in 1..R {
-        assert((r>=out.len)|!same_row(out.rows[r],out.rows[r-1]),"scan distinct bindings");
-    }
     let mut matched = [false; D];
     let mut projected = [[unbound(); V]; D];
     for i in 0..D {
         let (matches,row)=scan_row::<V>(dataset[i],active[i],slots,constants);
         matched[i] = matches;
         projected[i] = row;
+    }
+    collect(matched, projected, out, target, source);
+}
+
+// The table holds each distinct matching row once, in order, with the payload
+// of its first position. target and source are witnesses. Distinct output
+// rows leave one valid target per match, so a source that is itself a match
+// and precedes every other match of its row is the first one.
+pub(crate) fn collect<let D: u32, let R: u32, let V: u32>(
+    matched: [bool; D], projected: [[TermCell; V]; D], out: Table<R, V>,
+    target: [u32; D], source: [u32; R],
+) {
+    check_table(out);
+    for r in 1..R {
+        assert((r>=out.len)|!same_row(out.rows[r],out.rows[r-1]),"scan distinct bindings");
+    }
+    for i in 0..D {
+        let matches = matched[i];
+        let row = projected[i];
         assert(!matches|(target[i]<out.len),"scan completeness or capacity");
         if R>0 {
             let r=if matches {target[i]} else {0};
