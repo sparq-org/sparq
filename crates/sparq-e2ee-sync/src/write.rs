@@ -150,7 +150,13 @@ impl<S: Store> Client<S> {
         if !self.is_latest_epoch() {
             return Err(Error::EpochClosed);
         }
-        self.frontier().map(|_| ()).ok_or(Error::NotReady)
+        self.frontier().ok_or(Error::NotReady)?;
+        // The admin can have signed another secret in the transition than in a grant.
+        let (key, repo) = (self.current_topic(), self.repo.as_ref());
+        if let (Some(topic), Some(repo)) = (key.and_then(|k| self.topics.get(&k)), repo) {
+            repo.confirm_read_secret(&topic.grant, &topic.k_read)?;
+        }
+        Ok(())
     }
 
     /// Go on under a new replica id if the branch has seen changes under the present
@@ -312,9 +318,11 @@ impl<S: Store> Client<S> {
         }
         let scope = grant.branch_scope();
         let topic = scope.iter().find(|e| e.branch == self.branch.trust.branch);
+        let k_read = next.capability.read_secret_for(&self.branch.trust.branch);
+        let k_read = k_read.ok_or(schema("capability does not cover this branch"))?;
         let key = (grant.epoch, topic.ok_or(schema("capability does not cover this branch"))?.topic);
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
-        let mut draft = repo.draft_transition(&admin, key.1, publishers, policy)?;
+        let mut draft = repo.draft_transition(&admin, key.1, k_read, publishers, policy)?;
         if policy == HistoryPolicy::HistoryRekeyed {
             draft.snapshot = Some(self.data.transition_snapshot()??);
         }

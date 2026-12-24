@@ -155,7 +155,8 @@ impl<S: Store> Client<S> {
         if run.refused.contains_key(&key) {
             return Ok(false);
         }
-        if !(topic.validity.not_before..=topic.validity.not_after).contains(&run.now) {
+        let validity = topic.grant.validity;
+        if !(validity.not_before..=validity.not_after).contains(&run.now) {
             run.refused.insert(key, ErrorCode::NotAdmitted);
             return Ok(false);
         }
@@ -271,7 +272,7 @@ impl<S: Store> Client<S> {
             }
             if self.repo.is_some() {
                 self.admit(held, &mut run.changes)?;
-            } else if self.is_entry(&held.opened) {
+            } else if self.is_entry(&held) {
                 self.entries.insert(id, held);
             }
         }

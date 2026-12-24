@@ -8,7 +8,7 @@ use rand_core::{OsRng, RngCore};
 use sparq_core::Graph;
 use sparq_crdt::{CrdtError, ReplicaId};
 use sparq_e2ee_ng::broker_protocol::AdmissionGrant;
-use sparq_e2ee_ng::capability::{PublicGrant, Validity};
+use sparq_e2ee_ng::capability::PublicGrant;
 use sparq_e2ee_ng::crdt::CrdtDataset;
 use sparq_e2ee_ng::epoch::EpochTransition;
 use sparq_e2ee_ng::ids::{BlockId, CommitId, ContentId, Epoch, Secret32, TopicId};
@@ -107,7 +107,7 @@ pub(crate) fn remember<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, item: T) {
 /// The access to one topic, and what is on its way from there.
 pub(crate) struct Topic {
     pub(crate) k_read: Secret32,
-    pub(crate) validity: Validity,
+    pub(crate) grant: PublicGrant,
     pub(crate) writer: Option<Writer>,
     pub(crate) inbox: Inbox,
     /// The commits the inbox looks for, and who announced them.
@@ -293,16 +293,14 @@ impl<S: Store> Client<S> {
 
     pub(crate) fn add_access(&mut self, access: &Access) -> Result<(), Error> {
         let (capability, trust) = (&access.capability, &self.branch.trust);
+        // Before any secret is used: under a wrong one a client would take commits for
+        // unreadable and skip them.
+        capability.verify(&trust.admin)?;
         let grant = &capability.grant;
-        capability.validate()?;
         let scope = grant.branch_scope();
         let topic = scope.iter().find(|e| e.branch == trust.branch).map(|e| e.topic);
         let topic = topic.ok_or(schema("capability does not cover this branch"))?;
         trust.check_grant(grant, grant.epoch, topic)?;
-        let admin = capability.admin_key();
-        if admin.as_ref().is_some_and(|key| key.public() != trust.admin) {
-            return Err(schema("capability holds another admin key"));
-        }
         let admission = access.admission.clone();
         let writer = capability.publisher_key().map(|key| Writer { key, admission });
         if let Some(admission) = &access.admission {
@@ -316,8 +314,8 @@ impl<S: Store> Client<S> {
                 return Err(schema("admission grant does not fit the capability"));
             }
         }
-        if let Some(k_read) = &capability.read_secret {
-            self.add_topic((grant.epoch, topic), k_read, grant.validity, writer)?;
+        if let Some(k_read) = capability.read_secret_for(&trust.branch) {
+            self.add_topic((grant.epoch, topic), k_read, grant, writer)?;
         }
         if let Some(repo) = &mut self.repo {
             repo.note_grant(grant)?;
@@ -325,7 +323,7 @@ impl<S: Store> Client<S> {
         if self.latest_grant.as_ref().is_none_or(|g| g.epoch < grant.epoch) {
             self.latest_grant = Some(grant.clone());
         }
-        self.admin = admin.or(self.admin.take());
+        self.admin = capability.admin_key().or(self.admin.take());
         Ok(())
     }
 
@@ -333,7 +331,7 @@ impl<S: Store> Client<S> {
         &mut self,
         key: TopicKey,
         k_read: &Secret32,
-        validity: Validity,
+        grant: &PublicGrant,
         writer: Option<Writer>,
     ) -> Result<(), Error> {
         let BranchTrust { repo, branch, .. } = self.branch.trust;
@@ -342,7 +340,7 @@ impl<S: Store> Client<S> {
             inbox.add_read_secret(key.0, k_read.clone());
             Topic {
                 k_read: k_read.clone(),
-                validity,
+                grant: grant.clone(),
                 writer: None,
                 inbox,
                 wanted: BTreeMap::new(),
@@ -353,8 +351,8 @@ impl<S: Store> Client<S> {
         if topic.k_read.expose() != k_read.expose() {
             return Err(schema("another read secret is known for this topic"));
         }
-        if validity.not_after >= topic.validity.not_after {
-            topic.validity = validity;
+        if grant.validity.not_after >= topic.grant.validity.not_after {
+            topic.grant = grant.clone();
             topic.writer = writer.or(topic.writer.take());
         }
         Ok(())
@@ -405,7 +403,7 @@ impl<S: Store> Client<S> {
                 let repo = Repo::new(self.branch.trust, first.clone(), self.settings.repo)?;
                 self.start(repo)?;
             } else {
-                let entries = found.iter().filter(|held| self.is_entry(&held.opened));
+                let entries = found.iter().filter(|held| self.is_entry(held));
                 self.entries = entries.map(|held| (held.opened.id(), held.clone())).collect();
                 self.enter()?;
             }
@@ -427,10 +425,14 @@ impl<S: Store> Client<S> {
     }
 
     /// Whether this is a transition that a client without epoch 0 can start from.
-    pub(crate) fn is_entry(&self, opened: &OpenedCommit) -> bool {
+    pub(crate) fn is_entry(&self, held: &Held) -> bool {
+        let (opened, admin) = (&held.opened, &self.branch.trust.admin);
+        let Some(topic) = self.topics.get(&held.topic) else { return false };
         self.branch.first.is_none()
             && opened.commit().is_some_and(|c| c.snapshot.is_some())
-            && opened.transition().is_some_and(|t| t.verify(&self.branch.trust.admin).is_ok())
+            && opened
+                .transition()
+                .is_some_and(|t| t.verify_read_secret(admin, &topic.k_read).is_ok())
     }
 
     /// Start at the earliest transition whose snapshot is here; of competing ones,
