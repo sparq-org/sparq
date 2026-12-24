@@ -208,22 +208,9 @@ dp-planner = []
 # byte-identical. Pulls in ZERO new dependencies and contains no `unsafe`. The end-to-end q07
 # win is a measured HYPOTHESIS for the canonical perf host (sq-7d3dj.30.6), NOT a baked-in number.
 cluster-materialize = []
-# [OPUS-4.8] (sq-7d3dj.30.20) Anti-join STATIC decline: eliminate a redundant re-evaluation
-# of the mandatory LEFT side when the correlated (theta) anti-join recogniser (`try_theta_antijoin`)
-# must fall back to the cold `Filter{LeftJoin}` plan. Profiling SP2Bench q07 showed its dominant
-# outer 5-pattern BGP evaluated TWICE: q07 rewrites to `Filter(!bound ?doc3, LeftJoin(A, B,
-# Some(!bound ?doc4)))`; the recogniser passes its shape gate, eagerly evaluates `A` (the ~30ms
-# outer BGP), partitions the OPTIONAL condition, finds NO seedable var-to-var correlation (a bare
-# `!bound` negation), and DECLINES — discarding the computed `A`, so the cold fallback recomputes
-# it. This feature adds a PURELY STATIC pre-check (`in_scope_vars(left)` + `certain_vars(right)`,
-# no graph access) that decides "no seedable correlation" BEFORE the left side is evaluated, so the
-# recogniser declines EARLY and the single cold evaluation is the only one. It is a pure evaluation-
-# ORDERING change: when a correlation DOES exist the path is byte-identical, and every decline
-# produces the identical cold-plan result — so it is BAG-RESULT-EQUIVALENT to the feature-off build
-# (differentially tested in BOTH states, tests/antijoin_static_decline_differential.rs; the W3C
-# ratchet runs with it ON). OPT-IN and OFF by default: when off, zero of this code compiles and the
-# default native + wasm builds are byte-identical. Pulls in ZERO new dependencies and contains no
-# `unsafe`. The end-to-end q07 win is a measured HYPOTHESIS for the canonical perf host, NOT baked in.
+# No effect. The static check it used to gate (sq-7d3dj.30.20: evaluate the left side of an
+# uncorrelated `OPTIONAL` + `!bound` negation once, not twice) is now always on. Kept so that
+# manifests naming the feature still build.
 antijoin-static-decline = []
 # [OPUS-4.8] (sq-a9cn) Materialised-view / query-result cache: a bounded, version-aware
 # LRU (`cache::ResultCache`) that stores a SELECT/ASK `QueryResult` keyed by `(parsed
