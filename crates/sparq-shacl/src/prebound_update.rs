@@ -1,0 +1,227 @@
+//! Evaluates one SPARQL `DELETE`/`INSERT … WHERE` with pre-bound variables, such
+//! as a DASH suggestion's `sh:update`, without changing the data graph.
+
+use crate::model::{collect_prefixes_from, sh, ShapesModel};
+use crate::report::SeverityPolicy;
+use crate::sparql::{check_pre_binding, inject_values, pre_bind_values, walk_pattern, Binding};
+use crate::sparql::{walk_expr, AlgebraVisitor};
+use crate::view::GraphView;
+use oxrdf::Term;
+use sparq_core::Graph;
+use sparq_engine::{QueryBudget, UpdateEffect};
+use spargebra::algebra::{Expression, GraphPattern};
+use spargebra::term::GraphNamePattern;
+use spargebra::GraphUpdateOperation;
+
+/// The default-graph triples an update would remove and add.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpdateChanges {
+    pub removed: Vec<[Term; 3]>,
+    pub added: Vec<[Term; 3]>,
+}
+
+/// Computes what the update text `text` would do to the default graph of `data`,
+/// with every variable named in `bindings` pre-bound (the SHACL pre-binding rules: no
+/// `MINUS`, `SERVICE`, or re-binding of a pre-bound name). `data` is not changed.
+///
+/// `text` may come from an untrusted shapes graph, so the accepted form is an
+/// allowlist: exactly one `DELETE`/`INSERT … WHERE` operation that reads and
+/// writes the default graph only. `LOAD`, `CLEAR`, `DROP`, `CREATE`, `SERVICE`,
+/// `GRAPH` and `USING` are refused before anything is evaluated. `budget` bounds
+/// the evaluation. The result holds resolved triples, so a volatile function
+/// such as `RAND()` cannot make a later application differ from this preview.
+///
+/// Prefixes are the `sh:prefixes` of `node` in the model's shapes graph.
+///
+/// # Errors
+/// Returns the reason when the text is refused, does not parse, or exceeds the
+/// budget.
+pub fn prebound_update_changes(
+    data: &Graph,
+    model: &ShapesModel,
+    node: &Term,
+    text: &str,
+    bindings: &[(&str, &Term)],
+    budget: &QueryBudget,
+) -> Result<UpdateChanges, String> {
+    let shapes = GraphView::new(&model.source);
+    let prefixes = collect_prefixes_from(&shapes, &shapes.objects(node, &sh("prefixes")));
+    let mut update = sparq_engine::parse_update_rec2013(&format!("{prefixes}\n{text}"))?;
+    let [GraphUpdateOperation::DeleteInsert {
+        delete,
+        insert,
+        using: None,
+        pattern,
+    }] = update.operations.as_mut_slice()
+    else {
+        return Err("The update must be exactly one DELETE/INSERT … WHERE operation".into());
+    };
+    let default_only = delete
+        .iter()
+        .map(|quad| &quad.graph_name)
+        .chain(insert.iter().map(|quad| &quad.graph_name))
+        .all(|name| *name == GraphNamePattern::DefaultGraph);
+    if !default_only || !reads_default_graph_only(pattern) {
+        return Err("The update may only read and write the default graph".into());
+    }
+    let names: Vec<&str> = bindings.iter().map(|(name, _)| *name).collect();
+    check_pre_binding(pattern, &names).map_err(|violation| violation.message())?;
+    let bindings: &[Binding] = bindings;
+    let values = pre_bind_values(bindings).ok_or("A pre-bound value has no SPARQL form")?;
+    **pattern = inject_values(pattern, values, names.into_iter());
+
+    let effects = crate::functions::with_validation(
+        data,
+        &model.source,
+        SeverityPolicy::Shacl12,
+        || sparq_engine::where_update_effects(data, &update, None, budget),
+    )
+    .0?
+    .ok_or("The update has no resolvable changes")?;
+    let mut changes = UpdateChanges::default();
+    for effect in effects {
+        match effect {
+            UpdateEffect::Delta {
+                slot: None,
+                inserts,
+                deletes,
+            } => {
+                changes.removed.extend(deletes);
+                changes.added.extend(inserts);
+            }
+            _ => return Err("The update may only write the default graph".into()),
+        }
+    }
+    Ok(changes)
+}
+
+/// No `GRAPH` or `SERVICE` anywhere, including inside `EXISTS` and subqueries.
+fn reads_default_graph_only(pattern: &GraphPattern) -> bool {
+    struct Scan(bool);
+    impl AlgebraVisitor for Scan {
+        fn expression(&mut self, expr: &mut Expression) {
+            walk_expr(expr, self);
+        }
+        fn pattern(&mut self, pattern: &mut GraphPattern) {
+            if matches!(
+                pattern,
+                GraphPattern::Graph { .. } | GraphPattern::Service { .. }
+            ) {
+                self.0 = false;
+            }
+            walk_pattern(pattern, self);
+        }
+    }
+    let mut scan = Scan(true);
+    // The walker takes a mutable pattern; the caller's algebra stays untouched.
+    scan.pattern(&mut pattern.clone());
+    scan.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxrdf::{BlankNode, Literal, NamedNode};
+
+    fn model() -> ShapesModel {
+        let shapes = Graph::load_str(
+            r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+               <urn:gen> sh:prefixes <urn:decl> .
+               <urn:decl> sh:declare [ sh:prefix "ex" ; sh:namespace "urn:ex:" ] ."#,
+            "turtle",
+        )
+        .unwrap();
+        ShapesModel::parse(&shapes)
+    }
+
+    fn run(data: &str, text: &str, bindings: &[(&str, &Term)]) -> Result<UpdateChanges, String> {
+        let data = Graph::load_dataset(data, "trig").unwrap();
+        let budget = QueryBudget {
+            max_rows: Some(1000),
+            max_bytes: Some(1 << 20),
+            ..QueryBudget::default()
+        };
+        let node = NamedNode::new_unchecked("urn:gen").into();
+        prebound_update_changes(&data, &model(), &node, text, bindings, &budget)
+    }
+
+    fn iri(value: &str) -> Term {
+        NamedNode::new_unchecked(value).into()
+    }
+
+    #[test]
+    fn bindings_reach_templates_filters_and_binds() {
+        let (focus, value) = (iri("urn:ex:a"), Literal::new_simple_literal("abcdef").into());
+        let max = Literal::from(3).into();
+        let changes = run(
+            r#"<urn:ex:a> <urn:ex:p> "abcdef" . <urn:ex:b> <urn:ex:p> "abcdef" ."#,
+            "DELETE { $focusNode ex:p $value } INSERT { $focusNode ex:p ?new }
+             WHERE { FILTER(STRLEN($value) > $max) BIND(SUBSTR($value, 1, $max) AS ?new) }",
+            &[("focusNode", &focus), ("value", &value), ("max", &max)],
+        )
+        .unwrap();
+        assert_eq!(changes.removed, [[focus.clone(), iri("urn:ex:p"), value]]);
+        assert_eq!(
+            changes.added,
+            [[focus, iri("urn:ex:p"), Literal::new_simple_literal("abc").into()]]
+        );
+    }
+
+    #[test]
+    fn a_blank_focus_node_keeps_its_identity() {
+        let focus = BlankNode::new_unchecked("x").into();
+        let changes = run(
+            r#"_:x <urn:ex:p> 1 . _:y <urn:ex:p> 1 ."#,
+            "DELETE { $focusNode ex:p ?v } WHERE { $focusNode ex:p ?v }",
+            &[("focusNode", &focus)],
+        )
+        .unwrap();
+        assert_eq!(changes.removed.len(), 1);
+        assert_eq!(changes.removed[0][0], focus);
+    }
+
+    #[test]
+    fn anything_beyond_one_default_graph_update_is_refused() {
+        for text in [
+            "LOAD <http://example.org/x>",
+            "CLEAR ALL",
+            "DROP GRAPH <urn:g>",
+            "CREATE GRAPH <urn:g>",
+            "INSERT DATA { ex:a ex:p 1 }",
+            "INSERT { ex:a ex:p 1 } WHERE {} ; DROP ALL",
+            "INSERT { GRAPH <urn:g> { ex:a ex:p 1 } } WHERE {}",
+            "DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { ?s ?p ?o BIND(<urn:g> AS ?g) }",
+            "INSERT { ex:a ex:p ?o } WHERE { GRAPH <urn:g> { ?s ?p ?o } }",
+            "INSERT { ex:a ex:p ?o } USING <urn:g> WHERE { ?s ?p ?o }",
+            "WITH <urn:g> INSERT { ex:a ex:p 1 } WHERE {}",
+            "INSERT { ex:a ex:p ?o } WHERE { SERVICE <http://example.org/> { ?s ?p ?o } }",
+            "INSERT { ex:a ex:p 1 } WHERE { FILTER EXISTS { SERVICE <http://e.org/> { ?s ?p ?o } } }",
+            "INSERT { ex:a ex:p 1 } WHERE { { SELECT ?o { GRAPH ?g { ?s ?p ?o } } } }",
+            "INSERT { ex:a ex:p $value } WHERE { BIND(1 AS ?value) }",
+            "not an update",
+        ] {
+            let focus = iri("urn:ex:a");
+            let result = run(
+                "<urn:ex:a> <urn:ex:p> 1 . <urn:g> { <urn:ex:a> <urn:ex:p> 2 }",
+                text,
+                &[("value", &focus)],
+            );
+            assert!(result.is_err(), "{text} gave {result:?}");
+        }
+    }
+
+    #[test]
+    fn work_is_bounded() {
+        let rows: String = (0..200).map(|i| format!("<urn:s> <urn:p> {i} .")).collect();
+        let cross = "INSERT { ex:a ex:p ?x } WHERE { ?a ?b ?x . ?c ?d ?y . ?e ?f ?z }";
+        assert!(run(&rows, cross, &[]).unwrap_err().contains("budget"));
+
+        // Doubling one string per BIND must trip the byte limit, not memory.
+        let mut binds = String::from("BIND(\"0123456789\" AS ?v0) ");
+        for i in 0..48 {
+            binds += &format!("BIND(CONCAT(?v{i}, ?v{i}) AS ?v{}) ", i + 1);
+        }
+        let doubling = format!("INSERT {{ ex:a ex:p ?v48 }} WHERE {{ {binds} }}");
+        assert!(run(&rows, &doubling, &[]).unwrap_err().contains("budget"));
+    }
+}

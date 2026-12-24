@@ -1811,7 +1811,7 @@ fn push_values_down(pattern: &GraphPattern, values: &GraphPattern) -> GraphPatte
 /// `Project`'s inner and adds every pre-bound `names` variable to the projection
 /// if absent. If there is no `Project` (`SELECT *`), it joins at that point — the
 /// pre-bound variables surface regardless.
-fn inject_values<'a>(
+pub(crate) fn inject_values<'a>(
     pattern: &GraphPattern,
     values: GraphPattern,
     names: impl Iterator<Item = &'a str>,

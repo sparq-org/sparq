@@ -3,7 +3,7 @@
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
-use sparq_forms::{applicable_shapes, derive_form, FormOptions, GroupKind, Mode, ShapeVia};
+use sparq_forms::{BlankNodeLabels, applicable_shapes, derive_form, FormOptions, GroupKind, Mode, ShapeVia};
 use sparq_shacl::ShapesModel;
 
 const PREFIXES: &str = r#"
@@ -30,6 +30,7 @@ fn form_options_default_contract() {
             role: None,
             shape: None,
             max_depth: 3,
+            blank_nodes: BlankNodeLabels::Renamed,
         }
     );
 }

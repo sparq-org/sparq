@@ -1,0 +1,86 @@
+//! A working copy: form edits kept in a named graph until they are applied.
+//!
+//! The graph holds the *changes*, not a changed copy of the resource. Each one is
+//! an RDF 1.2 triple term with a reifier that says whether it is added or removed:
+//!
+//! ```turtle
+//! <g>          a wc:WorkingCopy ; wc:focus ex:alice .
+//! <g#added-0>  a wc:Addition ; rdf:reifies <<( ex:alice ex:name "Alicia" )>> .
+//! <g#removed-0> a wc:Removal ; rdf:reifies <<( ex:alice ex:name "Alice" )>> .
+//! ```
+//!
+//! A triple term does not assert its triple, so no query sees a drafted value as
+//! a fact, not even one over the union of all graphs. What such a query does see
+//! is these bookkeeping triples.
+
+use crate::changes::{triple_from_terms, Changes, MAX_CHANGES};
+use crate::{Refusal, RefusalReason};
+use oxrdf::{NamedNode, Term, Triple};
+use sparq_core::Graph;
+use sparq_shacl::view::GraphView;
+
+/// Namespace of the working-copy vocabulary.
+pub const NAMESPACE: &str = "urn:sparq:working-copy#";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+
+fn term(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{NAMESPACE}{local}"))
+}
+
+/// The triples that record `changes` to `focus` in the working copy `graph`.
+pub(crate) fn record(graph: &NamedNode, focus: &Term, changes: &Changes) -> Vec<Triple> {
+    let rdf_type = NamedNode::new_unchecked(RDF_TYPE);
+    let mut out = vec![
+        Triple::new(graph.clone(), rdf_type.clone(), term("WorkingCopy")),
+        Triple::new(graph.clone(), term("focus"), focus.clone()),
+    ];
+    for (class, prefix, triples) in [
+        ("Addition", "added", &changes.added),
+        ("Removal", "removed", &changes.removed),
+    ] {
+        for (i, triple) in triples.iter().enumerate() {
+            let change = NamedNode::new_unchecked(format!("{}#{prefix}-{i}", graph.as_str()));
+            out.push(Triple::new(change.clone(), rdf_type.clone(), term(class)));
+            out.push(Triple::new(
+                change,
+                NamedNode::new_unchecked(RDF_REIFIES),
+                Term::from(triple.clone()),
+            ));
+        }
+    }
+    out
+}
+
+/// Reads the changes recorded in the working copy `graph` of `dataset`.
+pub(crate) fn load(dataset: &Graph, graph: &NamedNode) -> Result<Changes, Refusal> {
+    let name: Term = graph.clone().into();
+    let draft = dataset
+        .named()
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, draft)| GraphView::new(draft))
+        .ok_or_else(|| {
+            Refusal::new(
+                RefusalReason::Stale,
+                format!("The working copy {graph} no longer exists"),
+            )
+        })?;
+    let read = |class: &str| -> Vec<Triple> {
+        draft
+            .subjects(RDF_TYPE, &term(class).into())
+            .iter()
+            .flat_map(|change| draft.objects(change, RDF_REIFIES))
+            .take(MAX_CHANGES)
+            .filter_map(|reified| match reified {
+                Term::Triple(triple) => triple_from_terms([
+                    triple.subject.into(),
+                    triple.predicate.into(),
+                    triple.object,
+                ]),
+                _ => None,
+            })
+            .collect()
+    };
+    Ok(Changes::new(read("Addition"), read("Removal")))
+}

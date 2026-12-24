@@ -15,6 +15,8 @@ pub mod imports;
 pub mod model;
 mod node_expr;
 pub mod path;
+mod prebound_update;
+pub use prebound_update::{prebound_update_changes, UpdateChanges};
 mod report;
 #[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
 mod rule_schedule;
@@ -111,10 +113,50 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
     validate_with_policy(data, model, report::SeverityPolicy::Shacl12)
 }
 
+/// Validates only the given focus `nodes`, as [`validate_with_model`] would:
+/// against every shape whose targets select them. `extra` adds
+/// `(index into [`ShapesModel::shapes`], node)` pairs to check whatever that
+/// shape's own targets are, for a caller that applies a shape by choice.
+///
+/// This is the cheap form for re-checking one edited resource: constraints run
+/// for these nodes only, though each shape's targets are still enumerated.
+pub fn validate_focus_nodes(
+    data: &Graph,
+    model: &ShapesModel,
+    nodes: &[oxrdf::Term],
+    extra: &[(usize, oxrdf::Term)],
+) -> ValidationReport {
+    validate_scoped(
+        data,
+        model,
+        report::SeverityPolicy::Shacl12,
+        Some((nodes, extra)),
+    )
+}
+
+/// `true` unless the literal's lexical form is outside the lexical space of its
+/// XSD datatype, the check `sh:datatype` applies. A datatype this crate has no
+/// lexical rule for is accepted.
+pub fn is_well_formed_literal(literal: &oxrdf::Literal) -> bool {
+    eval::well_formed(literal)
+}
+
+/// The focus nodes, and extra `(shape, node)` pairs, of a scoped validation.
+type FocusScope<'a> = (&'a [oxrdf::Term], &'a [(usize, oxrdf::Term)]);
+
 fn validate_with_policy(
     data: &Graph,
     model: &ShapesModel,
     severity: report::SeverityPolicy,
+) -> ValidationReport {
+    validate_scoped(data, model, severity, None)
+}
+
+fn validate_scoped(
+    data: &Graph,
+    model: &ShapesModel,
+    severity: report::SeverityPolicy,
+    scope: Option<FocusScope<'_>>,
 ) -> ValidationReport {
     #[cfg(feature = "shacl-af")]
     if model.rule_entailment {
@@ -124,6 +166,7 @@ fn validate_with_policy(
                 &rules::expand_graph(data, &inference.triples),
                 model,
                 severity,
+                scope,
             ),
             Err(message) => ValidationReport::with_diagnostics(
                 Vec::new(),
@@ -138,17 +181,19 @@ fn validate_with_policy(
             ),
         };
     }
-    validate_asserted_with_model(data, model, severity)
+    validate_asserted_with_model(data, model, severity, scope)
 }
 
 fn validate_asserted_with_model(
     data: &Graph,
     model: &ShapesModel,
     severity: report::SeverityPolicy,
+    scope: Option<FocusScope<'_>>,
 ) -> ValidationReport {
     let ((results, mut diagnostics), failures) =
-        functions::with_validation(data, &model.source, severity, || {
-            eval::validate_graph(data, model, severity)
+        functions::with_validation(data, &model.source, severity, || match scope {
+            None => eval::validate_graph(data, model, severity),
+            Some((nodes, extra)) => eval::validate_nodes(data, model, severity, nodes, extra),
         });
     diagnostics.extend(failures.into_iter().map(|node| ShapeDiagnostic {
         source_shape: node,

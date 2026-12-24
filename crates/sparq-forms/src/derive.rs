@@ -19,11 +19,11 @@ const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const RDFS_COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
 
-fn sh(local: &str) -> String {
+pub(crate) fn sh(local: &str) -> String {
     format!("{SH}{local}")
 }
 
-fn dash(local: &str) -> String {
+pub(crate) fn dash(local: &str) -> String {
     format!("{DASH}{local}")
 }
 
@@ -130,17 +130,52 @@ pub(crate) fn derive(
     registry: &WidgetRegistry,
 ) -> FormDescription {
     let mut visiting = Visiting::new();
-    let mut form = derive_inner(data, shapes, model, focus, opts, registry, 0, &mut visiting);
-    // Parser-generated blank-node labels are random (anonymous `[ … ]` shapes
-    // get a fresh id per parse), so rename every blank node in first-encounter
-    // order: the description becomes DETERMINISTIC for identical inputs (the
-    // golden-file contract), and no meaningless parser ids leak to renderers.
-    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    normalize_form(&mut form, &mut names);
-    form
+    derive_inner(data, shapes, model, focus, opts, registry, 0, &mut visiting)
 }
 
 // ---- deterministic blank-node renaming over the emitted description ---------
+
+/// Parser-generated blank-node labels are random (anonymous `[ … ]` shapes get a
+/// fresh id per parse), so rename every blank node in first-encounter order: the
+/// description becomes DETERMINISTIC for identical inputs (the golden-file
+/// contract), and no meaningless parser ids leak to renderers. Validation comes
+/// last, so that attaching it cannot renumber the rest.
+pub(crate) fn rename_blank_nodes(form: &mut FormDescription) {
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    normalize_form(form, &mut names);
+    normalize_validation(form, &mut names);
+}
+
+fn normalize_validation(
+    form: &mut FormDescription,
+    names: &mut std::collections::HashMap<String, String>,
+) {
+    let mut hints = |hints: &mut Vec<crate::ValidationHint>| {
+        for hint in hints {
+            if let Some(value) = &mut hint.value {
+                normalize_ref(value, names);
+            }
+            for suggestion in &mut hint.suggestions {
+                for term in suggestion.changes.refs_mut() {
+                    normalize_ref(term, names);
+                }
+            }
+        }
+    };
+    hints(&mut form.validation);
+    for field in form.groups.iter_mut().flat_map(|group| &mut group.fields) {
+        hints(&mut field.validation);
+    }
+    for nested in form
+        .groups
+        .iter_mut()
+        .flat_map(|group| &mut group.fields)
+        .flat_map(|field| &mut field.values)
+        .filter_map(|value| value.nested.as_deref_mut())
+    {
+        normalize_validation(nested, names);
+    }
+}
 
 fn normalize_form(form: &mut FormDescription, names: &mut std::collections::HashMap<String, String>) {
     normalize_ref(&mut form.focus, names);
@@ -328,6 +363,7 @@ fn derive_inner(
         shape: selected_idx.map(|i| TermRef::from_term(&model.shapes[i].node)),
         shapes: choices,
         groups,
+        validation: Vec::new(),
     }
 }
 
@@ -392,10 +428,8 @@ fn build_field(
                         && visiting.insert((prop_idx, v.clone())) =>
                 {
                     let nested_opts = FormOptions {
-                        mode: opts.mode,
-                        role: opts.role.clone(),
                         shape: Some(model.shapes[nidx].node.clone()),
-                        max_depth: opts.max_depth,
+                        ..opts.clone()
                     };
                     let sub = derive_inner(
                         data,
@@ -442,6 +476,7 @@ fn build_field(
         // dash:readOnly true forces read-only even in edit mode.
         editable: opts.mode == Mode::Edit && !read_only,
         hidden,
+        composite: bool_object(shapes, &prop.node, &dash("composite")),
         default_value,
         widget,
         values,
@@ -502,6 +537,7 @@ fn other_fields(
                 multi: true,
                 editable: false, // off-shape triples are ALWAYS read-only
                 hidden: false,      // presentation flags live on property shapes
+                composite: false,
                 default_value: None, // sq-lsp7k.1.5
                 widget: WidgetChoice {
                     editor: None,
@@ -653,13 +689,13 @@ pub(crate) fn pick_literal(terms: Vec<Term>) -> Option<String> {
     lits.into_iter().next().map(|(_, _, v)| v)
 }
 
-fn literal_object(g: &GraphView, node: &Term, pred: &str) -> Option<String> {
+pub(crate) fn literal_object(g: &GraphView, node: &Term, pred: &str) -> Option<String> {
     pick_literal(g.objects(node, pred))
 }
 
 /// `true` iff the node declares `<pred> true` (lexical `true`, matching the
 /// `dash:singleLine` handling in `constraints_of`). sq-lsp7k.1.5
-fn bool_object(g: &GraphView, node: &Term, pred: &str) -> bool {
+pub(crate) fn bool_object(g: &GraphView, node: &Term, pred: &str) -> bool {
     literal_object(g, node, pred).is_some_and(|v| v == "true")
 }
 
@@ -688,7 +724,7 @@ fn sort_fields(fields: &mut [FormField]) {
     });
 }
 
-fn local_name(iri: &str) -> &str {
+pub(crate) fn local_name(iri: &str) -> &str {
     iri.rsplit(['#', '/']).next().unwrap_or(iri)
 }
 

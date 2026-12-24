@@ -6,6 +6,7 @@
 //! form, and the model round-trips through JSON losslessly (`Deserialize` is
 //! derived so the F6 agent surface can echo edits back).
 
+use crate::changes::ChangeSet;
 use oxrdf::Term;
 use serde::{Deserialize, Serialize};
 
@@ -247,7 +248,103 @@ pub struct ValidationHint {
     pub value: Option<TermRef>,
     /// Result severity IRI (`sh:Violation`, `sh:Warning`, `sh:Info`, or custom).
     pub severity: String,
+    /// Repairs that address this result, best first.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub suggestions: Vec<Suggestion>,
 }
+
+/// Where a [`Suggestion`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SuggestionKind {
+    /// Adds the field's `sh:defaultValue`.
+    DefaultValue,
+    /// Adds the value `sh:hasValue` asks for.
+    RequiredValue,
+    /// Replaces the value with a similar member of `sh:in`.
+    ClosestValue,
+    /// Rewrites the value with an allowed `sh:datatype`.
+    CastDatatype,
+    /// Rewrites the value as an allowed `sh:nodeKind`.
+    ConvertNodeKind,
+    /// Removes a value.
+    RemoveValue,
+    /// Computed by a `dash:SPARQLUpdateSuggestionGenerator` in the shapes graph.
+    SparqlUpdate,
+}
+
+/// One proposed repair, with the exact triples it changes. Nothing is applied
+/// by deriving it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub kind: SuggestionKind,
+    /// What the repair does, for a person.
+    pub message: String,
+    /// The triples the repair adds and removes, already resolved.
+    pub changes: ChangeSet,
+    /// The same changes as one SPARQL update against the graph this description
+    /// was derived from. Absent when SPARQL cannot select a blank node involved.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub update: Option<String>,
+}
+
+/// Why an edit could not be written, in a form a program can branch on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusalReason {
+    /// A value is not a valid RDF term.
+    InvalidTerm,
+    /// A field path is not one derive renders.
+    InvalidPath,
+    /// The edit changes a read-only, inverse or complex-path field.
+    UnwritableField,
+    /// The edit touches an existing blank node and no data graph is at hand.
+    BlankNode,
+    /// SPARQL cannot select a blank node in the edit.
+    NotAddressable,
+    /// The descriptions describe different nodes.
+    FocusMismatch,
+    /// The data changed after the form was derived.
+    Stale,
+    /// The edit changes too many triples.
+    TooLarge,
+}
+
+/// An edit that was not turned into an update, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub reason: RefusalReason,
+    pub message: String,
+    /// The field path the refusal is about.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub path: Option<String>,
+    /// The node that field belongs to.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub subject: Option<TermRef>,
+    /// The value that was refused.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub value: Option<TermRef>,
+}
+
+impl Refusal {
+    pub(crate) fn new(reason: RefusalReason, message: impl Into<String>) -> Self {
+        Refusal {
+            reason,
+            message: message.into(),
+            path: None,
+            subject: None,
+            value: None,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// One field of the form (per property shape, or per off-shape predicate).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,6 +382,10 @@ pub struct FormField {
     /// not display it. sq-lsp7k.1.5
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub hidden: bool,
+    /// `dash:composite true` on the property shape: the values are parts of this
+    /// node, so removing one also deletes its own triples (see [`crate::review`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub composite: bool,
     /// `sh:defaultValue` on the property shape, carried verbatim: the seed
     /// value a renderer pre-fills when the field currently has no values.
     /// sq-lsp7k.1.5
@@ -315,6 +416,10 @@ pub struct FormDescription {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub shape: Option<TermRef>,
     pub groups: Vec<FormGroup>,
+    /// Live SHACL results about this node that no editable field shows: a
+    /// constraint on the node itself, or on a read-only field.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub validation: Vec<ValidationHint>,
 }
 
 #[cfg(test)]

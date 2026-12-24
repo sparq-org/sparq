@@ -166,6 +166,44 @@ pub(crate) fn validate_graph(
     (out, v.diagnostics)
 }
 
+/// Validates only `nodes`, against every shape that targets them, plus each
+/// `(shape id, node)` pair in `extra` whatever that shape's own targets are.
+/// A pair both routes reach is validated once.
+pub(crate) fn validate_nodes(
+    data: &Graph,
+    shapes: &ShapesModel,
+    severity: SeverityPolicy,
+    nodes: &[Term],
+    extra: &[(usize, Term)],
+) -> (Vec<ValidationResult>, Vec<ShapeDiagnostic>) {
+    let mut v = Validator::new(data, shapes, severity);
+    let mut todo: Vec<(usize, Term)> = Vec::new();
+    let mut push = |pair: (usize, Term)| {
+        if !todo.contains(&pair) {
+            todo.push(pair);
+        }
+    };
+    for &sid in &shapes.targeted {
+        let foci = v.focus_nodes(sid);
+        for node in nodes.iter().filter(|n| foci.contains(n)) {
+            push((sid, node.clone()));
+        }
+    }
+    for node in nodes {
+        for shape in v.data.objects(node, &sh("shape")) {
+            if let Some(sid) = shapes.by_node(&shape) {
+                push((sid, node.clone()));
+            }
+        }
+    }
+    extra.iter().cloned().for_each(&mut push);
+    let mut out = Vec::new();
+    for (sid, node) in &todo {
+        v.validate_shape(*sid, node, &mut out);
+    }
+    (out, v.diagnostics)
+}
+
 /// (sq-rnkdh) The number of DISTINCT focus nodes the model's targets
 /// select over `data` — the deterministic target-selection statistic exposed as
 /// [`crate::count_focus_nodes`]. Built on the same [`Validator::focus_nodes`]
@@ -3656,7 +3694,7 @@ use sparq_core::civil::days_from_civil;
 
 /// Is the literal's lexical form in the lexical space of its (known XSD)
 /// datatype? Unknown datatypes are accepted (no lexical check possible).
-fn well_formed(l: &Literal) -> bool {
+pub(crate) fn well_formed(l: &Literal) -> bool {
     well_formed_parts(l.value(), l.datatype().as_str(), l.language().is_some())
 }
 

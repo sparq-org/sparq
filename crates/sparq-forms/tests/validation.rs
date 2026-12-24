@@ -72,9 +72,17 @@ fn validation_attaches_one_hint_to_the_violating_declared_field() {
     assert!(field(&validated, "Name").validation.is_empty());
     assert!(field(&validated, "extra").validation.is_empty());
 
+    // The class violation is about the resource as a whole, not one field.
+    assert_eq!(validated.validation.len(), 1);
+    assert_eq!(
+        validated.validation[0].source_component,
+        "http://www.w3.org/ns/shacl#ClassConstraintComponent"
+    );
+
     // Removing the additive hints must recover the exact plain description:
     // validation cannot perturb widgets, constraints, values, or layout.
     let mut without_hints = validated;
+    without_hints.validation.clear();
     for form_field in without_hints
         .groups
         .iter_mut()

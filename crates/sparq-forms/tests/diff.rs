@@ -176,7 +176,8 @@ fn valid_bnode_lang_and_triple_terms_still_render() {
     let ok = update_with_greeting(term("bnode", "b0", None));
     assert!(ok.contains("_:b0 ."), "{ok}");
     let ok = update_with_greeting(term("literal", "hi", Some("en-GB")));
-    assert!(ok.contains("\"hi\"@en-GB ."), "{ok}");
+    // Language tags are lower-cased, as the store does on ingest.
+    assert!(ok.contains("\"hi\"@en-gb ."), "{ok}");
     let ok = update_with_greeting(term("triple", "<<( <http://a> <http://b> \"c\" )>>", None));
     assert!(ok.contains("<<( <http://a> <http://b> \"c\" )>> ."), "{ok}");
     update(&graph(DATA), &ok).unwrap();
