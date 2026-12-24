@@ -109,8 +109,7 @@ fn load_serial(
         let (serial, parallel) = paths.get();
         paths.set((serial + 1, parallel));
     });
-    let (groups, _) =
-        load_serial_parts(text, 0, format, base, dataset, ledger, HashMap::new())?;
+    let (groups, _) = load_serial_parts(text, 0, format, base, dataset, ledger, HashMap::new())?;
     finish_serial(groups, ledger)
 }
 
@@ -158,8 +157,14 @@ fn native_line(
     native: NativeRows,
 ) -> Option<(usize, Option<Row>)> {
     let newline = |byte: &u8| matches!(byte, b'\n' | b'\r');
-    let line = source[start..at].iter().rposition(newline).map_or(start, |i| start + i + 1);
-    let end = source[at..].iter().position(newline).map_or(source.len(), |i| at + i + 1);
+    let line = source[start..at]
+        .iter()
+        .rposition(newline)
+        .map_or(start, |i| start + i + 1);
+    let end = source[at..]
+        .iter()
+        .position(newline)
+        .map_or(source.len(), |i| at + i + 1);
     let (found, row) = native(&source[line..end])?;
     let (total, _) = native(&source[start..end])?;
     (found <= 1 && total == rows + found).then_some((end, row))
@@ -204,11 +209,7 @@ fn load_serial_parts(
                     ledger.reserve(&mut groups, 1, Dim::Nodes)?;
                 } else {
                     groups.try_reserve(1).map_err(|_| {
-                        LoadError::Ledger(crate::meter::Exceeded::new(
-                            Dim::Alloc,
-                            usize::MAX,
-                            1,
-                        ))
+                        LoadError::Ledger(crate::meter::Exceeded::new(Dim::Alloc, usize::MAX, 1))
                     })?;
                 }
                 index.try_reserve(1).map_err(|_| {
@@ -293,10 +294,18 @@ fn load_serial_parts(
     match format {
         "nquads" | "n-quads" | "nq" | "application/n-quads" => {
             // A folded N-Quads load streams with or without a ledger.
-            lines!(NQuadsParser::new(), quad_row, dataset.then_some(native_quads as NativeRows))
+            lines!(
+                NQuadsParser::new(),
+                quad_row,
+                dataset.then_some(native_quads as NativeRows)
+            )
         }
         "ntriples" | "n-triples" | "nt" | "application/n-triples" => {
-            lines!(NTriplesParser::new(), triple_row, Some(native_triples as NativeRows))
+            lines!(
+                NTriplesParser::new(),
+                triple_row,
+                Some(native_triples as NativeRows)
+            )
         }
         "trig" | "application/trig" => quads!(with_base!(TriGParser::new())),
         _ if crate::is_turtle_format(format) => triples!(with_base!(TurtleParser::new())),
@@ -315,7 +324,10 @@ fn load_serial_parts(
 
 fn triple_row(triple: oxrdf::Triple) -> Row {
     let subject = crate::subject_term(&triple.subject);
-    ([subject, Term::NamedNode(triple.predicate), triple.object], None)
+    (
+        [subject, Term::NamedNode(triple.predicate), triple.object],
+        None,
+    )
 }
 
 fn quad_row(quad: oxrdf::Quad) -> Row {
@@ -325,7 +337,10 @@ fn quad_row(quad: oxrdf::Quad) -> Row {
         GraphName::BlankNode(b) => Some(Term::BlankNode(b)),
     };
     let subject = crate::subject_term(&quad.subject);
-    ([subject, Term::NamedNode(quad.predicate), quad.object], name)
+    (
+        [subject, Term::NamedNode(quad.predicate), quad.object],
+        name,
+    )
 }
 
 fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError> {
@@ -510,9 +525,7 @@ fn finish_parallel(
             .map(|(name, dict, rows)| {
                 let key = match name {
                     Some(Term::NamedNode(n)) => Some(crate::nt::GraphKey::Iri(n.into_string())),
-                    Some(Term::BlankNode(n)) => {
-                        Some(crate::nt::GraphKey::Blank(n.into_string()))
-                    }
+                    Some(Term::BlankNode(n)) => Some(crate::nt::GraphKey::Blank(n.into_string())),
                     _ => None,
                 };
                 (key, dict, rows)
@@ -784,7 +797,10 @@ mod tests {
     fn retried_lines_are_charged_before_they_are_retained() {
         let source = "<urn:s> <urn:p> <urn:o> .\n<http://ex/%zz> <urn:p> <urn:o> .\n";
         for facts in [1, 2] {
-            let mut ledger = Ledger::new(Limits { facts, ..Limits::default() });
+            let mut ledger = Ledger::new(Limits {
+                facts,
+                ..Limits::default()
+            });
             let got = Graph::load_metered(source, "ntriples", &mut ledger);
             assert_eq!(got.is_ok(), facts == 2);
             assert_eq!(ledger.spent(Dim::Facts), facts);
@@ -894,7 +910,10 @@ mod tests {
             let projection = graph.union_metered(&mut projection_work).unwrap();
             assert_eq!(projection_work.spent(crate::meter::Dim::SourceBytes), 0);
             assert_eq!(projection_work.spent(crate::meter::Dim::Facts), 0);
-            let mut refused = Ledger::new(Limits { facts: 0, ..Limits::default() });
+            let mut refused = Ledger::new(Limits {
+                facts: 0,
+                ..Limits::default()
+            });
             assert!(graph.union_metered(&mut refused).is_ok());
             assert_eq!(
                 snapshot(&projection),
