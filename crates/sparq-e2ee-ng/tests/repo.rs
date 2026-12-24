@@ -755,7 +755,7 @@ fn transitions_are_checked() {
         change(&mut t);
         t.new_read_secret_digest =
             read_secret_digest(&k_read(epoch), &t.repo, &t.branch, t.new_epoch);
-        t.sign(signer).unwrap();
+        t.sign(signer, &k_read(epoch)).unwrap();
         CommitDraft {
             payloads: vec![t.encode()],
             scope: scope(epoch),
@@ -1609,16 +1609,16 @@ fn a_second_id_reaches_everyone_who_waits_for_it() {
     let a = write(&mut writer, 0, b"a");
     let b = write(&mut writer, 0, b"b");
     let again = a.reseal();
-    let on = |parents: Vec<CommitId>, clock| {
+    let on = |by, parents: Vec<CommitId>, clock| {
         let draft = CommitDraft {
             parents,
             clock,
             ..new_repo().draft(vec![]).unwrap()
         };
-        Sealed::new(&draft, &publisher(1))
+        Sealed::new(&draft, &publisher(by))
     };
-    let c = on(vec![again.id(), b.id()], 3);
-    let d = on(vec![again.id()], 2);
+    let c = on(1, vec![again.id(), b.id()], 3);
+    let d = on(1, vec![again.id()], 2);
 
     let mut repo = new_repo();
     admit_all(&mut repo, &[&a, &c, &again, &d]);
@@ -1626,6 +1626,9 @@ fn a_second_id_reaches_everyone_who_waits_for_it() {
     let report = repo.admit(b.open());
     assert_eq!(report.accepted, sorted(vec![b.id(), c.id(), d.id()]));
     assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
+    // Nobody has to fetch the copy again.
+    let e = on(2, vec![again.id()], 2);
+    assert_eq!(repo.admit(e.open()).status, Status::Accepted);
 }
 
 /// The order that lets a repair end however small the quarantine is.
@@ -1914,7 +1917,8 @@ fn pruning_keeps_state_label_and_late_children() {
 fn only_a_covering_snapshot_prunes() {
     let mut repo = new_repo();
     let a = write(&mut repo, 0, b"a");
-    let old = snapshot(&repo);
+    let before = materialize::<Set>(&repo);
+    let old = before.snapshot(&repo).unwrap().unwrap();
     write(&mut repo, 0, b"b");
     let new = snapshot(&repo);
 
@@ -1945,6 +1949,7 @@ fn only_a_covering_snapshot_prunes() {
 
     repo.prune(&new).unwrap();
     assert!(repo.prune(&old).is_err(), "older than the base");
+    assert!(before.snapshot(&repo).is_err(), "older than the base");
     repo.prune(&new).unwrap();
 
     // One that does not count (any more).

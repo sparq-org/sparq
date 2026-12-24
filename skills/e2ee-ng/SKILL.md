@@ -173,19 +173,21 @@ sees them, with sizes, timing and which topic replaces which.
 - **`suite`** — algorithm agility with one bound v0 suite (`SUITE_V0`) and
   `check_suite`; `aead_seal`/`aead_open` (XChaCha20-Poly1305).
 - **`keyschedule`** — domain-separated HKDF-SHA-256: `object_key` (binds K_read to
-  repo/branch/epoch/object), `block_key`, `wrap_key`, and `read_secret_digest`, which names
+  repo/branch/epoch/object), `block_key`, `wrap_key`, their commitments
+  `block_key_commitment` and `wrap_key_commitment`, and `read_secret_digest`, which names
   the read secret of a repo/branch/epoch inside admin-signed records.
 - **`sign`** — `SecretSigningKey` / `PublicVerifyingKey` (Ed25519) for the three
   separated authorities.
 - **`wrap`** — recipient-wrapped secrets: `wrap`/`unwrap` + `WrappedSecret`
-  (X25519 ECDH → wrap key → AEAD; fresh ephemeral key + nonce per wrap). This is
+  (X25519 ECDH → wrap key → AEAD; fresh ephemeral key + nonce per wrap; a stored
+  `key_commitment`). This is
   ephemeral-*static* ECDH: **not forward-secret** — compromise of the recipient's
   long-term private key exposes previously recorded wraps.
 - **`capability`** — `PublicGrant` (deterministic encode/decode, `cap_id`,
   admin `sign`/`verify`, exercise-time `check_epoch`, and a **branch set**: `ScopedBranch` +
   `branch_scope`/`set_branch_scope`/`covers_branch`), `Capability`
   (`new_read`/`new_write`/`new_admin`, `new_read_set`/`new_write_set` for a branch set with
-  one `BranchReadSecret` each, `read_secret_for(&BranchId)`, `validate`, `verify(&admin)`,
+  one `BranchReadSecret` each, `read_secret_for(&BranchId, Epoch)`, `validate`, `verify(&admin)`,
   `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret(bytes, &admin, limits)`),
   `wrap_capability(&cap, &admin, &recipient)`/`unwrap_capability(&sk, &wrapped, &admin, limits)` (the
   typed §4.2 secret-transfer path: encode-secret + recipient-wrap under the fixed
@@ -193,7 +195,7 @@ sees them, with sizes, timing and which topic replaces which.
   (narrow-only, on a grant), and `delegate_capability` (the same on a whole capability,
   leaving out the secrets of dropped branches and authorities).
 - **`envelope`** — `BlockEnvelope` (`seal_block`/`seal_block_random`/`open_block`,
-  padded to `PAD_CLASSES`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
+  padded to `PAD_CLASSES`, a stored `key_commitment`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
   `encode`/`decode`).
 - **`object`** — the object chunker for objects too large for one block:
   `seal_object`/`seal_object_with` split a plaintext into randomized leaf blocks
@@ -215,7 +217,7 @@ sees them, with sizes, timing and which topic replaces which.
 - **`broker_protocol`** — `Request`/`Response`/`WireLimits`/`ErrorCode`, `OpaqueBlock`,
   `Cursor`; the signed `AdmissionGrant`/`OpenAuth`/`PublishEvent`/`EpochAdvance`; and
   `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`.
-- **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
+- **`epoch`** — `EpochTransition` (`sign(&admin, &k_read)`/`verify`, monotonic-epoch check,
   `new_read_secret_digest` with `verify_read_secret(&admin, &k_read)`,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
 - **`repo`** — the commit DAG of one branch: `Repo` (`admit`, `missing`, `draft`,
@@ -300,16 +302,24 @@ let sealed = draft.seal(&k_read, &publisher)?;
   `Error::Integrity`, a missing or extra one `Error::Separation`, another signer
   `Error::BadSignature`. Take the admin key from somewhere other than the capability. You still
   check the repository, `validity` against the current time, and `check_epoch`.
+- **A read secret is for one epoch, the grant's own.** A grant may be exercised later
+  (`check_epoch`), but `read_secret_for(&branch, epoch)` returns `None` for any other epoch.
+  Prefer it to the public secret fields, which do not say which epoch they are for.
 - **Sign a grant last.** The capability constructors fill in `read_secret_digests` from the
   secrets, and `set_branch_scope` clears them; both change the signed bytes. A grant with `read`
   authority and no digests is malformed.
 - **A new epoch's read secret is checked against the transition.** Call
   `EpochTransition::verify_read_secret(&admin, &k_read)` with the secret you received; it checks
-  the signature too.
+  the signature too. `EpochTransition::sign` takes the new secret and refuses a digest that is
+  not its own.
 - **The opaque header is AD-bound, not serialized.** `open_block` needs the same
   `BlockContext` (repo/branch/epoch/kind) used to seal; those fields are
   authenticated but never appear in `BlockEnvelope` (design §5). A wrong context
   fails closed as `Error::Decrypt`.
+- **One envelope, one key.** `open_block` and `unwrap` compare the stored `key_commitment` with
+  the one from your key before decrypting; a mismatch is `Error::Decrypt`. So all readers who can
+  open an envelope hold the same read secret. `suite::aead_open` is the plain cipher without
+  that check; use the envelope and wrap functions.
 - **A chunked object's block set is exact, and chunk 0 is the root.** `open_object`
   wants *exactly* the object's blocks (root included) — an extra, missing, or
   duplicated block is rejected, not ignored, so filter a larger store by

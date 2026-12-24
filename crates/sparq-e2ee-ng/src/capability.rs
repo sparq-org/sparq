@@ -183,8 +183,7 @@ pub struct PublicGrant {
     pub max_epoch: Option<Epoch>,
     /// The branch set's **additional** branches beyond [`Self::branch`] (profile
     /// field 18), each with its epoch-specific topic. Empty (and omitted from
-    /// the wire) for a single-branch grant, so a single-branch grant encodes
-    /// byte-for-byte as it did before the branch set existed.
+    /// the wire) for a single-branch grant.
     ///
     /// This must already be **canonical**: strictly ascending by branch id and
     /// every entry greater than [`Self::branch`], with topics distinct across
@@ -286,9 +285,8 @@ impl PublicGrant {
         if let Some(m) = &self.max_epoch {
             e.push((K_MAX_EPOCH, enc_uint(m.0)));
         }
-        // Omitted entirely when the branch set is just the primary branch, so a
-        // single-branch grant's bytes (and therefore its cap_id and every golden
-        // vector) are unchanged. Unlike the authority array this is emitted
+        // Omitted entirely when the branch set is just the primary branch.
+        // Unlike the authority array this is emitted
         // verbatim rather than re-canonicalized: an authority token is an atom,
         // so sorting/deduplicating it preserves meaning, whereas each branch
         // entry binds a topic — silently reordering or dropping one would
@@ -744,9 +742,8 @@ pub struct Capability {
     pub read_secret: Option<Secret32>,
     /// Read secrets of the grant's additional branches (§8.2 field 19): for a
     /// read+ capability exactly one per [`PublicGrant::extra_branches`] entry, in
-    /// the same (ascending) order; otherwise empty. Empty is omitted from the
-    /// wire, so a single-branch capability encodes as it did before this field
-    /// existed. [`Self::new_read_set`] / [`Self::new_write_set`] establish the
+    /// the same (ascending) order; otherwise empty, and omitted from the wire.
+    /// [`Self::new_read_set`] / [`Self::new_write_set`] establish the
     /// order and [`Self::read_secret_for`] looks a secret up by branch.
     pub extra_read_secrets: Vec<BranchReadSecret>,
     /// Publisher private key seed (§8.2 field 11) — present for a write capability.
@@ -829,7 +826,7 @@ impl Capability {
         let scope = self.grant.branch_scope();
         let held: Vec<ReadSecretDigest> = scope
             .iter()
-            .filter_map(|e| Some((e.branch, self.read_secret_for(&e.branch)?)))
+            .filter_map(|e| Some((e.branch, self.read_secret_for(&e.branch, self.grant.epoch)?)))
             .map(|(b, k)| read_secret_digest(k, &self.grant.repo, &b, self.grant.epoch))
             .collect();
         if held != self.grant.read_secret_digests {
@@ -868,7 +865,9 @@ impl Capability {
     /// [`Self::decode_secret`] and [`unwrap_capability`] always make it. `admin`
     /// must come from somewhere other than the capability. Still up to the caller:
     /// that the grant is for the repository it expects, that the current time is in
-    /// [`PublicGrant::validity`], and [`PublicGrant::check_epoch`].
+    /// [`PublicGrant::validity`], and [`PublicGrant::check_epoch`]. The read secrets
+    /// are for [`PublicGrant::epoch`] only, whatever epochs the grant may be
+    /// exercised in ([`Self::read_secret_for`]).
     pub fn verify(&self, admin: &PublicVerifyingKey) -> Result<()> {
         self.grant.validate_structure()?;
         self.validate()?;
@@ -959,10 +958,18 @@ impl Capability {
         Ok(cap)
     }
 
-    /// The `K_read` this capability bears for `branch` (in the grant's epoch), or
-    /// `None` if the branch is not in scope or the capability has no read
-    /// authority.
-    pub fn read_secret_for(&self, branch: &BranchId) -> Option<&Secret32> {
+    /// The `K_read` this capability bears for `branch` in `epoch`, or `None` if the
+    /// branch is not in scope, the capability has no read authority, or `epoch` is
+    /// not the grant's own [`PublicGrant::epoch`].
+    ///
+    /// A grant may be exercised in later epochs ([`PublicGrant::check_epoch`]), but
+    /// its read secrets are for that one epoch. The secret of a later one arrives
+    /// separately and is checked with
+    /// [`EpochTransition::verify_read_secret`](crate::epoch::EpochTransition::verify_read_secret).
+    pub fn read_secret_for(&self, branch: &BranchId, epoch: Epoch) -> Option<&Secret32> {
+        if epoch != self.grant.epoch {
+            return None;
+        }
         if *branch == self.grant.branch {
             return self.read_secret.as_ref();
         }
@@ -1468,7 +1475,9 @@ pub fn delegate_capability(
     let grant = delegate(&parent.grant, admin, d)?;
     let (read_secret, extra_read_secrets) = if grant.authority.contains(&Authority::Read) {
         let (primary, extra) =
-            select_read_secrets(&grant.branch_scope(), |b| parent.read_secret_for(b))?;
+            select_read_secrets(&grant.branch_scope(), |b| {
+                parent.read_secret_for(b, parent.grant.epoch)
+            })?;
         (Some(primary), extra)
     } else {
         (None, Vec::new())

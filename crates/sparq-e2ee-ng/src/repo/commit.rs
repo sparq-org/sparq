@@ -193,11 +193,7 @@ impl CommitDraft {
         }
         if self.kind == EPOCH_TRANSITION_KIND {
             for record in &self.payloads {
-                let t = decode_transition(record)?;
-                let digest = read_secret_digest(k_read, &t.repo, &t.branch, t.new_epoch);
-                if digest != t.new_read_secret_digest {
-                    return Err(Error::Integrity("transition names another read secret"));
-                }
+                decode_transition(record)?.check_read_secret(k_read)?;
             }
         }
         let seal = |kind, plaintext: &[u8]| {

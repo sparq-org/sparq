@@ -4,7 +4,9 @@
 //! ciphertext-derived) block id. The associated data binds every routing/scoping
 //! field — including repo/branch/epoch, which live only in the *opaque header*
 //! and are NOT serialized in the envelope (§5) — so a block cannot be replayed
-//! into a different object, chunk position, epoch, or branch.
+//! into a different object, chunk position, epoch, or branch. The envelope stores
+//! a commitment to its key ([`crate::keyschedule::block_key_commitment`]), so one
+//! envelope opens under one read secret only.
 //!
 //! `CommitId = SHA-256(canonical encrypted root envelope)` (§8.3): the identity
 //! of a commit is the hash of its *encrypted* root block, not of any plaintext.
@@ -17,7 +19,7 @@ use crate::ids::{
     AuthorKeyId, BlockId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId,
     Secret32,
 };
-use crate::keyschedule::{block_key, object_key};
+use crate::keyschedule::{block_key, block_key_commitment, check_key_commitment, object_key};
 use crate::sign::{PublicVerifyingKey, SecretSigningKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use crate::suite::{aead_open, aead_seal, check_suite, AEAD_NONCE_LEN, SUITE_V0};
 use rand_core::{OsRng, RngCore};
@@ -102,6 +104,7 @@ fn associated_data(
     chunk_index: u64,
     chunk_count: u64,
     pad_class: u64,
+    key_commitment: &[u8; 32],
 ) -> Vec<u8> {
     enc_map(vec![
         (1, enc_uint(0)), // version
@@ -115,6 +118,7 @@ fn associated_data(
         (9, enc_uint(chunk_count)),
         (10, enc_uint(ctx.kind as u64)),
         (11, enc_uint(pad_class)),
+        (12, enc_bytes(key_commitment)),
     ])
 }
 
@@ -138,6 +142,9 @@ pub struct BlockEnvelope {
     pub ciphertext: Vec<u8>,
     /// Padded plaintext length class (the padded length in bytes).
     pub pad_class: u64,
+    /// Commitment to the block key
+    /// ([`block_key_commitment`]).
+    pub key_commitment: [u8; 32],
 }
 
 // wire keys (§8.3)
@@ -150,6 +157,7 @@ const B_SUITE: u64 = 6;
 const B_NONCE: u64 = 7;
 const B_CT: u64 = 8;
 const B_PAD: u64 = 9;
+const B_COMMITMENT: u64 = 10;
 const B_VERSION_VAL: u64 = 0;
 
 impl BlockEnvelope {
@@ -165,6 +173,7 @@ impl BlockEnvelope {
             (B_NONCE, enc_bytes(&self.nonce)),
             (B_CT, enc_bytes(&self.ciphertext)),
             (B_PAD, enc_uint(self.pad_class)),
+            (B_COMMITMENT, enc_bytes(&self.key_commitment)),
         ])
     }
 
@@ -180,6 +189,7 @@ impl BlockEnvelope {
         let mut nonce = None;
         let mut ct = None;
         let mut pad_class = None;
+        let mut commitment = None;
         read_struct_map(&mut r, |r, key| match key {
             B_VERSION => {
                 version = Some(r.uint()?);
@@ -217,6 +227,10 @@ impl BlockEnvelope {
                 pad_class = Some(r.uint()?);
                 Ok(true)
             }
+            B_COMMITMENT => {
+                commitment = Some(r.bytes_fixed::<32>()?);
+                Ok(true)
+            }
             _ => Ok(false),
         })?;
         r.finish()?;
@@ -234,6 +248,7 @@ impl BlockEnvelope {
             nonce: nonce.ok_or(Error::Schema("missing nonce"))?,
             ciphertext: ct.ok_or(Error::Schema("missing ciphertext"))?,
             pad_class: pad_class.ok_or(Error::Schema("missing pad class"))?,
+            key_commitment: commitment.ok_or(Error::Schema("missing key commitment"))?,
         })
     }
 
@@ -271,7 +286,9 @@ pub fn seal_block(
     let pad_class = padded.len() as u64;
     let ok = object_key(k_read, &ctx.repo, &ctx.branch, ctx.epoch, object);
     let bk = block_key(&ok, block, chunk_index);
-    let aad = associated_data(ctx, object, block, chunk_index, chunk_count, pad_class);
+    let key_commitment = block_key_commitment(&ok, block, chunk_index);
+    let aad =
+        associated_data(ctx, object, block, chunk_index, chunk_count, pad_class, &key_commitment);
     let ct = aead_seal(&bk, &nonce, &aad, &padded);
     Ok(BlockEnvelope {
         block_id: *block,
@@ -282,6 +299,7 @@ pub fn seal_block(
         nonce,
         ciphertext: ct,
         pad_class,
+        key_commitment,
     })
 }
 
@@ -300,7 +318,8 @@ pub fn seal_block_random(
     seal_block(k_read, ctx, object, &block, chunk_index, chunk_count, nonce, plaintext)
 }
 
-/// Open a block, rebuilding the associated data from `ctx`. Fails closed if the
+/// Open a block, rebuilding the associated data from `ctx`. The key commitment is
+/// compared before anything is decrypted. Fails closed if the
 /// key, tag, or any bound field (including the opaque-header repo/branch/epoch/
 /// kind and chunk position) does not match.
 pub fn open_block(
@@ -310,6 +329,8 @@ pub fn open_block(
 ) -> Result<Vec<u8>> {
     check_suite(&env.suite)?;
     let ok = object_key(k_read, &ctx.repo, &ctx.branch, ctx.epoch, &env.object_id);
+    let commitment = block_key_commitment(&ok, &env.block_id, env.chunk_index);
+    check_key_commitment(&env.key_commitment, &commitment)?;
     let bk = block_key(&ok, &env.block_id, env.chunk_index);
     let aad = associated_data(
         ctx,
@@ -318,6 +339,7 @@ pub fn open_block(
         env.chunk_index,
         env.chunk_count,
         env.pad_class,
+        &env.key_commitment,
     );
     let padded = aead_open(&bk, &env.nonce, &aad, &env.ciphertext)?;
     unpad(&padded)
@@ -558,5 +580,39 @@ impl Commit {
             snapshot,
             author_sig: sig,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block that is valid under `k` in every respect but the commitment, which
+    /// is authenticated yet belongs to another read secret.
+    #[test]
+    fn a_block_opens_only_under_the_key_it_commits_to() {
+        let ctx = BlockContext {
+            repo: RepoId([1; 32]),
+            branch: BranchId([2; 32]),
+            epoch: Epoch(7),
+            kind: ObjectKind::Commit,
+        };
+        let (object, block) = (ObjectId([5; 32]), BlockId([6; 32]));
+        let (k, other) = (Secret32([4; 32]), Secret32([9; 32]));
+        let seal = |committed: &Secret32| {
+            let mut env = seal_block(&k, &ctx, &object, &block, 0, 1, [7; 24], b"quads").unwrap();
+            let ok = |k| object_key(k, &ctx.repo, &ctx.branch, ctx.epoch, &object);
+            env.key_commitment = block_key_commitment(&ok(committed), &block, 0);
+            let aad =
+                associated_data(&ctx, &object, &block, 0, 1, env.pad_class, &env.key_commitment);
+            let bk = block_key(&ok(&k), &block, 0);
+            env.ciphertext = aead_seal(&bk, &env.nonce, &aad, &pad(b"quads").unwrap());
+            assert!(aead_open(&bk, &env.nonce, &aad, &env.ciphertext).is_ok());
+            env
+        };
+        assert_eq!(open_block(&k, &ctx, &seal(&k)).unwrap(), b"quads");
+        let env = seal(&other);
+        assert_eq!(open_block(&k, &ctx, &env), Err(Error::Decrypt));
+        assert_eq!(open_block(&other, &ctx, &env), Err(Error::Decrypt));
     }
 }

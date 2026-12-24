@@ -5,12 +5,13 @@ use sparq_e2ee_ng::capability::{
     base_grant, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
     CAPABILITY_WRAP_AAD,
 };
-use sparq_e2ee_ng::envelope::{seal_block, BlockContext, Commit, ObjectKind};
+use sparq_e2ee_ng::envelope::{open_block, seal_block, BlockContext, Commit, ObjectKind};
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
     AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32, TopicId,
 };
-use sparq_e2ee_ng::keyschedule::{block_key, object_key, read_secret_digest};
+use sparq_e2ee_ng::keyschedule::{block_key, block_key_commitment, object_key, read_secret_digest};
+use sparq_e2ee_ng::object::{seal_object_deterministic, ObjectLayout};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey};
@@ -25,6 +26,8 @@ fn main() {
     let bk = block_key(&ok, &BlockId::from_bytes([6u8; 32]), 0);
     println!("OBJECT_KEY = {}", hex::encode(ok));
     println!("BLOCK_KEY  = {}", hex::encode(bk));
+    let commitment = block_key_commitment(&ok, &BlockId::from_bytes([6u8; 32]), 0);
+    println!("BLOCK_KEY_COMMITMENT = {}", hex::encode(commitment));
     let digest = read_secret_digest(&k, &repo, &branch, Epoch(7));
     println!("READ_SECRET_DIGEST = {}", hex::encode(digest.as_bytes()));
 
@@ -96,7 +99,7 @@ fn main() {
         ),
         admin_sig: None,
     };
-    t.sign(&admin).unwrap();
+    t.sign(&admin, &Secret32([10u8; 32])).unwrap();
     println!("EPOCH_TRANSITION = {}", hex::encode(t.encode()));
 
     // wrapped secret (fixed ephemeral seed + nonce)
@@ -149,4 +152,23 @@ fn main() {
     )
     .unwrap();
     println!("CAP_WRAPPED_MULTI_BRANCH = {}", hex::encode(w.encode()));
+
+    // chunked object: root, leaves, then internal nodes
+    let sealed = seal_object_deterministic(
+        &k,
+        &ctx,
+        &object,
+        b"some quads",
+        ObjectLayout { chunk_size: 4, arity: 2 },
+        |i| (BlockId::from_bytes([0x10 + i as u8; 32]), [0x20 + i as u8; AEAD_NONCE_LEN]),
+    )
+    .unwrap();
+    for b in &sealed.blocks {
+        if [0, 4, 5].contains(&b.chunk_index) {
+            let node = open_block(&k, &ctx, b).unwrap();
+            println!("OBJECT_NODE_PLAINTEXT.{} = {}", b.chunk_index, hex::encode(node));
+        }
+        println!("OBJECT_BLOCKS.{} = {}", b.chunk_index, hex::encode(b.encode()));
+    }
+    println!("OBJECT_MERKLE_ROOT = {}", hex::encode(sealed.merkle_root().unwrap()));
 }

@@ -556,7 +556,7 @@ impl Repo {
             new_read_secret_digest: self.digest_of(k_read, old.epoch.next()),
             admin_sig: None,
         };
-        record.sign(admin)?;
+        record.sign(admin, k_read)?;
         Ok(CommitDraft {
             scope: self.scope(record.new_epoch),
             kind: EPOCH_TRANSITION_KIND.to_owned(),
