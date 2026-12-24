@@ -891,6 +891,8 @@ pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
     if col == 2 {
         wcoj_tests::LAST_COLUMN_SEEKS.set(wcoj_tests::LAST_COLUMN_SEEKS.get() + 1);
+    } else {
+        wcoj_tests::PAYLOAD_SEEK.set(true);
     }
     let mut start = 0;
     let mut step = 1;
@@ -4368,6 +4370,10 @@ pub(super) fn try_project_scans(
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
+    // Keep the neighbour-first search for merges with a unique key list.
+    // Two payload ranges can both repeat keys. Use the ordinary exponential
+    // seek across gaps between their runs.
+    let key_list = lk == 2 || rk == 2;
     // A key-only scan cannot multiply its partner. Keep ordinary checks
     // for intersections and for payloads bounded by a single batch.
     const BATCH: usize = 4096;
@@ -4400,8 +4406,10 @@ pub(super) fn try_project_scans(
             break;
         }
         match a[lk].cmp(&b[rk]) {
-            Ordering::Less => l = skip_below(l, lk, b[rk]),
-            Ordering::Greater => r = skip_below(r, rk, a[lk]),
+            Ordering::Less if key_list => l = skip_below(l, lk, b[rk]),
+            Ordering::Greater if key_list => r = skip_below(r, rk, a[lk]),
+            Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
+            Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
             Ordering::Equal => {
                 let nl = equal_run_len(l, |x| x[lk] == a[lk]);
                 let nr = equal_run_len(r, |x| x[rk] == b[rk]);

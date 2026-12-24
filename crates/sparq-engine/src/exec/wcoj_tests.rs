@@ -543,6 +543,8 @@ std::thread_local! {
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static LAST_COLUMN_SEEKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static PAYLOAD_SEEK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static KEYED_STAR_STEPS: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -705,13 +707,16 @@ fn merged_scans_match_materialised_leaves_in_order() {
         let compare = |body: &str, filters: &[Option<(usize, ScanCmp)>], expected: [bool; 2]| {
             let prepared = prepare(body);
             assert!(prepared.iter().all(|p| !p.unsatisfiable));
+            let mut payload_seeks = [false; 2];
             for (i, j) in [(0, 1), (1, 0)] {
                 let leaf = |k| eval_join_tree(&g, &prepared, &Leaf(k), filters, None);
                 let reference = join_bindings(leaf(i), leaf(j));
                 let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
                 MERGED_SCANS.take();
                 LAST_COLUMN_SEEKS.take();
+                PAYLOAD_SEEK.take();
                 let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
+                payload_seeks[i] = PAYLOAD_SEEK.take();
                 assert_eq!(MERGED_SCANS.take(), usize::from(expected[i]), "{body}");
                 if expected[i] {
                     assert_eq!(LAST_COLUMN_SEEKS.take(), 0, "{body}");
@@ -720,9 +725,15 @@ fn merged_scans_match_materialised_leaves_in_order() {
                 assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
                 assert_eq!(actual.rows, reference.rows, "{body}");
             }
+            payload_seeks
         };
+        // The two payloads have gaps and duplicate subjects. Check the
+        // ordinary seek in both orientations as well as the full product.
+        let seeks = compare("?k :p ?a . ?k :q ?b", &[], [pso; 2]);
+        if pso {
+            assert_eq!(seeks, [true; 2]);
+        }
         for (body, expected) in [
-            ("?k :p ?a . ?k :q ?b", pso),
             ("?k :p 1 . ?k :q 4", true),
             ("?k :p 1 . ?k :q 6", true),
             ("?k :p 6 . ?k :q 4", true),
@@ -739,7 +750,13 @@ fn merged_scans_match_materialised_leaves_in_order() {
             compare(body, &[], [expected; 2]);
         }
         // Only the reverse orientation can check PSO on the first scan.
-        compare("?k :p 1 . ?k :q ?b", &[], [false, pso]);
+        // Distinct keys force at least one gap in that payload range.
+        for body in ["?k :p 1 . ?k :q ?b", "?k :p 7 . ?k :q ?b"] {
+            let seeks = compare(body, &[], [false, pso]);
+            if pso {
+                assert!(!seeks[1], "{body}");
+            }
+        }
         let body = ":a ?k ?a . :z ?k ?b";
         compare(body, &[Some((2, ScanCmp::Num(NumCmp::Gt(2.0))))], [false; 2]);
         for budget in [
