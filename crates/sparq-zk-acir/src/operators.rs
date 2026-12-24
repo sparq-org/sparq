@@ -45,7 +45,7 @@ fn row_order(c: &Circuit, a: &[TermWire], b: &[TermWire]) -> (W, W) {
     for (x, y) in a.iter().zip(b) {
         for j in [0, 2, 1, 7] {
             let lt = match j {
-                0 => c.mul(c.not(x[j]), y[j]),
+                0 => c.and_not(y[j], x[j]),
                 2 => c.field_lt(x[j], y[j]),
                 _ => c.lt(x[j], y[j], 32),
             };
@@ -94,7 +94,7 @@ fn table(
         let row = Row { live, cells };
         if let Some(last) = out.last() {
             order(c, last, &row, set);
-            c.forbid(c.not(last.live), live);
+            c.zero_unless(last.live, live);
         }
         out.push(row);
     }
@@ -164,7 +164,16 @@ fn check_indices(
         let first = if set {
             // All hits have the same identity. The reverse hit must be
             // the earliest one and supplies the remaining payload.
-            c.range(c.mul(row.live, c.sub(position, source)), n.ilog2() + 1);
+            // Every source lies in [0, n]: an inactive output row fixes
+            // it to n, and the hit count below forces each live output row's
+            // source to equal some candidate position. So position - source
+            // lies in (-n, n), and any width w with n < 2^w far below the
+            // field order separates its signs. Widths under eight use the
+            // byte-wide table bb already builds instead of a table of their own.
+            c.range(
+                c.mul(row.live, c.sub(position, source)),
+                (n.ilog2() + 1).max(8),
+            );
             c.mul(row.live, c.eq(position, source))
         } else {
             c.implies(row.live, source, position);
@@ -196,11 +205,7 @@ fn route(c: &Circuit, candidates: Rows, out: &[Row], set: bool) {
             selected |= take;
             let flag = c.bit(take);
             flags.push(flag);
-            let first = if set {
-                c.mul(flag, c.not(seen[j]))
-            } else {
-                flag
-            };
+            let first = if set { c.and_not(flag, seen[j]) } else { flag };
             for (a, b) in row.cells.iter().zip(&dst.cells) {
                 for k in 0..8 {
                     c.implies(
@@ -274,7 +279,7 @@ impl Context<'_> {
             // A negated property set binds only the endpoints. Its inverse
             // and the bag union of directions are lowered by the planner.
             for &p in excluded {
-                live = c.mul(live, c.not(same(c, q.cells[1], self.terms[p as usize])));
+                live = c.and_not(live, same(c, q.cells[1], self.terms[p as usize]));
             }
             let values = q
                 .cells
@@ -312,7 +317,7 @@ impl Context<'_> {
             for b in self.input(right) {
                 let live = compatibility(c, a, sa, b, sb);
                 if optional {
-                    unmatched = c.mul(unmatched, c.not(live));
+                    unmatched = c.and_not(unmatched, live);
                 }
                 let cells = schema
                     .iter()
@@ -409,7 +414,7 @@ impl Context<'_> {
                                     .map_or(hit, |y| c.or(hit, c.mul(a.cells[i][0], y[0])))
                             });
                             let remove = c.mul(overlap, compatibility(c, a, sa, b, sb));
-                            live = c.mul(live, c.not(remove));
+                            live = c.and_not(live, remove);
                         }
                         Row {
                             live,
@@ -446,7 +451,7 @@ impl Context<'_> {
                     .map(|(i, r)| {
                         let mut out = r.clone();
                         if i > 0 {
-                            out.live = c.mul(out.live, c.not(same_row(c, r, &rows[i - 1])));
+                            out.live = c.and_not(out.live, same_row(c, r, &rows[i - 1]));
                         }
                         out
                     })
@@ -464,7 +469,7 @@ impl Context<'_> {
                     .enumerate()
                     .map(|(i, row)| {
                         let j = c.constant(i as u32);
-                        let mut live = c.mul(row.live, c.not(c.lt(j, offset, 32)));
+                        let mut live = c.and_not(row.live, c.lt(j, offset, 32));
                         if let Some(n) = end {
                             live = c.mul(live, c.lt(j, n, 33));
                         }
@@ -667,6 +672,7 @@ pub(crate) fn evaluate(
     c.section.set("answer");
     let result = ctx.input(plan.result_node());
     match plan.form() {
+        ResultForm::Construct => return Err(Error::Unsupported("CONSTRUCT".into())),
         ResultForm::Ask => c.constrain(public.result[0], result[0].live),
         ResultForm::Select => {
             let width = plan.result_schema().abi_width();
@@ -780,7 +786,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
                 sparq_merkle_suite::poseidon::DATATYPE_DOMAIN,
                 oxrdf::vocab::rdf::LANG_STRING.as_str().as_bytes(),
             ));
-            let opaque = |t: TermWire| c.mul(c.is(t[3], 0), c.not(c.eq(t[5], language)));
+            let opaque = |t: TermWire| c.and_not(c.is(t[3], 0), c.eq(t[5], language));
             let literals = c.mul(c.is(a[1], 3), c.is(b[1], 3));
             let unknown = c.mul(literals, c.or(opaque(a), opaque(b)));
             let identical = same(c, a, b);
@@ -799,7 +805,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
                 }
                 c.forbid(enabled, prefix);
             }
-            let lt = |x: W, y: W| c.lt(x, y, 248);
+            let lt = |x: W, y: W| c.lt(x, y, Circuit::KEY_BITS);
             (
                 c.or(value, class(6)),
                 match op {
@@ -815,7 +821,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
     let ok = c.mul(enabled, defined);
     Ok(Truth {
         yes: c.mul(ok, yes),
-        no: c.mul(ok, c.not(yes)),
+        no: c.and_not(ok, yes),
     })
 }
 
@@ -910,7 +916,7 @@ impl Context<'_> {
                 )?;
                 let zero = c.eq(x[4], c.constant(Fr::from(5) * crate::circuit::pow2(240)));
                 Truth {
-                    yes: c.mul(x[0], c.not(zero)),
+                    yes: c.and_not(x[0], zero),
                     no: c.mul(x[0], zero),
                 }
             }
@@ -1034,7 +1040,7 @@ impl Context<'_> {
                     .iter()
                     .fold(r.live, |hit, k| c.mul(hit, same(c, cell(i, k), cell(j, k))));
                 if j < i {
-                    live = c.mul(live, c.not(member));
+                    live = c.and_not(live, member);
                 }
                 members.push(member);
             }
@@ -1075,7 +1081,7 @@ impl Context<'_> {
                     } else {
                         same(c, t, operand(j))
                     };
-                    take = c.mul(take, c.not(c.mul(duplicate, prior)));
+                    take = c.and_not(take, c.mul(duplicate, prior));
                 }
             }
             if matches!(a.kind, Kind::CountAll | Kind::Count) {
@@ -1098,7 +1104,7 @@ impl Context<'_> {
                 continue;
             }
             self.reads.check(c, t, rows[i].live, self.plan)?;
-            error = c.or(error, c.mul(take, c.not(t[0])));
+            error = c.or(error, c.and_not(take, t[0]));
             take = c.mul(take, t[0]);
             require_class(
                 c,
@@ -1124,9 +1130,9 @@ impl Context<'_> {
                 }
                 Kind::Min | Kind::Max => {
                     let lt = if a.kind == Kind::Min {
-                        c.lt(t[4], value[4], 248)
+                        c.lt(t[4], value[4], Circuit::KEY_BITS)
                     } else {
-                        c.lt(value[4], t[4], 248)
+                        c.lt(value[4], t[4], Circuit::KEY_BITS)
                     };
                     let tie = c.mul(c.eq(t[4], value[4]), c.field_lt(t[2], value[2]));
                     let best = c.or(c.not(value[0]), c.or(lt, tie));
@@ -1153,7 +1159,7 @@ impl Context<'_> {
                 // a bounded scaled quotient. The product of this magnitude
                 // and a u32 count cannot wrap in the circuit field.
                 let divisor = c.add(count, empty);
-                let sum = c.mul(total, c.not(error));
+                let sum = c.and_not(total, error);
                 let mean = average(c, sum, divisor)?;
                 value = scalar::numeric(c, &self.reads, mean, present)?;
             }

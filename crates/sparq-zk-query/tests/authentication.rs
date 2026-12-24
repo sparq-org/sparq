@@ -1961,6 +1961,7 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         let answer = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).unwrap();
         assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result, "{query}");
         match answer {
+            Answer::Construct { .. } => panic!("expected SELECT or ASK"),
             Answer::Ask(value) => assert_eq!(Some(value), ask, "{query}"),
             Answer::Select { rows, .. } => {
                 assert_eq!(rows.len(), count, "{query}");
@@ -1997,6 +1998,7 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         };
         let mut altered = trace.clone();
         let reason = match &mut altered.result {
+            ResultValue::Construct(_) => panic!("expected SELECT or ASK"),
             ResultValue::Ask(value) => {
                 *value = !*value;
                 "ASK result"

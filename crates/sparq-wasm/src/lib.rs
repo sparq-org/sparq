@@ -23,13 +23,13 @@
 //! `regression_string_functions` native test and the `string_functions_retained`
 //! headless-wasm test lock the `CONTAINS` / `STRSTARTS` / `LCASE` trio in.)
 //!
-//! **`REGEX` / `REPLACE` are the one exception — compiled OUT of the lean default bundle.**
-//! They sit behind `sparq-engine`'s default-on `regex` Cargo feature, and this crate depends
-//! on `sparq-engine` with `default-features = false` to keep the regex automata out of the
-//! browser bundle, so on a default-built `Store` a query that uses `REGEX` / `REPLACE` is
-//! **rejected** — the engine returns an `"unsupported SPARQL function"` error, surfaced as the
-//! `JsError` Err arm (not a silently-empty result). Build the bundle with `--features regex`
-//! (or prefer `CONTAINS` / `STRSTARTS` / `STRENDS`) if you need them in wasm.
+//! **Three builtin groups are compiled OUT of the lean default bundle**: `REGEX` / `REPLACE`
+//! (feature `regex`), the `MD5` / `SHA*` hashes (feature `digest`), and `NOW` / `RAND` /
+//! `UUID` / `STRUUID` (feature `volatile-builtins`: clock from the host `Date`, entropy from
+//! `crypto.getRandomValues`). This crate depends on `sparq-engine` with
+//! `default-features = false`, so on a default-built `Store` such a query is **rejected** —
+//! the engine returns an `"unsupported SPARQL function"` error, surfaced as the `JsError` Err
+//! arm (not a silently-empty result). The published npm bundles enable all three.
 //!
 //! # Persistence is native-only (no `save` / `open` / `mmap` here)
 //!

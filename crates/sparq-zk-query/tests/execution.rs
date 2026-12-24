@@ -446,7 +446,7 @@ fn generated_n0_shapes_execute_with_exact_table_controls() {
                     "result = true"
                 },
             ),
-            ResultValue::Select { .. } => {
+            ResultValue::Select { .. } | ResultValue::Construct(_) => {
                 let mut line = result_line.as_bytes().to_vec();
                 let position = result_line.find("enc = \"0x").unwrap() + "enc = \"0x".len() + 63;
                 line[position] = if line[position] == b'1' { b'2' } else { b'1' };

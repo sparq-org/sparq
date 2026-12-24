@@ -80,39 +80,46 @@ pub fn created_submillis<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x16a96cfa232ff479ca6e03a2a9cd8b155475f7bf889340253688d37b8350813e;
+    salts[0] = 0x188fc531163a25eaf97faad5970943a49815ae0c992fd13f6db3fe0c9c86a34d;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0a191160f365c0d59d131526f9205d58a21634ef97052e63a146b881bfe13f82;
+    salts[1] = 0x25cab561b1f9209e88381e172f44890ebb02d47d1af5f379ed8f87fb915af83c;
     rows[2] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x2766538796c181a9ee10cdb3a6471ef9b655358bc8377820a1ab3633a57fa26d;
-    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x09855860b5f1d204f26fa5aa6065e0040b766b83f9a3ce5a9e6f28e576ff2b7a;
+    salts[2] = 0x2e2d397e66c969dda4ae67d47be6ee6a539e7bc787cad8ebf135897bfe7de031;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x28644af8680ff13d1f039f81af02ee27eb7a4402a7a96d8667b2942af035625c;
+    rows[4] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x300c264f7e420ff57f66b74dfe3883f02d3442d5c49ca491fd9d0f80f8973bb5;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2d2ca150d46a1b278e13be349435c9befce49e89ce3cfe47491b400988b40cff,
-        count: 4,
+        salt: 0x09b54249efa89bf2ca33387494d1fa9c8519ffcb7018f2e7780533dd525e1f27,
+        count: 5,
         configuration: [
             277272422478228926585130490176491669227,
             152177105047372454534567660996376670991,
         ],
-        created: term_10(),
-        method: term_11(),
+        created: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -120,12 +127,12 @@ pub fn created_submillis<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2ebb539a87ff6b464b768341ba6d81a281c6393ad7c70d10b182f3871c521c97,
-                y: 0x2f270921835d20cdc6a62684f80c9341e6f0818eb1fc383cd40a1609d1603f94,
+                x: 0x041cffae42532048fcba1d2cd107bd6da9de6d9eb4926819b24265f47ac0563c,
+                y: 0x0a6ef53fe5c862b59e42ed6c051485657bc776d35c6aa7a1cc94a79559a0e24d,
             },
-            s: 0x05094e2c28caf6de4d362a576f0f8c0eddb8b9ff8e5e0483d87db2127123e126,
-            e: 0x012bce42946a932e9474379ccb6c3648edc58fc71accbd3357defb3bb242984a,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000000,
+            s: 0x05295223f76bcaecd873a227c22ffe04794afec227ba281337b8ec07dc734416,
+            e: 0x038dfa4a346a0bcfc4a6d1a9e7d3fcc05a2b75458afe29b068148b0724e68945,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
         },
     }
 }
@@ -138,53 +145,60 @@ pub fn second_period<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x034a9bb989e594a7300a25d67367a06358b6182fe52de6fd9641ef09ea47ac52;
+    salts[0] = 0x2ab26382fc70a153038ed696aeaf62aca960c94003c6b15d75a652a3d01e930f;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x25b3af9b9b5cd0e8c21f6988ef2d73f5da07c782fb499fa6a3561c5542aeee46;
+    salts[1] = 0x06b58e5d5411e1186b7c82c909f0908f15462b3e6e461803dd912491afd02e42;
     rows[2] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x26abfcfa2ea6a1b416853433cefaeb98639e59440b611e17077e0f8b4e3e948a;
-    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x1f88ce11155225e72907b6bcd9c2803f15e9cb8e3814cfc4be50a0bc408233a2;
+    salts[2] = 0x0adb5f9c70c6f7391048a5fd8ff72b42f131b3a4daeaad5be4df68f6a2e220b4;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x157bfdf5b8ece6d95442a0e030df7a82ea05a53161bbdd5b6cb47e3aa6f8fd3e;
     rows[4] = [
         term_0(),
-        term_12(),
-        term_13(),
+        term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x276846d0e0b68ac4e37662de1a3075deae24b493540fa2998034dce59bce2cc0;
+    salts[4] = 0x0870992e51d66443334b92681407088dd8d846c1dc44314542531ee2f0945f55;
     rows[5] = [
         term_0(),
+        term_13(),
         term_14(),
-        term_15(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x1ffff6108851a4a61fe197f1a76e256846e6509939ad26ec03818f37e20a4d0a;
+    salts[5] = 0x18096d913f0676b5d1816302792698cb0ee3ce2ac46013b2a3ade22c670ebaf7;
+    rows[6] = [
+        term_0(),
+        term_15(),
+        term_16(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x26b892266b36430e57d2f86c4c15ba112b10992f93cc7035ed79eef82e3c3cb9;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x200784e9098e603bc74d09ff08888fae0812c866c4823b4f1f06ad3d23aa0d3d,
-        count: 6,
+        salt: 0x09e51036a1b9a4a362e3da34bb7ae28ca944a58b0c13708e8ce923655f056dcb,
+        count: 7,
         configuration: [
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -192,12 +206,12 @@ pub fn second_period<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x01bada579d548baadaecdc0c387a9bd8bce3e7ed58f5c755dc4e69d4fe4a2304,
-                y: 0x244a9830ce89925eed0852b861fae7bef460ac66c2cbf0ba61765954c8a69095,
+                x: 0x0c29727f9078f0389b8e576c68d9868727270bf56c3f7f061983d85c9896ceb8,
+                y: 0x2cecb579920602766d51d56cba4155f7f3a498368f0db38df0682268798f1122,
             },
-            s: 0x0362cd0792d3d6617690da7ed093f0e543df811a7691b47b450a6a3029121300,
-            e: 0x03501078e327c1c87f03f2d9eec5fa23b26f368ccce033c6906b2fef060335e4,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
+            s: 0x05cfdccb5d8376c93eca9c3ceeb2a95cc2208dfd2f1fc88959258b74995dc874,
+            e: 0x008de556b77ea0c39d48fca337354896f60eccf8bbcfe8f882870d93be1c68ef,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
         },
     }
 }
@@ -206,316 +220,323 @@ pub fn complete_other_issuer<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x0a6c3c690804a0770bcbfb6b37b18ea8599d8d40764bfc2bf40cb8a5eecf5e78;
+    salts[0] = 0x27b214bd879b037000636ae24665d000b8f550a2319f3e8c23aeb1a053167059;
     rows[1] = [
         term_0(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1fd648674d334b21d5274f87d00baef175220c7fe20ec6f20a0bd710c1b0a0c2;
+    salts[1] = 0x2b747a6f653b4dc257d4aa1e2ddd8c84470c6683f240d681cb670b4113ee86ae;
     rows[2] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1f7808caafe94d2d830c88309ec88080b369e66ba8756bb347e36a350334631b;
+    salts[2] = 0x023a0bf4cbcf7b20db649e727b9a63de70cc31c62726c525f242dfa3008bccd1;
     rows[3] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x2bb8fd993046927d35fa01e3cd55ac6fc13f18ec9c83123b8f6b73928bcbc2e0;
+    salts[3] = 0x04df5510a2e97493d8b6e98a5803aa0f051088f49fc4e69c06a451de27d38777;
     rows[4] = [
         term_3(),
         term_4(),
-        term_24(),
+        term_25(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0e159452bbb4001757746ef98d4caec98c5aad1bd5e4f854d19601fd88bd6182;
+    salts[4] = 0x0b30685be4adea5489df9273487c11941e10cafbaab2daa084b6a5af3b643335;
     rows[5] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x076849b5f52e2d1851e75fc0e141c9c8e5dc62eeaa299ca60fbe7386116d5175;
+    salts[5] = 0x20824d98f81381394b34e0b101c5f4873f646b4e5d2f12cfe86da8120e91bc46;
     rows[6] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x19a7e83f947b61e94b473f4c7519c8fadc4ba114d6febe366f5887367da3e224;
-    rows[7] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x0afed3e46a66b2191a283686c8fc436f009f777ea6e6ecd100074d7fc2211999;
+    salts[6] = 0x2c145ca6dcbf44965f2be0c6e88c2315a83823d4690ab568d65296c3823a2bf6;
+    rows[7] = [
+        term_3(),
+        term_25(),
+        term_30(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x1f0ccc438d9e84d93aa713932b3f3e1030664a6c0f37b3a80200b387e83cbd98;
     rows[8] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x06916ebe5f7269bb2b73c2c876443de5d1791c96f5208f26fbf07203c7d4179f;
+    salts[8] = 0x00dbab7beadd1f8446643bfe918dd4b1574247cf1bffd258c94ce78287c90427;
     rows[9] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x266b0848785b7976bd874f6d626668bb2ff4d8d53d11d071ec6049871f890505;
+    salts[9] = 0x051a9ae83af170ee4140540e57a6006f8d0d3cccb0cb91a8e13e93da1deadea8;
     rows[10] = [
         term_3(),
-        term_34(),
         term_35(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[10] = 0x23a3a564147c8c6238164aba6b89cbe451c99dbb99a3c155c6d942868112b809;
-    rows[11] = [
-        term_0(),
-        term_14(),
         term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x295cd866a258c426bedc6897ab42d2b9265f0660c45bb9c61aceb6a4c1721373;
+    salts[10] = 0x07dea28ca7a3d5583ed7b209f7db3ab095ae69b5ea678410fba045d0d630c42e;
+    rows[11] = [
+        term_0(),
+        term_15(),
+        term_37(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[11] = 0x271c0ba2637afcb97572a99f79401dbff6882c23b77ab2e90e558a025183cac2;
     rows[12] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x0df91f69a2318d0c61c9538adbee6ffc52cca08140d348b2549c983d8454fd23;
+    salts[12] = 0x24083305f29b6d69592bb8ef0f430f2cff059661ef17bef70a462ab001f8a8ba;
     rows[13] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x1ffdfab4c080fe3266922b83fc89ce6b6d06f63e2300c091f99170c25784b699;
+    salts[13] = 0x18262ec55f5f473c0fbab0ba740b31300c0703da1cac6cd1a8cdff27adfe3efd;
     rows[14] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[14] = 0x28afab5270fd8be3376690c6522c26ff5205360d8be4768a95265e8c7faf7466;
+    salts[14] = 0x2c3663168a1c8f78d4d064e41837d59627ceda383ffc229d930a8be4deeee230;
     rows[15] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x2ff0b048782070e87f191df6ee11ba0f4492e5a992d3d475e3aafeab9663f566;
+    salts[15] = 0x183acca83e86eb0dd5e4dc7689ac72a319ae9c28e01b0cd4f7c9f4185d6b6f22;
     rows[16] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x261b8266deb3dc8d5bc9deae4b5228e2bf63180913a5c5188a10001491902cac;
+    salts[16] = 0x2cad6057e82f1d588629f6dccef28ffd1848cf9c679fca80d1597bc99789f9a6;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[17] = 0x21e5cb83f09a5627ceffa0d75e12db711cf0e514eaba1619d2e1fd9a1e3f7ae9;
+    salts[17] = 0x24e6b3f6afbf43ad821f3106b174f5dea8464274fd8186aef57027e780d6c261;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[18] = 0x18e888d9a293dcbf94c5b6f3e9e82b5ae3db214de35d864d5cebb72ba44ef603;
-    rows[19] = [
-        term_3(),
-        term_5(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x120c708fd05834d6d8ee1d10919f79d3812407573aa08e4d4412e729b45b01e6;
+    salts[18] = 0x0811972295dbf124d935b5cd4c08cd6fd5e5876967a130ef184ea8a236b2804f;
+    rows[19] = [
+        term_3(),
+        term_5(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[19] = 0x13f69cfefb4977c86a405e09ea7a69c8975f803ba4cbfdb971086620823521ea;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[20] = 0x1894e65a5d791bd1e2b056555ab9dbd86b773f10847a2198567eda335009c220;
+    salts[20] = 0x00f3bfbccbc85c153505c71220e52d7ad7e68acabde119b3a758989de8f3a43f;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[21] = 0x1c7262e3cd6b466be4d1adcc6b183ad3cdcfc38a87fad3e949b90c88dad5b48c;
-    rows[22] = [
-        term_19(),
-        term_1(),
         term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x09fb5489068bb98fa3023bb71c85cc7e9fdd4bf254b656500dd30f6d4c34579c;
+    salts[21] = 0x2a4baf6ac8ab82dc974bdea05f61be00b630c88aeb6f91046e17fa0ecb816772;
+    rows[22] = [
+        term_20(),
+        term_1(),
+        term_57(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[22] = 0x2174431f1d0b387ac30990c5757e678c3790457fa7108841de608e75ed57f595;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x2085f04b5cb13f2cf48be7a09c11317fc43631d2b15221f25c4e51fda26d5feb;
+    salts[23] = 0x2fc0b0d140781d39c3837f1a8d6212d0b97ddc9b52d03183dde2b1841193b861;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x29bf945adab1648eb1bbddd8aebfe3b8a0e38fc5c30974dfc5edb6b3a3896c65;
+    salts[24] = 0x2075cd99f710b1daa7f142942ca1056d6657d3992f380dbbd75de57d988bc8b8;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[25] = 0x223e11ee6fb3a9eeeae6968378c385da5385697638e5bdb8bde19ee9ef4b4ba1;
-    rows[26] = [
-        term_0(),
-        term_8(),
         term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x19d1ac763be7b1bcfbae3672008551f62e270783f625aa12f6ba28fe8611a743;
+    salts[25] = 0x0624f8495903ae602e0619e386c0bb1b47a6b49e8bd5011fd719d484021377a6;
+    rows[26] = [
+        term_0(),
+        term_9(),
+        term_64(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[26] = 0x23c9caaaf34aee5d67f34d15c26ef99fc058b72ab2488217679b496cb1e0ed5f;
     rows[27] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[27] = 0x11abdd776347b68d1206b19ab2ba9ddc4cf7ddc2cece64d7d89c441cbbb25aaa;
+    salts[27] = 0x10d92f90104c217c2cb5979837766c42c8c28261402af5098692bbca29b7c404;
     rows[28] = [
         term_3(),
-        term_66(),
         term_67(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[28] = 0x19b7dccce53d149c985e13503f5015854d05ae98e4b8ce7a56a26d1c98e50c51;
-    rows[29] = [
-        term_0(),
-        term_12(),
         term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x2532bc0821449b9930b99d7359af2ac2e4b1523ab30f13b600de14dc4eada049;
-    rows[30] = [
+    salts[28] = 0x07163690fe210c26d3e3e20d1e0c548a76b1b902456387fa86820a7d05554726;
+    rows[29] = [
+        term_0(),
+        term_6(),
         term_3(),
-        term_69(),
-        term_70(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x08de4c80c20a2ecae0bbbf61520b2b80136fcabf35cad06cdc307d71477bccf9;
+    salts[29] = 0x0cbb3692eed96d6b2558d0b948ba13494393777d2f491718df1f408037ee0351;
+    rows[30] = [
+        term_0(),
+        term_13(),
+        term_69(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[30] = 0x0ec2172cd8661bbbd35367941328dbec66c72cda2a4884309ad7372a6b1464e3;
     rows[31] = [
         term_3(),
+        term_70(),
         term_71(),
-        term_72(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x174669b4ba5050eaf3ea8e093cbba5ea151e78faa9eaebe67b3f67dcb9f24907;
+    salts[31] = 0x13548bf4cbf55a57ed2f8a784316048280479df64049f98b895a6a3a73e0bedd;
     rows[32] = [
         term_3(),
-        term_6(),
-        term_7(),
+        term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[32] = 0x0ebdef507ee274c05bdd9cfaaa3d29a85b6dd412d60605378f1d05fa5a22a067;
+    salts[32] = 0x0218e63ac953876556607355f8d647553977f2f9c94f1a648ca74025da6c8224;
     rows[33] = [
         term_3(),
-        term_73(),
-        term_74(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[33] = 0x2644a9090ee67a2f73bcf80057fee74908a290c24c544b881bfc9254dccda64f;
+    salts[33] = 0x0148ee057442aa57ad8ae1df9d39dfe30bb911bf5fa4e6baedd1bf2317cdf4ff;
     rows[34] = [
         term_3(),
+        term_74(),
         term_75(),
-        term_76(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x2bd5f7d372771270fafb1a141dba42df5e74f6868875112bf64a92a7e73ebb62;
+    salts[34] = 0x0c22d98b0645512f3526f5154fc72eadbf77771ae505ed86d5d41a1418000eaf;
     rows[35] = [
-        term_0(),
-        term_77(),
-        term_19(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[35] = 0x21d8c841b3290d95624bbaaa47a61e2d194a515ce1c425ea067faaa04684f87c;
-    rows[36] = [
-        term_19(),
-        term_78(),
-        term_79(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[36] = 0x280d3234540ae75eab33bf47edf56f819d3d91b4dba990750b00abc63906a53a;
-    rows[37] = [
         term_3(),
-        term_80(),
-        term_81(),
+        term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[37] = 0x2c83fc9d90f9c7d6578d4414c044ba93eef42f15266e8933dac6c6bf63a71a5a;
+    salts[35] = 0x268332bf8e1917cbe95e4a3060fd203c8f06ee51af8f03de980b208ec5fd19a2;
+    rows[36] = [
+        term_0(),
+        term_78(),
+        term_20(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[36] = 0x1c7b34a781afc5d00d55db0394002d0466e20e111263e50b39db49016a11ecd7;
+    rows[37] = [
+        term_20(),
+        term_79(),
+        term_80(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[37] = 0x2fe3be00b65782afeff723c1e4ddbf0c24f1c54de80b388169ee42c668f0f456;
     rows[38] = [
         term_3(),
+        term_81(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[38] = 0x105adb08de0f9385dbb5e8c7e2f9c14df91844468a791ff79c93d89aacaecd6e;
+    salts[38] = 0x00f4650f97998d34f6e78c0ed6538b0b369d0237922f705775f88080af63ba1a;
     rows[39] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[39] = 0x0adb5726d03dd77520662ee411e71deeed742015be8431863e21c36f1e9546b8;
+    salts[39] = 0x2d0329dce47c20d45820caf0be175f5e47b21fef716da624304725b8783aa73e;
     rows[40] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[40] = 0x0d32a52a64652a51427808c7f35f7f0f13a0ece1a1811448507c6c99dbdf83a9;
+    salts[40] = 0x24f0ff30eef1f4702dcf003be82918606a71e64b0a35ce5cc821a20f47584a3f;
     rows[41] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[41] = 0x1f9fb773a0d70e309cc09ddea497116ca735d72647032652d14e026742bc6515;
+    salts[41] = 0x1f9fd3d448e0d17f8758227d9e5e2a365494db322c8ac36d8a3bad6bf119b305;
     rows[42] = [
-        term_19(),
+        term_3(),
+        term_89(),
         term_90(),
-        term_91(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[42] = 0x17f179fcce3c630ee39ce201534bd3d6d8e45befb6793d16bedab88a1826fe3e;
+    salts[42] = 0x2dea3c2f433de35bbbfbdb728357e8fbebcf8640f6884355c2cb8fd5c0a94e33;
+    rows[43] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[43] = 0x00cb6ac667816e75fc2e7045104c50413439b4b201a096a613f8f5ef9f214caf;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2c4c25b55bf5d9ea18b23341fe69e81558434967ccb440b5f83c7c38a58cc9da,
-        count: 43,
+        salt: 0x2ac6e6d9098542b4b6f21cc6f8457c1067eb168260437fbf01a420a1d534de78,
+        count: 44,
         configuration: [
             81751040102631124252141994102191089732,
             92626468325731352517862387140578982301,
         ],
-        created: term_68(),
-        method: term_92(),
+        created: term_69(),
+        method: term_93(),
         pk: Point {
             x: 0x2dc975b9a44654c3f3f062db041ec588723f6582543a0905b3dfee8cbe3ffe09,
             y: 0x28b3c5723e6e310ef051e59ed5438f343f0abcf6319afda048a511f1801cebfe,
@@ -523,12 +544,12 @@ pub fn complete_other_issuer<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2a43346573c61529af194a8a900808440adff8c7c27fa198f531064049488397,
-                y: 0x042b3f6ecd0e422b111da205cbcad244fe2656044f18355183744f3692df918f,
+                x: 0x016286ea9cbf2e3679855e144382b2996ea398ef2837b6e98a8d9b5e1f403f68,
+                y: 0x1680b8e5371bf99ac0fa26832df2677319b36d95a064c73fd3053a3448bc16d1,
             },
-            s: 0x0435f9f1376dfb49598d528195b8a51e80de97677ecd6ad57e4d8d331d848349,
-            e: 0x01a62e0aa4c4165429c7ae7fd12681984d1631e32b81aeda81af1f7749c5f161,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+            s: 0x02e35ea1f62c4cfa81dbc2d49edff44b84520030fe3401d3921fb80988f7edf5,
+            e: 0x01c396ae9ccd34102acada7bd122a60c309f35b89b65fd6dc11b48c449a0eb3e,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
         },
     }
 }
@@ -537,281 +558,288 @@ pub fn complete_no_status<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x115f1a1078477da0f6bd4b3cb18b418e94636c3e6c06826ff677eafd10a9b1d7;
+    salts[0] = 0x13e207c9935031e5ef121e606e2cc553bf764f57ffb25ba82e28c2ceca7e578d;
     rows[1] = [
         term_0(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x11dc7376695a855eec1acb6706a977e45abb48f3662b674f3f6f8d55f369d375;
+    salts[1] = 0x1331c536ea66d228b9ee761e0af1cb6d2e256e8b5737e9522ecedc6bd93f8c29;
     rows[2] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1829f984057145962b636fac499cac70a4b490e2356a8a4d866ea4f865eb12f1;
+    salts[2] = 0x27292f6f9117005695417d39fa631ee1d825dfc5e0d79f5b63bafd2f2a24467d;
     rows[3] = [
         term_3(),
         term_4(),
-        term_24(),
+        term_25(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x037c93bfe16a3e2665770ca83b843c1d3117d26d8ca9d4360d83a63898f29f34;
+    salts[3] = 0x1fa3c5550458450dc2e77b3e9f902cd0b1d330be399b8359d3002914aca1dafc;
     rows[4] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x1bd2206136a30794f7b3e3aa8147edb86b7274d11e3bb41f36bf6fe248f678c2;
+    salts[4] = 0x1c64b1fe18fdb757cd698e63e9af841aaac7405611e7a4f9c59a8bcfd72ac053;
     rows[5] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[5] = 0x1cb992b0d18fb9432faba726d63f435f61fb0e1cf96e15dded55ba76300d485f;
-    rows[6] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x180e4ff62587e928f335c6553857387252aa2f1a29419256cec122ce16f241d2;
+    salts[5] = 0x130db0551e1de4c3d67b3d1c1d04b93facd5dcf1d1d7ffafd76c9b9308bad84c;
+    rows[6] = [
+        term_3(),
+        term_25(),
+        term_30(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x0a7232ca79bdd61ce90096939ce3da3f302fdf1897457c828cf86adf348be8af;
     rows[7] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x18763698de6c81bc95e37547ffca8dce96d4d23e2cf3bb7adc7e8c44e271df31;
+    salts[7] = 0x2cfffd311640daa71e07a5e9b44ab87ff74cd84b2687a124287d6e6e059c2b09;
     rows[8] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x1eb48c40ffa1859965b7c6c17b2b4c365f5bcad2931e825648afbd6390a2b66b;
+    salts[8] = 0x233229f365b323f26b304ba66393a83c85ace643920a90303f450dfc440886de;
     rows[9] = [
         term_3(),
-        term_34(),
         term_35(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[9] = 0x23509561d39213f39168d84e1360e7d22f24c7314ffb4dfd8a80d8913a9a2611;
-    rows[10] = [
-        term_0(),
-        term_14(),
         term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[10] = 0x00ce082e060ec9282c458f945b807bca56253fed3957f0a0dacf2ce5ae6d6308;
+    salts[9] = 0x1d393cf196458efb6301f944c54b6563fb7a9160c46d45d10654e40143021d1a;
+    rows[10] = [
+        term_0(),
+        term_15(),
+        term_37(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[10] = 0x2c6971ff091cdae889f700184cd315ceed6a862a471436361ef4712130db99e9;
     rows[11] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x0d9a697071d931866f2e3217acd78238114d6442e5f3e1e864ebd412544bb425;
+    salts[11] = 0x2d7cfeba3b8d4b791c4b2d915e9385ab83fd08b472f6d36b1f49ce660d420eed;
     rows[12] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x2a940034ccd579b403c2bbb2dad8cbadd00654bc85dc1184a5dd1d9885be3def;
+    salts[12] = 0x11331336248d1730e7e2bc024811f96a7ac985a8d309c90b82314b11c86bcdbf;
     rows[13] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x0f3cbea9cd3e78c6f8c2938dcd8276cf358d62f50afb9c7456f535fa2cf27a47;
+    salts[13] = 0x0131bcc9ae1bafacf763b97f76aad2cfc9b0fdda1d0b842bea1dbbedf8f3a093;
     rows[14] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[14] = 0x0e96885101a58d9aa535703e36a1dadb17e4f1764c442f500eb0817c6575cd71;
+    salts[14] = 0x113ff42a0074dd717456563fb03ea81fba7ffffbcd9faf937a49bec17de49ac0;
     rows[15] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x2d03e808f9cfd12946dabb69b043bbc1928898381943eb81d5900b7dd38f8797;
+    salts[15] = 0x11130cba654fba74d3820f64d9145a4a54002d11fcc09170aaa1aabb24d12e2e;
     rows[16] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x1c4aa3243c585661fdad3d8d6e23843d274dd9d661a6cf961553f88770e5286e;
+    salts[16] = 0x2290f7a91ed585d54f134302e42a98da55ad67044c4ce3f4fdf4a4b5f822615d;
     rows[17] = [
         term_3(),
-        term_49(),
         term_50(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[17] = 0x17afe8eba0886bd6700c6e75d4cfd2083dc93944a5002300e331621768928152;
-    rows[18] = [
-        term_3(),
-        term_5(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[18] = 0x2c30a54adcc935fbc5db608d25caf2b15677a316b88c04e49b0edee161572890;
+    salts[17] = 0x156458164e81eb73661ad26991cd8c1680b709bffccf190b2dc70514ab22a8f8;
+    rows[18] = [
+        term_3(),
+        term_5(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[18] = 0x1202aa4b023792887b3e5554f0b53f48aa6b4f41a969f3d093c5a0dfd88db57c;
     rows[19] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x27b0ef72bc532132078a15093de10064b3ba9fcef72191830e5c921eaf1dda8d;
+    salts[19] = 0x235fd2e9e3cc623d736a22531f0b8c508e8e81b6ecd7e58e6d557a96d4d99d3c;
     rows[20] = [
         term_3(),
-        term_54(),
         term_55(),
+        term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[20] = 0x01e6fa9bfb6e64f30d4031455ee9f9c19878d567a476335e85892be394dd4ed8;
+    salts[20] = 0x0d7f1b5220fda20ce1d3cb22990daa37a2ce2b0999b180134a4e83f2f690f1a1;
     rows[21] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[21] = 0x02cc4bfac354f08bdcff0d60347986837d54da59975e170dbb18cd7f5cb66e36;
+    salts[21] = 0x2435b2269c7ac5b3b66c6467ab44048a6510896b0a2d615f82cbb51e425da217;
     rows[22] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x2455b5320cc44a385ee5bea072990964d25abca9244de3b1546dac3bd753ba0b;
+    salts[22] = 0x0ac5596742be5ee37777d2fc316b19db3befce86a86a9520d61bb10f075f56c3;
     rows[23] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x26a3eda8253c2cd4b9c81365e45b7c2e77644f73d1ceca6efd7f8149eaf8730b;
+    salts[23] = 0x17eb42331611024fc8252b6494ff4f99a99c175d11c0ae5e9cff39b827225e8a;
     rows[24] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x2f7d5c264507ad55e1193bd59f0d20b0899007d359f4156a38a2c540123620b3;
+    salts[24] = 0x25173e9d2cdae9f8f1fc7e1569dbeb71d153acbd0ef471e735daefe739f407f5;
     rows[25] = [
         term_3(),
-        term_66(),
         term_67(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[25] = 0x1b9367c06e3f9b886dfe93dfd377cc362023f9bc6e1909be72c6e5845e164bf6;
-    rows[26] = [
-        term_0(),
-        term_12(),
         term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x16f1ca49de6e56b41646eba87fdf0d952167eadd0e475461bfa583ed01098132;
-    rows[27] = [
+    salts[25] = 0x21a26a9a9948c24362c8c7ca368c2250932464bae38cc149a9d7232d5dd7b462;
+    rows[26] = [
+        term_0(),
+        term_6(),
         term_3(),
-        term_69(),
-        term_70(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[27] = 0x00d4e90f8bd38b45bc0bccdb05b4c0e91f822e29145c14550229bfc55f773460;
+    salts[26] = 0x2812de6373478fe2b27cd0775b88602657681628092a79d69b23810c4dca8415;
+    rows[27] = [
+        term_0(),
+        term_13(),
+        term_69(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[27] = 0x0a0042f527c62fe175661d37f7f2803925b742b683ad0e2b015bd41b342da9bd;
     rows[28] = [
         term_3(),
+        term_70(),
         term_71(),
-        term_72(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[28] = 0x01dd71ff28195df93c2a92131429047d9302bb9eb41ad2d0ae9849eee058b60e;
+    salts[28] = 0x2b0f1851e42b2cbc06d4ea1466f6b1e574f7116821d56f4a8f152317d2f4f920;
     rows[29] = [
         term_3(),
-        term_6(),
-        term_7(),
+        term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x17af22e8e952980b26e82f5eb3eaf46cc82a979c9fb3a494c937bdb5969e914f;
+    salts[29] = 0x0812d8ae4c8fd0a132cfa69fd0753e7878b7a144849a7c9fac201ccb51dcbb9e;
     rows[30] = [
         term_3(),
-        term_73(),
-        term_74(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x07817dbeea9de40127c92c1a3388bbe13fd326c3a094129da3de94ec7487fb75;
+    salts[30] = 0x2ccb8284439e94a6f10178242abc97307912ba1f326cf735e183460d75b81aae;
     rows[31] = [
         term_3(),
+        term_74(),
         term_75(),
-        term_76(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x2fbfe749be2f02d256cb9b5ad91ed9530d3ae9154b605f252b5f93fbe4d05c70;
+    salts[31] = 0x0a798970ab2051f97e5a42090f65e5966fc706b734239bfa96000a7b8595a537;
     rows[32] = [
-        term_0(),
-        term_8(),
-        term_93(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[32] = 0x16f32741e23955d5b4c3d020605cc4458bf7737e35213b7dad385f1e0e8216b9;
-    rows[33] = [
         term_3(),
-        term_80(),
-        term_81(),
+        term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[33] = 0x1a2abf85f328220f4bafe5ce13dea171d85f057a9c2c86b7a1d020ac4c137dfa;
+    salts[32] = 0x179e78e6671dc797c78e7f85608694e29cb5a8ac0ad4ff2ada081f9b6ff4ca0e;
+    rows[33] = [
+        term_0(),
+        term_9(),
+        term_94(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[33] = 0x0fb41b13f160993251375005ade5907072d8c25a2f0e6288f9d0950929bc9f1f;
     rows[34] = [
         term_3(),
+        term_81(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x0ed390d4d3a38063f32be9e4dfa04e1cce056c4b9837ab9f1ff0689ed550ba01;
+    salts[34] = 0x2304ceec6e007623e93908c1006cf51316f0bbdf0541cb5ac38c75f038ccdf26;
     rows[35] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[35] = 0x05fed46ea05bad5dcb0d4f23562caf4627da453fe1fd24e1f8b9d62469c870c5;
+    salts[35] = 0x239691818011f45f5f28b2fc88a798e73fe316e8b39210e8da00c16f5ba6f017;
     rows[36] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[36] = 0x25d9869d1e110cda4dd69e7daeab9f932a2aeb4aace1b41cc7aad54ae7133216;
+    salts[36] = 0x244403069590fabdace434f0dcfe7540eb6c8e0ce581905027a27bf2fddd0769;
     rows[37] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[37] = 0x25edceb74b52a7d9a8f48f1230fad11c9a4a69c5db5880aee0d7b8093d96f986;
+    salts[37] = 0x2f9606a0b030c6bb9fce2949b336c552e2544a0ebf11d79c1f6355c9539b2db2;
+    rows[38] = [
+        term_3(),
+        term_89(),
+        term_90(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[38] = 0x23402f5a70e5e9652888f7e71b33a6b5b25a065ec8e49b51ee95dd8df328195c;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2b8985453320d4e25b6b44f24e61dddc576a46fd9c3eebec3726f36101dc39ff,
-        count: 38,
+        salt: 0x0ab09ccaf6a72afbbcf22bcf63b318dd0554db70c5c2b15a570a7510276756c9,
+        count: 39,
         configuration: [
             81751040102631124252141994102191089732,
             92626468325731352517862387140578982301,
         ],
-        created: term_68(),
-        method: term_92(),
+        created: term_69(),
+        method: term_93(),
         pk: Point {
             x: 0x2dc975b9a44654c3f3f062db041ec588723f6582543a0905b3dfee8cbe3ffe09,
             y: 0x28b3c5723e6e310ef051e59ed5438f343f0abcf6319afda048a511f1801cebfe,
@@ -819,12 +847,12 @@ pub fn complete_no_status<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x04fcce1da4dca52982e2e58b81dc3df78475f5a9383659f78654fd9f771dede8,
-                y: 0x0d504fa7f1451b514f0a4f45d8314bed0b2df640c34ffdbb18345fac9999f822,
+                x: 0x115cb807ec67dcc04a80fd99160bd868356f0515bd2200a2d2729a3b5d24933c,
+                y: 0x1028c95423ead9c2c2d7045bc927372c4a357856f86ae49dfdd200264c3794ec,
             },
-            s: 0x0005746bd34d12d74dfc3c797f47c51fe985d1d9d5ce5293755ce5fcd5d3a82a,
-            e: 0x035b210a079114de129fc69d1fb0b8c52870219c55968e3d4db0013ec77de0fc,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000006,
+            s: 0x04a29fa5692d09d38a4d4a920785fb3759f0b1a16f00bae4fe9ad44c4f33ef97,
+            e: 0x02176e6d3890507ca7a45379705e8c3225ca42768b6f9a41fc88289bd8a6c133,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
         },
     }
 }
@@ -839,35 +867,35 @@ pub fn blank_scope<let N: u32>() -> CredentialOpening<N, 160> {
     ];
     salts[0] = 0x266b223c33138886199738d26c43571a93f007a7350b9928e520b46d9785a041;
     rows[1] = [
-        term_94(),
         term_95(),
         term_96(),
+        term_97(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[1] = 0x2428bbd83f03d0315cdd374f89df4cb84ab84461d4829dfc9d1aeabbc7a4c808;
     rows[2] = [
-        term_94(),
+        term_95(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[2] = 0x0111241425462174efb32462ef25b1ed42e0d6f1b70693ad9e9b7ac54a941029;
     rows[3] = [
-        term_98(),
         term_99(),
-        term_94(),
+        term_100(),
+        term_95(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x0eea0b4248b7008cab5ff40a45947a92a8367bd5f0602e22e0f8650225eabf6b;
     rows[4] = [
-        term_98(),
-        term_6(),
+        term_99(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x0d669777bf2b98adeae814d4bd727e0e164aba2a552462be4bbd5c20776852ee;
     rows[5] = [
-        term_98(),
+        term_99(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
@@ -875,15 +903,15 @@ pub fn blank_scope<let N: u32>() -> CredentialOpening<N, 160> {
     salts[5] = 0x1fc80cd2f0dd02e6f8a4bf3e22872f56935a13fa0ff19401f7b2ddda5226d73f;
     rows[6] = [
         term_0(),
-        term_100(),
-        term_98(),
+        term_6(),
+        term_99(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x1f9c9a20bc09d8e991284b294944ced252d48416022fc089cef752d38172071c;
     rows[7] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x23e4f6bdf958c53954bfb4d20f55f079584cb1669c2654205c834f123c237f0c;
@@ -896,8 +924,8 @@ pub fn blank_scope<let N: u32>() -> CredentialOpening<N, 160> {
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -923,39 +951,46 @@ pub fn base<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x00af5f9a54393c3a216194f3e7246c579ce97d5e6deebd2d4505514729c67080;
+    salts[0] = 0x1be4a5dd2b3bc0c6ec0ffe4c6297378f291972ef11065c8d7667d84ff4279992;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1e6d24f1af0c9265b7e8e67ec92b8ec3ceb2a707b5c612b2cc3bb4a5cf56af4c;
+    salts[1] = 0x137d730fb095f44b147800cd18c8db53051a70815fb3945f26dbf653fd0d5b54;
     rows[2] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x143dc3a84821d87c55422502f1da99758db77074f6239198f770ef4f130d90e9;
-    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x2c8224d59454137f29e6b56f286d2a79e609c76003a90370dc486ae3bf5d8a23;
+    salts[2] = 0x290c5d005de0cf68e2cf9a45df42887f1ef3a2fbefbbbd6622760875bf86b534;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x0cd6f11aa321340267385df4e476e4691802c2e78c2c3aa8adf79b78b180daa8;
+    rows[4] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x2b905501ef65477b5a16674f1d661ad1989e92c13a8338ed5bc4cd4dbe69f827;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x148b6eb553c15f2622352b12b6b668c8700160f2eb6db1afc5178a80be57d424,
-        count: 4,
+        salt: 0x13dce2e7b0e3b38f8240c2d0dd9a83429d8d53d0552c5bed1dab72c33ca10c31,
+        count: 5,
         configuration: [
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -963,12 +998,12 @@ pub fn base<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x293dab58b80017eef46d4375fc5b29dfcfa6f57f44ded3e707ad54ce6b071e7f,
-                y: 0x13839f8871a93a4da19f503dfe06dc4133cf9fc7e5227190d4706c82ca897cb4,
+                x: 0x1b43d41fff9248eada69a037426ef5ce51933df9210ac29563b597c26d8c3180,
+                y: 0x07127137bd69dc27cbe8a75e2c51693ebec305ab3d9feda51d1d7721ebf07263,
             },
-            s: 0x00266687465a80954f6dd03d0dfc840c62891f1fd33779fe6f1ebdfcd675c559,
-            e: 0x019f1b943b707dbacd7607db96c6a1438661e0759569dea59f837e2470b4f36f,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000001,
+            s: 0x040d535f19c0261c61da9dcf4cf2cd9814d2a1282514c7ecdbea563ceef9dc87,
+            e: 0x0129b864c4a64cb81b300a92c16aedb3f3ea69ff195f8f8bf4e2fd69da06cf1c,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
         },
     }
 }
@@ -981,32 +1016,39 @@ pub fn missing_issuer<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x1bd645a130c00182f62151383794e7868906268d46a71e64d7cc13027fe5d147;
+    salts[0] = 0x0cdc16ead64eb8845cc1c58fde450eb82e95cc530fe6efdf70580da11cde1fb1;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x2407c1a4ad771ba23eac5ae5b16ad27eca9b27de0b1dfefd6e1eb1a4ce66f1a4;
+    salts[1] = 0x11f0cc01d1cbe879621833d770716043a7468b938ddd1234e8fe806d1cb7e743;
     rows[2] = [
-        term_3(),
+        term_0(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x2da5221e9a4d9ccd2ce03b7c42fe49de18bea571945947e3103cee316ed992ce;
+    salts[2] = 0x08547922d23726e476ee8c90224c63c6f36718175323644e757b00f44777f1d5;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x28c33768d11cbee1c84da2927e36ef569e17be684a31d17581634fde4f9e26c6;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x153208bd7699aa11f82f8a6f4928060967a3359753adfec06099da417d106239,
-        count: 3,
+        salt: 0x0012432b226652d1cbcca09d1df4b1a87c0aa897f9f7517753c3cb68f67dfbd8,
+        count: 4,
         configuration: [
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1014,12 +1056,12 @@ pub fn missing_issuer<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2518efd66929b262ee1473f4dcebcd41f488a06775bb464b297b1e1d5671e1dc,
-                y: 0x01ee73e2eb3a410a6c5815ccf799830a18eb1e8c653ae2144dc90bd2002a7f7a,
+                x: 0x1187115b2a569e73eb117a75364929e66d8e5f8833a84f88d42ef6e349ccd86b,
+                y: 0x16d9c469803666214befba8c9969f701ba8ac8c5465d3e22ea1f348ad68d8f26,
             },
-            s: 0x01c6307cbf9dfe4faf95e0b70f50fd9ef3d51ba64bc13fd6dc996dea5ac92cfc,
-            e: 0x00cdf4d842003441289d3f5a166c4a3d9a5c5f968c2d98c7b7386dfdc4b1931d,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000006,
+            s: 0x00885f705f67b4a489b1f9e69f5c6f42e0c41e691cc0e5ebf680e8ba6e0473f8,
+            e: 0x03ae5a687cd10b29832920a10b6d6984832172d03c3cec7a3d0eda4513a2c1bd,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
         },
     }
 }
@@ -1032,38 +1074,45 @@ pub fn issuer_two<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x179eed46643bee83e05ba8e656ad7873c4cdbaf7433f05e7a0ba590427756948;
+    salts[0] = 0x12fc7a79005ce2b7d60947dfe998e1c5f536faf5f58b10d84f3446e0486c8a1c;
     rows[1] = [
         term_3(),
         term_4(),
-        term_59(),
+        term_60(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1f17afb15b699824d4bf695aed1e1449e959462e864112da6cce318cca5648e2;
+    salts[1] = 0x12889ca5c657a9fd9e0b32a2633f46b3794b3404e934d26817a1444ea5459ac7;
     rows[2] = [
-        term_3(),
+        term_0(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1367c171f936fb83ded1ebad0b168c0483ed00063613583d482ab77a49724258;
+    salts[2] = 0x0629580daeb8b5b2a0a4c7a9ce1651b2d4be43251cbf76774a29aee42d715054;
     rows[3] = [
-        term_0(),
+        term_3(),
+        term_7(),
         term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x23c65a2a46e5fe734071128d09e67456ae73cec1b728e9eb7643805a65002ded;
+    rows[4] = [
+        term_0(),
+        term_9(),
         term_101(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x132ea36b9f95dfdd46b7b510d5c5112dd7cdca2d84c7f11c5b4923c0e76fe4e0;
+    salts[4] = 0x188a41f04368cf89504294440015138e67530a3695fda7fea370e55c49423b14;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2e8bfa43825b27482818aa175842153e6bfcfcb8ae9f99493ce7656b0f8b62b3,
-        count: 4,
+        salt: 0x0dee9b47c44840e0d39235e3930d30577d57ca992043523ab990f2a50456cb4b,
+        count: 5,
         configuration: [
             95427765927010631529210150755582400489,
             69031426661869613457672999605319582689,
         ],
-        created: term_16(),
+        created: term_17(),
         method: term_102(),
         pk: Point {
             x: 0x11de99fd98c5246578f5a7b4c2ac04c759e3bcd020ffb25fdb142e66789a3162,
@@ -1072,12 +1121,12 @@ pub fn issuer_two<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x0627e1f9038362e57ac8525a62ca3595f4b3f661ae6bb253ae028c322ca71b4f,
-                y: 0x16ad86f97bd97c91e58d8f501915f5321abf6b8813304823599f36245a608037,
+                x: 0x262b2e8a75b5c9b6aab0b2e6d89f440cf1a512975f1070b12d0c765b75d9f8ef,
+                y: 0x2cd445049437d0555f930ac26bdc8a7c07b618b8f8aba18d5c2e7853711cf184,
             },
-            s: 0x046124cddc2ee1a074b13f06ea213987e6bb113d0737a25e36e4df1cbdbc51cd,
-            e: 0x03ade480de2acc34ff9b4a254d4cd523fe80a55936d305343750006637bddaf0,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+            s: 0x01e39da5a5dee6329913e8090128e67accd857f4f16694a0728cf43817b362b0,
+            e: 0x04302e57433f13559f4a1353802114159968c5eb0ddf25aff1ab25477578f46b,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000001,
         },
     }
 }
@@ -1100,7 +1149,7 @@ pub fn holder<let N: u32>() -> CredentialOpening<N, 160> {
     salts[1] = 0x1443e06f7982f85c7cc66ba4aa0417ed33c50f58a72d6d1430420eb648678581;
     rows[2] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
@@ -1108,35 +1157,35 @@ pub fn holder<let N: u32>() -> CredentialOpening<N, 160> {
     rows[3] = [
         term_103(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x29ca89eda1ef4223a35c1dde753755bd2af686cc1415d498cf4cec754bd3d6b2;
     rows[4] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x1449deb0173aa0a90af18ccd2ce76b6147ce3a389d34bffe4d6a81f7a20350fb;
     rows[5] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x061d73cc5ed37dcbdb2efa82aa96492c40495cf1aa450f348227c46103f5f60b;
     rows[6] = [
         term_103(),
-        term_95(),
         term_96(),
+        term_97(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x0004b07b648d430f9d26201ab6f376a73acca945f665fc45357f3ceab468cfa4;
     rows[7] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x0bc7dac773fac59ae442bcbbaf92b1032a50080512fc4227a4f79d7e296df5c9;
@@ -1149,8 +1198,8 @@ pub fn holder<let N: u32>() -> CredentialOpening<N, 160> {
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1186,7 +1235,7 @@ pub fn holder_two<let N: u32>() -> CredentialOpening<N, 160> {
     salts[1] = 0x0e20d933c4208fbe55c1b9cc26385aba5230cf298187c77d9f332797e5296d43;
     rows[2] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
@@ -1194,34 +1243,34 @@ pub fn holder_two<let N: u32>() -> CredentialOpening<N, 160> {
     rows[3] = [
         term_103(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x0de825a754912927ae5afa13ef379c6513a4ebd58586ec6d664cf72e6565c1e9;
     rows[4] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x00fe4ee450f5596ff82b4f59b42664f5c2c7c95d0ebce4f4d6f708c146e8d2f4;
     rows[5] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x21e48510d6363e78805d4387e7f3210437f69bb9d8df79a125cc91e4f8addc4e;
     rows[6] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x0a7045c9d953ddcab62b82328d6bc9dc4dcc912189e7d9949d0c6edef8d5e59f;
     rows[7] = [
         term_103(),
-        term_95(),
+        term_96(),
         term_104(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
@@ -1235,8 +1284,8 @@ pub fn holder_two<let N: u32>() -> CredentialOpening<N, 160> {
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1272,7 +1321,7 @@ pub fn ambiguous_holder<let N: u32>() -> CredentialOpening<N, 160> {
     salts[1] = 0x11c9b77d1b0dcfde263ec7bab20838d30b08f66bb1b22bc5a7821749a577b3f7;
     rows[2] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
@@ -1280,41 +1329,41 @@ pub fn ambiguous_holder<let N: u32>() -> CredentialOpening<N, 160> {
     rows[3] = [
         term_103(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x1762477a7e4b782789f075cb8694e16af3659dc67f6855adc3991ec1f788bf54;
     rows[4] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x01eefe2fd162788b2b6484544cc769065b3b9365a85e23001a87bb1b443c9f23;
     rows[5] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x228a4596244deec806afc7c4a661f01f3b1658ec19f212a6c5e057c2c0e0c7f3;
     rows[6] = [
         term_103(),
-        term_95(),
         term_96(),
+        term_97(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x08fcbe3ef32a6a1eca3a842b4949bfbdc554a318c6a7212fd6c6a891dac2c0fd;
     rows[7] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x29f012123882b14aa235d2d780f62a9f5cdce2fdbc0b1286c8cc5697210c010b;
     rows[8] = [
         term_103(),
-        term_95(),
+        term_96(),
         term_104(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
@@ -1329,7 +1378,7 @@ pub fn ambiguous_holder<let N: u32>() -> CredentialOpening<N, 160> {
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1372,36 +1421,36 @@ pub fn bad_holder_type<let N: u32>() -> CredentialOpening<N, 160> {
     salts[2] = 0x1f330e2660796446042a724f033c9e52817dffc98be723b77b02f6fd9d1a270c;
     rows[3] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x08788d8235ac047a474e988cd285fbf8c915f1441188f49eafa7e78a3c4d057c;
     rows[4] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x197fa719cb9c1161eb4ff1286ac14dc686f36fe42c19142764ad26dc24bc10b2;
     rows[5] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x0c796699c80fc2720504b41b7a082124948393cb52738b327e84e83beaa1ba3d;
     rows[6] = [
         term_103(),
-        term_95(),
         term_96(),
+        term_97(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x1a60db3c6014e01688994f85a28ac1fbd4768aabed634d23ee3138f43661f0a1;
     rows[7] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x2c8c78e41de435336a88b0b532b7b4ee6c4c68b36389a3bb947f0654f6f9973c;
@@ -1415,7 +1464,7 @@ pub fn bad_holder_type<let N: u32>() -> CredentialOpening<N, 160> {
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1441,53 +1490,60 @@ pub fn validity<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x17a9ff64ad7e864ea3231601af714e4a3bbccf6afe2602e377326b20e05a7bb7;
+    salts[0] = 0x2ec04d621c1a1191f1f44d2720eb71d32f7e2674acb4e49859e151a37a7d14bb;
     rows[1] = [
         term_0(),
-        term_14(),
-        term_36(),
+        term_15(),
+        term_37(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1b780c326bd81cbdadbc6427b94c1ed5fa82906a25c33f3d86e7ec39e759504b;
+    salts[1] = 0x1c7dadc78582bd6dbbb2aeb1f38f54ad966c6d00c22f7061cb8b871b19e32e7f;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x24729e404b337f0f1e51b0b96e04a1e30738a423863c860acece3633d7968c20;
+    salts[2] = 0x08d2790838f7711a1a8fd1336f7ad58a689f1b476a26b8475fa90a42748193d4;
     rows[3] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x0745c50c7a4801eed3a93e03300b617ac01c39728c4067f8d4c7aeb25ee38b46;
-    rows[4] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x10a1a10b8199b8925fadcb1c66765266c356b52e54c46b5c437fb7ee97ea14ce;
-    rows[5] = [
+    salts[3] = 0x0fce8f0d99efa794f59462dd0b3682b2e6771f266cdede38821ba2a1ab825deb;
+    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x14335b424c5eb44442f44e928ad7174b354292def5ef1b30853ba6b77a5b1841;
+    salts[4] = 0x1048c4378b57741e8d85774525d344d01e38e6ef33079765db4388d003f8d38e;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x015a894525df569abae0f9ea57f147c9b2d6b1a1ee553b294a523b850ad1ecd6;
+    rows[6] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x2e0d19a2516a3ebbdf935a2bb76d7e8ba6227dc740779809d590f87caf8dc64a;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x227e4188725fcd1aa3aca08849f10b0c6060e0f6019c58b8e7e89372e313b089,
-        count: 6,
+        salt: 0x2f4464bb651614040192c898911cb2cd04ae6d96adcb7f36d44f277a9c25999f,
+        count: 7,
         configuration: [
             67943675337990491341021257839074782581,
             139850209255292907001800749537196566186,
         ],
         created: term_106(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1495,12 +1551,12 @@ pub fn validity<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x15afaad49f08ec91315c69689d70da87b0e65b2cee4041a0e3854fa4ebdfd130,
-                y: 0x0c4625418cdd304678c8d9cce545d35a1078e98d90f70c6a924030d060cdaf5a,
+                x: 0x19ed995e839f8dea53e8181129e3b9ee59b67762b6e7580bd9b05183cae053b8,
+                y: 0x009e9940f6481d53962816dedf7efce9bfb61b019dc79e0e08397c50968c6140,
             },
-            s: 0x026674bf22d9e58698ce37dae529f0f4d25cdc5bbc86e9059cb48a1400028c40,
-            e: 0x02a39c7d3d8bf0a377570582bc138f51034f83519cf3e3ec994ed2294bfd8b4e,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
+            s: 0x05dda3cbed516ae47fce6bba1fa566539b51ad30e4a8a77d258f1a5e8ec58a2d,
+            e: 0x015820bab328ca6931d29c2cdbefb0cea7087177d8bb46475e93617a803e7d1b,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000006,
         },
     }
 }
@@ -1513,46 +1569,53 @@ pub fn from_only<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x020493f9da7ef64f3c19ecfeed0a3e02ca9668bd4c61399dea70c5b54273dbf2;
+    salts[0] = 0x25885657a4aebe1ec59223e094aaf9b7560dca5fcfb13ca28cc84d636a59b934;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x29c9c47960f5a2b7da6dd1a1ff8c642c722cae2a4be10f4c5e1eaaa7bad92d6f;
+    salts[1] = 0x138990f68ec7e05eb5fd2f699e315fdb51734104fd1594c6fb3fe60c0936ec87;
     rows[2] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x06e384cdbc16a5533d7a756e93182bf7e2aa5944f366202852eb2ae955944be9;
-    rows[3] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x03d29a5e963342288c5ddb3c65d9822b7b833d976d832b39ae6058b21499e84f;
-    rows[4] = [
+    salts[2] = 0x2e8bc93b1d8722b4668a4f439f6cc06fde83f3edb2dba2cb4d67c9a216329970;
+    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x26de00092da7c5356ba85381ed4fe21dc26a78648ca31ccfa57f9959e97cf7ff;
+    salts[3] = 0x177dd6f7d30c12a4930141c856a4299b0296240e87c91ee71abb1cc3ba577e60;
+    rows[4] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x14aeb107e3f490f1994bb52ce2bf2ea16bb82b2af8f05827fb3515ac24860a2e;
+    rows[5] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x0d7f9c9d88089fe3979d964fb685a5eb5584e4672e04f8f6ab9badeceeebebbd;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x02bf350853694f6f21d0278934e6743c00dc0f555c88b339b6eff3219513f98e,
-        count: 5,
+        salt: 0x150f58123938b555aedd58f2080090c70f14c6e6abe61caad28c9ae423377524,
+        count: 6,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1560,12 +1623,12 @@ pub fn from_only<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x00f8243d5b3e97eed93ef93980d567e679825e76dff3ed131e2faf007899d8e1,
-                y: 0x160626ae9c2651f84ec3a1a00255a2c67ce50c64a1b4a78dce73d2f805baaed0,
+                x: 0x2fac468f559653e6ac42f583acb884faf1fc8f095d692e1083c452b7976f9853,
+                y: 0x0983a0de3ab842adaeb631708472a61cc3b319a86d5a94b735c90b39df6b0ac3,
             },
-            s: 0x04a355b47e3722a61472907b4844ac9e08c1afed6c88bb2dd975f16a442defa8,
-            e: 0x0035fe7051f7b8f8c1426d5d14943792e0e18a8bbb32a5b09cc48142db17015d,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
+            s: 0x055ccdb619611dad70c2945c653c970cbf174e3dcc38fccde1312c8a718c2e57,
+            e: 0x04e7846745543448041e8d0381bef046498c9b1c4cc8dd5b052d1e2e562cbaaf,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
         },
     }
 }
@@ -1578,46 +1641,53 @@ pub fn until_only<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x0e12d47dba113cb69c7ca537f2951150d21247f7c096866d4a8047379a78d6c6;
+    salts[0] = 0x25a201acfa1b99e3a14b270294326abfb5a4b3dc3ba5cc7ee58ee887a63b3caa;
     rows[1] = [
         term_0(),
-        term_14(),
-        term_36(),
+        term_15(),
+        term_37(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x254bb2d494daed4f6b86cae40b6e7d75776f86416ed39bc55d8268c15e25b8af;
+    salts[1] = 0x2774204e78a9f5c0df3f94440ac6d3f74f5a82fe6f5e3da4105c3a8961c0441e;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1dce15f5b10be4dec6daf0f3a066fcb5865bec0a5cb4fc7b2ef93de34dcee045;
+    salts[2] = 0x29020cf09c4eb0de8010b0d3c99bd5aade80636aa17e1cf8001af8024468f05e;
     rows[3] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x28a17f290c279549bd37f7735fa8c9c6a6a75f9f6747a1d821a3e0b80061c24c;
-    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x08ce8ea7599ee2bd266ba75f424b43409badb8462d6f6fd3744babcb8a5192f0;
+    salts[3] = 0x0907cd4ba4f63a24150124c3d793f5cbc750a9c97ff52b15ae58a7f939d04deb;
+    rows[4] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x0fe8b59a82679e348ab3b900875d0f6df45bf18e3296ae0c35c1467ccd65b33f;
+    rows[5] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x17ae15463cb11ba404cde280cfd84d4cf868bfd7fb4709621270c3200978a9c6;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2a20ef8aa61aef93ab3c4d4aba040f54a221ae69a43ea4936a3ef04c60180af8,
-        count: 5,
+        salt: 0x2e9fedb8a85d11efd68e03690596e2b4b84b9fb8dc5988f9018ea856f027141d,
+        count: 6,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1625,11 +1695,11 @@ pub fn until_only<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x1899041cacaff52344ad2751ad05d3bfa04d8332b00c726f6d4aa62688534f2e,
-                y: 0x2ac45167ac02962e456624455f9ebe298d8a40aa1eb699af902dfbd8cbd4d2e2,
+                x: 0x16efce101b5966dd6d7299f3e33b1d4ed112ab53dfdea0a282d8de3e7691b74d,
+                y: 0x1dfafe0c33018f845e0180e1eeb6e9e484627f507de1bb38af203c818cf13eb5,
             },
-            s: 0x04521ac41e501161dd1e818c98bb400830e026126461792671d343cff4e504f9,
-            e: 0x0035b706c93ad7f2400f2bab774b76aa6321ebf74dda31e32cdf3c1030f22de7,
+            s: 0x0333f9cf1e44dd2209cf7b9cc36c22d2757d4e51e47bc76a15e6800f3ea75b0e,
+            e: 0x017ce2c0bfeae1820db4e4e37a940866b2436c4d07e3771069ce8a760997c5f2,
             e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
         },
     }
@@ -1643,53 +1713,60 @@ pub fn equal_bounds<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x247dadbdd6aa4441764fcff4f8e5114cab3dd34a6724c4b779d61994dc3eeb4d;
+    salts[0] = 0x11c196313f7cdea9dd9d50229e6700b8c3b126ed08dc91004910d896da55c137;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0a7faab89f42835b796115e3c936d7564bb63422135a9755d760902ef1958e6f;
+    salts[1] = 0x2d997e276937eb780dff87e7b5809df592ac3dbbbe0e1ed7ed10ff7de2b32548;
     rows[2] = [
         term_0(),
-        term_14(),
-        term_68(),
+        term_15(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x13a1ff320296e97dec1eaca4f961badc3989ce90c59ff768783dc83d700b3013;
+    salts[2] = 0x02b8dee7a01a66b3c61fbfa69790292429e6128c36cbef05a79f861388195b76;
     rows[3] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x2477f38bb67df5e0700a20d3e41b4535f2d8dbfe91ff25fd91e29bea6c055851;
-    rows[4] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0635e14ae2b57d5b06f93b2784de240194fa4667d7ff31e8e9a82dc096a16854;
-    rows[5] = [
+    salts[3] = 0x23f0bd759f7c4a53e4b0464a941981c09abef158ff341aba72db8051617a39ee;
+    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x230d4fe34a9cc978ae2b947ddfaa9ca989017e0f3e85fcb206120025448a977e;
+    salts[4] = 0x13c21ecaa3d43d8319e4ae49d51f9fa3f3c31d69fcca85dcaaed408f58022dbe;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x054be86b0d32638e4a249570b8c28d9191a8785c3ce26d564c5cc62c0c3057ab;
+    rows[6] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x2b2b298173d2befbf35459ea9df621f4d5f049bba5a395db592fcb63d27c2454;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x05d8488697cdc5e3e0882e7d6deb3386cde82aa4a9d9e3d2479625389ad1f05b,
-        count: 6,
+        salt: 0x07caffc4b52db6f25d312baf7f61c286507779dff021e1657e8a578f7d87703e,
+        count: 7,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1697,12 +1774,12 @@ pub fn equal_bounds<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x10ab162355865d0932e4b5cefc7c13ac2dd659d7074f4045076862edde17990b,
-                y: 0x00329d861e8f858877b44fe165e0c72754c044445228d11e75f3ae9e06db2b23,
+                x: 0x0fe9dc3e0ec6f910df5dd52c7f789d9f0538cdf9f52847c50066367d63be47f0,
+                y: 0x04d72e92cc05cd9d2b0483b7e460864eaa9fa102a6981dc8672495f2768cdcf8,
             },
-            s: 0x03e47e5f4c3c73ddf8916d32aec8fb767d03224314b119140d9afc1fce4b6e87,
-            e: 0x0234df6a9eb47f636849a5fa9bb1aa693d267a258ee647c7208ddf1e0c1924c1,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+            s: 0x0249beff6c55657cced591913ce10a8018167f29169d8f9d169313bf93728411,
+            e: 0x022bc8b777f7e5f7453d1329a2e00e279c5f7fcd6df08e085c6f9d50cf573a93,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000001,
         },
     }
 }
@@ -1715,53 +1792,60 @@ pub fn reversed<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x2746759967fe4be28decc1792b5ad9c4c241d6510912d3e91eac414239b62d6d;
+    salts[0] = 0x29755d0a415a197a539fbac39d66f9a96165a8a938d746e95464767fcc371163;
     rows[1] = [
         term_0(),
-        term_14(),
+        term_15(),
         term_106(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0397045450553d40a72d9a0d7807ad7397da0c6bc517c7024867cde2fff50743;
+    salts[1] = 0x17553c5f11c7b5921cf164629033a0f3406c4d63bf648fdca430356381012f10;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1e46d0307bf2dbc60a9b26f0117f36668d123bbf0a33d86c67a390a33ee800a3;
+    salts[2] = 0x26f5427c670daedf71af89d680069906089ce20518db9590836b5b68db573d41;
     rows[3] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x270314305d9227b51a2b191e5b1a5c1aa746e55a7bd71ffb5f924beb1641c0fe;
-    rows[4] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0ee1b25256b6772fd7c60032a7c8ab67bb64f509e85ec37d02f68924eadb8572;
-    rows[5] = [
+    salts[3] = 0x119bf24ece5acfb0b17cbc77cb2dd12f26f464a4b07a0ff773bacf2610f7fb34;
+    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x11b639e2176c283eed448eb5ba3a83e642e01c7d3934d278294f6cc20ee4c701;
+    salts[4] = 0x28a04ae7cb9b3ac287ef44cc1df5953634c0bb9f3c0cfba329b1921508650a0c;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x049d8649d0fd17c77ea09cff7380fd85ecbaed7be5ac8dc50b653c80dbde0831;
+    rows[6] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x1cc7cf0f0cfa19df2a91f2d6bcdbd2379b959b344eab3d4ba4e89e0302ca2a40;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x1ea8f65e348f42ae1a2d03eba127ab19836acd3f550e74906b9ed6ef76e2a26f,
-        count: 6,
+        salt: 0x2ccf15e2886cc01c8e19800f79644128392548fe1febcb20bde89d1e25af0edf,
+        count: 7,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1769,12 +1853,12 @@ pub fn reversed<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x21e25a4d8a74cf87294f51a5aec1d55ac51e9bf5caa4fdc6f7b963e1d39aff07,
-                y: 0x20d3fdaba6d52f2f0d319e3f9f5b7148dde669eaf4afac84b5a70bce506e3a3a,
+                x: 0x0ef429ae53007580ce688b2e8ce0820c1ae92bf7fa4741a256caf8ee5f18864e,
+                y: 0x2bfec3a28c9599436b134dd39fc9eb4c283d78b8430debe2ac1583832f8458fb,
             },
-            s: 0x02d00f01c969f27ae69c108da8c4fb2a2eb6e1b7b5fb6afee589118ecccbeb8f,
-            e: 0x02bb8d024c8bac4d7aa56758887190b5bf2a6725a2ceb73ce1425e273a175157,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
+            s: 0x003dd33c01e15a8d2a557335894b532bd3874576b1fba5bcf5ce6420daffaaea,
+            e: 0x00f690e600fcfb90d5168aa450a3f8551c3207fc611c55a97aacbfda6f446504,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
         },
     }
 }
@@ -1787,53 +1871,60 @@ pub fn bad_until<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x10bf8265669f80aaec4bb92c1d50d2be76ceb37303eb8ca363597eb5c1f15f07;
+    salts[0] = 0x0c8e9a80bfbe832e3f8e80fce9f2d1661045eb460cbc66d12bdcc19e267c0028;
     rows[1] = [
         term_0(),
-        term_14(),
+        term_15(),
         term_107(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x211274c46c112b3aeea60d4852c19339a0db5d2b3ccbf1f851fcfbc9e4b1538e;
+    salts[1] = 0x07710f2a04bf5fa92ef55bfb418a56e62fcfa7c8be00bd507f51c8e6b7ee8e74;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1b89267ff129365250402e0960f7c56237804cd1af1758d76a4fc174a4235c9a;
+    salts[2] = 0x0085deb5a2813a6da0e86aa7aadbe4c6c98b0cf8e726261811d491fdce96388f;
     rows[3] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x27f5b14771a3c13609841212974dc344cce9cec0ef91b20df1c510a14c3704c3;
-    rows[4] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x05fee37025469b5a91b8c88970a57df810f52c51a7dafeb128d417de5520f723;
-    rows[5] = [
+    salts[3] = 0x12d9ce464d99d71a54d2416b60569eabec0aae34ffbcc2732e79cf11180100c4;
+    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x18c64e44d37661dd42a27db17d7d0e804213d3b298b06f7816e19be2ee912679;
+    salts[4] = 0x1b5bcd6639f9887f2e9e0cb01ee76b4d61ee0884af5e3c4cdd5115a863730ab1;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x0964a50382748be51e44d85dfa6cdd13ddecd7de7ac67534b846203b7df94364;
+    rows[6] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x10659ddbc99af8fe02b756582506c6a7316c8203839cc578409bc77bbcc6cab2;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x24d0b098b471904c68ebf040645ea5ead411e62a3edd0f4d7dffec70f2834917,
-        count: 6,
+        salt: 0x0d468bb8749e2333bbec37582fdb8022382e17abf7269d76433253ce82ce455b,
+        count: 7,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1841,11 +1932,11 @@ pub fn bad_until<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x171cf182dedd1ed6c81f01f08478c6910020ff730662165478773da4c5783687,
-                y: 0x211922a881247a95fbc29331790ef5800053b6afe39f3aaa0ae4896f906a483a,
+                x: 0x2a736bd0e4e4b4c7ac8ee8ad04e122a21fac1c2d93a117dcda1b27510acfb943,
+                y: 0x26fb8968b6ea0fb57f2b3bd7bde876bfc3fd22c359f7408c5806be046434d90e,
             },
-            s: 0x04f81591845c8908eaf4621667ab0179ee373ec3e451d210b2ad8716cda5b02c,
-            e: 0x00697ca75fc35f65f1bead39ef99533940ab815da39c968b1ad535944207a935,
+            s: 0x043e65d7a8a54f7d10d4a7935c2bc53af253261ad94636924b19e591e180e3a7,
+            e: 0x037346095917e003347f410ee1ce9e24564e1f6fcf5d008b08f2b5a099591bc3,
             e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
         },
     }
@@ -1859,53 +1950,60 @@ pub fn wrong_datatype<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x29582197c949f6b910dabeaf284a8414d2079e7b1b45b45127075371f0239d6b;
+    salts[0] = 0x2bd390bd96b19db8b9e5ec3e6f586f3fcbebc031ae1681f1708fc3b33fab79e4;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1479e7ee9fd803fe8e2ab72baa9781b7782f85739ffa094b23217a5726748976;
+    salts[1] = 0x089f44b669a8e9895559e8a44da52f3c9bdde0cb94392dbc238d6ca50b1d4d6b;
     rows[2] = [
         term_0(),
-        term_14(),
+        term_15(),
         term_108(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1d63b737a36cc53c2692f249e70e74193708ff876d1cd3ca5b410d504b0124ca;
+    salts[2] = 0x000aa8291df27548d0dba679e14a56d7121c9cb2c9ac9b49df63a4e30955b51f;
     rows[3] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x19e9ef12b38a036e28d31787f721a601d5e59ab5df28e4bb03a3bf1620c1cce3;
-    rows[4] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0b37bce45b8847c625d4a77e93617a0d014d6a3ec364f9af1b01cf7be17dd8af;
-    rows[5] = [
+    salts[3] = 0x29794d57030363696f4f72810f421ce467ab9101beeaba11a88a23c60da727f7;
+    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x253e009a3778bd0aa529dccc168789bd1a2fddfed3aebefabfb44a299cc95bcf;
+    salts[4] = 0x0db40710921ea699f2f86c98ab343df7226736907ee1ae2870bae6812319b3f0;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x1fc24ec230d0e8ba5498f6f219c88d14c8e98d37bbb51a2414b46861c16fb3fb;
+    rows[6] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x24edf146135c9f0186c2b391808c7ea6c12d9c2ca36e1c0c8611a9a8fea9f017;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x0e352f9893b1d110f72edeef11068d8b4a8cf525323b3affec1031c13a5e27d5,
-        count: 6,
+        salt: 0x01bfc21561158873ee01ee4a1cb5560189f5651b7da353598b75d0ce6cc69ef0,
+        count: 7,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1913,12 +2011,12 @@ pub fn wrong_datatype<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2a5f58c423fc49c57417b00ff668602ed8764669cf26d2f8bd03e5a40da21938,
-                y: 0x126d40bb20e818d62412f646d6bed4bd62e47ac7af5ba7fe6facb63b803fa5f3,
+                x: 0x215f044fa60bdf77f2d1cc9f45d59243295bf13dc734a0cb3438d32533088edd,
+                y: 0x0bd6a8c9c43a1c7f505f9861f122a28fe134d4e70f0600473c5cb422d4b0db2c,
             },
-            s: 0x04b40397691f90c0942791b39711ec350b5f4694f2fcc9964f6a9ad8e8859bcb,
-            e: 0x03b4ea1eb5c0b60577e6f632656a28ec73b5c837190ac6853bc35137e69ceaab,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+            s: 0x04d8254e537bca3b1afe70ad285a52adee04fff81fd37dc2d1542ededed3dfbb,
+            e: 0x018b1797b4832b38abc6821f61a8c795cc591086ad887293128c4c22029bfc09,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
         },
     }
 }
@@ -1931,60 +2029,67 @@ pub fn duplicate_until<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x2f4c3a76f68b911687093bfaeff369b85828135194446eeecb3a26db4c2e98c3;
+    salts[0] = 0x1facae0c4b6304e3ac4684a3a23a947015d4752ed8deb0586b88a43b8fe1c798;
     rows[1] = [
         term_0(),
-        term_14(),
-        term_36(),
+        term_15(),
+        term_37(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x22e8ffc8ca0ae67ee91b89084a620c2b9647ece94d88f202d3e60be363a17f7f;
+    salts[1] = 0x23937cd2a2f0db9c585bb792ec4e69053d34ff59d4b89dad1409fa2c313719ca;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x26b26f5cb76f9f0b0c319e8aeedc47e2013a2feb5884b8e36edacd66c6988fbb;
+    salts[2] = 0x07ac4fba57e565cf42c35e2cc71f0b84d86821267751f6fb8217b97d6b4afdb4;
     rows[3] = [
         term_0(),
-        term_14(),
+        term_15(),
         term_109(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x0e5a76900ce8efb44ea5edad833bc1dc56d2909679b0b49ec19ece21b527c91d;
+    salts[3] = 0x1d3441138a666421193977f1d51bf1eb6778e09a4b29f25ac65a4fbdf9993586;
     rows[4] = [
         term_0(),
-        term_12(),
-        term_68(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x0427f8a6b2f5a16006ba39924044d2f871e8c39b06758083bbc78056e8b26f04;
-    rows[5] = [
-        term_3(),
         term_6(),
-        term_7(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x0d3a0d69df5cc60460488fc563cfa1268652c242dae1fcd01b9b259a2725db5c;
-    rows[6] = [
+    salts[4] = 0x21fd2a33f565b1755d3b991841fc8a17a73c60d699baaa05cb0bb500abf9323e;
+    rows[5] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x1faa1e16815a208f06733a3dbd962e7d7edfdaafb609091de715b0d44a880165;
+    salts[5] = 0x20956bedd12a8ab4601488099742628890b74573dd5349c75ce26b5fdee58595;
+    rows[6] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x15cee56bf919c7e228e28bbf797cde804c769d7295d7a0e62579586bcf3743e9;
+    rows[7] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x1593c2e5505902ab90cf98910a1f8c9128fb66d0825b26a4f0de9af35677e29e;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x235e691ea3d6f162bcdf3ece1f1d57bcdb1793c5ed6956d2b4e934b1dfedf8e1,
-        count: 7,
+        salt: 0x088671c1aa0fa0796fd093dc194f7b07528551ed82c63622908df6aeed788f74,
+        count: 8,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -1992,12 +2097,12 @@ pub fn duplicate_until<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x0d51b1118c9d3f31c1535ff31ff0044119424907456107d9c4d5157707efe05b,
-                y: 0x20f19c525d859b9885ee1de950922704dd429d777c4ea5194552154a2ad63833,
+                x: 0x0dc2b4a1fc55e441927257e1df75fe9bc57d9bc7aa4078e832f8fcfba1c123a9,
+                y: 0x2c3921b25c933d681f392661a3e1933f33014080dab88373caeebc6baf1f8e09,
             },
-            s: 0x02afe149701adec8393e24af5d62360078eb11b951889253f305d3ddc11862f5,
-            e: 0x0389ae4543f234338e07a2a5782f3199350c77f15154382a1cf51b9219c3cd56,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+            s: 0x0542954bcaf56a88eb344e1b1998ddb024038f4d6e424c32a7d87e614071f020,
+            e: 0x009c6dd19c67980dc372292d6d873ec2ca8351ebec0f2dc05caf6bc0b943c156,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
         },
     }
 }
@@ -2010,46 +2115,53 @@ pub fn unrelated_bounds<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x2c03de0ef1c713eb4f7834674ee3896245927b7a0399e84eb4020fad1d0f6c30;
+    salts[0] = 0x0db46fcd15b1b1bb683c1d30ab75b8c816f87e117dbe086d7b4e30a3a5047800;
     rows[1] = [
         term_105(),
-        term_14(),
+        term_15(),
         term_110(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0becf761f0abc33b7b5c2e8e8f2b53b7eab17f2b2ecb5d2d36fa7e20f44f8c74;
+    salts[1] = 0x114cd52f74fe7ff4b73240ef5d716499c0d32886712f487da56a72cb4471ec29;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x05c5a5e2580423eb4730e57f6fd5e9b28d3bbd44dbb30c07a6ab348c3397ff7e;
+    salts[2] = 0x22e42528dd1ef542bbf922029360a83a8f015593a0ad86062fc6c0036b34c7f6;
     rows[3] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x1a1904fcc0389677bb4418c8156aa87a4a7c8aa25596991bc7ccf3ff1aff8982;
-    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x06fd51c5c19ee7e5e1da3dfcf0ea7e38e95d6917c47e0e6671f86ca3ba0786d6;
+    salts[3] = 0x0c801083a572cb4f646ad41a86700f5ddf9afffadebc9554f03e5c0eef151aa3;
+    rows[4] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x23bd23db380df168e1cc3723b60d3686ffdf97504e598be87e435eb9ae78d238;
+    rows[5] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x1e80f7a2027d2f1f9da257297f26e877d84d854597620eb51534ee7b96068592;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2dbe07a6ae5d4cfe40535c5b86152ec1ab65af6834bd2b1533276cddc1789ee4,
-        count: 5,
+        salt: 0x277a4a4d1ea515071c5f0457f07d54c525b08671f97a614d4b50a3bddead70d6,
+        count: 6,
         configuration: [
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2057,12 +2169,12 @@ pub fn unrelated_bounds<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x09238ac6499fff7fe18918788368ac4ec4468be74a6c423852f134fbca545e3c,
-                y: 0x18c8dd99418e279e9b01505424f17e59931ad56b29cd84fbaa3a35bbf3c6bbc1,
+                x: 0x0114c08dd36b39ec4cafa658981559b2140e1103bad6d380115e6c14c71acd2a,
+                y: 0x2907a4230a8e89a85018e26b068c664fb40f1f4d1031a08ebaa96ce4ad12c41b,
             },
-            s: 0x003f7b04518ddc798ab9d24b73e0e591d65e062217ca7913c666b329377cff36,
-            e: 0x0026ebbbd743b037c58dc302b38e17b5faa478988596837b10604909f11b61b3,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
+            s: 0x03fc82db62bc2f331130c75b91f013472f1c45043acdab32e5598f4a10637997,
+            e: 0x05a6b3d471463219bc5e75aa970db871af3410b887134228d932882c30d1151d,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000001,
         },
     }
 }
@@ -2075,39 +2187,46 @@ pub fn unknown_created<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x129ce7e65c2bcf55c5742170be75c6e820999b5864eff9ef23c893225b3c5a70;
+    salts[0] = 0x2c8c03e2cdce433e5da16823e9fc325ce00ab66d92383d8d0140469e4d4ca85f;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1c131208a78ebd43af410a8c388de25ca66d3017f26c463038529d124d9cd283;
+    salts[1] = 0x2c6e0826c1a164a3af836412f73538b517b963c4eae534d5d19381522b062c86;
     rows[2] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x17055131c8498c81fa9582f5ce52f6ba5df939405d3cd6f468481cfb4d54827d;
-    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x0b0f40fdfb9d831b3e93d6ca9dbc8813e69fe186537600f45ffd420b84a3f963;
+    salts[2] = 0x1aedeb3062f4da7b70ed685540b9eb21bb61519e1ba6f67eb0581625f21bd70c;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x1416e0608c81013930d3dedf425397d42f92f78a57a9d99b5e80288c97084c0e;
+    rows[4] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x1e2385ee72e73c808a1b05e96cf8e70d29212de7ff40e6241517ac9171b4a944;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x00b0ecfe91d36817042a63fe32e037d49405010e386bfaf198c5b834c64563b7,
-        count: 4,
+        salt: 0x10e05818476363f0bd5e7a5d4478a05c8009ac19b9ebcb8454caec0e135850ea,
+        count: 5,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2115,12 +2234,12 @@ pub fn unknown_created<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x245fb850ed30420d05da94431858be82f2b57e207795c5a4fafe1545099c8d9b,
-                y: 0x0e9699fcf27cbe9a76b317337d86bff04b2d657d99e2cf347328285743faa239,
+                x: 0x183a0b4ad4091543c535d6785f577e4d353a9fbc82e5af563a4920e4fbce3d11,
+                y: 0x003eecaa171ddefcebcaa2bc5377d6133b3e432590459ba3add5060b239b33ee,
             },
-            s: 0x030d8a207e62a8794aa7d325a5ef45943fdda2de3369c84d69cfaa7afbbe53f3,
-            e: 0x005ef24fc1fd48ad7683007ef997f7307bc2812ff292056fd04f1a93b82e7533,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
+            s: 0x01285da189edb9104bb403c8b88d29516f8a8950506cfd1a7eb60f96d7f927ab,
+            e: 0x044406c569601ec199fd2633318a3ea5de938498fe7b9796a7b697143ab91b4b,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000000,
         },
     }
 }
@@ -2133,39 +2252,46 @@ pub fn created<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x2aa4fb123d417b5915b2d1de91e88b36a35fa51753d9a19d00fd1e077a21eafb;
+    salts[0] = 0x17f3c1d4d8056360d59d83ee1c0141328bf3eeaabcc1437fd441e9220a74c472;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x07da478d975da10d4eb9b712be7ee4fcc41d4a6494cff204fe25b9f236f1457f;
+    salts[1] = 0x10c2da9a98f7f74bbf895f1d5628d9bbb81ccc7af0e18e066c6851d805299ad9;
     rows[2] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x2fd311314edcf6be97f6099c9fa2f2d7205cbb842b01fa006f394d9f4376d797;
-    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x2e286ff685b5fbd20ce3bd94ecd6ff2a4fe7a1402b9773e7e7a358d612bf9ec8;
+    salts[2] = 0x2a32580be724101aa0fa3058f6a134044a31e14a57df64b63a60fca75ce712db;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x14f19a814bb7b43093f9da921fa91f868cf10d5b8151bff9d5ba2839f16f258f;
+    rows[4] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x2e54ad4a9b56e8df4008008c7afd154911a64a203707d28a9650f0480d6bf735;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x1bef3a825dfb035179bee238819b9883d51fb92101acc3104a38f8c1e1551753,
-        count: 4,
+        salt: 0x2875d84118b18c8f98a21860992098ab07f0586c0aa9760782ab9896db0ece28,
+        count: 5,
         configuration: [
             234940328314290573012080975010883734122,
             8943506465967594035901921522117826777,
         ],
-        created: term_68(),
-        method: term_11(),
+        created: term_69(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2173,12 +2299,12 @@ pub fn created<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2545f1afd3a93211b97ac1629dbb9d3d4dad2da71d44cb800dae6ddf0b88fe88,
-                y: 0x23f8f42525b70476fbf57b7ffc987c9916ced44e51d6adf773b27842f9fd5c60,
+                x: 0x1632d7cb6c49bd14b7dc1853f8a8283d03d7509b43d8de6afa8872a84b6fcb88,
+                y: 0x007fab8a4a39ae234b77d8d5abe26462e3b9ba4ad55b1f78e349d0fbaf43f024,
             },
-            s: 0x029db874aad75961eb7feb168621b876ae5ffb5fec766bbfa3549d1c8c88ab02,
-            e: 0x028fa193b17fbd94cb51eacf1fd3c210629d03dd5e36d1958a8e50ec9914d095,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
+            s: 0x040e09ca6d524aa7c39fb10a8dac7b1b7c9cc68e97a7fe24545cebdc72d367a5,
+            e: 0x0450377e10bba5740346a4ccc6caf15688bc7bce1d0ea4d78a1c4aee94d63081,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
         },
     }
 }
@@ -2191,39 +2317,46 @@ pub fn earlier_created<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x2af0a720d960f14ea8d0d274372dad536a59e671fef177db89bbe8f445238aa9;
+    salts[0] = 0x247923e8ab974c3e6fd3c04f0f36aa4840fb4fd3faac30890876a075a5b32dc8;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x06a12b25b5acda3079756a298344d11cb65fa5a3bc402a3b692e95f2f971f8ca;
+    salts[1] = 0x08402059dfd8739a998c7f1b023b7636b85f535eb62d2b570edf3f1a86f33627;
     rows[2] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[2] = 0x25498d6c49f17ac544f39b762b1a60624d5971c5b82ddb82156bbd36572db800;
-    rows[3] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x21aa4d30741e690dbb5de408d8f9de59d6a5bcef7dc8fc98788f43095ebedb72;
+    salts[2] = 0x1e6ba2f5e227257efbbbd839906e95ac64062bdcf469a63593e132a7bdf696e9;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x05c69dd6f30cee3e9af6ea9772ff4b41052ae10a7a7982200be460c3c79be713;
+    rows[4] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x25687953e3bd01c6127b77997882295d0d39ba3000747d7ede0d7d7a9f321cb3;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2750f2c308edcf951b38677b148454dc940edae0aadc2845ad59b9dbc145918c,
-        count: 4,
+        salt: 0x2848e87b8c0adf8dd50f0827a092c6d586bdb7d5e924e605d3c8a3f1e1b395bd,
+        count: 5,
         configuration: [
             67943675337990491341021257839074782581,
             139850209255292907001800749537196566186,
         ],
         created: term_106(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2231,12 +2364,12 @@ pub fn earlier_created<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x19287f0c475dde26f4e0d54b5d9208168ef566fb4881c8eee2d18b2462550086,
-                y: 0x2baf199ac2f97ffc46fdc9ef0ccdb0ba1da909e8aa9e1c8737977e408b781c2b,
+                x: 0x2256ae9e3ad3d144f10b7a0d0d7114b2ec04a887b0aacade225de1e85a111d79,
+                y: 0x08ae958318e8ec67699aa6a5d8af22659c24a33dbffd5f40f7be0c84cb356b1e,
             },
-            s: 0x0204d4704833b1cb0f8fea19cda171d4718e09412cb102dfc7861821e85f0de5,
-            e: 0x00c534b7e14a009112acb235defa0d6e3981112813eac038083861a131ff39d7,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+            s: 0x01b03be0ec7a3fd127b5b2be7be108db1f6f5f7a0de864a8ab2fe5c381da5065,
+            e: 0x0464ab8dfa1d76b73f830863b1f7d4c180ddef7e0c8c256bec624f641b22d6ad,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
         },
     }
 }
@@ -2249,46 +2382,53 @@ pub fn additional_type<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x169651475a9bd6c4380ef961af458d0918bb382508df6889c2f0031ece96e77e;
+    salts[0] = 0x2cc808dc15f8616e0981ce625621dc7ccb127d8d8c7415a55a99fb04b64169c4;
     rows[1] = [
         term_0(),
         term_1(),
         term_111(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0b811dd73ea61815e1a9a8780210af75a6695d31ee58dc03dec59533c0515060;
+    salts[1] = 0x258634198519fa410a8a99e96809102e4a10cf15762d7877d9503edcba19cfb4;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x2e9cc5df175a04410d44ae0292422028d2f5a0c4245f68ef018d500ecbfb80aa;
+    salts[2] = 0x2e4c58f9e551b3f0f0fea2ea96be9e530a1935965fbfc286b710c9b3484e59da;
     rows[3] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x305f342afc9feadc2a4e184d7c11364f61ac2c63b6a924b7fe1b9d5ca02a54fd;
-    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0dca6a3122ce3f7cb2d0c312a93f9ad85514dfc9f3f2382979fdf5cf57578189;
+    salts[3] = 0x0b2fa7f426c09dd53233bc7f665bb06ae3c049bec61fa9626be0bd589c34ff98;
+    rows[4] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x170d95f12483953ec9ada74ba2f25e18e6461a4f369ce73041ce4f74da7fe349;
+    rows[5] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x17d7387d5cf4ec4af3f2017f5fc3e31e57973e86347085b8fad76204664afc44;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x1dbc128a3f0152683f9a79559d7af25559f42455f491e07504a738228c4e2ba9,
-        count: 5,
+        salt: 0x01190bb45aaeab017c405bcad7bae72705a14cff42262c677f07d40ca4ba0a69,
+        count: 6,
         configuration: [
             205202286978216507537986222267677733678,
             176127507624649720656533627809085438001,
         ],
-        created: term_16(),
-        method: term_11(),
+        created: term_17(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2296,12 +2436,77 @@ pub fn additional_type<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2e62d72763fdd70fc7f790286e646946b11b008798e32081909b4e8857a35c5c,
-                y: 0x1657fe6cdc6aeed02d5281fc8c1cdf3df448cca16ee4a71b580b2d695cd28823,
+                x: 0x08df1e10b15b8dd8fc10498589dede158d01712608f727fd696ed7dd628e7399,
+                y: 0x189f707c91d74588f9663734ae57cdbe0c3017ab93ecc2cca0dff2993250fc28,
             },
-            s: 0x034b8cc56dd9292dc41395ae667be1f91b0a6117144d4ff2738e3d6149ab45d3,
-            e: 0x02c67b4ebc200971604d587f4110ece7a6214a39e1d231213fd87b1ca37fd7f0,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000006,
+            s: 0x0191fbc33f43e380b780f126b182fe7803d5b7629f3cca2adefac800632a1a61,
+            e: 0x01358e526c964dc5bdf1553c15c067588493c57f7c6236bb3674910aa564b3eb,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+        },
+    }
+}
+pub fn misplaced_subject<let N: u32>() -> CredentialOpening<N, 160> {
+    let mut rows = [[absent::<160>(); 4]; N];
+    let mut salts = [0; N];
+    rows[0] = [
+        term_0(),
+        term_1(),
+        term_2(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[0] = 0x27c9eb4b0ed7d55adec0bc43c7b24f337db26ac5e24674bc9ab94287b1ec72ea;
+    rows[1] = [
+        term_105(),
+        term_6(),
+        term_3(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[1] = 0x00e1bf600165d695062f26a211cdbe62f3bf333c004e40bab5ff1855f90999f4;
+    rows[2] = [
+        term_3(),
+        term_4(),
+        term_5(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[2] = 0x1aac91888cb7f8842fe0c1e41a6b035e05477fabee7a820a3071bc96b97b1e27;
+    rows[3] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[3] = 0x0b964d762053c41f4c13e91a29369ecee4e61ae380e43a6e6b1970d0e0273c21;
+    rows[4] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x2f700408d607927289a02302631a5111173be3762b0526767d663dc5cfe81fea;
+    CredentialOpening {
+        raw: rows,
+        salts,
+        salt: 0x21c3434a902becf1f1b1ecca4a6718587399029fbd12c8fe2a09011a96cfd7fc,
+        count: 5,
+        configuration: [
+            286021852831425289605033915724327055018,
+            109278919710069188030686208432707155326,
+        ],
+        created: absent(),
+        method: term_12(),
+        pk: Point {
+            x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
+            y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
+        },
+        signature: Signature {
+            present: true,
+            r: Point {
+                x: 0x08a5badf31c3c5f12e94cf6a6e8cb1558481605facd412c5b577ef60bfa2e3ed,
+                y: 0x29ac82952a6f3b2a33a63a65d1fab2181c15d20abb071132c8d1c34319fd26b4,
+            },
+            s: 0x041e91cd39638b5db93de4053a81fb2ffcaf47daca6b6a9bdc4bf8d521e9a27b,
+            e: 0x051b2fdfd335797090c0d1b5e49fc7712b76c375da3bef5fbc7f8bbb1fb542e3,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
         },
     }
 }
@@ -2309,24 +2514,26 @@ pub fn named<let N: u32>() -> CredentialOpening<N, 160> {
     let mut rows = [[absent::<160>(); 4]; N];
     let mut salts = [0; N];
     rows[0] = [term_0(), term_1(), term_2(), term_112()];
-    salts[0] = 0x11b12e9550cf11a56613e5322200dfbf9a6d4316eecf816be4cb1fab9dce2998;
-    rows[1] = [term_3(), term_4(), term_5(), term_112()];
-    salts[1] = 0x00add0edca0f036839026e346a66636611d40cc5093a811deacc9e9845dc2ec2;
-    rows[2] = [term_0(), term_8(), term_9(), term_112()];
-    salts[2] = 0x0d00156f4df49d9c422096fe86f54e49ce77a78403b013bb914a41de87f1ea2b;
-    rows[3] = [term_3(), term_6(), term_7(), term_112()];
-    salts[3] = 0x165177b0602cc217f5abb38c50b30c771c5467ec71261509ca88633b2d768f10;
+    salts[0] = 0x1010cce01a905124a1197fa55efd336a083d569e8e05e4538a2c702e88df4e23;
+    rows[1] = [term_0(), term_6(), term_3(), term_112()];
+    salts[1] = 0x2384f6199d52a41d22f853345e0ebf398c8fe053e939ed92481d5efe59a874f1;
+    rows[2] = [term_3(), term_4(), term_5(), term_112()];
+    salts[2] = 0x219e088940b87172d85c74865f178d40956bd0718a406a6318fc64119c2ebeda;
+    rows[3] = [term_0(), term_9(), term_10(), term_112()];
+    salts[3] = 0x00aad2eeee940b66e1964c8ec1a158739b017ec2a465736b9d09d30068393a99;
+    rows[4] = [term_3(), term_7(), term_8(), term_112()];
+    salts[4] = 0x277e082c81dce54e4450e0b2423a813761cce1da6ce4b63d828fdab132f231f3;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x12a82a60354863e10b2c680597d473b46210c0b8520f5d575a861f6affc42a44,
-        count: 4,
+        salt: 0x258295714f2df23f4843dcca0fbe55b7a949f8e47eb586f4687ee5e0063a24fc,
+        count: 5,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2334,12 +2541,12 @@ pub fn named<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x0e3eeeb3d6414c02d4e5e7efd892de7008272501dba54742565f2446af7797ec,
-                y: 0x216068aaae3b235a052d1cee0ea6e147234767d57e11c68e38d6f07f5428ff17,
+                x: 0x0956c60a802b859e2df73aeffe9abe8c594b3fad3974a48a7b0b782cf3850d62,
+                y: 0x23e34bfd5a9f695141a9203c5446888242f77720c1eeff1344a9f29ede7bcb71,
             },
-            s: 0x038ec80448dc101903c75150ebdbeddca7f6e46e8e57f648352ab5cffd7f1edf,
-            e: 0x0341955181ce67720fcf48f78c174e09c87762f00f91d0b82d8350ba18aee286,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+            s: 0x01b1d9776a1ee3529ba63258e9b9c97db64e1dfbe9297171ee0e8634f6a3ce78,
+            e: 0x0081ae20a78463f2fd2a158e539e7e3d365798e01d42362583ed587e9aad53b2,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000000,
         },
     }
 }
@@ -2352,46 +2559,53 @@ pub fn reserved<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x0bd8355190ba2fdda395ef9d0b61c7409f4ebc28d26a20164131f33b6f54d0bc;
+    salts[0] = 0x1aa3e7686972bcb12e9f6201d1a7bb6e4f4ad6c9c7e304ffa15498bf3d87212b;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1ccba340d60f7ebaaf0999df8f10974c96c76f5353bab750c3f2ab4e38d4a82f;
+    salts[1] = 0x20c7acfbe5c821eb7b8ecf1d4757ae2e3d9f48feaa3e4b3136bef141f6507bc2;
     rows[2] = [
         term_3(),
         term_113(),
-        term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1f31e51aa4a13193bc7221ae5b8e9aa2529929c739643bb3c310ef1c77a15ad4;
+    salts[2] = 0x06b204e12c798073551d70f2e61cb044b0dff16550c871bbc86d74c5d68606ff;
     rows[3] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x0277bf936ec01f7d0d82a2e3d20a7cd24138b57068939d55ddca9baa89469064;
-    rows[4] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0735fd436332d77a6f6ff1d852daec8705e4c996c94ccd71f270b04dd2196cc3;
+    salts[3] = 0x0f3478b65ad8e0647a74488671e75981d69a3005ae3511a8c13eeb9fb6b1790d;
+    rows[4] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x0d9466f36bb7efc2ec3505c1ee0baca2e3db29fee02b5e966b8b0d2102709ea2;
+    rows[5] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x236cfe0314cb66ac3fe5844c0f0a03c5937dcb53d46ca403692363bdff927801;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x1887676223e1143ce5424edd9a49259dbb63886f4c33661dc34ae2331e4a3b8a,
-        count: 5,
+        salt: 0x2a8ee86dbf2e0cb8ae68a306a27276fce6aa8edf655c640fb58c4a6b54c53048,
+        count: 6,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2399,12 +2613,12 @@ pub fn reserved<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x25c70f11c879045e649b5f2eff7a9c4d8ab6d968f24625214ced345c25db1b86,
-                y: 0x04f835daf4117eb4307bff68ae5a470f150906cc8c42803d61ba5bb30bf6f5c2,
+                x: 0x20dce7bbc65e63dbd4fcaf6054cd1e4675715ea8a5ef544d6f64555aa74e2f47,
+                y: 0x2571b37d1cb05d4b334f3d7b72f5f5c1ca01c5d5bc2067f92e8c283ce8651d1d,
             },
-            s: 0x043befba6c3be864ac9deeb6b79cfe1d04f31802cd0c78413d31a1f49f074cc7,
-            e: 0x00f96e36ad4ed7cf5e8f70a425d635ff9cda1a896292ba21b7982429110f43a9,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+            s: 0x043659c7313fb77ccdd47c36ff8809957ed03f337acbbc5a106c37c99bed6461,
+            e: 0x05be4a4d434643ec022785b13260afcd03aafdfef06a0cf2b1ec73fe8fc618c9,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
         },
     }
 }
@@ -2417,74 +2631,81 @@ pub fn status<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x0a845faa4ea64651b38b59b526c347b3d2bdea2b334ca9987a154d12bb524dbd;
+    salts[0] = 0x1c626920a96a46b35498081a0cf83df2d5560a347fbf3e427c82816dbcae9c78;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x141da10894efebf23d64d7057749fd50806335ba04bb7c24c8dd6673f848888b;
+    salts[1] = 0x0d8584c89aab8f6bfe5be69e1f60844023338d0bfb10b7e568cf78027e7c6cf7;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x1536b237355f7230bdb01d3a05b8cfc78cf3ef772a4cfbfc0f56649734853935;
+    salts[2] = 0x167133d35cf00be54ea258a2b7e4714177f52349e741c107e1c0ef32104daaf7;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x15e469943c9c1c82fd66018353dc543b33a23076177ad35c4c267e7795b4cb0a;
+    salts[3] = 0x2292fd882519d2bfec82a78910ce5093345396f2a20c2f5dad2cb29c86bbde4a;
     rows[4] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x03bff45413336a47a4ace38258984c0dd09bb3f4e77b87357dc8952ecfae337a;
-    rows[5] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x2d6ac64036592573c76df594cf54d2cabf7a2d69679a8eb7236147b74189c555;
+    salts[4] = 0x1aab52a4187b6b764f07a53a017ef5856231a7b4e74541c6021f274b199357a1;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x2d27f7e4ad20d60205e0d92401ab3955b8facdb5e7f2c3a364279a97ee5dcffb;
     rows[6] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x0c3d6e496122a8ac066ea6f128ec4c11f8b8f15687868d2f4e1c4ecdd9025a7a;
-    rows[7] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x03f6578610d053c4c3ec246fdb1ea631d1c540eec29522bc5f9537e052a7cc35;
+    salts[6] = 0x1eae0113b0b48c440c41f5b1d3c23ae3f013a070659d3800b94acfb66d6c580f;
+    rows[7] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x126c3c97022f5bf097d3f77626062c8b3a580a75d8f7ecc7e60c61cd3607b704;
     rows[8] = [
-        term_19(),
-        term_90(),
-        term_91(),
+        term_20(),
+        term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x0c3dfb14cda6e1e3915d1a8c4136a80ad63e07daf0b38982d3d68d2929e98f41;
+    salts[8] = 0x0852a84ef159972c0f92e8abd821266a5bd988f4c42e4e3b73ff666cf54c484d;
+    rows[9] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[9] = 0x009e2fa8721aa2984cdba5c305cd9a1a2d76d6b9b4f26c0d12d87f8de4d30e99;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x297e6ca1cd19c915b7d424aa73c4542f7581c011d74bf672222f8c230973170f,
-        count: 9,
+        salt: 0x20618134302e6b6c5f10458cfe3f0283e27272f225791a91a7f9b533f2f1c2b3,
+        count: 10,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2492,12 +2713,12 @@ pub fn status<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x0bcad2a85197bfbff9f6d94a5750b35bc5b908832a923dbde52676ba63d3f52e,
-                y: 0x189dafb1a82257906d64863a0f97578acacc91920583155fcd1911b80ccd88a0,
+                x: 0x1c4a0837e94b3f1e99068cd20e2e1f0996137efb15b9c83fa03acf2cd2f21dbb,
+                y: 0x064b6a5184215973070ef7edff78b3e2001fa14520cbbc9175027967d8c5b0c7,
             },
-            s: 0x04ba587da90a7adcf35a30748a9a9e17e8cb174e698cc258029af324e4d33370,
-            e: 0x04549acda5b418b06b8820aa9a8ce74d7e76249e63799e58cbae499dec4652a5,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+            s: 0x0241e58c2df241bc3df38822399f34f52506720001054808fe8187f95c83bd96,
+            e: 0x0519e731e79a872adf7aa9225ffd59e23f840b881c8846516db635d60ef03878,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
         },
     }
 }
@@ -2510,74 +2731,81 @@ pub fn suspension<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x01fe33701e337cee4f8bc36e525f3e6b233ba309541b35b7dc928dff680e809b;
+    salts[0] = 0x2cde6cb33feda82b99e69af9b460cb15a1750c5df6f5cb7ba4c8e59ecdf9b040;
     rows[1] = [
-        term_19(),
-        term_78(),
+        term_20(),
+        term_79(),
         term_114(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1bca59364ed99f52b7aefb8fc21805f470d76e1b789598235536195c5440323e;
+    salts[1] = 0x0b8e7f8891040106145ff22f078c3a04364c74a03c34dfd08a9a199a0a53c259;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x2d175b0dc09d8cb56f16510c2317e9d9290c333b452b012581aa883eac951257;
+    salts[2] = 0x1cd9a0884461f3e0f58bdfb8261c78e045f83d2ef9dd2e36e3ee129341dbdb71;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x12014f11714b5de9fefc1b1849b59facb078a4398843ce688fe07dfa06d8a433;
+    salts[3] = 0x2cf5e09a20c7e078b538332027da71e3dfe65c0abe086350f8acef4f9d4f4e33;
     rows[4] = [
-        term_19(),
+        term_0(),
+        term_6(),
+        term_3(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[4] = 0x28296249d45136411a34faa59a8a57fea6b1155c3dfc0eeeb1e46f969a794e37;
+    rows[5] = [
         term_20(),
+        term_21(),
         term_115(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x26ee32b95d665cd94d43dd6cb77a2ae700649215b11cd6e3d72159c69ab253be;
-    rows[5] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[5] = 0x0f8eb0b7ade748d2e2dbcfaf50a3f640d91529ec4a5b08fcaab790b0f9110234;
+    salts[5] = 0x00eb18c866af882b3b5ddda0fc3466c3a46470405aec8431d15d2e329a34c05a;
     rows[6] = [
-        term_0(),
-        term_77(),
-        term_19(),
+        term_3(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x05c15d4f7275913eeae8f926d950fe4681c4167fb6823dc26b202ca8bed74a67;
+    salts[6] = 0x1536e6fdc26406315e9a30f11b5588ce606e4868b2054a03908980c6ec2cd160;
     rows[7] = [
         term_0(),
-        term_8(),
-        term_9(),
+        term_78(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x2c263660c1fb79f9aa277d8b5e4c5ef8933051abd34b403921f3e546fcbbda2a;
+    salts[7] = 0x09957019770b977f64138eb324c018ba73cb5d1f266a67d70786b1f378c302ac;
     rows[8] = [
-        term_19(),
-        term_90(),
-        term_91(),
+        term_0(),
+        term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x121f05fdcfbd2086c2ec9f84ed0596349e1c06ce6ad3a1625c32f2765170916a;
+    salts[8] = 0x01ecc0144f8e348361ae8eb42981efd07cbd3ac9edb608a2524c713760e91793;
+    rows[9] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[9] = 0x1569b5af5238bf6b36d3ac9c4394e08f28e23ca1c7c52008c32cdc9477f244f3;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x1b16f5cb273cfa9f9286ea618e1dc0c946a24b0cc1a336a18a94853232fa9362,
-        count: 9,
+        salt: 0x2651f183fbf3fc46de4cb7a651581d257a3012e1fc0c88442d8421593bf62298,
+        count: 10,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2585,12 +2813,12 @@ pub fn suspension<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2e97f64d831e7a64c050a9f7ec0e98c757a589a0e03accc0cbc11a12866fdaf8,
-                y: 0x104ebd782c2846527a0b4499456deea4618ad41e8ea04243d3cc2bff0f65e648,
+                x: 0x251694b816a5a0382012eadbdbc12c8422e88a1037d28cafc263552f4dcb57ee,
+                y: 0x2714a9101417cb33eb77a3ccb3692ca9fc7e2bbac357c88497df91e925c34932,
             },
-            s: 0x02cff8bed1ac7e51bbf85c684536dd476789d2dd0fabc2cd89b0c1234a64791b,
-            e: 0x03ff6dc295e0f75708d740493d1e772e9e51f8ca4d8ce17499c8b362ceb1f136,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000006,
+            s: 0x02e005b032f0097aa1360e440ef94edb1cb79ac86bbe8bc7310dac38502ff655,
+            e: 0x051b6027d1048efd425064722558c86158dae5a70ac49098b335c17232a5869b,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
         },
     }
 }
@@ -2603,109 +2831,116 @@ pub fn two_status<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x03fd8391d26b9c82860f9a6da304bb6a0917e4d7e565f592cd4b9c46c3324b31;
+    salts[0] = 0x12ce0d57bc6d99de6b37730f866668662758e7d104564a864eb34982eaf54d43;
     rows[1] = [
         term_116(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0131506332ebe263a8e0927ee1fb9d7d283764f60ac811d0aaeae8758671b184;
+    salts[1] = 0x233cb881eb8dd80a313dc10580bf27b1a71604d46803e737a645788005518f8c;
     rows[2] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x03787ec1a06bbe0d319b2be311f1e93627203e96ce6de29d74f830e3a28a0ba5;
+    salts[2] = 0x2f68d40d09087b793bf932019143ea39d3d504ad71c1efdecc14387959ee82f7;
     rows[3] = [
         term_116(),
-        term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x153e00deb0d887fd98fa2ae7f5b825469ce11db757cfa0e649ef51509e7f555b;
+    salts[3] = 0x2ec8d31dbd58b2e358c68a9fbc8b3b144032f3797e0e9ee0ed74fc4ab2d6973e;
     rows[4] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x178ed4c65b432be22fb2ce4d4233d683c9e950e3627c5e58d1ddf8025d2428fc;
+    salts[4] = 0x2b822bbfd4017f422f417ad6f022a790918947a7384be1e604944d5562118198;
     rows[5] = [
         term_116(),
-        term_78(),
         term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x2c21bc77d6c0326a2433771d4b204d2af3d1ab453f065c24d19c0a2602be1d2e;
+    salts[5] = 0x04ebc2ffb09b2c6fb43b329471afd8f05188e68b5f95dae21e0d766b04f7183c;
     rows[6] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x0b43dfa0628701ebc259e205f83933db3e36099bbdfb171646dcbc12eb3cca7d;
+    salts[6] = 0x10125cc4e3113ec9cd82f011e753360baa5f89c6f76311bd7d27fc67494cd2f0;
     rows[7] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[7] = 0x1ff99a228564ce52cfd0773dc6dbccfb74deff014af85674de38cb023772734c;
-    rows[8] = [
-        term_116(),
-        term_90(),
-        term_91(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[8] = 0x210b55b235286cb2e3f52689c12d657dd35b5da4f0911f6df00a05f68fd25d5f;
-    rows[9] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x0b38b98c87606c42093fadf97f96d8214fc7b70459418037a86b45012c3a7ebd;
+    salts[7] = 0x1e591051112115adae9656054c38f140a955a1ca02def1fa8fc23c5354352d20;
+    rows[8] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[8] = 0x2c9810ef02f9f05346d9fbe85cc1b25974913e0bd1be2a3e24fe96fc411a06de;
+    rows[9] = [
+        term_116(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[9] = 0x271e99db9ee564efcf0237fbb4312e7f35eed30a81eb0ca7bbc34515d7a95a42;
     rows[10] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[10] = 0x08b00d7e310e81757f235a9b515c9703236237f40f6955fa98bfb366b8b67578;
-    rows[11] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x291867c42a9e488bed794ebc5da33e8affaca45d8af2347fad74c3c3c0569f7d;
-    rows[12] = [
-        term_19(),
-        term_90(),
-        term_91(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[12] = 0x20565fd3ffee2f3049015b4078e2e629721505588f51f20c98ec5e2ea60791e6;
-    rows[13] = [
+    salts[10] = 0x206d16a623262ce4967e95994731293ef5401de9ee15a6de89d863e687ff792a;
+    rows[11] = [
         term_0(),
-        term_77(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[11] = 0x05d54dcd93a31784d3234562d36d541a36ff6dc40494221939eeb74174b83a7f;
+    rows[12] = [
+        term_20(),
+        term_79(),
+        term_80(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[12] = 0x257719f700d2fc4660bcd42d925df36d51d1a1343ba9769fa04e60a92897360a;
+    rows[13] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[13] = 0x2c3ac0c9aed2726659cfe43d686db2a440d1ee7c7ebaafb98759794ae00a8f8e;
+    rows[14] = [
+        term_0(),
+        term_78(),
         term_116(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x1d5b52ac646cff0222454ca6c84dc8a882d182210fca56bdec8d1a64713839b5;
+    salts[14] = 0x01ee72abae2d7939207fe1e52c0e35f3b9372bd6ace78f003010e2e44179a21b;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x159dc385ec4affe1971afca3d142589305d763821dc9d0952867bd146a562ba0,
-        count: 14,
+        salt: 0x02d93b4ca2fc58fba0330da6c44ac0dc7fe2ee7eceaf51051192523431f0f26d,
+        count: 15,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2713,12 +2948,12 @@ pub fn two_status<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x002c4abeb1910a7ae51d64d869c7cd55e6d50d758c774a4b318e6be6d113e0b4,
-                y: 0x232d9a1afa910d51b052cc02618f607822fae0d585fd3f65946a5e714582bae0,
+                x: 0x0544edbfbe6541a949e2ad2c103ade2042a50416638487d65857de17a3f4bace,
+                y: 0x14390746f38202f5f722c016598d84d021ebfb0c95237727bcc30125e4bac27e,
             },
-            s: 0x046a120bf62aaad62eb1e2daaf74be26450c6006a2ddd3744ea2b7f1d2f0ef3f,
-            e: 0x0545b193571e45f8792c1e8fb298f05e9f1e4a70fca958f8d61c668bd1b19c39,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
+            s: 0x01e46a403447230414c65363bd17ce7a813ed6a3659fb5a37e30da4a1653e2b8,
+            e: 0x02e981c5deb370beef37a776587322e4e9b6735f256c054d28978f36c717044a,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000001,
         },
     }
 }
@@ -2731,67 +2966,74 @@ pub fn missing_index<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x23e0dfb446bf96e47d3989780d47d99cbca0b2c3ed6230d71e7a09d7e3b402c0;
+    salts[0] = 0x1389c530608b0705eb98183a6ac19c27ffcee832a678d158d37eee09be0258ff;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0639e632557d81f9380216d6a510ea76934c9bbe1e9668bf386b70dd3e6df0ba;
+    salts[1] = 0x0eb4f379185ecd1127e97488eb53dcc7897eb21b08a01f069f9557aa482f8f94;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x10fc5c19d5ccec1c5e98b245306700bf3eff8f869f54d8a631e33d0ff359e278;
+    salts[2] = 0x20aa70b8ff4c66a2fd5575e95b78442ea75564e0adaee50e5da381f51beb2e9f;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x232b5c19362165581a664a7328651299f36db37c2a2594a7dbfb83a525ffd6d2;
+    salts[3] = 0x1908357024fbe5c852c3f4e9c6b124760e313e9a404c74ae326063de9bd8208a;
     rows[4] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x18deaef56a80076c69b85b6ac8083c617753e50a520c9d52b20f6422be1d59d6;
-    rows[5] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x02da37ce64d7fe727e2829e3003d299d0c4c8b49fa5fa5e84c6bd452bb39e7c4;
+    salts[4] = 0x211064832a6ada5d34a1f6320bd64da5428b26a2b1a7d0ee142591040917b159;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x1d7ebb38120be53219a4b5b0a0e9f6cabf072c50945db9141a6b0ada265b9d7f;
     rows[6] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x076f9f0a06733e1daf1a62e1a7ab7be839c05b2cca20c8f83ac4f3afe119ef80;
-    rows[7] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x09e74eeed3d4c521210366ba2412029e1be86a9509a2d04ce816ef384adbc0c8;
+    salts[6] = 0x226376c3b6d38698f97d4b48ad31b1e5dc8203f09d0d64554dcdc49400b7d956;
+    rows[7] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x17c068266385dc93518b482e5806f4bbc183cac4dd4e5ac1036caca5b16217ee;
+    rows[8] = [
+        term_20(),
+        term_79(),
+        term_80(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[8] = 0x21a6ef4d568b937b41e856c6fbccf94cfc1d49b6bd807c85554b41dfd2f4385b;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x194da8289c29d2c24054a0d5fb64f07f3c37c4e48593c44309041cce77a326f7,
-        count: 8,
+        salt: 0x1c8c77425f17d23c4cd93517717c5c81a5d10f266778686f65c31251a41863fe,
+        count: 9,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2799,12 +3041,12 @@ pub fn missing_index<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x0630981f389c078f72fe68a12f3198077a92aca527c21eaa28532d970c5d2778,
-                y: 0x16f962f34fc29e45253eb144347f17d089babeb49da85772ce78a2cbd58d8512,
+                x: 0x143754a13569d6065c3fa29b15817175e4a26bba09548f6c85fa517344c35973,
+                y: 0x02cbea379fd64d12f535bcf3b5728d3ec04f8f50e90fbc3054f7f845fc3dd2be,
             },
-            s: 0x0091d17ee865747363c69903effb18c2b1dec69c7b60133ce792b198bc89e62c,
-            e: 0x04da126d188732c925cdfbbdae2178d5a438a96d309d8a4dd3420feb08e0fa42,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000001,
+            s: 0x001b96e652ab23ce2a31a49e844a965d29a295b640c8080800c94aea76e9a1cc,
+            e: 0x03e0920890d33f729d014e23754ff9a8c4cfc5d052c1ad0782294dc918345730,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
         },
     }
 }
@@ -2817,74 +3059,81 @@ pub fn bad_index<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x293a49792912ed0f5052ffc682417026347e9de45665aa933aa760741265bc7c;
+    salts[0] = 0x1675a110b18efd7c5a428b8f1d37704fbd75797f6b1b7bfd9f1daa4388ac6c4d;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1a5626545b0eb54c35476eb9905478401e582a1b9bba45df9c2e12e33e9790f1;
+    salts[1] = 0x1d8ca0835b4122c68e7b35849e173b5f927f21f0ac9fb6ab02a8699e4861cb41;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x2ee3b2e9edf6fd9d3748756e4169bbb3d1ca0171fba6e720dd09aa56d6283fb0;
+    salts[2] = 0x03d519261e5f4f9ca5f5169a5220cd12ed6672ee9d6acd479fa9a1c5072a9193;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x1a261626e98ff7455589506bfb66bd7dfaf3a6a496fef2a2ec1096a086de4cf7;
+    salts[3] = 0x239724ae3016bcd6ab6ce5abd56e15204b1703a1522e476f9c5cc2891c7083f7;
     rows[4] = [
-        term_19(),
-        term_90(),
+        term_20(),
+        term_91(),
         term_117(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x1178f5c6b493d9fe686a8df4831e36d7084b595b6eed0f01ca302173fbc7f101;
+    salts[4] = 0x1e522a8b86e4f072e87d101d77b6447b892c8c1f8269687a60170ffecf989841;
     rows[5] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[5] = 0x0a3e60be28a21134908ea47386f86ad5e9715df12d1636383a9ef61cc28584e9;
-    rows[6] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x20dd9be125c51c271b5f67ef77aaebadd85e317f5165612cc53818d153aecddf;
+    salts[5] = 0x037bc6d2571256f506c1947086fb2ae050c83f0d4cc086c7e89c2b9c7819de22;
+    rows[6] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x1ce423a99eca33af39250fd3ab5742464fc845b88e6d93668a4b82f3873d15f1;
     rows[7] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[7] = 0x11e82c12f9dd8e1ec7df79b6144b241738864666e51cb8d56d34d1681e11b253;
-    rows[8] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x18ad0cb482ba81571b18f581ee9bb7c1d0f0f2054e00bbc7bd83f96eff2cf77f;
+    salts[7] = 0x26d1fe63cefbdd33f06314da188ff1c08128e5e1ed9a63485ce41d14a0e65fb4;
+    rows[8] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[8] = 0x2971b497c523642a7f80badaee8091938e2d81d048c761346698910a8d3bd6d1;
+    rows[9] = [
+        term_20(),
+        term_79(),
+        term_80(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[9] = 0x1ccf81f95affe7f6356c8038ad2abde8fd4e453245a8a7afc1b2145fa95c52ce;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x0e50ac6efca39a08529dadb9e6ec72c9253d60683381cad8defdfe6de17a6cf2,
-        count: 9,
+        salt: 0x1013a917911c3fff09664927f5c5b8ebec2da554c0c06411bb281fca97bc3f6f,
+        count: 10,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2892,12 +3141,12 @@ pub fn bad_index<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2f50b324687b02f5795bdfc50e76dc6b58c564b4dc3ad8298d729323efdd241d,
-                y: 0x1269953410d2859c695b1bdb1a83844d64f188ba85697674f8e97f425d4a7db9,
+                x: 0x15afd6780e089743e948a6f63c0ddf799eaff7b3414dbc9f3073f740dc75e0bd,
+                y: 0x2e8a1710b7b4eeb7881b2aef8cfd36ad0b38056077854c298bec2c8f5ca37106,
             },
-            s: 0x056defdd8805a7c6144074159324d0f5a5af13db155ca22cd3a2ae5f41be0d76,
-            e: 0x03c4a9373681e35af1409e3b0953c0cc1bdc50a7ca765ae57b9c5375357e5c1d,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+            s: 0x028b005d835a2ff137c0a370413faea22e7d57e50d778258be30489dc6f4e04b,
+            e: 0x052688cbfe03cd97d95c07f328ab29ba7099fe5cc57187f1cf3fa9e61466cf47,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
         },
     }
 }
@@ -2910,74 +3159,81 @@ pub fn bad_purpose<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x19a7bd1453b2edef0f0e2f2dd55ed23ac915f06b3ea6b88c59495652090ff59c;
+    salts[0] = 0x07d0ad61824705b3699277662204520f4e6993c0c8fdea9ddc68109a4a76a72e;
     rows[1] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x00282447e640e4e35e939e63be378a2f1298afa6c628b8669262e195f41d92ee;
+    salts[1] = 0x016d527216d2a2c32e10298bc21986ff6dafcb9118959d8330dd6609a1a5ed89;
     rows[2] = [
-        term_19(),
         term_20(),
+        term_21(),
         term_118(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x13d7d42ad0b404b03d2d8077ea43ccd26efff3a32a055fc6f6813f685359a392;
+    salts[2] = 0x2ec386b9da9609485ff7f350ee8469d176f0f02ed2938a5aff87986c367fe8a8;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x213b7bdcb7d8fc8ba84ed464d460c70dfe1a751e8e204ded257e59e142402b00;
+    salts[3] = 0x0589bd3f5bb8f2bfced579c4b97cea49ffda5fde914444a8671bc7837d9ed9df;
     rows[4] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x00938b986d34f488d4eb351322e7ad1c5e725ef30cc1fb487bf2d17e53dc361f;
-    rows[5] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x1855fa59a77fcb2b279fb8d62b36511fa8064e822fd55cfa4cd79ff5cfea1531;
+    salts[4] = 0x1ee553114920f4a3b6d24098a5162b35c41756f0e35fbc5fb022276565f57daa;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x298124419c99bdd3df8eea95542d6cfb45641c3aa89dd65d98a13d41464be8fc;
     rows[6] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x2aaacc74817013946be13119bf1e2c3a2bab332070acc12ddc2498d336a8cf7c;
-    rows[7] = [
-        term_19(),
-        term_90(),
-        term_91(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[7] = 0x1611920d8fb7ca806c3cd24767bfa87a9298ded7ebc70fd7df2b2f413a65f444;
-    rows[8] = [
-        term_19(),
         term_78(),
+        term_20(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x0117e0f382b0f9bd5a3166050c745bfb14d8d7b975bd187c02895712ae9bb41b;
+    rows[7] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x1c130799ee2d728addb9fc5fd5b55afcedb202e719f5f5e3cbb938b2f7a8f4cd;
+    rows[8] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[8] = 0x1346cd6855ce31092452bcada244984ae34e5d41f62f7f4d60b920769c4b17db;
+    rows[9] = [
+        term_20(),
+        term_79(),
         term_119(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x218152f154f7742b976706baa8cf6d9df311089b4da26340b971fb88199996b2;
+    salts[9] = 0x078918f209867026e12dd81e02ede0d605e972b74f8be544ee39ab2ec7a9b11d;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x01b98af4c9be120a27ea5c4107b2d91ccd99a9a727b7db2f81c7bb00b34e3520,
-        count: 9,
+        salt: 0x0559e48242aaebbf99be2d2565ec13f466813195ad294419eefe0ad97415207a,
+        count: 10,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -2985,12 +3241,12 @@ pub fn bad_purpose<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x1ae4a36f5a26a85c50bcc37c107c3e0779caca8f175aa12ae94f1deacc53a62a,
-                y: 0x28b4dd14fed1ab68eeca2ebee7bd7d203ba8e17aa9ffb1d784e39645f3d73c52,
+                x: 0x1e74ebd550950027591d9361c8ed0c37ddf61a8beeb8b211143dab46c0334137,
+                y: 0x03b0c38bd50623bb03a665ddd1b4ff5ee2d0569818323eb8b29de5c2fc0a1a41,
             },
-            s: 0x031121097c02a03bead866423621e454b626912c0c2222d1fb2c7443776ae60a,
-            e: 0x025e965b0209806c19a3659919753af49d46198f2f49750a9bacff89328d6a3e,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000000,
+            s: 0x03e07d43463b726d16505b0bf3ab184d2fec59a853d7b46c1b52b6ab089db198,
+            e: 0x02c35203c37b05965a53f2915b3b921813310227e4f1c3de48c639fbc40822bd,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
         },
     }
 }
@@ -3003,81 +3259,88 @@ pub fn size_one<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x14ff0620d9f227d631530154fe6071da805a3d7b80a1343e8353c02f5e5884b1;
+    salts[0] = 0x1ec67cda07464145c082e7f6d1225b873f04de3679d4e1e67389009edc5d73bf;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1c839d9176b3ea419652fb796b23d74b4a022724be817ab90bc0fba2ed97e42c;
+    salts[1] = 0x05f4228138238f1409020afa4f6609949bd60ffd227f7f408715195527b57ade;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x22db7df2a3e464c9a7b359eb70e841bf6bc7acf730370b548355302bfadb2bfe;
+    salts[2] = 0x14df843bc6361a533058683a82414586d4dc6fec3e52ea700c9030e3b98eccf7;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_120(),
-        term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x205a6002a654db1982298cb8ca8b403d90dc08b5bcf3775f152568d0ca235af6;
+    salts[3] = 0x2689875d2056e0d425c2d951bbb60a08825bc46e1bded8eed25f8ad431a46be1;
     rows[4] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x092bfba239d115348d8db1ec8eabd2e5c6f16afb226602aaa0fdb37e0482afd3;
+    salts[4] = 0x2e2de37fbceccfa9bfe4d9dc69d2f5e09db897c91ec8448171a9330248b036e1;
     rows[5] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[5] = 0x176c7fcf8a3d5eb452b01d88ce6f6442d81674d8487b6709cb49e6e2c3c385ce;
-    rows[6] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x2e739fca853aa783b5c19781b5e9dc90efda5cd8ee4d4cf667434dd1b45b9811;
+    salts[5] = 0x0c3decf91666bc029552202e7a9c8c393338f86b1b9248ee4a61865f8b3c74e4;
+    rows[6] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x05b4af1f175954bcc94eac8ca2f6b773b3f094771d282726a2e2cee97917298e;
     rows[7] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[7] = 0x269fc344c6a81e2b03f659eec151c2b51d0aace54d7127181e224241befe0328;
-    rows[8] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x1bc99976125b9632efd509b7c704cd9e6a2f39914bbe0edfcef5fb4326202a23;
+    salts[7] = 0x2064407b1e7601ba7ba3b2d644b582b3847699f622d05d79f0716ceca763f718;
+    rows[8] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[8] = 0x0b90ef26c93ea1a2efa94d9d39cde65778231b269ec1b0480a9570b0e397fa5e;
     rows[9] = [
-        term_19(),
-        term_90(),
-        term_91(),
+        term_20(),
+        term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x1f16c045466679d4d0604546e5d7b4406df3e8551038bdb318429c2b5bb3239f;
+    salts[9] = 0x094fdb302223c65b4f0bf84856075b7a5c4caa4e27b8230aa9f69458230cb885;
+    rows[10] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[10] = 0x12fbbb23046e158ebd8691a14bf83cd4b1bca1f68cf3e7482c7226b81239dd72;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x035908e16f617bfcb6c816d8fa3c3fc84b10be33b8575a7c23c334b73d58201e,
-        count: 10,
+        salt: 0x1b0d3721a72c51a738163b0e860515533127417e653c3fbce5655b722c2bf355,
+        count: 11,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -3085,12 +3348,12 @@ pub fn size_one<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x0b72d5dc203cbaf970ddbfc9f5ffbb4db4cf8a0146fcd830abb50150de334d22,
-                y: 0x2a8b56e3b2e306f21402daf6b5208b2bcb02a671fc58ede1324a95a64e14b4f1,
+                x: 0x0e0543b86a0bc48bdb36a56d91760c240ccf02611c964454d5bb12e9e4662f68,
+                y: 0x1f6f409299e0c2086cdb6d775a5efb076c1dc82553df60cd289bc344239efc7b,
             },
-            s: 0x01849987cc0aed22242a5ed955f1bb72d9eb97f0674bdd2273fd22582a91e221,
-            e: 0x039cd18b9af744607b44322e93ae5aa470517ef1071bb73e4d1180a390c89bac,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
+            s: 0x00dcd929acfbd2f1225162b8b7789b29a3792f3a6cf1518ce20d292137da4ef2,
+            e: 0x03bf6059efb3f99e76f330dc1f6461a570070fd57cbe3302f6f904dd5d09faf3,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
         },
     }
 }
@@ -3103,81 +3366,88 @@ pub fn size_two<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x1dc484f344a1d2ee223db123c4509b61dc8e50305cb026a8e85ec869536f16c2;
+    salts[0] = 0x2f0e4fe09ba8331ed6adb324751fec4315f848418521582c49cf365047d3f076;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x2debbfdc235d4f754ac287d742f5009838845f13436df6ecf80a91823c5076e8;
+    salts[1] = 0x114d2a4b62768ffd0f098cc5aeaedd3ca5f6ee6f91aa40ff0f7e0a4f247bd071;
     rows[2] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x014e799afda98aa8ef85f19dbe477a3e3d0ee0ec049ffa0c793d8af3f4260ace;
+    salts[2] = 0x28cadc28572d9b6a8a8430edc7558439f5c57d2f212a893a4dabdcf1029b62fb;
     rows[3] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x18d0487e7b101146f3a589a1228edb84235ccdfe7026f31ed0b8f5d537962548;
+    salts[3] = 0x1b39af07b10fa192030ecacc358e1800a51c4726ee4809ba114df9f97f262706;
     rows[4] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x1ee90d0e3cff9cc67706a1a014693dae32026fbbae5f39ff45a5861b5eb1fd54;
-    rows[5] = [
-        term_19(),
-        term_120(),
-        term_51(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[5] = 0x058248cebc8a2d54a395c0390f742c8cb2ada2634b857a2d5a35387d8d67b158;
-    rows[6] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x2f93332b472e4e635752fdf81133faec4c9179ea65961129bf4fa57afea6646e;
+    salts[4] = 0x1777911bee24d1cc194072e018019880f1127655595b5e2cf40ddf5aaa6cc186;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x1f49120f25639af23166a9a9383924ea8648bfb512df1dae773728778125c11e;
+    rows[6] = [
+        term_20(),
+        term_120(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[6] = 0x18784fb10fc2d0a2a272e638d444196ea63e6be9ff37c3cf4be3093a01251217;
     rows[7] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[7] = 0x0b01be9c2ca66b32eafda6f489ec31f51144642a2eb72289833cdf5e1f298b5e;
-    rows[8] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x2a31733776c54eea350eb72792cd981b3ec27e5356b9e08a5c898284d0e23cc3;
+    salts[7] = 0x2ecc4ac8aa4464b0d85b3ea44d8aeb342a0adaaf8cc8004d5a355a4d12e449b0;
+    rows[8] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[8] = 0x00f34da4f66d05b3383072e34b569ede85a67d28afa9c2cd7b57067f4ef49c9e;
     rows[9] = [
-        term_19(),
-        term_90(),
-        term_91(),
+        term_20(),
+        term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x2ce1a29eff5917a150d61f9ceba902a8b91c2664e875afe536c81b11f58d51ab;
+    salts[9] = 0x0c62a3f379ff41e443249a8a7045ea7930747503c988455fa0a71696d59ed595;
+    rows[10] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[10] = 0x0fc732d3ed2dab1643289cd14d415f2e6762d215d90c6f7ad68b118590e23c6c;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x0a84fbb91c8b8d8d408bdbac7b60d99989ca2ddeba5103038f4f7fdb13721c42,
-        count: 10,
+        salt: 0x0b30f8d9bb9aac3fc27f2d70c413f9456ea5a4f9ce802291bda476f8bcdbbc77,
+        count: 11,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -3185,12 +3455,12 @@ pub fn size_two<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x04e06fb5c87febe46b30801c9ecfeb3d89c0f640cacc8254309ad50090f96dee,
-                y: 0x2d3a8a7eeb706a19f75db5684cb37274ab0c63fa97140ce9929a4c9f880ee24e,
+                x: 0x1647f7e8e758b386ee0c55d4d92327e70ec1fd0c15e15d856f67b4c1ab57de02,
+                y: 0x1513c141f93411c9d81304ad2714f8cb2757cb4a72e0c993c2a4c5d7073ad2e1,
             },
-            s: 0x05a62ccfd418da359e19882732022c9e31d95d1cd9590ad6fb9354aafdcfbf99,
-            e: 0x034084331ea04688784678605b9ee0359f642486f3f55470bc1c44a39253d737,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000004,
+            s: 0x0320c527ad911517a53eb218c72387f093059fc5043b0950797ee473a96266d2,
+            e: 0x009e3b3a95e80e2759796f4675ebffa2478974574c81c24ef3a8dcd51f46407d,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
         },
     }
 }
@@ -3203,74 +3473,81 @@ pub fn bad_status_type<let N: u32>() -> CredentialOpening<N, 160> {
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x03be5bc2c035f3c9cbd83d1228927074a22dd723e1e52bd7820e62fe1215b203;
+    salts[0] = 0x123a7751f1bc230399b6bf0862ea8810361e95df4b312e50553ffe2508a9f4a6;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1ed335f23cd5d3450cf07531c1c59ef2902fdfbeab5ed9e4d8f703c40c462117;
+    salts[1] = 0x26ad79104947f58723da68e177741786aaf6e3c3b66dbc4a5fcec618257f487f;
     rows[2] = [
-        term_19(),
+        term_20(),
         term_1(),
         term_121(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x19829538fc81c7ec6997ad89da1ea3b88ea261ea64c0571914aa6b6c978aa11e;
+    salts[2] = 0x1ab92bbf50b1e6e26c34ab17f5e2a1168592ca2fe53171f2c73acd82c647270b;
     rows[3] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x0a8b6ddb93ad44b2e27771ba586f02f5e5fa6c71132468fe52e3326062962196;
+    salts[3] = 0x21480b336fc0721dbf748417337aebf08dac0c6352172406e08f70fd9b38e453;
     rows[4] = [
-        term_3(),
-        term_6(),
-        term_7(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x2b44dc38a306b2ac1499a88fdbf5a2596314f219b45f0092bbf983a7561da2a1;
-    rows[5] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_6(),
+        term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x27ddc1d47f6410b3a71a6d15ba8d77407aba33302d1c7a969b86c0d6ca13e594;
+    salts[4] = 0x029847139e2f6274741aae7b3681e3f3a005bc6a7bb0eef139fbe657e710bcb7;
+    rows[5] = [
+        term_3(),
+        term_7(),
+        term_8(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x186219e34885918ed375ae266be797e212f2f3a813bd339d84c5f0fbed833316;
     rows[6] = [
         term_0(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x0a28db0074756f504cc833fc5d71f5ecf13df5fa529f0528a95bd8fb8d93d2ec;
-    rows[7] = [
-        term_19(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x21912bf9699acf53e12457c8796f94b861b8400e4a0bc738230f3352dd00201e;
+    salts[6] = 0x090cea5ed35b396d600ec9d1e694e989bef23e011d5cda1249fb5b4d37be8e65;
+    rows[7] = [
+        term_0(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x2230be3049015420b95029e14bfa67037066fee48279a298e3d36cc07fad3cbd;
     rows[8] = [
-        term_19(),
-        term_90(),
-        term_91(),
+        term_20(),
+        term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x2a44c7aa0e8a490775ae135884fec610dad71eb2cab9bb7696c035356003766c;
+    salts[8] = 0x2934c9a0eb78575f46b8ded83b0c2afceb5ae20339633d75de9b111c84327799;
+    rows[9] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[9] = 0x041f22ef190e51b2c0f89ec3a575339c183457e2ec8293c107ed5d8613dbc4bd;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x294e40452fbf8e78f173088a87da135fdbacce2d9f14eb491668bf190b233c6c,
-        count: 9,
+        salt: 0x0fcf1537c33ff3455ac117a6f52763d191d0ffcde56d64b93f018bb9e8e6b9e0,
+        count: 10,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -3278,12 +3555,12 @@ pub fn bad_status_type<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x1d7081064abdd61800ce9bd409b3d5fbab19bd98f5499c84c1016706a08f928a,
-                y: 0x2327990f6ae53886b160595f0c9a34d142a2ee61bdb7911a35182312ad719290,
+                x: 0x1a0a9c611be6fb5e2c36e055d0725f5566ce02afc37b4dde55315c7c8e32247a,
+                y: 0x28a1fe6011bf44c24cc5da68479d7eb0d75f1701dfc669d2d55189c63469b1a9,
             },
-            s: 0x05b6599203ed60cea321fac2f733f92fa58e8c35633126e64e2167521a1b1339,
-            e: 0x01d7d52e05206cb38771e8348735a74415215c4a212b2e59ac9638444fafb4bf,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000003,
+            s: 0x02f52de572cf6bf6461d6eb0af6fe182b95cff890cdf080206e5b16927e3c7fe,
+            e: 0x031417ff7c995f227456ddca810c63bc886a31744f1df46f99b651443866b440,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
         },
     }
 }
@@ -3292,302 +3569,309 @@ pub fn last_status<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x29b135f983b0c27a7853eeb6c827a48e39bd4d77e5b9bef0ffc90472da123c69;
+    salts[0] = 0x11a0ab545ad4a1022642d9c1826ab5f409a1a9f45575f6f50c2c1c0e1e0b43ae;
     rows[1] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x07554e6b357590b617a3d192372c371eefe8929529018e474b0fb1dd1490015e;
+    salts[1] = 0x158ff6e99833913f6e11a9625ea2b7eccfcf86d21718d8ff239010619ea6277b;
     rows[2] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x16bc9e44c0cfdb1f43694eb8d9cbfd3c951de8855fcc73903a3d21285bb653ef;
+    salts[2] = 0x0f9f3b4d2b7bb53c2ac6cf9a54c8766c0052cb14d2b62eb52c7549acbe00d59e;
     rows[3] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x0fc5ac93a9a888b3ea457a5b44b83651927213a4d19ff4d696c6a98e8cdea165;
+    salts[3] = 0x0dd9f7556f2d4c28d1cdc08340b6ac45ca6a5acf0aa22b768a136d9cfcf36181;
     rows[4] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[4] = 0x10b31e137716696995590b0b40925c5865526b6595e96cdf5c9d6f0dc0583a6c;
-    rows[5] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x27872fde266b2ae4e37680248ee1e2b5b1b5b1ab63f63cf94b64093b1a8ccf99;
+    salts[4] = 0x2be23c139737daab5f7fccd60136791dd2472db134afd41247ec149be50f47ec;
+    rows[5] = [
+        term_3(),
+        term_25(),
+        term_30(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x24ad71a1338a006964197f2f697cf11f409bec721cd7fcedd718a8f038368802;
     rows[6] = [
         term_122(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x13a26b0d78d6f2ee4f7833f556317ae362e711897e8c180920e788c9c4805471;
+    salts[6] = 0x297f5a3cf7ce195d6df6d965a7061fe631c92748b9939ab42379759fb4b7bd53;
     rows[7] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x2ac1d22276e3811a021ed39ea945dbd7c8829db06e936b8133065d1f9f7db017;
+    salts[7] = 0x2bb2fa195dc8d5588bab514c728353b80285cc8c5db8bce8f2dd5d6ed468e6d8;
     rows[8] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x03914549abcf2669184e363db383b73d75678af24843b18d7c8fd46236771b33;
+    salts[8] = 0x2f5f0dcfaba8b3099fafd40235e435b32b98e1e04f513395ac8f4aed7a1d4c60;
     rows[9] = [
         term_3(),
-        term_34(),
         term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x11b3ae3152f77d8b2c2d655ba527a62438820956a79d1f54e3fdfacf3ebb73f4;
+    salts[9] = 0x13a21383b6dd590bb923ae83a6da933ce629bac710bc6efb7f082c1df7b77c3e;
     rows[10] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[10] = 0x0a8515d7fbc867240ccf93af93b045d5888a705280fc8e7c4ba4b0a0cee0215a;
+    salts[10] = 0x2a2568bddf9b2d7b430aad168c906fc24ebd86e344f622b6c193bf5ed6dac14d;
     rows[11] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x3052e51ab893006e03b3f59cccce2acd40c47d537abdbd10a0c0d0b1c6f2f688;
+    salts[11] = 0x19d609601f0b3a55f9d79322b7d6bc0fb054b2f99ab9529e9ee618caaecbc0e0;
     rows[12] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x19a9a5379e0d4c6b5d69020ea7bab3b2b4d103451757a2eafa412676375068db;
+    salts[12] = 0x2a521b06c2f959767e0d9070ba2c312755afb3c82bde4a0ac968c3528120a472;
     rows[13] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x2e3b50cdaeb7c558838f16645b186cfcdc72137458aa3b4f382ac5b6875eaef1;
+    salts[13] = 0x2625a23345d7bc1663f01da23643ca7b466bc1651b3b0bcee435c37f541b1bc3;
     rows[14] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[14] = 0x2ebb65719161fc61c58cc50e6d3cb1a84f767b05da2ea45532d2d2dc1e31e516;
+    salts[14] = 0x0178620f04d1528bf43a874b12a29152a32c44e59bbd5b7cb0d593b6abf37e38;
     rows[15] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x10d473c78a7ae22144661e2edd9d862c0796260ae10982d30b45886d366a0c44;
+    salts[15] = 0x158b4ea439bf1fde255d3c88ad46ac3edc51c232e487d5361dff3a892e95c485;
     rows[16] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x118d694dba98009e0cba658cb0053752e94f16d5d186faaceb7f3800d4ba2693;
+    salts[16] = 0x0295d8d7d7d029a4a99ca04ca833e31c9403408426269e9e347813a2b9290cb1;
     rows[17] = [
         term_3(),
-        term_49(),
         term_50(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[17] = 0x1cdbd81a59c18924a19626bb540b44a89765b06bb8d2aa67faa2b6ef037339f2;
-    rows[18] = [
-        term_3(),
-        term_5(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[18] = 0x0a3f8baa2083e0e98d51cf93d32aec64d701a1472860465fe5eb532b794b5079;
+    salts[17] = 0x0fa136d9849d815a744d467b77780f0af1cdb8280583d279b4e3dbc41e50ac86;
+    rows[18] = [
+        term_3(),
+        term_5(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[18] = 0x0c4cb19f2035766380b040aae5a5de783baa700ce30125bdf15c6e11dc5c343c;
     rows[19] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x152ce6009b60514b797824d1657176012cabe3bb86455bfcdf23de984252a6bc;
+    salts[19] = 0x1865861be637888c334292bcac5ab024a05342385a7c38da93cfb0c7819a73c4;
     rows[20] = [
         term_3(),
-        term_54(),
         term_55(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[20] = 0x1f866543c7d34b442b3a98ffc4d7a40635f2fff02db2aa8ac0e67bc63790f82d;
-    rows[21] = [
-        term_19(),
-        term_1(),
         term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[21] = 0x1bfdf18b92134686b96fa033d3f5b38198e130afda9a84c70274f5a96b7aeace;
+    salts[20] = 0x19909ad32e35fabaaa53897307810849b18c9a32c8e7a1c6de2f1e6a5b6c9da0;
+    rows[21] = [
+        term_20(),
+        term_1(),
+        term_57(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[21] = 0x0ed75618aacc8d067dc6a76639a69add80cfd599124bde2fd5c8990ea28bac95;
     rows[22] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x19d1e5b97bf7d7ce39a46412bbd84c1e7c287a3a5b3f0d6d08a713d2e4708627;
+    salts[22] = 0x1c5cc6d2cab312c5b0181cc5c8851f9bc05301922da771b28115d39b6d558348;
     rows[23] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x124a23eac639bf888ab461bcd2ee1ea37879b3c10e0d3a64dafe3a08a8924969;
+    salts[23] = 0x04640307015552e92f5952193c217df4a15cd13bd63180f9e9f73675e09092b3;
     rows[24] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x04570b6bbeb0cae49ef73a1da4f8158907c63cdaea0c7816557763ea37540da2;
+    salts[24] = 0x20b0372851e093c6c43f2442c3faf7489c2a337cd6d14cdc0a818344ed8cab98;
     rows[25] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[25] = 0x19733699366900d4c2292a88186f33dfd95c3231735572aa88a7ed584ae1593b;
+    salts[25] = 0x0c77f0e330a4767e8a7a956073ed2f19ca745f24db6484feec1f3eefee194eaa;
     rows[26] = [
         term_3(),
-        term_66(),
         term_67(),
+        term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x1570f739c90dd6f0d36b628c59aa163912a240424d6e75ecb6f645b40a85f577;
+    salts[26] = 0x190277efdaf8adac6901b5f9645ac64c5ce2b9edf4eecd510401c4388494c2e8;
     rows[27] = [
         term_3(),
-        term_69(),
         term_70(),
+        term_71(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[27] = 0x24203eec91de4de28b1c0fe3cf16f20a9405496fe864e7d7c63ae2c4d8557306;
+    salts[27] = 0x24f963abbdc4bc000b293bb61ce457b7bab999133411ea421d023ea221bef197;
     rows[28] = [
         term_3(),
-        term_71(),
         term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[28] = 0x0a0e3306af03982f52825f937e6138657ac618fad89cce5f5f02387a296a7d95;
+    salts[28] = 0x18abed1dcee5c69d646bf0d5ce0afd20f6f50732bfbb0921d19ca5a06e351969;
     rows[29] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x0462d3588dde908cf6116380cc9a0cf26f9cffd12efe65c21cc41c9b40adb27c;
+    salts[29] = 0x2de7d52eee418c981fd1b49d147b53cea5f6078bbfb63c9c27dee863da75ca5b;
     rows[30] = [
         term_3(),
-        term_73(),
         term_74(),
+        term_75(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x2443f738bef19aa44d475273ddce2dfd36f25da41f8a6765ef3311d62e036bae;
+    salts[30] = 0x2ada5d6ff96a837ef0c8abc439ad74bc34a921be57ac337c19050411826ac765;
     rows[31] = [
         term_3(),
-        term_75(),
         term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x2fbc018efc23b321af4e4a00385a4c5223946adc2d8c7f7b29c13fb8b18beb4a;
+    salts[31] = 0x26aad393bafd9a556ea3ce10a3d37658d4716daff941ef673ab5b6910a2c7498;
     rows[32] = [
-        term_19(),
-        term_78(),
+        term_20(),
         term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[32] = 0x01ba64f48fcc705f741d67edcbab7fb7cc6a83205487ef76cf49cef1b86b8831;
+    salts[32] = 0x008df3653d916e225ae770b81712b6bd63fb7f35cb27d1e98574d71dce3c1233;
     rows[33] = [
         term_3(),
-        term_80(),
         term_81(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[33] = 0x1033462f1c7bb83f66da15f3db1b16cca19733df2d6cfddadfe8ef416d93fc1a;
-    rows[34] = [
-        term_3(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x0f67a8f28250638636af490ebab7b6bcbb8ed4722a3c222dfbd70b129bdb0fb0;
+    salts[33] = 0x0467c290170733a92349f4db90cca203e21ff36bd98d09971f9b62ac88de81c1;
+    rows[34] = [
+        term_122(),
+        term_6(),
+        term_3(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[34] = 0x110b4796e0e65b3b90888ce698267251bba1ec6f21dde7b51dad20e9f5daf87c;
     rows[35] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[35] = 0x0b6cf34235ea34a7ec7d315b7a919123a7010f6b7e74cca5b138b5ee282cdc5c;
+    salts[35] = 0x2cf9c202411333bfee2fb045c7c6e8e1ca7815f7098c5769cc9df2f079ff22ca;
     rows[36] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[36] = 0x09ecdeb4aebc8f10e7559fff525ffdc1ade030f8a770f2ef11929fa40b8e7772;
+    salts[36] = 0x236148c97920b96cfd6c596579911520aaf08b475c548faf82cc75a7aadf865d;
     rows[37] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[37] = 0x0083e6700d8700afd46d7d80aa2d0362cc873fc7ccf51482d2f9447e8af217b1;
+    salts[37] = 0x29fceae341b7c4f46c625fc26736e4997101ab65ed90b5420c7b9817a4b67d26;
     rows[38] = [
-        term_19(),
+        term_3(),
+        term_89(),
         term_90(),
-        term_91(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[38] = 0x1ca68e6ad14f83449aa0e87f061b26b13e43e59c978e2a8a222ef91e8f43cecc;
+    salts[38] = 0x07eaed6972693225663caa5b187ac6ea27b94d569b7ecdf8298cfb661f73daa3;
     rows[39] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[39] = 0x2c792db0225d5e5c898230399242fa48b30973e5e8b311464d785cdc92664eab;
+    rows[40] = [
         term_122(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[39] = 0x05330bf7c2000ea5a477dac12d9bbfca38d6d6e0b87db7ebd62586fc01a88633;
-    rows[40] = [
+    salts[40] = 0x1b005d2b90919fad300b7183e6b168e56634c2588709ea2970cbb53753173b62;
+    rows[41] = [
         term_122(),
-        term_77(),
-        term_19(),
+        term_78(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[40] = 0x1d23a4a27d47f19287899cc6bf942199ea22e6f36d37e5e68a17a15b63a1f6bd;
+    salts[41] = 0x0adb2e75101cecf99b766c8b1d93d86e2400d035a383e1f55ec4b01fbed986ab;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x08ff3064fefb010556549811551b70e97519827aa8feb638ec347ba545121c98,
-        count: 41,
+        salt: 0x1f185ea2aa4a6943e58d1662570f5745aeda86ee5f4984cabc38aed76c63b9f7,
+        count: 42,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -3595,11 +3879,11 @@ pub fn last_status<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2a2cefccf469a7f41f0d97cada8bfe996854019ff9395225ab2d91f501de361c,
-                y: 0x07d657c59c6b7e7cdcfa156599480af9d471ca42a0162764cfe7523920c4ac66,
+                x: 0x0c53178a19b5b381dbd908d22edbfce931af1e00566fbd05274d0dc0ac65f8aa,
+                y: 0x2fbbad5a27cc0a65d31a88f53e152c8cd3ed730134180a00fc08fd6da3cf0e3e,
             },
-            s: 0x01ce117c286b7661f363b13b57ed066d87489ced60353ddfbabbb87fc704ef9b,
-            e: 0x0234213518cb658118d4faf3b4bc635866bb03a5f1735e2807c9a2705c1a39c7,
+            s: 0x007ad66fa8ec2d3679d4b6390b777504f690b72d4880f1697836965d31cdf6bc,
+            e: 0x032cabf2bbcac8a5f000a03bed961a9a708bde18aa440464c36952057646a4ad,
             e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
         },
     }
@@ -3609,274 +3893,281 @@ pub fn last_until<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x288f4478904382af3471d4a8d0474e1f3a1d37c8fdf510587472f54ab4c688c5;
+    salts[0] = 0x29532cc8142954e3ba99806124b94bb96cd105c3af439d2b9fee02b5dab9e34b;
     rows[1] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0a42d62efaf7af1782c2b923d3f01af54cbdef01d51baa9d6814b359d53966be;
+    salts[1] = 0x10fd30f4912cc94e62b729feee60284c6674b07c798ffb49c2f30d3dd105f98b;
     rows[2] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x0cb1e3a8c30338f5237ad8b6c578c37a3a9bfc098983aa6408eaead9327c9a11;
+    salts[2] = 0x13a065b7f06be71e772038b809b1f98aac44b21da64a984bd903a67fa5ca8a68;
     rows[3] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[3] = 0x045d7d1dbc8bbf75eb672c8055b5c57ee08e39704b56e83f76ad57ad6c13af72;
-    rows[4] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x1feca49df6fe42b4d7b8200f5a021593a8a6cf8c746b325e42506d81eb99cf74;
-    rows[5] = [
+    salts[3] = 0x258b6e7b418abf70b6b87116262005ec61a1bbe0dcff0a4952eea4ee66a3c626;
+    rows[4] = [
         term_3(),
+        term_25(),
         term_30(),
-        term_31(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x17bfa9ec8a1ae3382e57772fc2cd2d25962bb17df234c7c99b28efec37b6aaa1;
+    salts[4] = 0x2ffbae27601b02ad8686fc39df4b7aa6df4c8c419728d8ee95c2766c459d1a60;
+    rows[5] = [
+        term_123(),
+        term_6(),
+        term_3(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[5] = 0x1e84cbb1347f126856ea9e3bbf84030710f9738096f0d7a26e9ceb181e53d72e;
     rows[6] = [
         term_3(),
+        term_31(),
         term_32(),
-        term_33(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[6] = 0x237584d0a992661dd9a27545b745736224e53e779d684293b6a5c9500a53ca68;
+    salts[6] = 0x039acd1a11e69833d7e05129fc0ebcf61a16e20424b1457cdef32d945dfc3699;
     rows[7] = [
         term_3(),
+        term_33(),
         term_34(),
-        term_35(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x2579a3c0c4de8326733d40bc116ef7bb8c93e86d6ac050c8677d9f3a92eaad32;
+    salts[7] = 0x13d6cdd4b3f7a866288a4989f9476647256e3ed7af6b506cfcb43a468e5655a8;
     rows[8] = [
         term_3(),
-        term_37(),
-        term_38(),
+        term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x1ecfb2e7b3d5c1c92fa9ddc4b6797f70300a7e7c3d5b163ccc31df354aebad69;
+    salts[8] = 0x1f7217ba71c6520c0ec6c6cb794c2a472acb577ef6eaa65d7c7eb5c73fa9e7e1;
     rows[9] = [
         term_3(),
+        term_38(),
         term_39(),
-        term_40(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x0bcb912f265366305f15a9e3916771cb07340a40e1ef0e5745a587bf5659d93a;
+    salts[9] = 0x247935e89e31efd228503dbb016f267f35667fcdd494f7e1e3250c8c48620df5;
     rows[10] = [
         term_3(),
+        term_40(),
         term_41(),
-        term_42(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[10] = 0x20e7be75d7b07a209cd8eabef4e553c57e9e8cd3dd7eb22a735725530c98d84b;
+    salts[10] = 0x002a9c4c08cb9fa0846667c5b396ac2484d54505043eae860530987fac5eaa4c;
     rows[11] = [
         term_3(),
+        term_42(),
         term_43(),
-        term_44(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x102ebf76c0ca3ad1a5bb880b16d22e5dbaffea14ba26ca019c546fedbdf33f03;
+    salts[11] = 0x0586054a22eeb20343fd943ed97591e42fa91a67bfc8c100316231de13317118;
     rows[12] = [
         term_3(),
+        term_44(),
         term_45(),
-        term_46(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x0e133b03944b0919a0e0addef272440bca50c658a79adadadbe1b7f6c9220ae7;
+    salts[12] = 0x1b1229e83ee4e9cc08a33795e7f6e8cf76b4150070e9c4b42918a89fa3aa020f;
     rows[13] = [
+        term_3(),
+        term_46(),
+        term_47(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[13] = 0x116908013c2d7f6df600585ebfe3c186dbd561095217b5811038840ec133041c;
+    rows[14] = [
         term_3(),
         term_4(),
         term_5(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x11723e10b9013894c9c2bdfc5da1235477b0843c331673518ed7c109f25e34bd;
-    rows[14] = [
-        term_3(),
-        term_47(),
-        term_48(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[14] = 0x09b7f3a331bc2ba907e19f4b103c4117b6cf469187987391df4b5f02ee072faa;
+    salts[14] = 0x09c77e4faf6953885ab52fa75227198359f205e8998e2a322ad4f61f28996637;
     rows[15] = [
         term_3(),
+        term_48(),
         term_49(),
-        term_50(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x2d230e2193c97b5447d4c96bbcda32ae41335a3b2809e815518d517727abca35;
+    salts[15] = 0x093068522ef693e830a8f00a3c61fa7decc5f0f5d3da75779c5688237a119c11;
     rows[16] = [
         term_3(),
-        term_5(),
+        term_50(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x2b7cae43579a8958394221271c78dcb77d0d18875fb9d1b92f6eecde747e9bbc;
+    salts[16] = 0x0ee859b68ea60db713d2974c38afa618f8a44f178c7ea3c5e346ee359d7db84f;
     rows[17] = [
-        term_123(),
-        term_8(),
-        term_9(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[17] = 0x27e9add7180994fff9e19e70dceafca33b2016ba1b37a86f20a48bd554e18ea6;
-    rows[18] = [
         term_3(),
+        term_5(),
         term_52(),
-        term_53(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[18] = 0x0f0f60dc5b54302837e7c63be9ee69f07f3ace2dd765d2b35956a170a55702eb;
+    salts[17] = 0x04ff23e7051dc067d4966a8584e8e9cb1ada984dc3430a27507d65a3e8f81335;
+    rows[18] = [
+        term_123(),
+        term_9(),
+        term_10(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[18] = 0x166b661d2f97fe6735b2355f7682ff5ba5fe0ebc9e087f9050c821411c2b71ca;
     rows[19] = [
+        term_3(),
+        term_53(),
+        term_54(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[19] = 0x12a7acb91435960e9720adce3f705611d82d8fd89ac49ba31d70a9045d5fab09;
+    rows[20] = [
         term_123(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x04ad59c6baabfc75176b6553f24c18bf2d8a2d863326415b8ac946c4cd40d5f8;
-    rows[20] = [
-        term_3(),
-        term_54(),
-        term_55(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[20] = 0x0e319b256b89ac4ca3b2c01caf149919355151e50eb973c96072574eb9a34df4;
+    salts[20] = 0x13a696ffaa847ecc7114cdc46761352a442b01f77baa7549bf3bab0be73b5072;
     rows[21] = [
         term_3(),
-        term_57(),
-        term_58(),
+        term_55(),
+        term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[21] = 0x0511f72ce1c5c1493321f9f503954aca6d8b4be6e236ce8307af8f21077ce286;
+    salts[21] = 0x2cb2c7d7b35f2c72b88e082782d63deb14800ebc2fc06fe4e496441159323083;
     rows[22] = [
         term_3(),
+        term_58(),
         term_59(),
-        term_60(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x11eb3f45b15618e30c202b78f3898b58e80a9b576da65abc1b9c8651844e9104;
+    salts[22] = 0x2551819276b7c6938441ae6030383b7c4adced1b7b3c7bf5bb49f4afc62cede3;
     rows[23] = [
         term_3(),
+        term_60(),
         term_61(),
-        term_62(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x3033716bdce6519a21ec657e4f268ad020a6645e2f4c81d4fb00ad4c77a347e9;
+    salts[23] = 0x09b8f7b3b34003b29607e944a533dfa7ade57780fab151179e918a785f75bf3f;
     rows[24] = [
         term_3(),
-        term_64(),
-        term_65(),
+        term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x27bbb2f0b133ae275495ed4dbeb582dfd1295e1f47e10d4d4fa76550f4da846c;
+    salts[24] = 0x15836f185ecad694cbd737d9582bf092cbc5b4728920312d511315efc730a37a;
     rows[25] = [
         term_3(),
+        term_65(),
         term_66(),
-        term_67(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[25] = 0x0559f01291f9c173008084abfac5e7588b7b54586176162d0fd59bd63cf90a46;
+    salts[25] = 0x1a3c5e35d34ba5ebd1a0867b5425b53e529581738de2d04c3c088bd8d97d6735;
     rows[26] = [
         term_3(),
-        term_69(),
-        term_70(),
+        term_67(),
+        term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x020f534eaeb1dc40176ed53fd05a0eee3f11f6f63ecc02dd2de3776c60ec40e9;
+    salts[26] = 0x1d91c5ee5576e86200037e784136ef1b2d94f6f418d84d8ab77c7e6cc3b26a05;
     rows[27] = [
         term_3(),
+        term_70(),
         term_71(),
-        term_72(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[27] = 0x07e558552fd4eac588f54070220da81c17aa435cd0d690eba03e1a3aed2f2153;
+    salts[27] = 0x0b00f8e160c54bb88704e4b5104d33ee08c296986e764cfbde345efb6a46719c;
     rows[28] = [
         term_3(),
-        term_6(),
-        term_7(),
+        term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[28] = 0x0e4437036791e2004e1ace6282c140185de13d17731349204a2863ec7d00bd78;
+    salts[28] = 0x11a91d67fa4f6ecb70ac0c5e59c40e36cc70ccacee41ea9dd03616f1c4eccb3d;
     rows[29] = [
         term_3(),
-        term_73(),
-        term_74(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x195b08626812602f10b1afa2464233b14d1c53c525c2100ac72eebefc9c53ce6;
+    salts[29] = 0x2eb6fe3e66e65fdf7cd8d1839b03f64bf492132a195981abcfae34bf7e897948;
     rows[30] = [
         term_3(),
+        term_74(),
         term_75(),
-        term_76(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x1609ee4692ed06636146857f9b460dde64a89c00a6c38005129e52ef8dc62fa0;
+    salts[30] = 0x2904711f6e43af0e6fcfe61f625c15e8d5fba0a7230bd8147effec7826784126;
     rows[31] = [
         term_3(),
-        term_80(),
-        term_81(),
+        term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x1aa99e07693ea9f6c41cf4ce728af722115fc8cfd5a5c30b3642c4112a33df4f;
+    salts[31] = 0x11dddfab839e80afaea2088efafd2128ce8ea4f5e612ae4983496a6e5f913869;
     rows[32] = [
         term_3(),
+        term_81(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[32] = 0x05ad2f3fc35561d151bbf37511a4768610cb509abfceb82af6432831736ea8f0;
+    salts[32] = 0x15d8cb1c79fa79ce0f18985bd1886f2eb66753fc0a8bdec027ecede1b40ae444;
     rows[33] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[33] = 0x20062256195747b486acaeb2f9a1853c5ac77d6ceb79e8d8a03b93d4867b75c6;
+    salts[33] = 0x2f680148723fc4516214a78caec4ee69e2dea8afa0c17ec80f420eae336e815e;
     rows[34] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x0bab508d2f59d55eb5a24659a51ae82148163caeeb7a45b784ee0000d3739fc7;
+    salts[34] = 0x02d04e0a2d692fab29ceb39e090131b6ebf51be9404ddd82e10b79ca3e36de69;
     rows[35] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[35] = 0x1a79a88d8871d69b7f2da2756406dfc0eddc72c7c51271f6119caf01708b0f46;
+    salts[35] = 0x0952cea67859b928ffaa2236ff78e6c9457e9b5ce64a59096b8254cb93fbcb85;
     rows[36] = [
-        term_123(),
-        term_14(),
-        term_36(),
+        term_3(),
+        term_89(),
+        term_90(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[36] = 0x0455a0a002c0b539555d81b526658570e5c4ceb62182d0aacc27c5c7993214bb;
+    salts[36] = 0x27f08fe612c0f803c60d8f76b4775bb79bfc3abe66807ee35a2621be62fb7290;
+    rows[37] = [
+        term_123(),
+        term_15(),
+        term_37(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[37] = 0x15452b47b9b8145d4d43244844a7b1c2baed32c640091bcf5a349954d0b03fbe;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x2440c4f90ea7be443963e8d447d046254f747ce0e58aa416ce804ee6d4d13a30,
-        count: 37,
+        salt: 0x00329082feed7cae13584ea922d00b75be276d9ced69b55758a657bb354fa57c,
+        count: 38,
         configuration: [
             286021852831425289605033915724327055018,
             109278919710069188030686208432707155326,
         ],
         created: absent(),
-        method: term_11(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -3884,12 +4175,12 @@ pub fn last_until<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x2d7b7ffed3eb8fe85cf65fa699d805463123fe5e178902b2cd24ecb129922925,
-                y: 0x04b3955795671fe8aa44b758ae8cf19c40b3667b1b892948207009d1ef28e2c2,
+                x: 0x0c98294fb278b5717f9585a39cfe87fc3f36902dd0c3ac6418abf358361387f4,
+                y: 0x03a80ed7a75f042eb0e0adc504e4e35f7b9ca8549b84cf132fe0571bf39155c7,
             },
-            s: 0x0524f09b78157d8080ae554799383ce1c8b0a67545ad2621b828084ddc6137fe,
-            e: 0x021f0bd4306851814eacecb943e0d3b11ca62feafd5ad084142648f59d8a09ee,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000007,
+            s: 0x05cc6bad65c55b08b8498fabedc65191b2474752aceab852d8aedddb476f1f3d,
+            e: 0x00df9d77cfef728520902f80d8137501b2578ed93211909c57d1e707c7e586fe,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000000,
         },
     }
 }
@@ -3898,8 +4189,8 @@ pub fn complete<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[0] = 0x2da370212bcaa1d3029d536c5c07bb360d8b24f36998cd32dcf27375ecba5e5e;
@@ -3911,100 +4202,100 @@ pub fn complete<let N: u32>() -> CredentialOpening<N, 160> {
     ];
     salts[1] = 0x19dbd499d0501683af95da6ba1ceb7928906bf28e199467514ac84ff06cfcaaf;
     rows[2] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[2] = 0x290939934e257b2e5dc6892310d5120dbb2dd052a9395e96ec517822a64ad3ae;
     rows[3] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x27dc9a02c9ec23975ef10c497b4c2896018146a9a07e18949caaf5a3eddbd2f2;
     rows[4] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x09585bd476d55285db6fdcd18668c0a9a9001cbd4b3df0997d942e10d7fafe88;
     rows[5] = [
         term_3(),
-        term_27(),
         term_28(),
+        term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x1681e6e40625142e21e889923a0af040bd936679bcde94809d8d075cd2b2d801;
     rows[6] = [
         term_3(),
-        term_24(),
-        term_29(),
+        term_25(),
+        term_30(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x2df5d6a3f20b27a358b1a7c63adc58e7e3558e0b68758a1f19a9981e123c9f95;
     rows[7] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x07483bb9bd9ac2ba97be70218e05026a0f24de1efe87a893f2da20f9cd92b1df;
     rows[8] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[8] = 0x2621e716458cfd943163d971ba4398c1d24ea98c3209e458a4c5bbfacd9d83e4;
     rows[9] = [
         term_3(),
-        term_34(),
         term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[9] = 0x09b841a8b22c24d0d35661e965db27f98eceb1738d59e6d0d0e9d767d33ee5c0;
     rows[10] = [
         term_0(),
-        term_14(),
-        term_36(),
+        term_15(),
+        term_37(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[10] = 0x0b1048ca4adc4231452b49556f398ccf9dccb1f9d51cb55b6e2b4f7cf0f8b101;
     rows[11] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[11] = 0x23e54a535877c505db4f677f801a6c89c12d050ac70dfdaf42673fa26c7689fc;
     rows[12] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[12] = 0x2b62a228f4245009e74ee9b694bdb05fd43e2bcfaa146b4b1334295b2227ed9e;
     rows[13] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[13] = 0x2232f1b19d2db139019a3b9ef582099a6cd31fe614cd842754b5c4952223d119;
     rows[14] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[14] = 0x25b1ba3cad010e8b940699f60ca3d0b3fdc21a2f5a3642d06ea10070a34f47cb;
     rows[15] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[15] = 0x1716a61c32f4053acd86db4bceff0edd6d344c377f6a1a48823eb6d5c9d94482;
@@ -4017,211 +4308,211 @@ pub fn complete<let N: u32>() -> CredentialOpening<N, 160> {
     salts[16] = 0x1a5131ddde7991315fed7e176879393d2a7ac25118aaa1fc0d099b0b4b990086;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[17] = 0x1d1c1d0052103cb1c14dbcfa6a8af34d2e57d5d5be4ba75bb39acbd247c48174;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
+        term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[18] = 0x0c83a570f4e81a516a09e3aeaa73c02fec62df32544c5bcd7f39373a16ea704f;
     rows[19] = [
         term_3(),
         term_5(),
-        term_51(),
+        term_52(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[19] = 0x1c61473c3f324f99921848dd043b8be6d4580818d23d9f5a5a24a4b010d87ff1;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[20] = 0x073b883a0e7437f02306a981d49f21b888ac795c9eccd80d3ba69fa9fc0252bf;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
+        term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[21] = 0x01b0d7c08d9474fedee7c2119b7b0e126dac560970698115c7921b5415a6d8f9;
     rows[22] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[22] = 0x24dac2554362f6cca19935d53f1f9700be18bd95e1076de9ca7bfab9dec16670;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[23] = 0x0cc78f2245bacc07ccfe5b675e4a99bb7ce24213c0e4b78bd8a0402e1921c8e1;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[24] = 0x2beb654fa14bec221e9443d9b83f8e375f35edc647effedb763338381f33a8e0;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[25] = 0x1b6424a2d287b952b1076c2babb4e9dbf2d2d8ebaa0c2ed901aad1e2d1a3d56a;
     rows[26] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[26] = 0x0affbabc96465699fc13356d4259e7f54aa80ffb073674bf3c3d2ef78ae39bcf;
     rows[27] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[27] = 0x2d9ca415ad28725d0534fd3e2bbff4a318e0d52bbb3fd0e02960f54bfeb53987;
     rows[28] = [
         term_3(),
-        term_66(),
         term_67(),
+        term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[28] = 0x19f9fc4df94a006b900634caeda56c22b2fb5fe7a6ed428049d7c6f3f32cda84;
     rows[29] = [
         term_103(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[29] = 0x008f5905e79964bce48b2d9959f4fb1ed8fc7abcf679a05840ff8e0924d0cf1f;
     rows[30] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[30] = 0x1d5826211274b2b4cca7492a6b61faa4f020ed96b51ea9d0a5e67a6aa02b472b;
     rows[31] = [
         term_0(),
-        term_12(),
-        term_68(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[31] = 0x13f83127b38a936415008f1ff637cafda4128d7e6dc04766aae41bb48697fc6c;
     rows[32] = [
         term_3(),
-        term_69(),
         term_70(),
+        term_71(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[32] = 0x122c805a34aa19160ef4733e153b72c64c5176019315573e735f0491ea6d1d2a;
     rows[33] = [
         term_3(),
-        term_71(),
         term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[33] = 0x0e99c0c842dfef22029da0b2520d5d774962f649365fa38da9d844fc2c4e3d57;
     rows[34] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[34] = 0x1f4006ba7571fddb37738548844f4bce501bc622167b2151f2bbcbbba5a1ebaa;
     rows[35] = [
         term_3(),
-        term_73(),
         term_74(),
+        term_75(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[35] = 0x14cef42687330b8a705936c4f762b74851ca832f986a240ed3928dde77f12277;
     rows[36] = [
         term_3(),
-        term_75(),
         term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[36] = 0x2ce0c81c8174ec1e6d3093f78ff17b4952a74d7aece907e4a12fb75203ebac99;
     rows[37] = [
         term_103(),
-        term_95(),
         term_96(),
+        term_97(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[37] = 0x0b17fca9b69a050071ab9fb59faa84e8fd27963a3558cac850d688b334f6b146;
     rows[38] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_78(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[38] = 0x1a2970a119f60a7abbe8ac5b2b1ecbaffad7e9cb20f4624019ecc9cec82fe0ef;
     rows[39] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[39] = 0x2741c9ed85593b10986a30e73f1b98c98f8450d09731304c8815e47c4683a5b7;
     rows[40] = [
-        term_19(),
-        term_78(),
+        term_20(),
         term_79(),
+        term_80(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[40] = 0x06d50aa3aac1d29d2b2d95c20abf4f5fb1e6c0e4fb0432e0eb6e34f7d82dc8ba;
     rows[41] = [
         term_3(),
-        term_80(),
         term_81(),
+        term_82(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[41] = 0x001041fa677c9f288a6eefde06d1d79e81dd3a39ff2365b27d1fcc6eb479f6cb;
     rows[42] = [
         term_3(),
-        term_82(),
         term_83(),
+        term_84(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[42] = 0x01935098c16cfdf48057d4a4dfe4e9110d95db71462c1764f5b36f1ed219babe;
     rows[43] = [
         term_3(),
-        term_84(),
         term_85(),
+        term_86(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[43] = 0x0d3cf19125d5ff916352df1e76a091045fd2f53757f6d6ca27d4409162a316e6;
     rows[44] = [
         term_3(),
-        term_86(),
         term_87(),
+        term_88(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[44] = 0x305d72eb0e2cdedc9e203c5706590404abf30f8049cbac3015aa4013e279f396;
     rows[45] = [
         term_3(),
-        term_88(),
         term_89(),
+        term_90(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[45] = 0x0abdfd5f7c7ecf1901a23d8cdbf7094b22e95dc5547d300070a24dd6fa146267;
     rows[46] = [
-        term_19(),
-        term_90(),
+        term_20(),
         term_91(),
+        term_92(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[46] = 0x10eb3e79a9abe31fbab21485eb3c9e3524651a966f4ada0f5a21c12c75aa300d;
@@ -4234,8 +4525,8 @@ pub fn complete<let N: u32>() -> CredentialOpening<N, 160> {
             234940328314290573012080975010883734122,
             8943506465967594035901921522117826777,
         ],
-        created: term_68(),
-        method: term_11(),
+        created: term_69(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -4260,8 +4551,8 @@ pub fn complete_shared<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[0] = 0x1d06938bdb6e226a451eb387c689da1014ec52184768d8274195ce87944b6b5d;
@@ -4274,316 +4565,316 @@ pub fn complete_shared<let N: u32>() -> CredentialOpening<N, 160> {
     salts[1] = 0x050e14fc2387c7c238b79d7fef011c6b25141f61c078214c67a787911183b97a;
     rows[2] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[2] = 0x104fcfd712e301b401d86feb0e5c10d99195b263357ec38af936b4e5800c63ce;
     rows[3] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x290be6c585d3056edbed7759abb9ab5305cee740437256a33f3e2774ee6dcf04;
     rows[4] = [
         term_3(),
-        term_27(),
         term_28(),
+        term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x096581c46fd5f871d19bfcceb281a828455a469f6decd9a1976739076e412fea;
     rows[5] = [
         term_3(),
-        term_24(),
-        term_29(),
+        term_25(),
+        term_30(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x12281bc30d3b1eadb2745ef3180158638c2ae4c7606ff5c76356d09178542ca7;
     rows[6] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x24490020abb50045ce7a0963484967047836040b3c1cdcead55c547aa80d276f;
     rows[7] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x16c4a5c36032b6d99c9c95c5f2206bf642c6cf60b9c4568518ba6698bc869c46;
     rows[8] = [
         term_3(),
-        term_34(),
         term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[8] = 0x146cfbd43224dee50b88edf4ffa7855d69eb8c4e2af3f467b18ff5b6d2427716;
     rows[9] = [
         term_0(),
-        term_14(),
-        term_36(),
+        term_15(),
+        term_37(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[9] = 0x037701e2ee77f3369a69df55493a486613d9e7f7462013e2fe1401b1ada41c0b;
     rows[10] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[10] = 0x0b72ad164456f9d5e355a1464c28d2943b91a29f993536b4d782f97c82773d4e;
     rows[11] = [
-        term_19(),
-        term_78(),
+        term_20(),
+        term_79(),
         term_114(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[11] = 0x2c571352d2123df8b3d8c5549ab63d09e874068e3a82698a09abbab9139b9b70;
     rows[12] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[12] = 0x238715ebd2667e218e07fb88d1ad88024c8d9d7294bddbe59d4ec906cabcf6ee;
     rows[13] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[13] = 0x15e80228abc033a9d0cc772f64fd442ecce7b6560c3dea16101062dc4cdd318c;
     rows[14] = [
         term_3(),
         term_4(),
-        term_59(),
+        term_60(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[14] = 0x2239d969e44bcb2b2e2a000a4953caee9adefa764e9fc183f37a0a0653cde5a1;
     rows[15] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[15] = 0x0c13ca600a569da4ff48fffa3856a834f4b6fc71e7053b60595a96fd9906cdb7;
     rows[16] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[16] = 0x1b556125b42a28a557949d94287a4bbfe1f85f23b024b4bed7bc456fa8989c28;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[17] = 0x22dbb57095890cca58e57cf552d9ce13c65cf348cf3179426c5276c44d385608;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
+        term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[18] = 0x2a199cb8457e129fe71c8925a15bb7ce8f5b9d2ead4f455b6d517beb8f9835d0;
     rows[19] = [
         term_3(),
         term_5(),
-        term_51(),
+        term_52(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[19] = 0x1437a47fdb9698adae0c1884509d914f653c52150a9f20eeea78da8d72e75559;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[20] = 0x06b8f2add6d50a80fcacf7bcd5e8842f779ab799a47dbaaada1d29211e5f0a46;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
+        term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[21] = 0x186d226ee78eb5aa21e6b06d88272188746a6da9ab3382dada34d75288d0ed44;
     rows[22] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[22] = 0x2e223d5ef0d4a730ba21a42d39ad1bc3ee8c969e744b4e6548e1a03d0ec04d3c;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[23] = 0x07f81783ba8ec26dbe53c03945c71d893c5cca61e1e832d4dfe91db4bfbc0897;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[24] = 0x12dc2db7fbd2f330e0a9568d6f4fe5c80b9b775d75dfa719224d79760b2b3552;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[25] = 0x25a855914ed737f50dbc5cfd576a8cab93d583743b77ed46ac4ae9e8a4f331e2;
     rows[26] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[26] = 0x1d88396e7fde26902ee8c25ee1e690d597445b3ea841bc171136fc98ee1fff52;
     rows[27] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[27] = 0x2086ed9d23afed5d82b9c8ae3412a3a6a8ac3c86f3f44c2f95f840db296986ea;
     rows[28] = [
         term_3(),
-        term_66(),
         term_67(),
+        term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[28] = 0x17d04085fca1f4db494f1d4fa3201d97d6e33c2224e2755b91e46d2bfdf009c9;
     rows[29] = [
         term_103(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[29] = 0x1fda255ae60d232eac5bd4987aa3325a80449c56b1757f8fa8076ee20eec667c;
     rows[30] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[30] = 0x2d275894c62d25a1aebdc8efdf444e674e3593747b7019447be6b97b96e95433;
     rows[31] = [
         term_0(),
-        term_12(),
-        term_68(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[31] = 0x1507e24abace502992dc2fc0daae16b7ffb9c96f3e3f4d61b840d4580c3ef24c;
     rows[32] = [
-        term_19(),
         term_20(),
+        term_21(),
         term_115(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[32] = 0x1ecf89d0380ac27ff6112e2321bbe02df7b1167fe17ae07c5956ff76c73c6cbf;
     rows[33] = [
         term_3(),
-        term_69(),
         term_70(),
+        term_71(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[33] = 0x09c802c36bd634da13ad69713af790229bbbe14d1097fa6044364d43d0633c51;
     rows[34] = [
         term_3(),
-        term_71(),
         term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[34] = 0x1e34e155d1349977134d496ff4db2e237ac68317110b1af982b0b156694849ed;
     rows[35] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[35] = 0x2ce9c1d18e58b633a52f6905fb972586e09a2e262253d84ea0f98c8f545b6695;
     rows[36] = [
         term_3(),
-        term_73(),
         term_74(),
+        term_75(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[36] = 0x01778c88bc6ad651e9a857d3ad67882f355ca6fbbcbc7f085dc4bb90cd0c7aea;
     rows[37] = [
         term_0(),
-        term_8(),
+        term_9(),
         term_101(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[37] = 0x03a0eb3139ce6d7aabc5cfd5e3b8e0d86f58287c1d2490b5e5a903f18fd7a5b7;
     rows[38] = [
         term_3(),
-        term_75(),
         term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[38] = 0x2bd290a9644c080842ae6d8806ee19db6aeca1d71b21117dc50cff637f639c1a;
     rows[39] = [
         term_103(),
-        term_95(),
         term_96(),
+        term_97(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[39] = 0x17d8ec115ed9ba6743d8d9bd473cc6a969e4f0a602fb94df1b44d86900fddff7;
     rows[40] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_78(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[40] = 0x0b2748088f140e99f9defc8d616ec49002caecb0554dd3ee8eceebd1f728d0d2;
     rows[41] = [
         term_3(),
-        term_80(),
         term_81(),
+        term_82(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[41] = 0x0249b3c9f5cd2524cfb64cdf6accdf4487d602c37473f944077e8423e6208b79;
     rows[42] = [
         term_3(),
-        term_82(),
         term_83(),
+        term_84(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[42] = 0x27cabbd7c63efe605aa917648e6ed901a51aebe50fb741d55c3b51e0d51b37ad;
     rows[43] = [
         term_3(),
-        term_84(),
         term_85(),
+        term_86(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[43] = 0x14264bad4d04dfecd6f6e72ef5883cdf5e03d974a5874df727fb3c5c36803e88;
     rows[44] = [
         term_3(),
-        term_86(),
         term_87(),
+        term_88(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[44] = 0x123583f53fe745b50d519850de2ad55373cf1203e478efcb580f8ca6182d90ac;
     rows[45] = [
         term_3(),
-        term_88(),
         term_89(),
+        term_90(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[45] = 0x11a15614eee6bf833cfb05df03f6ae9d63c64f305148e33a0cb269402e80c848;
     rows[46] = [
-        term_19(),
-        term_90(),
+        term_20(),
         term_91(),
+        term_92(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[46] = 0x20c23522f8cf57ef41db5d6e5dbafd0e4a4de8bad7580e8724af004532cf5518;
@@ -4596,7 +4887,7 @@ pub fn complete_shared<let N: u32>() -> CredentialOpening<N, 160> {
             320216194180766203518899712804674978691,
             58282068777873874434142037897033060659,
         ],
-        created: term_68(),
+        created: term_69(),
         method: term_102(),
         pk: Point {
             x: 0x11de99fd98c5246578f5a7b4c2ac04c759e3bcd020ffb25fdb142e66789a3162,
@@ -4619,8 +4910,8 @@ pub fn complete_distinct<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[0] = 0x1fb6ccf618067a8bbcda9a433862934cb30e03d15671a1a49b21df73e99c33f2;
@@ -4633,99 +4924,99 @@ pub fn complete_distinct<let N: u32>() -> CredentialOpening<N, 160> {
     salts[1] = 0x2de889dfe817283b47349a0be9cf0ce8df03b7db45202aced2da741bb1ee03a1;
     rows[2] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[2] = 0x1b60ad62f56706e1dd31c3bd170664f2e44b60d43947234acc11ad0f079a9b35;
     rows[3] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[3] = 0x0cf2a2495f67b7c1209d39ee0a50c28c7b86e7816f8d663370b7de415e6369de;
     rows[4] = [
         term_3(),
-        term_27(),
         term_28(),
+        term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[4] = 0x19af7bfd09ff1dd201fd47ed50f4ba598ca206ebf69c8c6063f739e3e9717192;
     rows[5] = [
         term_3(),
-        term_24(),
-        term_29(),
+        term_25(),
+        term_30(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[5] = 0x25ca46dd5db105d44bc8a7f2d61cf20c500d248ab1da532f8cbfab392add75cb;
     rows[6] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[6] = 0x0fe7f2278e338f677fec4c6dff7e0c95e493766afb34420ae94886f402d4894a;
     rows[7] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[7] = 0x0fa3b28f41b950d4403adb825b085affd429d95fe3d8361112743ba15102e5df;
     rows[8] = [
         term_3(),
-        term_34(),
         term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[8] = 0x006520756be74f147d4f614bb0bfc4a793180b0982c18d5e1506338da4871748;
     rows[9] = [
         term_0(),
-        term_14(),
-        term_36(),
+        term_15(),
+        term_37(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[9] = 0x20fe55e5db720862a9cee7efdc41c79fdd4e121ee821e3ae797e257f9fcb82a4;
     rows[10] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[10] = 0x0b4e01632f34844a23745b77a892b8a890dec8e1d09ebd6ae041789cfa77ed77;
     rows[11] = [
-        term_19(),
-        term_78(),
+        term_20(),
+        term_79(),
         term_114(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[11] = 0x2338c0aa500149d7ea909210f4788d7fa395786ae4afe48d5416ae3cc6214222;
     rows[12] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[12] = 0x2586a295ac17b07f17fc01845172e0ac2975c348339f90e5ad9c27d4e8a8369d;
     rows[13] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[13] = 0x2cc744fd0bd1e0c162b45c48a895bf1c88af3b4a2acf95e9995bd42ad92cd3f1;
     rows[14] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[14] = 0x09c7357946ccf31247f0183ec5c018dc448b429ae81c122d71678acf27e34149;
     rows[15] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[15] = 0x01436d289f07b4ccb4d87bf21cd5bfe49f494089fc0e9227d41ef7edb343ff27;
@@ -4738,211 +5029,211 @@ pub fn complete_distinct<let N: u32>() -> CredentialOpening<N, 160> {
     salts[16] = 0x13f0f7a75c0d8edd38ec2c50d8ea69ab03d4d25ed8cc1f07687e97c1257bc1e9;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[17] = 0x2c076a816b7c59a461110974ea623018637e67d09c01f350f576e8813c10bbdc;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
+        term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[18] = 0x09020c9a8b9dec5601b3f4c831dff6d37cafc535069158421d0690e2e116045c;
     rows[19] = [
         term_3(),
         term_5(),
-        term_51(),
+        term_52(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[19] = 0x276d33be5099a3363d13ba9cc099cc9d80b199c902998279f5462352f257eb74;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[20] = 0x1bbf4310f5cbb4833535397933160cf6a46cb520a8545da53d4a10b24d56059a;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
+        term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[21] = 0x297835f48a6f9e31ac496c2c4fea0796bff8a1c69626801061803c37614961f2;
     rows[22] = [
-        term_19(),
+        term_20(),
         term_1(),
-        term_56(),
+        term_57(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[22] = 0x02d5deccfe7f407f713004b182b26f60bc197b4fd38719b8bf18fcd663e04e6a;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[23] = 0x0533e611b7c8de45e977baf6b5157c3d5b14c91d37edbe2ac4ff46bcaaaed772;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[24] = 0x15c8eb75c3d49711a99c3a2cba17b88f3ddc62d981a1ebc5d4a442dc12fb2059;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[25] = 0x003f085cedd9df4fd1206221820b76859400e21521b0f8db17bba42d77735108;
     rows[26] = [
         term_3(),
-        term_99(),
+        term_100(),
         term_103(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[26] = 0x1898841e88bdae63783230d6f704a90660a948c9e1fd53119e7c44e4439af1c8;
     rows[27] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[27] = 0x23c369c17c9f6dae196b6be1bafd5759c1058e21ef72894d0175a89bdb08549f;
     rows[28] = [
         term_3(),
-        term_66(),
         term_67(),
+        term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[28] = 0x255c16e610ac5fb807ab41bf9433b0af9150f6e4f0be391bfdfef7ff553f25cc;
     rows[29] = [
         term_103(),
         term_1(),
-        term_97(),
+        term_98(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[29] = 0x278d02add2c11e206d70b42a70ac7c45f64b9d4ab35a58800cb0b51fbd268f53;
     rows[30] = [
         term_0(),
-        term_100(),
+        term_6(),
         term_3(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[30] = 0x2819270fea3eef9c2044e6179db7948fe8be738929923204056d2883bdabb6e5;
     rows[31] = [
         term_0(),
-        term_12(),
-        term_68(),
+        term_13(),
+        term_69(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[31] = 0x1d9d1338354b4721a86b60bb3191892431e48c79fde1b19e6ee33a39c27ca751;
     rows[32] = [
-        term_19(),
         term_20(),
+        term_21(),
         term_115(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[32] = 0x22b4569e70557f709d044957d7af4c2686bee67b9e7f4bdeed5394541d347213;
     rows[33] = [
         term_3(),
-        term_69(),
         term_70(),
+        term_71(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[33] = 0x23c4055714fa967deec656f717b5b2ebbce80057c34ec849c33bc0857e4a98cf;
     rows[34] = [
         term_3(),
-        term_71(),
         term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[34] = 0x124b55c2284f09f9a322215aa7162fca8025ef03c889535b587d66966b6c9b32;
     rows[35] = [
         term_3(),
-        term_6(),
         term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[35] = 0x111319e15ae0ad1d51e3cf701abe9e5d98fadc256d7d385e0f4d063d71ea9b93;
     rows[36] = [
         term_3(),
-        term_73(),
         term_74(),
+        term_75(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[36] = 0x104f7168f3e2c99e994f3a2bbc7de9fb74371bfb0f95abc364644b65304f4196;
     rows[37] = [
         term_3(),
-        term_75(),
         term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[37] = 0x0c0de8c92072a2b6d24f1056c62c5efd1868fe8a60692f0f3ebeb306ae541b6c;
     rows[38] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_78(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[38] = 0x293e65929ef34f8fc068175363dc3cbcb52001ee9f279588c5e9a607bc5b34a7;
     rows[39] = [
         term_0(),
-        term_8(),
         term_9(),
+        term_10(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[39] = 0x2dc78e5b2c51b6576b786a1ceb4b608b5c3037967de95feb252b2e79b4455c98;
     rows[40] = [
         term_3(),
-        term_80(),
         term_81(),
+        term_82(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[40] = 0x1a89c5c4586dccc41e00da852f77066a989c2dc8698d1599e77113c60d78576e;
     rows[41] = [
         term_3(),
-        term_82(),
         term_83(),
+        term_84(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[41] = 0x2ef1721cf016387ff5bac9f6797271047ae9baf068e8b40c1e09aa4fdfd7ea98;
     rows[42] = [
         term_3(),
-        term_84(),
         term_85(),
+        term_86(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[42] = 0x29c6a4d55555c7967b00efcba32346ad1f2d65683aceba2408529aac2e78fabc;
     rows[43] = [
         term_3(),
-        term_86(),
         term_87(),
+        term_88(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[43] = 0x2b4c88286c2a462dd09c2d72fb0faac775e90b3135b7b1a58b379c3a4a55c75d;
     rows[44] = [
         term_3(),
-        term_88(),
         term_89(),
+        term_90(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[44] = 0x0694258c66df9af5cf08067fe414f5599c8c94e76c2d6b963f335aef61087427;
     rows[45] = [
         term_103(),
-        term_95(),
+        term_96(),
         term_104(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[45] = 0x15b82e4120dd90dc3fa17ed60f52f833e5af8a98dc917c6299c6e30b126147bb;
     rows[46] = [
-        term_19(),
-        term_90(),
+        term_20(),
         term_91(),
+        term_92(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
     salts[46] = 0x112454311459c1c5b4a753451066f2ee34efda3196bfb66a22778ad2ac5b333d;
@@ -4955,8 +5246,8 @@ pub fn complete_distinct<let N: u32>() -> CredentialOpening<N, 160> {
             234940328314290573012080975010883734122,
             8943506465967594035901921522117826777,
         ],
-        created: term_68(),
-        method: term_11(),
+        created: term_69(),
+        method: term_12(),
         pk: Point {
             x: 0x1932c73aa883c1bb2df0890c2e5eaf9f4ba79582867ed1bd906d863b87b5fe78,
             y: 0x21a0ff4c5132dc1cf212fb066ed462850c724ecf6726149b97a7a1cb5433ebb9,
@@ -4978,316 +5269,323 @@ pub fn complete_unlisted<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x26adbaf177d1b38a66cef9a37644f8b3588b6a48c4dc974214b91b1c4e7d16d7;
+    salts[0] = 0x2f606fccb745f9ec79fd43dd87dbd0fa0018cc80b7e716275ac99772fbca36f1;
     rows[1] = [
         term_0(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x1264422d48d9a32a48671b2bbe36a0043b14b17dad4a815f86493f313f60c3fb;
+    salts[1] = 0x1c5daa88373116c94d024a1a456ef1f350c5e9f0b6f96ddbef2c161c23f8a2ba;
     rows[2] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x00b923516225ebaa99d19b6f6bd625ec9e9a7bd3738559ea1954f092cf1d1f90;
+    salts[2] = 0x263d3f826945a7ff9d73711e43b7d1326f6093247f8c486948f16ccc1abb8b7c;
     rows[3] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x216f486f61d3ec7ae9b82971af6793d310db179524d2775a391791a761d04fd6;
+    salts[3] = 0x15db6f400cd7c2ef924826b66dc5c11786e44953d393b04d6fe6f30220680132;
     rows[4] = [
         term_3(),
         term_4(),
-        term_24(),
+        term_25(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x2316282e0449884a2b5a78d7ce1e2629c701644e3de2bd3225ef4caf59f3677b;
+    salts[4] = 0x18cf6dcfd04db78fe6b1e501650e5bddc5206d42ccbb8c4ca0496445c162ab33;
     rows[5] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x25cf7ca2a9239bbdd9159d4f4e23ccd0d81a29b96e4a78800f1007d90b491d69;
+    salts[5] = 0x1b6572ab6e64d1c999c7a6f699a9727fe84f4a9176c6018f524cb4d71193ff3a;
     rows[6] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x01c9be761ed5b04f5051d347b752f65d8ade5fbc73b096989d41e7a50c465cd1;
-    rows[7] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x0224f43fd806ae5d85fc3903dd7f650164856eb2b97caf3247bc276f7904c1fa;
+    salts[6] = 0x0d23e8c58281a8a2a662ebd10513d70ffec11bb54407393c03bb212e44f5f47c;
+    rows[7] = [
+        term_3(),
+        term_25(),
+        term_30(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x1e92c20546d6094747a1b8738efdae7068e0814ed4807e9272ee2fe5c1398d2e;
     rows[8] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x043c31121d16c49d3a0c41b1015844794c13b87a0fdb74741138a8d9f6fd02bb;
+    salts[8] = 0x1b77f3ec90a06250e6969af0a793b0f2b884abd6c0be0f01e29b03cba916b04a;
     rows[9] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x1fb80a7bad1b6ef5d7255c22da99569988bed1c292826f53dd60cd82ef4d52c6;
+    salts[9] = 0x0faa1cab52d1491deeab9b5031961f2f9f5061533efe0e28c8cd4a6698695332;
     rows[10] = [
         term_3(),
-        term_34(),
         term_35(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[10] = 0x10e383b724d5f66ff05a7d8351aca4e716cacdffea3e32f82eb8b5513c5b9eaf;
-    rows[11] = [
-        term_0(),
-        term_14(),
         term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x0bb0106e0932ecc59d0f09e691cb340842261f87e2a578d2d845e794714da731;
+    salts[10] = 0x1f466c055bb990d4494cc2595166d942adf2c0241c9d49e28bea040360cca711;
+    rows[11] = [
+        term_0(),
+        term_15(),
+        term_37(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[11] = 0x1610bd5a0c20f4bda0c885b775e8b6d5be8824b5ee8fdc2395c6ce9bfaa9b341;
     rows[12] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x150550e934052461b8f84c7cc0eb68a661037e216d47139bd0bdf9d85eae9b7f;
+    salts[12] = 0x1406ddd2de807ec92826bd141b6d1ccb608891946a55eaf1a62cc5b97400f470;
     rows[13] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x0eb0b45223ef65db9da916ec183c215fcf643d21528d89c080d79bbab112e5db;
+    salts[13] = 0x25dbf74804330bbe3bb019bb654d5ce39e5a1d518915065be07733d15de62ad7;
     rows[14] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[14] = 0x29cfa4c0017e5e7338305e2deb3a7e52ba17ba0e8676ebfaf52d32dd8178c1fc;
+    salts[14] = 0x03b347482c12e6d5d789004b714cf12c775b34d1f7671c31df31daf3a7d5699c;
     rows[15] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x07e181b36495ebbf51b8b36e1b5d91f04933e09632fec1f8cc9e05c767916ec0;
+    salts[15] = 0x0239da12c35e31d17d40bf094d09e468f276e871fb660852f6e2d72b8ced9995;
     rows[16] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x2f115f5be7fc8a80e77c56567056d70735ee423b045d6e2fc11b226bc7f2bffb;
+    salts[16] = 0x07d47da93950f193c1dd10af790bdd29a059f57434edcba10a992daed16b9c63;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[17] = 0x21f4431c3663599c1deaf8af25d74cf3458bce7647b0906623f07567a30c4a1f;
+    salts[17] = 0x0e74cd7834c6509f2284eb99b3e356f8c5539e0411ec5ee540ff149c2ccd8700;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[18] = 0x2a94c9e529c8f804f037f53520e4ec87d22629ff93620c6eca734fd839548d8e;
-    rows[19] = [
-        term_3(),
-        term_5(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x2191124d75955c39890ebe4ff23ad547865b727bd650ab2bfc8e90bb4f0d9bb8;
+    salts[18] = 0x2bbef576cead77344c598bdd06fc92ce867c51285936e60b620b42c34016f90c;
+    rows[19] = [
+        term_3(),
+        term_5(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[19] = 0x1b02d797950551bd4b3b2bf72193142bc0905cb777868de58f3d3bb222f21758;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[20] = 0x116c328e077baff494c09a933a5712d77bc690f4c8cabe15dcc1d2433a068579;
+    salts[20] = 0x2e80a6082a3e6d94b69b36c36433dc6dc0ecf42000fa3e2360ffb488e558913b;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[21] = 0x1fc5ececba80746e183ab97dbdc8864800fa9730cb978c31848d9c7a163a5b8e;
-    rows[22] = [
-        term_19(),
-        term_1(),
         term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x05a4629403fa53ffdcab23dc53df118f3118c9fb77f06d0ffbc9d1ed990a84d0;
+    salts[21] = 0x0d051bc739b6ebe4428d89cc89cc05e719d0e6f2dc23a0b4043d64bec8711d76;
+    rows[22] = [
+        term_20(),
+        term_1(),
+        term_57(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[22] = 0x09f9a2acbf5d986764196aa18641d489e4d98026c8ea1a3b7910027a7907ba40;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x03449110f59b4845eabb7cd4e1da370733b7071cf2dd1057a4871628d6e5b2e3;
+    salts[23] = 0x04b2d7c53d6fc8e7f787eb31bb646d5f640179840a318e40e5648d3b48cdf090;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x290361d83be98a9f330f2861a4f3183f44b600ee8457832c0bb2984b444e020c;
+    salts[24] = 0x04344d48ddb42d06c46b1081bda2fe2283aab2a47f7bbeb2d026fede7e96305b;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[25] = 0x0ff059bfd7581b48d2fa2d34fb48d6fd5c1fa749ddbac8513949395e64be5f5c;
+    salts[25] = 0x29f24bcec12b753ff35272c84a73cc60a59f770ae8d563d9e9aaa2c6d0dcbf8c;
     rows[26] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x05794fecb0e728067fc90ac6078bd37ffd3a28f20635f892d25221bb0785d979;
+    salts[26] = 0x0458bb26eb1c5367b7b617eafc64a3390ea37c4a267e12b02c2e291e22434bbb;
     rows[27] = [
         term_3(),
-        term_66(),
         term_67(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[27] = 0x0e882a06ec569330bfb9b02a7337c7137374d833285cbb19fb282b2cbc91e79a;
-    rows[28] = [
-        term_0(),
-        term_12(),
         term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[28] = 0x02a06446ca9d0ca5d9584d20a1cbaae273ed01c52f634e7d2fbb66822abc89d6;
-    rows[29] = [
+    salts[27] = 0x240b0d1a6b62860b43cc060dc864211dcbd4f2eb9f541f64fc2a8ba138a8ecb5;
+    rows[28] = [
+        term_0(),
+        term_6(),
         term_3(),
-        term_69(),
-        term_70(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x1a66d5d65933fc70789a1d8c675b01a3d28c4de2b1fd97e7609d4a3b9e4ee661;
+    salts[28] = 0x1e0151fa6a89a1f817501717bff11bcd94685c4e3f4c08cd5a25caa929be20b6;
+    rows[29] = [
+        term_0(),
+        term_13(),
+        term_69(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[29] = 0x085c376db0dba2615553048ba0fedfe0a137708bb0f0921d459b202fed85868c;
     rows[30] = [
         term_3(),
+        term_70(),
         term_71(),
-        term_72(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x0b2cc5ee1bf8a763ceebb43148215aa969eb7d41d94f02ea1d17018a0a5464d7;
+    salts[30] = 0x2bd0f957f8f5f94f0e60e698682dbea8dce366669797d5dd673cb7bc846c9754;
     rows[31] = [
         term_3(),
-        term_6(),
-        term_7(),
+        term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x2096cf45f4b5cafa4375dcab9c50fe37e34c2236fbe7d2c7cae91e069f20885c;
+    salts[31] = 0x127dfb7dde29b9bc159ff212f847c61e7d7744dfeebf44fb7df5cae669de8594;
     rows[32] = [
         term_3(),
-        term_73(),
-        term_74(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[32] = 0x280783f8a9238fb2d8638078d251338f16dd7852a27fdec590c0883663c76ea3;
+    salts[32] = 0x0d97a7ad94210af546af3f8e4ffca98430f3b0b70a405fcae451c9f8853380ac;
     rows[33] = [
         term_3(),
+        term_74(),
         term_75(),
-        term_76(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[33] = 0x18e6aa7bfb9f0f30b1e507e84362123f21931c4a952e50ba904f2194f50442e7;
+    salts[33] = 0x22441568620fab945415bc1bb977367a6c254131d97d158852f1257404909539;
     rows[34] = [
-        term_0(),
-        term_8(),
-        term_93(),
+        term_3(),
+        term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x050df0a2a3936e4eaab90777e645813ff6f77cd6c1b7d4c31207bd1e929ffb56;
+    salts[34] = 0x2dc15fcadea466fd337b0ac252e46b20248275329c4207ec24093ad06b2dcea7;
     rows[35] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_9(),
+        term_94(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[35] = 0x278a4a399bec4acf8d01aa37603f132d378502d0c0a2b39427c2cd21d5219b3c;
+    salts[35] = 0x21d5d404d59d67b2b848fe126c93ca07c291af55ea782b8400a1d2612ee4d548;
     rows[36] = [
-        term_19(),
+        term_0(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[36] = 0x2d5412fe012f18903444fd2487beaa9b13c7623e7d0c6eb8ea5da96f32cbcd2a;
+    salts[36] = 0x19df2c06810c0470b5aa5bf5a825ef6600db4950b63b0752889220985edb3d8b;
     rows[37] = [
-        term_3(),
+        term_20(),
+        term_79(),
         term_80(),
-        term_81(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[37] = 0x04c9724501e7c686219524aa84cd45aa41082b0a1d1427f4b3912014b4486516;
+    salts[37] = 0x1d5c4d47d67eba6eac289994a613a5b1e25b8251a1f58944a1ccc40498859bbb;
     rows[38] = [
         term_3(),
+        term_81(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[38] = 0x055202b41f785b4625db9a484901384652aff17204d86a03678da5b5cbf067fb;
+    salts[38] = 0x12621840b56542e15d6eb514f6ec247a05f0da6f0601669f4c428c6a8b6bfd9c;
     rows[39] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[39] = 0x0bbfba4d4d8cc12ec591477cceea781a04661d08891d64e9d2f2ca6be16f44ba;
+    salts[39] = 0x1bac39ba9fb8d56b30611ae7dca0d7fa7cdff0e3d2d7826eaf89463a665078c3;
     rows[40] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[40] = 0x1ab4fb044909e811786dabaa90e815721567e6f742993eaa3cb2cbc94002bbb6;
+    salts[40] = 0x08b96b15b3b8b9df524d35ccd5cedf7dc940a2c9ff3aeab12edae3c49e0cd1ca;
     rows[41] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[41] = 0x0a9a46aa7270fc8f9c863aa5d7d6144c194a523073d93311670afe38ff0a82e4;
+    salts[41] = 0x2074226b043164e2b0fd680bd129836c10651d6c0760988061ae4e90c7974441;
     rows[42] = [
-        term_19(),
+        term_3(),
+        term_89(),
         term_90(),
-        term_91(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[42] = 0x1407348ca8b5ec84821e3d153fdccb913b13b6a207be401456efb1549c0bfc2f;
+    salts[42] = 0x160d2ae727cfbabf3a348aaee596d53fe159ff8b75b495a9dd829ba9dbb4aab8;
+    rows[43] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[43] = 0x13308fd13db76c8ac7bfa03a37f40209b56d3b774562dafb904c8bb49e2d5d9c;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x0cc337920ac6223bf7d794e9ccc7c010039b00696a6ccc679c0cfbeec1b182c9,
-        count: 43,
+        salt: 0x16f0bfe941013d31a2579f08b0f3499df7a72d1bbe2df804bfd5c79597b12089,
+        count: 44,
         configuration: [
             81751040102631124252141994102191089732,
             92626468325731352517862387140578982301,
         ],
-        created: term_68(),
-        method: term_92(),
+        created: term_69(),
+        method: term_93(),
         pk: Point {
             x: 0x2dc975b9a44654c3f3f062db041ec588723f6582543a0905b3dfee8cbe3ffe09,
             y: 0x28b3c5723e6e310ef051e59ed5438f343f0abcf6319afda048a511f1801cebfe,
@@ -5295,11 +5593,11 @@ pub fn complete_unlisted<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x1aba0c4f700bb622a0c7f90e6d4caef2ebdb99a2867fbad6178d593c29d01b9f,
-                y: 0x1152c495bc684dfee526bbb766671af7698e516734685b1c5fa14dac31c5f4de,
+                x: 0x0f871deab09b5f0ced2a56aafa44c27c19b626be31b978585b4516aa4eb2f692,
+                y: 0x1f05bac2cc6988002534c4519f15d10a227e80e509348ace80832ce426ad3959,
             },
-            s: 0x01f7cc728faeb843152fbcb252f7fde3a21dc9013489a6e630019e2c7ee38880,
-            e: 0x055cdd9ac9b376abaf02f2236c7dddc5ce335652b99aca844ed9bd87c5d93f9e,
+            s: 0x048cf51f1a53550f896050bde711fb0aaa2979ad811177216139ecda468af2eb,
+            e: 0x01a69286c18ec496624b2842fa066822bd04d150d3c2aeb1a8338ced533e9fd7,
             e_k: 0x0000000000000000000000000000000000000000000000000000000000000005,
         },
     }
@@ -5309,316 +5607,323 @@ pub fn complete_old<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x22897f73f52fd2bcb88a3ac79e44e0a955d637c8355719957508676dc1741ef2;
+    salts[0] = 0x200d99336229bb8e5a6e3a6a2deefecab4134a77e97bdc25224ca50a4b9fe9c2;
     rows[1] = [
         term_0(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x0e50c9ee2c1b563363caa25bd1165b166beb5b2c5325ca70e2374ae5c2bf48dd;
+    salts[1] = 0x2692e4602548bc20c9de58aa0c91d1404ce9062437dadb62e1dc6de2523d9ffd;
     rows[2] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x20ae2cc6ecb10c048a01c521a03fa9044496a72ba35c525781ae914f4237a322;
+    salts[2] = 0x0eacd30dc27a18d01766cf6e83289027a61a33e34a92069f2985117f0018469d;
     rows[3] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x02120a8e62057ed1d385cc193b6a3298c857cb0ab4e883ec1bb6b0ff7d0b41d0;
+    salts[3] = 0x0fb2e61edd874ac69afa3080f214913e4dcfd8be69fd65bd07ab06154889f3c9;
     rows[4] = [
         term_3(),
         term_4(),
-        term_24(),
+        term_25(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x097ef11ca069103f3c67fd690bbf2899370da71c554b185b2572ca7994f3042a;
+    salts[4] = 0x0062fcbb3d881d74c76c0b9d90514e696a3fae7ff6f15ec206e10b97c8e651b2;
     rows[5] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x2f90050fab1ce461dbe51fddce41f6f469d2a174222896c912f015848b212c2d;
+    salts[5] = 0x222a859a580e2b9c403d5eccd5b142e2453ae98057390d739280df9363e57565;
     rows[6] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x134273c5eeabfdab853caed6630c2dc1c5661ea9c671437c4658bbc07ac35f35;
-    rows[7] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x14c29822c27f0ecf73df7ab5ba48453b3c8c7a7d79a1eab4dd6c065f3057590d;
+    salts[6] = 0x12240aac9386aff7a1c0614083bc27f5df54b0fac352418d466c41f70738c9f5;
+    rows[7] = [
+        term_3(),
+        term_25(),
+        term_30(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x2650282884c8b44fb9e3fb5b9f29ff50204f8295ef3692b5194e529da9245939;
     rows[8] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x198c79cae781d3519353efc9bb05e426379901e82bb69d5c5f2fd836e70a88e9;
+    salts[8] = 0x116f89b6541bd60369115d3ddcc68134474db1622bba9284d80ed72e88c09137;
     rows[9] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x0c4e172402613bdb2ec13fde9d15af787566bd88aaebe233897da44a0f53d9f6;
+    salts[9] = 0x225526e8a0a7be7284ce5274500282e759b5a7fade3257f1695180c7df0d226c;
     rows[10] = [
         term_3(),
-        term_34(),
         term_35(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[10] = 0x2f7e43f1d8b2cccf6cccf46f5280fcce5d103adadc6cb941e8cb409a011621f7;
-    rows[11] = [
-        term_0(),
-        term_14(),
         term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x13a70f4666f11c5e3161798aaf5607615cadb0090ccfebdd915e6e0a9e72f9c7;
+    salts[10] = 0x1548d651aa1ddcbb1a81d45ee17a6d248486150bbbfe2b32833b1fac19040ef5;
+    rows[11] = [
+        term_0(),
+        term_15(),
+        term_37(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[11] = 0x1e9692a593fcb02cf71161ce25ff4fdfcafe8fe74a82b825a031f744f65b9ffc;
     rows[12] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x01315ca3af455ff3e52e73aaa7d626c421dc47fe3cabaa19b97aa053d4ce26f0;
+    salts[12] = 0x11f137aea0a4bcfaefeea015655369d311f4d13421dcfef4b4261f9706c84982;
     rows[13] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x0d0b225885774e5a5a6080ba20679af6a722dc74f4adb1e9ff6455c68e93df87;
+    salts[13] = 0x09437e7f8409167df6558f1111fb3145caf238184568fc95615f5e123e5faa10;
     rows[14] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[14] = 0x0444c69633f88f071c7b2f58697d518ef208d231c2f01bb68fdf77733be4f19d;
+    salts[14] = 0x06557961aafdaa4458fe2dc8e552d694fcbfbd6b3f37a57494fea13783131fc6;
     rows[15] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x16572671302c1bafb712b588c5f698b9f0a28de5d3dd997c955e1ad3a19dd783;
+    salts[15] = 0x11ecf99d6d52823e835a365baa2b420cd06f6b9a8f0a99c848f172d3508bab17;
     rows[16] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x04c19ffe91b22e0d2d83f893fac223a7aacdffa6729e75fc6f44fba45f70c1f1;
+    salts[16] = 0x2098e579cbbfeb75d8846e54edf84648a6a32bb8d5696d0268eb71b6bf1806f8;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[17] = 0x234ed0643c38188d8321988c3adb824607be7b7ee2e97f4de4ea6011c2c4b364;
+    salts[17] = 0x1626966a5c0d09714914c7f6162983e6dba8b693915f3be3e8e13918c9f58c84;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[18] = 0x2f580d385a37ab7e218f651dead3a4418ee358adf98444a9d0c21d82fcc55bfc;
-    rows[19] = [
-        term_3(),
-        term_5(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x026f1be18fd89cc4043e294d6f58d61ee0b68f1761c9b4c302ce6232383526db;
+    salts[18] = 0x1c857a991b654cc614e7b72308566495dd5f1a7b85a581e3d3ee296a2ffac108;
+    rows[19] = [
+        term_3(),
+        term_5(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[19] = 0x13608cb8cb98f592f4b1d12d0339263b894387301c5467b6283da2e3bc67a763;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[20] = 0x071dd189ed2aebf0df5760c57619128202e4c7fdd20defd35125eff4ff1f9c53;
+    salts[20] = 0x0f1299f123bca32b06e3fd7c67ce5fc01fad7a6b7a5e0e0f6eff033b7d6149c9;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[21] = 0x06e58c208925f039f078a8dd9c1b6a4f1f5dbb2d7747e26cd578332db7c62d5b;
-    rows[22] = [
-        term_19(),
-        term_1(),
         term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x149452aba96c47ab37bed86c0458456daa80175e483c625137468cc0d49ec4a7;
+    salts[21] = 0x27dc732987c7c0de737eeed57c188419002a53f29ce044907ff52d3dc8b61413;
+    rows[22] = [
+        term_20(),
+        term_1(),
+        term_57(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[22] = 0x2e3db34ef90bd917743d0e70cf004cb24037ed70f13e0467f9199107db732838;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x040117edd4f632b2928581ddf9bd7afe900d73eed6c867b43fae1f40861538cb;
+    salts[23] = 0x1d8fd71c9704e9fc52141b8567cfafdfbbb65f0645e4f45c23a772456c2d5c23;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x28fa91b3499eebe3061b7be9095b1407b3c40ec1429efc1ab9f3ff3c4d22b779;
+    salts[24] = 0x0d0862bf74c97548a793e6c86731ce6b43b779363a593671ae0014e92161ce4d;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[25] = 0x1b42c4126f1496569555532ea0a1a17e893ad94e1a83d794add7aa70f4c96031;
+    salts[25] = 0x14b844e44fef75f4989fa71457d21a84db27a111967d2783f1a1cfea4456e796;
     rows[26] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x08dfc4901d33519e58d2b24e213debe904144684c6033078db73984a4903efdd;
+    salts[26] = 0x01b6442e990377b27455bcb0324a6977a3af5afa02350d2346ddcd594e6a4fd2;
     rows[27] = [
         term_3(),
-        term_66(),
         term_67(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[27] = 0x18c079538484500176b5b21c92d5c7652003a63b16939f4e6bf87712c06cd7a1;
-    rows[28] = [
-        term_0(),
-        term_12(),
         term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[28] = 0x07c08c3e0b04239b4ace42184c03998716018e02944b61a62b665ce0d4fa31cd;
-    rows[29] = [
+    salts[27] = 0x119215c119030c338bc1e5912296d2b57f0dd87b59520e90023e8b81b500054a;
+    rows[28] = [
+        term_0(),
+        term_6(),
         term_3(),
-        term_69(),
-        term_70(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x084e99cd31f41de505d55d8c16d8aa906e7eb2f40dd2c6d80be47e8a9189f12b;
+    salts[28] = 0x1c2d890aec372ad7cea88a67078f94305b0bc006357144bdb18a2e0679c20d33;
+    rows[29] = [
+        term_0(),
+        term_13(),
+        term_69(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[29] = 0x0a20925e2e5b7210a33fe29e8b8a9a9d0e81003b0d6881596587413db6cb4f9f;
     rows[30] = [
         term_3(),
+        term_70(),
         term_71(),
-        term_72(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x23754ab0fc7576e0919d11087e6a3529b1cf6ff2adfdc04e0c47310886464904;
+    salts[30] = 0x28008e7cb48db320ab8b3e094a53b0bf796bdb203fdcf1c16e5af12aaf70ed85;
     rows[31] = [
         term_3(),
-        term_6(),
-        term_7(),
+        term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x1c79f4c8592f10642f644e9858934fd03105ad05061be65a2d998cc2351fe8d2;
+    salts[31] = 0x0a26f9d96f1a7a63d7ab3d2e51be1313f6c11695d11805998e82f84981d17237;
     rows[32] = [
         term_3(),
-        term_73(),
-        term_74(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[32] = 0x1c0febcf9e4daf74ea8d9aecea1d07ca3fd5a4c4c7b0968f4cee90a05a12e8a9;
+    salts[32] = 0x0a89b6f91534e9d3bef937cead91f62c8f60c9f4ff94e4b8309996cb8d94c7e3;
     rows[33] = [
         term_3(),
+        term_74(),
         term_75(),
-        term_76(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[33] = 0x1a49166d4722e0d75bc7e03fd884319158ef3ed4b71bf0b426f179063fc58d50;
+    salts[33] = 0x082164c4cdb64b8f1525ebe3dc3422a4c365d9ea50aaf1402398e19b6ce0f129;
     rows[34] = [
-        term_0(),
-        term_8(),
-        term_93(),
+        term_3(),
+        term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x1853769dd3955de81ac6c512491a3334580ed1b79e24ae328f45b0948818da7d;
+    salts[34] = 0x129b6b7e6091f53042b4ec4782d935f37f245122f57c4fd69d8b92b985352e5e;
     rows[35] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_9(),
+        term_94(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[35] = 0x1a3e40967fb2f21a3782ded58f6692cd00f8f809f727282842f96f7a19aad645;
+    salts[35] = 0x2d84ba65c381cdf865fbb4bfc050dc87168129ece19140aa2dfef976895a52cc;
     rows[36] = [
-        term_19(),
+        term_0(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[36] = 0x2137ed9c81cbb3a260e9c69e2f454ff4c83c331aecdaffd99565b064739909b2;
+    salts[36] = 0x213b7794a5190078e1e3b3a8871168a109582113c6a4707b44cff52c9830a7ad;
     rows[37] = [
-        term_3(),
+        term_20(),
+        term_79(),
         term_80(),
-        term_81(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[37] = 0x2394c7b6d9075058a10611e02564e20f2c5a560f7f279c885bd87d8220e12aa2;
+    salts[37] = 0x11da58d75c1dd6a10ea4f9533199ab3af9fa928051a6a4c566bcf81158db43d1;
     rows[38] = [
         term_3(),
+        term_81(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[38] = 0x1028683a5ef451c4133f9b8e7740e34e0fdbfedb01c0d46b551d7fb0ebcdd9b6;
+    salts[38] = 0x21642dab118e8bc67a427052953d922b18ba633d12f9be93a495a304a8403e33;
     rows[39] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[39] = 0x0823e204a5ea058ba85663235fc52e92cb73bf33f1bdee7b592d71cd6a7413c1;
+    salts[39] = 0x2d94f45b1198f7fd54000d4c4bbd790fbfebd3f671872944357f5f3c6d016101;
     rows[40] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[40] = 0x226697e9c991deccf1acbbc5a717b324db401fa92cc65beea6ac2bd3c059259b;
+    salts[40] = 0x04acef8550fff8c0c51342aa3c5fc2bd22e9dbacd3d5eb594059718c350df19a;
     rows[41] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[41] = 0x2b32c7d177ec5b1da8355c176e0925387174550b72cdbd463cf3b4a042041603;
+    salts[41] = 0x24506c99920500a0d8480377ebefe72cb02090cd68225bdf75b0f0191aac03cc;
     rows[42] = [
-        term_19(),
+        term_3(),
+        term_89(),
         term_90(),
-        term_91(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[42] = 0x076d6f9080e6bd743c930ed5e863249100ab0d10b40c5bd967ff638a6eee53ff;
+    salts[42] = 0x161825f06a1ed3297439040ab8c425a35af8b6527d570319d03deec0bd5ce04d;
+    rows[43] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[43] = 0x062d884e9f0a49736f9eb892fe1d192b44317a5ae432ce64a30176d333f879e8;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x0f15c99d13592240799be197ea28a39f72c218e88877e9a3148f077268c70d62,
-        count: 43,
+        salt: 0x19ba384d30fa60aa09399ebde30c79a1cdc96337aa6cec14d9c3d1ccbe0312db,
+        count: 44,
         configuration: [
             327042901153269590025275575232351131269,
             153676907748088344014589454857233984357,
         ],
         created: term_106(),
-        method: term_92(),
+        method: term_93(),
         pk: Point {
             x: 0x2dc975b9a44654c3f3f062db041ec588723f6582543a0905b3dfee8cbe3ffe09,
             y: 0x28b3c5723e6e310ef051e59ed5438f343f0abcf6319afda048a511f1801cebfe,
@@ -5626,12 +5931,12 @@ pub fn complete_old<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x1d3afbe18cf95fa3952b2478346abd43795c70b2f399ffe9ccdb6a4ceb313b6d,
-                y: 0x2d99c97f6e2021791f9e8bce1e519bbb8f857838a61bd54cf9aed6a5b8ac7e4e,
+                x: 0x12f18cd90f8faa45eb881059144de9adc5d6704798fddbd501e94390ee43504c,
+                y: 0x1ecf41b141b6f65f970a9dd92bf15428fd795c2d82a6e090f2d3b7c8a35e47d2,
             },
-            s: 0x02bffc7e04b4d995edf9afe79d8b4e9e30dc47d7e5c6b84ec4bb13051ffa1814,
-            e: 0x01fb75050bc5df9127dfa0b3ab38da1f50774dc431361dfd60243028ea1cec0d,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
+            s: 0x02d76f87cd331c4d624fc5efd2e1ece2593edbd20f96989e194d01b854fd06fa,
+            e: 0x01564d23164c97c3ed2384ada8b05e3cc260cb4fc52ed6b9423433fd748bc53b,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000000,
         },
     }
 }
@@ -5640,316 +5945,323 @@ pub fn complete_expired<let N: u32>() -> CredentialOpening<N, 160> {
     let mut salts = [0; N];
     rows[0] = [
         term_3(),
-        term_17(),
         term_18(),
+        term_19(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[0] = 0x0d4071290cf7ab71a319dc5849bbe5d542af31011f6c0820ac3a7e6f14cd2b8e;
+    salts[0] = 0x3023578bdc7348266ca480b53c874b260748880edd87bfc915c002e777186589;
     rows[1] = [
         term_0(),
         term_1(),
         term_2(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[1] = 0x23a9eb1a474475b6ea27a17239656c26dbc8eb812e05695a5d8f07d5d4d1a154;
+    salts[1] = 0x2f6e363ba0494ae0db525a72e242e752e9d00e3647859d3e4c0eaccc7819da9b;
     rows[2] = [
-        term_19(),
         term_20(),
         term_21(),
+        term_22(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[2] = 0x10c4277124403592e0d8045f7b57828e38f2bb27532139a87131875afbf7eecb;
+    salts[2] = 0x02f38bf6fb3113e5222a387844f6791d9b9951e63bc3af3ac39a2a37c83218d2;
     rows[3] = [
         term_3(),
-        term_22(),
         term_23(),
+        term_24(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[3] = 0x1adb4b7bb89b4a28779e9cb306bf11ec0aa3b78274a9e6f2b0e3bdf626e65ae6;
+    salts[3] = 0x04d459c3887aea8be4756184aa1f16839d3b2248f7465464e94518b69d612e07;
     rows[4] = [
         term_3(),
         term_4(),
-        term_24(),
+        term_25(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[4] = 0x0886a8165469578bd759dbc86ac39d119d2e93d30cbdd29d54350e27c1b5dd40;
+    salts[4] = 0x176e2b518e171bc674279ac2283fc4417b9766ab26a6ef2f9fc75cc80d691183;
     rows[5] = [
         term_3(),
-        term_25(),
         term_26(),
+        term_27(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[5] = 0x075850fd26e22a806e7c82bb8e2bff8d724cff407c4c94713ca93fad25fdb2ac;
+    salts[5] = 0x22b9a5309bf7589173c6daabd726ed33e15697b227d09d12a8a7d043ff9bdd1c;
     rows[6] = [
         term_3(),
-        term_27(),
         term_28(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[6] = 0x28ef2e61ce9d70773784fbc173e9fd6f974b50398c4ec873c464dff3888e7e05;
-    rows[7] = [
-        term_3(),
-        term_24(),
         term_29(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[7] = 0x09f25cbd7b6c3c8d3c88e604c4ad3f9b2b31fecd82fdeb71dc6afa189fca91fe;
+    salts[6] = 0x29555f54dcc36a1e768c881015c13115e00816d401ba5d11ea76751343463886;
+    rows[7] = [
+        term_3(),
+        term_25(),
+        term_30(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[7] = 0x03ff364857390b3fab7240760fd9b8c383bb2e349e5eee0013aae0a629ce9318;
     rows[8] = [
         term_3(),
-        term_30(),
         term_31(),
+        term_32(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[8] = 0x172a27e7a78855329b6fd04d63e3085ce28692c6e01124ab4e2f12ce482a8453;
+    salts[8] = 0x11874be47c3c457ea89cce084b3accda3d2f3ec335d7ac52222df4b159aac9ae;
     rows[9] = [
         term_3(),
-        term_32(),
         term_33(),
+        term_34(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[9] = 0x17e8e28b31ac60024490baa81dba3c7ae30a97ae2073abae78a779ffbe4f229b;
+    salts[9] = 0x170558b5f0befb493eb0b916b2ae49849f81f97334157651e1e590c619d27968;
     rows[10] = [
         term_3(),
-        term_34(),
         term_35(),
+        term_36(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[10] = 0x23d9e0fbc59e986013d49ac1dede31957059f58cb504d56905c2522ef2b90bf0;
+    salts[10] = 0x225b53bf1b728a14dc31f20d83a4fb896608322c93de260797a8dd0ad818e98c;
     rows[11] = [
         term_0(),
-        term_14(),
+        term_15(),
         term_124(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[11] = 0x1a23c1ada309a3b11249fb6c16d502c095ee585680958d9d991a66ebd1bc04b6;
+    salts[11] = 0x077257c9a3c69ffbb3622d3a8d7e2685e25693750bc7287a1fcdc49e1d635398;
     rows[12] = [
         term_3(),
-        term_37(),
         term_38(),
+        term_39(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[12] = 0x27cd29f50f78e3d8fb5cb77a94e9b2a9fe8f701d7bd46345a55b620ec012a87b;
+    salts[12] = 0x0b1e8bdeada2a2862a34c309c082fadf2d228784649cee491ad68f269ee943d6;
     rows[13] = [
         term_3(),
-        term_39(),
         term_40(),
+        term_41(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[13] = 0x19d41f5bd9d76d2f25528989cf73d585f5fe6841ffa5ed80ea32a6933a706990;
+    salts[13] = 0x2b1c512c2b049b79e8313deda5c33ecdeebcc490d74ab5db4ee3173063644b07;
     rows[14] = [
         term_3(),
-        term_41(),
         term_42(),
+        term_43(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[14] = 0x033f58ee795bba26bb03b06d0d6d3a20491769ee8e8ae1d62b66e87e06d071f3;
+    salts[14] = 0x2ded36fecc0fe20ce3f2fdc5d6f8defcecb595457f3f5967c07a93937115ed6b;
     rows[15] = [
         term_3(),
-        term_43(),
         term_44(),
+        term_45(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[15] = 0x20fa179a84cac83de0ff76e71945a1ca78106559dfe2763aca3c4cf57a8d9a24;
+    salts[15] = 0x1ac729a1cbba1c7d45aac2288b3740977a91cc406fc9ade34a3b3b1df1c05b9b;
     rows[16] = [
         term_3(),
-        term_45(),
         term_46(),
+        term_47(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[16] = 0x2fc3ba2b78ecd217acaa06b5a13571f14ab283a21da0eaa0583f53ec190a82e5;
+    salts[16] = 0x1a3ab2ec6590ca5198661f383631ef1ae2171d83db080b89b164e118cfd9d6c9;
     rows[17] = [
         term_3(),
-        term_47(),
         term_48(),
+        term_49(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[17] = 0x0daa18897810177776e16283786864430b487b2a35328e1559ab7e7964545d95;
+    salts[17] = 0x2ef68b69dd7cd692a9294c940345a7b53e9e562f911059670cdf3f6e75d1157a;
     rows[18] = [
         term_3(),
-        term_49(),
         term_50(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[18] = 0x27c12df9a8594cbbfb137425b87594e08345c027e94797b44b558a7d4ceb569d;
-    rows[19] = [
-        term_3(),
-        term_5(),
         term_51(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[19] = 0x2844b5022458b12e4fee83292ae5ea98d44c72c7e77f2f0a0634b8398de20b71;
+    salts[18] = 0x2f39f4614c6752ba5c05d9563afd3f008de6f4320e54a0124f062fba9db73323;
+    rows[19] = [
+        term_3(),
+        term_5(),
+        term_52(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[19] = 0x15fa971e4c43ab52cd02b167122df1249dc88083d5b7d8b53cf2f802dc7361fe;
     rows[20] = [
         term_3(),
-        term_52(),
         term_53(),
+        term_54(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[20] = 0x26e53668b2bf800093e491b76b4e895fa9ea0e296efcee0049a72db2a555e615;
+    salts[20] = 0x2c0aea13439773e09bc5acd4580a1601e6cbc04c1493e3d4a3edcf1248b4dd84;
     rows[21] = [
         term_3(),
-        term_54(),
         term_55(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[21] = 0x1a89fef6ec99b1d06a87635433498c3a8c6a4a935b1bae04f2a75970f670b441;
-    rows[22] = [
-        term_19(),
-        term_1(),
         term_56(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[22] = 0x10d2bfe489926f25f6e2afb6f38bdc9173007db4e8785e34ee0cb4cb9352df6d;
+    salts[21] = 0x2d40747adb0457dd3f69b572649071d1075c510762c76e545b98292716db0a7a;
+    rows[22] = [
+        term_20(),
+        term_1(),
+        term_57(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[22] = 0x1473ad0204d65216174528e7d7a6b28e3ce3d9185d9dd70fb5ac5854b7d67e78;
     rows[23] = [
         term_3(),
-        term_57(),
         term_58(),
+        term_59(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[23] = 0x2d5f78a1d691d0263a19744fca9cec75cfb3952b3201c74f20b87172ea1dbcfa;
+    salts[23] = 0x1f8a7297f3bac71acfb0336e0357926790785070603242407895afb7c84b7328;
     rows[24] = [
         term_3(),
-        term_59(),
         term_60(),
+        term_61(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[24] = 0x105ad22a198b1213e53593e97c406293510946b27e1e804ac4e06d300a835a35;
+    salts[24] = 0x25916bdc5bdb794491007e657f631d0a2f00e4a8a04e84b9ca17a0cf28173f4c;
     rows[25] = [
         term_3(),
-        term_61(),
         term_62(),
+        term_63(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[25] = 0x16fbf30a5c3906186a40ba84675a06b6dee5ae7de8278994fe38d677d8d55f0b;
+    salts[25] = 0x28fb7e87c8a32c3f24c8ca988230e4ef21d1c9a947aa71063f5ef86b61a60975;
     rows[26] = [
         term_3(),
-        term_64(),
         term_65(),
+        term_66(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[26] = 0x0d9af05f64b1bb57deb738b46cb02560dd645b8a885988852d1123f5d4f03434;
+    salts[26] = 0x03ec344c92f012a028f3adeef67430fa50c6ca79d6d0aeb9c9dfff6343bd4191;
     rows[27] = [
         term_3(),
-        term_66(),
         term_67(),
-        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
-    ];
-    salts[27] = 0x0bdbebb863da3dd5cf4e8b4fc5863d838e61f73c581c07875e6a175bb3c4ce42;
-    rows[28] = [
-        term_0(),
-        term_12(),
         term_68(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[28] = 0x1d8bfac14f43daa142ab3cdd67c59448ad1a476b616bea2761febfe8e8d41a9f;
-    rows[29] = [
+    salts[27] = 0x0481a41916a69ade3014c1252e45ff9bcb26e2d9af4705a3c7f6aaf6f950de2c;
+    rows[28] = [
+        term_0(),
+        term_6(),
         term_3(),
-        term_69(),
-        term_70(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[29] = 0x0eba0a537da87b18c448a16b1c583077f44edcc6f0d5b0ada078cd3b34a716e0;
+    salts[28] = 0x205918385f86d3e7f791abd3b2c87337e235a66e05472152daeb09181817745d;
+    rows[29] = [
+        term_0(),
+        term_13(),
+        term_69(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[29] = 0x0df975c734f74b91aaa70544da84cb5d599febeac75b347b54ceb03e81e0b2bc;
     rows[30] = [
         term_3(),
+        term_70(),
         term_71(),
-        term_72(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[30] = 0x18515736b222b24a70226bed73716388e8c5040c01c4ab0e109daa0f814fc18f;
+    salts[30] = 0x108e5deddb57e57b8a97514832b3b5eedd1a490c55f927d789bfb7f1dddca15e;
     rows[31] = [
         term_3(),
-        term_6(),
-        term_7(),
+        term_72(),
+        term_73(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[31] = 0x18de917da62964a3d52b14e434cb03a9fc8517815ec083b3e51602635ef27bb0;
+    salts[31] = 0x0c8cf5ff9b3ed377c4dce7b5119613ebe447a22fffd2e96045beacf69c806391;
     rows[32] = [
         term_3(),
-        term_73(),
-        term_74(),
+        term_7(),
+        term_8(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[32] = 0x2aff87eb04e8693e9c9124e74a904b29ee8c0feea6f50a59b1885d6f93d215ce;
+    salts[32] = 0x173fc8e1c2fb1e1e7edc17bdad0d393bbb0b7fc9b6cec4a40dbb2a99cf995b14;
     rows[33] = [
         term_3(),
+        term_74(),
         term_75(),
-        term_76(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[33] = 0x092631b748c066663c276aa5a5333d3370042a9e58e5a9f61a14aab4d4587e4d;
+    salts[33] = 0x1bcc3067922b3586a3ad446d0448e3fec2a1df2998cc02056cfcdfc7009f235a;
     rows[34] = [
-        term_0(),
-        term_8(),
-        term_93(),
+        term_3(),
+        term_76(),
+        term_77(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[34] = 0x0fd4b7922c675a6d6382ff2b641c555b5c3eb4fabf080bcd9506980d67381a3c;
+    salts[34] = 0x20155d039937c25d906953c13cbd759979bb2885931b180d91633da35b1496d9;
     rows[35] = [
         term_0(),
-        term_77(),
-        term_19(),
+        term_9(),
+        term_94(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[35] = 0x17588b09e3783a7483884ceb8de114209cd7b9979c1a5341ac52e661aa44ae35;
+    salts[35] = 0x056279da4458a47e44228496de25d3a61587dc2c81aea41a0deaab1321ca660d;
     rows[36] = [
-        term_19(),
+        term_0(),
         term_78(),
-        term_79(),
+        term_20(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[36] = 0x042499a63772b733e4af033619c0dc908da7cf9486a6a373f89dd0a16b141a2a;
+    salts[36] = 0x2f6714bdbfc11ca016a94e3fbbc4030614404198ccb6e1dac07d55e7507ad8a7;
     rows[37] = [
-        term_3(),
+        term_20(),
+        term_79(),
         term_80(),
-        term_81(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[37] = 0x163a1bdf65183a3f76bb98e37cabfe91529060aa3f7fdb8eb9a228b135b0bfcb;
+    salts[37] = 0x2a10f01c6cd63be7753c16f4b00998a2bf65a353e58566556a4627f2692bb587;
     rows[38] = [
         term_3(),
+        term_81(),
         term_82(),
-        term_83(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[38] = 0x0beb6763bb04ca15c7a47af3abeac007f165e0d94c5c57fce903e8baa02e7227;
+    salts[38] = 0x2a7d1b325d46b5b079ee08b25d7c460b972c2ad57acb0a5d61b8e3836f13cbee;
     rows[39] = [
         term_3(),
+        term_83(),
         term_84(),
-        term_85(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[39] = 0x134669cc08f4f3d8d2e1d532d1feb4e155313f3c45b280614225ce04f7d7062f;
+    salts[39] = 0x2ff009599862410e3a851dc666e928049eb5965a1e523cdb749265a87f69ded1;
     rows[40] = [
         term_3(),
+        term_85(),
         term_86(),
-        term_87(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[40] = 0x1b782110ec7486676c2e59534f49f5cb8c4175b876a3868a689b35811f345f9d;
+    salts[40] = 0x2dec130567a713b76d7b2dfe8cadaf3b646db08135e1d3c2b1535f28f8b70e71;
     rows[41] = [
         term_3(),
+        term_87(),
         term_88(),
-        term_89(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[41] = 0x1349df4b3f733a2b8933f57cf08257a149757c56c02f51b31d08dd49b2668e49;
+    salts[41] = 0x0a2fd2f6447c650cda67b7836151bd2fda32142f8b3fed8bb443fc86e5d4767c;
     rows[42] = [
-        term_19(),
+        term_3(),
+        term_89(),
         term_90(),
-        term_91(),
         raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
     ];
-    salts[42] = 0x2d45baa17b6ba103aa246ddf40a39fbb6d44e4ee7e591d8b08f66380a8312e92;
+    salts[42] = 0x24edf7fe0a19b2cf2f54db69b1494009ce953e6a363eb8ec48785358588b711e;
+    rows[43] = [
+        term_20(),
+        term_91(),
+        term_92(),
+        raw(0, "".as_bytes(), "".as_bytes(), "".as_bytes(), [0; 31]),
+    ];
+    salts[43] = 0x1363f1788a6b8bc56ea8b7348d2f4a9e2877768d2118a759d20ab486de1ea139;
     CredentialOpening {
         raw: rows,
         salts,
-        salt: 0x145e4917c17c6c93ccb1d66372ac29881932c7cda72f338defe39aeba159a94f,
-        count: 43,
+        salt: 0x253e76f04fb75d23f80ec326e5a97698ebcd6f44a066f50d72633ab7bd5c902d,
+        count: 44,
         configuration: [
             81751040102631124252141994102191089732,
             92626468325731352517862387140578982301,
         ],
-        created: term_68(),
-        method: term_92(),
+        created: term_69(),
+        method: term_93(),
         pk: Point {
             x: 0x2dc975b9a44654c3f3f062db041ec588723f6582543a0905b3dfee8cbe3ffe09,
             y: 0x28b3c5723e6e310ef051e59ed5438f343f0abcf6319afda048a511f1801cebfe,
@@ -5957,35 +6269,30 @@ pub fn complete_expired<let N: u32>() -> CredentialOpening<N, 160> {
         signature: Signature {
             present: true,
             r: Point {
-                x: 0x09e8846936e052854b23c95c39e3f94f57c22a38f9c742cfdda99e47c5fa2144,
-                y: 0x02e08a921371bbcdda264dccbb2d8c4e15b5858aac21f9ed801c33e52e9c0357,
+                x: 0x26259233eb2dd02ebf69348eca5ddc89480ddae667fb7aeb02ee3c000a1c93e3,
+                y: 0x1d58472fb37e02e2810e6ddb510723def17c84f95b9c2a417ccfcb0a3c729a0e,
             },
-            s: 0x0579be63a31479903385099ed53a3bda65ad67ed777a7c8398eabedc438e010d,
-            e: 0x055768b43a60e1ec943fcf0bb320bf539e76236f30e58fb7e6877b8947ba3d6e,
-            e_k: 0x0000000000000000000000000000000000000000000000000000000000000006,
+            s: 0x0190fef4d977d66ddadcdf85cad7bd039b6b8b4f6172c97aeb4d9f95aa6c5963,
+            e: 0x05315bedce53bca46cd2bbbfe83849859ac72a65cc6be9629f2e6c8cf5de1e64,
+            e_k: 0x0000000000000000000000000000000000000000000000000000000000000002,
         },
     }
 }
 pub fn holder_message_vector() -> Field {
     0x08c6ffb618ee18ec5ec60e7d9c3b57c542b77525b42b125cf598b2b1b5e89f79
 }
-
 pub fn status_leaf_false_vector() -> Field {
     0x114bf384aa610956ed6dd328b5939111dffda58b1e99c0d93f85163f4c26c13f
 }
-
 pub fn status_leaf_true_vector() -> Field {
     0x1e75bd080f713e905b25453060e11841299ed17e08b31f96c414c54b273bbc2a
 }
-
 pub fn snapshot_revocation_vector() -> Field {
     0x0557ffcd90dbbca2a28d0694254cc3b99dcf033c012553479e2ca42ed1306822
 }
-
 pub fn snapshot_suspension_vector() -> Field {
     0x2e8fb9dd29e5a43e6696826f612a0fe628d2dc1c6b267d136e68e44c03fdf801
 }
-
 pub fn holder_signature_11() -> Signature {
     Signature {
         present: true,
@@ -6011,7 +6318,7 @@ pub fn holder_signature_12() -> Signature {
     }
 }
 pub fn purpose_revocation() -> envelope_core::term::TermCell {
-    envelope_core::suite_entry::open_cell::<160>(term_79(), 0)
+    envelope_core::suite_entry::open_cell::<160>(term_80(), 0)
 }
 pub fn purpose_suspension() -> envelope_core::term::TermCell {
     envelope_core::suite_entry::open_cell::<160>(term_114(), 0)
@@ -6034,7 +6341,7 @@ fn term_1<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_97<let L: u32>() -> TermOpening<L> {
+fn term_98<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://w3id.org/security#Multikey".as_bytes(),
@@ -6046,7 +6353,7 @@ fn term_97<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_95<let L: u32>() -> TermOpening<L> {
+fn term_96<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://w3id.org/security#publicKeyMultibase".as_bytes(),
@@ -6082,7 +6389,7 @@ fn term_2<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_99<let L: u32>() -> TermOpening<L> {
+fn term_100<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/2018/credentials#confidenceMethod".as_bytes(),
@@ -6094,7 +6401,7 @@ fn term_99<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_77<let L: u32>() -> TermOpening<L> {
+fn term_78<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/2018/credentials#credentialStatus".as_bytes(),
@@ -6106,7 +6413,7 @@ fn term_77<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_100<let L: u32>() -> TermOpening<L> {
+fn term_6<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/2018/credentials#credentialSubject".as_bytes(),
@@ -6118,7 +6425,7 @@ fn term_100<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_8<let L: u32>() -> TermOpening<L> {
+fn term_9<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/2018/credentials#issuer".as_bytes(),
@@ -6130,7 +6437,7 @@ fn term_8<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_12<let L: u32>() -> TermOpening<L> {
+fn term_13<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/2018/credentials#validFrom".as_bytes(),
@@ -6142,7 +6449,7 @@ fn term_12<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_14<let L: u32>() -> TermOpening<L> {
+fn term_15<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/2018/credentials#validUntil".as_bytes(),
@@ -6154,7 +6461,7 @@ fn term_14<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_56<let L: u32>() -> TermOpening<L> {
+fn term_57<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/ns/credentials/status#BitstringStatusListEntry".as_bytes(),
@@ -6166,7 +6473,7 @@ fn term_56<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_20<let L: u32>() -> TermOpening<L> {
+fn term_21<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/ns/credentials/status#statusListCredential".as_bytes(),
@@ -6178,7 +6485,7 @@ fn term_20<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_90<let L: u32>() -> TermOpening<L> {
+fn term_91<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/ns/credentials/status#statusListIndex".as_bytes(),
@@ -6190,7 +6497,7 @@ fn term_90<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_78<let L: u32>() -> TermOpening<L> {
+fn term_79<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "https://www.w3.org/ns/credentials/status#statusPurpose".as_bytes(),
@@ -6274,7 +6581,7 @@ fn term_122<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_34<let L: u32>() -> TermOpening<L> {
+fn term_35<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:0".as_bytes(),
@@ -6298,7 +6605,7 @@ fn term_5<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_66<let L: u32>() -> TermOpening<L> {
+fn term_67<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:10".as_bytes(),
@@ -6310,7 +6617,7 @@ fn term_66<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_86<let L: u32>() -> TermOpening<L> {
+fn term_87<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:11".as_bytes(),
@@ -6322,7 +6629,7 @@ fn term_86<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_27<let L: u32>() -> TermOpening<L> {
+fn term_28<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:12".as_bytes(),
@@ -6334,7 +6641,7 @@ fn term_27<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_39<let L: u32>() -> TermOpening<L> {
+fn term_40<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:13".as_bytes(),
@@ -6346,7 +6653,7 @@ fn term_39<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_82<let L: u32>() -> TermOpening<L> {
+fn term_83<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:14".as_bytes(),
@@ -6358,7 +6665,7 @@ fn term_82<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_61<let L: u32>() -> TermOpening<L> {
+fn term_62<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:15".as_bytes(),
@@ -6370,7 +6677,7 @@ fn term_61<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_47<let L: u32>() -> TermOpening<L> {
+fn term_48<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:16".as_bytes(),
@@ -6382,7 +6689,7 @@ fn term_47<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_41<let L: u32>() -> TermOpening<L> {
+fn term_42<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:17".as_bytes(),
@@ -6394,7 +6701,7 @@ fn term_41<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_54<let L: u32>() -> TermOpening<L> {
+fn term_55<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:18".as_bytes(),
@@ -6406,7 +6713,7 @@ fn term_54<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_49<let L: u32>() -> TermOpening<L> {
+fn term_50<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:19".as_bytes(),
@@ -6418,7 +6725,7 @@ fn term_49<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_59<let L: u32>() -> TermOpening<L> {
+fn term_60<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:2".as_bytes(),
@@ -6430,7 +6737,7 @@ fn term_59<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_80<let L: u32>() -> TermOpening<L> {
+fn term_81<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:20".as_bytes(),
@@ -6442,7 +6749,7 @@ fn term_80<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_45<let L: u32>() -> TermOpening<L> {
+fn term_46<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:21".as_bytes(),
@@ -6454,7 +6761,7 @@ fn term_45<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_73<let L: u32>() -> TermOpening<L> {
+fn term_74<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:22".as_bytes(),
@@ -6466,7 +6773,7 @@ fn term_73<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_69<let L: u32>() -> TermOpening<L> {
+fn term_70<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:23".as_bytes(),
@@ -6478,7 +6785,7 @@ fn term_69<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_22<let L: u32>() -> TermOpening<L> {
+fn term_23<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:24".as_bytes(),
@@ -6490,7 +6797,7 @@ fn term_22<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_52<let L: u32>() -> TermOpening<L> {
+fn term_53<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:25".as_bytes(),
@@ -6502,7 +6809,7 @@ fn term_52<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_88<let L: u32>() -> TermOpening<L> {
+fn term_89<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:26".as_bytes(),
@@ -6514,7 +6821,7 @@ fn term_88<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_37<let L: u32>() -> TermOpening<L> {
+fn term_38<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:27".as_bytes(),
@@ -6526,7 +6833,7 @@ fn term_37<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_32<let L: u32>() -> TermOpening<L> {
+fn term_33<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:28".as_bytes(),
@@ -6538,7 +6845,7 @@ fn term_32<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_25<let L: u32>() -> TermOpening<L> {
+fn term_26<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:29".as_bytes(),
@@ -6550,7 +6857,7 @@ fn term_25<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_24<let L: u32>() -> TermOpening<L> {
+fn term_25<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:3".as_bytes(),
@@ -6562,7 +6869,7 @@ fn term_24<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_17<let L: u32>() -> TermOpening<L> {
+fn term_18<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:30".as_bytes(),
@@ -6574,7 +6881,7 @@ fn term_17<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_43<let L: u32>() -> TermOpening<L> {
+fn term_44<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:31".as_bytes(),
@@ -6586,7 +6893,7 @@ fn term_43<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_71<let L: u32>() -> TermOpening<L> {
+fn term_72<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:4".as_bytes(),
@@ -6598,7 +6905,7 @@ fn term_71<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_84<let L: u32>() -> TermOpening<L> {
+fn term_85<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:5".as_bytes(),
@@ -6610,7 +6917,7 @@ fn term_84<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_30<let L: u32>() -> TermOpening<L> {
+fn term_31<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:6".as_bytes(),
@@ -6622,7 +6929,7 @@ fn term_30<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_57<let L: u32>() -> TermOpening<L> {
+fn term_58<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:7".as_bytes(),
@@ -6634,7 +6941,7 @@ fn term_57<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_75<let L: u32>() -> TermOpening<L> {
+fn term_76<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:8".as_bytes(),
@@ -6646,7 +6953,7 @@ fn term_75<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_64<let L: u32>() -> TermOpening<L> {
+fn term_65<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:fact:9".as_bytes(),
@@ -6694,7 +7001,7 @@ fn term_103<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_9<let L: u32>() -> TermOpening<L> {
+fn term_10<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:issuer:1".as_bytes(),
@@ -6718,7 +7025,7 @@ fn term_101<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_93<let L: u32>() -> TermOpening<L> {
+fn term_94<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:issuer:3".as_bytes(),
@@ -6730,7 +7037,7 @@ fn term_93<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_63<let L: u32>() -> TermOpening<L> {
+fn term_64<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:issuer:4".as_bytes(),
@@ -6754,7 +7061,7 @@ fn term_118<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_21<let L: u32>() -> TermOpening<L> {
+fn term_22<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:list:revocation".as_bytes(),
@@ -6778,7 +7085,7 @@ fn term_115<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_11<let L: u32>() -> TermOpening<L> {
+fn term_12<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:method:1".as_bytes(),
@@ -6802,7 +7109,7 @@ fn term_102<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_92<let L: u32>() -> TermOpening<L> {
+fn term_93<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:method:3".as_bytes(),
@@ -6838,7 +7145,7 @@ fn term_105<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_6<let L: u32>() -> TermOpening<L> {
+fn term_7<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:shared".as_bytes(),
@@ -6850,7 +7157,7 @@ fn term_6<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_19<let L: u32>() -> TermOpening<L> {
+fn term_20<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:status:0".as_bytes(),
@@ -6886,7 +7193,7 @@ fn term_3<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_7<let L: u32>() -> TermOpening<L> {
+fn term_8<let L: u32>() -> TermOpening<L> {
     raw(
         1,
         "urn:value".as_bytes(),
@@ -6898,7 +7205,7 @@ fn term_7<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_94<let L: u32>() -> TermOpening<L> {
+fn term_95<let L: u32>() -> TermOpening<L> {
     raw(
         2,
         "c14n0".as_bytes(),
@@ -6910,7 +7217,7 @@ fn term_94<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_98<let L: u32>() -> TermOpening<L> {
+fn term_99<let L: u32>() -> TermOpening<L> {
     raw(
         2,
         "c14n1".as_bytes(),
@@ -6922,7 +7229,7 @@ fn term_98<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_91<let L: u32>() -> TermOpening<L> {
+fn term_92<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "0001".as_bytes(),
@@ -6934,7 +7241,7 @@ fn term_91<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_35<let L: u32>() -> TermOpening<L> {
+fn term_36<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1".as_bytes(),
@@ -6946,7 +7253,7 @@ fn term_35<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_65<let L: u32>() -> TermOpening<L> {
+fn term_66<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "10".as_bytes(),
@@ -6958,7 +7265,7 @@ fn term_65<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_67<let L: u32>() -> TermOpening<L> {
+fn term_68<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "11".as_bytes(),
@@ -6970,7 +7277,7 @@ fn term_67<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_87<let L: u32>() -> TermOpening<L> {
+fn term_88<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "12".as_bytes(),
@@ -6982,7 +7289,7 @@ fn term_87<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_28<let L: u32>() -> TermOpening<L> {
+fn term_29<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "13".as_bytes(),
@@ -6994,7 +7301,7 @@ fn term_28<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_40<let L: u32>() -> TermOpening<L> {
+fn term_41<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "14".as_bytes(),
@@ -7006,7 +7313,7 @@ fn term_40<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_83<let L: u32>() -> TermOpening<L> {
+fn term_84<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "15".as_bytes(),
@@ -7018,7 +7325,7 @@ fn term_83<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_62<let L: u32>() -> TermOpening<L> {
+fn term_63<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "16".as_bytes(),
@@ -7030,7 +7337,7 @@ fn term_62<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_48<let L: u32>() -> TermOpening<L> {
+fn term_49<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "17".as_bytes(),
@@ -7042,7 +7349,7 @@ fn term_48<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_42<let L: u32>() -> TermOpening<L> {
+fn term_43<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "18".as_bytes(),
@@ -7054,7 +7361,7 @@ fn term_42<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_55<let L: u32>() -> TermOpening<L> {
+fn term_56<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "19".as_bytes(),
@@ -7078,7 +7385,7 @@ fn term_110<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_10<let L: u32>() -> TermOpening<L> {
+fn term_11<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1970-01-01T00:00:00.1001Z".as_bytes(),
@@ -7102,7 +7409,7 @@ fn term_106<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_68<let L: u32>() -> TermOpening<L> {
+fn term_69<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1970-01-01T00:00:00.101Z".as_bytes(),
@@ -7126,7 +7433,7 @@ fn term_124<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_36<let L: u32>() -> TermOpening<L> {
+fn term_37<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1970-01-01T00:00:00.201Z".as_bytes(),
@@ -7150,7 +7457,7 @@ fn term_109<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_16<let L: u32>() -> TermOpening<L> {
+fn term_17<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1970-01-01T00:00:00Z".as_bytes(),
@@ -7162,7 +7469,7 @@ fn term_16<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_13<let L: u32>() -> TermOpening<L> {
+fn term_14<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1970-01-01T00:00:01.101Z".as_bytes(),
@@ -7174,7 +7481,7 @@ fn term_13<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_15<let L: u32>() -> TermOpening<L> {
+fn term_16<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "1970-01-01T00:00:02.201Z".as_bytes(),
@@ -7186,7 +7493,7 @@ fn term_15<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_51<let L: u32>() -> TermOpening<L> {
+fn term_52<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "2".as_bytes(),
@@ -7198,7 +7505,7 @@ fn term_51<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_50<let L: u32>() -> TermOpening<L> {
+fn term_51<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "20".as_bytes(),
@@ -7222,7 +7529,7 @@ fn term_108<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_81<let L: u32>() -> TermOpening<L> {
+fn term_82<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "21".as_bytes(),
@@ -7234,7 +7541,7 @@ fn term_81<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_46<let L: u32>() -> TermOpening<L> {
+fn term_47<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "22".as_bytes(),
@@ -7246,7 +7553,7 @@ fn term_46<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_74<let L: u32>() -> TermOpening<L> {
+fn term_75<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "23".as_bytes(),
@@ -7258,7 +7565,7 @@ fn term_74<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_70<let L: u32>() -> TermOpening<L> {
+fn term_71<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "24".as_bytes(),
@@ -7270,7 +7577,7 @@ fn term_70<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_23<let L: u32>() -> TermOpening<L> {
+fn term_24<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "25".as_bytes(),
@@ -7282,7 +7589,7 @@ fn term_23<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_53<let L: u32>() -> TermOpening<L> {
+fn term_54<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "26".as_bytes(),
@@ -7294,7 +7601,7 @@ fn term_53<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_89<let L: u32>() -> TermOpening<L> {
+fn term_90<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "27".as_bytes(),
@@ -7306,7 +7613,7 @@ fn term_89<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_38<let L: u32>() -> TermOpening<L> {
+fn term_39<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "28".as_bytes(),
@@ -7318,7 +7625,7 @@ fn term_38<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_33<let L: u32>() -> TermOpening<L> {
+fn term_34<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "29".as_bytes(),
@@ -7330,7 +7637,7 @@ fn term_33<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_60<let L: u32>() -> TermOpening<L> {
+fn term_61<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "3".as_bytes(),
@@ -7342,7 +7649,7 @@ fn term_60<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_26<let L: u32>() -> TermOpening<L> {
+fn term_27<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "30".as_bytes(),
@@ -7354,7 +7661,7 @@ fn term_26<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_18<let L: u32>() -> TermOpening<L> {
+fn term_19<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "31".as_bytes(),
@@ -7366,7 +7673,7 @@ fn term_18<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_44<let L: u32>() -> TermOpening<L> {
+fn term_45<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "32".as_bytes(),
@@ -7378,7 +7685,7 @@ fn term_44<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_29<let L: u32>() -> TermOpening<L> {
+fn term_30<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "4".as_bytes(),
@@ -7390,7 +7697,7 @@ fn term_29<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_72<let L: u32>() -> TermOpening<L> {
+fn term_73<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "5".as_bytes(),
@@ -7402,7 +7709,7 @@ fn term_72<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_85<let L: u32>() -> TermOpening<L> {
+fn term_86<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "6".as_bytes(),
@@ -7414,7 +7721,7 @@ fn term_85<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_31<let L: u32>() -> TermOpening<L> {
+fn term_32<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "7".as_bytes(),
@@ -7426,7 +7733,7 @@ fn term_31<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_58<let L: u32>() -> TermOpening<L> {
+fn term_59<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "8".as_bytes(),
@@ -7438,7 +7745,7 @@ fn term_58<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_76<let L: u32>() -> TermOpening<L> {
+fn term_77<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "9".as_bytes(),
@@ -7450,7 +7757,7 @@ fn term_76<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_96<let L: u32>() -> TermOpening<L> {
+fn term_97<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "f8180c00109110e7c3e843e302bee8946301ca5755dd78b330d56b8799f147bb81e01046f0de711eb49a82d54b6ddd2a10e277e118e7bc4b716a6783973db6b6fb912d7ca"
@@ -7500,7 +7807,7 @@ fn term_119<let L: u32>() -> TermOpening<L> {
         ],
     )
 }
-fn term_79<let L: u32>() -> TermOpening<L> {
+fn term_80<let L: u32>() -> TermOpening<L> {
     raw(
         3,
         "revocation".as_bytes(),

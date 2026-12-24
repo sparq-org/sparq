@@ -71,7 +71,12 @@ pub fn bind_ask<let P: u32, let I: u32>(
 
 global SUITE_DATASET_DOMAIN: [u8; 16] = [78,81,47,83,85,73,84,69,47,86,49,0,0,0,0,0];
 
-pub fn check_suite_dataset<let C: u32>(messages: [Field; C], count: u32, salt: [u8; 32], commitment: [u8; 32]) {
+// CIRC-26 C5 applies to both signature modes. The commitment still uses
+// the ordered message words. No extra public inputs are required.
+pub fn check_suite_dataset<let C: u32>(
+    messages: [Field; C], issuers: [Field; C], contents: [[Field; 2]; C],
+    count: u32, salt: [u8; 32], commitment: [u8; 32],
+) {
     assert(count <= C, "credential count");
     let mut bytes: [u8; 48 + C * 32] = [0; 48 + C * 32];
     for i in 0..16 { bytes[i] = SUITE_DATASET_DOMAIN[i]; }
@@ -80,7 +85,8 @@ pub fn check_suite_dataset<let C: u32>(messages: [Field; C], count: u32, salt: [
         assert((c < count) | (messages[c] == 0), "message padding");
         // Occupied slots form a prefix in holder order.
         for earlier in 0..c {
-            assert((c >= count) | (messages[earlier] != messages[c]), "duplicate credential message");
+            assert((c >= count) | (issuers[earlier] != issuers[c]) | (contents[earlier] != contents[c]),
+                "duplicate credential content");
         }
         let encoded: [u8; 32] = messages[c].to_be_bytes();
         for i in 0..32 { bytes[48 + c * 32 + i] = encoded[i]; }
@@ -189,20 +195,30 @@ pub fn bind_ask_authenticated<let C: u32, let P: u32, let I: u32>(
     assert(state == statement_binding, "authenticated statement binding");
 }
 
-#[test(should_fail_with = "duplicate credential message")]
-fn suite_dataset_rejects_nonadjacent_equal_messages() {
-    check_suite_dataset([9, 3, 9, 0], 3, [0; 32], [0; 32]);
+#[test(should_fail_with = "duplicate credential content")]
+fn suite_dataset_rejects_nonadjacent_reissuance() {
+    check_suite_dataset([9, 3, 8, 0], [1, 2, 1, 0], [[5,0], [6,0], [5,0], [0,0]], 3, [0; 32], [0; 32]);
+}
+#[test]
+fn suite_dataset_accepts_different_issuer_or_content_and_ignores_padding() {
+    let messages: [Field; 5] = [9, 3, 8, 0, 0];
+    let mut bytes = [0; 208];
+    for i in 0..16 { bytes[i] = SUITE_DATASET_DOMAIN[i]; }
+    for i in 0..3 { bytes[79 + 32 * i] = messages[i] as u8; }
+    let commitment = hash_sha256::sha256_var(bytes, 144);
+    check_suite_dataset(messages, [1, 2, 1, 0, 0], [[5,0], [5,0], [6,0], [0,0], [0,0]], 3, [0; 32], commitment);
+    check_suite_dataset(messages, [1, 2, 1, 0, 0], [[5,0], [5,0], [5,1], [0,0], [0,0]], 3, [0; 32], commitment);
 }
 #[test]
 fn suite_dataset_empty_vector_matches_the_host() {
-    check_suite_dataset([0],0,[0;32],[221,90,92,201,14,84,121,10,133,160,143,37,218,1,88,150,180,168,181,120,184,67,40,113,173,128,217,66,12,56,36,177]);
+    check_suite_dataset([0],[0],[[0;2]],0,[0;32],[221,90,92,201,14,84,121,10,133,160,143,37,218,1,88,150,180,168,181,120,184,67,40,113,173,128,217,66,12,56,36,177]);
 }
 #[test(should_fail_with = "message padding")]
 fn suite_dataset_message_padding_is_canonical() {
-    check_suite_dataset([1],0,[0;32],[221,90,92,201,14,84,121,10,133,160,143,37,218,1,88,150,180,168,181,120,184,67,40,113,173,128,217,66,12,56,36,177]);
+    check_suite_dataset([1],[0],[[0;2]],0,[0;32],[221,90,92,201,14,84,121,10,133,160,143,37,218,1,88,150,180,168,181,120,184,67,40,113,173,128,217,66,12,56,36,177]);
 }
 #[test(should_fail_with = "suite dataset commitment")]
-fn suite_dataset_commitment_is_bound() { check_suite_dataset([0],0,[0;32],[0;32]); }
+fn suite_dataset_commitment_is_bound() { check_suite_dataset([0],[0],[[0;2]],0,[0;32],[0;32]); }
 #[test]
 fn authenticated_ask_vector_matches_the_host() {
     bind_ask_authenticated(issuer_only_envelope(9),[4],[0;32],[0;32],1,[1,4,2],[crate::table::unbound()],[0],true,

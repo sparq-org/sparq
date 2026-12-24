@@ -53,7 +53,7 @@ fn main(
     let dataset_0=core::ops_core_suite::append_verified_issuer(facts_0,opened_0,issuer_0,credential_flags[0],4);
     let _dataset = dataset_0;
     core::ops_core_envelope::check_selected_holders::<0,1>(request_digest,holder_used_0,holder_evidence);
-    core::ops_core_statement::check_suite_dataset([opened_0.message()], credential_count, presentation_salt, input_commitment);
+    core::ops_core_statement::check_suite_dataset([opened_0.message()], [issuer_0.enc()], [opened_0.content()], credential_count, presentation_salt, input_commitment);
     ops_core::unit(t0);
     ops_core::check_bound(t0, bounds[2]);
     ops_core::project(t0, [1], t1);

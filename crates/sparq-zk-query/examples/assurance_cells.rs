@@ -64,9 +64,14 @@ fn run(case: &Value, row: &mut Value) -> AnyResult<()> {
     )?;
     row["stage"] = json!("encode");
     let mut quads = vec![];
+    let mut vocabulary = vec![];
     for t in oxttl::NTriplesParser::new().for_slice(case["nt"].as_str().unwrap().as_bytes()) {
         let t = t?;
-        let mut cell = |t: Term| encode(&t, &mut row["dictionary"]);
+        let mut cell = |t: Term| {
+            let encoded = encode(&t, &mut row["dictionary"]);
+            vocabulary.push(t);
+            encoded
+        };
         quads.push([
             cell(t.subject.into())?,
             cell(t.predicate.into())?,
@@ -84,12 +89,22 @@ fn run(case: &Value, row: &mut Value) -> AnyResult<()> {
         }
     }
     row["stage"] = json!("evaluate");
-    let trace = interp::evaluate(&plan, &data, &SuiteEncoder)?;
+    let mut trace = interp::evaluate(&plan, &data, &SuiteEncoder)?;
+    if matches!(trace.result, interp::ResultValue::Construct(_)) {
+        trace.release(&plan, &vocabulary, &SuiteEncoder)?;
+    }
     if case["corpus"] == true {
         row["stage"] = json!("engine");
         let graph = sparq_core::Graph::load_str(case["nt"].as_str().unwrap(), "ntriples")?;
         let query = case["query"].as_str().unwrap();
         row["engine"] = match trace.result {
+            interp::ResultValue::Construct(_) => {
+                let quads = sparq_engine::construct(&graph, query)?
+                    .into_iter()
+                    .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
+                    .collect::<Vec<_>>();
+                json!({"resultGraph": sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None)?})
+            }
             interp::ResultValue::Ask(_) => json!(sparq_engine::ask(&graph, query)?),
             interp::ResultValue::Select { .. } => {
                 let result = sparq_engine::query(&graph, query)?;

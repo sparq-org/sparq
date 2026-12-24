@@ -266,6 +266,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bls12_381"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7bc6d6292be3a19e6379786dac800f551e5865a5bb51ebbe3064ab80433f403"
+dependencies = [
+ "ff",
+ "group",
+ "pairing",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "bls12_381_plus"
 version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1784,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base16ct 1.0.0",
  "digest 0.10.7",
@@ -1800,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hashbrown",
  "memchr",
@@ -1812,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1831,13 +1844,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
+ "ml-dsa",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "sha2 0.10.9",
@@ -1849,8 +1863,13 @@ dependencies = [
 name = "sparq-proved-evaluator-model"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "ciborium",
  "ed25519-dalek",
+ "hmac",
+ "json-event-parser",
  "ml-dsa",
+ "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "p256",
@@ -1861,11 +1880,12 @@ dependencies = [
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
+ "sparq-zkrdf",
 ]
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "sparq-spargebra"
@@ -1881,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hashbrown",
  "oxrdf 0.3.3",
@@ -1892,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "bs58",
@@ -1912,6 +1932,7 @@ name = "sparq-vcq-disclosed"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1932,7 +1953,6 @@ dependencies = [
  "p384",
  "rand_core 0.6.4",
  "ring",
- "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -1967,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2002,12 +2022,15 @@ dependencies = [
  "bs58",
  "chrono",
  "ciborium",
+ "der 0.7.10",
  "ed25519-dalek",
- "hmac",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "p256",
+ "p384",
  "rand_core 0.6.4",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2020,15 +2043,17 @@ dependencies = [
  "sparq-query-protocol",
  "sparq-vc",
  "sparq-vcq-disclosed",
+ "sparq-vcq-tee",
  "sparq-zk",
  "sparq-zk-query",
  "sparq-zkrdf",
  "tempfile",
+ "x509-cert",
 ]
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blake3",
  "libc",
@@ -2041,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "blake3",
@@ -2067,11 +2092,13 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
+ "bls12_381",
  "bls12_381_plus",
  "elliptic-curve",
  "ff",
+ "hmac",
  "oxrdf 0.3.3",
  "oxsdatatypes",
  "oxttl 0.2.3",
