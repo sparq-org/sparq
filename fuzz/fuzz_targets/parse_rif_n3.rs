@@ -26,10 +26,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use sparq_reason::{rif_xml, ClosureLimits, NegationCycles};
+use std::time::{Duration, Instant};
 
 /// Small enough that a refused document costs little time and memory, large enough that
-/// the seed corpus still reaches a fixpoint. Backward proof search is bounded by
-/// `max_rounds` times `max_join_rows`, so both are low.
+/// the seed corpus still reaches a fixpoint. Distinct backward proof nodes are capped at
+/// `max_rounds` times `max_join_rows`, so both are low; the deadline stops a run that keeps
+/// visiting the same ones.
 fn limits() -> ClosureLimits {
     let mut limits = ClosureLimits::default();
     limits.max_rounds = 32;
@@ -37,6 +39,7 @@ fn limits() -> ClosureLimits {
     limits.max_term_bytes = 64 << 10;
     limits.max_join_rows = 500;
     limits.max_total_join_rows = 5_000;
+    limits.deadline = Some(Instant::now() + Duration::from_secs(1));
     limits
 }
 
