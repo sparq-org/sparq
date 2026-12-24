@@ -748,9 +748,7 @@ impl Program {
                     for (id, expected) in ids.iter().zip(&target) {
                         hit &= id.is_eq(expected)?;
                     }
-                    if !own_kinds.is_constant() || !kinds.is_constant() {
-                        hit &= own_kinds.is_eq(&kinds)?;
-                    }
+                    hit &= own_kinds.is_eq(&kinds)?;
                     rank += hit.select(&row.order, &constant(0))?;
                     count += Wire::from(hit);
                 }
