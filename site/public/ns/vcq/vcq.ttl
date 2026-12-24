@@ -292,7 +292,11 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 # The method IRIs are URNs that the method specifications declare (their Declaration sections); the
 # main specification has no class for proof methods, so these carry no rdf:type.
 
-<urn:sparq:vcq:method:noir-query:v1> rdfs:label "Circuit Proof Method"@en ;
+<urn:sparq:vcq:method:noir-query:v1> rdfs:label "Circuit Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-revisions> .
+<urn:sparq:vcq:method:noir-query:v2> rdfs:label "Circuit Proof Method"@en ;
   rdfs:comment "A zero-knowledge proof of a circuit compiled for one query template from a library of SPARQL operator gadgets."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-declaration> .
 <urn:sparq:vcq:method:noir-query-pos:v1> rdfs:label "Circuit Proof Method with Opened Scans"@en ;

@@ -411,9 +411,9 @@ def circuit(specs):
     table = find_table(src, "inputSuite", "planHash")
     members = {r[0]: "optional" not in r[2] for r in table.rows}
     definitions = src.tables(*src.section("sec-circ-config"))
-    sizes = re.search(r"Choose from ([^.]*) credentials, ([^.]*) quads per credential and ([^.]*) rows per table",
-                      " ".join(src.requirement("CIRC-10").split()))
-    credentials, quads, rows = ([int(n) for n in re.findall(r"\d+", g)] for g in sizes.groups())
+    plan = specs["zksparql-query-plan"]
+    credentials, quads, rows = ([int(n) for n in re.findall(r"\d+", g)]
+                                for g in re.findall(r"in \{([^}]*)\}", plan.requirement("PLAN-34"))[:3])
     document, config = map(int, re.findall(r"1…(\d+)", src.requirement("CIRC-42")))
     opening = re.search(r'^ *\[#bid\("openingProfile"\)\].*$', src.text, re.M).group()
     facts = {
@@ -428,7 +428,7 @@ def circuit(specs):
                    "documentBytes": document, "configBytes": config},
         "row bounds": rows,
         "values": {"openingProfile": set(re.findall(r"`([^`]+)`", opening))},
-        "sources": [src],
+        "sources": [src, plan],
     }
     yield decl.row("1"), facts
 
@@ -449,7 +449,7 @@ def circuit(specs):
         "bounds": {k: v for k, v in facts["bounds"].items() if k not in ("documentBytes", "configBytes")}
         | {"openedRun": int(re.search(r"`1…(\d+)`", ext.requirement("CIRC-38")).group(1))},
         "values": {"openingProfile": set(re.findall(r"`(indexed[\w-]*)`", ext.requirement("CIRC-38")))},
-        "sources": [src, ext],
+        "sources": [src, plan, ext],
         "schema suites": {"schnorr-poseidon2-merkle-pos-2026"},
     }
 
@@ -739,7 +739,7 @@ def samples():
         "inputSuite": "schnorr-poseidon2-merkle-2026",
         "hash": "urn:sparq:vcq:noir-query:poseidon2-cells:v1",
         "backend": noir,
-        "generator": "0123456789abcdef0123456789abcdef01234567",
+        "generator": "https://example.org/generator#" + "0123456789abcdef" * 2 + "01234567",
         "planHash": DIGEST,
         "bounds": {"credentials": 2, "quadsPerCredential": 16, "rowsPerTable": 8},
         "credentialQuadBounds": [16, 9],
@@ -756,6 +756,9 @@ def samples():
             ecdsa,
             lms,
             change(lms, envelopeFeatures=0),
+            change(schnorr, openingProfile="wide", tableRowBounds=[64], bounds__rowsPerTable=64,
+                   bounds__quadsPerCredential=256, credentialQuadBounds=[256, 1]),
+            change(schnorr, generator="https://example.org/generator#" + "0123456789abcdef" * 4),
         ],
         [
             change(schnorr, inProofHash=poseidon),
@@ -782,7 +785,15 @@ def samples():
             change(schnorr, tableRowBounds=[3]),
             change(schnorr, envelopeFeatures=16),
             change(schnorr, envelopeFeatures=True),
-            change(schnorr, generator="0123456789ABCDEF0123456789abcdef01234567"),
+            change(schnorr, bounds__quadsPerCredential=257),
+            change(schnorr, bounds__rowsPerTable=65),
+            change(schnorr, tableRowBounds=[64], bounds__rowsPerTable=63),
+            change(schnorr, generator="0123456789abcdef" * 2 + "01234567"),
+            change(schnorr, generator="https://example.org/generator#" + "0123456789ABCDEF" * 2 + "01234567"),
+            change(schnorr, generator="https://example.org/generator#" + "0123456789abcdef" * 2),
+            change(schnorr, generator="http://example.org/generator#" + "0123456789abcdef" * 2 + "01234567"),
+            change(schnorr, generator="https://user@example.org/generator#" + "0123456789abcdef" * 2 + "01234567"),
+            change(schnorr, generator="https://example.org/generator?a#" + "0123456789abcdef" * 2 + "01234567"),
             change(schnorr, planHash="A" * 43),
             change(schnorr, planHash="u" + "A" * 42 + "B"),
             change(schnorr, planHash=DIGEST + "\n"),

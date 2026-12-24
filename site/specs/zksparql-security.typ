@@ -287,7 +287,7 @@ A6 trusts issuer conversion, canonical labels, purpose, exclusions and unopened 
 The argument, error bound and verdicts cover the registered CIRC-26 relation. Acceptance requires backend verification with the admitted key. A1 and A3–A5 yield the requested assignment except for KS error. Under A2, A6, applicable A7 and A8, CIRC-26 yields private quads and openings. C1 checks the statement fold, C2 enforces limits and C3 checks layout and padding. Item numbers refer to CIRC-25.
 
 + For S1, A6 and C4 cover issuance and conversion including CIRC-43 creation checks. C5 distinguishes credentials by root issuer and canonical content, using the document digest for K3. C6 checks hidden signatures or matches the four item 10 fields in credential order. C7 checks authorization against the L/T policy trusted under A7. For O, item 10 determines the issuer root in item 8. Slot, membership and CIRC-33 record checks precede the issuer decision in @sec-sec-attribution.
-+ C8 checks the commitment for S2. For S3, C9 builds the dataset with graph names distinct from credential blanks. C10 checks the ASK boolean or the SELECT multiset projected onto proved columns. CIRC-37, Check Released Result and the service cover computed columns and ordering. C2, C11 credential checks, K3 time checks and service limits give S4.
++ C8 checks the commitment for S2. For S3, C9 builds the dataset with graph names distinct from credential blanks. C10 checks the ASK boolean, the CONSTRUCT triples or the SELECT multiset projected onto proved columns, as a sequence if the plan orders its result. CIRC-37, Check Released Result and the service cover computed columns and ordering. C2, C11 credential checks, K3 time checks and service limits give S4.
 
 For classical chosen issuance, `Pr[E] ≤ εKS + εCR + εcom + εiss + εH`. The terms cover extraction, adversary or extractor collisions (including BLAKE3 catalogue and K4 input coincidences), effective-salt commitment collisions, issuer forgery and requested scoped holder forgery. For n fixed L/T keys, `εiss ≤ n·εSIG`. O assumes an aggregate bound for adaptively approved keys. Known holder keys with extracted C11 or absent checks contribute zero.
 
@@ -301,7 +301,7 @@ C6 yields hidden signatures. Only K1/K2/K2P support C11 signing for each distinc
 
 == Circuit completeness <sec-sec-circuit-completeness>
 
-Completeness assumes the #mreq("VCQ-STM-2") premises, A1, A3, A4, A8 and applicable A2 and A5. Both parties share the mode, result kind and Table 1 pins. Order and Build succeed. The evaluation follows CIRC-5 and uses exact Definition 2 arithmetic. CIRC-6 excludes float and double operands in comparisons and arithmetic. Conversion excludes triple and directional terms. Every proof fits and all backend calls return.
+Completeness assumes the #mreq("VCQ-STM-2") premises, A1, A3, A4, A8 and applicable A2 and A5. Both parties share the mode, result kind and Table 1 pins. Order and Build succeed. The evaluation follows CIRC-5, whose arithmetic Definition 2 permits. CIRC-6 excludes numbers and times out of range and some effective boolean values. Conversion excludes triple and directional terms. Every proof fits and all backend calls return.
 
 Order encodes policy, plan, parameters, sortable hashes and applicable trust and status roots. It computes nonempty O roots. Empty O uses `(1,0)`, zero credentials and no records or paths. Faithful comparisons and bounded counts yield the reverse CIRC-26 assignment. EstablishKey or catalogue equality fixes the key for self-check and Verify.
 
@@ -375,7 +375,7 @@ The opt-in K3 V17 test at `f500b53e5` expects ASK `true` for a zoned pair and pr
 
 C4 authenticates roots and the signed issuer term for C7. A6 and C4 cover conversion. C5 admits one credential per issuer for S1 distinctness.
 
-Under CIRC-39 steps 1–3 the query terms alone determine the range selector. The runs in @sec-sec-merkle-openings supply all candidates except those that fail a bound or raise an error. The sole filter reading an interval scan still runs. With issuer triples supplied separately, CIRC-41 C9 and C10 establish exact SELECT results and either ASK outcome.
+Under CIRC-39 steps 1–3 the query terms alone determine the range selector. The runs in @sec-sec-merkle-openings supply all candidates except those that fail a bound or raise an error. The sole filter reading an interval scan still runs. With issuer triples supplied separately, CIRC-41 C9 and C10 establish exact SELECT and CONSTRUCT results and either ASK outcome.
 
 CIRC-40 uses authenticated subsets and preserves the issuer graph. CIRC-38 excludes slicing for paths. Monotonicity of the remaining operators preserves true ASK when omitted quads return.
 

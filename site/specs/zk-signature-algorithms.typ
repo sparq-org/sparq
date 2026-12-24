@@ -446,7 +446,7 @@ separation and maturity moved from Merkle. The state rules now cite #cite("SP800
     for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-term-encodings`, #link("../zk-term-encodings/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zksparql-answers`, #link("../zksparql-answers/").]),
 ))
 

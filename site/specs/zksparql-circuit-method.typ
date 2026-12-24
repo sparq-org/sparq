@@ -1,5 +1,5 @@
 // Circuit proof method for SPARQL query answers: the proof method
-// urn:sparq:vcq:method:noir-query:v1. A zero-knowledge proof of a circuit that is compiled
+// urn:sparq:vcq:method:noir-query:v2. A zero-knowledge proof of a circuit that is compiled
 // for one query template from a library of SPARQL operator gadgets. The method is
 // parameterised by a configuration: an input suite, a hash, an in-proof hash and a proving
 // backend.
@@ -73,6 +73,13 @@
   } else { text(id) }
 }
 
+// A reference to a requirement of the query plan specification, by its identifier.
+#let plan(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zksparql-query-plan/#req-" + lower(id)))[#id]
+  } else { text(id) }
+}
+
 // A reference to a section of the signature-algorithms specification, by its label.
 #let ssec(name) = context {
   if target() == "html" {
@@ -126,7 +133,7 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  #iri("urn:sparq:vcq:method:noir-query:v1") proves that SELECT and ASK answers
+  #iri("urn:sparq:vcq:method:noir-query:v2") proves that SELECT, ASK and CONSTRUCT answers
   over whole Verifiable Credentials are exact and that the requested checks pass
   (#cite("ZKSPARQL-ANSWERS")). The generator compiles each plan into one
   zero-knowledge circuit. The backend produces the proof. Both services derive
@@ -143,7 +150,7 @@
 
 This Unofficial Proposal Draft specifies a research prototype that has had no external
 security audit. Its draft dependencies are #cite("ZKSPARQL-ANSWERS"), #cite("ZK-MERKLE-CRYPTOSUITE"),
-#cite("ZK-TERM-ENCODINGS") and #cite("ZK-SIGNATURE-ALGORITHMS").
+#cite("ZK-TERM-ENCODINGS"), #cite("ZK-SIGNATURE-ALGORITHMS") and #cite("ZKSPARQL-QUERY-PLAN").
 #cite("ZKSPARQL-IMPL") identifies sparq commits, toolchains and implementation coverage.
 
 = Introduction <sec-circ-intro>
@@ -223,8 +230,8 @@ output row capacity. #dfn[Node order] fixes the enumeration of nodes.
 A #dfn[scan] matches a pattern over the input dataset.
 An #dfn[operator gadget] supplies library constraints relating one SPARQL
 operator’s input and output tables.
-A #dfn[generator release] fixes the compiler and gadgets at one #cite("SPARQ-GENERATOR")
-commit. The `plan` argument of `Derive` (#msec("sec-operations")) is a different object. This method defines no `Derive` operation.
+A #dfn[generator release] is the compiler and the gadgets in the source repository
+at one URL and one commit (#rref("CIRC-48")). #cite("SPARQ-GENERATOR") describes one such repository. The `plan` argument of `Derive` (#msec("sec-operations")) is a different object. This method defines no `Derive` operation.
 
 Table 3 registers configurations K1, K2, K2P, K3 and K4.
 For issuer policies, T denotes a trust-list reference, L denotes listed keys
@@ -242,9 +249,9 @@ This method defines six product classes under #mreq("VCQ-MTH-9").
 #table(
   columns: (1fr, 3.5fr),
   table.header([*Product*], [*Conformance*]),
-  [Entry], [An entry conforms if it names the method IRI in Table 1 and satisfies #rref("CIRC-8") through #rref("CIRC-11"), #rref("CIRC-34") and, for ECDSA-RDFC, #rref("CIRC-42"). The verifier service listing the entry is responsible for its conformance.],
+  [Entry], [An entry conforms if it names the method IRI in Table 1 and satisfies #rref("CIRC-8") through #rref("CIRC-11"), #rref("CIRC-34"), #rref("CIRC-48") and, for ECDSA-RDFC, #rref("CIRC-42"). The verifier service listing the entry is responsible for its conformance.],
   [Configuration], [This specification and its revisions register configurations in Table 3 under #rref("CIRC-29"), #rref("CIRC-35"), #rref("CIRC-36") and #rref("CIRC-47").],
-  [Generator release], [The release satisfies #rref("CIRC-11"), #rref("CIRC-20"), #rref("CIRC-26"), #rref("CIRC-37") and, for ECDSA-RDFC, #rref("CIRC-43").],
+  [Generator release], [The release satisfies #rref("CIRC-11"), #rref("CIRC-20"), #rref("CIRC-26"), #rref("CIRC-37"), #rref("CIRC-48") and, for ECDSA-RDFC, #rref("CIRC-43").],
   [Method proof], [Proof bytes conform for a request, a conforming entry and a statement x if `Verify` returns `ok` on those bytes whenever `B.Verify` runs.],
   [Prover], [A component of the holder service implements `Order`, `GraphName`, `Commit` and `Prove` under #rref("CIRC-1"), #rref("CIRC-21"), #rref("CIRC-24") and, for ECDSA-RDFC, #rref("CIRC-44").],
   [Verifier component], [A component of the verifier service implements `Verify` under #rref("CIRC-2").],
@@ -265,7 +272,7 @@ the verifier component MUST return the prescribed `Verify` outcome.
 #rid("CIRC-3") Each implementation MUST declare which configurations it
 implements (at least one), which releases it holds and whether
 it supports each credential check, trust-list references, open issuers,
-`long-objects` and `extended`. It MUST return the outcome of @sec-circ-supports
+`long-objects`, `extended` and `wide`. It MUST return the outcome of @sec-circ-supports
 for those declared features.
 
 = Data Model <sec-circ-data>
@@ -282,7 +289,7 @@ References incorporate the cited rules.)
 #table(
   columns: (auto, auto, 1fr, 3.8fr),
   table.header([*Row*], [*Item*], [*Subject*], [*Value*]),
-  [#decl("1")], [1], [IRI], [#iri("urn:sparq:vcq:method:noir-query:v1")],
+  [#decl("1")], [1], [IRI], [#iri("urn:sparq:vcq:method:noir-query:v2")],
   [#decl("2")], [1], [Proof], [The backend produces a ZK proof for one circuit per plan. Registered configurations use UltraHonk with KZG polynomial commitments over BN254 and a universal reference string (A1, @sec-circ-config).],
   [#decl("3")], [2], [Verifier], [Anyone with the stored request, presentation and entry key can verify the proof (@sec-circ-verify). Service acceptance also uses trust decisions, a clock and a challenge store.],
   [#decl("4")], [3], [Queries], [Queries use SPARQL 1.2 simple entailment and are subject to Table 4 and #rref("CIRC-6") (@sec-circ-queries).],
@@ -295,7 +302,7 @@ References incorporate the cited rules.)
   [#decl("8d")], [9], [Checks, trust list, status], [K1, K2 and K2P support holder binding, status, validity and freshness. K3 supports no checks. K4 supports only freshness. #rref("CIRC-16") defines the trust-list encoding and its 8192-byte limit. #rref("CIRC-19") defines the snapshot digest.],
   [#decl("8e")], [10], [Open limits], [`bounds`, `credentialQuadBounds` and `tableRowBounds` are open request limits. #rref("CIRC-10") sets capacities (@sec-circ-entry).],
   [#decl("9")], [10], [#bid("verificationKey"), #bid("parameters")], [The entry contains derived or catalogued key bytes (@sec-circ-key) and the parameters in Table 6 (@sec-circ-entry).],
-  [#decl("10")], [11], [Fixed choices], [#rref("CIRC-5") fixes the rules for slices, `SAMPLE`, `REDUCED` and exact arithmetic, including totals and `AVG` (@sec-circ-queries).],
+  [#decl("10")], [11], [Fixed choices], [#rref("CIRC-5") fixes the rules for slices, `REDUCED`, aggregates and arithmetic, including totals and `AVG`. Comparisons use the `xsd:dateTimeStamp` extension (@sec-circ-queries).],
   [#decl("11")], [12], [Public inputs], [The public inputs are ordered 32-byte big-endian words under #rref("CIRC-25") (@sec-circ-statement). Table 8 gives the binding for each field (@sec-circ-binding).],
   [#decl("12")], [13], [Commitment], [In both modes, `D.Commit` takes a 32-byte salt and the ordered message words of whole credentials (@sec-circ-commit). Table 2 fixes the domains and the K2P salt residue.],
   [#decl("13")], [14], [#bid("proofValue")], [The backend proof contains at most 65536 bytes (#rref("CIRC-12"), @sec-circ-proof).],
@@ -467,26 +474,23 @@ The following cases retain the method IRI.
   (#rref("CIRC-35"), #rref("CIRC-45")).
 
 A new generator release takes a new `generator` value and MUST preserve the
-condition for `Verify` to return `ok`.
+condition for `Verify` to return `ok`. A release published at a second URL has
+a second `generator` value.
 
 == Supported queries and results <sec-circ-queries>
 
-#rid("CIRC-4") `Supports` MUST admit only #cite("SPARQL12-QUERY") SELECT or ASK
-within Table 4 and plans with at most 256 nodes, 1024 parameters and 16 variables
-per table.
+#rid("CIRC-4") The supported queries MUST be exactly the #cite("SPARQL12-QUERY") SELECT, ASK and CONSTRUCT queries within Table 4 that the planner of #cite("ZKSPARQL-QUERY-PLAN") accepts. #plan("PLAN-2") and #plan("PLAN-39") limit the size of a plan.
 
 *Table 4. Query fragment*
 
 #table(
   columns: (1fr, 4fr),
-  table.header([*Group*], [*Allowed forms and restrictions*]),
-  [Patterns], [Allow basic graph patterns (IRIs, literals and variables), groups, joins, `OPTIONAL` including filter conditions, `UNION`, `MINUS`, `FILTER`, `GRAPH` with an IRI or variable, `VALUES` with up to `bounds.rowsPerTable` rows per block and subqueries. `BIND` assigns a variable, constant term or boolean expression to a variable new in the group. Subqueries, `OPTIONAL` and `EXISTS` reading outside bindings require successful compilation by the named release. Exclude correlated aggregates. `Supports` step 8 refuses unsupported forms as `other`.],
-  [Paths], [Allow inverse, sequence, alternative, `+`, `*`, `?` and nonempty negated property sets. Exclude sequences with a nullable step. Exclude `+`, `*` and `?` when their operand matches the empty path. In `EXISTS`, exclude paths that do not reduce to triple patterns.],
-  [Aggregation], [Allow `GROUP BY` on variables and `HAVING` comparing an aggregate with a numeric constant. Allow `COUNT(*)` and `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` or `SAMPLE` of a variable, each also with `DISTINCT`.],
-  [Modifiers], [Allow projection, `DISTINCT`, `REDUCED` per #rref("CIRC-5"), and `LIMIT` and `OFFSET` integers below 2³². Allow `ORDER BY` only on the outermost SELECT without `LIMIT` or `OFFSET`. Use projected variables in the forms `?v`, `ASC(?v)` and `DESC(?v)`.],
-  [Expressions], [Allow `=`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `IN` or `NOT IN` with ≤16 constants, `EXISTS` or `NOT EXISTS` as filters, and `+`, `-`, `*` on `xsd:integer` and `xsd:decimal`. Refuse other functions and casts by name or IRI, including `BOUND`, `IF`, `COALESCE` and `sameTerm`.],
-  [Value comparison], [Allow `xsd:integer` and its built-in derived types, `xsd:decimal`, `xsd:boolean`, `xsd:string`, `xsd:date` and `xsd:dateTime`.],
-  [Constants], [At every nesting level in patterns, `VALUES` and expressions, allow only IRIs or literals without base direction. Strings fit #enc("ENC-2"). Terms are representable under #enc("ENC-1") and #rref("CIRC-30"). Identity follows #cite("RDF12-CONCEPTS").],
+  table.header([*Group*], [*Supported forms*]),
+  [Patterns], [All patterns and property paths except `SERVICE` and triple terms. #plan("PLAN-10") restricts patterns that read outside bindings.],
+  [Aggregates and modifiers], [All, at every query level. #plan("PLAN-20") restricts sort keys.],
+  [Expressions], [The functions and casts of #cite("ZKSPARQL-QUERY-PLAN") Table 5, `EXISTS`, `IN`, comparisons, connectives and arithmetic],
+  [Templates], [At most 64 triples (#plan("PLAN-21"))],
+  [Constants], [At every nesting level, IRIs and literals without base direction. Strings fit #enc("ENC-2"). Terms are representable under #enc("ENC-1") and #rref("CIRC-30"). Identity follows #cite("RDF12-CONCEPTS").],
 )
 
 Under #rref("CIRC-26"), an #dfn[evaluation] applies the full algebra once and
@@ -495,28 +499,32 @@ Evaluate applicable expressions fully for each solution, including both operands
 of `&&` and `||` and all membership alternatives. For `GRAPH ?g`, use #mreq("VCQ-DAT-1").
 Join, `DISTINCT`, grouping, `MINUS` and `VALUES` test term identity by (`enc`, `kind`, `scope`).
 
-Test #rref("CIRC-6") before comparing values. The comparisons `=`, `!=`, `<`, `<=`,
-`>`, `>=`, `IN` and `NOT IN` follow #mreq("VCQ-ANS-7"), including its errors.
-`MIN` and `MAX` use the aggregate ordering rules of #cite("SPARQL12-QUERY").
-For `=`, `!=`, `IN` and `NOT IN` the #dfn[supported datatypes] are the Table 4
-types plus `rdf:langString`. Strings, booleans, numbers, each temporal type
-and language strings occupy disjoint value spaces.
+Comparisons follow #mreq("VCQ-ANS-7"), including its errors. This method declares
+its `xsd:dateTimeStamp` extension. `MIN` and `MAX` use value order
+(#msec("sec-canonical-result")). Strings, booleans, numbers, dates, dateTimes and
+language strings occupy disjoint value spaces.
 
 #rid("CIRC-5") Evaluations MUST follow #mreq("VCQ-ANS-4") with these fixed choices.
 
-- Apply `REDUCED` as `DISTINCT` before the same-level slice (selection by
-  `LIMIT` or `OFFSET`), including subqueries.
-- Slice each SELECT, even inside ASK, in cell order on its `vars`. Use projection
-  order, or in-scope variables by code point for `SELECT *`. Order blank nodes
-  by identity and scope.
+- Apply `REDUCED` as `DISTINCT` (#plan("PLAN-8")).
+- Slice (select by `LIMIT` or `OFFSET`) each SELECT, even inside ASK, and the solutions of
+  CONSTRUCT in the order of #plan("PLAN-20") if there is an `ORDER BY`. Remaining ties follow
+  cell order on the same columns. Without `ORDER BY` use cell order on the `vars`, taken in
+  projection order, or by code point for `SELECT *` and CONSTRUCT. Order blank nodes by
+  identity and scope.
 - For ASK, apply `LIMIT` and `OFFSET` to the number of solutions. The answer
   is true if and only if at least one solution remains.
-- Compute integer and decimal sums, differences, products, `SUM` and `AVG` totals
-  and `AVG` quotients exactly. Test #rref("CIRC-6") before forming terms.
-  Nonterminating quotients exceed 18 fractional digits and stop evaluation without
-  a result.
-- `SAMPLE` takes the group's first non-error variable value in cell order.
-  If none exists, the result is unbound.
+- Compute with the choices of #plan("PLAN-25"). Integer and decimal arithmetic is exact.
+  A quotient with more than 18 fractional digits, also that of `AVG`, is rounded to 18,
+  half away from zero.
+- `SUM` and `AVG` start at the integer zero and add the values of a group one at a time in
+  the cell order of the rows of its input node, compared in the order of the schema.
+  `DISTINCT` keeps the first of equal terms. #plan("PLAN-19") defines aggregates with
+  unbound or erroneous operands and the row order of folded groups.
+- Of values that tie, `MIN` takes the first and `MAX` the last in that row order.
+  `SAMPLE` takes the group's least non-error value in cell order. If none exists, the result is unbound.
+- `GROUP_CONCAT` takes the values in the order in which the rows are written if its input is
+  a Values node and otherwise by lexical form in code point order.
 
 #rid("CIRC-6") Under #mreq("VCQ-ANS-6"), `Prove` MUST refuse as `not provable`
 each admission case in #rref("CIRC-23"), #rref("CIRC-32") and #rref("CIRC-44")
@@ -524,38 +532,28 @@ and two further cases. One occurs when two credentials share a root `cred:issuer
 IRI and an `S.Content` value. The other occurs under O when C is nonempty
 and its trust leaves (#rref("CIRC-15")) lack a canonical set root (#rref("CIRC-14")).
 
-The eight evaluation cases below complete the closed list. `Prove` MUST test
+The five evaluation cases below complete the closed list. `Prove` MUST test
 them as query cases for each #rref("CIRC-5") evaluation at step 3 (@sec-circ-prove).
-It MUST NOT substitute a boolean or an error for a case. Only evaluation cases enter C10.
+It MUST NOT substitute a boolean, an error or a value of another datatype for a case. Only evaluation cases enter C10.
+All other operands have their SPARQL result, within and outside the read sites of
+#plan("PLAN-45"), since the widths of #plan("PLAN-40") hold every value read.
+The cases do not apply to values that the planner computes (#plan("PLAN-19"), #plan("PLAN-24"), #plan("PLAN-25")).
 
-+ A comparison or arithmetic operand has type `xsd:double` or `xsd:float`.
-+ A numeric operand, an arithmetic result, a numeric aggregate result or a
-  running total for `SUM` or `AVG` exceeds a numeric limit. A value v exceeds
-  a limit if `|v|·10¹⁸ ≥ 2¹¹²` or v has more than 18 fractional digits.
-  For each group, apply any aggregate `DISTINCT`, start at zero, add the selected
-  values one at a time in ascending cell order and test each total.
-+ A comparison operand is a well-typed literal of a Table 4 datatype with
-  key class `0x7F`
-  (#esec("sec-enc-key-classes")).
-+ The operands are an `xsd:date` and an `xsd:dateTime` literal, or two temporal
-  literals of which only one has a timezone.
-+ `<`, `<=`, `>`, `>=`, `MIN` or `MAX` orders a language string or class `0x07`
-  `xsd:string` (over 30 UTF-8 bytes or containing U+0000). This refusal precedes
-  comparison even for valid unequal-payload pairs that #enc("ENC-7") would
-  order by unsigned payload. Outer `ORDER BY` uses full projected values in Check Result (#msec("sec-alg-result")).
-+ A #dfn[value read] (lexical interpretation for value comparison, arithmetic
-  or aggregation) encounters a dataset literal beyond the 32-byte value-read limit
-  (@sec-circ-entry), directly or through a solution. Join, `DISTINCT` and grouping propagate dataset
-  origin from any contributor. Slicing propagates it from any input tied with
-  a retained row in cell order. `MIN`, `MAX` and `SAMPLE` preserve terms.
-  A later read through any variable inherits origin if any aggregate input
-  supplies that RDF term from the dataset (#enc("ENC-8")). Query constants
-  use cells derived by the verifier. Only numeric bounds apply to the results
-  of arithmetic, `COUNT`, `SUM` and `AVG`, regardless of storage. Final bindings
-  computed by the verifier are exempt from the read limit. Leaves and term
-  identity use the capacity of the position. Copying or comparing cells
-  reads no lexical bytes.
-+ An operator table would exceed the request row limit.
++ An effective boolean value outside a read site is that of an opaque
+  literal (#plan("PLAN-23")).
++ An integer or decimal operand, result or running total of `SUM`, `AVG` or an
+  operation with a code from 70 to 87 (#cite("ZKSPARQL-QUERY-PLAN") Table 5) is out of range.
+  A number v with s fractional digits, as written or computed, is in range if v·10ˢ
+  lies in −2¹²⁷…2¹²⁷ − 1. `+` and `-` bring both operands to the larger s, `*` adds
+  both s and `/` uses the least s from 1 to 18 that is exact, or else 18. The
+  integers combined at that s must also be in range. For `/` only the operands and the
+  quotient count. Unary `+`, casts to
+  `xsd:string` and casts from `xsd:float` or `xsd:double` to `xsd:decimal` are exempt.
++ An `xsd:date`, `xsd:dateTime` or, in a comparison, `xsd:dateTimeStamp` literal lies outside
+  −2⁶³…2⁶³ − 1 seconds from 1970-01-01T00:00:00Z and is compared with a different
+  literal, is an operand of a sort key, `MIN` or `MAX` or is read or produced by an operation with a code
+  from 40 to 48.
++ An operator table would exceed the capacity of its node.
 + Join, `DISTINCT`, grouping, `MINUS` or `VALUES` compares different RDF terms with
   identical (`enc`, `kind`, `scope`).
 
@@ -637,72 +635,58 @@ the required and selected optional members of Table 6.
   [`hash`], [String], [H identifier],
   [`inProofHash`], [String], [This optional identifier for D defaults to #iri("urn:sparq:vcq:hash:sha-256").],
   [`backend`], [String], [B identifier],
-  [`generator`], [String], [Release commit in 40 lowercase hexadecimal digits],
+  [`generator`], [String], [Generator release identifier (#rref("CIRC-48"))],
   [`planHash`], [String], [Encode the 32-byte plan hash per #mreq("VCQ-DOC-8").],
   [`bounds`], [Object], [Include `credentials`, `quadsPerCredential` and `rowsPerTable`. Include `documentBytes` and `configBytes` if and only if the suite is ECDSA-RDFC. All values are positive integers. No other members are allowed.],
   [#bid("credentialQuadBounds")], [Integer array], [The array gives a quad limit for each of the first `bounds.credentials` slots in order. Each limit is between 1 and `bounds.quadsPerCredential` inclusive.],
-  [#bid("tableRowBounds")], [Integer array], [This optional array gives one table row limit per node in node order. Choose from the #rref("CIRC-10") row limits up to `bounds.rowsPerTable`. Each defaults to `bounds.rowsPerTable`.],
-  [#bid("openingProfile")], [String], [ECDSA-RDFC requires `ecdsa-rdfc-2019` (#rref("CIRC-42")). Otherwise this optional string selects `solid` (default), `long-objects` or `extended`.],
+  [#bid("tableRowBounds")], [Integer array], [This optional array gives one row bound per node in node order (#plan("PLAN-38")). Without it, capacities follow #plan("PLAN-12") and #plan("PLAN-37").],
+  [#bid("openingProfile")], [String], [ECDSA-RDFC requires `ecdsa-rdfc-2019` (#rref("CIRC-42")). Otherwise this optional string selects `solid` (default), `long-objects`, `extended` or `wide`.],
   [#bid("envelopeFeatures")], [Integer], [Add the values of the requested checks. Use 1 for holder binding, 2 for status, 4 for validity and 8 for freshness.],
 )
 
-#rid("CIRC-10") Each capacity MUST equal the smallest listed value that meets
-or exceeds the request limit. Choose from 1, 2 or 4 credentials, 4, 8, 16 or
-64 quads per credential and 2, 4, 8, 16 or 32 rows per table. `Supports`
-MUST refuse a request limit above the largest listed value for that capacity.
+#rid("CIRC-10") Capacities MUST follow #plan("PLAN-34"). `Supports` MUST refuse a
+request limit above the largest listed value.
 Slots with indices from `bounds.credentials` up to but excluding the credential
 capacity stay empty and have a capacity of four quads each.
 
-The subject or predicate column counts the bytes of an IRI or, for a subject,
-of a canonical blank node label. The object column counts the bytes of an IRI,
-a canonical blank node label or a literal's lexical form. Every profile allows
-32 bytes for the creation time and 32 bytes for each value read of a dataset literal.
-
-*Table 7. Opening capacities in UTF-8 bytes*
+*Table 7. Opening capacities in UTF-8 bytes* (#plan("PLAN-34") gives the values for each profile.)
 
 #table(
-  columns: (1.4fr, 1fr, auto, 1.25fr, 1fr, 1fr),
-  table.header([*Profile*], [*Subject or predicate*], [*Object*], [*Verification method IRI*], [*Datatype IRI*], [*Language tag*]),
-  [`solid`], [64], [65], [32], [41], [1],
-  [#bid("long-objects")], [64], [137], [32], [41], [1],
-  [`extended`], [128], [160], [128], [41], [1],
-  [#bid("ecdsa-rdfc-2019")], [64], [65], [128], [53], [16],
+  columns: (auto, 1fr),
+  table.header([*Column*], [*Bytes counted*]),
+  [Resource], [Subject or predicate IRI, or canonical blank node label of a subject],
+  [Object], [IRI, canonical blank node label or lexical form of a literal],
+  [Scalar], [A constant of the plan bytes. Values are read at the widths of #plan("PLAN-40").],
+  [Datatype, Language], [Datatype IRI, language tag],
+  [Created, Method], [Creation time, verification method IRI],
 )
 
 === Generator release and plan hash <sec-circ-backends>
 
-#rid("CIRC-11") The release MUST compute the plan hash by applying #cite("BLAKE3")
-to its canonical plan bytes. For a fixed release, B and D, equal bytes MUST give
-the same circuit. The bytes MUST encode the following plan data.
+#rid("CIRC-48") A generator release identifier MUST be the concatenation of a repository URL, `#`
+and a commit. The repository URL is an absolute `https` URL without user information,
+query or fragment from which Git can clone the repository. The commit is the full Git
+object name of a commit in lowercase hexadecimal digits, 40 for SHA-1 and 64 for SHA-256.
+Compare identifiers byte for byte.
 
-- The bytes specify the format version, generation mode, query form, result
-  node and release function (@sec-circ-post). For each node in order they give
-  the operator, inputs, variables, row order and capacity.
-- The bytes give each parameter’s kind and positions but omit its value.
-  Only constants encoded as term expressions carry a class (IRI or blank node,
-  `xsd:integer` or `xsd:decimal`, `xsd:date`, `xsd:dateTime`, `xsd:boolean`,
-  `xsd:string` or other literal). Arithmetic operands and members of padded
-  membership lists (including constant `IN` lists) carry no class.
-- The capacities cover credentials, quads, rows, quads per slot and bytes per
-  profile position. For uniform row capacities a flag marks any difference
-  from `bounds.rowsPerTable`.
-- The bytes include the maximum issuer tree depth, `envelopeFeatures` and,
-  for status checks, the number of status slots per credential.
-- K3 includes `ecdsa-rdfc-2019`, `documentBytes` and `configBytes`. K4 includes
-  the post-quantum suite name `lms-poseidon2-merkle-2026`. The bytes omit
-  the identifiers of Schnorr-Merkle, H and B.
-- For D the bytes include `poseidon2-commitment` for Poseidon2-BN254 and
-  no tag for SHA-256.
+To obtain a release, clone the repository, check out the commit and verify its object name.
+Any copy that contains the commit gives the same release. The root directory of the commit MUST
+contain the compiler, the gadgets and instructions to derive a verification key, and MUST fix each
+dependency by a digest or a full Git commit, in a lock file or manifest.
+`EstablishKey` MUST return an error if it needs a release and cannot obtain it.
+Implementations MUST run only releases that they trust.
+
+#rid("CIRC-11") The release MUST compile the query to the plan of #cite("ZKSPARQL-QUERY-PLAN")
+and set the plan hash by #plan("PLAN-46"). For a fixed release, B and D, equal
+canonical plan bytes MUST give the same circuit.
 
 The configuration selects B and D and binds S and H to the circuit and
 verification key even when the bytes omit their identifiers (#rref("CIRC-8"),
 #rref("CIRC-28")).
 
 #rid("CIRC-20") For the same query, parameters and checks the release MUST
-produce the same plan interface (the output of @sec-circ-compile), canonical
-bytes and circuit across runs and platforms. The nodes, wiring, variables
-and node order MUST remain identical with or without `tableRowBounds` and
-for every value. Compute row capacities from each compilation’s own limits.
+produce the same circuit across runs and platforms. `tableRowBounds` MUST NOT
+change the number or the order of nodes.
 
 The verifier service prepares the entry under #rref("CIRC-8").
 
@@ -739,8 +723,8 @@ key k(t), datatype identifier and language identifier, respectively (#enc("ENC-3
 Use the scope from @sec-circ-terms for credentials and zero for term parameters. Unbound cells contain eight zeros.
 
 #rid("CIRC-13") A public result cell MUST use the term parameter encoding with
-`keyClass` and `key` set to zero. A blank node whose label consists of `b`
-followed by a decimal index j MUST have the cell (1,2,j+1,0,0,0,0,0).
+`keyClass` and `key` set to zero. A blank node whose label consists of `b`,
+or `c14n` for CONSTRUCT, and a decimal index j MUST have the cell (1,2,j+1,0,0,0,0,0).
 This rule also applies to blank nodes used as graph names.
 
 === Canonical set root <sec-circ-setroot>
@@ -858,38 +842,30 @@ or the preparation inputs of @sec-circ-backends.
 
 + Remove `planHash` and supply the effective `inProofHash`.
 + Run the `generator` compiler on the query, adjusted parameters and checks.
+  The inputs of #cite("ZKSPARQL-QUERY-PLAN") Table 1 are `bounds`, `credentialQuadBounds`,
+  `tableRowBounds`, `openingProfile`, `envelopeFeatures` and the effective D. The suite is
+  `lms-poseidon2-merkle-2026` for K4 and `schnorr` for the others.
   Refuse if the compiler refuses, if a derived term parameter lacks a
   #rref("CIRC-30") cell under the Table 4 rules for constants or if an index
   parameter i falls outside 0 ≤ i < r.
-+ Return the plan hash, the nodes in node order with their row capacities,
-  the query form (SELECT or ASK) and the ordered (kind, value) parameters.
-  Include one term per constant, an index per `LIMIT` or `OFFSET` integer
-  and any further parameters the compiler derives from the query. For SELECT, also return
-  the following values.
-  - The column lists distinguish released, proved and computed columns (@sec-circ-post).
-  - The duplicate flag is set exactly for outermost `DISTINCT` or `REDUCED`.
-  - The result capacity `rcap` equals the row capacity of the node supplying
-    proved rows. Its table holds one row per solution occurrence even without proved columns.
++ Return the plan and its hash (#plan("PLAN-1")), with the nodes and their row
+  capacities in node order, the query form and the ordered (kind, value) parameters.
+  For SELECT, also return the released, proved and computed columns (@sec-circ-post),
+  the duplicate flag and the result capacity `rcap`, the capacity of the result
+  node. Its table holds one row per solution occurrence even without proved columns.
+  For CONSTRUCT, `rcap` is that capacity times the number of template triples, at least 1.
 
 === The release function <sec-circ-post>
 
 #rid("CIRC-37") The plan interface MUST agree with the release function `post(Q)`
-fixed by SELECT query Q. Let V be the variables projected by the outermost SELECT.
-Let E be the #cite("SPARQL12-QUERY") §18 algebra expression at `ToList`, before
-`OrderBy`, `Project`, `Distinct`, `Reduced` and `Slice`. Find the longest final run of
-`Extend` steps in E satisfying both conditions below. Let P₀ be the base
-expression of this possibly empty run.
+that the release record of SELECT query Q fixes (#plan("PLAN-42")).
 
-- Each step binds a variable of V outside the `ORDER BY` keys to a constant
-  term, a variable or a boolean expression.
-- Every variable read belongs to V and is either in scope in P₀ or the target
-  of an earlier step in the run.
-
-The released variables form the canonical `vars` list (#msec("sec-canonical-result")). Computed columns pair
-the run's variables with their expressions. Proved columns are the remaining
+The projected variables of the outermost SELECT are the released variables and form
+the canonical `vars` list (#msec("sec-canonical-result")). Computed columns are the
+targets of the computed bindings, with their expressions. Proved columns are the remaining
 variables in `vars` order. In the context of SELECT results, T denotes the
 multiset of solutions restricted to the proved columns. C10 proves T.
-To apply `post(Q)`, the verifier extends each solution of T in run order,
+To apply `post(Q)`, the verifier extends each solution of T by the bindings in order,
 leaving targets unbound on error, and produces canonical results. When the duplicate
 flag is set, T contains each solution exactly once.
 
@@ -921,9 +897,8 @@ the default reason `other` to `PROOF_METHOD_NOT_ADMITTED_ERROR`.
   violates #rref("CIRC-17"), #rref("CIRC-18") or #rref("CIRC-19"), or if the
   request has `statusPolicy` and its accepted digests lack a canonical set root.
 + Refuse an ASK query if `maxResultSize` is zero.
-+ Refuse a query outside Table 4. Run Compile Plan. Refuse if compilation fails,
-  if the plan exceeds a #rref("CIRC-4") limit or if a supplied `tableRowBounds`
-  array has a length different from the node count.
++ Refuse a query outside Table 4. Run Compile Plan. Refuse if compilation fails or if
+  a supplied `tableRowBounds` array has a length different from the node count.
 + Return `ok`.
 
 == ResultKind <sec-circ-resultkind>
@@ -978,24 +953,17 @@ Proof returned `verified` true (#mrk("MRK-44") under #mrk("MRK-52"), or
 order used to compute it. Any order based on credential values MUST derive
 from the signed message (#mrk("MRK-36")).
 
-A filter or expression-binding `Extend` makes a #dfn[direct value read] when
-it reads the value of a matching quad's object from a single credential scan,
-is the sole reader of the scan table and lies outside `EXISTS`, `NOT EXISTS`
-and patterns that read external bindings. Its expression is evaluated on every
-row in every evaluation.
-
 *Order* (R3) takes the mode and the holder’s admitted sequence. Errors cause
 `CREDENTIAL_NOT_ADMITTED_ERROR` in Build Input Dataset.
 
 + Run Compile Plan. Return an error if a credential triggers #rref("CIRC-23"),
-  #rref("CIRC-32") or #rref("CIRC-44"), if a direct value read exceeds the
-  32-byte value-read limit (@sec-circ-entry) or if a trust leaf under O is zero.
+  #rref("CIRC-32") or #rref("CIRC-44") or if a trust leaf under O is zero.
 + In either mode, `Order` MUST return C with each admitted credential once
   in input order (#rref("CIRC-21")).
 
 Create step 6 tests single credentials before consent. `Prove` step 2 repeats
 these tests and handles multi-credential admission at Create step 12.
-`Prove` step 3 handles evaluation-dependent reads (#mreq("VCQ-STM-2")).
+`Prove` step 3 handles evaluation cases (#mreq("VCQ-STM-2")).
 
 #rid("CIRC-22") `GraphName(request, entry, i)` (R3) MUST name credential graph
 i under #msec("sec-input") as follows.
@@ -1069,7 +1037,7 @@ with subject `_:c14n0` (#msec("sec-profile-rdfc") steps 1 and 3).
 The message word mᵢ equals `S.Message` applied to the signed bytes for c and d
 in Table 2. It covers the final IRI in c and either the absence of a creation
 time or its exact spelling, including fractions. No credential check reads
-this time. Table 7 sets the verification method’s capacity.
+this time. The profile sets the verification method’s capacity (Table 7).
 
 #rid("CIRC-44") For ECDSA-RDFC, `Prove` MUST refuse a credential if any of the
 following conditions holds.
@@ -1114,23 +1082,27 @@ blank-node renaming (#mreq("VCQ-REQ-20"), #security("sec-sec-circuit")).
 
 == EncodeResult <sec-circ-result>
 
-An admissible SELECT term is an IRI, a blank node labelled `b` followed by a
-decimal index j or a literal without base direction. All strings fit the
+An admissible result term is an IRI, a blank node with a #rref("CIRC-13")
+label or a literal without base direction. All strings fit the
 #enc("ENC-2") limits. Bound #rref("CIRC-13") cells exist only for admissible terms. ASK uses one row word, 1 for true and 0 for false.
 
 For SELECT, the multiset T (@sec-circ-post) has at most `rcap` solutions (@sec-circ-compile). Each occurrence of a solution gives
 one row of #rref("CIRC-13") cells, one per proved column in `vars` order.
 Use an unbound cell for an absent binding. If there are no proved columns,
 each row consists of one zero cell. Let v be the greater of one and the
-number of proved columns. Sort the rows in cell order, append zero cells to
-reach `rcap`·v cells and append the solution count.
+number of proved columns. Keep the row order if the result node has order flag 1
+(#plan("PLAN-20")) and otherwise sort the rows in cell order. Append zero cells to
+reach `rcap`·v cells, then the solution count.
+
+For CONSTRUCT, each triple of the canonical graph gives one row of three #rref("CIRC-13")
+cells. Sort the rows in cell order, append zero cells to reach `rcap`·3 cells, then the triple count.
 
 `EncodeResult` (R5, #mreq("VCQ-MTH-10")) takes canonical result bytes.
 
-+ Run Compile Plan or fail. Read canonical JSON per #msec("sec-canonical-result").
-+ For ASK, take the boolean row. For SELECT, fail if there are more than `rcap`
-  solutions or any binding is inadmissible. Encode the rows restricted to
-  the proved columns, using the input labels.
++ Run Compile Plan or fail. Read canonical JSON or N-Quads per #msec("sec-canonical-result").
++ For ASK, take the boolean row. Otherwise, fail if there are more than `rcap`
+  solutions or triples or any term is inadmissible. Encode the rows, for SELECT
+  restricted to the proved columns, using the input labels.
 + Append `D.Digest` of the entire input as 32 words, one per byte. Return all words.
 
 Failure propagates through Encode Statement at `Prove` or `Verify` step 4.
@@ -1215,7 +1187,7 @@ to `BACKEND_UNAVAILABLE_ERROR`.
 + Consider only #rref("CIRC-5") evaluations on the input dataset. Continue if
   any yields x’s canonical result without a #rref("CIRC-6") evaluation case.
   Otherwise return `not provable` if any yields that result or all meet an
-  evaluation case, counting stopped evaluations as meeting one. Else return `other`.
+  evaluation case. Else return `other`.
 + Return `other` if #rref("CIRC-33") fails. For SELECT, run Check Released Result
   on `x.result` and return `other` if it fails. Run Encode Statement and return
   `other` if it fails.
@@ -1257,7 +1229,7 @@ uses the digest words of item 7.
 
 *C2. Limits.* The count n does not exceed `credentials`. Each occupied slot i
 has 1…`credentialQuadBounds[i]` quads. Every node table in the C10 evaluation
-fits the request limits.
+fits the capacity of its node.
 
 *C3. Layout.* Opening strings fit the Table 7 limits and unused bytes are zero. Quad cells
 and Merkle leaf salts beyond each quad count are zero. Slots from n onward
@@ -1296,7 +1268,8 @@ one verified-issuer triple per occupied slot using its C7 issuer.
 *C10. Query.* Some #rref("CIRC-5") evaluation of Q on the C9 dataset encounters
 no #rref("CIRC-6") evaluation case and yields an answer R under #msec("sec-answers").
 For ASK, the row word in item 7 is 1 if and only if R is true. For SELECT,
-restrict R to the proved columns to obtain the multiset T. There is a way
+restrict R to the proved columns to obtain the multiset T, in the order of R if the
+result node has order flag 1. For CONSTRUCT, T is the set of triples of R. There is a way
 to assign distinct #rref("CIRC-13") labels to distinct blank nodes of R
 such that the row words for T match item 7.
 
@@ -1350,7 +1323,7 @@ A1–A6 and A8–A11 are assumptions about the method. A7 concerns the verifier'
 *A1.* All five configurations satisfy the backend properties of #rref("CIRC-35")
 with an honestly generated reference string.
 
-*A2.* SHA-256, BLAKE3, `D.Digest` and P at every used arity resist collisions.
+*A2.* SHA-256, BLAKE3 (#cite("BLAKE3")), `D.Digest` and P at every used arity resist collisions.
 Effective-salt commitment collisions are infeasible. Issuer and applicable
 holder signatures resist forgery.
 
@@ -1693,14 +1666,14 @@ This section is non-normative.
   [#rref("CIRC-1")], [@sec-circ-conformance], [Prover outcome],
   [#rref("CIRC-2")], [@sec-circ-conformance], [Verifier component outcome],
   [#rref("CIRC-3")], [@sec-circ-conformance], [Declared features and support],
-  [#rref("CIRC-4")], [@sec-circ-queries], [Fragment and plan limits],
-  [#rref("CIRC-5")], [@sec-circ-queries], [`REDUCED`, slice and sample choices, exact arithmetic],
+  [#rref("CIRC-4")], [@sec-circ-queries], [Supported queries],
+  [#rref("CIRC-5")], [@sec-circ-queries], [Choices for `REDUCED`, slices, aggregates and arithmetic],
   [#rref("CIRC-6")], [@sec-circ-queries], [Evaluation and closed refusal list],
   [#rref("CIRC-7")], [@sec-circ-suites], [Key validity and size of the authorization set],
   [#rref("CIRC-8")], [@sec-circ-entry], [Verification key],
   [#rref("CIRC-9")], [@sec-circ-entry], [Entry parameters],
   [#rref("CIRC-10")], [@sec-circ-entry], [Capacities],
-  [#rref("CIRC-11")], [@sec-circ-backends], [Canonical plan bytes and hash],
+  [#rref("CIRC-11")], [@sec-circ-backends], [Plan and plan hash],
   [#rref("CIRC-12")], [@sec-circ-proof], [Method proof bytes and bound],
   [#rref("CIRC-13")], [@sec-circ-cells], [Result cells],
   [#rref("CIRC-14")], [@sec-circ-setroot], [Set root and membership path],
@@ -1737,6 +1710,7 @@ This section is non-normative.
   [#rref("CIRC-45")], [@sec-circ-key], [Catalogue separation by configuration],
   [#rref("CIRC-46")], [@sec-circ-suites], [K4 policy forms, mode and checks],
   [#rref("CIRC-47")], [@sec-circ-config], [Evidence for a backend registered against the quantum adversary],
+  [#rref("CIRC-48")], [@sec-circ-backends], [Generator release identifier and contents],
 )
 
 = Appendix D. Revision history <sec-circ-revisions>
@@ -1749,6 +1723,7 @@ This section is non-normative.
   [14], [The draft became a standalone document and K1P was withdrawn.],
   [15], [The first v1 registration replaces the provisional comparison value with the Merkle content digest.],
   [16], [The draft now uses shared encodings and signatures, cites the implementation report and opened scans extension and states the security premises explicitly. See @sec-circ-req-index for the operative rules.],
+  [24], [#iri("urn:sparq:vcq:method:noir-query:v2") replaces #iri("urn:sparq:vcq:method:noir-query:v1"), which is reserved and defined by this document at commit `bb405ff0429c2e97ca761d35df7f7a5ec257ef00`. The relation takes capacities, read sites and all supported queries from #cite("ZKSPARQL-QUERY-PLAN") and a larger numeric range. `generator` names a repository and a commit.],
 )
 
 = References <sec-circ-refs>
@@ -1765,7 +1740,7 @@ This section is non-normative.
   ("RFC2119", [S. Bradner. #link("https://www.rfc-editor.org/rfc/rfc2119")[Key words for use in RFCs to Indicate Requirement Levels]. IETF, BCP 14, RFC 2119, March 1997.]),
   ("RFC8174", [B. Leiba. #link("https://www.rfc-editor.org/rfc/rfc8174")[Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words]. IETF, BCP 14, RFC 8174, May 2017.]),
   ("RFC8259", [T. Bray, editor. #link("https://www.rfc-editor.org/rfc/rfc8259")[The JavaScript Object Notation (JSON) Data Interchange Format]. IETF, STD 90, RFC 8259, December 2017.]),
-  ("SPARQ-GENERATOR", [sparq project. #link("https://github.com/sparq-org/sparq")[Circuit generator for SPARQL query answers]. Directories `crates/sparq-zk-query`, `crates/sparq-zk-acir` and `zk/noir-query` at the commit named by `parameters.generator`.]),
+  ("SPARQ-GENERATOR", [sparq project. #link("https://github.com/sparq-org/sparq")[Circuit generator for SPARQL query answers]. Directories `crates/sparq-zk-query`, `crates/sparq-zk-acir` and `zk/noir-query` at the commit in `parameters.generator`.]),
   ("SPARQL12-QUERY", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/WD-sparql12-query-20261008/")[SPARQL 1.2 Query Language]. W3C Working Draft, 8 October 2026.]),
   ("VC-BITSTRING-STATUS-LIST", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-bitstring-status-list-20250515/")[Bitstring Status List v1.0]. W3C Recommendation, 15 May 2025.]),
   ("VC-DATA-INTEGRITY", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-data-integrity-20250515/")[Verifiable Credential Data Integrity 1.0]. W3C Recommendation, 15 May 2025.]),
@@ -1775,6 +1750,7 @@ This section is non-normative.
   ("ZK-SIGNATURE-ALGORITHMS", [sparq project. #link("../zk-signature-algorithms/")[Poseidon2 Signature Algorithms for Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026.]),
   ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026.]),
   ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
+  ("ZKSPARQL-QUERY-PLAN", [sparq project. #link("../zksparql-query-plan/")[Query Plans for Zero-Knowledge SPARQL Proofs]. Unofficial Proposal Draft, 24 December 2026.]),
 ))
 
 == Informative references <sec-circ-refs-informative>

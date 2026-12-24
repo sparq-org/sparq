@@ -757,7 +757,7 @@ remaining labels with the same prefixes.
     Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-merkle-cryptosuite`, #link("../zk-merkle-cryptosuite/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zksparql-answers`.]),
 ))
 

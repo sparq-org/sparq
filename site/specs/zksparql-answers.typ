@@ -511,7 +511,7 @@ A #dfn[view dataset] follows Definition 1 with secured views. D′ #dfn[contains
 
 == Answers <sec-answers>
 
-*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). Only the following comparison and extensions declared under #rref("VCQ-ANS-7") add to SPARQL 1.2. Pairs of `xsd:date` values compare for `= != < > <= >=` and `ORDER BY` by `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
+*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). Only the following cast and comparison and the extensions declared under #rref("VCQ-ANS-7") change SPARQL 1.2. The cast of an `xsd:double` to `xsd:float` is the conversion of #cite("IEEE754") from binary64 to binary32 that rounds to nearest, ties to even. Magnitudes from 2¹²⁸ − 2¹⁰³ give an infinity, and a zero result keeps the sign of the operand. Pairs of `xsd:date` values compare for `= != < > <= >=` and `ORDER BY` by `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
 
 #rid("VCQ-ANS-7") H, V and methods evaluating Q or specifying evaluation MUST recognize exactly `rdf:langString`, `xsd:string`, `xsd:boolean`, `xsd:decimal`, `xsd:integer` and its built-in derivatives (#cite("XMLSCHEMA11-2")), `xsd:float`, `xsd:double`, `xsd:dateTime` and `xsd:date`. All others, including `rdf:dirLangString` and `xsd:dateTimeStamp`, are unrecognized. M MAY declare two further extensions of Definition 2. In the operators `= != < > <= >=`, but not in `ORDER BY`, an `xsd:dateTimeStamp` literal compares as the `xsd:dateTime` literal with the same lexical form. A filter constant MAY be an `xsd:date` cast of a literal (#cite("XPATH-FUNCTIONS-31")).
 
@@ -1449,6 +1449,7 @@ The specifications below define the methods. #cite("ZKSPARQL-IMPL") reports impl
     table.header[Method or extension][Subject and requirement][Security table or identifier],
     [#link("../zksparql-circuit-method/#sec-circ-config")[Circuit Proof Method]],[Configuration (CIRC-34)],[#link("../zksparql-circuit-method/#sec-circ-pq")[Tables 9 and 10]],
     [#link("../zksparql-circuit-opened-scans/#sec-os-opened")[Opened Scans extension for the indexed Merkle member]],[Opened scans (CIRC-38–CIRC-41)],[Provisional `urn:sparq:vcq:method:noir-query-pos:v1`],
+    [#link("../zksparql-query-plan/#sec-plan-bytes")[Query plans of the Circuit Proof Method] #cite("ZKSPARQL-QUERY-PLAN")],[Plan bytes and hash (PLAN-43, PLAN-46)],[#link("../zksparql-query-plan/#sec-plan-security")[Security considerations]],
     [#link("../zksparql-zkvm-method/#sec-zkvm-queries")[zkVM Proof Method]],[Query limits (ZKVM-4)],[#link("../zksparql-zkvm-method/#sec-zkvm-pq")[Table 13]],
     [#link("../zksparql-zkrdf-method/#sec-zkrdf-methods")[zkRDF Proof Methods]],[Methods and issuance (ZKRDF-15)],[#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 15]],
     [#link("../zksparql-disclosure-methods/#sec-disc-queries")[Disclosure Proof Methods (full and selective)]],[Result kind (DISC-4)],[#link("../zksparql-disclosure-methods/#sec-disc-sec-table")[Table 7]],
@@ -1533,6 +1534,7 @@ In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link(
   ("CID", [Sporny, M.; Jones, M. B. (eds). #emph[Controlled Identifiers v1.0]. W3C
     Recommendation, 15 May 2025. https://www.w3.org/TR/2025/REC-cid-1.0-20250515/.]),
   ("FIPS180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
+  ("IEEE754", [IEEE. #emph[IEEE Standard for Floating-Point Arithmetic]. IEEE 754-2019.]),
   ("JSON-LD11", [Kellogg, G.; Champin, P.-A.; Longley, D. (eds). #emph[JSON-LD 1.1]. W3C
     Recommendation, 16 July 2020. https://www.w3.org/TR/2020/REC-json-ld11-20200716/.]),
   ("JSON-LD11-API", [Kellogg, G.; Longley, D.; Champin, P.-A. (eds). #emph[JSON-LD 1.1
@@ -1652,4 +1654,8 @@ In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link(
     #link("../zksparql-implementation-report/")[#emph[Implementation Report for SPARQL Query
     Answers over Verifiable Credentials]]. Non-normative report, 2026. Published on this
     site as `zksparql-implementation-report`.]),
+  ("ZKSPARQL-QUERY-PLAN", [The sparq project.
+    #link("../zksparql-query-plan/")[#emph[Query Plans for Zero-Knowledge SPARQL Proofs]].
+    Unofficial Proposal Draft, 24 December 2026. Published on this site as
+    `zksparql-query-plan`.]),
 ))

@@ -1113,7 +1113,7 @@ The first method draft dates to 14 December 2026. Decisions through 16 December 
     Unofficial Proposal Draft, 24 December 2026. `zk-term-encodings`.]),
   ("ZKSPARQL-ANSWERS", [sparq project.
     #link("../zksparql-answers/")[_SPARQL Query Answers over Verifiable Credentials_].
-    Unofficial Proposal Draft, 14 December 2026. `zksparql-answers`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zksparql-answers`.]),
 ))
 
 == Informative references <sec-zkvm-refs-informative>
@@ -1141,7 +1141,7 @@ This section is non-normative.
     Unofficial Proposal Draft, 24 December 2026. `zk-signature-algorithms`.]),
   ("ZKSPARQL-DISCLOSURE", [sparq project.
     #link("../zksparql-disclosure-methods/")[_Disclosure Proof Methods for SPARQL Query Answers_].
-    Unofficial Proposal Draft, 14 December 2026. `zksparql-disclosure-methods`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zksparql-disclosure-methods`.]),
   ("ZKSPARQL-IMPL", [sparq project.
     #link("../zksparql-implementation-report/")[_Implementation Report for SPARQL Query Answers over Verifiable Credentials_].
     Non-normative report, 24 December 2026. `zksparql-implementation-report`.]),
@@ -1150,5 +1150,5 @@ This section is non-normative.
     #link("../zksparql-security/").]),
   ("ZKSPARQL-TEE", [sparq project.
     #link("../zksparql-tee-method/")[_Trusted Execution Proof Method for SPARQL Query Answers_].
-    Unofficial Proposal Draft, 14 December 2026. `zksparql-tee-method`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zksparql-tee-method`.]),
 ))

@@ -94,6 +94,17 @@ export const SPECS: Spec[] = [
       "A zero-knowledge proof method that compiles the query into an arithmetic circuit over Merkle-root credentials; configurable by input cryptosuite, in-circuit hash and proving backend (Noir with UltraHonk, direct ACIR), with a security table per configuration against a classical and a quantum adversary.",
   },
   {
+    slug: "zksparql-query-plan",
+    source: "zksparql-query-plan.typ",
+    title: "Query Plans for Zero-Knowledge SPARQL Proofs",
+    shortName: "zksparql-query-plan",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "The mapping from the text of a SPARQL query to the plan that a circuit proof evaluates: a graph of bounded tables with capacities and a release record, and the canonical bytes and BLAKE3 hash that identify it.",
+  },
+  {
     slug: "zksparql-zkvm-method",
     source: "zksparql-zkvm-method.typ",
     title: "zkVM Proof Method for SPARQL Query Answers",
