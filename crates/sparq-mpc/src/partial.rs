@@ -163,21 +163,21 @@ pub enum MpcError {
         /// Each rejected security-qualified backend's name and cost estimates.
         rejected: Vec<String>,
     },
-    /// **The batched IT-MAC check FAILED** (`σ ≠ 0`) just before a value was about
-    /// to be opened — the integrity step of the honest-majority
-    /// IT-MAC tier (tamper-evident with abort, NOT AXIS-1 `Malicious` today) (design `research/mpc-malicious-security-design.md`
-    /// §2.5, sq-km34.4 / sq-ka8m). Every authenticated value carries an IT-MAC
-    /// `m_x = α·x` under a session-global, secret-shared `[α]` no party knows; the
-    /// batched check opens a leakage-free `σ = Σ χ_j·[m_{y_j}] − (Σ χ_j·y_j)·[α]`,
-    /// which is identically `0` for honest executions. A non-zero `σ` means some
-    /// opened value `y_j` was tampered (a forged share, a wrong `degree_reduce`
-    /// re-sharing, an inconsistent input) WITHOUT a consistent matching change to
-    /// its MAC — impossible without knowing `α` — so the result is REFUSED
-    /// fail-closed (`≈ 1 − 2^{−61}` soundness over `F_p`) rather than opened wrong
-    /// or leaked. Distinct from [`MpcError::Tampered`] (the Reed–Solomon
-    /// over-determination check, which needs `n > 2t+1` redundancy): this check
-    /// works at the MINIMAL `n = 2t+1` because soundness comes from the *secret*
-    /// `α`, not from codeword redundancy. `detail` describes the batch that failed.
+    /// **The batched IT-MAC check failed** just before a value was about to be opened
+    /// (design `research/mpc-malicious-security-design.md` §2.5, sq-km34.4 / sq-ka8m).
+    ///
+    /// Every authenticated value carries a MAC `m = α·v` under a session-global,
+    /// secret-shared `α` no party knows. The check covers both operands of every
+    /// multiplication since the last check and the values about to be opened. It failed, so
+    /// at least one of them no longer matches its MAC (a wrong `degree_reduce` re-sharing,
+    /// a tampered value or MAC), and none of the values about to be opened was. The guarantee, its error
+    /// probability and its model are on
+    /// [`MacSession::mac_check_and_open`](crate::shamir::MacSession::mac_check_and_open).
+    ///
+    /// Distinct from [`MpcError::Tampered`], which reports shares that do not lie on one
+    /// polynomial and so needs redundancy in the opened degree. This check works at the
+    /// minimal `n = 2t+1` against consistent sharings of a wrong value. `detail` gives the
+    /// size of the batch that failed.
     MacCheckFailed { detail: String },
 }
 
