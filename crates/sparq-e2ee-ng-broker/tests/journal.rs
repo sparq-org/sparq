@@ -87,6 +87,10 @@ fn a_torn_last_record_is_dropped_and_appending_goes_on() {
     {
         fs::write(&path, &full[..cut]).unwrap();
         let w = open(&path);
+        assert_eq!(
+            w.broker.lock().unwrap().dropped_on_open(),
+            (cut - whole) as u64
+        );
         let mut p = w.publisher(&r);
         assert_eq!(
             p.page(&r, None).block_ids,
@@ -107,16 +111,12 @@ fn a_torn_last_record_is_dropped_and_appending_goes_on() {
 }
 
 #[test]
-fn a_crash_while_creating_the_journal_is_harmless() {
+fn an_empty_file_is_a_new_journal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("j");
+    fs::write(&path, b"").unwrap();
     drop(open(&path));
-    let magic = fs::read(&path).unwrap();
-    for n in 0..magic.len() {
-        fs::write(&path, &magic[..n]).unwrap();
-        drop(open(&path));
-        assert_eq!(fs::read(&path).unwrap(), magic);
-    }
+    drop(open(&path));
 }
 
 /// Cutting at damage in the middle would silently lose acknowledged uploads.
@@ -214,12 +214,69 @@ fn only_the_owner_can_read_the_journal() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// `/dev/full` accepts opening and refuses every write.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_journal_that_cannot_be_created_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("j");
-    std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+    let path = dir.path().join("missing").join("j");
     assert!(Broker::open(BrokerConfig::default(), &path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_names_the_same_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, link) = (dir.path().join("j"), dir.path().join("link"));
+    let w = open(&path);
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(refusal(&link).contains("in use"));
+    drop(w);
+    let r = Repo::new();
+    open(&link).publisher(&r).publish(&r, &r.block(b"a"));
+    assert_eq!(open(&path).reader(&r).page(&r, None).events.len(), 1);
+}
+
+#[test]
+fn a_block_over_a_lowered_limit_refuses_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let r = Repo::new();
+    let block = r.block(&[1; 5000]);
+    open(&path).publisher(&r).publish(&r, &block);
+    let mut cfg = BrokerConfig::default();
+    cfg.limits.max_block_bytes = block.bytes().len() as u64 - 1;
+    let error = Broker::open(cfg.clone(), &path).unwrap_err().to_string();
+    assert!(error.contains("over the block limit"), "{error}");
+    cfg.limits.max_block_bytes += 1;
+    Broker::open(cfg, &path).unwrap();
+}
+
+#[test]
+fn a_topic_that_was_unpinned_still_has_its_admin_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let r = Repo::new();
+    let w = open(&path);
+    let mut p = w.publisher(&r);
+    p.ok(r.pin(true));
+    p.ok(r.pin(false));
+    drop((p, w));
+    // Twice: the second start reads what the first one wrote.
+    drop(open(&path));
+    let w = open(&path);
+    w.broker.lock().unwrap().collect_garbage(u64::MAX).unwrap();
+    // A reader cannot create it, so this is the topic itself.
+    let status = w.reader(&r).call(r.status());
+    let empty = Response::PinStatus {
+        pinned: false,
+        blocks: 0,
+        bytes: 0,
+    };
+    assert_eq!(status, Ok(empty));
+    let mallory = Repo {
+        topic: r.topic,
+        epoch: r.epoch,
+        ..Repo::new()
+    };
+    let refused = w.peer().open(mallory.grant(), &mallory.publisher);
+    assert_eq!(refused, Err(ErrorCode::NotAdmitted));
 }

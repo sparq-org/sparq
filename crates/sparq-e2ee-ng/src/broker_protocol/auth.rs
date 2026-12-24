@@ -29,7 +29,8 @@ fn check(key: &[u8; PUBLIC_KEY_LEN], msg: &[u8], sig: &[u8; SIGNATURE_LEN]) -> R
 ///
 /// It names no repository or branch, which is why it is not a
 /// [`crate::capability::PublicGrant`]. It is public: holding a grant proves
-/// nothing without the matching key (see [`OpenAuth`]).
+/// nothing without the matching key (see [`OpenAuth`]). The admin key in it is the
+/// same for all topics of a repository, so a broker can group them by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionGrant {
     /// Topic the grant is for.
@@ -321,6 +322,11 @@ impl PublishEvent {
 /// It does not carry the new publisher set: each publisher of the new epoch
 /// presents its own [`AdmissionGrant`]. The broker does not repeat the new topic
 /// to the old topic's subscribers, who may include removed members.
+///
+/// The broker must know the old topic. If that expired, open it first with an
+/// admin grant, or a removed publisher's old grant can bring it back. The broker
+/// does not check that the transition commit was uploaded; nothing can be uploaded
+/// to the old topic afterwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochAdvance {
     /// Topic being retired. It becomes read-only.

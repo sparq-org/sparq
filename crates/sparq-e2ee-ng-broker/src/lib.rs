@@ -13,8 +13,8 @@
 //! ## Limits of trust
 //!
 //! Research-grade and externally unaudited (`sq-qhy4`). A broker observes topics,
-//! connections, sizes, timing and which topic succeeds which; it can withhold,
-//! repeat or reorder. Clients check everything they receive. The server has no
+//! connections, sizes and timing, and can tell by the admin key which topics
+//! belong to one repository; it can withhold, repeat or reorder. Clients check everything they receive. The server has no
 //! TLS and does not authenticate readers: knowing a topic id is enough to fetch
 //! its ciphertext. Run it behind a proxy that provides TLS.
 //!

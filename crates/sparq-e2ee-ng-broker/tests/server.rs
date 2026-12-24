@@ -88,6 +88,27 @@ fn silent_and_trickling_clients_are_disconnected() {
 }
 
 #[test]
+fn frames_before_a_hello_do_not_keep_a_connection_open() {
+    let handshake_timeout = Duration::from_millis(300);
+    let addr = serve(
+        BrokerConfig::default(),
+        ServerConfig {
+            handshake_timeout,
+            ..Default::default()
+        },
+    );
+    let mut negotiated = peer(addr);
+    let mut s = dial(addr);
+    let start = Instant::now();
+    while s.write_all(&[0, 0, 0, 1, 0]).is_ok() {
+        assert!(start.elapsed() < PATIENCE, "still open");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let unknown = Repo::new().open();
+    assert_eq!(negotiated.call(unknown), Err(ErrorCode::NotFound));
+}
+
+#[test]
 fn a_client_that_does_not_read_is_disconnected() {
     let write_timeout = Duration::from_millis(300);
     let addr = serve(

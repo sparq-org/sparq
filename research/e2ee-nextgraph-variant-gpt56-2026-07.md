@@ -186,7 +186,9 @@ closure, epochs, and CRDT rules locally.
 - commit/event IDs, their root block IDs and declared topic/epoch. v0 has one header mode,
   `opaque-header`: parents are inside ciphertext, and only event order and opaque IDs remain
   visible. A clear-header mode would also reveal the commit DAG; and
-- admin and publisher public keys and the signatures needed for broker admission.
+- admin and publisher public keys and the signatures needed for broker admission. The admin
+  key is the same for every branch and epoch, so it is a stable pseudonym of the repository:
+  the broker can group all topics of a repository by it. A reused publisher key does the same.
 
 These observations permit traffic correlation and inference about activity, membership,
 co-access, update rate, and approximate object size. Padding/batching can reduce but does not eliminate this metadata.
@@ -195,7 +197,8 @@ co-access, update rate, and approximate object size. Padding/batching can reduce
 
 - RDF terms, quads, graph names, CRDT operations, plaintext commits/snapshots, MIME and
   semantic document types;
-- `RepoId` and stable `BranchId` when only epoch-specific opaque topics are sent;
+- the values of `RepoId` and `BranchId`. That topics belong to one repository is **not**
+  hidden, see above;
 - `K_read`, private publisher/admin keys, capability secret fields, block AEAD keys and
   recipient wrapping keys;
 - SPARQL query text/algebra, local indexes/plans, intermediate bindings, answers, and
@@ -381,7 +384,8 @@ in force before it buffers the frame. The transport supplies confidentiality; th
 
 **Cursors.** A cursor is `{log ID, sequence number}`. The log ID is random and drawn again
 whenever the broker loads a topic. With a cursor of another log, the broker starts from the
-beginning, so a cursor never skips data after a restart or rollback.
+beginning, so a cursor never skips data after a restart or rollback. A client bounds how much
+it fetches, since a broker can invent pages and block IDs without end.
 
 **Admission.** `auth` holds an admission grant and a proof. The grant is signed by the
 repository admin and contains topic, epoch, suite, admin key, optional publisher key and
@@ -389,17 +393,31 @@ validity window. It is a separate statement because the public grant of §8.2 an
 transition of §8.3 name repository and branch; neither is ever sent to a broker in clear. The
 proof is a signature with the publisher key, or with the admin key if the grant names no
 publisher, over the `HelloAck` challenge, topic and epoch. It cannot be replayed on another
-connection, but it is not bound to the transport channel. The first admin of a topic stays its
-admin; a broker MAY restrict which admin keys it accepts. Each signature covers a label for its
-purpose, so one kind of statement cannot stand in for another.
+connection, but it is not bound to the transport channel. The permission ends when the topic is
+forgotten, also on an open connection. A broker MAY restrict which admin keys it accepts. Each
+signature covers a label for its purpose, so one kind of statement cannot stand in for another.
+
+**Who administers a topic.** The first admin of a topic stays its admin for as long as the
+broker remembers the topic. A broker MUST NOT forget a topic that was ever pinned or is retired,
+even when its blocks have expired. It MAY forget any other topic whose blocks have expired.
+Whoever next opens that topic with a grant becomes its admin, and everyone who ever learned the
+topic ID can do so. Owners SHOULD therefore pin a topic when they create it.
+
+**Announcements.** If two admitted publishers announce the same commit, the first
+announcement stands and both get its position. Subscribers see the first publisher's key, so the
+author of a commit is whoever signed the commit.
 
 **Epoch advance.** The admin of the old topic signs it. The old topic becomes read-only and
 its subscribers receive `TopicRetired{topic_id, transition_commit_id}`. The broker MUST NOT
 tell them the new topic, since a removed member may be among them; members get it with their new
-capability. The broker does tell anyone who opens the old topic that it is retired. It learns
+capability. `TopicRetired` is the broker's unsigned word: a client stops publishing, but MUST
+verify the transition commit before it acts on a new epoch. The broker does not check that this
+commit was uploaded; it belongs to the new topic. The broker does tell anyone who opens the old topic that it is retired. It learns
 no publisher set from the advance: each publisher presents its own grant. The new topic
 inherits the pin. `release_old` unpins the old one, for `history-rekeyed`; otherwise it keeps
-its pin, for `forward-only`. After that only an admin can change it.
+its pin, for `forward-only`. After that only an admin can change it. The old topic must be known
+to the broker: the admin of an expired one opens it first, or a removed publisher's old grant
+could bring it back.
 
 The broker MUST authenticate publisher admission and apply a grant's validity window to every
 write, not only on opening. It MUST enforce negotiated sizes and rate limits, store exact
