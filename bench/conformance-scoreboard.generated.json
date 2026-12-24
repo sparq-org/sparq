@@ -669,7 +669,7 @@
       "is_extension": false,
       "label": "SPARQL 1.1 Service Description + Graph Store Protocol",
       "note": "the GET /sparql (no query) Service-Description advertises exactly the formats/languages/versions/features the server genuinely implements (no over-advertising), PLUS a GET/PUT/POST/DELETE Graph-Store-Protocol round-trip (named + default graph, indirect + direct identification) verifying store state after each op; absent-graph 200-empty read is a documented divergence, NOT summed in",
-      "ratchet_floor": 39,
+      "ratchet_floor": 40,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "federation-descriptors",
@@ -881,7 +881,7 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 8490,
+    "conformance_floor_total": 8491,
     "conformance_suites": 46,
     "extension_assertion_total": 19708,
     "extension_suites": 11

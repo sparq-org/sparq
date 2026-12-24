@@ -7,6 +7,9 @@ pub mod exec;
 /// surface. Pure (no async), like [`results`].
 pub mod graph;
 pub mod negotiate;
+/// JSON-LD document forms by `Accept` profile, with contexts and frames the operator supplies.
+#[cfg(feature = "jsonld")]
+pub mod jsonld;
 
 /// (sq-toze.36, cert gap GX-13) **In-binary container HEALTHCHECK probe** — the
 /// `--health-probe` subcommand the Dockerfile's `HEALTHCHECK` runs. The runtime image is
@@ -45,6 +48,8 @@ pub mod redact;
 
 #[cfg(feature = "server")]
 pub mod http;
+#[cfg(feature = "jsonld")]
+pub use jsonld::JsonLdDocuments;
 
 /// (sq-r5bv, gh-50) **Stable HTTP error/status contract** — the consumer-facing
 /// transient-vs-permanent classification a client should encode (which status codes/messages

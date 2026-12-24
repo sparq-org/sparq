@@ -1,6 +1,6 @@
 ---
 name: jsonld
-description: Parse, expand, flatten, compact, and frame W3C JSON-LD 1.1 with sparq — the native document-level pipeline in the `sparq-jsonld` crate (expand/flatten/compact/frame/toRdf/fromRdf over a JSON AST, deny-by-default document loader) and how each surface exposes it (native CLI `dump … jsonld[-compact] --context`; CLI framing is planned, the HTTP server's `application/ld+json` content-negotiation, the Solid/LWS server's profile-aware expanded/compacted negotiation, the wasm `serializeCompact`, the engine's RDF-first writer matrix). Use when converting JSON-LD document forms, choosing a surface, or reasoning about the honest conformance / remote-loading posture.
+description: Parse, expand, flatten, compact, and frame W3C JSON-LD 1.1 with sparq — the native document-level pipeline in the `sparq-jsonld` crate (expand/flatten/compact/frame/toRdf/fromRdf over a JSON AST, deny-by-default document loader) and how each surface exposes it (native CLI `dump … jsonld-compact --context` / `jsonld-framed --frame`, Python `Graph.serialize` and `sparq.expand/compact/flatten/frame`, the HTTP server's `application/ld+json` content-negotiation, the Solid/LWS server's profile-aware expanded/compacted negotiation, the wasm `serializeCompact`, the engine's RDF-first writer matrix). Use when converting JSON-LD document forms, choosing a surface, or reasoning about the honest conformance / remote-loading posture.
 license: MIT
 metadata:
   version: "0.1.0"
@@ -50,7 +50,8 @@ link. Compaction can still reuse matching scopes within a call. The existing
 root context cache works with either setting.
 
 The value type is the crate's own tiny `Json` AST (no `serde_json`). Parse with
-`Json::parse(&str)`, render with `value.write(&mut String)`. `Json::parse` rejects arrays
+`Json::parse(&str)`, render with `value.write(&mut String)`; `json::write_string(&str, &mut String)`
+appends one quoted JSON string without building a value. `Json::parse` rejects arrays
 and objects nested deeper than `json::MAX_DEPTH` with a `JsonParseError`, so the recursive
 walks over a parsed value stay within the stack.
 
@@ -179,6 +180,13 @@ diagnostic, including when loading a scoped context. The dataset is discarded.
 Errors returned by a context loader keep the usual context error mapping
 regardless of their diagnostic text.
 
+To load a store without an intermediate `Vec<RdfQuad>`, implement `to_rdf::RdfSink`
+and call `to_rdf_sink(&input, &options, &loader, limits, &mut sink)`. The sink makes
+its own term for each IRI, blank node and literal, keeps the document's blank-node
+labels (any string, so check them) apart from fresh ones, and receives the quads as the
+document is walked, those of a nested node before the quad that links to it. It must
+tolerate a repeated quad, and must discard what it holds if the call fails.
+
 For compacted flattening, call
 `flatten::flatten_with_context(&input, Some(&context), &options, &loader)`.
 It retains the graph envelope while honoring property-level `compact_arrays`.
@@ -206,6 +214,10 @@ confusion in JSON-LD 1.1 mode is checked only after term, vocabulary and compact
 selection fail, before base-relative compaction. JSON-LD 1.0 compatibility mode
 retains the legacy behavior without that error, including a property whose IRI
 spelling becomes a compact IRI under a frame's context.
+
+Compaction keeps the data where the recommendation would change it: a value whose
+`@direction` a `@language` container cannot give back uses another term or the full IRI,
+and an IRI that no relative reference resolves back to stays absolute.
 
 ### Document loading is deny-by-default
 
@@ -264,30 +276,35 @@ exception, `sq-oy1f.4`), so JSON-LD read/write works out of the box; drop it wit
 #           | jsonld[-expanded|-flattened|-compacted]
 #           | jsonld-pretty[-expanded|-flattened|-compacted]
 #           | jsonld-compact[-pretty]   (FULL W3C Compaction; needs --context <ctx.jsonld>)
+#           | jsonld-framed[-pretty]    (W3C Framing; needs --frame <frame.jsonld>)
 sparq-cli dump data.ttl turtle jsonld-flattened
 sparq-cli dump data.ttl turtle jsonld-compact --context ctx.jsonld
+sparq-cli dump data.ttl turtle jsonld-framed --frame frame.jsonld
 ```
 
 Bare `jsonld` == `jsonld-expanded`. `jsonld-compacted` is the *light* prefix-only
 `@context` (CURIE abbreviation); `jsonld-compact --context` runs the **full** W3C
-Compaction Algorithm against your own context. Framing on the CLI (`jsonld-framed
---frame`) is planned (`sq-oy1f.42`), not yet a CLI out-format.
+Compaction Algorithm against your own context, and `jsonld-framed --frame` runs Framing.
+Both exit 1 with the specification's error code when the context or frame is rejected.
+`--jsonld-base`, `--rdf-direction` and the opt-in `--allow-remote-contexts` set the
+processor options; see `skills/cli/SKILL.md`.
 
 ### HTTP server (`sparq-server`, `jsonld` default-on)
 
 The server negotiates `application/ld+json` (gated on the `jsonld` feature, which the
 server default build enables). A CONSTRUCT/DESCRIBE or Graph Store read requested as
-`application/ld+json` returns the engine's **flattened** JSON-LD serialisation — that is
-the only verified wire form today. Profile-parameterised negotiation for the expanded /
-compacted / framed forms (`Accept: application/ld+json;profile=…`) is planned
-(`sq-oy1f.34`); it is **not** a current server capability. See
-`skills/http-server/SKILL.md` for content negotiation generally.
+`application/ld+json` returns the engine's **flattened** JSON-LD serialisation. A
+`profile` on the range (`Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#…"`)
+selects `expanded`, `flattened`, `compacted` or `framed` instead. The context and frame come
+from the request's `Link` headers and resolve only to files the operator supplied with
+`--jsonld-document IRI PATH`; the server never fetches one. See "Document forms" in
+`skills/http-server/SKILL.md`.
 
 ### Solid/LWS server (`sparq-lws-core`, experimental)
 
 The experimental Solid/LDP server serialises RDF resource reads through the
 vendored oxjsonld writer (neither the native pipeline nor the engine writer) and —
-unlike `sparq-server` — already honours the JSON-LD `profile` media-type parameter on
+like `sparq-server` — honours the JSON-LD `profile` media-type parameter on
 an explicit `Accept: application/ld+json;profile="…"` range, for the LDP and identity
 read paths. The honoured profile is echoed back quoted in the response `Content-Type`
 (`NegotiatedFormat::content_type`; `JsonLdProfileParam::iri` pins the canonical IRIs).
@@ -307,13 +324,18 @@ The lean wasm bundle keeps JSON-LD **opt-in** (the `jsonld` / `serialize-rdf` ca
 features on `sparq-wasm`) so the default browser byte-floor stays small. When built with
 it, the wasm `Store` exposes `serializeCompact(context, pretty, indent?)` — byte-identical
 to the engine's `graph_to_jsonld_compact`. The expanded / flattened / compacted forms
-come from the engine writer via the store's serialize methods; a wasm `serializeFramed`
-is **not** implemented (`sq-oy1f.44`). See `skills/javascript-wasm/SKILL.md`.
+come from the engine writer via the store's serialize methods.
+`serializeFramed(frame, pretty, indent?, documentLoader?)` frames the store and throws the
+specification's error for a rejected frame. Remote contexts are answered only by the
+caller's synchronous `documentLoader`. See `skills/javascript-wasm/SKILL.md`.
 
-### Python (`sparq-rdf`, JSON-LD ingest default-on)
+### Python (`sparq-rdf`, JSON-LD default-on)
 
-The Python wheel enables JSON-LD **ingest** by default (`sq-oy1f.20`); the document-form
-**output** operations are not yet a Python surface (`sq-oy1f.43`).
+The Python wheel reads and writes JSON-LD by default. `Graph.serialize(format=…)` takes the
+CLI's out-format names, with `context=` and `frame=` as Python values. `sparq.expand`,
+`sparq.compact`, `sparq.flatten` and `sparq.frame` transform JSON-LD documents with pyld's
+signatures and option names. They fetch nothing unless `options["documentLoader"]` is given.
+See `skills/python/SKILL.md`.
 
 ## Honest conformance status
 

@@ -25,10 +25,12 @@
 use crate::context::iri::{is_absolute_iri, is_blank_node};
 use crate::context::{is_keyword, ActiveContext, Direction, Override};
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
-use crate::json::Json;
+use crate::fx::FxMap;
+use crate::json::{position, Json};
 use crate::loader::DocumentLoader;
 use crate::options::JsonLdOptions;
 use crate::to_rdf::limits;
+use std::borrow::Cow;
 
 /// Environment threaded through the recursion.
 struct Ctx<'a> {
@@ -269,62 +271,95 @@ fn expand_map(
     from_map: bool,
     prop_scoped: Option<(Json, Option<String>)>,
 ) -> Result<Option<Json>, JsonLdError> {
-    let mut active_context = active_context.clone();
+    // Most objects bring no context of their own, so the active context is borrowed until a
+    // step replaces it.
+    let mut context = Cow::Borrowed(active_context);
 
     // step 7: revert a non-propagated (type-scoped) context when descending into a new node
     // object that is neither a value object nor a bare node reference.
-    if active_context.previous_context.is_some() && !from_map {
-        let has_value = has_key_expanding_to(&active_context, element, "@value");
-        let single_id = is_single_entry_expanding_to(&active_context, element, "@id");
+    if let (Some(previous), false) = (&active_context.previous_context, from_map) {
+        let has_value = has_key_expanding_to(active_context, element, "@value");
+        let single_id = matches!(element, Json::Obj(m) if m.len() == 1)
+            && has_key_expanding_to(active_context, element, "@id");
         if !has_value && !single_id {
-            active_context = (*active_context.previous_context.clone().unwrap()).clone();
+            context = Cow::Borrowed(previous);
         }
     }
 
     // step 8: apply a property-scoped context (override protected — it was already validated
     // at definition time, so it may legally redefine a protected term).
     if let Some((sctx, sbase)) = &prop_scoped {
-        active_context =
-            active_context.process_scoped(sctx, sbase.as_deref(), true, true, ctx.loader, ctx.options)?;
+        context = Cow::Owned(context.process_scoped(
+            sctx,
+            sbase.as_deref(),
+            true,
+            true,
+            ctx.loader,
+            ctx.options,
+        )?);
     }
 
     // step 9: a local @context on the element.
     if let Some(local) = element.get("@context") {
-        active_context = active_context.process(local, base_url, ctx.loader, ctx.options)?;
+        context = Cow::Owned(context.process(local, base_url, ctx.loader, ctx.options)?);
     }
 
-    // step 10: snapshot the active context for expanding @type values (type-scoped).
-    let type_scoped_context = active_context.clone();
+    // step 10: @type values expand against the context before any type-scoped one.
+    let type_scoped_context = &*context;
 
     // step 11: apply type-scoped contexts (propagate: false).
-    // Steps 11 and 12 walk the same keys. Only their IRI mappings can change.
-    let keys = sorted_keys(element, true);
-    for &key in &keys {
-        if active_context.expand_iri(key, false, true).as_deref() != Some("@type") {
-            continue;
-        }
-        let mut terms: Vec<String> = string_values(element.get(key).unwrap());
-        terms.sort();
-        for term in terms {
-            let scoped = type_scoped_context
-                .term_definition(&term)
-                .and_then(|td| td.context().cloned().map(|c| (c, td.base_url.clone())));
-            if let Some((sctx, sbase)) = scoped {
-                active_context = active_context.process_scoped(
-                    &sctx,
-                    sbase.as_deref(),
-                    false,
-                    false,
-                    ctx.loader,
-                    ctx.options,
-                )?;
+    let mut scoped_context: Option<ActiveContext> = None;
+    let mut type_keys = keys_expanding_to(type_scoped_context, element, "@type");
+    if type_keys.iter().any(|key| {
+        type_names(element.get(key).unwrap()).any(|term| {
+            type_scoped_context
+                .term_definition(term)
+                .is_some_and(|td| td.context().is_some())
+        })
+    }) {
+        // A scoped context can also change which of the remaining keys are types.
+        for key in sorted_keys(element, true) {
+            if !scoped_context.as_ref().unwrap_or(type_scoped_context).key_is(key, "@type") {
+                continue;
+            }
+            let mut terms: Vec<&str> = type_names(element.get(key).unwrap()).collect();
+            terms.sort_unstable();
+            for term in terms {
+                let definition = type_scoped_context.term_definition(term);
+                let Some((definition, scoped)) = definition.and_then(|d| Some((d, d.context()?)))
+                else {
+                    continue;
+                };
+                scoped_context = Some(
+                    scoped_context
+                        .as_ref()
+                        .unwrap_or(type_scoped_context)
+                        .process_scoped(
+                            scoped,
+                            definition.base_url.as_deref(),
+                            false,
+                            false,
+                            ctx.loader,
+                            ctx.options,
+                        )?,
+                );
             }
         }
+        type_keys = keys_expanding_to(
+            scoped_context.as_ref().unwrap_or(type_scoped_context),
+            element,
+            "@type",
+        );
     }
+    let active_context = scoped_context.as_ref().unwrap_or(type_scoped_context);
 
-    // step 12: input type — the @json detection for a sibling @value entry.
-    let input_is_json =
-        first_type_input(&active_context, element, keys).as_deref() == Some("@json");
+    // step 12: input type — the @json detection for a sibling @value entry, from the last
+    // value of the first type entry.
+    let input_type = type_keys.first().and_then(|key| match element.get(key) {
+        Some(Json::Arr(a)) => a.last().and_then(Json::as_str),
+        other => other.and_then(Json::as_str),
+    });
+    let input_is_json = input_type.is_some_and(|t| active_context.key_is(t, "@json"));
 
     let mut result: Vec<(String, Json)> = Vec::new();
     let floating = free_floating(active_property, frame_expansion);
@@ -333,14 +368,17 @@ fn expand_map(
         drop_reference: floating,
         reduce_graph: ctx.document_result,
         skip: !limits::active()
-            || (floating && has_key_expanding_to(&active_context, element, "@value")),
+            || (floating && has_key_expanding_to(active_context, element, "@value")),
+        explicit_reverse: false,
+        positions: FxMap::default(),
+        reverse: FxMap::default(),
     };
 
     // steps 13 + 14: process every entry (recursing through @nest keys).
     expand_object(
         ctx,
-        &active_context,
-        &type_scoped_context,
+        active_context,
+        type_scoped_context,
         active_property,
         element,
         base_url,
@@ -371,16 +409,14 @@ fn expand_object(
 ) -> Result<(), JsonLdError> {
     let mut nests = Vec::new();
     let nested = ctx.nested();
-    for key in sorted_keys(element, ctx.ordered) {
+    for (key, value) in sorted_obj(element, ctx.ordered) {
         // step 13.1: @context was already consumed.
         if key == "@context" {
             continue;
         }
-        let value = element.get(key).unwrap();
         // step 13.2: expand the key.
-        let expanded_property = match active_context.expand_iri(key, false, true) {
-            Some(p) => p,
-            None => continue,
+        let Some(expanded_property) = active_context.expand_key(key) else {
+            continue;
         };
         // step 13.3: drop a key that is neither an IRI (contains ':') nor a keyword.
         if !expanded_property.contains(':') && !is_keyword(&expanded_property) {
@@ -399,11 +435,15 @@ fn expand_object(
             if active_property == Some("@reverse") {
                 return Err(JsonLdError::new(E::InvalidReversePropertyMap));
             }
-            // step 13.4.2: colliding keywords (except the mergeable @included / @type).
-            if expanded_property != "@included"
-                && expanded_property != "@type"
-                && obj_get(result, &expanded_property).is_some()
-            {
+            // step 13.4.2: colliding keywords (except the mergeable @included / @type). A
+            // @reverse map collides with another one only, not with entries of reverse terms, or
+            // the order of the members would decide.
+            let collides = match &*expanded_property {
+                "@included" | "@type" => false,
+                "@reverse" => std::mem::replace(&mut node_fields.explicit_reverse, true),
+                keyword => obj_get(result, keyword).is_some(),
+            };
+            if collides {
                 return Err(JsonLdError::new(E::CollidingKeywords));
             }
             let value_ctx = if expanded_property == "@set" {
@@ -423,6 +463,7 @@ fn expand_object(
                 frame_expansion,
                 input_is_json,
                 result,
+                node_fields,
             )?;
             node_fields.charge(result)?;
             continue;
@@ -437,7 +478,7 @@ fn expand_object(
             value,
             base_url,
             frame_expansion,
-            &container,
+            container,
         )?;
 
         // step 13.9: drop a null expansion.
@@ -470,12 +511,9 @@ fn expand_object(
                 if item.is_value_object() || item.is_list_object() {
                     return Err(JsonLdError::new(E::InvalidReversePropertyValue));
                 }
-                let reverse = reverse_map(result);
                 // A double reverse merges into the parent's forward properties.
-                if active_property != Some("@reverse") {
-                    charge_property(reverse, &expanded_property)?;
-                }
-                add_value(reverse, &expanded_property, item);
+                let charged = active_property != Some("@reverse");
+                node_fields.add_reverse(result, &expanded_property, item, charged)?;
             }
         } else {
             // step 13.14 (JSON-LD 1.1 API): the forward-property add ALWAYS uses
@@ -486,12 +524,10 @@ fn expand_object(
             // what retains empty `@set`/`@list`/plain-array properties normatively
             // (W3C expand/0004, 0014, 0015, 0016).
             // An explicit reverse map transfers only nonempty arrays.
-            if active_property != Some("@reverse")
-                || !matches!(&expanded_value, Json::Arr(items) if items.is_empty())
-            {
-                charge_property(result, &expanded_property)?;
+            let empty = matches!(&expanded_value, Json::Arr(items) if items.is_empty());
+            if active_property != Some("@reverse") || !empty {
+                node_fields.add(result, expanded_property, expanded_value)?;
             }
-            add_value_as_array(result, &expanded_property, expanded_value);
         }
         node_fields.charge(result)?;
     }
@@ -520,8 +556,8 @@ fn expand_object(
         } else {
             active_context
         };
-        for nv in as_array(element.get(&nest_key).cloned().unwrap_or_else(Json::null)) {
-            if !matches!(nv, Json::Obj(_)) || has_key_expanding_to(active_context, &nv, "@value") {
+        for nv in element.get(&nest_key).map(items).unwrap_or_default() {
+            if !matches!(nv, Json::Obj(_)) || has_key_expanding_to(active_context, nv, "@value") {
                 return Err(JsonLdError::new(E::InvalidNestValue));
             }
             expand_object(
@@ -529,7 +565,7 @@ fn expand_object(
                 nest_active,
                 type_scoped_context,
                 active_property,
-                &nv,
+                nv,
                 base_url,
                 frame_expansion,
                 input_is_json,
@@ -555,6 +591,7 @@ fn expand_keyword(
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
+    node_fields: &mut NodeFields,
 ) -> Result<(), JsonLdError> {
     match expanded_property {
         "@id" => match value {
@@ -638,7 +675,7 @@ fn expand_keyword(
                         && matches!(element, Json::Obj(entries) if entries.iter().any(|(k, v)| {
                             (free_floating(active_property, frame_expansion)
                                 || (!input_is_json && v.is_null()))
-                                && active_context.expand_iri(k, false, true).as_deref() == Some("@value")
+                                && active_context.key_is(k, "@value")
                         }));
                     for t in type_values(value, frame_expansion)? {
                         // Validation still needs to distinguish a single @json
@@ -801,8 +838,7 @@ fn expand_keyword(
                         if let Json::Obj(rev) = items {
                             for (p, its) in rev {
                                 for it in as_array(its) {
-                                    charge_property(result, &p)?;
-                                    add_value(result, &p, it);
+                                    node_fields.add(result, Cow::Borrowed(&p), it)?;
                                 }
                             }
                         }
@@ -811,7 +847,7 @@ fn expand_keyword(
                             if it.is_value_object() || it.is_list_object() {
                                 return Err(JsonLdError::new(E::InvalidReversePropertyValue));
                             }
-                            add_value(reverse_map(result), &prop, it);
+                            node_fields.add_reverse(result, &prop, it, false)?;
                         }
                     }
                 }
@@ -863,16 +899,16 @@ fn expand_property_value(
         };
         let mut arr = Vec::new();
         for (lang, lang_value) in sorted_obj(value, ctx.ordered) {
-            for item in as_array(lang_value) {
+            for item in items(lang_value) {
                 if item.is_null() {
                     continue;
                 }
-                let Json::Str(_) = &item else {
+                let Json::Str(_) = item else {
                     return Err(JsonLdError::new(E::InvalidLanguageMapValue));
                 };
-                let mut v = vec![("@value".to_string(), item)];
+                let mut v = vec![("@value".to_string(), item.clone())];
                 let drop_lang =
-                    lang == "@none" || active_context.expand_iri(&lang, false, true).as_deref() == Some("@none");
+                    lang == "@none" || active_context.key_is(lang, "@none");
                 if !drop_lang {
                     // sq-oy1f.29 — language tags normalise to lower case.
                     v.push(("@language".to_string(), Json::Str(lang.to_lowercase())));
@@ -896,31 +932,27 @@ fn expand_property_value(
             // step 13.8.3: "Initialize expanded index to the result of IRI expanding index"
             // (vocab) — every @none guard below compares against THIS expanded form, so a
             // term aliased to `@none` (`"none": "@none"`, W3C expand/m012) is recognised.
-            let expanded_index = active_context.expand_iri(&index, false, true);
+            let expanded_index = active_context.expand_key(index);
             let index_is_none = expanded_index.as_deref() == Some("@none");
             // Map context selection for @id / @type maps.
-            let mut map_context = if has("@id") || has("@type") {
-                active_context
-                    .previous_context
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| active_context.clone())
+            let mut map_context = Cow::Borrowed(if has("@id") || has("@type") {
+                active_context.previous_context.as_deref().unwrap_or(active_context)
             } else {
-                active_context.clone()
-            };
+                active_context
+            });
             if has("@type") {
                 let scoped = map_context
-                    .term_definition(&index)
+                    .term_definition(index)
                     .and_then(|itd| itd.context().cloned().map(|c| (c, itd.base_url.clone())));
                 if let Some((sctx, sbase)) = scoped {
-                    map_context = map_context.process_scoped(
+                    map_context = Cow::Owned(map_context.process_scoped(
                         &sctx,
                         sbase.as_deref(),
                         false,
                         true,
                         ctx.loader,
                         ctx.options,
-                    )?;
+                    )?);
                 }
             }
 
@@ -928,7 +960,7 @@ fn expand_property_value(
                 ctx,
                 &map_context,
                 Some(key),
-                &array_of(index_value),
+                &array_of(index_value.clone()),
                 base_url,
                 frame_expansion,
                 true,
@@ -977,7 +1009,7 @@ fn expand_property_value(
                     if let Json::Obj(m) = &mut item {
                         if obj_get(m, "@id").is_none() {
                             let id = active_context
-                                .expand_iri(&index, true, false)
+                                .expand_iri(index, true, false)
                                 .unwrap_or_else(|| index.clone());
                             limits::materialize("@id".len() + 1 + id.len())?;
                             set_obj(m, "@id", Json::Str(id));
@@ -987,7 +1019,7 @@ fn expand_property_value(
                     // step 13.8.3.10: @type map — "types … consisting of expanded index
                     // FOLLOWED BY any existing values of @type" (W3C expand/m004), guarded
                     // against an @none alias (W3C expand/m012).
-                    let ti = expanded_index.clone().unwrap_or_else(|| index.clone());
+                    let ti = expanded_index.as_deref().unwrap_or(index).to_string();
                     if let Json::Obj(m) = &mut item {
                         prepend_value(m, "@type", Json::Str(ti))?;
                     }
@@ -1081,9 +1113,72 @@ struct NodeFields {
     drop_reference: bool,
     reduce_graph: bool,
     skip: bool,
+    /// Whether an `@reverse` entry has been expanded.
+    explicit_reverse: bool,
+    /// Where each property is in the result, once that is too wide to scan.
+    positions: FxMap<String, usize>,
+    /// The same for the properties of its `@reverse` map.
+    reverse: FxMap<String, usize>,
 }
 
 impl NodeFields {
+    /// Adds `value` to the forward property `key` with `addValue` and `asArray = true`: the
+    /// property becomes an array and stays even if `value` is an empty one (W3C expand/0004,
+    /// 0015, 0016). Members are only ever appended, so a recorded position stays valid.
+    fn add(
+        &mut self,
+        members: &mut Vec<(String, Json)>,
+        key: Cow<'_, str>,
+        value: Json,
+    ) -> Result<(), JsonLdError> {
+        let Some(position) = position(members, &key, &mut self.positions) else {
+            if limits::active() {
+                limits::materialize(key.len() + 1)?;
+            }
+            members.push((key.into_owned(), array_of(value)));
+            return Ok(());
+        };
+        let slot = &mut members[position].1;
+        if !matches!(slot, Json::Arr(_)) {
+            *slot = Json::Arr(vec![std::mem::take(slot)]);
+        }
+        if let Json::Arr(all) = slot {
+            all.extend(as_array(value));
+        }
+        Ok(())
+    }
+
+    /// Appends a value to the reverse property `key`, whose first value pays for the key if
+    /// `charged`.
+    fn add_reverse(
+        &mut self,
+        members: &mut Vec<(String, Json)>,
+        key: &str,
+        value: Json,
+        charged: bool,
+    ) -> Result<(), JsonLdError> {
+        let map = position(members, "@reverse", &mut self.positions).unwrap_or_else(|| {
+            members.push(("@reverse".to_string(), Json::obj()));
+            members.len() - 1
+        });
+        let Json::Obj(properties) = &mut members[map].1 else {
+            unreachable!("@reverse is always a map")
+        };
+        match position(properties, key, &mut self.reverse) {
+            Some(at) => match &mut properties[at].1 {
+                Json::Arr(all) => all.push(value),
+                _ => unreachable!("a reverse property is always an array"),
+            },
+            None => {
+                if charged && limits::active() {
+                    limits::materialize(key.len() + 1)?;
+                }
+                properties.push((key.to_string(), Json::Arr(vec![value])));
+            }
+        }
+        Ok(())
+    }
+
     fn charge(&mut self, members: &[(String, Json)]) -> Result<(), JsonLdError> {
         if self.skip || self.charged == members.len() {
             return Ok(());
@@ -1302,24 +1397,28 @@ fn sorted_keys(element: &Json, ordered: bool) -> Vec<&String> {
 }
 
 /// The (key, value) members of a map, in insertion order, or sorted by key when `ordered`.
-fn sorted_obj(element: &Json, ordered: bool) -> Vec<(String, Json)> {
-    let mut members: Vec<(String, Json)> = match element {
-        Json::Obj(m) => m.clone(),
+fn sorted_obj(element: &Json, ordered: bool) -> Vec<(&String, &Json)> {
+    let mut members: Vec<_> = match element {
+        Json::Obj(m) => m.iter().map(|(k, v)| (k, v)).collect(),
         _ => Vec::new(),
     };
     if ordered {
-        members.sort_by(|a, b| a.0.cmp(&b.0));
+        members.sort_by_key(|&(k, _)| k);
     }
     members
 }
 
-/// The string values of a JSON value (a lone string, or the string items of an array).
-fn string_values(j: &Json) -> Vec<String> {
+/// The items of an array, or `j` itself as the only one.
+fn items(j: &Json) -> &[Json] {
     match j {
-        Json::Str(s) => vec![s.clone()],
-        Json::Arr(items) => items.iter().filter_map(Json::as_str).map(str::to_string).collect(),
-        _ => Vec::new(),
+        Json::Arr(items) => items,
+        other => std::slice::from_ref(other),
     }
+}
+
+/// The type names among the values of a type entry.
+fn type_names(value: &Json) -> impl Iterator<Item = &str> {
+    items(value).iter().filter_map(Json::as_str)
 }
 
 /// Validates and extracts a `@type` value (a string or array of strings; frame mode is
@@ -1343,51 +1442,37 @@ fn type_values(value: &Json, frame_expansion: bool) -> Result<Vec<String>, JsonL
     }
 }
 
-/// The IRI expansion of the last value of the first `@type`-expanding entry (JSON-LD 1.1 API
-/// §5.1.2 step 12) — used only to detect a `@json`-typed sibling `@value`.
-fn first_type_input(
-    active_context: &ActiveContext,
-    element: &Json,
-    keys: Vec<&String>,
-) -> Option<String> {
-    for key in keys {
-        if active_context.expand_iri(key, false, true).as_deref() == Some("@type") {
-            let v = element.get(key).unwrap();
-            let last = match v {
-                Json::Arr(a) => a.last().and_then(Json::as_str),
-                other => other.as_str(),
-            };
-            return last.and_then(|t| active_context.expand_iri(t, false, true));
-        }
-    }
-    None
-}
-
 /// True iff any key of `element` IRI-expands (vocab) to `keyword`.
 fn has_key_expanding_to(active_context: &ActiveContext, element: &Json, keyword: &str) -> bool {
-    match element {
-        Json::Obj(m) => m
-            .iter()
-            .any(|(k, _)| active_context.expand_iri(k, false, true).as_deref() == Some(keyword)),
-        _ => false,
-    }
+    matches!(element, Json::Obj(m) if m.iter().any(|(k, _)| active_context.key_is(k, keyword)))
 }
 
-/// True iff `element` has exactly one entry whose key IRI-expands (vocab) to `keyword`.
-fn is_single_entry_expanding_to(active_context: &ActiveContext, element: &Json, keyword: &str) -> bool {
-    match element {
-        Json::Obj(m) => {
-            m.len() == 1 && active_context.expand_iri(&m[0].0, false, true).as_deref() == Some(keyword)
-        }
-        _ => false,
-    }
+/// The keys of `element` that IRI-expand (vocab) to `keyword`, in lexicographical order.
+fn keys_expanding_to<'a>(
+    active_context: &ActiveContext,
+    element: &'a Json,
+    keyword: &str,
+) -> Vec<&'a String> {
+    let mut keys = match element {
+        Json::Obj(m) => m
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| active_context.key_is(k, keyword))
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.sort();
+    keys
 }
 
 /// The container mapping of `active_property` in `active_context`, or an empty slice.
-fn container_of(active_context: &ActiveContext, active_property: Option<&str>) -> Vec<String> {
+fn container_of<'a>(
+    active_context: &'a ActiveContext,
+    active_property: Option<&str>,
+) -> &'a [String] {
     active_property
         .and_then(|ap| active_context.term_definition(ap))
-        .map(|td| td.container().to_vec())
+        .map(|td| td.container())
         .unwrap_or_default()
 }
 
@@ -1437,32 +1522,6 @@ fn add_value(members: &mut Vec<(String, Json)>, key: &str, value: Json) {
     }
 }
 
-/// `addValue` with `asArray = true` (JSON-LD 1.1 API, Add Value algorithm step 1):
-/// ENSURE `key` maps to an array first, THEN add `value`. Unlike [`add_value`],
-/// this RETAINS the property when `value` is an empty array — the load-bearing
-/// difference for a term whose value expands to `[]` (a `@set`/`@list` container,
-/// or a plain empty-array property value), whose empty-array expansion is a
-/// normative, retained property (W3C expand/0004, 0015, 0016). Used on EVERY
-/// forward-property add (the reference `_addValue(..., propertyIsArray true)` is
-/// unconditional); a `null` (`None`) expansion is dropped by the caller before
-/// this is reached.
-fn add_value_as_array(members: &mut Vec<(String, Json)>, key: &str, value: Json) {
-    // step 1: seed an empty array at key if absent / non-array (folding any
-    // pre-existing scalar into it) — this is what makes an empty add retain.
-    match members.iter_mut().find(|(k, _)| k == key) {
-        Some((_, Json::Arr(_))) => {}
-        Some((_, other)) => {
-            let old = std::mem::replace(other, Json::Arr(vec![]));
-            if let Json::Arr(a) = other {
-                a.push(old);
-            }
-        }
-        None => members.push((key.to_string(), Json::Arr(vec![]))),
-    }
-    // step 2/3: add value (an array contributes each element; scalar appends).
-    add_value(members, key, value);
-}
-
 /// Prepends `value` to the array stored at `key`: the index-map steps place the (re-)expanded
 /// index BEFORE any existing values ("an array consisting of re-expanded index followed by the
 /// existing values", §5.1.2 step 13.8.3.7.3; likewise the @type-map step 13.8.3.10).
@@ -1485,18 +1544,6 @@ fn prepend_value(
         None => members.push((key.to_string(), Json::Arr(vec![value]))),
     }
     Ok(())
-}
-
-/// Gets or inserts the `@reverse` sub-map of an ordered map and returns its members.
-fn reverse_map(members: &mut Vec<(String, Json)>) -> &mut Vec<(String, Json)> {
-    if !members.iter().any(|(k, _)| k == "@reverse") {
-        members.push(("@reverse".to_string(), Json::Obj(Vec::new())));
-    }
-    let slot = members.iter_mut().find(|(k, _)| k == "@reverse").unwrap();
-    match &mut slot.1 {
-        Json::Obj(m) => m,
-        _ => unreachable!("@reverse is always a map"),
-    }
 }
 
 /// True iff `j` is a graph object (a map with an `@graph` entry).
@@ -1577,15 +1624,6 @@ mod tests {
     }
 
     #[test]
-    fn reverse_map_is_created_once() {
-        let mut m = Vec::new();
-        add_value(reverse_map(&mut m), "p", Json::Str("a".into()));
-        add_value(reverse_map(&mut m), "q", Json::Str("b".into()));
-        // Exactly one @reverse entry, holding both properties.
-        assert_eq!(m.iter().filter(|(k, _)| k == "@reverse").count(), 1);
-    }
-
-    #[test]
     fn object_kind_predicates() {
         let value = Json::Obj(vec![("@value".into(), raw("1"))]);
         let list = Json::Obj(vec![("@list".into(), Json::Arr(vec![]))]);
@@ -1616,9 +1654,9 @@ mod tests {
     #[test]
     fn string_values_extracts_only_strings() {
         let arr = Json::Arr(vec![Json::Str("a".into()), raw("1"), Json::Str("b".into())]);
-        assert_eq!(string_values(&arr), vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(string_values(&Json::Str("solo".into())), vec!["solo".to_string()]);
-        assert!(string_values(&raw("1")).is_empty());
+        assert_eq!(type_names(&arr).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(type_names(&Json::Str("solo".into())).collect::<Vec<_>>(), ["solo"]);
+        assert!(type_names(&raw("1")).next().is_none());
     }
 
     #[test]

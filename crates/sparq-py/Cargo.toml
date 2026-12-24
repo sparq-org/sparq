@@ -55,7 +55,10 @@ sparq-core = { path = "../sparq-core", features = ["mmap"] }
 # and sparq-server (sq-7d3dj.30.13): the shipped wheel should use the optimal planner,
 # the sparq-engine LIBRARY defaults stay OFF (library consumers choose explicitly).
 # These features add zero new dependencies and no `unsafe`.
-sparq-engine = { path = "../sparq-engine", features = ["dp-planner", "algebra-rewrite", "antijoin-static-decline"] }
+sparq-engine = { path = "../sparq-engine", features = ["dp-planner", "algebra-rewrite", "antijoin-static-decline", "serialize-rdf"] }
+# The document functions `sparq.expand` / `compact` / `flatten` / `frame`. Already linked by the
+# engine's `serialize-rdf` writers above.
+sparq-jsonld = { path = "../sparq-jsonld" }
 # Opt-in reasoning. Pulling it here is fine: sparq-py is a leaf crate, so the reason
 # crate never enters the engine/CLI/wasm dependency graphs through this edge.
 sparq-reason = { path = "../sparq-reason" }
@@ -98,6 +101,8 @@ arrow-schema = { workspace = true, features = ["ffi"], optional = true }
 # debugging; `--features dp-planner,algebra-rewrite,antijoin-static-decline` (all
 # in the default set) is a no-op on the default wheel.
 default = ["jsonld", "dp-planner", "algebra-rewrite", "antijoin-static-decline"]
+# The feature also gates JSON-LD output: without it `Graph.serialize(format="jsonld…")` and the
+# module's document functions raise a ValueError. The code itself is still linked.
 jsonld = ["sparq-core/jsonld"]
 # sq-11664: forwarding features for the planner trio. Each forwards the
 # corresponding `sparq-engine` opt-in; the engine LIBRARY default stays OFF (only this

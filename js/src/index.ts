@@ -1,5 +1,7 @@
 export {
   SparqStore,
+  type ByteChunks,
+  type FrameOptions,
   type RdfFormat,
   type SparqStoreOptions,
   type SerializeFormat,

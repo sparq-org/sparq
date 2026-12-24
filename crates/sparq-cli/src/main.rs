@@ -11,6 +11,8 @@ use std::time::Instant;
 // opt-in `tabular` feature; the default CLI build carries none of it.
 #[cfg(feature = "tabular")]
 mod tabular;
+#[cfg(feature = "serialize-rdf")]
+mod jsonld_dump;
 
 // T1.0 scaling lever: replace the system allocator (whose per-thread arena locks contend under
 // rayon's many-worker per-row allocation) with mimalloc (sharded, lock-light). Compile-time;
@@ -877,9 +879,10 @@ fn diff_format(path: &str) -> &'static str {
         Some("nq" | "nquads") => "nquads",
         Some("trig") => "trig",
         Some("jsonld") => "jsonld",
+        Some("rdf" | "owl") => "rdfxml",
         _ => {
             eprintln!(
-                "cannot infer RDF format from `{path}`; expected .nt, .ttl, .nq, .trig, or .jsonld (optionally compressed)"
+                "cannot infer RDF format from `{path}`; expected .nt, .ttl, .nq, .trig, .jsonld, .rdf, or .owl (optionally compressed)"
             );
             std::process::exit(2);
         }
@@ -1712,6 +1715,11 @@ fn is_known_format(format: &str) -> bool {
     if matches!(format, "jsonld" | "json-ld" | "application/ld+json") {
         return true;
     }
+    // RDF/XML likewise: known only when its parser is linked (`rdfxml`, in the default set).
+    #[cfg(feature = "rdfxml")]
+    if matches!(format, "rdfxml" | "rdf-xml" | "application/rdf+xml") {
+        return true;
+    }
     matches!(
         format,
         "hdt"
@@ -1737,9 +1745,10 @@ fn die_unknown_format(format: &str) -> ! {
     // (sq-oy1f.4) `jsonld` is named in the default build (the `jsonld` feature is in
     // the CLI default set); a `--no-default-features` build omits it from the list.
     eprintln!(
-        "unknown format '{}' (known: turtle | ntriples | nquads | trig{}{})",
+        "unknown format '{}' (known: turtle | ntriples | nquads | trig{}{}{})",
         format,
         if cfg!(feature = "jsonld") { " | jsonld" } else { "" },
+        if cfg!(feature = "rdfxml") { " | rdfxml" } else { "" },
         if cfg!(feature = "hdt") { " | hdt" } else { "" }
     );
     std::process::exit(2);
@@ -1909,6 +1918,24 @@ fn collect_after_load() {
 /// in `load_quiet_raw`; this wrapper applies the profile and finishes the load.
 fn load_quiet(path: &str, format: &str) -> sparq_core::Graph {
     apply_store_profile(load_quiet_raw(path, format), store_profile_from_env())
+}
+
+/// [`load_quiet`] for a JSON-LD document whose relative IRIs resolve against `base`.
+#[cfg(feature = "serialize-rdf")]
+fn load_jsonld_with_base(path: &str, format: &str, base: &str) -> sparq_core::Graph {
+    if !is_known_format(format) {
+        die_unknown_format(format);
+    }
+    let mut text = String::new();
+    let g = open_reader(path)
+        .and_then(|mut r| r.read_to_string(&mut text))
+        .map_err(|e| e.to_string())
+        .and_then(|_| sparq_core::Graph::load_dataset_with_base(&text, format, base))
+        .unwrap_or_else(|e| {
+            eprintln!("error loading {path}: {e}");
+            std::process::exit(1);
+        });
+    apply_store_profile(g, store_profile_from_env())
 }
 
 /// (sq-7d3dj.32.2.1) The unconditional raw load — format routing + parse + index build,
@@ -2356,27 +2383,23 @@ fn proc_vm_bytes() -> (u64, u64) {
 /// (sq-oy1f.5) `jsonld-compact` (+ `jsonld-compact-pretty`) emit the FULL W3C
 /// JSON-LD 1.1 Compaction Algorithm against a caller `@context` supplied via `--context <file>`
 /// (term definitions / `@vocab` / type-language-`@container` coercion / `@reverse` / aliasing),
-/// not the prefix-only `jsonld-compacted` form. Behind the opt-in `serialize-rdf` cargo feature.
+/// not the prefix-only `jsonld-compacted` form. `jsonld-framed` (+ `-pretty`) selects and shapes
+/// nodes with the frame in `--frame <file>`. [`jsonld_dump`] holds these and the other JSON-LD
+/// options. Behind the opt-in `serialize-rdf` cargo feature.
 #[cfg(feature = "serialize-rdf")]
 fn cmd_dump(args: &[String]) {
     let (path, in_fmt, out_fmt) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(i), Some(o)) => (p.as_str(), i.as_str(), o.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli dump <file[.gz|.bz2|.zst]> <in-format> <out-format> [--context <ctx.jsonld>]\n  out-format: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context)");
+            eprintln!("usage: sparq-cli dump <file[.gz|.bz2|.zst]> <in-format> <out-format> [--context <ctx.jsonld>] [--frame <frame.jsonld>] [--jsonld-base <iri>] [--rdf-direction i18n-datatype|compound-literal] [--allow-remote-contexts <host[:port],...>]\n  out-format: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context) | jsonld-framed[-pretty] (needs --frame)");
             std::process::exit(2);
         }
     };
-    // (sq-oy1f.5) `--context <file>`: the JSON-LD `@context` for full 1.1 Compaction.
-    // Scanned from the args (the CLI is positional, not clap); only the `jsonld-compact` out-
-    // formats consult it. A present `--context` with no value is a usage error.
-    let context_path: Option<&str> = match args.iter().position(|a| a == "--context") {
-        None => None,
-        Some(i) => Some(args.get(i + 1).map(String::as_str).unwrap_or_else(|| {
-            eprintln!("--context needs a value (a JSON-LD @context file)");
-            std::process::exit(2);
-        })),
+    let options = jsonld_dump::DumpOptions::parse(&args[5..], in_fmt, out_fmt);
+    let g = match options.input_base(in_fmt) {
+        Some(base) => load_jsonld_with_base(path, in_fmt, base),
+        None => load_quiet(path, in_fmt),
     };
-    let g = load_quiet(path, in_fmt);
     // (sq-0kq6k) The two out-formats that HAVE a streaming writer go straight to
     // stdout instead of through the `serialized` String below, so `dump` never holds the whole
     // rendered document in memory on top of the loaded store. Byte-identical to the buffered
@@ -2388,29 +2411,12 @@ fn cmd_dump(args: &[String]) {
         dump_streaming(&g, out_fmt);
         return;
     }
+    if let Some(document) = options.serialize(&g, out_fmt) {
+        print!("{document}");
+        return;
+    }
     use sparq_engine::serialize::JsonLdForm;
     let serialized = match out_fmt {
-        // (sq-oy1f.5) FULL W3C JSON-LD 1.1 Compaction against the `--context` file.
-        "jsonld-compact" | "json-ld-compact" | "jsonld-compact-pretty" | "json-ld-compact-pretty" => {
-            let ctx_path = context_path.unwrap_or_else(|| {
-                eprintln!("out-format '{out_fmt}' needs a `@context`: pass --context <file.jsonld>");
-                std::process::exit(2);
-            });
-            let ctx_text = std::fs::read_to_string(ctx_path).unwrap_or_else(|e| {
-                eprintln!("error reading context file {ctx_path}: {e}");
-                std::process::exit(1);
-            });
-            let ctx = sparq_engine::serialize::parse_context_json(&ctx_text).unwrap_or_else(|| {
-                eprintln!("context file {ctx_path} is not a JSON object (a JSON-LD @context)");
-                std::process::exit(1);
-            });
-            if out_fmt.ends_with("-pretty") {
-                let opts = sparq_engine::serialize::JsonLdPrettyOptions::default();
-                sparq_engine::serialize::graph_to_jsonld_compact_pretty(&g, &ctx, &opts)
-            } else {
-                sparq_engine::serialize::graph_to_jsonld_compact(&g, &ctx)
-            }
-        }
         // (sq-0kq6k) With `streaming-serialization` on, `turtle` / `ttl` / `trig`
         // NEVER reach here — `dump_streaming` above returned already. Compiling these arms out
         // in that feature state keeps ONE live path per format instead of a silent buffered
@@ -2467,7 +2473,7 @@ fn cmd_dump(args: &[String]) {
             sparq_engine::triples_to_ntriples(&triples)
         }
         other => {
-            eprintln!("unknown out-format '{other}' (known: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context))");
+            eprintln!("unknown out-format '{other}' (known: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context) | jsonld-framed[-pretty] (needs --frame))");
             std::process::exit(2);
         }
     };

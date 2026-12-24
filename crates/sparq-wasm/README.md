@@ -55,22 +55,21 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
 - **Opt-in serialiser.** The `serialize-rdf` feature (OFF by default) exposes
   `Store.serialize(format, pretty, indent, abbreviate, prefixes?)` — the store's contents
   as a **Turtle** (default graph), **TriG** (whole dataset), or **JSON-LD** (whole dataset)
-  document, in the engine's pretty (Turtle/TriG: sorted, blank-line-separated; JSON-LD:
-  re-indented) shape or the compact/minified writer. JSON-LD `format` is `"jsonld"`
-  (expanded by default) or `"jsonld-expanded"` / `"jsonld-flattened"` /
-  `"jsonld-compacted"`; `abbreviate` is Turtle/TriG-only (JSON-LD compaction is the
-  `jsonld-compacted` form). The optional `prefixes` argument is a `[[prefix, iri], …]` JS
-  array: when omitted the engine's well-known defaults are used (byte-for-byte the prior
-  behaviour); when supplied it drives Turtle/TriG `@prefix` compaction and the JSON-LD
-  compacted `@context`, so a caller can serialise under its own prefix policy (e.g. the
-  site's `COMMON_PREFIXES` with `https://schema.org/`, or a query's declared `PREFIX`
-  lines) and get byte-parity output. It calls straight through to `sparq-engine`'s writers,
-  so the output is byte-identical to the native serialiser; the lean bundle carries no
-  serializer code. JSON-LD serialise-OUT needs only `serialize-rdf` (the `jsonld` feature is
-  for INGEST). The sibling `Store.serializeCompact(context, pretty, indent?)` (same feature)
-  runs the **full W3C JSON-LD 1.1 Compaction Algorithm** against a caller `@context` JSON
-  string (term defs / `@vocab` / coercion / `@reverse`) — richer than the prefix-only
-  `jsonld-compacted` form, and lossless; a non-object `context` throws.
+  document, pretty or minified. JSON-LD `format` is `"jsonld"` (expanded by default),
+  `"jsonld-expanded"`, `"jsonld-flattened"` or `"jsonld-compacted"`; `abbreviate` is
+  Turtle/TriG-only. `prefixes`, a `[[prefix, iri], …]` JS array, replaces the engine's
+  defaults for `@prefix` and the compacted `@context`. The writers are `sparq-engine`'s, so
+  the bytes match the native ones. (`jsonld` is for INGEST and is not needed here.)
+  `Store.serializeCompact(context, pretty, indent?)` runs the **full W3C JSON-LD 1.1
+  Compaction Algorithm** against a caller `@context` JSON string, losslessly; a non-object
+  `context` throws. `Store.serializeFramed(frame, pretty, indent?, documentLoader?)` emits
+  the nodes a JSON-LD 1.1 frame selects, nested. A rejected frame throws with the
+  specification's error code, and remote contexts are answered only by the caller's
+  synchronous `documentLoader`.
+- **Opt-in streaming ingest.** The `stream-ingest` feature (OFF by default) exposes
+  `StoreLoader`: `new StoreLoader(format, base?, dataset?)`, `push(chunk)`, `finish()`. It
+  parses Turtle, TriG, N-Triples or N-Quads from byte chunks cut anywhere, and holds the
+  unfinished token or line instead of the document.
 - **Opt-in SHACL Compact Syntax parse.** The `scs` feature (OFF by default; implies
   `shacl` + `serialize-rdf`) exposes `Store.parseShaclCompact(text, base?)` — parses a
   [SHACL Compact Syntax](https://www.w3.org/TR/shacl12-compact-syntax/) document into the
@@ -91,9 +90,11 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
 - **Single-threaded, append-only growth, 32-bit ceiling.** No `rayon` (wasm has no
   threads here). `updateInPlace` / `applyDelta` grow the indexes and dictionary
   **append-only** (deletes are masked, not reclaimed), so steady writing
-  monotonically grows the footprint until a rebuild (`update` returns a fresh
-  compacted store). `wasm32` linear memory caps at 4 GiB (a real tab is happier
-  under ~2 GiB) — that, not CPU, is the binding scale limit.
+  monotonically grows the footprint until a rebuild. `update` returns a fresh
+  compacted store; `Store.compact()` (feature `compact`, OFF by default) rebuilds in
+  place with the same query solutions. Later writes reuse the freed space, but wasm linear
+  memory never shrinks. It caps at 4 GiB (a real tab is happier under ~2 GiB) — that, not
+  CPU, is the binding scale limit.
 - **`compact-index` for the memory-constrained target.** The wasm build keeps only
   three permutations (SPO, POS, OSP) instead of six; `loadCompressed` block-compresses
   them and compacts the dictionary so materially more triples fit in the same tab,

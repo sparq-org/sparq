@@ -213,8 +213,8 @@ pub struct Suite {
 ///   method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/406/415; the
 ///   present-but-unsatisfiable Accept now 406 (Oxigraph parity, sq-406acc); the
 ///   absent/`*/*` Accept JSON default + ASK-in-CSV are documented divergences, NOT summed in).
-/// * SPARQL 1.1 Service Description + Graph Store Protocol 39 — `sparq-conformance`
-///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 39` (sq-1uuxz; opt-in
+/// * SPARQL 1.1 Service Description + Graph Store Protocol 40 — `sparq-conformance`
+///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 40` (sq-1uuxz; opt-in
 ///   `federation-descriptors` feature; the `GET /sparql` (no query) Service-Description
 ///   advertises exactly the formats/languages/versions/features the server genuinely
 ///   implements — no over-advertising — PLUS a GET/PUT/POST/DELETE Graph-Store-Protocol
@@ -1003,7 +1003,7 @@ pub const SUITES: &[Suite] = &[
     // query) Service-Description document — asserting it advertises EXACTLY the result/input
     // formats + query/update languages + SPARQL versions + BasicFederatedQuery the server
     // GENUINELY implements (no over-advertising; each advertised result format is cross-checked
-    // against a real SELECT, and JSON-LD — not served in this build — must NOT appear); and (B) a
+    // against a real SELECT or CONSTRUCT); and (B) a
     // full GET/PUT/POST/DELETE Graph-Store-Protocol round-trip on a named graph (indirect
     // `?graph=` + direct `/graphs/<path>`) and the default graph (`?default`), VERIFYING store
     // state after every op (PUT→GET-back-equal; PUT replaces; POST merges; DELETE removes;
@@ -1025,7 +1025,7 @@ pub const SUITES: &[Suite] = &[
             feature: "federation-descriptors",
         },
         ci_job: "service-federation-conformance",
-        ratchet_floor: 39,
+        ratchet_floor: 40,
         floor_basis: "pass",
         note: "the GET /sparql (no query) Service-Description advertises exactly the \
                formats/languages/versions/features the server genuinely implements (no \

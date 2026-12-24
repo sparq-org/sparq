@@ -6,6 +6,7 @@
 //! compaction-side companions (IRI Compaction, Term Selection, inverse-context
 //! construction) are deferred to a follow-on bead — see the module docs.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::process::{create_term_definition, Env};
@@ -369,37 +370,42 @@ impl ActiveContext {
     /// the crate-internal `expand_iri_in_context`.
     pub fn expand_iri(&self, value: &str, document_relative: bool, vocab: bool) -> Option<String> {
         self.expand_iri_readonly(value, document_relative, vocab)
+            .map(Cow::into_owned)
+    }
+
+    /// Whether `key` expands to `keyword`, as an entry of a map does.
+    pub(crate) fn key_is(&self, key: &str, keyword: &str) -> bool {
+        self.expand_key(key).as_deref() == Some(keyword)
+    }
+
+    /// IRI expansion of a map entry's key: vocabulary-relative.
+    pub(crate) fn expand_key<'a>(&'a self, key: &'a str) -> Option<Cow<'a, str>> {
+        self.expand_iri_readonly(key, false, true)
     }
 
     /// The read-only core of IRI Expansion — no on-demand term creation (steps that would
     /// invoke Create Term Definition are skipped; the active context is assumed complete).
-    pub(crate) fn expand_iri_readonly(
-        &self,
-        value: &str,
+    pub(crate) fn expand_iri_readonly<'a>(
+        &'a self,
+        value: &'a str,
         document_relative: bool,
         vocab: bool,
-    ) -> Option<String> {
+    ) -> Option<Cow<'a, str>> {
         // §5.2 step 1: a keyword (or null) expands to itself.
         if is_keyword(value) {
-            return Some(value.to_string());
+            return Some(Cow::Borrowed(value));
         }
         // step 2: a keyword-shaped token that is not a recognised keyword expands to null.
         if has_keyword_form(value) {
             return None;
         }
-        // step 4: a term whose IRI mapping is a keyword expands to that keyword.
         if let Some(def) = self.term_definitions.get(value) {
-            if let Some(iri) = &def.iri {
-                if is_keyword(iri) {
-                    return Some(iri.clone());
-                }
-            }
-        }
-        // step 5: a vocabulary reference that is a defined term expands to its IRI mapping
-        // (which may be null — e.g. an explicit `@id: null`, in which case the term drops).
-        if vocab {
-            if let Some(def) = self.term_definitions.get(value) {
-                return def.iri.clone();
+            let iri = def.iri.as_deref();
+            // step 4: a term whose IRI mapping is a keyword expands to that keyword.
+            // step 5: a vocabulary reference that is a defined term expands to its IRI mapping
+            // (which may be null — e.g. an explicit `@id: null`, in which case the term drops).
+            if vocab || iri.is_some_and(is_keyword) {
+                return iri.map(Cow::Borrowed);
             }
         }
         // step 6: a compact IRI or absolute IRI.
@@ -410,7 +416,7 @@ impl ActiveContext {
                 // A blank node identifier or an IRI with an authority (`scheme://…`) is
                 // returned unchanged.
                 if prefix == "_" || suffix.starts_with("//") {
-                    return Some(value.to_string());
+                    return Some(Cow::Borrowed(value));
                 }
                 // sq-oy1f.45 — a colon in a fragment (e.g. `#Test:2`) does
                 // NOT mark a compact-IRI prefix; the prefix must be a valid RFC 3986 URI
@@ -427,29 +433,29 @@ impl ActiveContext {
                     if let Some(pdef) = self.term_definitions.get(prefix) {
                         if pdef.prefix {
                             if let Some(piri) = &pdef.iri {
-                                return Some(format!("{}{}", piri, suffix));
+                                return Some(Cow::Owned(format!("{}{}", piri, suffix)));
                             }
                         }
                     }
                     // Otherwise the value already contains a valid scheme: treat as absolute IRI.
-                    return Some(value.to_string());
+                    return Some(Cow::Borrowed(value));
                 }
             }
         }
         // step 7: a vocabulary reference with a `@vocab` mapping.
         if vocab {
             if let Some(vocab_iri) = &self.vocabulary_mapping {
-                return Some(format!("{}{}", vocab_iri, value));
+                return Some(Cow::Owned(format!("{}{}", vocab_iri, value)));
             }
         }
         // step 8: a document-relative reference resolved against the base IRI.
         if document_relative {
             if let Some(base) = &self.base_iri {
-                return Some(resolve_iri(base, value));
+                return Some(Cow::Owned(resolve_iri(base, value)));
             }
         }
         // step 9: return unchanged.
-        Some(value.to_string())
+        Some(Cow::Borrowed(value))
     }
 }
 
@@ -486,7 +492,7 @@ pub(crate) fn expand_iri_in_context(
             }
         }
     }
-    Ok(active.expand_iri_readonly(value, document_relative, vocab))
+    Ok(active.expand_iri(value, document_relative, vocab))
 }
 
 /// If `term` is defined by the local context and has not yet been built into `active`,

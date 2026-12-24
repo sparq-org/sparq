@@ -77,6 +77,11 @@ sparq-policy = { path = "../sparq-policy", default-features = false, optional = 
 # default bundle links none of it.
 oxjsonld = { workspace = true, optional = true }
 
+# #3083: the push parsers behind `stream-ingest`. sparq-core already links the same
+# workspace pin, so this only adds a name to link against. OPTIONAL, so the lean default
+# bundle is unchanged.
+oxttl = { workspace = true, optional = true }
+
 # oxrdf pulls `rand`/getrandom (blank-node ids). On wasm there is no OS RNG, so
 # select getrandom's browser backend (crypto.getRandomValues). The matching
 # `--cfg getrandom_backend="wasm_js"` is set in .cargo/config.toml.
@@ -204,6 +209,14 @@ native-ttl = ["sparq-core/native-ttl"]
 # monotonic clock) — row counts and q-error are exact; real per-operator wall times
 # come from the desktop-native (`explain_native`) or server (`explain-format=json`) paths.
 explain-json = ["sparq-engine/explain-json"]
+# #3353: `Store.compact()`, which rebuilds a store without the terms and masked triples that
+# in-place updates leave behind. No new dependency. OFF by default, so the lean bundle is
+# byte-identical; the published bundle (js `build:wasm`) turns it on.
+compact = []
+# #3083: the `StoreLoader` class, which parses a document from byte chunks as they arrive.
+# OFF by default, so the lean bundle is byte-identical; the published bundle (js
+# `build:wasm`) turns it on.
+stream-ingest = ["dep:oxttl"]
 
 [dev-dependencies]
 # sq-9qz6 pt2 — headless wasm test harness. Exercises the #[wasm_bindgen]

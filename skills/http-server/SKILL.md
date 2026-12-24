@@ -36,7 +36,8 @@ Run the binary (server stack is the default-on `server` feature):
 cargo run -p sparq-server -- --format turtle data.ttl
 # no data file => empty default graph (still answers queries, just no rows)
 cargo run -p sparq-server
-# custom bind addr / format (turtle | ntriples | nquads | trig). A NON-loopback bind
+# custom bind addr / format (turtle | ntriples | nquads | trig, and jsonld | rdfxml through the
+# default-on features of those names). A NON-loopback bind
 # (e.g. 0.0.0.0) is REFUSED unless --allow-remote / SPARQ_ALLOW_REMOTE=1 (no auth — see below).
 cargo run -p sparq-server -- --addr 0.0.0.0:8080 --allow-remote --format ntriples data.nt
 ```
@@ -338,7 +339,7 @@ and the Graph-Store-Protocol read path keeps its lenient default):
 | --- | --- | --- |
 | SELECT | `application/sparql-results+json` (default) / `+xml` / `text/csv` / `text/tab-separated-values` | matching results media |
 | ASK | json (default) / xml | `application/sparql-results+json` / `+xml` |
-| CONSTRUCT / DESCRIBE | `application/n-triples` (default) / `text/turtle` / `application/rdf+xml` / `application/ld+json` (the `jsonld` feature — **default-on**) | matching RDF media; N-Triples, prefix-compacting Turtle, RDF/XML, <!-- sq-rt6v --> or flattened JSON-LD <!-- sq-oy1f.1/.4 --> |
+| CONSTRUCT / DESCRIBE | `application/n-triples` (default) / `text/turtle` / `application/rdf+xml` / `application/ld+json` (the `jsonld` feature — **default-on**) | matching RDF media; N-Triples, prefix-compacting Turtle, RDF/XML, <!-- sq-rt6v --> or JSON-LD: flattened, or the form a `profile` names <!-- sq-oy1f.1/.4 --> |
 
 **CSV / TSV / XML SELECT bodies stream too** (#5517), with the CONSTRUCT / DESCRIBE contract
 below: the engine materialises the `QueryResult`, then the document is written straight into
@@ -457,6 +458,11 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/rdf+xml' \
 # JSON-LD (flattened) — default-on, works on the standard build: sq-oy1f.1/.4
 curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
      --data-urlencode 'query=CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
+# JSON-LD framed by a frame the operator supplied with --jsonld-document:
+curl -G http://127.0.0.1:3030/sparql \
+     -H 'Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#framed"' \
+     -H 'Link: <http://ex/frame>; rel="http://www.w3.org/ns/json-ld#frame"' \
+     --data-urlencode 'query=CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
 ```
 
 > **HTTP `QUERY` method (sq-b3df9, w3c/sparql-protocol#40, epic sq-my8wd) — query-only,
@@ -513,11 +519,11 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > with the server's `federation-descriptors` runtime flag ON — and drives RAW HTTP at the bound
 > port, so it does not touch the engine's egress allowlist). It ratchets a MEASURED PASS floor
 > over **(A) the Service Description** (`GET /sparql` with no query): the `sd:Service` advertises
-> exactly the result/input formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML), the query/update
+> exactly the result/input formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML/JSON-LD), the query/update
 > languages, the SPARQL versions (`sd:supportedVersion` 1.0/1.1) and `sd:BasicFederatedQuery`
 > that the server GENUINELY implements — **no over-advertising** (each advertised result format is
-> cross-checked against a real SELECT request, and JSON-LD — not served in this build — must NOT
-> appear) — and **(B) the Graph Store Protocol**: a GET/PUT/POST/DELETE round-trip on a named graph
+> cross-checked against a real SELECT or CONSTRUCT request) — and **(B) the Graph Store
+> Protocol**: a GET/PUT/POST/DELETE round-trip on a named graph
 > (indirect `?graph=<iri>` + direct `/graphs/<path>`) and the default graph (`?default`), VERIFYING
 > store state after every op (PUT→GET-back-equal; PUT replaces; POST merges; DELETE removes;
 > **200/201/204/400/404/405 (with `Allow`)/415**). **Honest boundary:** a GSP read of an ABSENT
@@ -536,10 +542,29 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
 > JSON-LD parser. Toggleable off via `--no-default-features --features server`: then
-> `application/ld+json` is unrecognised — an `Accept` for it falls back to a supported graph format
-> (never a 406 — the endpoint always has a representation), and a write body in it is a plain `415`
-> — byte-identical to a JSON-LD-disabled build. What is default-on now: JSON-LD parse + serialise
-> (flattened) + content-negotiation; full conneg-conformance ratcheting is on the sq-oy1f roadmap.
+> `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
+> supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
+> — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
+> and input format exactly when the feature is built.
+>
+> **Document forms.** A `profile` on the range that wins the negotiation picks the form of a
+> CONSTRUCT / DESCRIBE result or Graph Store read, and the response `Content-Type` names it. The
+> first known profile of a space-separated list counts; without one the answer stays flattened.
+>
+> | `http://www.w3.org/ns/json-ld#…` | document |
+> |---|---|
+> | `expanded`, `flattened` | that form |
+> | `compacted` | compacted against the context of `Link: <iri>; rel="http://www.w3.org/ns/json-ld#context"`, which the document then references; without the link, compacted with the common prefixes |
+> | `framed` | framed by `Link: <iri>; rel="http://www.w3.org/ns/json-ld#frame"`, which is required |
+>
+> A link with an `anchor` is ignored, and every successful graph answer carries `Vary: Accept, Link`.
+>
+> The server **never fetches** a context or frame. An IRI resolves only to a file the operator gave
+> with `--jsonld-document IRI PATH` (or `ServerConfig::jsonld_documents`), read once at startup; the
+> same holds for contexts those files reference. Anything else is a `400` carrying the JSON-LD error
+> code, such as `loading remote context failed`, `multiple context link headers` or `invalid frame`,
+> before the query runs. A context or frame that cannot represent the graph, or that needs more work
+> than the processor allows, is also a `400`. A JSON-LD write body still cannot name a context by IRI.
 
 <!-- sq-7d3dj.30.13: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
@@ -702,7 +727,7 @@ gauge count SSE streams and WS subscriptions together.
 ```sh
 # READ (GET/HEAD): serialises the addressed graph in the Accept-negotiated RDF syntax
 # (default N-Triples; also text/turtle = prefix-compacting Turtle, application/rdf+xml = RDF/XML,
-#  and application/ld+json = flattened JSON-LD with `--features jsonld` sq-oy1f.1)
+#  and application/ld+json = JSON-LD, flattened or in the form a `profile` names)
 curl http://127.0.0.1:3030/sparql/graph?default                 # GSP indirect (default graph)
 curl 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'     # GSP indirect (named graph)
 curl http://127.0.0.1:3030/graphs/whatever                      # GSP direct (request URI is the graph IRI)
@@ -1612,6 +1637,7 @@ env overrides the default.
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
 | `--service-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_SERVICE_ALLOW` (comma/ws-sep) | empty = **deny ALL SERVICE** | (feature `service`) allowlist a SERVICE egress host (exact or `*.suffix` wildcard); a `:PORT` makes it **port-scoped** — that host on THAT port only (else every port) (`sq-a7jw4`); CLI + file + env are all merged (combined additively) |
 | `--service-allow-file PATH` | — | — | (feature `service`) load allowlist entries, one per line (`#` comments + blanks ignored) |
+| `--jsonld-document IRI PATH` (repeatable) | — | none = **every request context or frame is a `400`** | (feature `jsonld`) a JSON-LD context or frame that requests may name in a `Link` header; read at startup, never fetched — see "Document forms" |
 | `--cors-allow-origin ORIGIN` (repeatable) | `SPARQ_CORS_ALLOW_ORIGIN` (comma/ws-sep) | empty = **no CORS headers** | allowlist a first-party browser origin (`scheme://host[:port]`); a listed `Origin` is reflected into `Access-Control-Allow-Origin` (never `*`, never credentials) + `Vary: Origin`, preflight `OPTIONS` answered; CLI + file + env merged additively — see "CORS" |
 | `--cors-allow-origin-file PATH` | — | — | load CORS origins, one per line (`#` comments + blanks ignored) |
 | `--time-travel-generations N` | `SPARQ_TIME_TRAVEL_GENERATIONS` | `16` | (feature) retained generations |
@@ -1622,7 +1648,7 @@ env overrides the default.
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
-| `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup; required when the guard is on |
+| `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup, in the format of its extension (`.nt`, `.nq`, `.trig`, `.rdf` / `.owl`, else Turtle); required when the guard is on |
 | `--solid-authz` | `SPARQ_SOLID_AUTHZ` | off | (feature `solid-authz`) serve the Solid WAC/ACP authorization endpoints `POST /authz/decide`+`/wac-allow`+`/query` — a fail-closed HTTP shell over `sparq-solid`; POST the pod dataset (or `"source":"server"` for the server's own loaded store, sq-snopa.8) + an already-resolved session, get the decision / `WAC-Allow` value / access-controlled query result; read-only — see "Solid WAC/ACP authorization endpoints" |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset, then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS` | `16384` | (feature `solid-authz-trust`) combined verify budget: `3 × certifications + direct rules + presented credentials + (direct rules + certifications) × presented credentials`. This includes key decodes and per-credential canonicalize-and-commit, even without a matching rule. Checked before key decoding and admission; excess → `403` with `trustDenyReason: "trust verify budget exceeded"`, retaining `trustDenied: true`. A sole override retains the legacy signature/pair ceiling and derives the combined allowance; with both limits explicit, `0` permits none of this work. |

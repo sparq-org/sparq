@@ -49,6 +49,7 @@
 
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
+use sparq_jsonld::json::write_string as json_str;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -1823,35 +1824,6 @@ pub enum JsonLdForm {
     Compacted,
 }
 
-/// Escapes a string as a JSON string body (without the surrounding quotes) per RFC 8259:
-/// the two mandatory escapes (`"`, `\`), the short escapes for the common control chars,
-/// and `\u00XX` for the remaining C0 controls. Everything else (including non-ASCII, which
-/// JSON permits raw in UTF-8) passes through verbatim.
-fn json_escape(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-}
-
-/// Writes a JSON string literal (quoted, escaped).
-fn json_str(s: &str, out: &mut String) {
-    out.push('"');
-    json_escape(s, out);
-    out.push('"');
-}
-
 /// If a literal can be represented as a *canonical, lossless* native JSON scalar, returns
 /// that scalar's JSON text (e.g. `true`, `42`). Otherwise `None` — the caller then keeps
 /// the value as a string `@value` carrying its `@type`, so the datatype survives.
@@ -1888,7 +1860,7 @@ fn coerce_native(value: &str, datatype: &str) -> Option<String> {
 }
 
 /// Renders a JSON-LD *value object* for a literal: `{"@value": …}` plus `@language` (for a
-/// language-tagged string) or `@type` (for any non-string datatype). `xsd:string` /
+/// language-tagged string, with `@direction` when it has a base direction) or `@type` (for any non-string datatype). `xsd:string` /
 /// `rdf:langString` stay implicit. `prefixes`, when `Some`, abbreviates the `@type` IRI.
 fn write_jsonld_literal(lit: &oxrdf::Literal, prefixes: Option<&Prefixes>, out: &mut String) {
     let dt = lit.datatype().as_str();
@@ -1906,6 +1878,10 @@ fn write_jsonld_literal(lit: &oxrdf::Literal, prefixes: Option<&Prefixes>, out: 
     if let Some(lang) = lit.language() {
         out.push_str(",\"@language\":");
         json_str(lang, out);
+        if let Some(dir) = lit.direction() {
+            out.push_str(",\"@direction\":");
+            json_str(&dir.to_string(), out);
+        }
     } else if dt != format!("{XSD}string") && dt != RDF_LANG_STRING {
         out.push_str(",\"@type\":");
         write_jsonld_iri_value(dt, prefixes, out);
@@ -2275,7 +2251,26 @@ pub fn graph_to_jsonld_with(graph: &Graph, form: JsonLdForm, prefixes: &Prefixes
 // compact / frame), the same code the W3C conformance lanes measure.
 // ===========================================================================
 mod compact;
-pub use compact::{parse_context_json, write_jsonld_compact, ActiveContext, Json as JsonLdValue};
+pub use compact::{
+    parse_context_json, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
+    Json as JsonLdValue, JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
+    RdfDirection, RemoteDocument,
+};
+
+/// [`write_jsonld_document`] over a [`Graph`] (default + named graphs).
+pub fn graph_to_jsonld_document(
+    graph: &Graph,
+    form: JsonLdDocument<'_>,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+) -> Result<String, JsonLdError> {
+    let owned = dataset_graphs(graph);
+    let view: Vec<NamedGraph<'_>> = owned
+        .iter()
+        .map(|(n, ts)| (n.as_ref(), ts.as_slice()))
+        .collect();
+    write_jsonld_document(&view, form, options, loader)
+}
 
 /// Serialises a [`Graph`] as a **compacted** JSON-LD 1.1 document against a caller-supplied
 /// `@context`, applying the full W3C Compaction Algorithm. Unlike
@@ -2440,6 +2435,12 @@ fn reindent_json(minified: &str, indent: &str) -> String {
         }
     }
     out
+}
+
+/// Re-indents a JSON-LD document from any of the minified writers (whitespace only, so it
+/// parses back to the same RDF).
+pub fn pretty_jsonld(document: &str, opts: &JsonLdPrettyOptions) -> String {
+    reindent_json(document, &opts.indent)
 }
 
 /// Serializes an RDF dataset as a *pretty* (indented) JSON-LD 1.1 document in `form`,
@@ -5886,7 +5887,7 @@ ex:bob
             parse_context_json(r#"{"q":"say \"hi\""}"#).expect("escaped-quote parse");
         let mut out = String::new();
         Jv::write(&ctx_q, &mut out);
-        // json_escape re-encodes the embedded quote as \".
+        // write_string re-encodes the embedded quote as \".
         assert!(
             out.contains(r#"say \"hi\""#),
             "quote escape round-trip: {}",
@@ -5917,7 +5918,7 @@ ex:bob
                 .expect("whitespace-escape parse");
         let mut out_ws = String::new();
         Jv::write(&ctx_ws, &mut out_ws);
-        // json_escape re-encodes them; just confirm the object serialises without panic.
+        // write_string re-encodes them; just confirm the object serialises without panic.
         assert!(out_ws.contains("\"t\":"), "tab-escape key present: {}", out_ws);
 
         // Multi-byte UTF-8 (é = U+00E9, 2 bytes) travels through the `_` arm that
@@ -5926,7 +5927,7 @@ ex:bob
             parse_context_json(r#"{"k":"café"}"#).expect("multi-byte via \\uXXXX");
         let mut out_mb = String::new();
         Jv::write(&ctx_mb, &mut out_mb);
-        // U+00E9 = 'é'; json_escape keeps it verbatim (> 0x1F, non-special).
+        // U+00E9 = 'é'; write_string keeps it verbatim (> 0x1F, non-special).
         assert!(
             out_mb.contains('\u{00E9}'),
             "multi-byte code-point preserved: {}",

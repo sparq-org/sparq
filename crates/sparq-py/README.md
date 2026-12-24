@@ -50,6 +50,10 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   extension, else `"turtle"`). **JSON-LD is on by default** (`format="jsonld"` and a
   `.jsonld` path both work, `@graph` named graphs preserved) — a wheel built with
   `--no-default-features` drops it (then `format="jsonld"` errors).
+- **Write RDF out.** `g.serialize(format=...)` gives Turtle, TriG, N-Quads, N-Triples and
+  every JSON-LD form, including compaction against a `context` and framing by a `frame`.
+  `sparq.expand` / `compact` / `flatten` / `frame` transform JSON-LD documents with pyld's
+  signatures and option names. Remote contexts need an explicit `documentLoader`.
 - **SPARQL Update, applied in place** — INSERT/DELETE DATA, DELETE/INSERT … WHERE,
   CLEAR/DROP/CREATE/ADD/COPY/MOVE. Named graphs are fully supported (GRAPH-scoped
   data and templates, USING (NAMED), graph management). `update()` / `reason()` /

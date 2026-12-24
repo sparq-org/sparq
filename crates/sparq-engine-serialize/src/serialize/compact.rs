@@ -11,31 +11,47 @@
 //!    expanded/flattened writer in the parent module emits them, so the coercion stays
 //!    lossless (a non-canonical lexical such as `"007"` keeps its `@value` string).
 //! 2. **Compaction** ([`sparq_jsonld::compact::compact_expanded`]) or **Framing**
-//!    ([`sparq_jsonld::frame::frame`]) under default [`JsonLdOptions`] and the deny-by-default
-//!    [`NoopLoader`] (a remote `@context` IRI is never fetched).
+//!    ([`sparq_jsonld::frame::frame`]). Without a caller loader, the deny-by-default
+//!    [`NoopLoader`] applies (a remote `@context` IRI is never fetched).
 //!
-//! The writers stay total: a `@context` / frame the processor rejects (e.g. an invalid term
-//! definition, a remote context) yields the lossless **expanded** document instead, so the
-//! output always re-reads as the same RDF.
+//! [`write_jsonld_document`] is the general entry: it takes the processor options and a
+//! document loader, and returns an error for a `@context` / frame the processor rejects
+//! (e.g. an invalid term definition, or a remote context the loader refuses).
+//! [`write_jsonld_compact`] and [`write_jsonld_framed`] run it with the default options and
+//! stay total: a rejected `@context` / frame yields the lossless **expanded** document
+//! instead, so the output always re-reads as the same RDF.
 //!
 //! An RDF 1.2 triple term has no JSON-LD encoding; it is carried as an opaque `@id` holding
 //! its N-Triples spelling, the same choice the parent writer makes.
 
 use super::{coerce_native, NamedGraph};
 use oxrdf::{NamedOrBlankNode, Term, Triple};
-use sparq_jsonld::from_rdf::{from_rdf, FromRdfOptions, RdfQuad, RdfTerm};
-use sparq_jsonld::frame::{compact_framed, frame_match_from_rdf, FrameOptions};
 use sparq_jsonld::compact::compact_expanded;
-use sparq_jsonld::{JsonLdOptions, NoopLoader, ProcessingMode};
+use sparq_jsonld::frame::{compact_framed, frame_match_from_rdf, FrameOptions};
+use sparq_jsonld::from_rdf::{from_rdf, FromRdfOptions, RdfQuad, RdfTerm};
+use sparq_jsonld::ProcessingMode;
 
-pub use sparq_jsonld::{ActiveContext, Json};
+pub use sparq_jsonld::{
+    ActiveContext, DocumentLoader, Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
+    RdfDirection, RemoteDocument,
+};
+
+/// Marks the datatype that carries a language tag and base direction through fromRdf, whose
+/// term model has no direction. The NUL keeps it apart from every datatype IRI.
+/// [`value_objects`] turns it into `@language` + `@direction`.
+const DIRECTION_MARK: &str = "\0dir:";
 
 fn rdf_term(term: &Term) -> RdfTerm {
     match term {
         Term::NamedNode(n) => RdfTerm::iri(n.as_str()),
         Term::BlankNode(b) => RdfTerm::blank(b.as_str()),
         Term::Literal(l) => match l.language() {
-            Some(lang) => RdfTerm::lang_literal(l.value(), lang),
+            Some(lang) => match l.direction() {
+                Some(dir) => {
+                    RdfTerm::typed_literal(l.value(), format!("{DIRECTION_MARK}{lang}--{dir}"))
+                }
+                None => RdfTerm::lang_literal(l.value(), lang),
+            },
             None => RdfTerm::typed_literal(l.value(), l.datatype().as_str()),
         },
         Term::Triple(_) => RdfTerm::iri(term.to_string()),
@@ -61,16 +77,26 @@ fn rdf_quads(graphs: &[NamedGraph<'_>]) -> Vec<RdfQuad> {
     quads
 }
 
-/// Rewrites `{"@value": "<canonical lexical>", "@type": xsd:integer|xsd:boolean}` value
-/// objects to native JSON scalars, in place (see the module docs).
-fn native_scalars(v: &mut Json) {
+/// Finishes fromRdf's value objects in place: canonical `xsd:integer` / `xsd:boolean`
+/// lexicals become native JSON scalars (see the module docs), and a [`DIRECTION_MARK`]
+/// datatype becomes `@language` + `@direction`.
+fn value_objects(v: &mut Json) {
     match v {
-        Json::Arr(items) => items.iter_mut().for_each(native_scalars),
+        Json::Arr(items) => items.iter_mut().for_each(value_objects),
         Json::Obj(members) => {
             // fromRdf emits typed value objects as exactly [@value, @type].
             if let [(k, Json::Str(lex)), (t, Json::Str(dt))] = members.as_slice() {
                 if k == "@value" && t == "@type" {
-                    if let Some(raw) = coerce_native(lex, dt) {
+                    if let Some((lang, dir)) = dt
+                        .strip_prefix(DIRECTION_MARK)
+                        .and_then(|d| d.rsplit_once("--"))
+                    {
+                        *members = vec![
+                            ("@value".to_string(), Json::Str(lex.clone())),
+                            ("@language".to_string(), Json::Str(lang.to_string())),
+                            ("@direction".to_string(), Json::Str(dir.to_string())),
+                        ];
+                    } else if let Some(raw) = coerce_native(lex, dt) {
                         *members = vec![("@value".to_string(), Json::Raw(raw))];
                     }
                     return;
@@ -80,7 +106,7 @@ fn native_scalars(v: &mut Json) {
             if members.first().is_some_and(|(k, _)| k == "@value") {
                 return;
             }
-            members.iter_mut().for_each(|(_, m)| native_scalars(m));
+            members.iter_mut().for_each(|(_, m)| value_objects(m));
         }
         _ => {}
     }
@@ -92,17 +118,97 @@ fn native_scalars(v: &mut Json) {
 /// exact lexical form: 1.1 `@json` decoding would normalise (or, for malformed JSON,
 /// reject) it, and a `@json` array payload cannot be told apart from multiple values
 /// once compacted. Typed list cells stay explicit nodes, so their `rdf:type rdf:List`
-/// triple survives.
-fn expanded(graphs: &[NamedGraph<'_>]) -> Json {
+/// triple survives. The only failure left is a compound literal with a malformed
+/// `rdf:language`, under [`RdfDirection::CompoundLiteral`].
+fn expanded(graphs: &[NamedGraph<'_>], rdf_direction: RdfDirection) -> Result<Json, JsonLdError> {
     let mut options = FromRdfOptions::default();
+    options.rdf_direction = rdf_direction;
     options.processing_mode = ProcessingMode::JsonLd10;
     options.keep_typed_list_cells = true;
-    // With @json decoding and compound literals both off, no term can fail.
-    let mut doc =
-        from_rdf(&rdf_quads(graphs), &options).expect("1.0-mode fromRdf of RDF terms is total");
-    native_scalars(&mut doc);
+    let mut doc = from_rdf(&rdf_quads(graphs), &options)?;
+    value_objects(&mut doc);
     add_empty_graphs(&mut doc, graphs);
-    doc
+    Ok(doc)
+}
+
+/// The document form [`write_jsonld_document`] produces.
+#[derive(Clone, Copy, Debug)]
+pub enum JsonLdDocument<'a> {
+    /// An array of node objects with full IRIs.
+    Expanded,
+    /// The expanded nodes under a top-level `@graph`, one node object per subject.
+    Flattened,
+    /// Compacted against a `@context` value, or a document whose `@context` member is used.
+    Compacted(&'a Json),
+    /// Framed by a frame document and compacted against the frame's `@context`.
+    Framed(&'a Json),
+}
+
+/// Serialises an RDF dataset (default + named graphs) as JSON-LD 1.1 in `form` with the
+/// caller's processor `options`, fetching remote contexts only through `loader`.
+///
+/// Of `options`, `rdf_direction` selects how base direction is read back from RDF in every
+/// form; `base` (with `compact_to_relative`), `processing_mode`, `compact_arrays` and the
+/// frame flags apply to [`JsonLdDocument::Compacted`] and [`JsonLdDocument::Framed`], where
+/// output IRIs become relative to `base`. Under the default options a compacted document
+/// re-reads as the same dataset; a framed one holds what the frame selects.
+///
+/// Returns the processor's error for a `@context` or frame it rejects, including a remote
+/// context that `loader` refuses. Pass [`NoopLoader`] to refuse every remote context.
+pub fn write_jsonld_document(
+    graphs: &[NamedGraph<'_>],
+    form: JsonLdDocument<'_>,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+) -> Result<String, JsonLdError> {
+    let doc = expanded(graphs, options.rdf_direction)?;
+    Ok(render(&match form {
+        JsonLdDocument::Expanded => doc,
+        JsonLdDocument::Flattened => Json::Obj(vec![("@graph".to_string(), doc)]),
+        JsonLdDocument::Compacted(context) => compacted(&doc, context, options, loader)?,
+        JsonLdDocument::Framed(frame) => framed(doc, frame, options, loader)?,
+    }))
+}
+
+fn compacted(
+    doc: &Json,
+    context: &Json,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+) -> Result<Json, JsonLdError> {
+    let compact = |ctx: &Json| compact_expanded(doc, ctx, options, loader);
+    let out = compact(context)?;
+    Ok(match readable_type_maps(&out, context) {
+        None => out,
+        Some(stripped) => compact(&stripped).unwrap_or(out),
+    })
+}
+
+fn framed(
+    doc: Json,
+    frame: &Json,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+) -> Result<Json, JsonLdError> {
+    let fopts = FrameOptions::default();
+    let ctx = frame.get("@context").cloned().unwrap_or_default();
+    let matched = frame_match_from_rdf(doc, frame, options, &fopts, loader)?;
+    let compact = |ctx: &Json| compact_framed(&matched, ctx, options, &fopts, loader);
+    let out = compact(&ctx)?;
+    // The match stands; only its compaction is redone for a readable shape.
+    Ok(match readable_type_maps(&out, &ctx) {
+        None => out,
+        Some(stripped) => compact(&stripped).unwrap_or(out),
+    })
+}
+
+/// [`write_jsonld_document`] under the default options, falling back to the expanded
+/// document when `form`'s context or frame is rejected.
+fn document_or_expanded(graphs: &[NamedGraph<'_>], form: JsonLdDocument<'_>) -> String {
+    let write = |form| write_jsonld_document(graphs, form, &JsonLdOptions::default(), &NoopLoader);
+    write(form)
+        .or_else(|_| write(JsonLdDocument::Expanded))
+        .expect("fromRdf without compound literals is total")
 }
 
 /// Adds `{"@id": g, "@graph": []}` for each named graph without triples, which the
@@ -143,17 +249,10 @@ fn render(doc: &Json) -> String {
 /// `@context` member is used), applying the W3C JSON-LD 1.1 Compaction Algorithm.
 ///
 /// Round-tripping the output through a JSON-LD-to-RDF processor reconstructs the same
-/// dataset. A `context` the processor rejects yields the expanded document (module docs).
+/// dataset. A `context` the processor rejects yields the expanded document; use
+/// [`write_jsonld_document`] to get the error instead.
 pub fn write_jsonld_compact(graphs: &[NamedGraph<'_>], context: &Json) -> String {
-    let doc = expanded(graphs);
-    let compact = |ctx: &Json| compact_expanded(&doc, ctx, &JsonLdOptions::default(), &NoopLoader);
-    match compact(context) {
-        Ok(compacted) => match readable_type_maps(&compacted, context) {
-            None => render(&compacted),
-            Some(stripped) => render(&compact(&stripped).unwrap_or(compacted)),
-        },
-        Err(_) => render(&doc),
-    }
+    document_or_expanded(graphs, JsonLdDocument::Compacted(context))
 }
 
 /// `None` when every `@type` map in `out` holds only node references. Otherwise a copy of
@@ -246,25 +345,10 @@ fn holds_typed_nodes(doc: &Json, terms: &[String]) -> bool {
 ///
 /// A single matched root collapses to the bare framed node merged with `@context` (the
 /// JSON-LD 1.1 `omitGraph` default). A frame the processor rejects (e.g. an invalid
-/// `@embed` value) yields the expanded document (module docs).
+/// `@embed` value) yields the expanded document; use [`write_jsonld_document`] to get the
+/// error instead.
 pub fn write_jsonld_framed(graphs: &[NamedGraph<'_>], frame_doc: &Json) -> String {
-    let opts = JsonLdOptions::default();
-    let fopts = FrameOptions::default();
-    let ctx = frame_doc.get("@context").cloned().unwrap_or_default();
-    let out = frame_match_from_rdf(expanded(graphs), frame_doc, &opts, &fopts, &NoopLoader).and_then(|matched| {
-        let framed = compact_framed(&matched, &ctx, &opts, &fopts, &NoopLoader)?;
-        // The match stands; only its compaction is redone for a readable shape.
-        Ok(match readable_type_maps(&framed, &ctx) {
-            None => framed,
-            Some(stripped) => compact_framed(&matched, &stripped, &opts, &fopts, &NoopLoader)
-                .unwrap_or(framed),
-        })
-    });
-    match out {
-        Ok(framed) => render(&framed),
-        // A frame that cannot be applied leaves the document unframed.
-        Err(_) => render(&expanded(graphs)),
-    }
+    document_or_expanded(graphs, JsonLdDocument::Framed(frame_doc))
 }
 
 /// Parses a caller `@context` (or frame) from its JSON text. Returns `None` unless the text
@@ -277,8 +361,233 @@ pub fn parse_context_json(text: &str) -> Option<Json> {
 // `jsonld.frame` output for the same RDF (sq-oy1f.17).
 #[cfg(test)]
 mod tests {
-    use super::super::{graph_to_jsonld_framed, parse_context_json};
+    use super::super::{
+        graph_to_jsonld_compact, graph_to_jsonld_document, graph_to_jsonld_framed,
+        parse_context_json, pretty_jsonld, JsonLdPrettyOptions,
+    };
+    use super::{
+        DocumentLoader, JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
+        RdfDirection, RemoteDocument,
+    };
     use sparq_core::Graph;
+
+    fn turtle(text: &str) -> Graph {
+        Graph::load_str(text, "turtle").expect("load turtle")
+    }
+
+    fn document(
+        g: &Graph,
+        form: JsonLdDocument<'_>,
+        options: &JsonLdOptions,
+    ) -> Result<String, JsonLdError> {
+        graph_to_jsonld_document(g, form, options, &NoopLoader)
+    }
+
+    #[test]
+    fn document_forms() {
+        let g = turtle("<http://ex/s> <http://ex/p> <http://ex/o> .");
+        let options = JsonLdOptions::default();
+        let node = r#"{"@id":"http://ex/s","http://ex/p":[{"@id":"http://ex/o"}]}"#;
+        assert_eq!(
+            document(&g, JsonLdDocument::Expanded, &options).unwrap(),
+            format!("[{node}]")
+        );
+        let flattened = document(&g, JsonLdDocument::Flattened, &options).unwrap();
+        assert_eq!(flattened, format!(r#"{{"@graph":[{node}]}}"#));
+        let pretty = pretty_jsonld(&flattened, &JsonLdPrettyOptions::default());
+        assert!(pretty.contains("\n  \"@graph\"") && json_eq(&pretty, &flattened));
+    }
+
+    /// `base` shortens output IRIs; the default options leave them absolute.
+    #[test]
+    fn document_base_makes_iris_relative() {
+        let g = turtle("<http://ex/dir/s> <http://ex/p> <http://ex/dir/o> .");
+        let context = parse_context_json(r#"{"p":{"@id":"http://ex/p","@type":"@id"}}"#).unwrap();
+        let mut options = JsonLdOptions::default();
+        let absolute = document(&g, JsonLdDocument::Compacted(&context), &options).unwrap();
+        assert_eq!(absolute, graph_to_jsonld_compact(&g, &context));
+        assert!(
+            absolute.contains(r#""@id":"http://ex/dir/s""#),
+            "{absolute}"
+        );
+        options.base = Some("http://ex/dir/doc".into());
+        let relative = document(&g, JsonLdDocument::Compacted(&context), &options).unwrap();
+        assert!(relative.contains(r#""@id":"s","p":"o""#), "{relative}");
+        let frame = parse_context_json(r#"{"@id":"http://ex/dir/s"}"#).unwrap();
+        let framed = document(&g, JsonLdDocument::Framed(&frame), &options).unwrap();
+        assert!(framed.contains(r#""@id":"s""#), "{framed}");
+    }
+
+    /// RDF 1.2 base direction survives every form, whatever `rdf_direction` says.
+    #[test]
+    fn directional_literals_keep_language_and_direction() {
+        let g = turtle("<http://ex/s> <http://ex/p> \"a\"@ar-eg--rtl .");
+        let value = r#"{"@value":"a","@language":"ar-eg","@direction":"rtl"}"#;
+        let context = parse_context_json("{}").unwrap();
+        let frame = parse_context_json(r#"{"@id":"http://ex/s"}"#).unwrap();
+        for direction in [
+            RdfDirection::None,
+            RdfDirection::I18nDatatype,
+            RdfDirection::CompoundLiteral,
+        ] {
+            let mut options = JsonLdOptions::default();
+            options.rdf_direction = direction;
+            for form in [
+                JsonLdDocument::Expanded,
+                JsonLdDocument::Flattened,
+                JsonLdDocument::Compacted(&context),
+                JsonLdDocument::Framed(&frame),
+            ] {
+                let out = document(&g, form, &options).unwrap();
+                assert!(out.contains(value), "{direction:?} {form:?}: {out}");
+                assert_eq!(out.matches("@direction").count(), 1, "{out}");
+            }
+        }
+        assert!(graph_to_jsonld_compact(&g, &context).contains(value));
+    }
+
+    /// A language map takes only values whose direction expansion gives back.
+    #[test]
+    fn language_maps_keep_direction() {
+        let g = turtle(
+            "<http://ex/s> <http://ex/p> \"a\"@ar--rtl, \"b\"@ar--ltr, \"c\"@ar, \"d\"@en .",
+        );
+        let options = JsonLdOptions::default();
+        for (context, map) in [
+            (r#"{"p":{"@id":"http://ex/p","@container":"@language"}}"#, r#""ar":"c","en":"d""#),
+            (r#"{"p":{"@id":"http://ex/p","@container":["@language","@set"]}}"#, r#""ar":["c"],"en":["d"]"#),
+            (r#"{"@direction":"rtl","p":{"@id":"http://ex/p","@container":"@language"}}"#, r#""ar":"a""#),
+            (r#"{"p":{"@id":"http://ex/p","@container":"@language","@direction":"ltr"}}"#, r#""ar":"b""#),
+        ] {
+            let frame = format!(r#"{{"@context":{context},"@id":"http://ex/s"}}"#);
+            let (context, frame) = (parse_context_json(context).unwrap(), parse_context_json(&frame).unwrap());
+            for form in [JsonLdDocument::Compacted(&context), JsonLdDocument::Framed(&frame)] {
+                let out = document(&g, form, &options).unwrap();
+                assert!(out.contains(&format!(r#""p":{{{map}}}"#)), "{out}");
+                let expanded = sparq_jsonld::expand(
+                    &parse_context_json(&out).unwrap(),
+                    &options,
+                    &NoopLoader,
+                );
+                let mut text = String::new();
+                expanded.unwrap().write(&mut text);
+                for value in [
+                    r#""@value":"a","@language":"ar","@direction":"rtl""#,
+                    r#""@value":"b","@language":"ar","@direction":"ltr""#,
+                    r#""@value":"c","@language":"ar"}"#,
+                    r#""@value":"d","@language":"en"}"#,
+                ] {
+                    assert!(text.contains(value), "{value} not in {text} from {out}");
+                }
+            }
+        }
+    }
+
+    /// A node or datatype that a value object cannot hold in full stays as it is.
+    #[test]
+    fn rdf_direction_converts_only_what_a_value_object_holds() {
+        const PREFIXES: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . \
+             @prefix i: <https://www.w3.org/ns/i18n#> . @prefix e: <http://ex/> . ";
+        for (object, kept) in [
+            (r#"[ rdf:value "q" ; rdf:direction "rtl" ; e:note "keep me" ]"#, "keep me"),
+            (r#"[ a e:T ; rdf:value "q" ; rdf:direction "rtl" ]"#, "http://ex/T"),
+            (r#"[ rdf:value "q", "r" ; rdf:direction "rtl" ]"#, r#""r""#),
+            (r#"[ rdf:value 5 ; rdf:direction "rtl" ]"#, "#value"),
+            (r#"[ rdf:value "q" ; rdf:direction "up" ]"#, "#direction"),
+            (r#"[ rdf:value "q" ; rdf:direction "rtl", "ltr" ]"#, "#direction"),
+            (
+                r#"[ rdf:value "q" ; rdf:direction "rtl" ; rdf:language e:ar ]"#,
+                "http://ex/ar",
+            ),
+            (r#"[ rdf:value "q" ; rdf:direction "rtl" ; rdf:language true ]"#, "#language"),
+            (r#"[ rdf:value "q" ; rdf:direction "rtl"@en ]"#, "#direction"),
+            (r#""a"^^i:ar_up"#, "i18n#ar_up"),
+            (r#""a"^^i:toolonglanguage_rtl"#, "i18n#toolonglanguage_rtl"),
+        ] {
+            let g = turtle(&format!("{PREFIXES} e:s e:p {object} ."));
+            let mut options = JsonLdOptions::default();
+            options.rdf_direction = match object.starts_with('[') {
+                true => RdfDirection::CompoundLiteral,
+                false => RdfDirection::I18nDatatype,
+            };
+            let out = document(&g, JsonLdDocument::Expanded, &options).unwrap();
+            assert!(out.contains(kept) && !out.contains("@direction"), "{object}: {out}");
+        }
+    }
+
+    #[test]
+    fn rdf_direction_reads_i18n_datatypes_and_compound_literals() {
+        let i18n =
+            turtle("<http://ex/s> <http://ex/p> \"a\"^^<https://www.w3.org/ns/i18n#ar_rtl> .");
+        let compound = turtle(
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . \
+             <http://ex/s> <http://ex/p> [ rdf:value \"a\" ; rdf:language \"ar\" ; rdf:direction \"rtl\" ] .",
+        );
+        let value = r#"{"@value":"a","@language":"ar","@direction":"rtl"}"#;
+        for (g, direction) in [
+            (&i18n, RdfDirection::I18nDatatype),
+            (&compound, RdfDirection::CompoundLiteral),
+        ] {
+            let mut options = JsonLdOptions::default();
+            assert!(!document(g, JsonLdDocument::Expanded, &options)
+                .unwrap()
+                .contains("@direction"));
+            options.rdf_direction = direction;
+            let out = document(g, JsonLdDocument::Expanded, &options).unwrap();
+            assert!(out.contains(value), "{direction:?}: {out}");
+        }
+        // A malformed compound literal is an error, not a dropped triple.
+        let bad = turtle(
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . \
+             <http://ex/s> <http://ex/p> [ rdf:value \"a\" ; rdf:language \"not a tag\" ; rdf:direction \"rtl\" ] .",
+        );
+        let mut options = JsonLdOptions::default();
+        options.rdf_direction = RdfDirection::CompoundLiteral;
+        assert!(document(&bad, JsonLdDocument::Expanded, &options).is_err());
+    }
+
+    /// Rejected contexts and frames are errors here and the expanded document in the
+    /// infallible writers.
+    #[test]
+    fn document_reports_rejected_contexts_and_frames() {
+        let g = turtle("<http://ex/s> <http://ex/p> \"v\" .");
+        let options = JsonLdOptions::default();
+        let expanded = document(&g, JsonLdDocument::Expanded, &options).unwrap();
+        let context = parse_context_json(r#"{"@context":{"@version":2}}"#).unwrap();
+        let error = document(&g, JsonLdDocument::Compacted(&context), &options).unwrap_err();
+        assert_eq!(error.code().as_str(), "invalid @version value");
+        assert_eq!(graph_to_jsonld_compact(&g, &context), expanded);
+        let frame = parse_context_json(r#"{"@embed":"@sometimes"}"#).unwrap();
+        let error = document(&g, JsonLdDocument::Framed(&frame), &options).unwrap_err();
+        assert_eq!(error.code().as_str(), "invalid @embed value");
+        assert_eq!(graph_to_jsonld_framed(&g, &frame), expanded);
+    }
+
+    /// Remote contexts load through the caller's loader only.
+    #[test]
+    fn document_loads_remote_contexts_through_the_loader() {
+        struct One;
+        impl DocumentLoader for One {
+            fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+                assert_eq!(url, "http://ctx/c");
+                Ok(RemoteDocument::new(
+                    r#"{"@context":{"@vocab":"http://ex/"}}"#,
+                    url,
+                ))
+            }
+        }
+        let g = turtle("<http://ex/s> <http://ex/p> \"v\" .");
+        let options = JsonLdOptions::default();
+        let context = parse_context_json(r#"{"@context":"http://ctx/c"}"#).unwrap();
+        let form = JsonLdDocument::Compacted(&context);
+        let out = graph_to_jsonld_document(&g, form, &options, &One).unwrap();
+        assert!(
+            out.contains(r#""@context":"http://ctx/c""#) && out.contains(r#""p":"v""#),
+            "{out}"
+        );
+        let error = document(&g, form, &options).unwrap_err();
+        assert_eq!(error.code(), JsonLdErrorCode::LoadingRemoteContextFailed);
+    }
 
     /// JSON equality with object member order ignored (pyld sorts members; sparq keeps
     /// the frame's order for filled defaults).
