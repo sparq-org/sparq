@@ -137,7 +137,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn from_pred(p: &str) -> Option<(Mode, bool)> {
+    pub(crate) fn from_pred(p: &str) -> Option<(Mode, bool)> {
         let local = p.strip_prefix(AUTH_NS)?;
         Some(match local {
             "read" => (Mode::Read, true),
@@ -225,7 +225,7 @@ enum Accepts {
     Undecided,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ConditionalGrant {
     allow: bool,
     agent: String,  // principal-space: WebID | auth:Public | auth:Authenticated
@@ -291,7 +291,7 @@ pub(crate) const REJECTED_ACL: &str = "https://sparq.dev/ns/auth#rejectedAcl";
 pub(crate) const ACCEPTED_ACL: &str = "https://sparq.dev/ns/auth#acceptedAcl";
 
 /// The resources withheld from every grant source.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Withheld {
     /// ACP: resources (and, for a container, everything below it) whose access-control
     /// document was rejected.
@@ -303,6 +303,16 @@ struct Withheld {
 }
 
 impl Withheld {
+    /// The resources the view marks with `predicate`, when it is a mark.
+    fn marks(&mut self, predicate: &str) -> Option<&mut FxHashSet<String>> {
+        match predicate {
+            WITHHELD => Some(&mut self.acp),
+            REJECTED_ACL => Some(&mut self.rejected_acl),
+            ACCEPTED_ACL => Some(&mut self.accepted_acl),
+            _ => None,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.acp.is_empty() && self.rejected_acl.is_empty()
     }
@@ -342,7 +352,7 @@ impl Withheld {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AuthIndex {
     /// (principal IRI, mode) → per-graph-ORIGIN → graphs, for simple allow / deny triples.
     ///
@@ -393,30 +403,121 @@ impl AuthIndex {
         let Some(sub) = graph.named_graph(&auth_name) else {
             return ix;
         };
+        ix.add(graph_triples(sub).iter());
+        ix
+    }
+
+    /// Every fact the index holds, whatever the order it read them in.
+    #[cfg(test)]
+    pub(crate) fn canonical(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for (kind, map) in [("allow", &self.allow), ("deny", &self.deny)] {
+            for ((p, m), by_origin) in map {
+                for (o, graphs) in by_origin {
+                    out.extend(graphs.iter().map(|g| format!("{kind} {p} {m:?} {o} {g}")));
+                }
+            }
+        }
+        for (o, grants) in &self.cond {
+            for g in grants {
+                let mut g = g.clone();
+                g.except.sort();
+                out.insert(format!("cond {o} {g:?}"));
+            }
+        }
+        for (kind, map) in [
+            ("agents", &self.matcher_agents),
+            ("clients", &self.matcher_clients),
+            ("issuers", &self.matcher_issuers),
+        ] {
+            for (m, accepts) in map {
+                out.extend(accepts.iter().map(|a| format!("{kind} {m} {a}")));
+            }
+        }
+        let undecided = self.matcher_undecided.iter();
+        out.extend(undecided.map(|m| format!("undecided {m}")));
+        for (kind, marks) in [
+            ("withheld", &self.withheld.acp),
+            ("rejected", &self.withheld.rejected_acl),
+            ("accepted", &self.withheld.accepted_acl),
+        ] {
+            out.extend(marks.iter().map(|r| format!("{kind} {r}")));
+        }
+        out
+    }
+
+    /// Replace what the index holds of the origins `replaced` names, each with the triples of
+    /// the view about it before, by `now`, the triples about all of them now. The parts of
+    /// the view about the other origins must be as they were, down to the facts of every
+    /// exception matcher they name (what [`crate::scoped`] derives; it hands the index no
+    /// matcher another origin uses).
+    pub(crate) fn replace<'t>(
+        &mut self,
+        replaced: &[(String, FxHashSet<[Term; 3]>)],
+        now: impl Iterator<Item = &'t [Term; 3]> + Clone,
+    ) {
+        for (origin, triples) in replaced {
+            self.cond.remove(origin);
+            for t in triples {
+                let (Term::NamedNode(s), Term::NamedNode(p)) = (&t[0], &t[1]) else {
+                    continue;
+                };
+                let (s, p) = (s.as_str(), p.as_str());
+                if let Some((mode, is_allow)) = Mode::from_pred(p) {
+                    let map = if is_allow {
+                        &mut self.allow
+                    } else {
+                        &mut self.deny
+                    };
+                    let key = (s.to_owned(), mode);
+                    if let Some(buckets) = map.get_mut(&key) {
+                        buckets.remove(origin);
+                        if buckets.is_empty() {
+                            map.remove(&key);
+                        }
+                    }
+                } else if crate::materialize::MATCHER_FACTS.contains(&p) {
+                    self.matcher_agents.remove(s);
+                    self.matcher_clients.remove(s);
+                    self.matcher_issuers.remove(s);
+                    self.matcher_undecided.remove(s);
+                } else if let Some(marks) = self.withheld.marks(p) {
+                    marks.remove(s);
+                }
+            }
+        }
+        self.add(now);
+    }
+
+    /// Index `triples` of the view. Every triple about a conditional grant node, and every
+    /// mark that can withhold a resource a triple grants, must be among them or indexed.
+    fn add<'t>(&mut self, triples: impl Iterator<Item = &'t [Term; 3]> + Clone) {
+        for t in triples.clone() {
+            if let (Term::NamedNode(s), Term::NamedNode(p)) = (&t[0], &t[1]) {
+                if let Some(marks) = self.withheld.marks(p.as_str()) {
+                    marks.insert(s.as_str().to_owned());
+                }
+            }
+        }
+        // Withheld resources get no grant from any source; denies stay.
+        let withheld = std::mem::take(&mut self.withheld);
+        let open = |g: &NamedNode| withheld.is_empty() || !withheld.holds(g.as_str());
+        let ix = self;
         let mut cond: FxHashMap<String, ConditionalGrant> = FxHashMap::default();
-        for t in graph_triples(sub) {
+        for t in triples {
             let Term::NamedNode(p) = &t[1] else { continue };
             let subj = match &t[0] {
                 Term::NamedNode(n) => n.as_str().to_owned(),
                 _ => continue,
             };
-            match p.as_str() {
-                WITHHELD => {
-                    ix.withheld.acp.insert(subj);
-                    continue;
-                }
-                REJECTED_ACL => {
-                    ix.withheld.rejected_acl.insert(subj);
-                    continue;
-                }
-                ACCEPTED_ACL => {
-                    ix.withheld.accepted_acl.insert(subj);
-                    continue;
-                }
-                _ => {}
+            if matches!(p.as_str(), WITHHELD | REJECTED_ACL | ACCEPTED_ACL) {
+                continue;
             }
             if let Some((mode, is_allow)) = Mode::from_pred(p.as_str()) {
                 if let Term::NamedNode(g) = &t[2] {
+                    if is_allow && !open(g) {
+                        continue;
+                    }
                     let map = if is_allow { &mut ix.allow } else { &mut ix.deny };
                     // sq-b7k7u: bucket the grant under its graph's origin.
                     let origin = crate::loader::iri_origin(g.as_str()).to_owned();
@@ -472,24 +573,13 @@ impl AuthIndex {
         // sq-b7k7u: bucket each conditional grant under its target graph's
         // origin (empty-origin key when it has no target graph — such a grant is inert).
         for g in cond.into_values() {
+            if g.allow && !g.graph.as_ref().is_none_or(open) {
+                continue;
+            }
             let origin = g.graph.as_ref().map(|n| crate::loader::iri_origin(n.as_str()).to_owned()).unwrap_or_default();
             ix.cond.entry(origin).or_default().push(g);
         }
-        // Withheld resources get no grant from any source; denies stay.
-        if !ix.withheld.is_empty() {
-            let withheld = std::mem::take(&mut ix.withheld);
-            let open = |g: &NamedNode| !withheld.holds(g.as_str());
-            for buckets in ix.allow.values_mut() {
-                for graphs in buckets.values_mut() {
-                    graphs.retain(open);
-                }
-            }
-            for grants in ix.cond.values_mut() {
-                grants.retain(|g| !g.allow || g.graph.as_ref().is_none_or(open));
-            }
-            ix.withheld = withheld;
-        }
-        ix
+        ix.withheld = withheld;
     }
 
     /// Whether `graph` is withheld: its access-control document, or a container's above

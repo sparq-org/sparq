@@ -24,8 +24,6 @@ pub mod fixture;
 // and the `acp:vc` fail-closed matcher semantics it feeds are unconditional. Only the
 // `sparq-vc`-backed verification that populates it is behind the opt-in `acp-vc` feature.
 mod credentials;
-// Consumed by the scoped materializer (#5579); built and tested ahead of it (#5312).
-#[allow(dead_code)]
 mod deps;
 mod lifecycle;
 mod loader;
@@ -55,6 +53,7 @@ pub mod trust_wire;
 #[cfg(feature = "pattern-scope")]
 pub mod pattern_scope;
 mod rewrite;
+mod scoped;
 // sq-cnuqd (issue #1569): the BOUNDED, SHARDED, `&self`-readable session cache
 // that lets all read-side entry points take `&self` (concurrent `&PodStore` readers). No
 // feature gate + no new dependency (std `RwLock` + the existing `rustc-hash`).
@@ -82,7 +81,9 @@ pub use decide::{is_control_document_name, AclScope, AclStatus, EffectiveAcl, Wa
 // /report vocabulary is the shared `conformance::{Decision, Expect, ScenarioReport}`).
 pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
 pub use fixture::{acp_fixture, wac_fixture};
-pub use budget::{default_auth_budget, AuthBudget};
+/// The Solid slash-semantics parent container of an IRI (`None` at or above the authority
+/// root): the one container traversal the auth view and the store's provenance use.
+pub use loader::parent_iri as parent_container;
 pub use materialize::{
     auth_allowance_refusal, default_auth_limits, is_auth_allowance_refusal, materialize_acp,
     materialize_acp_with, materialize_acp_with_credentials, materialize_wac, AuthAllowance,
@@ -92,11 +93,7 @@ pub use materialize::{
 /// ([`PodStore::set_auth_limits`], [`default_auth_limits`]) — the reasoner's own limits
 /// type, re-exported so a caller needs no direct `sparq-reason` dependency to raise one.
 pub use sparq_reason::ClosureLimits;
-pub use provenance::AccessProvenance;
-pub(crate) use model_checked::ModelChecked;
-/// The Solid slash-semantics parent container of an IRI (`None` at or above the authority
-/// root): the one container traversal the auth view and the store's provenance use.
-pub use loader::parent_iri as parent_container;
+pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
 // sq-ysv3u: the ACP `acp:vc` trusted verified-credential channel. Always
 // compiled (it adds no dependency); the `acp-vc` feature adds the sparq-vc-backed
 // trust-the-issuer verification that populates it.
@@ -346,6 +343,12 @@ pub struct PodStore {
     /// runs applies ([`PodStore::set_auth_budget`]); [`default_auth_budget`] until it is
     /// set.
     auth_budget: AuthBudget,
+    /// What the next rebuild after an access-control write derives a part of the view from
+    /// ([`scoped`]). `Some` only while it describes the installed view and, but for what it
+    /// records as touched, the stored graphs and provenance.
+    scoped: Option<scoped::Retained>,
+    /// How many rebuilds were scoped, and how many fell back to a full run.
+    rebuilds: (u64, u64),
 }
 
 /// The owned session-cache key: the request dimensions ([`Session`] is borrowed, so the
@@ -474,6 +477,35 @@ enum ReindexScope {
     Origin,
 }
 
+/// A full run standing in for a scoped rebuild ([`PodStore::rebuild_after_write`]).
+struct Fallback {
+    reason: ScopeFallback,
+    /// The index of the store's documents, when there is one.
+    deps: Option<deps::ControlDeps>,
+    /// The deadline the scoped attempt already ran under.
+    deadline: budget::MaterializeDeadline,
+}
+
+impl Fallback {
+    /// The deadline and reason of a full run, and what it retains: nothing (`None`) when the
+    /// caller asked for it, so a store whose rules are never written keeps no second copy of
+    /// its view.
+    #[allow(clippy::type_complexity)] // destructured at both calls
+    fn parts(
+        fallback: Option<Self>,
+        budget: AuthBudget,
+    ) -> (
+        budget::MaterializeDeadline,
+        Option<ScopeFallback>,
+        Option<Option<deps::ControlDeps>>,
+    ) {
+        match fallback {
+            Some(f) => (f.deadline, Some(f.reason), Some(f.deps)),
+            None => (budget::MaterializeDeadline::new(budget), None, None),
+        }
+    }
+}
+
 /// The stored facts a failed commit judges (see [`PodStore::touched_with_facts`]).
 enum TouchedFacts {
     /// Every resource, judged against the resources before the commit.
@@ -540,6 +572,8 @@ impl PodStore {
             acr_controlled: FxHashSet::default(),
             auth_limits: default_auth_limits(),
             auth_budget: default_auth_budget(),
+            scoped: None,
+            rebuilds: (0, 0),
         }
     }
 
@@ -564,6 +598,7 @@ impl PodStore {
     /// ```
     pub fn set_auth_limits(&mut self, limits: ClosureLimits) {
         self.auth_limits = limits;
+        self.scoped = None;
     }
 
     /// The reasoning allowance this store materializes under
@@ -602,6 +637,7 @@ impl PodStore {
     /// ```
     pub fn set_auth_budget(&mut self, budget: AuthBudget) {
         self.auth_budget = budget;
+        self.scoped = None;
     }
 
     /// The input and whole-decision budget this store materializes under
@@ -626,7 +662,7 @@ impl PodStore {
     /// `&client=`, or view vocabulary) is not an error: the loader rejects it whole and the
     /// resources it governs get no grant from any source.
     pub fn materialize_wac(&mut self) -> Result<MaterializeStats, String> {
-        self.materialize_wac_scoped(ReindexScope::Full)
+        self.materialize_wac_scoped(ReindexScope::Full, None)
     }
 
     /// The timings of the last successful WAC or ACP rebuild of the auth view, including one
@@ -648,21 +684,29 @@ impl PodStore {
     /// uses with [`ReindexScope::Origin`] so an ACL write to one pod does not cold-start every
     /// other pod's cached view (issue #1571). The public method keeps the full-clear default.
     /// sq-b7k7u.
-    fn materialize_wac_scoped(&mut self, scope: ReindexScope) -> Result<MaterializeStats, String> {
+    /// `fallback` says why, and from what, a rebuild after an access-control write runs here.
+    fn materialize_wac_scoped(
+        &mut self,
+        scope: ReindexScope,
+        fallback: Option<Fallback>,
+    ) -> Result<MaterializeStats, String> {
         // The provenance pruning below enumerates this store's resources, which BUILDS their
         // container chains — so it is charged against the store's budget, and before the
         // materialization installs anything: a stored name past the enumeration caps refuses
         // the whole rebuild, fail-closed, with the view in force untouched.
         let mut clock = materialize::Clock::start();
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
+        self.scoped = None;
+        let (deadline, reason, retain) = Fallback::parts(fallback, self.auth_budget);
         let resources = self.enumerate_resources(deadline)?;
         let enumerate_millis = clock.lap();
-        let mut stats = materialize::materialize_wac_with_deadline(
+        let (mut stats, retained) = materialize::materialize_wac_with_deadline(
             &mut self.graph,
             self.auth_limits,
             self.auth_budget,
             deadline,
+            retain,
         )?;
+        self.scoped = retained;
         stats.add_assembly(enumerate_millis);
         clock.lap(); // the materialization timed its own phases
         // Stored creator and owner facts of resources gone with their access control resource
@@ -676,8 +720,8 @@ impl PodStore {
         self.reconcile_bridged_after_static()?;
         self.reindex_with(scope);
         stats.index_millis = clock.lap();
-        self.last_rebuild = Some(stats.clone());
-        Ok(stats)
+        stats.fallback = reason;
+        Ok(self.record_rebuild(stats))
     }
 
     /// sq-dpk4 — after a wholesale static (WAC/ACP) re-materialization has
@@ -690,12 +734,23 @@ impl PodStore {
     /// feature, or when no grants were ever bridged.
     #[cfg(feature = "odrl-bridge")]
     fn reconcile_bridged_after_static(&mut self) -> Result<(), String> {
-        self.bridge_ledger.capture_static_baseline(&self.graph);
+        self.capture_static_baseline();
         // refresh() rebuilds from the just-captured baseline and replays the ledger. A static
         // materialization clears the drop first, so this always runs.
         self.refresh_bridged()?;
         Ok(())
     }
+
+    /// Take the installed static view as the baseline a refresh of the bridged grants starts
+    /// from.
+    #[cfg(feature = "odrl-bridge")]
+    fn capture_static_baseline(&mut self) {
+        self.bridge_ledger.capture_static_baseline(&self.graph);
+    }
+
+    /// Feature-off twin: nothing is ever bridged.
+    #[cfg(not(feature = "odrl-bridge"))]
+    fn capture_static_baseline(&mut self) {}
 
     /// No-op stub when the bridge is compiled out — the core build has no bridged state.
     #[cfg(not(feature = "odrl-bridge"))]
@@ -719,18 +774,187 @@ impl PodStore {
     /// longer exists are dropped from it unless its own `.acr` is stored and was when the
     /// provenance was last installed.
     pub fn materialize_acp(&mut self) -> Result<MaterializeStats, String> {
-        self.rematerialize_acp_scoped(ReindexScope::Full)
+        self.rematerialize_acp_scoped(ReindexScope::Full, None)
     }
 
     /// Rebuild the ACP view under the stored trusted context, invalidating the session
-    /// cache at `scope`.
-    pub(crate) fn rematerialize_acp_scoped(
+    /// cache at `scope`; `fallback` as in [`PodStore::materialize_wac_scoped`].
+    fn rematerialize_acp_scoped(
         &mut self,
         scope: ReindexScope,
+        fallback: Option<Fallback>,
     ) -> Result<MaterializeStats, String> {
         self.usable_acp_context()?;
         let (provenance, credentials) = self.acp_context.clone();
-        self.materialize_acp_with_scoped(&provenance, &credentials, scope, false)
+        self.materialize_acp_with_scoped(&provenance, &credentials, scope, false, fallback)
+    }
+
+    /// Rebuild the view after a write to the rules or to the provenance it depends on, the
+    /// model having been checked: only the origins the write affects when [`scoped`] can show
+    /// that is enough, else (counted, and named in [`MaterializeStats::fallback`]) the whole
+    /// view, invalidating the session cache at `scope`. As for a full run, an `Err` leaves
+    /// the view as it was, or a failed install of it to the caller.
+    pub(crate) fn rebuild_after_write(
+        &mut self,
+        acp: bool,
+        scope: ReindexScope,
+    ) -> Result<MaterializeStats, String> {
+        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
+        if acp {
+            self.usable_acp_context()?;
+        }
+        // Taken, so whatever fails below leaves none and the next rebuild runs in full.
+        let (reason, deps) = match self.scoped.take().filter(|r| r.is_acp() == acp) {
+            None => (ScopeFallback::NoRetainedState, None),
+            Some(retained) => {
+                let plan = retained.derive(
+                    &self.graph,
+                    &retained.touched,
+                    (&self.acp_context.0, &self.acp_context.1),
+                    self.auth_limits,
+                    self.auth_budget,
+                    deadline,
+                );
+                match plan {
+                    Ok(plan) => return self.install_scoped(retained, plan, deadline),
+                    Err(reason) => (reason, Some(retained.into_deps(&self.graph))),
+                }
+            }
+        };
+        let fallback = Some(Fallback {
+            reason,
+            deps,
+            deadline,
+        });
+        if acp {
+            self.rematerialize_acp_scoped(scope, fallback)
+        } else {
+            self.materialize_wac_scoped(scope, fallback)
+        }
+    }
+
+    /// Install `plan`, derived from `retained`, with everything a full rebuild keeps in step
+    /// with the view.
+    fn install_scoped(
+        &mut self,
+        mut retained: scoped::Retained,
+        plan: scoped::Plan,
+        deadline: budget::MaterializeDeadline,
+    ) -> Result<MaterializeStats, String> {
+        let mut clock = materialize::Clock::start();
+        deadline.check()?;
+        let (assemble, reason) = (plan.assemble_millis, plan.reason_millis);
+        let mut stats = MaterializeStats {
+            strata_facts: plan.strata_facts.clone(),
+            ..Default::default()
+        };
+        let written: Vec<String> = retained
+            .touched
+            .control_documents()
+            .map(str::to_owned)
+            .collect();
+        let delta = retained.apply(plan);
+        stats.scoped_origins = Some(delta.replaced.len());
+
+        // The delta applies only to the static view itself, and not for ever: its dictionary
+        // and overlay grow with every write.
+        let view = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
+        let small =
+            |g: &Graph| g.is_directory_backed() || g.pending_delta_len() <= g.len().max(4096);
+        let patched = !retained.overlaid
+            && self.graph.named_graph(&view).is_some_and(small)
+            && loader::apply_view_delta(&mut self.graph, &delta.inserts, &delta.deletes)?;
+        if !patched {
+            materialize::replace_view(&mut self.graph, retained.view(), deadline)?;
+            retained.overlaid = false;
+        }
+        stats.auth_triples = self.graph.named_graph(&view).map_or(0, Graph::len);
+        stats.set_phases(assemble, reason, clock.lap());
+
+        self.prune_provenance(&delta.replaced, &written);
+        self.acp_uses_provenance = retained.is_acp() && retained.any_provenance();
+        self.record_static_coverage();
+        if patched {
+            self.capture_static_baseline();
+            let origins = delta.replaced.iter().map(|(origin, _)| origin.as_str());
+            let now: Vec<_> = origins
+                .clone()
+                .flat_map(|origin| retained.triples_at(origin))
+                .collect();
+            Arc::make_mut(&mut self.auth).replace(&delta.replaced, now.iter().copied());
+            for origin in origins {
+                self.cache.invalidate_origin(origin);
+            }
+            self.epoch += 1;
+            match self.acl_index.get_mut() {
+                Some(index) => written
+                    .iter()
+                    .for_each(|doc| index.update(&self.graph, doc)),
+                None => drop(self.acl_index()),
+            }
+            if delta.groups_changed {
+                self.group_docs.take();
+            }
+            self.scoped = Some(retained);
+        } else {
+            self.scoped = Some(retained);
+            self.reconcile_bridged_after_static()?;
+            self.reindex_with(ReindexScope::Origin);
+        }
+        stats.index_millis = clock.lap();
+        Ok(self.record_rebuild(stats))
+    }
+
+    /// [`PodStore::existing_provenance`] after a rebuild of the origins `replaced` names for
+    /// writes to the access-control documents `written`: no other origin's resources, and no
+    /// other `.acr`, changed.
+    fn prune_provenance(
+        &mut self,
+        replaced: &[(String, FxHashSet<[Term; 3]>)],
+        written: &[String],
+    ) {
+        let before = std::mem::take(&mut self.acr_controlled);
+        let was = |r: &str| before.contains(r);
+        let changed: FxHashMap<&str, bool> = written
+            .iter()
+            .filter_map(|doc| doc.strip_suffix(loader::ACR_SUFFIX).map(|r| (r, doc)))
+            .map(|(r, doc)| {
+                let name = Term::NamedNode(NamedNode::new_unchecked(doc.as_str()));
+                (r, self.graph.named_graph(&name).is_some())
+            })
+            .collect();
+        let controlled = |r: &str| changed.get(r).copied().unwrap_or_else(|| was(r));
+        if !self.acp_context.0.is_empty() {
+            let resources = loader::ResourceGraphs::of(&self.graph);
+            self.acp_context.0.retain(|r| {
+                !replaced
+                    .iter()
+                    .any(|(origin, _)| origin == loader::iri_origin(r))
+                    || resources.holds(r)
+                    || (controlled(r) && was(r))
+            });
+        }
+        let changed: Vec<(String, bool)> = changed
+            .into_iter()
+            .map(|(r, now)| (r.to_owned(), now))
+            .collect();
+        self.acr_controlled = before;
+        for (r, now) in changed {
+            if now {
+                self.acr_controlled.insert(r);
+            } else {
+                self.acr_controlled.remove(&r);
+            }
+        }
+    }
+
+    /// Record the rebuild `stats` describes, with the counts so far.
+    fn record_rebuild(&mut self, mut stats: MaterializeStats) -> MaterializeStats {
+        self.rebuilds.0 += u64::from(stats.scoped_origins.is_some());
+        self.rebuilds.1 += u64::from(stats.fallback.is_some());
+        (stats.scoped_rebuilds, stats.fallback_rebuilds) = self.rebuilds;
+        self.last_rebuild = Some(stats.clone());
+        stats
     }
 
     /// Refuse a rebuild from the stored context while it may not describe the stored graphs.
@@ -792,6 +1016,7 @@ impl PodStore {
     /// Prefer the store's own write entry points ([`PodStore::update_as`],
     /// [`PodStore::put_acl`], [`PodStore::delete_acl`], …), which keep all of that in step.
     pub fn graph_unchecked_mut(&mut self) -> &mut Graph {
+        self.scoped = None;
         &mut self.graph
     }
 
@@ -874,7 +1099,7 @@ impl PodStore {
         if acp {
             self.usable_acp_context()?;
             let credentials = self.acp_context.1.clone();
-            self.materialize_acp_with_scoped(&staged, &credentials, ReindexScope::Full, false)
+            self.materialize_acp_with_scoped(&staged, &credentials, ReindexScope::Full, false, None)
         } else {
             let kept = std::mem::replace(&mut self.acp_context.0, staged);
             self.materialize_wac().inspect_err(|_| self.acp_context.0 = kept)
@@ -1120,7 +1345,7 @@ impl PodStore {
         provenance: &AccessProvenance,
         credentials: &VerifiedCredentials,
     ) -> Result<MaterializeStats, String> {
-        self.materialize_acp_with_scoped(provenance, credentials, ReindexScope::Full, true)
+        self.materialize_acp_with_scoped(provenance, credentials, ReindexScope::Full, true, None)
     }
 
     /// [`PodStore::materialize_acp_with`] invalidating the session cache only at `scope` — the
@@ -1132,20 +1357,24 @@ impl PodStore {
         credentials: &VerifiedCredentials,
         scope: ReindexScope,
         supplied: bool,
+        fallback: Option<Fallback>,
     ) -> Result<MaterializeStats, String> {
         // Metered, and before anything is installed — see [`PodStore::materialize_wac_scoped`].
         let mut clock = materialize::Clock::start();
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
+        self.scoped = None;
+        let (deadline, reason, retain) = Fallback::parts(fallback, self.auth_budget);
         let resources = self.enumerate_resources(deadline)?;
         let enumerate_millis = clock.lap();
-        let mut stats = materialize::materialize_acp_with_deadline(
+        let (mut stats, retained) = materialize::materialize_acp_with_deadline(
             &mut self.graph,
             provenance,
             credentials,
             self.auth_limits,
             self.auth_budget,
             deadline,
+            retain,
         )?;
+        self.scoped = retained;
         stats.add_assembly(enumerate_millis);
         clock.lap(); // the materialization timed its own phases
         // Kept for exactly the resources the view was built over (see [`loader::resources`]).
@@ -1161,8 +1390,8 @@ impl PodStore {
         self.reconcile_bridged_after_static()?;
         self.reindex_with(scope);
         stats.index_millis = clock.lap();
-        self.last_rebuild = Some(stats.clone());
-        Ok(stats)
+        stats.fallback = reason;
+        Ok(self.record_rebuild(stats))
     }
 
     /// The single re-index seam (`self.auth` is assigned NOWHERE else — the #1577 sweep).
@@ -1239,7 +1468,10 @@ impl PodStore {
     /// ACL change. See [`loader::referenced_group_docs`] for why it is an
     /// over-approximation and why that is the safe direction.
     fn group_docs(&self) -> &FxHashSet<String> {
-        self.group_docs.get_or_init(|| loader::referenced_group_docs(&self.graph))
+        self.group_docs.get_or_init(|| match &self.scoped {
+            Some(retained) => retained.group_docs(),
+            None => loader::referenced_group_docs(&self.graph),
+        })
     }
 
     /// The persistent structural ACL index for the current generation, prepared during
@@ -1598,6 +1830,10 @@ impl PodStore {
         // The stored facts a commit that fails past its commit point is to judge, and which of
         // their resources exist before it.
         let touched = self.touched_with_facts(effects);
+        let named = self
+            .scoped
+            .as_ref()
+            .and_then(|_| scoped::named_by(effects, &self.graph));
         #[cfg(test)]
         let committed = update_path_tests::injected_failure_before_commit()
             .map_err(|e| sparq_engine::ApplyError {
@@ -1638,12 +1874,16 @@ impl PodStore {
             self.drop_auth_view();
             return Err(format!("the update could not be committed: {e}"));
         }
+        self.scoped = self.scoped.take().zip(named).map(|(mut retained, named)| {
+            retained.touched = self.touched_by(&retained, &named, &self.graph, staged.as_ref());
+            retained
+        });
         if let Some(staged) = staged {
             self.acp_context.0 = staged;
         }
         if rebuild {
             let rebuilt = budget::untimed_rebuild(self, |store| {
-                store.install_model(acp, checked).map(drop)
+                store.rebuild_checked(acp, ReindexScope::Full, checked)
             });
             // Rules it changed materialized on the fork first, and a provenance change alone
             // names only validated principals; should this rebuild fail anyway, the view no
@@ -1657,6 +1897,66 @@ impl PodStore {
             }
         }
         Ok(())
+    }
+
+    /// What `retained` records as touched once an update changed the graphs `named` lists (with
+    /// whether each was stored before it) to what `after` holds and staged `staged`.
+    fn touched_by(
+        &self,
+        retained: &scoped::Retained,
+        named: &[(Term, bool)],
+        after: &Graph,
+        staged: Option<&AccessProvenance>,
+    ) -> scoped::Touched {
+        let mut touched = retained.touched.clone();
+        retained.touch(&mut touched, named, after);
+        if let Some(staged) = staged {
+            touched.provenance(&self.acp_context.0, staged);
+        }
+        touched
+    }
+
+    /// Whether the view `candidate`, a fork of the store that `effects` changed, leaves can be
+    /// materialized with the provenance `staged`: the origins the effects change when
+    /// [`scoped`] can show they are all, else the whole view, on the fork.
+    fn try_rules(
+        &self,
+        candidate: &mut Graph,
+        effects: &[sparq_engine::UpdateEffect],
+        staged: Option<&AccessProvenance>,
+        acp: bool,
+    ) -> Result<(), String> {
+        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
+        if acp {
+            self.usable_acp_context()?;
+        }
+        let provenance = staged.unwrap_or(&self.acp_context.0);
+        let credentials = &self.acp_context.1;
+        let (limits, budget) = (self.auth_limits, self.auth_budget);
+        if let Some(retained) = self.scoped.as_ref().filter(|r| r.is_acp() == acp) {
+            if let Some(named) = scoped::named_by(effects, &self.graph) {
+                let touched = self.touched_by(retained, &named, candidate, staged);
+                let context = (provenance, credentials);
+                let plan = retained.derive(candidate, &touched, context, limits, budget, deadline);
+                if plan.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        if acp {
+            materialize::materialize_acp_with_deadline(
+                candidate,
+                provenance,
+                credentials,
+                limits,
+                budget,
+                deadline,
+                None,
+            )
+        } else {
+            materialize::materialize_wac_with_deadline(candidate, limits, budget, deadline, None)
+        }
+        .map(drop)
     }
 
     /// Drop from the static coverage every graph `effects` removes.
@@ -2402,24 +2702,7 @@ impl PodStore {
             // The rebuild below installs a view of the model this entry point names. Asked for
             // the other one, it would drop the view in force and every grant and deny its
             // rules decide, so the update is refused instead, before anything is changed.
-            let rebuilt = if acp {
-                let provenance = staged.as_ref().unwrap_or(&self.acp_context.0);
-                self.usable_acp_context().and_then(|()| {
-                    materialize::materialize_acp_limited(
-                        &mut candidate,
-                        provenance,
-                        &self.acp_context.1,
-                        self.auth_limits,
-                        self.auth_budget,
-                    )
-                })
-            } else {
-                materialize::materialize_wac_limited(
-                    &mut candidate,
-                    self.auth_limits,
-                    self.auth_budget,
-                )
-            };
+            let rebuilt = self.try_rules(&mut candidate, &effects, staged.as_ref(), acp);
             if let Err(e) = rebuilt {
                 return Err(format!(
                     "update denied: the access-control rules it leaves cannot be materialized \
@@ -2432,6 +2715,7 @@ impl PodStore {
         // directory-backed graph), then the provenance and the view rebuilt from what is now
         // stored, together.
         let rebuild = rules_changed || self.provenance_rebuilds(&staged);
+        drop(auth); // so the rebuild patches the index in place
         self.commit_update(&effects, staged, acp, rebuild)
     }
 
@@ -2449,6 +2733,7 @@ impl PodStore {
         // No other grant source (the ODRL bridge, the trust graph) rebuilds it either, until a
         // static materialization succeeds (see [`PodStore::may_install_grants`]).
         self.view_dropped = true;
+        self.scoped = None;
         self.installed_acp = None;
         #[cfg(feature = "odrl-bridge")]
         {
@@ -2479,6 +2764,9 @@ impl PodStore {
         allow(dead_code)
     )]
     pub(crate) fn grant_view(&mut self) -> Option<&mut Graph> {
+        if let Some(retained) = &mut self.scoped {
+            retained.overlaid = true;
+        }
         self.may_install_grants().then_some(&mut self.graph)
     }
 
@@ -2490,6 +2778,9 @@ impl PodStore {
             return Ok(None);
         }
         let result = self.bridge_ledger.refresh(&mut self.graph);
+        if let Some(retained) = &mut self.scoped {
+            retained.overlaid |= !self.bridge_ledger.entries().is_empty();
+        }
         self.grant_write_result(result).map(Some)
     }
 
@@ -2926,6 +3217,9 @@ mod dropped_view_tests;
 
 #[cfg(test)]
 mod update_path_tests;
+
+#[cfg(test)]
+mod scoped_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod storage_view_tests;

@@ -90,6 +90,14 @@ impl AccessProvenance {
         self.by_resource.retain(|r, _| exists(r));
     }
 
+    /// The facts of the resources `at` holds for.
+    pub(crate) fn at(&self, at: impl Fn(&str) -> bool) -> Self {
+        let facts = self.by_resource.iter().filter(|(r, _)| at(r));
+        AccessProvenance {
+            by_resource: facts.map(|(r, p)| (r.clone(), p.clone())).collect(),
+        }
+    }
+
     /// Forget every fact about `resource` (for a resource that no longer exists, or comes back
     /// without what kept them). Internal.
     pub(crate) fn forget(&mut self, resource: &str) {

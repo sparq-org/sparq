@@ -260,6 +260,11 @@ impl AuthLedger {
         }
     }
 
+    /// The work charged so far.
+    pub(crate) fn spent(&self, dim: Dim) -> usize {
+        self.core.spent(dim)
+    }
+
     pub(crate) fn core(&mut self) -> &mut Ledger {
         &mut self.core
     }

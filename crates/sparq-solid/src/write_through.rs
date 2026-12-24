@@ -295,7 +295,7 @@ impl PodStore {
         // fix). Every other pod's cached view stays warm if its grants are unaffected.
         // The rollback path stays a full clear (conservative).
         let scope = crate::ReindexScope::Origin;
-        if let Err(e) = self.rematerialize_scoped(acp, scope, checked) {
+        if let Err(e) = self.rebuild_checked(acp, scope, checked) {
             return Err(self.restore_named_slot(&term, prior, acp, e));
         }
         Ok(AclWriteOutcome {
@@ -329,7 +329,7 @@ impl PodStore {
         // sq-b7k7u: use diff-based invalidation — reindex_with diffs old vs new
         // AuthIndex per-origin and invalidates exactly the origins whose buckets changed.
         let scope = crate::ReindexScope::Origin;
-        if let Err(e) = self.rematerialize_scoped(acp, scope, checked) {
+        if let Err(e) = self.rebuild_checked(acp, scope, checked) {
             return Err(self.restore_named_slot(&term, prior, acp, e));
         }
         Ok(AclWriteOutcome {
@@ -345,6 +345,9 @@ impl PodStore {
     /// `Err`, changing nothing, when the document is a named graph of a directory-backed
     /// dataset's store, or one follows it (those are never taken out or moved).
     fn take_named_slot(&mut self, name: &Term) -> Result<Option<Graph>, String> {
+        if let (Some(retained), Term::NamedNode(n)) = (&mut self.scoped, name) {
+            retained.touched.document(n.as_str());
+        }
         self.graph.remove_named(name)
     }
 
@@ -396,15 +399,14 @@ impl PodStore {
         self.install_model(acp, checked).map(|_| ())
     }
 
-    /// sq-b7k7u (issue #1571) — re-materialize the WAC or ACP view with
-    /// `scope`-controlled session-cache invalidation. The successful `put_acl`/`delete_acl`
-    /// path passes [`crate::ReindexScope::Origin`], which is **diff-based**: `reindex_with`
-    /// diffs the old vs new `AuthIndex` per-origin and invalidates exactly the origins whose
-    /// buckets changed — NOT merely the written ACL's own origin (a write at origin A can
-    /// affect origin B's grants; the diff catches every such case). sq-vhhl0 doc
-    /// sweep. ACP re-materializes under the store's trusted context (the provenance and
+    /// [`PodStore::rebuild_after_write`] for the view the check behind `_checked` was made
+    /// for. A rebuild over the whole store invalidates the session cache at `scope`:
+    /// `put_acl`/`delete_acl` pass [`crate::ReindexScope::Origin`], which is **diff-based**:
+    /// `reindex_with` diffs the old vs new `AuthIndex` per-origin and invalidates exactly the
+    /// origins whose buckets changed — NOT merely the written ACL's own origin (a write at
+    /// origin A can affect origin B's grants; the diff catches every such case). ACP re-materializes under the store's trusted context (the provenance and
     /// credentials of the last ACP materialization), like [`PodStore::materialize_acp`].
-    fn rematerialize_scoped(
+    pub(crate) fn rebuild_checked(
         &mut self,
         acp: bool,
         scope: crate::ReindexScope,
@@ -414,11 +416,7 @@ impl PodStore {
         // for, and this is the last step before the view is replaced — so the check is re-run
         // against the `acp` being installed, and a mismatch replaces nothing.
         self.matching_model(acp)?;
-        if acp {
-            self.rematerialize_acp_scoped(scope).map(|_| ())
-        } else {
-            self.materialize_wac_scoped(scope).map(|_| ())
-        }
+        self.rebuild_after_write(acp, scope).map(drop)
     }
 }
 

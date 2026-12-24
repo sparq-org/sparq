@@ -116,7 +116,9 @@ Materialize the authorization view from the access-control documents, then enfor
   enumeration before it), `reason_millis` (the fixpoint) and `install_millis` (filtering and
   installing the view); `index_millis`, outside `millis`, is the time the `PodStore` methods
   then spend pruning provenance, recording static coverage, replaying bridged grants and
-  rebuilding the session index (`0.0` from the free functions). `store.last_rebuild() ->
+  rebuilding the session index (`0.0` from the free functions). After an access-control write
+  the store may re-derive only a part of the view (`scoped_origins`, `fallback`; see
+  `put_acl`), and `strata_facts` is then the sum over the parts. `store.last_rebuild() ->
   Option<&MaterializeStats>` returns the timings of the last successful WAC/ACP rebuild,
   including one a `put_acl`/`delete_acl` or an update that rebuilds the view ran. An update
   that changes rules also materializes them on a fork first; that check is not recorded, so
@@ -380,18 +382,27 @@ Materialize the authorization view from the access-control documents, then enfor
   authorization** — the server authorizes the request itself (e.g. `decide(.., Mode::Control)`)
   and `update_as` remains the session-checked write path. Always-present API (no cargo gate;
   mirrors `update_as`/`decide` — adds no dependency).
-  **Scale (issue #1571, sq-b7k7u):** an atomic single-`.acl`/`.acr` write still
-  re-materializes the whole auth view (the incremental materializer is deferred), but the
-  session-cache invalidation is **diff-based** (sq-b7k7u fix): `reindex_with`
-  diffs old vs new `AuthIndex` per-origin and invalidates exactly the origins whose (allow,
-  deny, cond) buckets changed — so a write to one pod does **not** cold-start every other
-  pod's cached view, and cross-origin dependencies (WAC `acl:agentGroup` membership hosted on
-  a different pod, foreign-subject grant triples, ACP cross-document policy/matcher
-  indirection) are caught automatically: if a write at origin A changes B's effective grants,
-  B's new index buckets differ → B is invalidated too. If the matcher maps change (not
-  origin-bucketed), it falls back to a full cache clear. A differential property test asserts
-  the scoped-cache state equals a from-scratch rebuild after every write (incl. the
-  fail-open-critical revoke direction and cross-origin agentGroup revoke).
+  **Scale (issues #1571, #5579):** the first write to an access-control or group document
+  after a `materialize_*` call rebuilds the whole auth view, and keeps what it needs for the
+  next ones: they re-derive only the origins (`scheme://authority`) the write affects, being
+  the written document's and those of every document that uses it (an `acl:agentGroup`
+  document, an ACP policy or matcher document), and invalidate only their slices of the
+  cached sessions. The view, index and stored provenance are exactly those of a full rebuild
+  (a property test compares them after every write of random sequences). Where that cannot be
+  shown the store falls back to a full rebuild, with the same result:
+  `last_rebuild()` gives `scoped_origins` (how many origins were re-derived, `None` for a
+  full run), `fallback: Option<ScopeFallback>` (why a write's rebuild was a full one), and
+  the running totals `scoped_rebuilds` / `fallback_rebuilds`. The reasons are
+  `NoRetainedState` (that first write; also after `graph_unchecked_mut`, a changed
+  allowance or budget, a failed commit or a wildcard `CLEAR`/`DROP`), `SharedDocument` (more
+  than one origin uses the written document), `SharedMatcher` (an exception matcher of an
+  unaffected origin would accept someone else), `RejectionMarks` (the store's first rejected
+  `.acl` appears or its last one goes), `OpaqueOrigin` (a `urn:` name), `ManyOrigins` (over a
+  quarter of them), `Allowance` (the store is near its allowance or budget, which only a full
+  run may refuse) and `RunFailed`. A store whose rules are written keeps a second copy of the
+  view in memory. With a bridged ODRL or trust grant installed, the view graph and index are
+  rebuilt whole (no reasoning), and with `odrl-bridge` compiled in each write also copies the
+  view as the refresh baseline. `rematerialize_after_edit` always rebuilds in full.
   The same origin-partitioned index makes `decide` cost one pod's grants, not the whole store.
 - `store.accessible(&Session, Mode) -> Arc<Vec<NamedNode>>` /
   `store.accessible_set(...)` / `store.view_for(...) -> DatasetView` /

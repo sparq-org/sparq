@@ -17,7 +17,9 @@
 //! triple set on the WAC/ACP fixtures.
 
 use crate::budget::{default_auth_budget, AuthBudget, AuthLedger, MaterializeDeadline};
-use crate::loader::{assemble_input_ids, strip_reserved_graphs, System};
+use crate::deps::ControlDeps;
+use crate::loader::{assemble_input_ids, strip_reserved_graphs, Source, System};
+use crate::scoped::{Retained, ScopeFallback};
 use crate::{AccessProvenance, VerifiedCredentials, AUTH_GRAPH, AUTH_NS};
 use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashSet;
@@ -408,10 +410,10 @@ const CLOSURE_CUT: &str = "forward closure limit exceeded";
 /// process. Compilation is deterministic over a `const` input, so the result is cached
 /// verbatim — including a failure, which is returned as an ordinary `Err` (a rule that
 /// leaves the compiled subset must surface as a materialize error, never a panic).
-fn wac_rules() -> Result<&'static CompiledRuleSet, String> {
-    static RULES: OnceLock<Result<CompiledRuleSet, String>> = OnceLock::new();
+fn wac_rules() -> Result<&'static [CompiledRuleSet; 1], String> {
+    static RULES: OnceLock<Result<[CompiledRuleSet; 1], String>> = OnceLock::new();
     RULES
-        .get_or_init(|| compile(&format!("{COMMON_RULES}\n{WAC_RULES}")))
+        .get_or_init(|| compile(&format!("{COMMON_RULES}\n{WAC_RULES}")).map(|r| [r]))
         .as_ref()
         .map_err(|e| format!("WAC rules: {}", e))
 }
@@ -436,8 +438,16 @@ fn acp_rules() -> Result<&'static [CompiledRuleSet; 3], String> {
         .map_err(|e| format!("ACP rules: {}", e))
 }
 
+/// `system`'s compiled strata, in the order they run.
+pub(crate) fn rules(system: System) -> Result<&'static [CompiledRuleSet], String> {
+    Ok(match system {
+        System::Wac => wac_rules()?,
+        System::Acp => acp_rules()?,
+    })
+}
+
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const EXCEPT_MATCHER: &str = "https://sparq.dev/ns/auth#exceptMatcher";
+pub(crate) const EXCEPT_MATCHER: &str = "https://sparq.dev/ns/auth#exceptMatcher";
 /// solidx facts copied into the auth view for matchers referenced by conditional
 /// grants (the session layer evaluates `exceptMatcher`s from these).
 /// sq-3jtd.6 adds `acceptsIssuerP` — the noneOf exception check is three-dimensional.
@@ -488,11 +498,23 @@ pub struct MaterializeStats {
     /// the session index. Not part of `millis`; `0.0` from the free functions, which build
     /// no index.
     pub index_millis: f64,
+    /// For a rebuild that derived again only the origins (`scheme://authority`) an
+    /// access-control write affects, how many it derived; `None` for a run over the whole
+    /// store. `strata_facts` is then the sum over those origins' runs.
+    pub scoped_origins: Option<usize>,
+    /// Why a [`crate::PodStore`] rebuild after an access-control write ran over the whole
+    /// store. `None` for a scoped rebuild and for a materialization the caller asked for.
+    pub fallback: Option<ScopeFallback>,
+    /// How many rebuilds of the store so far were scoped, this one included.
+    pub scoped_rebuilds: u64,
+    /// How many rebuilds of the store so far fell back to a run over the whole store, this
+    /// one included.
+    pub fallback_rebuilds: u64,
 }
 
 impl MaterializeStats {
     /// Record the three materialization phases, with `millis` their sum.
-    fn set_phases(&mut self, assemble: f64, reason: f64, install: f64) {
+    pub(crate) fn set_phases(&mut self, assemble: f64, reason: f64, install: f64) {
         (
             self.assemble_millis,
             self.reason_millis,
@@ -566,51 +588,131 @@ pub(crate) fn materialize_wac_limited(
     limits: ClosureLimits,
     budget: AuthBudget,
 ) -> Result<MaterializeStats, String> {
-    materialize_wac_with_deadline(graph, limits, budget, MaterializeDeadline::new(budget))
+    materialize_wac_with_deadline(
+        graph,
+        limits,
+        budget,
+        MaterializeDeadline::new(budget),
+        None,
+    )
+    .map(|(stats, _)| stats)
 }
 
 /// Continue the store's materialization clock after its provenance resource enumeration.
+/// Given `retain`, it also returns what later scoped rebuilds start from; the inner value is
+/// the index of `graph`'s documents when the caller has it, else it is built.
 pub(crate) fn materialize_wac_with_deadline(
     graph: &mut Graph,
     limits: ClosureLimits,
     budget: AuthBudget,
     deadline: MaterializeDeadline,
-) -> Result<MaterializeStats, String> {
-    materialize_wac_rules(graph, limits, budget, deadline, wac_rules)
+    retain: Option<Option<ControlDeps>>,
+) -> Result<(MaterializeStats, Option<Retained>), String> {
+    // WAC has no creator/owner vocabulary; provenance is ignored (the loader skips it).
+    let (provenance, credentials) = Default::default();
+    let context = (&provenance, &credentials);
+    materialize_rules(
+        graph,
+        System::Wac,
+        context,
+        limits,
+        budget,
+        deadline,
+        rules,
+        retain,
+    )
 }
 
-fn materialize_wac_rules<'rules>(
+/// Evaluate `system`'s view over the whole of `graph` and install it.
+#[allow(clippy::too_many_arguments)] // one call per model, each with every input of a rebuild
+fn materialize_rules<'rules>(
     graph: &mut Graph,
+    system: System,
+    context: (&AccessProvenance, &VerifiedCredentials),
     limits: ClosureLimits,
     budget: AuthBudget,
     deadline: MaterializeDeadline,
-    rules: impl FnOnce() -> Result<&'rules CompiledRuleSet, String>,
-) -> Result<MaterializeStats, String> {
+    rules: impl FnOnce(System) -> Result<&'rules [CompiledRuleSet], String>,
+    retain: Option<Option<ControlDeps>>,
+) -> Result<(MaterializeStats, Option<Retained>), String> {
     // Every fallible step runs BEFORE the first mutation of `graph`, so an `Err` leaves
     // the dataset — including any previously materialized `<urn:sparq:auth>` view —
     // byte-for-byte untouched, as the contract above promises. Assembly ignores the
     // reserved graph space itself, so it does not depend on the strip having run.
-    let mut clock = Clock::start();
     crate::loader::require_writable(graph)?;
-    let rules = rules()?;
+    let mut run = evaluate(
+        &Source::Store(graph),
+        system,
+        context,
+        limits,
+        AuthLedger::with_deadline(budget, deadline),
+        rules,
+    )?;
+    let mut clock = Clock::start();
+    let view = view_triples(&run.dict, &run.closure);
+    install_view(graph, &view, deadline)?;
+    let mut stats = MaterializeStats {
+        auth_triples: view.len(),
+        strata_facts: run.strata_facts.clone(),
+        ..Default::default()
+    };
+    let retained = retain.and_then(|deps| {
+        let deps = deps.unwrap_or_else(|| ControlDeps::build(graph, system));
+        Retained::split(graph, deps, &mut run, view)
+    });
+    stats.set_phases(run.assemble_millis, run.reason_millis, clock.lap());
+    Ok((stats, retained))
+}
+
+/// One evaluated materialization: its last stratum's closure, before any view is installed.
+pub(crate) struct Evaluated {
+    pub dict: Dict,
+    pub closure: Vec<[sparq_core::dict::Id; 3]>,
+    pub strata_facts: Vec<usize>,
+    /// The ledger the run was charged to.
+    pub work: AuthLedger,
+    pub assemble_millis: f64,
+    pub reason_millis: f64,
+}
+
+/// Assemble the reasoning input `source` holds and run `system`'s strata over it, charged to
+/// `work`, under the caller's rules.
+pub(crate) fn evaluate<'rules>(
+    source: &Source<'_>,
+    system: System,
+    (provenance, credentials): (&AccessProvenance, &VerifiedCredentials),
+    limits: ClosureLimits,
+    mut work: AuthLedger,
+    rules: impl FnOnce(System) -> Result<&'rules [CompiledRuleSet], String>,
+) -> Result<Evaluated, String> {
+    let mut clock = Clock::start();
+    let rules = rules(system)?;
     let mut dict = Dict::new();
-    // WAC has no creator/owner vocabulary; provenance is ignored (the loader skips it).
-    let mut work = AuthLedger::with_deadline(budget, deadline);
-    let facts = assemble_input_ids(
+    let mut closure = assemble_input_ids(
         &mut dict,
-        graph,
-        System::Wac,
-        &AccessProvenance::new(),
-        &VerifiedCredentials::new(),
+        source,
+        system,
+        provenance,
+        credentials,
         &mut work,
     )?;
     let assemble_millis = clock.lap();
-    let closure = auth_eval(&mut dict, &facts, rules, limits, &mut work)?;
-    let reason_millis = clock.lap();
-    let mut stats = install_auth_view(graph, &dict, &closure, deadline)?;
-    stats.set_phases(assemble_millis, reason_millis, clock.lap());
-    stats.strata_facts = vec![closure.len()];
-    Ok(stats)
+    // Chain the strata entirely at the id level, in ONE dictionary: each stratum's closure is
+    // the next one's fact set, so a negated predicate is complete before the stratum that
+    // negates it runs (design doc §3.5) and nothing round-trips through text.
+    let mut strata_facts = Vec::with_capacity(rules.len());
+    for stratum in rules {
+        closure = auth_eval(&mut dict, &closure, stratum, limits, &mut work)?;
+        strata_facts.push(closure.len());
+    }
+    Ok(Evaluated {
+        dict,
+        closure,
+        strata_facts,
+        work,
+        assemble_millis,
+        reason_millis: clock.lap(),
+    })
 }
 
 /// Materialize the ACP auth view (three strata) and install it as `<urn:sparq:auth>`.
@@ -735,7 +837,9 @@ pub(crate) fn materialize_acp_limited(
         limits,
         budget,
         MaterializeDeadline::new(budget),
+        None,
     )
+    .map(|(stats, _)| stats)
 }
 
 /// ACP counterpart of [`materialize_wac_with_deadline`].
@@ -746,37 +850,19 @@ pub(crate) fn materialize_acp_with_deadline(
     limits: ClosureLimits,
     budget: AuthBudget,
     deadline: MaterializeDeadline,
-) -> Result<MaterializeStats, String> {
-    // Fallible work first, mutation last — see [`materialize_wac`].
-    let mut clock = Clock::start();
-    crate::loader::require_writable(graph)?;
-    let rules = acp_rules()?;
-    let mut dict = Dict::new();
-    let mut work = AuthLedger::with_deadline(budget, deadline);
-    let facts = assemble_input_ids(
-        &mut dict,
+    retain: Option<Option<ControlDeps>>,
+) -> Result<(MaterializeStats, Option<Retained>), String> {
+    let context = (provenance, credentials);
+    materialize_rules(
         graph,
         System::Acp,
-        provenance,
-        credentials,
-        &mut work,
-    )?;
-    let assemble_millis = clock.lap();
-    // Chain the three strata entirely at the id level, in ONE dictionary: each stratum's
-    // closure is the next one's fact set, so a negated predicate is complete before the
-    // stratum that negates it runs (design doc §3.5) and nothing round-trips through text.
-    let mut closure = facts;
-    let mut strata_facts = Vec::with_capacity(rules.len());
-    for stratum in rules {
-        closure = auth_eval(&mut dict, &closure, stratum, limits, &mut work)?;
-        strata_facts.push(closure.len());
-    }
-    let reason_millis = clock.lap();
-
-    let mut stats = install_auth_view(graph, &dict, &closure, deadline)?;
-    stats.set_phases(assemble_millis, reason_millis, clock.lap());
-    stats.strata_facts = strata_facts;
-    Ok(stats)
+        context,
+        limits,
+        budget,
+        deadline,
+        rules,
+        retain,
+    )
 }
 
 /// A lap timer for the [`MaterializeStats`] phases. Every lap reads `0.0` on
@@ -835,15 +921,10 @@ fn prepare_auth_view(graph: &mut Graph) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a closure triple belongs in the auth view: `auth:*` predicates, `rdf:type`
+/// The closure triples that belong in the auth view: `auth:*` predicates, `rdf:type`
 /// with an `auth:` class, plus the accept-set facts of matchers referenced by
 /// `auth:exceptMatcher` (collected in a first pass).
-fn install_auth_view(
-    graph: &mut Graph,
-    dict: &Dict,
-    closure: &[[sparq_core::dict::Id; 3]],
-    deadline: MaterializeDeadline,
-) -> Result<MaterializeStats, String> {
+pub(crate) fn view_triples(dict: &Dict, closure: &[[sparq_core::dict::Id; 3]]) -> Vec<[Term; 3]> {
     // pass 1: matchers referenced by conditional grants
     let mut except_matchers: FxHashSet<sparq_core::dict::Id> = FxHashSet::default();
     for t in closure {
@@ -853,32 +934,48 @@ fn install_auth_view(
             }
         }
     }
-    // pass 2: filter + re-intern into a fresh sub-graph dictionary
-    let mut adict = Dict::new();
-    let mut ids: Vec<[sparq_core::dict::Id; 3]> = Vec::new();
-    for t in closure {
-        let Term::NamedNode(p) = dict.term(t[1]) else { continue };
-        let keep = p.as_str().starts_with(AUTH_NS)
+    // pass 2: filter. This excludes the rules' own mode-mapping constants: solidx:allowPred
+    // facts have a solidx predicate.
+    let keep = |t: &&[sparq_core::dict::Id; 3]| {
+        let Term::NamedNode(p) = dict.term(t[1]) else {
+            return false;
+        };
+        p.as_str().starts_with(AUTH_NS)
             || (p.as_str() == RDF_TYPE
                 && matches!(dict.term(t[2]), Term::NamedNode(o) if o.as_str().starts_with(AUTH_NS)))
-            || (MATCHER_FACTS.contains(&p.as_str()) && except_matchers.contains(&t[0]));
-        // exclude the rules' own mode-mapping constants (solidx:allowPred facts have a
-        // solidx predicate and are filtered out by the conditions above already)
-        if !keep {
-            continue;
-        }
-        let s = dict.term(t[0]);
-        let o = dict.term(t[2]);
-        ids.push([adict.intern(&s), adict.intern(&Term::NamedNode(p)), adict.intern(&o)]);
-    }
-    let stats = MaterializeStats { auth_triples: ids.len(), ..Default::default() };
-    let auth = Graph::from_parts(adict, ids);
+            || (MATCHER_FACTS.contains(&p.as_str()) && except_matchers.contains(&t[0]))
+    };
+    let kept = closure.iter().filter(keep);
+    kept.map(|t| t.map(|id| dict.term(id))).collect()
+}
+
+/// Install `view` as `<urn:sparq:auth>`, replacing any previous view and every other reserved
+/// graph.
+fn install_view(
+    graph: &mut Graph,
+    view: &[[Term; 3]],
+    deadline: MaterializeDeadline,
+) -> Result<(), String> {
+    let mut dict = Dict::new();
+    let ids = view
+        .iter()
+        .map(|[s, p, o]| [dict.intern(s), dict.intern(p), dict.intern(o)])
+        .collect();
+    replace_view(graph, Graph::from_parts(dict, ids), deadline)
+}
+
+/// Install `auth` as `<urn:sparq:auth>`, replacing any previous view and every other reserved
+/// graph.
+pub(crate) fn replace_view(
+    graph: &mut Graph,
+    auth: Graph,
+    deadline: MaterializeDeadline,
+) -> Result<(), String> {
     // Charge replacement assembly to the same clock before mutating the served view.
     deadline.check()?;
     prepare_auth_view(graph)?;
     let name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
-    crate::loader::install_named_view(graph, name, auth)?;
-    Ok(stats)
+    crate::loader::install_named_view(graph, name, auth)
 }
 
 /// sq-zgbso.4 — the RESULT-EQUIVALENCE oracle for the compiled flip.
@@ -1018,13 +1115,7 @@ mod tests {
         assert!(!before.is_empty());
         let mut budget = default_auth_budget();
         budget.max_materialize_time = Some(std::time::Duration::ZERO);
-        let error = install_auth_view(
-            &mut graph,
-            &Dict::new(),
-            &[],
-            MaterializeDeadline::new(budget),
-        )
-        .unwrap_err();
+        let error = install_view(&mut graph, &[], MaterializeDeadline::new(budget)).unwrap_err();
         assert_eq!(
             auth_allowance_refusal(&error),
             Some(AuthAllowance::Deadline)
@@ -1048,6 +1139,7 @@ mod tests {
                     default_auth_limits(),
                     budget,
                     deadline,
+                    None,
                 ),
                 System::Acp => materialize_acp_with_deadline(
                     &mut graph,
@@ -1056,6 +1148,7 @@ mod tests {
                     default_auth_limits(),
                     budget,
                     deadline,
+                    None,
                 ),
             };
             assert_eq!(
@@ -1070,7 +1163,7 @@ mod tests {
     }
 
     /// The WAC auth view as the TEXT engine derives it (the pre-sq-zgbso.4 pipeline).
-    fn wac_text(graph: &mut Graph) -> Result<MaterializeStats, String> {
+    fn wac_text(graph: &mut Graph) -> Result<(), String> {
         strip_reserved_graphs(graph)?;
         let input = assemble_input(
             graph,
@@ -1082,10 +1175,9 @@ mod tests {
         let src = format!("{}\n{}\n{}", input, COMMON_RULES, WAC_RULES);
         let mut dict = Dict::new();
         let closure = reason_n3(&mut dict, &src)?;
-        install_auth_view(
+        install_view(
             graph,
-            &dict,
-            &closure,
+            &view_triples(&dict, &closure),
             MaterializeDeadline::new(default_auth_budget()),
         )
     }
@@ -1095,7 +1187,7 @@ mod tests {
         graph: &mut Graph,
         provenance: &AccessProvenance,
         credentials: &VerifiedCredentials,
-    ) -> Result<MaterializeStats, String> {
+    ) -> Result<(), String> {
         strip_reserved_graphs(graph)?;
         let input = assemble_input(
             graph,
@@ -1112,10 +1204,9 @@ mod tests {
             &[&accepts, ACP_B, ACP_C],
             NegationCycles::SinglePass,
         )?;
-        install_auth_view(
+        install_view(
             graph,
-            &dict,
-            &closure.facts,
+            &view_triples(&dict, &closure.facts),
             MaterializeDeadline::new(default_auth_budget()),
         )
     }
@@ -1206,7 +1297,7 @@ mod tests {
             let mut dict = Dict::new();
             let ids = assemble_input_ids(
                 &mut dict,
-                &graph,
+                &Source::Store(&graph),
                 system,
                 &prov,
                 &VerifiedCredentials::new(),
@@ -1419,7 +1510,7 @@ mod ledger_tests {
         let mut ledger = AuthLedger::new(default_auth_budget());
         let mut facts = assemble_input_ids(
             &mut dict,
-            &graph,
+            &Source::Store(&graph),
             System::Acp,
             &AccessProvenance::new(),
             &VerifiedCredentials::new(),
@@ -1514,12 +1605,15 @@ mod ledger_tests {
         let mut limits = ClosureLimits::default();
         // A finite fallback keeps a missing deadline mutation reviewable.
         limits.max_rounds = 20_000;
-        let error = materialize_wac_rules(
+        let error = materialize_rules(
             &mut graph,
+            System::Wac,
+            (&AccessProvenance::new(), &VerifiedCredentials::new()),
             limits,
             budget,
             MaterializeDeadline::new(budget),
-            || Ok(&rules),
+            |_| Ok(std::slice::from_ref(&rules)),
+            None,
         )
         .unwrap_err();
         assert_eq!(

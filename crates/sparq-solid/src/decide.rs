@@ -294,16 +294,9 @@ impl AclIndex {
                 .strip_suffix(ACL_SUFFIX)
                 .or_else(|| iri.strip_suffix(ACR_SUFFIX))
             {
-                // A resource admitted to this view cannot name a longer target.
-                if target.len() > budget.max_resource_iri_bytes {
+                let Some(depth) = target_depth(target, budget) else {
                     continue;
-                }
-                let depth = parent_iris(target)
-                    .take(budget.max_resource_path_depth.saturating_add(1))
-                    .count();
-                if depth > budget.max_resource_path_depth {
-                    continue;
-                }
+                };
                 max_target_depth = max_target_depth.max(depth);
                 max_target_len = max_target_len.max(target.len());
                 // Own .acl precedes .acr, independently of named-graph iteration order.
@@ -320,6 +313,30 @@ impl AclIndex {
             materialized,
             #[cfg(test)]
             lookup_bytes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Bring the entry of the resource the access-control document `iri` governs in line with
+    /// `graph`, after a write to that document. The bounds on stored targets only widen.
+    pub(crate) fn update(&mut self, graph: &Graph, iri: &str) {
+        let target = crate::loader::control_target(iri);
+        let Some(depth) = target_depth(target, self.budget) else {
+            return;
+        };
+        // As in [`AclIndex::build`]: an own .acl precedes an .acr.
+        let own = [ACL_SUFFIX, ACR_SUFFIX]
+            .map(|suffix| NamedNode::new_unchecked(format!("{target}{suffix}")))
+            .into_iter()
+            .find(|n| graph.named_graph(&n.clone().into()).is_some());
+        match own {
+            Some(own) => {
+                self.max_target_depth = self.max_target_depth.max(depth);
+                self.max_target_len = self.max_target_len.max(target.len());
+                self.control.insert(target.to_owned(), own);
+            }
+            None => {
+                self.control.remove(target);
+            }
         }
     }
 
@@ -389,6 +406,18 @@ impl AclIndex {
         }
         None
     }
+}
+
+/// The containers above the control target `target`; `None` for one past the resource name
+/// caps, which no resource admitted to the view can name.
+fn target_depth(target: &str, budget: crate::AuthBudget) -> Option<usize> {
+    if target.len() > budget.max_resource_iri_bytes {
+        return None;
+    }
+    let depth = parent_iris(target)
+        .take(budget.max_resource_path_depth.saturating_add(1))
+        .count();
+    (depth <= budget.max_resource_path_depth).then_some(depth)
 }
 
 /// Compute the decision for one `(session, resource, mode)` against a prebuilt index +

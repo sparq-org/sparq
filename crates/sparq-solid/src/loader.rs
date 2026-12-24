@@ -153,7 +153,7 @@ fn term_names_minted_iri(x: &Term) -> bool {
 /// an ACL naming a group document, trusts whoever may edit that document, as in Solid.
 /// Pointing at a document is the owner's choice; what this check removes is a document
 /// describing nodes it does not define.
-fn admits(t: &[Term; 3], graph_iri: &str) -> bool {
+pub(crate) fn admits(t: &[Term; 3], graph_iri: &str) -> bool {
     !is_reserved_derivation_predicate(t)
         && !names_reserved_principal(t)
         && !names_minted_iri(t)
@@ -599,6 +599,24 @@ pub(crate) fn install_named_view(graph: &mut Graph, name: Term, view: Graph) -> 
     }
 }
 
+/// Apply a delta to the installed `<urn:sparq:auth>`, `Ok(false)`, changing nothing, when there
+/// is none. The delta is logged when the dataset has a durable root.
+pub(crate) fn apply_view_delta(
+    graph: &mut Graph,
+    inserts: &[[Term; 3]],
+    deletes: &[[Term; 3]],
+) -> Result<bool, String> {
+    let name = Term::NamedNode(NamedNode::new_unchecked(crate::AUTH_GRAPH));
+    let Some(slot) = graph.named_graph_index(&name) else {
+        return Ok(false);
+    };
+    if !(inserts.is_empty() && deletes.is_empty()) {
+        view_write_fault()?;
+        graph.apply_delta_to_named(slot, inserts, deletes)?;
+    }
+    Ok(true)
+}
+
 /// Empties writable in-memory reserved slots when removal did not complete, preserving their
 /// positions. Durable slots stay in place; the caller disables the authorization view until
 /// materialization succeeds.
@@ -638,10 +656,20 @@ const SPECIAL_AGENTS: [&str; 5] = [
     "http://www.w3.org/ns/auth/acl#AuthenticatedAgent",
 ];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum System {
     Wac,
     Acp,
+}
+
+impl System {
+    /// The name suffix of the control documents the system reads.
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            System::Wac => ACL_SUFFIX,
+            System::Acp => ACR_SUFFIX,
+        }
+    }
 }
 
 /// Keep admission diagnostics distinct from a failed materialization: no write or
@@ -788,6 +816,39 @@ fn xsd_true() -> Term {
     ))
 }
 
+/// The stored graphs one assembly reads.
+pub(crate) enum Source<'g> {
+    /// The whole store.
+    Store(&'g Graph),
+    /// The part of the store one origin's slice of the view depends on
+    /// ([`crate::scoped`]).
+    Origin {
+        /// The resource graphs at the origin and every stored document of its closure
+        /// ([`crate::deps::ControlDeps::closure`]), by name.
+        graphs: Vec<(&'g str, &'g Graph)>,
+        /// Whether some control document of the store is rejected for a triple of its own.
+        any_inadmissible: bool,
+    },
+}
+
+impl<'g> Source<'g> {
+    /// The named graphs to read, in no particular order.
+    fn graphs(&self) -> Box<dyn Iterator<Item = (&'g str, &'g Graph)> + '_> {
+        match self {
+            Source::Store(graph) => Box::new(named_graphs(graph)),
+            Source::Origin { graphs, .. } => Box::new(graphs.iter().copied()),
+        }
+    }
+}
+
+/// The graphs of `graph` an IRI names.
+pub(crate) fn named_graphs(graph: &Graph) -> impl Iterator<Item = (&str, &Graph)> {
+    graph
+        .named()
+        .iter()
+        .filter_map(|(n, g)| Some((graph_iri(n)?, g)))
+}
+
 /// Assemble the full fact set: structural facts + the access-control graphs +
 /// (ACP only) the TRUSTED per-resource creator/owner facts from `provenance` and the
 /// TRUSTED verified-credential holdings from `credentials`.
@@ -803,7 +864,7 @@ fn xsd_true() -> Term {
 /// `acp:vc`. Its `<webid> solidx:holdsVc <requirement>` facts are synthesized HERE and
 /// nowhere else. WAC has no credential vocabulary, so `credentials` is ignored for it.
 pub(crate) fn assemble_facts(
-    graph: &Graph,
+    source: &Source<'_>,
     system: System,
     provenance: &AccessProvenance,
     credentials: &VerifiedCredentials,
@@ -811,7 +872,7 @@ pub(crate) fn assemble_facts(
 ) -> Result<Vec<[Term; 3]>, String> {
     meter.checkpoint()?;
     let mut out: Vec<[Term; 3]> = Vec::new();
-    let suffix = if system == System::Wac { ACL_SUFFIX } else { ACR_SUFFIX };
+    let suffix = system.suffix();
     let own_pred = if system == System::Wac { "ownAcl" } else { "ownAcr" };
     let is_resource = named(&format!("{SOLIDX_NS}isResource"));
     let owns = named(&format!("{SOLIDX_NS}{own_pred}"));
@@ -824,7 +885,7 @@ pub(crate) fn assemble_facts(
     // charged before their container chains are built: the enumeration's cost grows with
     // the pod's resource IRIs rather than with its documents' bytes or its fact count, so
     // neither of the budgets checked after this one bounds it.
-    let (resources, control_graphs) = enumerate(graph, suffix, Some(meter))?;
+    let (resources, control_graphs) = enumerate(source.graphs(), suffix, Some(meter))?;
     // Under the input budget: each document's terms are charged as they are read, so the
     // whole set is never materialized past it (sq-7159 follow-up, `crate::AuthBudget`).
     let mut documents = Vec::new();
@@ -897,7 +958,13 @@ pub(crate) fn assemble_facts(
     // resource whose own ACL was accepted, so the index can tell which ACL governs any
     // resource, stored or not, and withhold every grant source from those a rejected ACL
     // governs.
-    if system == System::Wac && !rejected.is_empty() {
+    let mark = match source {
+        Source::Store(_) => !rejected.is_empty(),
+        Source::Origin {
+            any_inadmissible, ..
+        } => *any_inadmissible,
+    };
+    if system == System::Wac && mark {
         for (iri, _) in &control_graphs {
             let r = &iri[..iri.len() - suffix.len()];
             let mark = if rejected.contains(iri) {
@@ -960,11 +1027,10 @@ pub(crate) fn assemble_facts(
         }
     }
     if system == System::Wac {
-        for (batch, (name, sub)) in graph.named().iter().enumerate() {
+        for (batch, (iri, sub)) in source.graphs().enumerate() {
             if batch % 64 == 0 {
                 meter.checkpoint()?;
             }
-            let Some(iri) = graph_iri(name) else { continue };
             // Same reserved-space skip as the resource pass above: a forged
             // `<urn:sparq:…>` graph named by an `acl:agentGroup` must never be read.
             if iri.starts_with(RESERVED_PREFIX)
@@ -1082,7 +1148,7 @@ pub(crate) fn assemble_facts_default(
     credentials: &VerifiedCredentials,
 ) -> Result<Vec<[Term; 3]>, String> {
     assemble_facts(
-        graph,
+        &Source::Store(graph),
         system,
         provenance,
         credentials,
@@ -1098,13 +1164,13 @@ pub(crate) fn assemble_facts_default(
 /// go from the source [`Graph`] to the caller's dictionary without ever becoming text.
 pub(crate) fn assemble_input_ids(
     dict: &mut Dict,
-    graph: &Graph,
+    source: &Source<'_>,
     system: System,
     provenance: &AccessProvenance,
     credentials: &VerifiedCredentials,
     meter: &mut AuthLedger,
 ) -> Result<Vec<[Id; 3]>, String> {
-    let facts = assemble_facts(graph, system, provenance, credentials, meter)?;
+    let facts = assemble_facts(source, system, provenance, credentials, meter)?;
     let mut ids = Vec::new();
     meter.reserve(&mut ids, facts.len(), Dim::Nodes)?;
     for batch in facts.chunks(256) {
@@ -1137,7 +1203,7 @@ pub(crate) fn assemble_input(
 ) -> Result<String, String> {
     use std::fmt::Write;
     let facts = assemble_facts(
-        graph,
+        &Source::Store(graph),
         system,
         provenance,
         credentials,
@@ -1182,23 +1248,25 @@ pub(crate) fn referenced_group_docs(graph: &Graph) -> FxHashSet<String> {
     let mut docs: FxHashSet<String> = FxHashSet::default();
     for (name, sub) in graph.named().iter() {
         let Some(iri) = graph_iri(name) else { continue };
-        if iri.starts_with(RESERVED_PREFIX)
-            || !(iri.ends_with(ACL_SUFFIX) || iri.ends_with(ACR_SUFFIX))
-        {
+        if iri.starts_with(RESERVED_PREFIX) || !is_control_graph(iri) {
             continue;
         }
-        for t in graph_triples(sub) {
-            let (Term::NamedNode(p), Term::NamedNode(o)) = (&t[1], &t[2]) else { continue };
-            if p.as_str() != ACL_AGENT_GROUP {
-                continue;
-            }
-            let doc = group_doc_of(o.as_str());
-            if !doc.starts_with(RESERVED_PREFIX) {
-                docs.insert(doc.to_owned());
-            }
-        }
+        docs.extend(group_docs_in(&graph_triples(sub)).map(str::to_owned));
     }
     docs
+}
+
+/// The group documents `triples` name as `acl:agentGroup` values, outside the reserved space.
+pub(crate) fn group_docs_in(triples: &[[Term; 3]]) -> impl Iterator<Item = &str> {
+    triples
+        .iter()
+        .filter_map(|t| match (&t[1], &t[2]) {
+            (Term::NamedNode(p), Term::NamedNode(o)) if p.as_str() == ACL_AGENT_GROUP => {
+                Some(group_doc_of(o.as_str()))
+            }
+            _ => None,
+        })
+        .filter(|doc| !doc.starts_with(RESERVED_PREFIX))
 }
 
 /// Admit the lexical copy before inserting a new generated name.
@@ -1280,25 +1348,24 @@ type Enumerated<'g> = (FxHashSet<String>, Vec<(&'g str, &'g Graph)>);
 /// it). The materializer and the store's provenance pruning both use this, so trusted
 /// creator/owner facts are stated for exactly the resources the view holds.
 ///
-/// `meter`, when given, is the input budget of the materialization this enumeration feeds:
+/// `graphs` are the stored graphs to consider ([`Source`]). `meter`, when given, is the input budget of the materialization this enumeration feeds:
 /// the resources it walks are charged against it ([`crate::AuthBudget`]) BEFORE their
 /// container chains are built, so a pod cannot be made to spend unbounded memory here on
 /// the way to a budget that only bounds what comes after. A caller with no budget to charge
 /// (the store's own provenance pruning, over names it already holds) passes `None`.
 fn enumerate<'g>(
-    graph: &'g Graph,
+    graphs: impl Iterator<Item = (&'g str, &'g Graph)>,
     suffix: &str,
     mut meter: Option<&mut AuthLedger>,
 ) -> Result<Enumerated<'g>, String> {
     let mut resources: FxHashSet<String> = FxHashSet::default();
     let mut control_graphs: Vec<(&str, &Graph)> = Vec::new(); // (name, sub)
-    for (batch, (name, sub)) in graph.named().iter().enumerate() {
+    for (batch, (iri, sub)) in graphs.enumerate() {
         if batch % 64 == 0 {
             if let Some(meter) = meter.as_deref() {
                 meter.checkpoint()?;
             }
         }
-        let Some(iri) = graph_iri(name) else { continue };
         // Skip the whole reserved space (`<urn:sparq:auth>` included): a graph there is
         // never reasoning input. [`strip_reserved_graphs`] also drops these from the
         // dataset, but assembly must not DEPEND on that having run first — the
@@ -1325,7 +1392,7 @@ fn enumerate<'g>(
 }
 
 /// Whether the stored graph `iri` is an access-control document.
-fn is_control_graph(iri: &str) -> bool {
+pub(crate) fn is_control_graph(iri: &str) -> bool {
     iri.ends_with(ACL_SUFFIX) || iri.ends_with(ACR_SUFFIX)
 }
 
@@ -1353,7 +1420,7 @@ pub(crate) fn control_target(iri: &str) -> &str {
 /// and neither it nor its control document takes part in the auth view. (The parent rule's
 /// textual scrape of `https://pod.ex/` yields `https://`; [`parent_iri`] already stops at the
 /// authority root.)
-fn is_resource_graph(iri: &str) -> bool {
+pub(crate) fn is_resource_graph(iri: &str) -> bool {
     !iri.starts_with(RESERVED_PREFIX)
         && !iri.starts_with(SKOLEM_PREFIX)
         && !is_control_graph(iri)
@@ -1549,11 +1616,18 @@ impl<'a> ResourceGraphs<'a> {
 /// `acp:OwnerAgent`: whether an ACP view built from it depends on the trusted provenance.
 pub(crate) fn control_documents_name_provenance(graph: &Graph) -> bool {
     graph.named().iter().any(|(name, g)| {
-        graph_iri(name).is_some_and(|iri| iri.ends_with(ACR_SUFFIX))
-            && graph_triples(g).iter().any(|t| {
-                matches!(&t[2], Term::NamedNode(o) if SPECIAL_AGENTS[2..4].contains(&o.as_str()))
-            })
+        graph_iri(name).is_some_and(|iri| {
+            iri.ends_with(ACR_SUFFIX) && names_provenance(iri, &graph_triples(g))
+        })
     })
+}
+
+/// [`control_documents_name_provenance`] for one document `iri` holding `triples`.
+pub(crate) fn names_provenance(iri: &str, triples: &[[Term; 3]]) -> bool {
+    iri.ends_with(ACR_SUFFIX)
+        && triples.iter().any(
+            |t| matches!(&t[2], Term::NamedNode(o) if SPECIAL_AGENTS[2..4].contains(&o.as_str())),
+        )
 }
 
 /// The auth view's resources in `graph` (see [`enumerate`]), charged against `meter`.
@@ -1568,7 +1642,7 @@ pub(crate) fn resources(
     graph: &Graph,
     meter: &mut AuthLedger,
 ) -> Result<FxHashSet<String>, String> {
-    Ok(enumerate(graph, ACR_SUFFIX, Some(meter))?.0)
+    Ok(enumerate(named_graphs(graph), ACR_SUFFIX, Some(meter))?.0)
 }
 
 /// Whether `iri` is exactly a bare `scheme://` or `scheme:/` with no authority — above

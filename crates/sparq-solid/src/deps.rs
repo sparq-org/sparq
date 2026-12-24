@@ -5,12 +5,13 @@
 //! an `acl:agentGroup` names. The loader keeps a document's triple only when it describes one
 //! of the document's own nodes (`loader::admits`): a blank node, which it skolemizes per
 //! document, or an IRI whose fragment-stripped document is the document itself. Two documents'
-//! facts therefore meet only where one names a node of the other, so a document depends on
-//! the document of every IRI it names, in any position. [`ControlDeps::build`] follows those
-//! references to a fixpoint. A reference counts whether or not its document exists: an ACP
-//! reference to a document the loader does not read withholds the referrer, and a WAC group
-//! document grants once it is created, so creating either must reach the referrer through
-//! [`ControlDeps::reverse`].
+//! facts therefore meet only where one names a node of the other, so a control document depends
+//! on every control document it names, in any position, and on the group documents its
+//! `acl:agentGroup` values name, followed to a fixpoint. A group document contributes only the
+//! members of its own groups, so nothing it names is followed. A reference counts whether or
+//! not its document exists: an ACP reference to a document the loader does not read withholds
+//! the referrer, and a WAC group document grants once it is created, so creating either must
+//! reach the referrer through [`ControlDeps::dependents`].
 //!
 //! Outside the index, by construction:
 //! - the container hierarchy (WAC inheritance, ACP member access controls, withheld
@@ -19,9 +20,10 @@
 //!   [`ControlDeps::closure`] takes every control document at the origin, and every one that
 //!   governs a resource there (a resource with no path, `https://a.ex`, has its control
 //!   document `https://a.ex.acl` at another origin);
-//! - the trusted creator/owner and credential channels, which are not document content;
-//! - the global residue, which a scoped materializer carries outside every origin's slice
-//!   (design record §3.2, §4): the candidate seeds (`solidx:isCandAgent`, `isCandClient`,
+//! - the trusted creator/owner and credential channels, and the bridged ODRL and trust grants
+//!   installed on top of the view, none of which is document content;
+//! - the global residue, which the scoped materializer ([`crate::scoped`]) carries outside
+//!   every origin's slice (design record §3.2, §4): the candidate seeds (`solidx:isCandAgent`, `isCandClient`,
 //!   `isCandIssuer`) that every policy adds to and every lattice-top matcher reads, with the
 //!   matcher accept-set facts they widen in the view (decision-inert by the record's §2.3),
 //!   and the WAC `auth:acceptedAcl` marks the loader puts on every resource with an accepted
@@ -35,94 +37,249 @@
 //! The tests' `check_closures` checks the whole claim on a WAC and an ACP pod.
 
 use crate::loader::{
-    control_target, graph_iri, graph_triples, group_doc_of, iri_origin, reads_as_control,
-    referenced_group_docs, System, ACL_SUFFIX, ACR_SUFFIX,
+    self, control_target, graph_iri, graph_triples, group_doc_of, iri_origin, reads_as_control,
+    System,
 };
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
 
-/// The dependency graph between the reasoning-input documents of one access-control system.
+/// What the index keeps of one stored access-control document.
 #[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlDoc {
+    /// The other reasoning-input documents it names directly, stored or not: control
+    /// documents of the index's system and, for WAC, the group documents of its
+    /// `acl:agentGroup` values. Empty for a document the system does not read.
+    refs: FxHashSet<String>,
+    /// The documents its `acl:agentGroup` values name, whatever the system (see
+    /// [`loader::referenced_group_docs`]).
+    groups: FxHashSet<String>,
+    /// The loader reads it and rejects it for a triple of its own.
+    inadmissible: bool,
+    /// It names `acp:CreatorAgent` or `acp:OwnerAgent` in an `.acr`.
+    provenance: bool,
+}
+
+impl ControlDoc {
+    /// The entry of the access-control document `iri` with content `triples`.
+    pub(crate) fn read(iri: &str, triples: &[[Term; 3]], system: System) -> Self {
+        let groups: FxHashSet<String> = loader::group_docs_in(triples).map(str::to_owned).collect();
+        let mut refs = FxHashSet::default();
+        let read = reads_as_control(iri, system.suffix());
+        if read {
+            for x in triples.iter().flatten() {
+                named_documents(x, &mut |doc| {
+                    if doc != iri && reads_as_control(doc, system.suffix()) && !refs.contains(doc) {
+                        refs.insert(doc.to_owned());
+                    }
+                });
+            }
+            if system == System::Wac {
+                refs.extend(groups.iter().filter(|g| *g != iri).cloned());
+            }
+        }
+        ControlDoc {
+            refs,
+            groups,
+            inadmissible: read && triples.iter().any(|t| !loader::admits(t, iri)),
+            provenance: loader::names_provenance(iri, triples),
+        }
+    }
+}
+
+/// The entries a write changes, by document: `None` for one it removed.
+pub(crate) type Changed = FxHashMap<String, Option<ControlDoc>>;
+
+/// The references between the stored access-control documents, as one access-control system
+/// reads them. Kept up to date one document at a time ([`ControlDeps::apply`]), so a write
+/// costs the documents it changes; what a document depends on is walked on demand.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ControlDeps {
-    /// Stored control document → every other document its grants can depend on, stored or not.
-    pub forward: FxHashMap<String, FxHashSet<String>>,
-    /// Document → every stored control document that depends on it.
-    pub reverse: FxHashMap<String, FxHashSet<String>>,
+    system: System,
+    /// Every stored access-control document, of either system, outside the reserved space.
+    docs: FxHashMap<String, ControlDoc>,
+    /// Document, stored or not → the stored documents that name it directly.
+    referrers: FxHashMap<String, FxHashSet<String>>,
 }
 
 impl ControlDeps {
-    /// The dependencies among `graph`'s reasoning-input documents for `system`.
+    /// The references among `graph`'s access-control documents, as `system` reads them.
     pub(crate) fn build(graph: &Graph, system: System) -> Self {
-        let suffix = if system == System::Wac {
-            ACL_SUFFIX
-        } else {
-            ACR_SUFFIX
+        let mut deps = ControlDeps {
+            system,
+            docs: FxHashMap::default(),
+            referrers: FxHashMap::default(),
         };
-        // Every group document a control document names, stored or not (an over-approximation:
-        // the loader reads only those an accepted ACL names).
-        let groups = if system == System::Wac {
-            referenced_group_docs(graph)
-        } else {
-            FxHashSet::default()
-        };
-        // A document a write to it alone can make the reasoner read.
-        let input = |iri: &str| reads_as_control(iri, suffix) || groups.contains(iri);
-        // Each stored input document → the other input documents it names.
-        let mut refs: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
         for (name, sub) in graph.named() {
-            let Some(iri) = graph_iri(name).filter(|iri| input(iri)) else {
-                continue;
-            };
-            let named = refs.entry(iri.to_owned()).or_default();
-            for t in graph_triples(sub) {
-                for x in &t {
-                    named_documents(x, &mut |doc| {
-                        if doc != iri && input(doc) && !named.contains(doc) {
-                            named.insert(doc.to_owned());
-                        }
-                    });
-                }
+            if let Some(iri) = graph_iri(name).filter(|iri| is_indexed(iri)) {
+                deps.set(
+                    iri,
+                    Some(ControlDoc::read(iri, &graph_triples(sub), system)),
+                );
             }
-        }
-
-        let mut deps = ControlDeps::default();
-        for control in refs.keys().filter(|d| reads_as_control(d, suffix)) {
-            let mut seen: FxHashSet<&str> = FxHashSet::default();
-            let mut todo = vec![control.as_str()];
-            while let Some(d) = todo.pop() {
-                for n in refs.get(d).into_iter().flatten() {
-                    if n != control && seen.insert(n) {
-                        todo.push(n);
-                    }
-                }
-            }
-            for d in &seen {
-                deps.reverse
-                    .entry((*d).to_owned())
-                    .or_default()
-                    .insert(control.clone());
-            }
-            deps.forward.insert(
-                control.clone(),
-                seen.into_iter().map(str::to_owned).collect(),
-            );
         }
         deps
     }
 
+    /// The system whose view the index describes.
+    pub(crate) fn system(&self) -> System {
+        self.system
+    }
+
+    /// Install the entries of `changed`.
+    pub(crate) fn apply(&mut self, changed: Changed) {
+        for (doc, entry) in changed {
+            self.set(&doc, entry);
+        }
+    }
+
+    fn set(&mut self, doc: &str, entry: Option<ControlDoc>) {
+        for r in self.docs.remove(doc).into_iter().flat_map(|old| old.refs) {
+            if let Some(from) = self.referrers.get_mut(&r) {
+                from.remove(doc);
+                if from.is_empty() {
+                    self.referrers.remove(&r);
+                }
+            }
+        }
+        if let Some(entry) = entry {
+            for r in &entry.refs {
+                self.referrers
+                    .entry(r.clone())
+                    .or_default()
+                    .insert(doc.to_owned());
+            }
+            self.docs.insert(doc.to_owned(), entry);
+        }
+    }
+
+    /// The entry of `doc` once `changed` is applied.
+    fn entry<'a>(&'a self, changed: &'a Changed, doc: &str) -> Option<&'a ControlDoc> {
+        match changed.get(doc) {
+            Some(entry) => entry.as_ref(),
+            None => self.docs.get(doc),
+        }
+    }
+
+    /// The stored control documents whose grants can depend on `doc`, itself apart, in the
+    /// state before `changed`, the state after it, or both. A write needs both: one that
+    /// drops a reference is seen only before it, one that adds a reference only after it.
+    pub(crate) fn dependents<'a>(
+        &'a self,
+        changed: &'a Changed,
+        doc: &'a str,
+    ) -> FxHashSet<&'a str> {
+        let added = |d: &str| -> Vec<&'a str> {
+            changed
+                .iter()
+                .filter(|(_, e)| e.as_ref().is_some_and(|e| e.refs.contains(d)))
+                .map(|(from, _)| from.as_str())
+                .collect()
+        };
+        reachable(doc, |d| {
+            let stored = self.referrers.get(d).into_iter().flatten();
+            stored.map(String::as_str).chain(added(d)).collect()
+        })
+    }
+
     /// `closure(O)` of the design record: the documents `origin`'s slice of the auth view can
-    /// depend on, being every stored control document at `origin` or governing a resource at
-    /// `origin`, and everything each depends on. A write to a document also changes its own
-    /// origin's slice, in here or not.
-    pub(crate) fn closure(&self, origin: &str) -> FxHashSet<&str> {
-        self.forward
+    /// depend on once `changed` is applied, being every stored control document at `origin` or
+    /// governing a resource at `origin`, and everything each depends on, stored or not.
+    ///
+    /// It answers which documents to read for `origin`, not which origins a write changes: a
+    /// write to a control document changes its own origin's slice and its governed resource's
+    /// origin's ([`own_origins`]), whether or not an index built before it lists the document,
+    /// and those of its [`ControlDeps::dependents`].
+    pub(crate) fn closure<'a>(&'a self, changed: &'a Changed, origin: &str) -> FxHashSet<&'a str> {
+        let mut out = FxHashSet::default();
+        let stored = self.docs.keys().filter(|d| !changed.contains_key(*d));
+        let written = changed.iter().filter(|(_, e)| e.is_some()).map(|(d, _)| d);
+        for d in stored.chain(written).map(String::as_str) {
+            if reads_as_control(d, self.system.suffix()) && own_origins(d).contains(&origin) {
+                out.insert(d);
+                out.extend(self.depends_on(changed, d));
+            }
+        }
+        out
+    }
+
+    /// Every other document the grants of `doc` can depend on, stored or not, once `changed`
+    /// is applied.
+    fn depends_on<'a>(&'a self, changed: &'a Changed, doc: &'a str) -> FxHashSet<&'a str> {
+        reachable(doc, |d| {
+            let refs = self.entry(changed, d).into_iter().flat_map(|e| &e.refs);
+            refs.map(String::as_str).collect()
+        })
+    }
+
+    /// Whether the loader rejects some stored control document for a triple of its own, once
+    /// `changed` is applied.
+    pub(crate) fn any_inadmissible(&self, changed: &Changed) -> bool {
+        self.any(changed, |e| e.inadmissible)
+    }
+
+    /// Whether some stored `.acr` names a creator or owner agent.
+    pub(crate) fn any_provenance(&self) -> bool {
+        self.any(&Changed::default(), |e| e.provenance)
+    }
+
+    fn any(&self, changed: &Changed, holds: impl Fn(&ControlDoc) -> bool) -> bool {
+        let kept = self.docs.iter().filter(|(d, _)| !changed.contains_key(*d));
+        kept.map(|(_, e)| e)
+            .chain(changed.values().flatten())
+            .any(holds)
+    }
+
+    /// Whether some stored control document names `doc`.
+    pub(crate) fn is_named(&self, doc: &str) -> bool {
+        self.referrers.contains_key(doc)
+    }
+
+    /// Whether installing `changed` changes the group documents some document names.
+    pub(crate) fn changes_groups(&self, changed: &Changed) -> bool {
+        fn groups(e: Option<&ControlDoc>) -> Option<&FxHashSet<String>> {
+            e.map(|e| &e.groups).filter(|g| !g.is_empty())
+        }
+        changed
             .iter()
-            .filter(|(d, _)| iri_origin(d) == origin || iri_origin(control_target(d)) == origin)
-            .flat_map(|(d, on)| std::iter::once(d).chain(on))
-            .map(String::as_str)
+            .any(|(doc, new)| groups(self.docs.get(doc)) != groups(new.as_ref()))
+    }
+
+    /// The group documents the stored access-control documents name
+    /// ([`loader::referenced_group_docs`]).
+    pub(crate) fn group_docs(&self) -> FxHashSet<String> {
+        self.docs
+            .values()
+            .flat_map(|e| &e.groups)
+            .cloned()
             .collect()
     }
+}
+
+/// Whether the index keeps an entry for the stored graph `iri`.
+pub(crate) fn is_indexed(iri: &str) -> bool {
+    loader::is_control_graph(iri) && !iri.starts_with(loader::RESERVED_PREFIX)
+}
+
+/// The origins whose slices a write to the control document `doc` changes by itself: its own
+/// and its governed resource's. They differ for a resource with no path (`https://a.ex`,
+/// governed by `https://a.ex.acl`).
+pub(crate) fn own_origins(doc: &str) -> [&str; 2] {
+    [iri_origin(doc), iri_origin(control_target(doc))]
+}
+
+/// Everything reached from `start` by one or more `next` steps, except `start` itself.
+fn reachable<'a>(start: &'a str, next: impl Fn(&'a str) -> Vec<&'a str>) -> FxHashSet<&'a str> {
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
+    let mut todo = vec![start];
+    while let Some(d) = todo.pop() {
+        for n in next(d) {
+            if n != start && seen.insert(n) {
+                todo.push(n);
+            }
+        }
+    }
+    seen
 }
 
 /// Call `f` with the document of every IRI in `t`: itself, a literal's datatype, or one inside
@@ -143,6 +300,7 @@ fn named_documents(t: &Term, f: &mut impl FnMut(&str)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::referenced_group_docs;
     use oxrdf::NamedNode;
     use std::collections::BTreeSet;
 
@@ -150,7 +308,32 @@ mod tests {
         ControlDeps::build(&Graph::load_dataset(nq, "nquads").expect("loads"), system)
     }
 
-    fn set(xs: &[&str]) -> FxHashSet<String> {
+    /// What `doc` depends on, and what depends on it, as stored.
+    fn on(d: &ControlDeps, doc: &str) -> BTreeSet<String> {
+        let none = Changed::default();
+        d.depends_on(&none, doc)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn by(d: &ControlDeps, doc: &str) -> BTreeSet<String> {
+        let none = Changed::default();
+        d.dependents(&none, doc)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn closure(d: &ControlDeps, origin: &str) -> BTreeSet<String> {
+        let none = Changed::default();
+        d.closure(&none, origin)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn set(xs: &[&str]) -> BTreeSet<String> {
         xs.iter().map(|x| (*x).to_owned()).collect()
     }
 
@@ -162,8 +345,9 @@ mod tests {
     #[test]
     fn a_pod_that_references_nothing_depends_on_nothing() {
         let d = deps(&crate::wac_fixture(), System::Wac);
-        assert!(!d.forward.is_empty());
-        for (acl, on) in &d.forward {
+        assert!(!d.docs.is_empty());
+        for acl in d.docs.keys() {
+            let on = on(&d, acl);
             assert!(on.iter().all(|x| !x.ends_with(".acl")), "{acl} -> {on:?}");
         }
     }
@@ -177,10 +361,10 @@ mod tests {
              <https://g.ex/team#t> <{VCARD}hasMember> <https://m.ex/me> <https://g.ex/team> .\n"
         );
         let d = deps(&nq, System::Wac);
-        assert_eq!(d.forward["https://a.ex/.acl"], set(&["https://g.ex/team"]));
-        assert_eq!(d.forward["https://c.ex/.acl"], set(&[]));
+        assert_eq!(on(&d, "https://a.ex/.acl"), set(&["https://g.ex/team"]));
+        assert_eq!(on(&d, "https://c.ex/.acl"), set(&[]));
         assert_eq!(
-            d.reverse["https://g.ex/team"],
+            by(&d, "https://g.ex/team"),
             set(&["https://a.ex/.acl", "https://b.ex/.acl"])
         );
     }
@@ -196,23 +380,22 @@ mod tests {
         );
         let d = deps(&nq, System::Acp);
         assert_eq!(
-            d.forward["https://b.ex/.acr"],
+            on(&d, "https://b.ex/.acr"),
             set(&["https://a.ex/.acr", "https://m.ex/.acr"])
         );
-        assert_eq!(d.forward["https://a.ex/.acr"], set(&["https://m.ex/.acr"]));
+        assert_eq!(on(&d, "https://a.ex/.acr"), set(&["https://m.ex/.acr"]));
         assert_eq!(
-            d.forward["https://z.ex/.acr"],
+            on(&d, "https://z.ex/.acr"),
             set(&[]),
             "naming the same agent links nothing"
         );
         assert_eq!(
-            d.reverse["https://m.ex/.acr"],
+            by(&d, "https://m.ex/.acr"),
             set(&["https://a.ex/.acr", "https://b.ex/.acr"])
         );
-        let closure: BTreeSet<&str> = d.closure("https://b.ex").into_iter().collect();
         assert_eq!(
-            closure,
-            BTreeSet::from([
+            closure(&d, "https://b.ex"),
+            set(&[
                 "https://a.ex/.acr",
                 "https://b.ex/.acr",
                 "https://m.ex/.acr"
@@ -229,14 +412,14 @@ mod tests {
              <https://c.ex/.acr#c> <{ACP}apply> <https://x.ex/policies#pol> <https://c.ex/.acr> .\n"
         );
         let d = deps(&acp, System::Acp);
-        assert_eq!(d.forward["https://c.ex/.acr"], set(&["https://x.ex/.acr"]));
-        assert_eq!(d.reverse["https://x.ex/.acr"], set(&["https://c.ex/.acr"]));
+        assert_eq!(on(&d, "https://c.ex/.acr"), set(&["https://x.ex/.acr"]));
+        assert_eq!(by(&d, "https://x.ex/.acr"), set(&["https://c.ex/.acr"]));
         let wac = format!(
             "<https://c.ex/.acl#r> <{ACL}agentGroup> <https://h.ex/team#t> <https://c.ex/.acl> .\n"
         );
         let d = deps(&wac, System::Wac);
-        assert_eq!(d.forward["https://c.ex/.acl"], set(&["https://h.ex/team"]));
-        assert_eq!(d.reverse["https://h.ex/team"], set(&["https://c.ex/.acl"]));
+        assert_eq!(on(&d, "https://c.ex/.acl"), set(&["https://h.ex/team"]));
+        assert_eq!(by(&d, "https://h.ex/team"), set(&["https://c.ex/.acl"]));
     }
 
     #[test]
@@ -246,8 +429,8 @@ mod tests {
              <https://p.ex/.acr#pol> <{ACP}allow> <{ACL}Read> <https://p.ex/.acr> .\n"
         );
         let wac = deps(&nq, System::Wac);
-        assert_eq!(wac.forward["https://a.ex/.acl"], set(&[]));
-        assert!(!wac.forward.contains_key("https://p.ex/.acr"));
+        assert_eq!(on(&wac, "https://a.ex/.acl"), set(&[]));
+        assert_eq!(closure(&wac, "https://p.ex"), set(&[]));
     }
 
     /// Documents that name each other, or themselves, each depend on the others and never on
@@ -267,8 +450,8 @@ mod tests {
             "https://c.ex/.acr",
         );
         for (doc, others) in [(a, [b, c]), (b, [a, c]), (c, [a, b])] {
-            assert_eq!(d.forward[doc], set(&others), "{doc}");
-            assert_eq!(d.reverse[doc], set(&others), "{doc}");
+            assert_eq!(on(&d, doc), set(&others), "{doc}");
+            assert_eq!(by(&d, doc), set(&others), "{doc}");
         }
     }
 
@@ -280,12 +463,55 @@ mod tests {
             "<https://q.ex.acr#c> <{ACP}apply> <https://p.ex/.acr#p> <https://q.ex.acr> .\n"
         );
         let d = deps(&nq, System::Acp);
-        let closure: BTreeSet<&str> = d.closure("https://q.ex").into_iter().collect();
         assert_eq!(
-            closure,
-            BTreeSet::from(["https://p.ex/.acr", "https://q.ex.acr"])
+            closure(&d, "https://q.ex"),
+            set(&["https://p.ex/.acr", "https://q.ex.acr"])
         );
-        assert!(d.closure("https://q.ex.acr").contains("https://q.ex.acr"));
+        assert!(closure(&d, "https://q.ex.acr").contains("https://q.ex.acr"));
+        assert_eq!(
+            own_origins("https://q.ex.acr"),
+            ["https://q.ex.acr", "https://q.ex"]
+        );
+    }
+
+    /// Applying a write's entries leaves the index a build from the written store makes, and
+    /// before that a query sees the references of both states.
+    #[test]
+    fn an_applied_write_equals_a_rebuild_and_a_pending_one_shows_both_states() {
+        let line = |doc: &str, to: &str| format!("<{doc}#c> <{ACP}apply> <{to}#p> <{doc}> .\n");
+        let (a, b, c, d) = (
+            "https://a.ex/.acr",
+            "https://b.ex/.acr",
+            "https://c.ex/.acr",
+            "https://d.ex/.acr",
+        );
+        let before = [line(a, b), line(b, c), line(d, d)].concat();
+        let writes = [
+            // a's reference moves from b to d.
+            (a, [line(a, d), line(b, c), line(d, d)].concat()),
+            // b is removed.
+            (b, [line(a, b), line(d, d)].concat()),
+            // c is created, naming d.
+            (c, [&before, line(c, d).as_str()].concat()),
+        ];
+        for (doc, after) in writes {
+            let mut index = deps(&before, System::Acp);
+            let graph = Graph::load_dataset(&after, "nquads").expect("loads");
+            let changed = write(&graph, doc, System::Acp);
+            if doc == a {
+                assert!(index.dependents(&changed, b).contains(a), "dropped by it");
+                assert!(index.dependents(&changed, d).contains(a), "added by it");
+            }
+            index.apply(changed);
+            assert_eq!(index, deps(&after, System::Acp), "{doc}");
+        }
+    }
+
+    /// The change of `doc` to what `graph` holds.
+    fn write(graph: &Graph, doc: &str, system: System) -> Changed {
+        let name = Term::NamedNode(NamedNode::new_unchecked(doc));
+        let read = |g| ControlDoc::read(doc, &graph_triples(g), system);
+        Changed::from_iter([(doc.to_owned(), graph.named_graph(&name).map(read))])
     }
 
     const ALICE: &str = "https://alice.ex/me";
@@ -317,7 +543,7 @@ mod tests {
             // A resource with no path, governed from another origin's name.
             auth("https://q.ex.acl", "r", &agent(ALICE), "https://q.ex", &["Read"]),
             format!("<https://g.ex/team#t> <{VCARD}hasMember> <https://bob.ex/me> <https://g.ex/team> .\n"),
-            resources(&["https://a.ex/doc", "https://b.ex/doc", "https://c.ex/doc", "https://q.ex"]),
+            resources(&["https://a.ex/doc", "https://b.ex/doc", "https://c.ex/doc", "https://q.ex", "https://d.ex"]),
         ]
         .concat()
     }
@@ -522,6 +748,7 @@ mod tests {
             "https://c.ex/doc",
             "https://q.ex?v",
             "urn:x/y",
+            "https://d.ex",
         ])
     }
 
@@ -588,16 +815,15 @@ mod tests {
 
     /// The design record's acceptance property (§7, §8 P4): changing a document leaves every
     /// origin's slice of the auth view as it was, residue aside, unless the document is at that
-    /// origin or in its closure. Each input document of the pod, stored or only referenced, is
-    /// removed, made inadmissible, and given grant-relevant statements about each of its nodes.
+    /// origin or in its closure, and changes no slice but those of [`own_origins`] of the
+    /// document and of its dependents. Each input document of the pod, stored or only
+    /// referenced, is removed, made inadmissible, and given grant-relevant statements about
+    /// each of its nodes; and the resource with no path that has no control document gets one,
+    /// admissible or not.
     fn check_closures(nq: &str, system: System) {
         let graph = Graph::load_dataset(nq, "nquads").expect("loads");
         let index = ControlDeps::build(&graph, system);
-        let suffix = if system == System::Wac {
-            ACL_SUFFIX
-        } else {
-            ACR_SUFFIX
-        };
+        let suffix = system.suffix();
         let groups = referenced_group_docs(&graph);
         let input =
             |d: &str| reads_as_control(d, suffix) || (system == System::Wac && groups.contains(d));
@@ -618,8 +844,11 @@ mod tests {
                 }
             }
         }
+        let unwritten = format!("https://d.ex{suffix}");
+        let own = ["#r", "#c", "#p", "#m", ""].map(|f| format!("{unwritten}{f}"));
+        nodes.insert(unwritten.clone(), BTreeSet::from(own));
         let before = slices(nq, system);
-        let (mut cross, mut outside) = (0, 0);
+        let (mut cross, mut outside, mut created) = (0, 0, 0);
         for (doc, doc_nodes) in nodes.iter().filter(|(d, _)| input(d)) {
             let quad = |s: &str, p: &str, o: &str| format!("<{s}> <{p}> <{o}> <{doc}> .\n");
             let kept: String = nq
@@ -638,6 +867,21 @@ mod tests {
                     )
                 ),
             ];
+            if *doc == unwritten {
+                let [r, c, p, m, d] = ["#r", "#c", "#p", "#m", ""].map(|f| format!("{doc}{f}"));
+                let created = [
+                    quad(&r, RDF_TYPE, &format!("{ACL}Authorization")),
+                    quad(&r, &format!("{ACL}agent"), ALICE),
+                    quad(&r, &format!("{ACL}accessTo"), "https://d.ex"),
+                    quad(&r, &format!("{ACL}mode"), &format!("{ACL}Control")),
+                    quad(&d, &format!("{ACP}accessControl"), &c),
+                    quad(&c, &format!("{ACP}apply"), &p),
+                    quad(&p, &format!("{ACP}allow"), &format!("{ACL}Read")),
+                    quad(&p, &format!("{ACP}allOf"), &m),
+                    quad(&m, &format!("{ACP}agent"), ALICE),
+                ];
+                variants.push(format!("{nq}{}", created.concat()));
+            }
             for n in doc_nodes {
                 variants.push(format!(
                     "{nq}{}{}{}",
@@ -653,11 +897,28 @@ mod tests {
             }
             for variant in &variants {
                 let after = slices(variant, system);
+                let graph = Graph::load_dataset(variant, "nquads").expect("loads");
+                let (none, changed) = (Changed::default(), write(&graph, doc, system));
+                let mut reached = FxHashSet::default();
+                if reads_as_control(doc, suffix) {
+                    reached.extend(own_origins(doc));
+                }
+                for d in index.dependents(&changed, doc) {
+                    reached.extend(own_origins(d));
+                }
+                created += usize::from(*doc == unwritten && before != after);
                 for origin in before.keys().chain(after.keys()) {
+                    assert!(
+                        before.get(origin) == after.get(origin)
+                            || reached.contains(origin.as_str()),
+                        "{system:?}: changing <{doc}> changed {origin}'s slice, not among the \
+                         origins it reaches {reached:?}"
+                    );
                     if origin == iri_origin(doc) {
                         continue;
                     }
-                    let closure = index.closure(origin);
+                    let mut closure = index.closure(&none, origin);
+                    closure.extend(index.closure(&changed, origin));
                     let in_closure = closure.contains(doc.as_str());
                     if before.get(origin) != after.get(origin) {
                         assert!(
@@ -675,6 +936,10 @@ mod tests {
         assert!(
             cross > 0,
             "{system:?}: no cross-origin dependency exercised"
+        );
+        assert!(
+            created > 1,
+            "{system:?}: creating a control document changed nothing"
         );
         assert!(
             outside > 0,
