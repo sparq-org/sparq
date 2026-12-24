@@ -45,11 +45,6 @@ impl Line {
     pub(crate) fn canonical(&self) -> [[super::field::Canonical; 2]; 2] {
         [self.slope.canonical(), self.constant.canonical()]
     }
-
-    fn through(slope: Fp2, point: &G2) -> Self {
-        let constant = slope.mul(&point.x).sub(&point.y);
-        Self { slope, constant }
-    }
 }
 
 // The steps of the loop over the bits of X below the leading one: a doubling,
@@ -80,24 +75,45 @@ pub(crate) fn lines(q: &G2) -> Option<Vec<Line>> {
     walk(q).map(|(lines, _)| lines)
 }
 
+// The lines and the new point, with y' = constant - slope x', where the
+// constant is slope x - y.
 fn double(t: &mut G2) -> Option<Line> {
-    let square = t.x.square();
-    let numerator = square.double().add(&square);
-    let slope = numerator.mul(&t.y.double().invert()?);
-    let line = Line::through(slope, t);
-    let x = slope.square().sub(&t.x.double());
-    t.y = slope.mul(&t.x.sub(&x)).sub(&t.y);
-    t.x = x;
-    Some(line)
+    let [mut s, mut u] = [Fp2::ZERO; 2];
+    t.y.add_into(&t.y, &mut s);
+    let inverse = s.invert()?;
+    t.x.mul_into(&t.x, &mut s);
+    s.mul_into(&Fp2::new(Fp::from_small(3), Fp::ZERO), &mut u);
+    let mut slope = Fp2::ZERO;
+    u.mul_into(&inverse, &mut slope);
+    let mut x = Fp2::ZERO;
+    slope.mul_into(&slope, &mut s);
+    t.x.add_into(&t.x, &mut u);
+    s.sub_into(&u, &mut x);
+    Some(advance(t, slope, x))
 }
 
 fn sum(t: &mut G2, q: &G2) -> Option<Line> {
-    let slope = q.y.sub(&t.y).mul(&q.x.sub(&t.x).invert()?);
-    let line = Line::through(slope, t);
-    let x = slope.square().sub(&t.x).sub(&q.x);
-    t.y = slope.mul(&t.x.sub(&x)).sub(&t.y);
+    let [mut s, mut u] = [Fp2::ZERO; 2];
+    q.x.sub_into(&t.x, &mut s);
+    let inverse = s.invert()?;
+    q.y.sub_into(&t.y, &mut s);
+    let mut slope = Fp2::ZERO;
+    s.mul_into(&inverse, &mut slope);
+    let mut x = Fp2::ZERO;
+    slope.mul_into(&slope, &mut s);
+    s.sub_into(&t.x, &mut u);
+    u.sub_into(&q.x, &mut x);
+    Some(advance(t, slope, x))
+}
+
+fn advance(t: &mut G2, slope: Fp2, x: Fp2) -> Line {
+    let [mut s, mut constant] = [Fp2::ZERO; 2];
+    slope.mul_into(&t.x, &mut s);
+    s.sub_into(&t.y, &mut constant);
+    slope.mul_into(&x, &mut s);
+    constant.sub_into(&s, &mut t.y);
     t.x = x;
-    Some(line)
+    Line { slope, constant }
 }
 
 // The factors that turn a line into 1 + (b1 v + b2 v^2) w at a point P: with

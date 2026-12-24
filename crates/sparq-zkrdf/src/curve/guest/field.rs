@@ -14,6 +14,10 @@ pub(crate) struct Fp(pub(super) Limbs);
 pub(crate) struct Canonical(Limbs);
 
 impl Canonical {
+    pub(crate) fn limbs(&self) -> Limbs {
+        self.0
+    }
+
     pub(crate) fn is_zero(&self) -> bool {
         self.0 == [0; 12]
     }
@@ -38,6 +42,10 @@ impl Canonical {
 impl Fp {
     pub(crate) const ZERO: Self = Self([0; 12]);
     pub(crate) const ONE: Self = Self::from_small(1);
+
+    pub(crate) const fn from_limbs(limbs: Limbs) -> Self {
+        Self(limbs)
+    }
 
     pub(crate) const fn from_small(value: u32) -> Self {
         let mut limbs = [0; 12];
@@ -83,14 +91,18 @@ impl Fp {
     /// A square root, if there is one. The prime is 3 modulo 4, so it is a
     /// power, checked by squaring.
     pub(crate) fn sqrt(&self) -> Option<Self> {
-        let mut root = Self::ONE;
+        // Two buffers that trade places, to avoid copies.
+        let [mut a, mut b] = [Self::ONE, Self::ZERO];
+        let (mut root, mut spare) = (&mut a, &mut b);
         for i in (0..384).rev() {
-            root = root.mul(&root);
+            raw::mul(&root.0, &root.0, &mut spare.0);
+            std::mem::swap(&mut root, &mut spare);
             if SQRT_EXPONENT[i / 32] >> (i % 32) & 1 == 1 {
-                root = root.mul(self);
+                raw::mul(&root.0, &self.0, &mut spare.0);
+                std::mem::swap(&mut root, &mut spare);
             }
         }
-        (root.mul(&root).canonical() == self.canonical()).then_some(root)
+        (root.mul(root).canonical() == self.canonical()).then_some(*root)
     }
 
     /// None for zero, which has no proof in the zkVM.
@@ -147,6 +159,7 @@ impl Fp2 {
         [self.c0().canonical(), self.c1().canonical()]
     }
 
+    #[cfg(test)]
     pub(crate) fn is_zero(&self) -> bool {
         self.canonical().iter().all(Canonical::is_zero)
     }
@@ -194,10 +207,6 @@ impl Fp2 {
 
     pub(crate) fn square(&self) -> Self {
         self.mul(self)
-    }
-
-    pub(crate) fn double(&self) -> Self {
-        self.add(self)
     }
 
     pub(crate) fn neg(&self) -> Self {

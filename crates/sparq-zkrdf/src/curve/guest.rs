@@ -4,6 +4,7 @@ use bls12_381::{G1Affine, G2Affine, G2Projective};
 use elliptic_curve::hash2curve::ExpandMsgXmd;
 
 mod field;
+mod g1;
 mod generator;
 mod pairing;
 mod points;
@@ -35,6 +36,28 @@ pub(crate) fn message_generator(i: usize) -> Option<Point> {
     Some(point.expect("a table of points").into())
 }
 
+pub(super) fn decompress(bytes: &[u8; 48]) -> Option<Point> {
+    g1::Affine::decompress(bytes).map(fork)
+}
+
+// The point with the same coordinates in the other representation.
+fn own(point: &G1Affine) -> g1::Affine {
+    if bool::from(point.is_identity()) {
+        return g1::Affine::IDENTITY;
+    }
+    g1::Affine::from_uncompressed_unchecked(&point.to_uncompressed()).expect("reduced coordinates")
+}
+
+fn fork(point: g1::Affine) -> Point {
+    let Some(bytes) = point.to_uncompressed() else {
+        return Point::identity();
+    };
+    let point = G1Affine::from_uncompressed_unchecked(&bytes);
+    Option::<G1Affine>::from(point)
+        .expect("reduced coordinates")
+        .into()
+}
+
 pub(crate) fn scalar_from_bytes(bytes: &[u8; 32]) -> Option<Scalar> {
     let mut little = *bytes;
     little.reverse();
@@ -62,8 +85,14 @@ pub(super) fn negate(point: &G1Affine) -> G1Affine {
 #[cfg_attr(not(target_os = "zkvm"), expect(dead_code))]
 pub(super) const TIMES_SQUARE: Option<fn(&G1Affine) -> G1Affine> = None;
 
-pub(super) fn large_sum(_: &[Point], _: &[Scalar]) -> Option<Point> {
-    None
+// Every sum, in affine coordinates with the curve operations of the zkVM.
+pub(super) fn large_sum(points: &[Point], scalars: &[Scalar]) -> Option<Point> {
+    let terms: Vec<_> = normalize(points)
+        .iter()
+        .zip(scalars)
+        .map(|(point, scalar)| (own(point), super::halves(&scalar_bytes(scalar))))
+        .collect();
+    Some(fork(g1::sum(&terms)))
 }
 
 /// An issuer key in the second source group, never the identity, with its
@@ -116,24 +145,13 @@ pub(crate) fn pairings(pairs: &[(Key, Point)], b: &Point) -> bool {
         .map(Vec::as_slice)
         .chain([generator::GENERATOR.as_slice()]);
     // The identity pairs to one.
-    let terms: Option<Vec<_>> = normalize(&points)
+    let terms: Vec<_> = normalize(&points)
         .iter()
         .zip(lines)
-        .filter(|(point, _)| !bool::from(point.is_identity()))
-        .map(|(point, lines)| Some((affine(point)?, lines)))
+        .filter_map(|(point, lines)| {
+            let [x, y] = own(point).coordinates()?;
+            Some((pairing::G1 { x, y }, lines))
+        })
         .collect();
-    terms.is_some_and(|terms| pairing::product_is_one(&terms))
-}
-
-fn affine(point: &G1Affine) -> Option<pairing::G1> {
-    let bytes = point.to_uncompressed();
-    let coordinate = |i: usize| {
-        let mut c: [u8; 48] = bytes[48 * i..][..48].try_into().expect("48 bytes");
-        c[0] &= 0x1f;
-        field::Fp::from_bytes(&c)
-    };
-    Some(pairing::G1 {
-        x: coordinate(0)?,
-        y: coordinate(1)?,
-    })
+    pairing::product_is_one(&terms)
 }

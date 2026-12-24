@@ -377,3 +377,85 @@ fn generator_lines_are_the_computed_ones() {
         .map(pairing::Line::canonical);
     assert!(lines.iter().map(pairing::Line::canonical).eq(constants));
 }
+
+#[test]
+fn points_decode_like_bls12_381() {
+    let point = |bytes: &[u8; 48]| {
+        let own = super::decompress(bytes).map(|p| bls12_381::G1Affine::from(p).to_compressed());
+        let other = Option::<G1Affine>::from(G1Affine::from_compressed(bytes));
+        assert_eq!(own, other.map(|p| p.to_compressed()), "{bytes:02x?}");
+        own.is_some()
+    };
+    let mut identity = [0; 48];
+    identity[0] = 0xc0;
+    assert!(point(&identity));
+    for flags in [0xe0, 0x40, 0x00, 0x80] {
+        identity[0] = flags;
+        assert!(!point(&identity));
+    }
+    identity[0] = 0xc0;
+    identity[47] = 1;
+    assert!(!point(&identity));
+    let mut large = [0xff; 48];
+    large[0] = 0x9f;
+    assert!(!point(&large));
+    let mut modulus = MODULUS_BYTES;
+    modulus[0] |= 0x80;
+    assert!(!point(&modulus));
+    for _ in 0..4 {
+        let valid = G1Projective::random(OsRng).to_affine().to_compressed();
+        assert!(point(&valid));
+        let edit = |i: usize, mask: u8| {
+            let mut bytes = valid;
+            bytes[i] ^= mask;
+            bytes
+        };
+        assert!(point(&edit(0, 0x20)));
+        for mask in [0x80, 0x40, 0xc0] {
+            assert!(!point(&edit(0, mask)));
+        }
+        let accepted = (0..=255).filter(|&i| point(&edit(47, i))).count();
+        assert_eq!(accepted, 1);
+    }
+    let generator = G1Affine::generator().to_compressed();
+    assert!(point(&generator));
+}
+
+#[test]
+fn sums_agree_with_exceptional_points_and_scalars() {
+    use bls12_381::{G1Projective as Point, Scalar};
+    let random = || Point::random(OsRng);
+    let square = Scalar::from(0xd201_0000_0001_0000u64).square();
+    for n in [0, 1, 2, 5, 9] {
+        let mut points: Vec<_> = (0..n).map(|_| random()).collect();
+        let mut scalars: Vec<_> = (0..n).map(|_| Scalar::random(OsRng)).collect();
+        if n == 9 {
+            points[1] = Point::identity();
+            points[2] = -points[0];
+            scalars[2] = scalars[0];
+            points[3] = points[4];
+            scalars[3] = -scalars[4];
+            scalars[5] = Scalar::ZERO;
+            scalars[6] = square;
+            scalars[7] = -Scalar::ONE;
+            points[8] = points[7].double();
+            scalars[8] = square * square - Scalar::ONE;
+        }
+        let expected = points
+            .iter()
+            .zip(&scalars)
+            .fold(Point::identity(), |sum, (p, s)| sum + p * s);
+        assert_eq!(super::large_sum(&points, &scalars), Some(expected));
+        // A sum that meets its own terms on the way.
+        let p = random();
+        for s in [
+            Scalar::ONE,
+            Scalar::from(2u64),
+            Scalar::from(3u64),
+            Scalar::from(17u64),
+        ] {
+            assert_eq!(super::large_sum(&[p, p], &[s, s]), Some(p * (s + s)));
+            assert_eq!(super::large_sum(&[p, -p], &[s, s]), Some(Point::identity()));
+        }
+    }
+}

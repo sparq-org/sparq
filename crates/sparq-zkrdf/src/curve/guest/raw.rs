@@ -54,6 +54,7 @@ pub(super) use zkvm::*;
 #[cfg(target_os = "zkvm")]
 mod zkvm {
     use super::{Limbs, MODULUS};
+    use risc0_bigint2::ec::{AffinePoint, Curve, WeierstrassCurve};
     use risc0_bigint2::field::unchecked as bigint;
 
     // The square of the modulus, which the multiplication in Fp2 takes.
@@ -104,6 +105,33 @@ mod zkvm {
     pub(in super::super) fn mul2(a: &[Limbs; 2], b: &[Limbs; 2], out: &mut [Limbs; 2]) {
         bigint::extfield_xxone_mul_384(a, b, &MODULUS, &SQUARE, out);
     }
+
+    // The curve y^2 = x^3 + 4 of the first group.
+    struct G1;
+
+    impl Curve<12> for G1 {
+        const CURVE: &'static WeierstrassCurve<12> =
+            &WeierstrassCurve::new(MODULUS, [0; 12], [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    fn point(p: &[Limbs; 2]) -> AffinePoint<12, G1> {
+        AffinePoint::new_unchecked(p[0], p[1])
+    }
+
+    /// The sum of two points of the curve of the first group with reduced
+    /// coordinates and distinct x. The zkVM checks that the result is reduced.
+    pub(in super::super) fn g1_add(p: &[Limbs; 2], q: &[Limbs; 2], out: &mut [Limbs; 2]) {
+        let mut sum = AffinePoint::IDENTITY;
+        point(p).add(&point(q), &mut sum);
+        *out = *sum.as_u32s().expect("distinct x");
+    }
+
+    /// The double of a point with reduced coordinates and y other than zero.
+    pub(in super::super) fn g1_double(p: &[Limbs; 2], out: &mut [Limbs; 2]) {
+        let mut double = AffinePoint::IDENTITY;
+        point(p).double(&mut double);
+        *out = *double.as_u32s().expect("y other than zero");
+    }
 }
 
 #[cfg(not(target_os = "zkvm"))]
@@ -124,11 +152,15 @@ mod software {
         Fp::from_bytes(&bytes).expect("a reduced value")
     }
 
-    fn store(value: Fp, out: &mut Limbs) {
+    fn store_reduced(value: Fp, out: &mut Limbs) {
         let bytes = value.to_bytes();
         for (word, chunk) in out.iter_mut().zip(bytes.rchunks_exact(4)) {
             *word = u32::from_be_bytes(chunk.try_into().expect("four bytes"));
         }
+    }
+
+    fn store(value: Fp, out: &mut Limbs) {
+        store_reduced(value, out);
         // Eight more multiples always fit below 2^384.
         for _ in 0..out[0] % 9 {
             let mut carry = 0;
@@ -173,5 +205,27 @@ mod software {
         let [b0, b1] = b.each_ref().map(field);
         store(a0 * b0 - a1 * b1, &mut out[0]);
         store(a0 * b1 + a1 * b0, &mut out[1]);
+    }
+
+    // The same affine sum as the zkVM, which needs reduced inputs and checks
+    // that the result is reduced.
+    fn affine(p: &[Limbs; 2], q: &[Limbs; 2], slope: Fp, out: &mut [Limbs; 2]) {
+        assert!(p.iter().chain(q).all(|c| reduce(c) == *c));
+        let [x1, y1, x2] = [&p[0], &p[1], &q[0]].map(field);
+        let x = slope.square() - x1 - x2;
+        store_reduced(x, &mut out[0]);
+        store_reduced(slope * (x1 - x) - y1, &mut out[1]);
+    }
+
+    pub(in super::super) fn g1_add(p: &[Limbs; 2], q: &[Limbs; 2], out: &mut [Limbs; 2]) {
+        let [x1, y1, x2, y2] = [&p[0], &p[1], &q[0], &q[1]].map(field);
+        let slope = (y2 - y1) * (x2 - x1).invert().expect("distinct x");
+        affine(p, q, slope, out);
+    }
+
+    pub(in super::super) fn g1_double(p: &[Limbs; 2], out: &mut [Limbs; 2]) {
+        let [x, y] = [&p[0], &p[1]].map(field);
+        let slope = x.square() * Fp::from(3u64) * y.double().invert().expect("y other than zero");
+        affine(p, p, slope, out);
     }
 }
