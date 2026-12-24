@@ -75,6 +75,8 @@ _MANIFEST_RE = re.compile(r"env!\(\s*\"CARGO_MANIFEST_DIR\"\s*\)")
 _STR_RE = re.compile(r"\"([^\"\n]+)\"")
 # Climbing from the crate dir: `.parent()`, `.ancestors().nth(N)` or a bare "../..".
 _CLIMB_RE = re.compile(r"\.parent\(\)|\.ancestors\(\)\s*\.nth\(\s*(\d+)\s*\)|\"/?((?:\.\./)*\.\.)/?\"")
+# What a literal may put before its `../`: a format placeholder for the base, a slash, or both.
+_BASE_PREFIX_RE = re.compile(r"^(?:\{[^}]*\})?/?(?=\.\./)")
 _COMMENT_LINE_RE = re.compile(r"^\s*//.*$", re.MULTILINE)
 # A `.join(` whose next non-space char is not a quote == a runtime (non-literal)
 # path segment: the statically-resolved path is only a PREFIX of the real read.
@@ -226,10 +228,12 @@ def _named_paths(text: str, crate_dir: str, src_dir: str) -> set[str]:
 
     This does not follow variables. It resolves each literal from every directory it could
     start from: the crate directory (also a test's working directory) and the source
-    file's. A path that resolves nowhere is not a read of a committed file.
+    file's. A path that resolves nowhere is not a read of a committed file, and neither is
+    the crate's directory or one above it (often a dot-segment IRI such as "a/../..").
+    Include and `#[path]` targets are left out: they resolve from the source file alone.
     """
-    text = _COMMENT_LINE_RE.sub("", text)
-    literals = {seg.split("{", 1)[0].rstrip() for seg in _STR_RE.findall(text)}
+    text = _PATH_ATTR_RE.sub("", _INCLUDE_RE.sub("", _COMMENT_LINE_RE.sub("", text)))
+    literals = {_BASE_PREFIX_RE.sub("", seg).split("{", 1)[0].rstrip() for seg in _STR_RE.findall(text)}
     named = [seg for seg in literals if _pathlike(seg) and seg.strip("./")]  # not a bare "../.."
     found: set[str] = set()
     for seg in named:
@@ -241,7 +245,7 @@ def _named_paths(text: str, crate_dir: str, src_dir: str) -> set[str]:
         if climbed:
             base = os.path.join(crate_dir, *[".."] * climbed)
             found |= {os.path.normpath(os.path.join(base, seg)) for seg in named if "../" not in seg}
-    return {path for path in found if os.path.exists(path)}
+    return {p for p in found if os.path.exists(p) and not (crate_dir + os.sep).startswith(p + os.sep)}
 
 
 def _pathlike(seg: str) -> bool:

@@ -444,6 +444,8 @@ class ScanRefsTests(unittest.TestCase):
                              'r.join("notes/ancestors.txt");',
                 "climb": 'let r = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");\nr.join("notes/climb.txt");',
                 "cwd": 'std::fs::read_to_string("../crate-b/cwd.txt");',
+                "holder": 'let r = env!("CARGO_MANIFEST_DIR");\nformat!("{r}/../crate-b/holder.txt");',
+                "slash": 'let p = env!("CARGO_MANIFEST_DIR").to_string() + dir + "/../crate-b/slash.txt";',
                 "plain": 'include!("../../crate-b/plain.txt");',
                 "raw": 'include_str! [r"../../crate-b/raw.txt"];',
                 "cfg": '#[cfg_attr(feature = "x", path = "../../crate-b/cfg.txt")]\nmod cfg;',
@@ -453,7 +455,12 @@ class ScanRefsTests(unittest.TestCase):
                 (root / ("notes" if "notes/" in code else "crates/crate-b") / f"{name}.txt").write_text("")
                 (root / "crates" / "crate-a" / "tests" / f"{name}.rs").write_text(code + "\n")
             (root / "crates" / "crate-a" / "tests" / "quiet.rs").write_text(
-                '// see "../crate-b/quiet.txt"\nlet a = ["../..", "../../../etc/passwd", "../crate-b/absent.txt"];\n')
+                '// see "../crate-b/quiet.txt"\nlet a = ["../..", "../../../etc/passwd", "../crate-b/absent.txt", "a/../.."];\n')
+            # The crate's own README, whose path would name the root one from the crate directory.
+            (root / "README.md").write_text("")
+            (root / "crates" / "crate-a" / "src" / "inner").mkdir()
+            (root / "crates" / "crate-a" / "src" / "inner" / "quiet.rs").write_text(
+                'const R: &str = include_str!("../../README.md");\n')
             (root / "crates" / "crate-b" / "quiet.txt").write_text("")
             roots = audit.enumerate_crates(str(root))
             refs = audit.scan_refs(str(root), roots)
