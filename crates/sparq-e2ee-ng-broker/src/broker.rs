@@ -26,19 +26,25 @@ pub struct BrokerConfig {
     pub limits: WireLimits,
     /// Most connections at once.
     pub max_connections: usize,
-    /// Most topics. A retired topic counts for ever: forgetting one would let an
-    /// old grant bring it back.
+    /// Most topics. A topic that was retired or ever pinned counts for ever:
+    /// forgetting one would let an old grant bring it back, or somebody else
+    /// become its admin.
     pub max_topics: usize,
     /// Most stored bytes per topic.
     pub max_topic_bytes: u64,
-    /// Most stored bytes overall. Blocks are held in memory, also with a journal.
+    /// Most stored bytes overall, counting encoded blocks. Blocks are held in
+    /// memory, also with a journal, and with the smallest blocks the bookkeeping
+    /// is larger than the blocks. A [`crate::Server`] needs more for messages in
+    /// transit, see [`crate::ServerConfig::max_unsent_bytes`].
     pub max_total_bytes: u64,
     /// Seconds after its last upload at which an unpinned block is dropped;
     /// `u64::MAX` keeps everything.
     pub unpinned_ttl_secs: u64,
-    /// Admin keys whose topics are accepted. With `None` the first valid grant
-    /// for an unknown topic decides who its admin is, so anyone who can connect
-    /// can use up the quotas.
+    /// Admin keys whose grants and advances are accepted, also for topics that
+    /// exist already. With `None` the first valid grant for an unknown topic
+    /// decides who its admin is, so anyone who can connect can use up the quotas,
+    /// and anyone who knows the id of an expired topic that was never pinned can
+    /// take it over.
     pub admins: Option<BTreeSet<[u8; PUBLIC_KEY_LEN]>>,
 }
 
@@ -89,6 +95,9 @@ enum Role {
 #[derive(Debug)]
 struct Open {
     role: Role,
+    /// The log of the topic for which `role` was granted. A topic that expired
+    /// and was created again may have another admin.
+    log: LogId,
     /// With a subscription, the last log position looked at.
     subscribed: Option<Cursor>,
 }
@@ -176,14 +185,37 @@ impl Broker {
     ///
     /// This survives a crash of the process or the machine, as far as the disk
     /// keeps what it reports as synced. It is one file on one disk: neither
-    /// replication nor a backup. A half-written last record is cut off; damage
-    /// elsewhere is an error. Only one broker may use a journal at a time.
+    /// replication nor a backup. A last record that is incomplete or fails its
+    /// checksum is dropped, see [`Self::dropped_on_open`]; damage elsewhere is an
+    /// error. Only one broker may use a journal at a time.
+    ///
+    /// Opening writes the state to a new file, because the end of the old one may
+    /// never have reached the disk. That needs room for a second copy, as does
+    /// each later rewrite by [`Self::collect_garbage`].
+    ///
+    /// Fails if a stored block is larger than `cfg` allows.
     pub fn open(cfg: BrokerConfig, path: &Path) -> io::Result<Self> {
         let mut broker = Broker::new(cfg).map_err(io::Error::other)?;
         let state = &mut broker.state;
         let replay = |p: &[u8]| replay_batch(state, p).map_err(|e| e.to_string());
-        broker.journal = Some(Journal::open(path, replay)?);
+        let mut journal = Journal::read(path, replay)?;
+        // Clients refuse blocks over the limit they were told.
+        let largest = state.largest_block();
+        if largest > broker.cfg.limits.max_block_bytes {
+            let msg = format!("a stored block has {largest} bytes, over the block limit");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        journal.rewrite(state.dump().map(|m| encode_batch(&[m])))?;
+        broker.journal = Some(journal);
         Ok(broker)
+    }
+
+    /// Bytes at the end of the journal that [`Self::open`] dropped as an
+    /// unusable last record. Normally this is a change that was being written
+    /// during a crash and was never acknowledged, but a disk error in the last
+    /// record looks the same.
+    pub fn dropped_on_open(&self) -> u64 {
+        self.journal.as_ref().map_or(0, Journal::dropped)
     }
 
     /// Send a [`LogRecord`] per request to `sink`.
@@ -216,6 +248,15 @@ impl Broker {
     /// Forget a connection.
     pub fn disconnect(&mut self, id: ConnectionId) {
         self.connections.remove(&id.0);
+    }
+
+    pub(crate) fn limits(&self) -> WireLimits {
+        self.cfg.limits
+    }
+
+    /// Whether the connection has completed a `Hello`.
+    pub(crate) fn is_negotiated(&self, id: ConnectionId) -> bool {
+        self.connections.get(&id.0).is_some_and(|c| c.negotiated)
     }
 
     /// The largest frame this connection may send now. A transport checks a
@@ -449,6 +490,9 @@ impl Broker {
             if g.topic != topic || g.epoch != epoch || !g.is_valid_at(now) {
                 return Err(ErrorCode::NotAdmitted);
             }
+            if !self.accepts_admin(&g.admin) {
+                return Err(ErrorCode::NotAdmitted);
+            }
             a.verify(&conn.challenge)
                 .map_err(|_| ErrorCode::BadSignature)?;
             role = match g.publisher {
@@ -459,14 +503,6 @@ impl Broker {
                 Some(t) if t.admin != g.admin => return Err(ErrorCode::NotAdmitted),
                 Some(_) => {}
                 None => {
-                    if self
-                        .cfg
-                        .admins
-                        .as_ref()
-                        .is_some_and(|a| !a.contains(&g.admin))
-                    {
-                        return Err(ErrorCode::NotAdmitted);
-                    }
                     if self.state.topics.len() >= self.cfg.max_topics {
                         return Err(ErrorCode::QuotaExceeded);
                     }
@@ -482,16 +518,27 @@ impl Broker {
         } else if known.is_none() {
             return Err(ErrorCode::NotFound);
         }
+        let log = self
+            .state
+            .topics
+            .get(&topic)
+            .ok_or(ErrorCode::Unavailable)?
+            .log_id;
         if let Some(c) = self.connections.get_mut(&id.0) {
             c.open
                 .entry(topic)
-                .and_modify(|o| o.role = role)
+                .and_modify(|o| (o.role, o.log) = (role, log))
                 .or_insert(Open {
                     role,
+                    log,
                     subscribed: None,
                 });
         }
         Ok(Response::Ok)
+    }
+
+    fn accepts_admin(&self, admin: &[u8; PUBLIC_KEY_LEN]) -> bool {
+        self.cfg.admins.as_ref().is_none_or(|a| a.contains(admin))
     }
 
     fn pin(&mut self, id: ConnectionId, now: u64, topic: TopicId, pinned: bool) -> Handled {
@@ -589,7 +636,7 @@ impl Broker {
         }
         p.verify().map_err(|_| ErrorCode::BadSignature)?;
         let root = t.blocks.get(&p.root_block).ok_or(ErrorCode::NotFound)?;
-        if root.block.commit_id() != commit {
+        if root.commit != commit {
             return Err(ErrorCode::Conflict);
         }
         let topic = p.topic;
@@ -608,6 +655,9 @@ impl Broker {
             .topics
             .get(&a.old_topic)
             .ok_or(ErrorCode::NotFound)?;
+        if !self.accepts_admin(&old.admin) {
+            return Err(ErrorCode::NotAdmitted);
+        }
         a.verify(&old.admin).map_err(|_| ErrorCode::BadSignature)?;
         match &old.retired {
             Some(done) if *done == a => return Ok(Response::Ok),
@@ -696,20 +746,18 @@ impl Broker {
                 continue;
             };
             let open = c.open.get_mut(&topic)?;
-            let mut seq = resume(t, open.subscribed?);
-            let mut push = None;
-            for (s, e) in t.log.range(seq + 1..) {
-                seq = *s;
-                let Entry::Announced(root) = e else { continue };
-                if let Some((_, p)) = t.blocks.get(root).and_then(|b| b.announced.as_ref()) {
-                    push = Some(Response::Event {
-                        announcement: p.clone(),
-                        cursor: Cursor { log: t.log_id, seq },
-                    });
-                    break;
-                }
-            }
-            open.subscribed = Some(Cursor { log: t.log_id, seq });
+            let after = resume(t, open.subscribed?);
+            let next = t.announced.range(after + 1..).next();
+            let next = next.and_then(|(_, root)| t.blocks.get(root)?.announced.as_ref());
+            let cursor = Cursor {
+                log: t.log_id,
+                seq: next.map_or(t.last_seq, |(seq, _)| *seq),
+            };
+            open.subscribed = Some(cursor);
+            let mut push = next.map(|(_, p)| Response::Event {
+                announcement: p.clone(),
+                cursor,
+            });
             if push.is_none() {
                 if let Some(a) = &t.retired {
                     open.subscribed = None;
@@ -729,20 +777,31 @@ impl Broker {
         None
     }
 
-    /// Drop what the retention policy allows, and shrink the journal once most
-    /// of it is history. Call it from time to time.
+    /// Drop what the retention policy allows. Rewrite the journal once most of it
+    /// is history, or after a failed write, which until then makes the broker
+    /// refuse changes. Call it from time to time.
+    ///
+    /// Dropped blocks stay in the journal file until it is rewritten. Between two
+    /// calls the file grows with every change that is accepted, also by repeated
+    /// uploads and pin changes, which add no stored bytes.
     pub fn collect_garbage(&mut self, now: u64) -> io::Result<GcReport> {
         let mut report = GcReport::default();
         if let Some(cutoff) = now.checked_sub(self.cfg.unpinned_ttl_secs) {
             let (blocks, bytes, any) = self.state.collectable(cutoff);
             if any {
-                self.commit(vec![Mutation::Collect { cutoff }])
-                    .map_err(|_| io::Error::other("cannot write the journal"))?;
+                let collect = Mutation::Collect { cutoff };
+                if let Some(j) = &mut self.journal {
+                    // If this fails, for instance on a full disk, the rewrite
+                    // below records the smaller state instead. Expired blocks
+                    // that come back after a crash before that do no harm.
+                    let _ = j.append(&encode_batch(std::slice::from_ref(&collect)));
+                }
+                self.state.apply(collect).map_err(io::Error::other)?;
                 report = GcReport { blocks, bytes };
             }
         }
         if let Some(j) = &mut self.journal {
-            if j.is_mostly_history() {
+            if j.needs_rewrite() {
                 j.rewrite(self.state.dump().map(|m| encode_batch(&[m])))?;
             }
         }
@@ -779,13 +838,16 @@ impl Broker {
 
     /// The role on an open topic, while its grant is valid.
     fn role(&self, id: ConnectionId, topic: &TopicId, now: u64) -> Result<Role, ErrorCode> {
-        let role = self
+        let open = self
             .connections
             .get(&id.0)
             .and_then(|c| c.open.get(topic))
-            .ok_or(ErrorCode::NotOpen)?
-            .role;
-        match role {
+            .ok_or(ErrorCode::NotOpen)?;
+        let t = self.state.topics.get(topic).ok_or(ErrorCode::NotFound)?;
+        if open.log != t.log_id {
+            return Err(ErrorCode::NotAdmitted);
+        }
+        match open.role {
             Role::Publisher(_, v) | Role::Admin(v) if now < v.not_before || now > v.not_after => {
                 Err(ErrorCode::NotAdmitted)
             }
@@ -831,43 +893,135 @@ fn sync_page(t: &Topic, after: Option<Cursor>, max: u64) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::tests::fail_sync_after;
     use sparq_e2ee_ng::broker_protocol::AdmissionGrant;
     use sparq_e2ee_ng::sign::SecretSigningKey;
+    use std::path::PathBuf;
 
-    #[test]
-    fn a_change_that_cannot_be_written_is_neither_acknowledged_nor_made() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("j");
-        let mut b = Broker::open(BrokerConfig::default(), &path).unwrap();
-        let id = b.connect(0).unwrap();
-        let limits = WireLimits::default().parser_limits();
-        let ask = |b: &mut Broker, r: Request| {
-            let turn = b.receive(id, 0, &r.encode(1));
-            Response::decode(&turn.reply, limits).unwrap().1
-        };
-        let Response::HelloAck(ack) = ask(&mut b, Request::hello()) else {
-            panic!()
-        };
-        let admin = SecretSigningKey::generate();
-        let open = |b: &mut Broker, topic| {
-            let v = Validity {
+    const OK: Response = Response::Ok;
+    const REFUSED: Response = Response::Error(ErrorCode::Unavailable);
+
+    /// A journaled broker with one negotiated connection.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        admin: SecretSigningKey,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Fixture {
+                path: dir.path().join("j"),
+                _dir: dir,
+                admin: SecretSigningKey::generate(),
+            }
+        }
+
+        fn broker(&self) -> io::Result<Broker> {
+            Broker::open(BrokerConfig::default(), &self.path)
+        }
+
+        /// Create a topic, or pin it if it exists.
+        fn change(&self, b: &mut Broker, topic: TopicId) -> Response {
+            let id = b.connect(0).unwrap();
+            let limits = WireLimits::default().parser_limits();
+            let ask = |b: &mut Broker, r: Request| {
+                let turn = b.receive(id, 0, &r.encode(1));
+                Response::decode(&turn.reply, limits).unwrap().1
+            };
+            let Response::HelloAck(ack) = ask(b, Request::hello()) else {
+                panic!()
+            };
+            let (epoch, exists) = (Epoch(0), b.state.topics.contains_key(&topic));
+            let validity = Validity {
                 not_before: 0,
                 not_after: 1,
             };
-            let grant = AdmissionGrant::sign(&admin, topic, Epoch(0), None, v).unwrap();
-            let auth = Some(OpenAuth::sign(grant, &admin, &ack.challenge).unwrap());
-            let epoch = Epoch(0);
-            ask(b, Request::OpenRepo { topic, epoch, auth })
-        };
+            let grant = AdmissionGrant::sign(&self.admin, topic, epoch, None, validity).unwrap();
+            let auth = Some(OpenAuth::sign(grant, &self.admin, &ack.challenge).unwrap());
+            let mut answer = ask(b, Request::OpenRepo { topic, epoch, auth });
+            if exists {
+                assert_eq!(answer, OK, "opening changes nothing");
+                let pinned = true;
+                answer = ask(b, Request::PinRepo { topic, pinned });
+            }
+            b.disconnect(id);
+            answer
+        }
+    }
+
+    fn topics(b: &Broker) -> Vec<TopicId> {
+        b.state.topics.keys().copied().collect()
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_synced_is_neither_acknowledged_nor_made() {
+        let f = Fixture::new();
+        let mut b = f.broker().unwrap();
         let (kept, lost) = (TopicId::random(), TopicId::random());
-        assert_eq!(open(&mut b, kept), Response::Ok);
-        b.journal.as_mut().unwrap().make_read_only();
-        let refused = Response::Error(ErrorCode::Unavailable);
-        assert_eq!(open(&mut b, lost), refused);
-        assert_eq!(b.state.topics.keys().collect::<Vec<_>>(), [&kept]);
-        assert_eq!(open(&mut b, kept), Response::Ok, "reading goes on");
+        assert_eq!(f.change(&mut b, kept), OK);
+        fail_sync_after(0);
+        assert_eq!(f.change(&mut b, lost), REFUSED);
+        assert_eq!(topics(&b), [kept]);
+        // The end of the file is unknown now, so nothing may follow it.
+        assert_eq!(f.change(&mut b, lost), REFUSED);
+        assert_eq!(f.change(&mut b, kept), REFUSED);
+
+        // The next retention pass writes a new file.
+        b.collect_garbage(0).unwrap();
+        assert_eq!(f.change(&mut b, kept), OK);
         drop(b);
-        let b = Broker::open(BrokerConfig::default(), &path).unwrap();
-        assert_eq!(b.state.topics.keys().collect::<Vec<_>>(), [&kept]);
+        let b = f.broker().unwrap();
+        assert_eq!(topics(&b), [kept]);
+        assert!(b.state.topics[&kept].pinned);
+    }
+
+    /// What was read may be in the page cache only, so it must not be served
+    /// before a new copy and its directory entry are on disk.
+    #[test]
+    fn a_journal_is_written_again_before_it_is_used() {
+        let f = Fixture::new();
+        let topic = TopicId::random();
+        assert_eq!(f.change(&mut f.broker().unwrap(), topic), OK);
+        let before = std::fs::read(&f.path).unwrap();
+        fail_sync_after(0);
+        assert!(f.broker().is_err(), "the new file");
+        assert_eq!(std::fs::read(&f.path).unwrap(), before);
+        if cfg!(unix) {
+            fail_sync_after(1);
+            assert!(f.broker().is_err(), "the directory");
+        }
+        assert_eq!(topics(&f.broker().unwrap()), [topic]);
+    }
+
+    /// As on a full disk: the record that says what expired does not fit, but the
+    /// smaller journal does.
+    #[test]
+    fn retention_frees_space_although_it_cannot_append() {
+        let f = Fixture::new();
+        let mut b = f.broker().unwrap();
+        assert_eq!(f.change(&mut b, TopicId::random()), OK);
+        fail_sync_after(0);
+        b.collect_garbage(u64::MAX).unwrap();
+        assert_eq!(topics(&b), []);
+        let topic = TopicId::random();
+        assert_eq!(f.change(&mut b, topic), OK);
+        drop(b);
+        assert_eq!(topics(&f.broker().unwrap()), [topic]);
+    }
+
+    #[test]
+    fn a_failed_rewrite_leaves_no_file_behind() {
+        let f = Fixture::new();
+        let mut b = f.broker().unwrap();
+        fail_sync_after(0);
+        assert_eq!(f.change(&mut b, TopicId::random()), REFUSED);
+        fail_sync_after(0);
+        assert!(b.collect_garbage(0).is_err());
+        let files = std::fs::read_dir(f.path.parent().unwrap()).unwrap();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["j", "j.lock"]);
     }
 }

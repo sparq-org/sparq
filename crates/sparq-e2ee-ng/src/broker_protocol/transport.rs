@@ -1,6 +1,7 @@
 //! One framed connection to a broker.
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -66,12 +67,14 @@ impl FrameBuffer {
 }
 
 /// Frames over any byte stream, such as a TCP or TLS connection. How long
-/// [`BrokerTransport::recv`] waits is the stream's own read timeout.
+/// [`BrokerTransport::recv`] waits is the stream's own read timeout, which starts
+/// again whenever some bytes arrive; [`Self::with_max_wait`] bounds the total.
 #[derive(Debug)]
 pub struct StreamTransport<S> {
     stream: S,
     frames: FrameBuffer,
     max_frame: u64,
+    max_wait: Option<Duration>,
 }
 
 impl<S: Read + Write> StreamTransport<S> {
@@ -82,7 +85,16 @@ impl<S: Read + Write> StreamTransport<S> {
             stream,
             frames: FrameBuffer::default(),
             max_frame,
+            max_wait: None,
         }
+    }
+
+    /// Let [`BrokerTransport::recv`] return `None` after `max_wait`, plus at most
+    /// one read, although a frame is arriving slowly. A later call continues with
+    /// the same frame.
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.max_wait = Some(max_wait);
+        self
     }
 
     /// The wrapped stream.
@@ -101,6 +113,9 @@ impl<S: Read + Write> BrokerTransport for StreamTransport<S> {
 
     fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut chunk = [0; 16 * 1024];
+        // No clock without a limit: some targets have none.
+        let limit = self.max_wait.map(|max| (Instant::now(), max));
+        let mut late = false;
         loop {
             if let Some(f) = self
                 .frames
@@ -109,9 +124,15 @@ impl<S: Read + Write> BrokerTransport for StreamTransport<S> {
             {
                 return Ok(Some(f));
             }
+            if late {
+                return Ok(None);
+            }
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-                Ok(n) => self.frames.extend(&chunk[..n]),
+                Ok(n) => {
+                    self.frames.extend(&chunk[..n]);
+                    late = limit.is_some_and(|(start, max)| start.elapsed() >= max);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     return Ok(None)

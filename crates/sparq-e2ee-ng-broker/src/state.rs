@@ -38,8 +38,8 @@ pub(crate) enum Mutation {
     },
     Announce(PublishEvent),
     Retire(EpochAdvance),
-    /// Drop unpinned blocks last uploaded at or before `cutoff`, then unpinned
-    /// empty topics that are as old and not retired.
+    /// Drop unpinned blocks last uploaded at or before `cutoff`, then empty
+    /// topics that are as old, were never pinned and are not retired.
     Collect {
         cutoff: u64,
     },
@@ -141,6 +141,9 @@ impl Mutation {
 #[derive(Debug)]
 pub(crate) struct Block {
     pub(crate) block: OpaqueBlock,
+    /// Its commit id, kept because hashing a large block for each small request
+    /// that asks about it would be costly.
+    pub(crate) commit: CommitId,
     stored_at: u64,
     seq: u64,
     /// The announcement whose root this block is.
@@ -160,12 +163,18 @@ pub(crate) struct Topic {
     pub(crate) epoch: Epoch,
     pub(crate) admin: [u8; PUBLIC_KEY_LEN],
     pub(crate) pinned: bool,
+    /// A topic that was ever pinned is never forgotten, so that nobody else can
+    /// become its admin after its blocks have expired.
+    ever_pinned: bool,
     pub(crate) retired: Option<EpochAdvance>,
     /// Drawn anew whenever the topic is built in memory, so that a cursor from
     /// before a restart, or from a journal since rolled back, is never mistaken
     /// for a current one.
     pub(crate) log_id: LogId,
     pub(crate) log: BTreeMap<u64, Entry>,
+    /// The root blocks of the announcements in `log`, to find the next one
+    /// without passing over uploads.
+    pub(crate) announced: BTreeMap<u64, BlockId>,
     /// Sequence number of the latest entry ever made; `0` before the first.
     pub(crate) last_seq: u64,
     pub(crate) blocks: BTreeMap<BlockId, Block>,
@@ -196,6 +205,7 @@ impl Topic {
         self.log.remove(&b.seq);
         if let Some((seq, p)) = b.announced {
             self.log.remove(&seq);
+            self.announced.remove(&seq);
             self.commits.remove(&p.commit);
         }
         let n = b.block.bytes().len() as u64;
@@ -204,7 +214,7 @@ impl Topic {
     }
 
     fn is_collectable(&self, cutoff: u64) -> bool {
-        !self.pinned
+        !self.ever_pinned
             && self.retired.is_none()
             && self.blocks.is_empty()
             && self.touched_at <= cutoff
@@ -245,9 +255,11 @@ impl State {
                     epoch,
                     admin,
                     pinned: false,
+                    ever_pinned: false,
                     retired: None,
                     log_id: LogId::random(),
                     log: BTreeMap::new(),
+                    announced: BTreeMap::new(),
                     last_seq: 0,
                     blocks: BTreeMap::new(),
                     commits: BTreeMap::new(),
@@ -255,7 +267,11 @@ impl State {
                     touched_at: at,
                 });
             }
-            Mutation::Pin { topic, pinned } => self.topic(&topic)?.pinned = pinned,
+            Mutation::Pin { topic, pinned } => {
+                let t = self.topic(&topic)?;
+                t.pinned = pinned;
+                t.ever_pinned |= pinned;
+            }
             Mutation::Block { topic, block, at } => {
                 let n = block.bytes().len() as u64;
                 let t = self.topic(&topic)?;
@@ -267,6 +283,7 @@ impl State {
                 t.touched_at = t.touched_at.max(at);
                 t.bytes += n;
                 let b = Block {
+                    commit: block.commit_id(),
                     block,
                     stored_at: at,
                     seq,
@@ -287,10 +304,11 @@ impl State {
             Mutation::Announce(p) => {
                 let t = self.topic(&p.topic)?;
                 match t.blocks.get(&p.root_block) {
-                    Some(b) if b.announced.is_none() && b.block.commit_id() == p.commit => {}
+                    Some(b) if b.announced.is_none() && b.commit == p.commit => {}
                     _ => return Err(Error::Schema("announcement without its root block")),
                 }
                 let seq = t.append(Entry::Announced(p.root_block));
+                t.announced.insert(seq, p.root_block);
                 t.commits.insert(p.commit, p.root_block);
                 if let Some(b) = t.blocks.get_mut(&p.root_block) {
                     b.announced = Some((seq, p));
@@ -311,6 +329,15 @@ impl State {
         Ok(())
     }
 
+    /// Size of the largest stored block.
+    pub(crate) fn largest_block(&self) -> u64 {
+        let blocks = self.topics.values().flat_map(|t| t.blocks.values());
+        blocks
+            .map(|b| b.block.bytes().len() as u64)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Blocks and bytes a collection up to `cutoff` would drop, and whether it
     /// would change anything.
     pub(crate) fn collectable(&self, cutoff: u64) -> (u64, u64, bool) {
@@ -329,18 +356,16 @@ impl State {
     /// Mutations that rebuild this state from nothing.
     pub(crate) fn dump(&self) -> impl Iterator<Item = Mutation> + '_ {
         self.topics.iter().flat_map(|(id, t)| {
-            let head = [
-                Mutation::Topic {
-                    topic: *id,
-                    epoch: t.epoch,
-                    admin: t.admin,
-                    at: t.touched_at,
-                },
-                Mutation::Pin {
-                    topic: *id,
-                    pinned: t.pinned,
-                },
-            ];
+            let head = Mutation::Topic {
+                topic: *id,
+                epoch: t.epoch,
+                admin: t.admin,
+                at: t.touched_at,
+            };
+            // `ever_pinned` is not recorded by itself: pin, then unpin.
+            let pins = [(t.ever_pinned, true), (t.ever_pinned && !t.pinned, false)];
+            let pins = pins.into_iter().filter(|(emit, _)| *emit);
+            let pins = pins.map(|(_, pinned)| Mutation::Pin { topic: *id, pinned });
             let log = t.log.values().filter_map(|e| match e {
                 Entry::Uploaded(b) => t.blocks.get(b).map(|b| Mutation::Block {
                     topic: *id,
@@ -352,7 +377,8 @@ impl State {
                     Some(Mutation::Announce(p.clone()))
                 }
             });
-            head.into_iter()
+            std::iter::once(head)
+                .chain(pins)
                 .chain(log)
                 .chain(t.retired.iter().cloned().map(Mutation::Retire))
         })

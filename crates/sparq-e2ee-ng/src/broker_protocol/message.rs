@@ -440,7 +440,8 @@ pub enum Response {
         cursor: Cursor,
         /// Whether there is a next page now.
         more: bool,
-        /// Set when the topic was retired: the commit with the transition.
+        /// Set when the topic was retired: the commit with the transition. This is
+        /// the broker's unsigned word, as in [`Response::TopicRetired`].
         retired_by: Option<CommitId>,
     },
     /// Answer to [`Request::BlocksExist`], in request order.
@@ -475,7 +476,9 @@ pub enum Response {
         duplicate: u64,
     },
     /// Answer to [`Request::PublishEvent`]. A repeated announcement gets the
-    /// position of the first.
+    /// position of the first, also if another admitted publisher made that one;
+    /// subscribers then see that publisher's key. The author of a commit is
+    /// whoever signed the commit, not whoever announced it.
     Published {
         /// Commit announced.
         commit: CommitId,
@@ -490,6 +493,8 @@ pub enum Response {
         cursor: Cursor,
     },
     /// Unrequested: a subscribed topic was retired, and its subscription ended.
+    /// This is the broker's unsigned word. A client must verify the transition
+    /// commit itself before it acts on a new epoch.
     TopicRetired {
         /// The retired topic.
         topic: TopicId,

@@ -29,7 +29,8 @@ fn check(key: &[u8; PUBLIC_KEY_LEN], msg: &[u8], sig: &[u8; SIGNATURE_LEN]) -> R
 ///
 /// It names no repository or branch, which is why it is not a
 /// [`crate::capability::PublicGrant`]. It is public: holding a grant proves
-/// nothing without the matching key (see [`OpenAuth`]).
+/// nothing without the matching key (see [`OpenAuth`]). The admin key in it is the
+/// same for all topics of a repository, so a broker can group them by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionGrant {
     /// Topic the grant is for.
@@ -321,6 +322,12 @@ impl PublishEvent {
 /// It does not carry the new publisher set: each publisher of the new epoch
 /// presents its own [`AdmissionGrant`]. The broker does not repeat the new topic
 /// to the old topic's subscribers, who may include removed members.
+///
+/// The broker must know the old topic. If that expired, open it first with an
+/// admin grant, or a removed publisher's old grant can bring it back. The broker
+/// does not check that the transition commit was uploaded. That commit is sealed for
+/// the new epoch and belongs in the new topic, where only members with the new
+/// capability look for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochAdvance {
     /// Topic being retired. It becomes read-only.
@@ -331,8 +338,9 @@ pub struct EpochAdvance {
     pub new_topic: TopicId,
     /// The new, strictly greater epoch.
     pub new_epoch: Epoch,
-    /// The commit that carries the epoch transition, named to subscribers so
-    /// that they can find it.
+    /// The commit in the new topic that carries the epoch transition. Subscribers
+    /// of the old topic are told its id, so that those who get the new capability
+    /// can check that it is the one they find there.
     pub transition_commit: CommitId,
     /// Unpin the old topic, so that its blocks expire (`history-rekeyed`).
     /// Otherwise it stays pinned if it was (`forward-only`).

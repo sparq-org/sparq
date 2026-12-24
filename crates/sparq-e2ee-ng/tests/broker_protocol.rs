@@ -876,6 +876,51 @@ fn the_client_checks_commit_hashes_counts_and_signatures() {
         answer(c, sync(), page(vec![], true)).is_err(),
         "endless paging"
     );
+    // The same page again, or an earlier one, is no progress either.
+    for (after, ok) in [(0, true), (1, false), (2, false)] {
+        let req = Request::TopicSyncReq {
+            topic: TOPIC,
+            after: Some(cursor(after)),
+        };
+        assert_eq!(answer(c, req, page(vec![event(1)], true)).is_ok(), ok);
+    }
+    let other_log = Request::TopicSyncReq {
+        topic: TOPIC,
+        after: Some(Cursor {
+            log: LogId([9; 32]),
+            seq: 7,
+        }),
+    };
+    answer(c, other_log, page(vec![event(1)], true)).unwrap();
+}
+
+/// A stream that delivers one byte per read.
+struct Trickle(std::io::Cursor<Vec<u8>>);
+
+impl std::io::Read for Trickle {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(&mut buf[..1])
+    }
+}
+impl std::io::Write for Trickle {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_slow_frame_does_not_hold_recv_beyond_its_limit() {
+    let bytes = vec![0, 0, 0, 3, b'a', b'b', b'c'];
+    let link = || StreamTransport::new(Trickle(std::io::Cursor::new(bytes.clone())), 10);
+    assert_eq!(link().recv().unwrap().unwrap(), b"abc");
+    let mut link = link().with_max_wait(std::time::Duration::ZERO);
+    for _ in 0..6 {
+        assert_eq!(link.recv().unwrap(), None, "one read each");
+    }
+    assert_eq!(link.recv().unwrap().unwrap(), b"abc", "nothing was lost");
 }
 
 #[test]

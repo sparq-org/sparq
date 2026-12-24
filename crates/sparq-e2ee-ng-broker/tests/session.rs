@@ -299,6 +299,28 @@ fn an_allow_list_of_admins_closes_registration() {
     w.publisher(&r);
 }
 
+#[test]
+fn removing_an_admin_from_the_allow_list_closes_its_topics_for_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j");
+    let r = Repo::new();
+    let root = r.block(b"x");
+    let open = |admins| {
+        let cfg = BrokerConfig {
+            admins,
+            ..BrokerConfig::default()
+        };
+        World::with(Broker::open(cfg, &path).unwrap())
+    };
+    open(None).publisher(&r).publish(&r, &root);
+    let w = open(Some([Repo::new().admin.public().to_bytes()].into()));
+    let refused = Err(ErrorCode::NotAdmitted);
+    assert_eq!(w.peer().open(r.grant(), &r.publisher), refused);
+    let advance = Request::EpochAdvance(r.next_epoch(false).1);
+    assert_eq!(w.peer().call(advance), refused);
+    assert_eq!(w.reader(&r).fetch(&r, &[root.id()]), [root]);
+}
+
 // ---- blocks ----------------------------------------------------------------
 
 #[test]
@@ -866,6 +888,12 @@ fn unpinned_blocks_expire_after_their_last_upload() {
         [r.announce(&b)],
         "the announcement went with its root"
     );
+    let mut late = w.reader(&r);
+    late.ok(r.subscribe(Some(Cursor {
+        log: LogId([0; 32]),
+        seq: 0,
+    })));
+    assert_eq!(announced(&late.pushes()), [b.commit_id()]);
     assert_eq!(
         p.call(r.status()),
         Ok(Response::PinStatus {
@@ -907,6 +935,81 @@ fn a_subscription_survives_its_topic_expiring() {
     let b = r.block(b"b");
     w.publisher(&r).publish(&r, &b);
     assert_eq!(announced(&s.pushes()), [b.commit_id()]);
+}
+
+/// The connection was admitted by an admin whose topic no longer exists.
+#[test]
+fn write_permission_ends_with_the_topic_it_was_given_for() {
+    let w = World::new(BrokerConfig {
+        unpinned_ttl_secs: 10,
+        ..BrokerConfig::default()
+    });
+    let r = Repo::new();
+    let mallory = Repo {
+        topic: r.topic,
+        epoch: Epoch(99),
+        ..Repo::new()
+    };
+    let mut m = w.publisher(&mallory);
+    let mut a = w.peer();
+    a.open(mallory.admin_grant(), &mallory.admin).unwrap();
+    a.ok(r.subscribe(None));
+    w.wait(100);
+    w.broker.lock().unwrap().collect_garbage(w.now()).unwrap();
+
+    let mut p = w.publisher(&r);
+    let root = r.block(b"x");
+    p.publish(&r, &root);
+    let as_mallory = PublishEvent::sign(
+        &mallory.publisher,
+        r.topic,
+        r.epoch,
+        root.commit_id(),
+        root.id(),
+    );
+    let refused = Err(ErrorCode::NotAdmitted);
+    assert_eq!(m.call(r.put(&[r.block(b"y")])), refused);
+    assert_eq!(m.call(Request::PublishEvent(as_mallory)), refused);
+    assert_eq!(m.call(r.pin(true)), refused);
+    assert_eq!(a.call(r.pin(true)), refused);
+    // Reading needs only the topic id, so it goes on.
+    assert_eq!(announced(&a.pushes()), [root.commit_id()]);
+}
+
+#[test]
+fn a_topic_that_was_ever_pinned_keeps_its_admin() {
+    let w = World::new(BrokerConfig {
+        unpinned_ttl_secs: 10,
+        max_topics: 2,
+        ..BrokerConfig::default()
+    });
+    let (kept, loose) = (Repo::new(), Repo::new());
+    let mut p = w.publisher(&kept);
+    p.publish(&kept, &kept.block(b"x"));
+    p.ok(kept.pin(true));
+    p.ok(kept.pin(false));
+    w.publisher(&loose);
+    w.wait(100);
+    w.broker.lock().unwrap().collect_garbage(w.now()).unwrap();
+    assert!(p.page(&kept, None).block_ids.is_empty(), "blocks do expire");
+
+    let usurp = |r: &Repo| Repo {
+        topic: r.topic,
+        epoch: r.epoch,
+        ..Repo::new()
+    };
+    let m = usurp(&kept);
+    let refused = w.peer().open(m.grant(), &m.publisher);
+    assert_eq!(refused, Err(ErrorCode::NotAdmitted));
+    // A topic that was never pinned is up for grabs, as documented.
+    let m = usurp(&loose);
+    w.publisher(&m);
+    let refused = w.peer().open(loose.grant(), &loose.publisher);
+    assert_eq!(refused, Err(ErrorCode::NotAdmitted));
+    // The remembered one still counts.
+    let third = Repo::new();
+    let refused = w.peer().open(third.grant(), &third.publisher);
+    assert_eq!(refused, Err(ErrorCode::QuotaExceeded));
 }
 
 #[test]
