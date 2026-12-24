@@ -3234,3 +3234,180 @@ fn exhaustive_masks_keep_a_supplier_unique_to_a_competing_arm() {
         }
     }
 }
+
+// The cheapest way to prove one answer from any issuer choice. Take one
+// witness per tuple, one credential per issuer and every supplier.
+fn cheapest(req: &QueryRequest, wallet: &[Credential], answer: &Answer) -> Option<(usize, usize)> {
+    let plan = req.plan().unwrap();
+    let mut best = None;
+    for set in 1..(1usize << wallet.len()) {
+        let docs: Vec<_> = wallet
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (set >> i & 1 != 0).then_some(d))
+            .collect();
+        let mut issuers = HashSet::new();
+        if !docs.iter().all(|d| issuers.insert(d.issuer.to_bytes())) {
+            continue;
+        }
+        let rows = plan
+            .wallet_rows(facts(&docs), Selection::Available)
+            .unwrap();
+        let mut tuples = BTreeMap::<Vec<String>, Vec<Row>>::new();
+        for row in rows {
+            let key = plan.columns(&row).iter().map(ToString::to_string).collect();
+            tuples.entry(key).or_default().push(row);
+        }
+        // Skip any tuple outside the answer. Omission is permitted.
+        let mut bags = vec![Vec::new()];
+        for group in tuples.into_values() {
+            let keep = |row: &Row| match answer {
+                Answer::Select { rows, .. } => rows.contains(&plan.columns(row)),
+                _ => true,
+            };
+            if !keep(&group[0]) {
+                continue;
+            }
+            bags = bags
+                .iter()
+                .flat_map(|bag: &Vec<Row>| {
+                    group.iter().map(|row| {
+                        let mut next = bag.clone();
+                        next.push(row.clone());
+                        next
+                    })
+                })
+                .filter(|bag| plan.mutually_compatible(bag))
+                .collect();
+        }
+        for bag in bags {
+            if bag.is_empty()
+                || plan.answer(&bag, None, req.max_result_size).as_ref() != Ok(answer)
+            {
+                continue;
+            }
+            let mut suppliers = vec![HashMap::new()];
+            let origins = plan.origins(&bag);
+            for fact in &origins {
+                suppliers = suppliers
+                    .iter()
+                    .flat_map(|chosen: &HashMap<_, _>| {
+                        (0..docs.len())
+                            .filter(|&i| docs[i].facts.contains(fact))
+                            .map(|i| {
+                                let mut next = chosen.clone();
+                                next.insert(fact, i);
+                                next
+                            })
+                    })
+                    .collect();
+            }
+            for assignment in suppliers {
+                let holder = Holder {
+                    choice: 0,
+                    pricing: crate::Pricing::Search(None),
+                    policy: Selection::SeparateMasks,
+                    budget: &|_| usize::MAX,
+                    orders: &query::MaskBudget::default(),
+                };
+                if let Ok(candidate) = prepare_candidate(
+                    req,
+                    &plan,
+                    &docs,
+                    &bag,
+                    answer.clone(),
+                    assignment,
+                    holder,
+                ) {
+                    let (views, bytes, _) = candidate.cost();
+                    best = best.into_iter().chain([(views, bytes)]).min();
+                }
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn explore() {
+    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let n: u32 = std::env::var("N").map_or(100, |n| n.parse().unwrap());
+    let from: u32 = std::env::var("FROM").map_or(0, |n| n.parse().unwrap());
+    let (mut infeasible, mut missed, mut costly, mut total) = (0, 0, 0, 0);
+    let (mut nolimit, mut shared) = (0, 0);
+    for case in from..from + n {
+        let mut state = 0x9e37_79b9_u32.wrapping_mul(case + 1) | 1;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 7) as usize % n
+        };
+        let mut body = vec![String::new(); 2 + draw(3)];
+        let len = body.len();
+        for i in 0..3 {
+            let mut put = |fact: String, draw: &mut dyn FnMut(usize) -> usize| {
+                for _ in 0..1 + draw(2) {
+                    let to = draw(len);
+                    if !body[to].contains(&fact) {
+                        body[to].push_str(&fact);
+                    }
+                }
+            };
+            put(format!("<urn:g{i}> <urn:p> <urn:g{i}> .\n"), &mut draw);
+            put(format!("<urn:f{i}> <urn:p> <urn:o{}> .\n", draw(2)), &mut draw);
+            put(format!("<urn:g{i}> <urn:q> <urn:v{i}> .\n"), &mut draw);
+        }
+        let wallet: Vec<_> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(i, b)| cover_document(&keys, i % 3, b))
+            .collect();
+        let mut arms = Vec::new();
+        for _ in 0..3 + draw(3) {
+            let g = draw(3);
+            let join = ["", " . ?b :q ?c", " . ?b :q :v0"][draw(3)];
+            arms.push(match draw(6) {
+                0 => "{ ?s :p ?y }".to_owned(),
+                1 => "{ ?z :p ?s . ?z :q ?w }".to_owned(),
+                2 | 3 => format!("{{ VALUES ?s {{ :g{g} }} ?x :p :o{}{join} }}", draw(2)),
+                4 => format!("{{ VALUES ?s {{ :g{g} }} :f{} :p ?y{join} }}", draw(3)),
+                _ => format!("{{ VALUES ?s {{ :g{g} }} :g{} :p ?y{join} }}", draw(3)),
+            });
+        }
+        let arms = arms.join(" UNION ");
+        let query = match draw(4) {
+            0 => format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} }}"),
+            1 => format!("PREFIX : <urn:> SELECT ?s {{ {arms} }} GROUP BY ?s"),
+            _ => format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} }} LIMIT {}", 1 + draw(3)),
+        };
+        let mut req = cover_request(&query, &keys);
+        req.max_result_size = 10;
+        let plan = req.plan().unwrap();
+        let docs: Vec<_> = wallet.iter().collect();
+        let budget = query::MaskBudget::default();
+        let Ok(target) = plan
+            .wallet_selection(facts(&docs), Selection::SeparateMasks, &budget, query::MaskStage::Selection, &query::Preferred::default())
+            .and_then(|w| plan.answer(&plan.witnesses(w.first).first(), None, 10))
+        else { continue };
+        let best = cheapest(&req, &wallet, &target);
+        let proof = prove_with_separate_masks(&req, &wallet);
+        total += 1;
+        let Some((views, bytes)) = best else { infeasible += 1; continue };
+        let mut bad = "";
+        match &proof {
+            Ok(p) if p.result == target => {
+                let got = (p.view.len(), p.encode().unwrap().len());
+                assert!(got >= (views, bytes));
+                if got != (views, bytes) { costly += 1; bad = "costly"; println!("{case} {got:?} vs {:?}", (views, bytes)); }
+            }
+            _ => { missed += 1; bad = "missed"; }
+        }
+        if !bad.is_empty() {
+            if query.contains("LIMIT") { shared += 1 } else { nolimit += 1 }
+            println!("case {case} {bad}\n{query}\n{body:#?}\ntarget {target:?}\n");
+        }
+    }
+    println!("total {total} infeasible {infeasible} missed {missed} costly {costly}; limit {shared} nolimit {nolimit}");
+}

@@ -9,8 +9,9 @@ use std::rc::{Rc, Weak};
 // Count cache misses, including failed evaluations, across every
 // wallet slice, issuer choice, cover, reduced bag and final removal.
 // With no cache hits, a successful single removal at every size
-// visits n, n - 1, ... , 2 remainders. Each runs both local passes.
-const FINAL_EVALUATIONS: usize = MAX_CREDENTIALS * (MAX_CREDENTIALS + 1) / 2 - 1;
+// visits n, n - 1, ... , 2 remainders. Each set still to be reduced
+// is evaluated as well, for the rows that guide its remainders.
+const FINAL_EVALUATIONS: usize = (MAX_CREDENTIALS - 1) * (MAX_CREDENTIALS + 4) / 2;
 const MAX_EVALUATIONS: usize =
     1 + 3 * MAX_SELECTIONS + 2 * MAX_SELECTIONS * MAX_SELECTIONS + FINAL_EVALUATIONS;
 
@@ -169,6 +170,13 @@ impl LocalOrders {
         std::iter::once(&self.natural)
             .chain(&self.seeded)
             .map(|indices| self.bindings.materialize(indices))
+    }
+
+    // The winning bag holds one witness per projection. Include every
+    // other row shown alongside it when choosing what a subset keeps.
+    pub(crate) fn guide(&self) -> Preferred {
+        let kept = self.seeded.as_ref().unwrap_or(&self.natural);
+        Preferred(kept.iter().map(|&i| key(&self.bindings.rows[i])).collect())
     }
 }
 
@@ -547,6 +555,18 @@ impl Plan {
             prices: OnceCell::new(),
             passes: RefCell::new(Vec::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn columns(&self, row: &Row) -> Vec<oxrdf::Term> {
+        self.form.projection().iter().map(|v| row[v].clone()).collect()
+    }
+
+    // Whether every row of a bag can be shown with separate masks.
+    #[cfg(test)]
+    pub(crate) fn mutually_compatible(&self, rows: &[Row]) -> bool {
+        let order: Vec<_> = (0..rows.len()).collect();
+        Masks::new(self, rows).unwrap().compatible(&order).len() == rows.len()
     }
 
     pub(crate) fn wallet_selection<'a>(
@@ -1323,8 +1343,8 @@ mod tests {
             MAX_EVALUATIONS - FINAL_EVALUATIONS
         );
         exhaust(Stage::Removal, FINAL_EVALUATIONS);
-        assert_eq!(budget.cache.borrow().started, 8_394);
-        assert_eq!(MAX_EVALUATIONS, 8_394);
+        assert_eq!(budget.cache.borrow().started, 8_397);
+        assert_eq!(MAX_EVALUATIONS, 8_397);
     }
 
     #[test]

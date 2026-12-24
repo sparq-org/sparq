@@ -1863,6 +1863,7 @@ impl<'a> Feasible<'a> {
     // Recheck each one-document removal before generating the proof.
     // Each remainder shares one evaluation between its two local
     // orders. Keep the answer fixed even on a reduced bag.
+    // The rows compatible with the winner guide the second order.
     fn minimize(mut self, request: &QueryRequest, plan: &Plan, holder: Holder<'_>) -> Self {
         let holder = Holder {
             pricing: Pricing::Removal,
@@ -1870,7 +1871,10 @@ impl<'a> Feasible<'a> {
         };
         while self.contributors.len() > 1 {
             let mut smaller = None;
-            let preferred = query::Preferred::new(&self.seed);
+            let winner = query::Preferred::new(&self.seed);
+            let preferred = plan
+                .removal_orders(facts(&self.contributors), &winner, holder.orders)
+                .map_or(winner, |orders| orders.guide());
             for skip in 0..self.contributors.len() {
                 let mut rest = self.contributors.clone();
                 rest.remove(skip);
