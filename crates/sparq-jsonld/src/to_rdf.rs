@@ -476,14 +476,18 @@ impl<S: RdfSink> Converter<'_, S> {
                 if !n.is_finite() {
                     return Err(JsonLdError::new(E::InvalidValueObjectValue));
                 }
-                let (lexical, native) =
-                    if datatype == Some(xsd!("double")) || n.fract() != 0.0 || n.abs() >= 1e21 {
-                        (double(n), xsd!("double"))
-                    } else if n == 0.0 {
-                        ("0".into(), xsd!("integer"))
-                    } else {
-                        (format!("{n:.0}"), xsd!("integer"))
-                    };
+                let (lexical, native) = if datatype == Some(xsd!("double")) {
+                    (double(n), xsd!("double"))
+                } else if is_canonical_integer(&raw) {
+                    // As written, since a float cannot hold every integer beyond 2^53.
+                    (raw, xsd!("integer"))
+                } else if n.fract() != 0.0 || n.abs() >= 1e21 {
+                    (double(n), xsd!("double"))
+                } else if n == 0.0 {
+                    ("0".into(), xsd!("integer"))
+                } else {
+                    (format!("{n:.0}"), xsd!("integer"))
+                };
                 return Ok(Some(self.typed(lexical, datatype.unwrap_or(native))));
             }
             _ => return Err(JsonLdError::new(E::InvalidValueObjectValue)),
@@ -560,6 +564,12 @@ fn distinct_items(value: Json) -> Vec<Json> {
         }
     }
     items
+}
+
+/// Whether a JSON number is written as the canonical form of a nonzero integer below 10^21.
+fn is_canonical_integer(raw: &str) -> bool {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    digits.len() <= 21 && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn double(number: f64) -> String {

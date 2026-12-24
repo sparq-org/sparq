@@ -369,6 +369,7 @@ fn expand_map(
         reduce_graph: ctx.document_result,
         skip: !limits::active()
             || (floating && has_key_expanding_to(active_context, element, "@value")),
+        explicit_reverse: false,
         positions: FxMap::default(),
         reverse: FxMap::default(),
     };
@@ -434,9 +435,14 @@ fn expand_object(
             if active_property == Some("@reverse") {
                 return Err(JsonLdError::new(E::InvalidReversePropertyMap));
             }
-            // step 13.4.2: colliding keywords (except the mergeable @included / @type).
+            // step 13.4.2: colliding keywords (except the mergeable @included / @type). A
+            // @reverse map that only reverse terms have filled so far is no collision, or the
+            // order of the members would decide.
+            let first_reverse = expanded_property == "@reverse"
+                && !std::mem::replace(&mut node_fields.explicit_reverse, true);
             if expanded_property != "@included"
                 && expanded_property != "@type"
+                && !first_reverse
                 && obj_get(result, &expanded_property).is_some()
             {
                 return Err(JsonLdError::new(E::CollidingKeywords));
@@ -1108,6 +1114,8 @@ struct NodeFields {
     drop_reference: bool,
     reduce_graph: bool,
     skip: bool,
+    /// Whether an `@reverse` entry has been expanded.
+    explicit_reverse: bool,
     /// Where each property is in the result, once that is too wide to scan.
     positions: FxMap<String, usize>,
     /// The same for the properties of its `@reverse` map.

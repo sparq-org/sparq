@@ -64,6 +64,59 @@ fn numbers_and_json_literals_use_canonical_forms() {
 }
 
 #[test]
+fn integers_below_1e21_keep_every_digit() {
+    for (number, lexical, datatype) in [
+        ("9007199254740993", "9007199254740993", "integer"),
+        ("-1050118621198921729", "-1050118621198921729", "integer"),
+        ("999999999999999999999", "999999999999999999999", "integer"),
+        ("1000000000000000000000", "1.0E21", "double"),
+        ("1000000000000000000001", "1.0E21", "double"),
+        ("-0", "0", "integer"),
+        ("12.0", "12", "integer"),
+        ("1e2", "100", "integer"),
+    ] {
+        let quads = convert(&format!(r#"{{"@id":"urn:s","urn:p":{number}}}"#));
+        let datatype = format!("http://www.w3.org/2001/XMLSchema#{datatype}");
+        let expected = RdfTerm::typed_literal(lexical, datatype.as_str());
+        assert_eq!(quads[0].object, expected, "{number}");
+    }
+    let quads = convert(
+        r#"{"@id":"urn:s","urn:p":{"@value":9007199254740993,"@type":"http://www.w3.org/2001/XMLSchema#double"}}"#,
+    );
+    let double = "http://www.w3.org/2001/XMLSchema#double";
+    let expected = RdfTerm::typed_literal("9.007199254740992E15", double);
+    assert_eq!(quads[0].object, expected);
+}
+
+#[test]
+fn a_reverse_map_and_reverse_terms_mix_in_any_order() {
+    let context = r#""@context":{"rv":{"@reverse":"urn:p"},"back":"@reverse"},"@id":"urn:s""#;
+    let term = r#""rv":{"@id":"urn:a"}"#;
+    let map = r#""@reverse":{"urn:p":{"@id":"urn:b"}}"#;
+    for members in [[term, map], [map, term]] {
+        let mut quads = record(&format!("{{{context},{}}}", members.join(",")));
+        quads.sort();
+        assert_eq!(
+            quads,
+            [
+                "<urn:a> <urn:p> <urn:s> default",
+                "<urn:b> <urn:p> <urn:s> default"
+            ]
+        );
+    }
+    // Two maps still collide.
+    let alias = r#""back":{"urn:q":{"@id":"urn:c"}}"#;
+    for members in [[term, map, alias], [map, term, alias], [map, alias, term]] {
+        let doc = Json::parse(&format!("{{{context},{}}}", members.join(","))).unwrap();
+        let error = to_rdf(&doc, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        assert_eq!(
+            error.code(),
+            sparq_jsonld::JsonLdErrorCode::CollidingKeywords
+        );
+    }
+}
+
+#[test]
 fn direction_encodings_and_generalized_predicates_are_opt_in_options() {
     let input = Json::parse(r#"{"@id":"https://ex/s","https://ex/p":{"@value":"v","@language":"EN","@direction":"rtl"}}"#).unwrap();
     let mut options = JsonLdOptions::default();
