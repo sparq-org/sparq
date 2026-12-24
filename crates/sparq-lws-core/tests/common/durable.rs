@@ -40,10 +40,24 @@ pub struct Fixture {
     pub mode: Mode,
     pub client: Client,
     pub key: EcKey,
+    /// Environment of every boot, for a byte plane other than the default filesystem one.
+    pub settings: Vec<(String, String)>,
 }
 
 impl Fixture {
     pub async fn new(mode: Mode) -> Self {
+        Self::on_plane(mode, Vec::new(), |data| {
+            FsBlobStore::open(data.join("blobs")).unwrap()
+        })
+        .await
+    }
+
+    /// `blobs` opens the raw byte plane that `settings` select, given the data directory.
+    pub async fn on_plane<B: BlobStore>(
+        mode: Mode,
+        settings: Vec<(String, String)>,
+        blobs: impl FnOnce(&Path) -> B,
+    ) -> Self {
         let directory = Directory::new();
         std::fs::create_dir(directory.0.join("data")).unwrap();
         let key = EcKey::generate_thumbprinted();
@@ -65,16 +79,14 @@ impl Fixture {
                 .timeout(Duration::from_secs(120))
                 .build()
                 .unwrap(),
+            settings,
         };
         // The first boot owns format/lock initialization. Provision only the Solid root and its
         // test ACL offline; all scenario writes (including the descendant ACL) go through HTTP.
         fixture.boot().await.stop();
         if mode == Mode::Solid {
             let index = EmbeddedSparqClient::open_or_create(&fixture.data().join("index")).unwrap();
-            let store = CompositeStore::new(
-                index.clone(),
-                FsBlobStore::open(fixture.data().join("blobs")).unwrap(),
-            );
+            let store = CompositeStore::new(index.clone(), blobs(&fixture.data()));
             store
                 .write(
                     &format!("{}/", fixture.base),
@@ -105,6 +117,13 @@ impl Fixture {
     }
 
     pub async fn boot_with(&self, extra: &[(&str, &str)]) -> Process {
+        let mut process = self.start_with(extra);
+        process.wait_ready(&self.client, &self.endpoint).await;
+        process
+    }
+
+    /// Start the server without waiting, for a boot that may be refused.
+    pub fn start_with(&self, extra: &[(&str, &str)]) -> Process {
         let address = self.endpoint.strip_prefix("http://").unwrap();
         let data = self.data();
         let key = self.directory.0.join("as-key.json");
@@ -131,10 +150,13 @@ impl Fixture {
                 ("SOLID_SERVER_LWS_PAGE_SIZE", "1000"),
             ]);
         }
+        values.extend(
+            self.settings
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
         values.extend_from_slice(extra);
-        let mut process = Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), &values);
-        process.wait_ready(&self.client, &self.endpoint).await;
-        process
+        Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), &values)
     }
 
     pub fn token(&self, subject: &str) -> String {
