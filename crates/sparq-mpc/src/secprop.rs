@@ -35,8 +35,8 @@
 //! `secx:ExternalSignOffPending`.
 //!
 //! **No sparq-mpc protocol is annotated `secx:Malicious`**, including the IT-MAC
-//! modules: their hardening is real but partial, as [`crate::auth_disclose`]'s own
-//! docs state ("Integrity coverage is NOT total"). None is annotated `secx:Covert` either: covert security
+//! modules: they check every gate, but in the trusted-dealer model and without external
+//! review, as [`crate::auth_disclose`]'s "Security tier" states. None is annotated `secx:Covert` either: covert security
 //! means a stated deterrence probability, which no module claims.
 //!
 //! ## Opt-in by construction
@@ -163,8 +163,8 @@ mod tests {
 
     /// HONESTY RULE 1 (load-bearing): no sparq-mpc protocol claims `secx:Malicious`
     /// or `secx:Covert` on the adversary-model axis, and none claims a corruption
-    /// threshold stronger than `secx:HonestMajority`. The IT-MAC modules' hardening
-    /// is real but partial (see `crate::auth_disclose`'s module docs),
+    /// threshold stronger than `secx:HonestMajority`. The IT-MAC modules' guarantee
+    /// holds in the trusted-dealer model only (see `crate::auth_disclose`'s module docs),
     /// so the level stays `secx:SemiHonest` and the hardening is recorded in prose.
     #[test]
     fn no_sparq_protocol_overclaims_its_trust_model() {

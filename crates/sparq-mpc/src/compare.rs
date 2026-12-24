@@ -1454,8 +1454,7 @@ pub fn open_verdict(backend: &ShamirBackend, verdict: &[Share]) -> Result<bool, 
 /// [`RABBIT_VALUE_BITS`] = 60 magnitude (`2^60`) — a 40-bit lift. sq-km34.6:
 /// the IT-MAC twin [`crate::auth_disclose`] has since been lifted to the SAME Rabbit
 /// construction (with every gate an authenticated multiplication), so both support
-/// `2^60`. That is MAGNITUDE parity only — the twin's integrity tier is
-/// tamper-evident, not malicious-secure (see its module docs' integrity residual).
+/// `2^60`. The twin also verifies its gates and opens; its module docs state the model.
 ///
 /// ## Security tier — honest-majority, semi-honest (NOT malicious)
 ///

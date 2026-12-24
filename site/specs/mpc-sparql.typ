@@ -393,11 +393,13 @@ caps, rather than follows from, the protocol's statistical-security level. This 
 the target statistical-security parameter at `s = 40` (a common choice in the MPC
 literature) and accounts against it as follows:
 
-- #strong[IT-MAC forgery (§7.5).] A single information-theoretic MAC check over `F_p` is
-  forgeable with probability at most `1/p ≈ 2^-61`; a run performing R MAC checks has total
-  forgery probability at most `R · 2^-61` by the union bound, which stays below `2^-40` for
-  any R up to `2^21` checks. The per-check margin therefore #emph[exceeds] the `s = 40`
-  target, but by 21 bits only — far short of the `2^-128` a reader might assume — and it
+- #strong[IT-MAC forgery (§7.5).] One batched MAC check over `F_p`, however many values and
+  multiplication gates it covers, misses a deviation with probability at most `3/p`: the
+  adversary guesses the MAC key, its errors cancel under the random challenges, or it guesses
+  the mask of the final check value. A run performing R such checks therefore misses one with
+  probability at most about `3R · 2^-61` by the union bound, which stays below
+  `2^-40` for any R up to `2^19` checks. The per-check margin therefore #emph[exceeds] the
+  `s = 40` target, but by 19 bits only — far short of the `2^-128` a reader might assume — and it
   #strong[MUST NOT] be described as providing 128-bit security of any kind.
 - #strong[Join-key collisions (§4.2).] The term encoding is birthday-bounded: q encoded
   terms collide with probability approximately `q^2 / 2^62`. Meeting a `2^-s` failure bound
@@ -627,7 +629,7 @@ a Rabbit-style full-field bit decomposition #cite("RABBIT") covering operand mag
 `2^60`.
 
 #impl-status("implemented")[Verdict-bit-only comparison is implemented; a
-MAC-checked, tamper-evident variant exists for the authenticated tier (§7.5). It is not maliciously secure, since a value tamper on the second operand of a multiplication is not caught, and it is not externally audited (sq-qhy4).]  // privacy-claims-allow: states the authenticated tier is NOT maliciously secure and not externally audited (sq-qhy4)
+MAC-checked, tamper-evident variant exists for the authenticated tier (§7.5). It verifies both operands of every multiplication, but only in the trusted-dealer model, so it is not claimed to be maliciously secure, and it is not externally audited (sq-qhy4).]  // privacy-claims-allow: states the authenticated tier is NOT maliciously secure and not externally audited (sq-qhy4)
 
 == Secure aggregates and threshold verdicts
 
@@ -673,8 +675,10 @@ For resilience against tampered shares and cheating parties:
 
 #impl-status("partially implemented — default tier is semi-honest")[
   Robust reconstruction, the IT-MAC authenticated-sharing foundation, authenticated
-  comparison, and MAC-checked-before-open disclosure are implemented; they are tamper-evident,
-  not maliciously secure, because multiplication gates are not verified on both operands. The #emph[full]  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not maliciously secure
+  comparison, and MAC-checked-before-open disclosure are implemented, and they verify every
+  multiplication gate on both operands. They are not claimed to be maliciously secure, because  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not maliciously secure
+  a trusted dealer supplies their inputs, MAC key and randomness, and they have not been
+  externally audited (sq-qhy4). The hidden join does not use this tier. The #emph[full]
   honest-majority malicious-with-abort protocol suite is incomplete (open work items in the
   reference estate, sq-km34 series), and the default operating tier of the reference pipeline is
   #strong[semi-honest honest-majority]. Deployments MUST NOT describe the default tier as
@@ -977,7 +981,7 @@ and #strong[MUST] surface this status to relying parties.
 
 The default operating tier of the reference implementation is #strong[honest-majority
 semi-honest]. The authenticated (IT-MAC) tier targets malicious security with abort but is
-only partially built and today only tamper-evident (§7.5). A deployment #strong[MUST] report the actual per-operator tier (§3.3) and #strong[MUST
+only partially built, and what is built assumes a trusted dealer (§7.5). A deployment #strong[MUST] report the actual per-operator tier (§3.3) and #strong[MUST
 NOT] describe a semi-honest run as maliciously secure. Semi-honest security assumes every  // privacy-claims-allow: this is the honesty caveat itself, warning against the overclaim
 party follows the protocol; it provides #emph[no] guarantees against a participant who
 deviates.
