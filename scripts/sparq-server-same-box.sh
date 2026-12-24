@@ -85,6 +85,12 @@ T_START=$(date +%s.%N)
 "$SPARQ_SERVER_BIN" --addr "127.0.0.1:${SPARQ_HTTP_PORT}" --format "$SFMT" $SPARQ_SERVER_ARGS "$CORPUS" >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 
+# Optional driver owns readiness and requests. Keep the EXIT trap for teardown.
+if [ -n "${SAME_BOX_CLIENT:-}" ]; then
+  "$SAME_BOX_CLIENT" "$ENDPOINT" "$SRV_PID"
+  exit 0
+fi
+
 ready=0
 poll_n=$(( SPARQ_READY_TIMEOUT * 2 )); [ "$poll_n" -ge 1 ] || poll_n=1
 for _ in $(seq 1 "$poll_n"); do

@@ -70,14 +70,24 @@ ENDPOINT="http://127.0.0.1:${OXIGRAPH_HTTP_PORT}/query"
 
 log "bulk-load (<= ${OXIGRAPH_LOAD_TIMEOUT}s) into $STORE_DIR"
 T0=$(date +%s.%N)
-timeout "$OXIGRAPH_LOAD_TIMEOUT" "$OXIGRAPH_BIN" load --location "$STORE_DIR" --file "$CORPUS" --format "$FORMAT" >&2 \
+timeout ${SAME_BOX_CLIENT:+--foreground} "$OXIGRAPH_LOAD_TIMEOUT" "$OXIGRAPH_BIN" load --location "$STORE_DIR" --file "$CORPUS" --format "$FORMAT" >&2 \
   || die "oxigraph load failed/timed out"
 LOAD_S=$(awk "BEGIN{printf \"%.3f\", $(date +%s.%N) - $T0}")
 printf '%s\n' "$LOAD_S" > "${OUT_TSV}.load_s"
 log "loaded in ${LOAD_S}s; starting oxigraph serve on :$OXIGRAPH_HTTP_PORT (read-only store)"
 
-"$OXIGRAPH_BIN" serve-read-only --location "$STORE_DIR" --bind "127.0.0.1:${OXIGRAPH_HTTP_PORT}" >&2 &
+serve_args=()
+if [ -n "${OXIGRAPH_SERVER_TIMEOUT:-}" ]; then
+  serve_args+=(--timeout-s "$OXIGRAPH_SERVER_TIMEOUT")
+fi
+"$OXIGRAPH_BIN" serve-read-only "${serve_args[@]}" --location "$STORE_DIR" --bind "127.0.0.1:${OXIGRAPH_HTTP_PORT}" >&2 &
 SRV_PID=$!
+
+# Optional driver owns readiness and requests. Keep the EXIT trap for teardown.
+if [ -n "${SAME_BOX_CLIENT:-}" ]; then
+  "$SAME_BOX_CLIENT" "$ENDPOINT" "$SRV_PID"
+  exit 0
+fi
 
 ready=0
 poll_n=$(( OXIGRAPH_READY_TIMEOUT )); [ "$poll_n" -ge 1 ] || poll_n=1
