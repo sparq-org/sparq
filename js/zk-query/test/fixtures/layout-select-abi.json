@@ -3,7 +3,7 @@
   "query": "SELECT ?s ?x WHERE {?s <urn:p> ?x}",
   "bounds": {
     "credentials": 1,
-    "quadsPerCredential": 4,
+    "quadsPerCredential": 5,
     "rowsPerTable": 4
   },
   "abi": {
@@ -393,7 +393,7 @@
         "name": "credential_0",
         "type": {
           "kind": "array",
-          "length": 4,
+          "length": 8,
           "type": {
             "kind": "struct",
             "path": "core::ops_core_profile::QuadOpening",
@@ -554,7 +554,7 @@
               "name": "salts",
               "type": {
                 "kind": "array",
-                "length": 4,
+                "length": 8,
                 "type": {
                   "kind": "field"
                 }
@@ -1249,7 +1249,7 @@
         "name": "target_0",
         "type": {
           "kind": "array",
-          "length": 5,
+          "length": 9,
           "type": {
             "kind": "integer",
             "sign": "unsigned",
@@ -1426,6 +1426,10 @@
       "2336531439293059733": {
         "error_kind": "string",
         "string": "subject kind"
+      },
+      "2854304875834439363": {
+        "error_kind": "string",
+        "string": "credentialSubject absent on credential root"
       },
       "2855781945539169777": {
         "error_kind": "string",

@@ -298,7 +298,7 @@ fn paper_queries_run_on_the_payment_credential_under_both_suites() {
 }
 
 #[test]
-fn p256_policy_requires_a_compressed_key_and_hidden_signatures() {
+fn p256_policy_requires_a_compressed_key_and_checks_both_signature_modes() {
     let witness = fixture::p256_witness(NONCE);
     let journal = auth::evaluate(&witness).unwrap();
     assert_eq!(journal.result, Expect::Ask(true).result());
@@ -306,12 +306,11 @@ fn p256_policy_requires_a_compressed_key_and_hidden_signatures() {
     let mut revealed = witness.clone();
     revealed.request.policy.signature_mode = auth::SignatureMode::Revealed;
     revealed.dataset.credentials[0].signature.clear();
-    let mode_error = sparq_proved_evaluator_model::Rejected("P-256 requires hidden signature mode");
-    assert_eq!(
-        auth::validate_request(&revealed.request),
-        Err(mode_error.clone())
-    );
-    assert_eq!(auth::evaluate(&revealed).unwrap_err(), mode_error);
+    let disclosed = auth::evaluate(&revealed).unwrap();
+    let mut detached = vec![witness.dataset.credentials[0].signature.clone()];
+    auth::check_revealed_signatures(&disclosed, &revealed.request, &detached).unwrap();
+    detached[0][0] ^= 1;
+    assert!(auth::check_revealed_signatures(&disclosed, &revealed.request, &detached).is_err());
 
     for (label, bytes) in fixture::other_p256_encodings() {
         let mut changed = witness.clone();

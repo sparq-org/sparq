@@ -22,10 +22,35 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let query = parse(&req.query)?;
-    let pattern = admitted_pattern(method, &query)?;
+    // Original ASK also passed the carrier's positive algebra checks at
+    // both endpoints. In particular, they exclude unary sign expressions.
+    let extended = method == &ZkRdfAskV3.declaration() || method == &ZkRdfMatches.declaration();
+    if extended && req.max_result_size == 0 {
+        return Err(Rejection::ResultSize);
+    }
+    let query = if extended {
+        zkrdf::admit(method, &req.query)?;
+        SparqlParser::new()
+            .parse_query(&req.query)
+            .map_err(|_| Rejection::UnsupportedQuery)?
+    } else {
+        parse(&req.query)?
+    };
     let mut patterns = Vec::new();
-    collect(pattern, method, &mut patterns)?;
+    // Only the pinned masked-view extension can prove an individual projection.
+    // Its native allowlist also runs inside the proof and verification calls.
+    let pattern = if extended {
+        match &query {
+            Query::Ask { pattern, .. }
+            | Query::Select { pattern, .. }
+            | Query::Construct { pattern, .. } => pattern,
+            _ => return Err(Rejection::UnsupportedQuery),
+        }
+    } else {
+        let pattern = admitted_pattern(method, &query)?;
+        collect(pattern, method, &mut patterns)?;
+        pattern
+    };
     if let Some(answer) = result {
         match (&query, answer) {
             (Query::Ask { .. }, Answer::Ask(value)) => {
@@ -33,10 +58,31 @@ pub(crate) fn check(
                     return Err(Rejection::RequiresCompleteDataset);
                 }
             }
+            (Query::Construct { .. }, Answer::Construct { nquads }) if extended => {
+                if nquads.is_empty() {
+                    return Err(Rejection::ResultForm);
+                }
+                if nquads.lines().count() > req.max_result_size as usize {
+                    return Err(Rejection::ResultSize);
+                }
+            }
             (Query::Select { .. }, Answer::Select { variables, rows }) => {
                 if rows.len() > req.max_result_size as usize {
                     return Err(Rejection::ResultSize);
                 }
+                if method.disclosure == Disclosure::MaskedStatements
+                    && (rows.is_empty() || rows.iter().flatten().any(Option::is_none))
+                {
+                    return Err(Rejection::ResultForm);
+                }
+                let pattern = match pattern {
+                    G::Slice {
+                        inner,
+                        length: Some(n),
+                        ..
+                    } if extended && *n == rows.len() => inner.as_ref(),
+                    other => other,
+                };
                 let inner = match pattern {
                     G::Distinct { inner } => inner.as_ref(),
                     _ => pattern,
@@ -123,7 +169,7 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
         G::Project { inner, .. } | G::Distinct { inner } | G::Graph { inner, .. } => {
             collect(inner, method, out)?
         }
-        G::Minus { .. } if method.profile == QueryProfile::PositiveDisclosed => {
+        G::Minus { .. } if method.is_open_world() => {
             return Err(Rejection::RequiresCompleteDataset);
         }
         G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
@@ -134,9 +180,7 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
             collect(inner, method, out)?;
             expression(expr, inner, method, out)?;
         }
-        G::LeftJoin { .. } | G::Group { .. } | G::Slice { .. }
-            if method.profile == QueryProfile::PositiveDisclosed =>
-        {
+        G::LeftJoin { .. } | G::Group { .. } | G::Slice { .. } if method.is_open_world() => {
             return Err(Rejection::RequiresCompleteDataset);
         }
         _ => return Err(Rejection::UnsupportedQuery),
@@ -171,7 +215,8 @@ fn certainly_bound(input: &G, variable: &Variable) -> bool {
 fn expression(e: &E, input: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome<()> {
     match e {
         E::Variable(v)
-            if method.disclosure == Disclosure::MatchingStatements
+            if (method.disclosure == Disclosure::MatchingStatements
+                || method.suite == sd::SUITE)
                 && !certainly_bound(input, v) =>
         {
             Err(Rejection::UnsupportedQuery)
@@ -188,9 +233,7 @@ fn expression(e: &E, input: &G, method: &Declaration, out: &mut Vec<TriplePatter
             expression(b, input, method, out)
         }
         E::Not(a) => expression(a, input, method, out),
-        E::Exists(_) if method.profile == QueryProfile::PositiveDisclosed => {
-            Err(Rejection::RequiresCompleteDataset)
-        }
+        E::Exists(_) if method.is_open_world() => Err(Rejection::RequiresCompleteDataset),
         E::Exists(inner) => collect(inner, method, out),
         _ => Err(Rejection::UnsupportedQuery),
     }

@@ -247,6 +247,208 @@ def finish():
 '''
 
 
+# The SDK spawns the executor and waits only ten seconds for it to connect back.
+# Under gdb, startup (symbol loading, breakpoint setup) can exceed that on a busy
+# runner. The driver connects to the SDK at once, then relays the connection to
+# the observed executor when it is ready, within its own startup deadline. Bytes
+# pass through unchanged; any relay failure makes the driver exit non-zero.
+DRIVER = r'''import math, os, signal, socket, subprocess, sys, threading, time
+
+
+def terminated(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, terminated)
+if sys.argv[1:] == ['--version']:
+    raise SystemExit(subprocess.call([RUNTIME, '--version']))
+if len(sys.argv) != 3 or sys.argv[1] != '--port':
+    raise SystemExit(f"unexpected executor arguments: {sys.argv[1:]!r}")
+# The executor must connect within this many seconds (default 300); tests shorten it.
+setting = os.environ.get('SPARQ_DRIVER_STARTUP_SECONDS', '300')
+try:
+    STARTUP_SECONDS = float(setting)
+except ValueError:
+    STARTUP_SECONDS = math.nan
+if not (math.isfinite(STARTUP_SECONDS) and 0 < STARTUP_SECONDS <= 300):
+    raise SystemExit(f"invalid SPARQ_DRIVER_STARTUP_SECONDS: {setting!r}")
+
+upstream = socket.create_connection(('127.0.0.1', int(sys.argv[2])))
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen(1)
+lock = threading.Lock()
+errors = []
+accepted = threading.Event()
+debugger_done = threading.Event()
+debugger = None
+downstream = None
+inbound = None
+
+
+def descendants(root):
+    """Every live process below `root`, read from /proc (gdb keeps its inferior in another group)."""
+    children = {}
+    for entry in os.listdir('/proc'):
+        if entry.isdigit():
+            try:
+                with open(f'/proc/{entry}/stat') as stat:
+                    parent = int(stat.read().rsplit(')', 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(parent, []).append(int(entry))
+    found, pending = [], [root]
+    while pending:
+        for child in children.get(pending.pop(), []):
+            found.append(child)
+            pending.append(child)
+    return found
+
+
+def stop_debugger():
+    if debugger is None:
+        return
+    # gdb runs the executor in its own process group, so kill gdb's descendants by PID as well
+    # as gdb's group. The scan is best effort: if it fails, the executor still dies through
+    # gdb's ptrace exit-kill (PTRACE_O_EXITKILL on Linux) or through its closed socket.
+    targets = []
+    if debugger.returncode is None:
+        try:
+            targets = descendants(debugger.pid)
+        except Exception as error:
+            with lock:
+                errors.append(f"could not list the debugger's processes: {error!r}")
+    try:
+        os.killpg(debugger.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def fail(message):
+    with lock:
+        errors.append(message)
+    try:
+        stop_debugger()
+    finally:
+        for connection in (upstream, downstream):
+            if connection is not None:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+def pump(source, sink, direction):
+    try:
+        while True:
+            try:
+                data = source.recv(65536)
+            except OSError as error:
+                # Teardown wakes the SDK reader with shutdown(SHUT_RD), which ends the read
+                # cleanly (recv returns no data), so every read error is a failure.
+                fail(f"relay {direction} failed reading: {error}")
+                return
+            if not data:
+                return
+            try:
+                sink.sendall(data)
+            except OSError as error:
+                # Nothing in teardown explains a lost write, so it always fails the run.
+                fail(f"relay {direction} failed writing: {error}")
+                return
+    finally:
+        try:
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def relay():
+    global downstream, inbound
+    deadline = time.monotonic() + STARTUP_SECONDS
+    try:
+        while True:
+            if debugger_done.is_set():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fail(f"executor did not connect within {STARTUP_SECONDS:g} s")
+                return
+            listener.settimeout(min(0.5, remaining))
+            try:
+                downstream, _ = listener.accept()
+                break
+            except socket.timeout:
+                continue
+    except OSError as error:
+        fail(f"relay accept failed: {error}")
+        return
+    finally:
+        if downstream is None:
+            try:
+                listener.close()
+            except OSError:
+                pass
+    try:
+        listener.close()
+        downstream.settimeout(None)
+        accepted.set()
+        worker = threading.Thread(target=pump, daemon=True,
+                                  args=(upstream, downstream, 'from the SDK'))
+        worker.start()
+        inbound = worker
+        pump(downstream, upstream, 'from the executor')
+    except Exception as error:
+        fail(f"relay setup failed: {error!r}")
+
+
+relaying = threading.Thread(target=relay, daemon=True)
+result = 1
+try:
+    with open(LOG, 'a') as log:
+        debugger = subprocess.Popen(
+            ['gdb', '--nx', '--quiet', '--batch', '-x', COMMANDS, '--args',
+             RUNTIME, '--port', str(listener.getsockname()[1])],
+            stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''),
+            start_new_session=True)
+        relaying.start()
+        # After the executor connects, the run itself is bounded by the CI step timeout.
+        result = debugger.wait()
+except KeyboardInterrupt:
+    result = 130
+finally:
+    stop_debugger()
+    if debugger is not None:
+        debugger.wait()
+    debugger_done.set()
+    if relaying.ident is not None:
+        relaying.join(30)
+        if relaying.is_alive():
+            errors.append("relay did not finish after the debugger exited")
+    try:
+        upstream.shutdown(socket.SHUT_RD)
+    except OSError:
+        pass
+    if inbound is not None:
+        inbound.join(5)
+        if inbound.is_alive():
+            fail("relay from the SDK did not finish")
+    upstream.close()
+if not accepted.is_set() and not errors:
+    errors.append("executor never connected")
+if errors:
+    for error in errors:
+        print(error, file=sys.stderr)
+    if result == 0:
+        result = 1
+raise SystemExit(result)
+'''
+
 def validate_observations(observations, per_sample, samples):
     if len(observations) != per_sample * len(samples):
         raise ValueError("missing or extra executor syscall observations")
@@ -281,15 +483,11 @@ def wrapper(directory, runtime, seed, counters):
     )
     driver = directory / "r0vm-observed"
     driver.write_text(
-        "#!/usr/bin/env python3\nimport os, subprocess, sys\n"
-        f"runtime = {str(runtime)!r}\n"
-        "if sys.argv[1:] == ['--version']:\n"
-        "    raise SystemExit(subprocess.call([runtime, '--version']))\n"
-        f"with open({str(counters.parent / 'debugger.log')!r}, 'a') as log:\n"
-        f"    result = subprocess.call(['gdb', '--nx', '--quiet', '--batch', '-x', {str(commands)!r}, "
-        "'--args', runtime, *sys.argv[1:]], stdout=log, stderr=log, "
-        "env=dict(os.environ, DEBUGINFOD_URLS=''))\n"
-        "raise SystemExit(result)\n"
+        "#!/usr/bin/env python3\n"
+        f"RUNTIME = {str(runtime)!r}\n"
+        f"COMMANDS = {str(commands)!r}\n"
+        f"LOG = {str(counters.parent / 'debugger.log')!r}\n"
+        + DRIVER
     )
     driver.chmod(0o755)
     return driver

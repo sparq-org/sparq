@@ -23,8 +23,6 @@ rustls-pki-types = { version = "1.12", default-features = false, features = ["st
 # base64url segments of a JWT.
 ring = "0.17.14"
 base64 = "0.22.1"
-# Confidential Space workload: HTTPS fetch of the issuer's signing keys.
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
 # Enclave side: Nitro Secure Module and vsock.
 aws-nitro-enclaves-nsm-api = { version = "0.5.2", optional = true }
 vsock = { version = "0.5.4", optional = true }
@@ -36,9 +34,6 @@ default = []
 enclave = ["dep:aws-nitro-enclaves-nsm-api", "dep:vsock", "dep:serde_bytes"]
 # The holder-side driver that talks to the enclave and measures Q1-Q5.
 host = ["dep:vsock", "sparq-vcq-disclosed/fixtures"]
-# The Confidential Space workload: evaluates, fetches launcher tokens,
-# verifies them and measures Q1-Q5.
-confidential-space = ["dep:rustls", "sparq-vcq-disclosed/fixtures"]
 
 [dev-dependencies]
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
@@ -56,8 +51,3 @@ required-features = ["enclave"]
 name = "sparq-vcq-tee-holder"
 path = "src/bin/holder.rs"
 required-features = ["host"]
-
-[[bin]]
-name = "sparq-vcq-tee-cs"
-path = "src/bin/confidential_space.rs"
-required-features = ["confidential-space"]

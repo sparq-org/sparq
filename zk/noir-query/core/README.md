@@ -133,6 +133,14 @@ an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list ev
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
 
+Both whole-document suites check for a single VerifiableCredential root with an
+issuer IRI and at least one `cred:credentialSubject`. They exclude the reserved
+issuer predicate throughout the signed graph. Each plan uses one suite.
+`ops_core_statement::check_suite_dataset` compares the issuer and content of
+each occupied pair. Complete Merkle uses `credential_content::digest` over the
+count and ordered unsalted hashes. ECDSA uses two big-endian 128-bit halves of
+the document hash. The dataset commitment still uses the ordered messages.
+
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
 Its `QuadOpening` carries subjects and predicates as `ResourceDigestOpening`
 digests and objects as bytes; normalization derives bound flags and the default

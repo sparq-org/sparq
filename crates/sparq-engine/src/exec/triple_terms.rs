@@ -250,7 +250,24 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
 ) -> Result<Option<Bindings>, String> {
-    eval_flat_binary_inner::<MIXED>(graph, patterns, pat_filters, seeds, alternate, input, false)
+    eval_flat_binary_inner::<MIXED>(
+        graph,
+        patterns,
+        pat_filters,
+        seeds,
+        alternate,
+        input,
+        #[cfg(feature = "dp-planner")]
+        BgpOutput::General(None),
+    )
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) enum BgpOutput<'a> {
+    /// Root SELECT eligible for the indexed executor.
+    PlainSelect(&'a [Variable]),
+    /// Ordinary execution, optionally with a projection at the root join.
+    General(Option<&'a [Variable]>),
 }
 
 pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
@@ -260,7 +277,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     seeds: &[(&Variable, Id)],
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
-    _plain_select: bool,
+    #[cfg(feature = "dp-planner")] output: BgpOutput,
 ) -> Result<Option<Bindings>, String> {
     let (alternate, mut input) = if MIXED {
         (alternate, input)
@@ -295,13 +312,16 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     }
 
     #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
-    if !MIXED && _plain_select && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+    if !MIXED
+        && matches!(output, BgpOutput::PlainSelect(_))
+        && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL)
+    {
         return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
     }
 
     // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
     // feature is compiled AND a planner is installed on this thread (`with_dp_planner`*),
-    // enumerate connected-subgraph-complement pairs (DPccp) for a Cout-optimal BUSHY join
+    // enumerate connected-subgraph-complement pairs (DPccp) for a minimum-cost BUSHY join
     // tree and evaluate that, instead of the greedy GOO order below. Falls back to greedy
     // (returns `None`) when no planner is installed, the BGP join graph is disconnected /
     // has an all-constant pattern (no single connected plan), or the connected-subgraph
@@ -310,7 +330,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
-        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, _plain_select) {
+        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, output) {
             return bindings.map(Some);
         }
     }
