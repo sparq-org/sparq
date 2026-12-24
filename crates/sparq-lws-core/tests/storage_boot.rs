@@ -183,3 +183,33 @@ fn native_server_drains_on_terminate_and_interrupt() {
         }
     }
 }
+
+#[test]
+fn native_boot_refuses_an_access_control_system_it_cannot_run() {
+    let system = |values: &[(&str, &str)], expected: &str| {
+        Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), values).assert_boot_refusal(expected);
+    };
+    let name = "SOLID_SERVER_ACCESS_CONTROL";
+    system(
+        &[(name, "acl")],
+        "SOLID_SERVER_ACCESS_CONTROL: unknown access control system `acl`: use wac or acp",
+    );
+    if !cfg!(feature = "acp") {
+        system(
+            &[(name, "acp")],
+            "SOLID_SERVER_ACCESS_CONTROL: this server was built without the `acp` feature",
+        );
+        return;
+    }
+    system(
+        &[(name, "acp"), ("SOLID_SERVER_PROTOCOL", "lws")],
+        "SOLID_SERVER_ACCESS_CONTROL is for the Solid surface: the LWS surface has access control \
+         of its own",
+    );
+    for seed in ["SOLID_SERVER_SEED_BENCH", "SOLID_SERVER_SEED_DEMO"] {
+        system(
+            &[(name, "acp"), (seed, "1")],
+            "the bench and demo seeds need SOLID_SERVER_ACCESS_CONTROL=wac",
+        );
+    }
+}

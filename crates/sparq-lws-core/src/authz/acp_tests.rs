@@ -206,3 +206,59 @@ async fn random_trees_decide_as_the_engine_does_over_the_whole_pod() {
     assert!(refused > 200, "{refused} refusals");
     assert!(append_kept_from_a_writer > 0);
 }
+
+#[tokio::test]
+async fn the_conformance_seed_gives_owners_their_pod_and_everyone_their_card() {
+    let state = state();
+    let issuer = "https://idp.example/";
+    crate::seed::seed_conformance(&state.store, BASE, issuer)
+        .await
+        .unwrap();
+    crate::seed::seed_conformance_acrs(&state.store, BASE, None)
+        .await
+        .unwrap();
+    let card = format!("{BASE}/alice/profile/card");
+    let webid = format!("{card}#me");
+    let owner = agent(&webid);
+    for target in ["/alice/", "/alice/test/new", "/alice/profile/card"] {
+        let held = modes(&state, &format!("{BASE}{target}"), &owner).await;
+        assert_eq!(held.len(), 4, "{target}: {held:?}");
+    }
+    let read_only = BTreeSet::from([AccessMode::Read]);
+    assert_eq!(modes(&state, &card, &Caller::default()).await, read_only);
+    assert_eq!(modes(&state, &card, &agent(BOB)).await, read_only);
+    let elsewhere = format!("{BASE}/bob/test/");
+    assert!(modes(&state, &elsewhere, &owner).await.is_empty());
+}
+
+/// An ACR may name policies in others, and those in others again: past the bound nothing more is
+/// read, and nothing is granted.
+#[tokio::test]
+async fn the_documents_one_decision_reads_are_bounded() {
+    let state = state();
+    let policy = format!(
+        "<#p> acp:allow acl:Read; acp:anyOf <#m>. <#m> acp:agent <{ALICE}>.\n\
+         <> acp:accessControl <#c>. <#c> acp:apply <#p>"
+    );
+    let last = MAX_REFERENCED_DOCUMENTS + 1;
+    for i in 0..=last {
+        let next = if i < last {
+            format!(", <{BASE}/n{}.acr#p>.", i + 1)
+        } else {
+            ".".to_string()
+        };
+        put(
+            &state,
+            &format!("{BASE}/n{i}.acr"),
+            &(policy.clone() + &next),
+        )
+        .await;
+    }
+    let caller = agent(ALICE);
+    let held = |i| {
+        let (state, caller) = (&state, &caller);
+        async move { modes(state, &format!("{BASE}/n{i}"), caller).await }
+    };
+    assert_eq!(held(1).await, BTreeSet::from([AccessMode::Read]));
+    assert!(held(0).await.is_empty());
+}

@@ -155,3 +155,24 @@ pub(crate) struct Planned {
     pub(crate) candidates: Vec<AclCandidate>,
     pub(crate) plan: ReadPlan,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_selects_the_system_it_names_or_none() {
+        let name = |setting| AccessControl::from_setting(setting, 8, 300).map(|s| s.name());
+        assert_eq!(name("wac"), Ok("wac"));
+        assert_eq!(name(" "), Ok("wac"));
+        for unknown in ["ACP", "acl", "none", "wac,acp"] {
+            assert!(name(unknown).is_err(), "{unknown}");
+        }
+        let acp = name("acp");
+        if cfg!(all(feature = "acp", not(target_arch = "wasm32"))) {
+            assert_eq!(acp, Ok("acp"));
+        } else {
+            assert!(acp.unwrap_err().contains("without the `acp` feature"));
+        }
+    }
+}
