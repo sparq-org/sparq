@@ -6066,12 +6066,14 @@ async fn handle_post(
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
-        let params = parse_form(s);
+        let single = single_form_query(s);
+        let fields = single.is_none().then(|| parse_form(s));
+        let params = fields.as_ref();
         // sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method is query-ONLY, so
         // an `update=` form field is rejected with an explicit 400 BEFORE any auth/work (matching
         // Oxigraph's "SPARQL updates are not compatible with the QUERY HTTP method"). A normal
         // `POST` (`is_query == false`) keeps accepting `update=` as a write below.
-        let update = params.get("update");
+        let update = params.and_then(|p| p.get("update"));
         if is_query && update.is_some() {
             return bad_request(
                 "SPARQL updates are not compatible with the QUERY HTTP method; use POST for an \
@@ -6086,8 +6088,8 @@ async fn handle_post(
         // this fixes. Only the ambiguous `query=`/generic path falls through to content
         // inspection — a `query=` whose value parses as an UPDATE is still gated as a write
         // (an UPDATE smuggled through the query parameter).
-        let query = params
-            .get("query")
+        let query_text = single.as_ref().or_else(|| params?.get("query"));
+        let query = query_text
             .filter(|_| update.is_none())
             .map(|text| ParsedQuery::parse(text));
         let op = if update.is_some() || query.as_ref().is_some_and(payload_mutates) {
@@ -6098,15 +6100,14 @@ async fn handle_post(
         };
         // sq-0bxp: audit the url-encoded form request (fingerprint the update= or
         // query= payload it carries).
+        #[cfg(any(feature = "audit-log", feature = "access-audit"))]
+        let payload = update.or(query_text).map(String::as_str);
         #[cfg(feature = "audit-log")]
         let audit = crate::audit::enabled(state.config()).then(|| {
             crate::audit::AuditRecord::begin(
                 crate::audit::AuditOp::from_sparql(op),
                 bearer_token(headers),
-                params
-                    .get("update")
-                    .or_else(|| params.get("query"))
-                    .map(String::as_str),
+                payload,
             )
         });
         // sq-gos8: structured access-audit for the url-encoded form request.
@@ -6116,10 +6117,7 @@ async fn handle_post(
             sparql_action(op),
             crate::access_audit::Resource::Dataset("/sparql".to_string()),
             headers,
-            params
-                .get("update")
-                .or_else(|| params.get("query"))
-                .map(String::as_str),
+            payload,
         );
         if let Some(resp) = auth_gate(state.config(), headers, op) {
             #[cfg(feature = "audit-log")]
@@ -6166,7 +6164,7 @@ async fn handle_post(
         }
         let resp = match query {
             Some(q) => {
-                let pin = match resolve_pin(state, url_params, Some(&params)) {
+                let pin = match resolve_pin(state, url_params, params) {
                     Ok(pin) => pin,
                     Err(resp) => {
                         #[cfg(feature = "audit-log")]
@@ -6178,7 +6176,7 @@ async fn handle_post(
                         return resp;
                     }
                 };
-                let explain = explain_mode(url_params, Some(&params), headers);
+                let explain = explain_mode(url_params, params, headers);
                 // sq-z33x: per the SPARQL 1.1 Protocol url-encoded encoding, a `POST`
                 // form carries the dataset override (`default-graph-uri` / `named-graph-uri`) in the
                 // FORM BODY. sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method
@@ -6188,7 +6186,9 @@ async fn handle_post(
                 let dataset = if is_query {
                     url_dataset
                 } else {
-                    form_dataset = query_dataset_override(s);
+                    form_dataset = params
+                        .map(|_| query_dataset_override(s))
+                        .unwrap_or_default();
                     &form_dataset
                 };
                 run_query(state, q, headers, false, explain, pin, dataset).await
@@ -9739,6 +9739,13 @@ fn nt_term(out: &mut String, t: &oxrdf::Term) {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// A lone `query=` needs neither a parameter map nor a search for graph fields.
+/// Check the raw separator before decoding, so `%26` stays inside the value.
+fn single_form_query(raw: &str) -> Option<String> {
+    let value = raw.strip_prefix("query=")?;
+    (!value.contains('&')).then(|| form_decode(value))
+}
+
 /// Parses an `application/x-www-form-urlencoded` string into a map (last value wins).
 fn parse_form(s: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -9811,8 +9818,15 @@ fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<St
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORM_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Decodes a single `application/x-www-form-urlencoded` component (`+` → space, `%XX`).
 fn form_decode(s: &str) -> String {
+    #[cfg(test)]
+    FORM_DECODES.set(FORM_DECODES.get() + 1);
     sparq_core::percent::decode(s, true)
 }
 
@@ -11100,6 +11114,47 @@ mod auth_tests {
         );
     }
 
+    #[test]
+    fn classification_and_preparation_use_the_saved_parse() {
+        for dataset in [
+            DatasetOverride::default(),
+            query_dataset_override("default-graph-uri=urn:g"),
+        ] {
+            let mut query = ParsedQuery::parse("VERSION '1.2' ASK {}");
+            // A second parser could bypass the ParsedQuery::parse counter.
+            query.text = "invalid SPARQL";
+            assert!(!payload_mutates(&query));
+            let prepared = prepare_parsed(query, &dataset).unwrap();
+            assert_eq!(prepared.form, QueryForm::Ask);
+            assert_eq!(prepared.query.versions(), ["1.2"]);
+        }
+    }
+
+    #[test]
+    fn single_form_query_matches_map_and_declines_other_fields() {
+        for raw in [
+            "query=",
+            "query=ASK+%7B%7D",
+            "query=a=b%26update%3Dxyz",
+            "query=é%2B%20%FF%zz%",
+        ] {
+            let decoded = single_form_query(raw).unwrap();
+            assert_eq!(parse_form(raw)["query"], decoded, "{raw}");
+        }
+        for raw in [
+            "query",
+            "%71uery=ASK",
+            "update=CLEAR+ALL",
+            "query=a&",
+            "query=a&query=b",
+            "query=a&%75pdate=b",
+            "query=a&default-graph-uri=g",
+            "explain=true&query=a",
+        ] {
+            assert_eq!(single_form_query(raw), None, "{raw}");
+        }
+    }
+
     #[tokio::test]
     async fn post_reuses_the_classification_parse_after_dataset_selection() {
         use crate::exec::QUERY_PARSES;
@@ -11115,9 +11170,15 @@ mod auth_tests {
         let form = format!("query=ASK+%7B%7D&query={ask}&default-graph-uri=urn:missing");
         let denied = StatusCode::UNAUTHORIZED;
         let bad = StatusCode::BAD_REQUEST;
+        let single = "query=ASK+%7B?s+?p+?o%7D%23%26update%3Dx";
+        let encoded_key = single.replacen("query=", "%71uery=", 1);
         let mixed = "query=ASK+{}&update=CLEAR+ALL";
         for (ct, body, query_method, status, parses, answer) in [
             (SPARQL_QUERY_CT, ask, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, single, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, &encoded_key, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, single, true, StatusCode::OK, 1, Some(false)),
+            (FORM_CT, &encoded_key, true, StatusCode::OK, 1, Some(false)),
             (FORM_CT, &form, false, StatusCode::OK, 1, Some(false)),
             (FORM_CT, &form, true, StatusCode::OK, 1, Some(true)),
             (FORM_CT, "query=VERSION+'9'+ASK+{}", false, bad, 1, None),
@@ -11128,19 +11189,28 @@ mod auth_tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            let url_dataset = if body == single || body == encoded_key {
+                query_dataset_override("default-graph-uri=urn:missing")
+            } else {
+                DatasetOverride::default()
+            };
+            FORM_DECODES.set(0);
             QUERY_PARSES.set(0);
             let response = handle_post(
                 &state,
                 &headers,
                 &Bytes::copy_from_slice(body.as_bytes()),
                 &HashMap::new(),
-                &DatasetOverride::default(),
+                &url_dataset,
                 &UsingOverride::default(),
                 query_method,
             )
             .await;
             assert_eq!(response.status(), status, "{body}");
             assert_eq!(QUERY_PARSES.get(), parses, "{body}");
+            if body == single {
+                assert_eq!(FORM_DECODES.get(), 1);
+            }
             if let Some(value) = answer {
                 let bytes = axum::body::to_bytes(response.into_body(), 4096)
                     .await
