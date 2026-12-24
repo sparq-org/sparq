@@ -1730,3 +1730,33 @@ fn bottom_property_assertions_with_incompatible_declarations_are_refused() {
         ConsistencyVerdict::Inconsistent
     );
 }
+
+/// #7686: a structural typing nothing else in the graph describes is not an empty conclusion.
+#[test]
+fn a_structural_typing_on_its_own_is_not_entailed() {
+    let verdict = |premise: &str, conclusion: &str| {
+        let (mut dict, premise, conclusion) = parse_two(premise, conclusion);
+        DirectChecker::new()
+            .entailment(&mut dict, &premise, &conclusion)
+            .verdict
+    };
+    let premise = ":A a owl:Class . :a a :A .";
+    for conclusion in [
+        ":a a rdf:List .",
+        ":a a rdf:Property .",
+        ":a a :A , rdf:List .",
+    ] {
+        assert!(
+            matches!(
+                verdict(premise, conclusion),
+                EntailmentVerdict::Unknown(_)
+            ),
+            "{conclusion}"
+        );
+    }
+    // Beside what it describes, the typing adds nothing.
+    let conclusion = ":p a rdf:Property , owl:ObjectProperty . \
+         :A rdfs:subClassOf [ a owl:Class ; owl:unionOf _:l ] . \
+         _:l a rdf:List ; rdf:first :A ; rdf:rest rdf:nil . rdf:nil a rdf:List .";
+    assert_eq!(verdict(premise, conclusion), EntailmentVerdict::Entailed);
+}
