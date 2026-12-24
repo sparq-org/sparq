@@ -15,7 +15,8 @@ pub struct ToRdfLimits {
     /// JSON charges one unit per value plus key and scalar bytes. Input includes
     /// the expansion context, base and raw loader response bodies.
     pub max_bytes: usize,
-    /// Emitted quads, including list and compound-literal triples, before deduplication.
+    /// Emitted quads, including list and compound-literal triples. One that the document states
+    /// repeatedly can count, here and in `max_bytes`, each time.
     pub max_quads: usize,
 }
 

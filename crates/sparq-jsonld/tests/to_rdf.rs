@@ -863,3 +863,119 @@ fn repeated_values_and_wide_nodes_make_the_same_dataset() {
     let long = format!(r#"{{"urn:p":[{}]}}"#, vec!["1"; 50].join(","));
     assert_eq!(convert(&long).len(), 1);
 }
+
+fn compound(doc: &str) -> usize {
+    let mut options = JsonLdOptions::default();
+    options.rdf_direction = RdfDirection::CompoundLiteral;
+    let quads = to_rdf(&Json::parse(doc).unwrap(), &options, &NoopLoader).unwrap();
+    quads.len()
+}
+
+#[test]
+fn a_repeated_directional_value_is_one_compound_literal() {
+    // The quad that links to it, its value and its direction.
+    let value = r#"{"@value":"x","@direction":"rtl"}"#;
+    let node = |values: &str| format!(r#"{{"@id":"urn:s","urn:p":[{values}]}}"#);
+    let twice = format!("{value},{value}");
+    assert_eq!(compound(&node(&twice)), 3);
+    assert_eq!(compound(&format!("[{0},{0}]", node(value))), 3);
+    // Beyond the number of values that are compared with one another.
+    let many: String = (0..16).map(|i| format!("{i},")).collect();
+    assert_eq!(compound(&node(&(many + &twice))), 16 + 3);
+    // Another subject, property or graph has its own.
+    let others = format!(
+        r#"[{{"@id":"urn:s","urn:p":{value},"urn:q":{value}}},{{"urn:p":{value}}},{{"urn:p":{value}}},
+            {{"@id":"urn:g","@graph":{{"@id":"urn:s","urn:p":{value}}}}}]"#
+    );
+    assert_eq!(compound(&others), 5 * 3);
+}
+
+#[test]
+fn nothing_is_left_of_a_value_whose_quad_is_dropped() {
+    for doc in [
+        r#"{"@id":"urn:s","_:p":{"@list":[1,2]}}"#,
+        r#"{"@id":"urn:s","urn:a b":{"@list":[1,[2]]}}"#,
+        r#"{"@id":"a b","urn:p":{"@list":[1,2]}}"#,
+        r#"{"@id":"a b","@graph":{"@id":"urn:s","urn:p":{"@list":[1]}}}"#,
+        r#"{"@id":"urn:s","_:p":{"@value":"x","@direction":"rtl"}}"#,
+        // Such values are not converted, so they cannot fail to be either.
+        r#"{"@id":"a b","urn:p":1e999}"#,
+        r#"{"@id":"urn:s","_:p":{"@list":[1e999,{"@type":"@json","@value":1e999}]}}"#,
+    ] {
+        assert_eq!(compound(doc), 0, "{doc}");
+    }
+    // The nodes in it are still converted.
+    let nested = r#"{"@id":"urn:s","_:p":{"@list":[{"@id":"urn:o","urn:q":1}]}}"#;
+    assert_eq!(record(nested), ["<urn:o> <urn:q> '1'^^integer default"]);
+}
+
+#[test]
+fn nodes_in_a_list_that_is_directly_in_a_graph_are_converted() {
+    let doc = r#"{"@context":{"g":{"@id":"urn:g","@container":"@graph"}},"@id":"urn:x",
+        "g":{"@list":[{"@id":"urn:s","urn:p":1},{"@list":[{"@id":"urn:t","urn:p":2}]}]}}"#;
+    assert_eq!(
+        record(doc),
+        [
+            "<urn:s> <urn:p> '1'^^integer fresh1",
+            "<urn:t> <urn:p> '2'^^integer fresh1",
+            "<urn:x> <urn:g> fresh1 default",
+        ]
+    );
+}
+
+#[test]
+fn an_index_conflicts_only_within_one_graph() {
+    let node = |index: &str| format!(r#"{{"@id":"urn:a","@index":"{index}","urn:p":1}}"#);
+    let (one, two) = (node("1"), node("2"));
+    // Different graphs, of which two have no name.
+    let doc = format!(
+        r#"[{one},{{"@graph":{two},"urn:n":1}},{{"@graph":{one},"urn:n":2}},{{"@id":"urn:g","@graph":{two}}}]"#
+    );
+    assert_eq!(convert(&doc).len(), 6);
+    for conflict in [
+        format!("[{one},{two}]"),
+        format!(r#"[{{"@id":"urn:g","@graph":{one}}},{{"@id":"urn:g","@graph":{two}}}]"#),
+        format!(
+            r#"{{"@context":{{"g":{{"@id":"urn:g","@container":"@graph"}}}},"g":{{"@list":[{one},{two}]}}}}"#
+        ),
+    ] {
+        let input = Json::parse(&conflict).unwrap();
+        let error = to_rdf(&input, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        assert_eq!(error.code().as_str(), "conflicting indexes", "{conflict}");
+    }
+}
+
+#[test]
+fn included_nodes_and_graphs_without_a_valid_name() {
+    let doc = r#"{"@id":"urn:s","@included":{"@id":"urn:i","urn:p":1},
+        "urn:q":{"@id":"a b","@graph":[
+            {"@id":"urn:t","urn:p":2},{"@id":"urn:g","@graph":{"@id":"urn:u","urn:p":3}}]}}"#;
+    assert_eq!(
+        record(doc),
+        [
+            "<urn:i> <urn:p> '1'^^integer default",
+            "<urn:u> <urn:p> '3'^^integer <urn:g>",
+        ]
+    );
+}
+
+#[test]
+fn wide_reverse_maps_keep_every_value() {
+    // Through a map, a term and a repeated property, each wider than is looked up by scanning.
+    let map: Vec<_> = (0..60)
+        .map(|i| format!(r#""urn:p{i}":{{"@id":"urn:o"}}"#))
+        .collect();
+    let terms: Vec<_> = (0..60)
+        .map(|i| format!(r#""r{i}":{{"@reverse":"urn:p{i}"}}"#))
+        .collect();
+    let uses: Vec<_> = (0..60)
+        .map(|i| format!(r#""r{i}":[{{"@id":"urn:u"}},{{"@id":"urn:v"}}]"#))
+        .collect();
+    let doc = format!(
+        r#"{{"@context":{{{}}},"@id":"urn:s","@reverse":{{{}}},{}}}"#,
+        terms.join(","),
+        map.join(","),
+        uses.join(",")
+    );
+    assert_eq!(convert(&doc).len(), 60 * 3);
+}

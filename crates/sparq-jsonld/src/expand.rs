@@ -370,6 +370,7 @@ fn expand_map(
         skip: !limits::active()
             || (floating && has_key_expanding_to(active_context, element, "@value")),
         positions: FxMap::default(),
+        reverse: FxMap::default(),
     };
 
     // steps 13 + 14: process every entry (recursing through @nest keys).
@@ -457,6 +458,7 @@ fn expand_object(
                 frame_expansion,
                 input_is_json,
                 result,
+                node_fields,
             )?;
             node_fields.charge(result)?;
             continue;
@@ -504,12 +506,9 @@ fn expand_object(
                 if item.is_value_object() || item.is_list_object() {
                     return Err(JsonLdError::new(E::InvalidReversePropertyValue));
                 }
-                let reverse = reverse_map(result);
                 // A double reverse merges into the parent's forward properties.
-                if active_property != Some("@reverse") {
-                    charge_property(reverse, &expanded_property)?;
-                }
-                add_value(reverse, &expanded_property, item);
+                let charged = active_property != Some("@reverse");
+                node_fields.add_reverse(result, &expanded_property, item, charged)?;
             }
         } else {
             // step 13.14 (JSON-LD 1.1 API): the forward-property add ALWAYS uses
@@ -587,6 +586,7 @@ fn expand_keyword(
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
+    node_fields: &mut NodeFields,
 ) -> Result<(), JsonLdError> {
     match expanded_property {
         "@id" => match value {
@@ -833,8 +833,7 @@ fn expand_keyword(
                         if let Json::Obj(rev) = items {
                             for (p, its) in rev {
                                 for it in as_array(its) {
-                                    charge_property(result, &p)?;
-                                    add_value(result, &p, it);
+                                    node_fields.add(result, Cow::Borrowed(&p), it)?;
                                 }
                             }
                         }
@@ -843,7 +842,7 @@ fn expand_keyword(
                             if it.is_value_object() || it.is_list_object() {
                                 return Err(JsonLdError::new(E::InvalidReversePropertyValue));
                             }
-                            add_value(reverse_map(result), &prop, it);
+                            node_fields.add_reverse(result, &prop, it, false)?;
                         }
                     }
                 }
@@ -1111,6 +1110,8 @@ struct NodeFields {
     skip: bool,
     /// Where each property is in the result, once that is too wide to scan.
     positions: FxMap<String, usize>,
+    /// The same for the properties of its `@reverse` map.
+    reverse: FxMap<String, usize>,
 }
 
 impl NodeFields {
@@ -1136,6 +1137,37 @@ impl NodeFields {
         }
         if let Json::Arr(all) = slot {
             all.extend(as_array(value));
+        }
+        Ok(())
+    }
+
+    /// Appends a value to the reverse property `key`, whose first value pays for the key if
+    /// `charged`.
+    fn add_reverse(
+        &mut self,
+        members: &mut Vec<(String, Json)>,
+        key: &str,
+        value: Json,
+        charged: bool,
+    ) -> Result<(), JsonLdError> {
+        let map = position(members, "@reverse", &mut self.positions).unwrap_or_else(|| {
+            members.push(("@reverse".to_string(), Json::obj()));
+            members.len() - 1
+        });
+        let Json::Obj(properties) = &mut members[map].1 else {
+            unreachable!("@reverse is always a map")
+        };
+        match position(properties, key, &mut self.reverse) {
+            Some(at) => match &mut properties[at].1 {
+                Json::Arr(all) => all.push(value),
+                _ => unreachable!("a reverse property is always an array"),
+            },
+            None => {
+                if charged && limits::active() {
+                    limits::materialize(key.len() + 1)?;
+                }
+                properties.push((key.to_string(), Json::Arr(vec![value])));
+            }
         }
         Ok(())
     }
@@ -1507,18 +1539,6 @@ fn prepend_value(
     Ok(())
 }
 
-/// Gets or inserts the `@reverse` sub-map of an ordered map and returns its members.
-fn reverse_map(members: &mut Vec<(String, Json)>) -> &mut Vec<(String, Json)> {
-    if !members.iter().any(|(k, _)| k == "@reverse") {
-        members.push(("@reverse".to_string(), Json::Obj(Vec::new())));
-    }
-    let slot = members.iter_mut().find(|(k, _)| k == "@reverse").unwrap();
-    match &mut slot.1 {
-        Json::Obj(m) => m,
-        _ => unreachable!("@reverse is always a map"),
-    }
-}
-
 /// True iff `j` is a graph object (a map with an `@graph` entry).
 fn is_graph_object(j: &Json) -> bool {
     matches!(j, Json::Obj(_)) && j.get("@graph").is_some()
@@ -1594,15 +1614,6 @@ mod tests {
         set_obj(&mut m, "k", raw("2"));
         assert_eq!(m.len(), 1);
         assert_eq!(obj_get(&m, "k"), Some(&raw("2")));
-    }
-
-    #[test]
-    fn reverse_map_is_created_once() {
-        let mut m = Vec::new();
-        add_value(reverse_map(&mut m), "p", Json::Str("a".into()));
-        add_value(reverse_map(&mut m), "q", Json::Str("b".into()));
-        // Exactly one @reverse entry, holding both properties.
-        assert_eq!(m.iter().filter(|(k, _)| k == "@reverse").count(), 1);
     }
 
     #[test]

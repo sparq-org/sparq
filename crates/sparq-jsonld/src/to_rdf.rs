@@ -61,7 +61,8 @@ pub trait RdfSink {
     /// An absolute IRI.
     fn iri(&mut self, iri: &str) -> Self::Term;
 
-    /// The blank node that the document labels `label` (without the `_:`).
+    /// The blank node that the document labels `label` (without the `_:`). The label can be any
+    /// string, so a sink that keeps labels must check that it is a valid one.
     fn labelled_blank(&mut self, label: &str) -> Self::Term;
 
     /// A blank node distinct from every other one.
@@ -89,8 +90,9 @@ pub trait RdfSink {
     );
 }
 
-/// Expand a JSON-LD document and hand its quads to `sink`, in document order. After an error
-/// the sink holds part of the dataset, which the caller must discard.
+/// Expand a JSON-LD document and hand its quads to `sink` as it is walked, so those of a nested
+/// node come before the quad that links to it. After an error the sink holds part of the
+/// dataset, which the caller must discard.
 pub fn to_rdf_sink<S: RdfSink>(
     input: &Json,
     options: &JsonLdOptions,
@@ -106,7 +108,10 @@ pub fn to_rdf_sink<S: RdfSink>(
     Converter {
         options,
         sink,
+        nodes: 0,
+        numbers: FxMap::default(),
         indexes: FxMap::default(),
+        compounds: FxSet::default(),
         bytes: limits.max_bytes,
         quads: limits.max_quads,
     }
@@ -156,19 +161,36 @@ struct Term<T> {
     bytes: usize,
 }
 
-/// The graph being converted, by the identifier of the node that holds it.
+/// The graph being converted.
 enum Graph<T> {
     Default,
-    /// The name has no term when it is a relative reference, and then the graph's quads are
-    /// dropped.
-    Named(String, Option<Term<T>>),
+    /// The number of the node that holds the graph, and its term. It has none when it is a
+    /// relative reference, and then the graph's quads are dropped.
+    Named(usize, Option<Term<T>>),
+}
+
+impl<T> Graph<T> {
+    fn number(&self) -> usize {
+        match self {
+            Graph::Default => 0,
+            Graph::Named(number, _) => *number,
+        }
+    }
 }
 
 struct Converter<'a, S: RdfSink> {
     options: &'a JsonLdOptions,
     sink: &'a mut S,
-    /// The `@index` of each node that has one, which must not differ between its occurrences.
-    indexes: FxMap<(Option<String>, String), Json>,
+    /// The number of the last numbered node.
+    nodes: usize,
+    /// The number of each identifier that needed one.
+    numbers: FxMap<String, usize>,
+    /// The `@index` of each node of a graph that has one. It must not differ between the node's
+    /// occurrences.
+    indexes: FxMap<(usize, String), Json>,
+    /// The graph, subject, property and JSON text of each compound literal. Every conversion
+    /// of one makes a new blank node, so a repeated one is dropped here.
+    compounds: FxSet<(usize, usize, String, String)>,
     bytes: usize,
     quads: usize,
 }
@@ -176,24 +198,24 @@ struct Converter<'a, S: RdfSink> {
 type Object<T> = Result<Option<Term<T>>, JsonLdError>;
 
 impl<S: RdfSink> Converter<'_, S> {
-    /// Converts the node objects of `element`. Anything else has no subject and is dropped.
+    /// Converts the node objects of `element` and of its lists. Anything else has no subject and
+    /// is dropped.
     fn nodes(&mut self, element: Json, graph: &Graph<S::Term>) -> Result<(), JsonLdError> {
         for item in into_items(element) {
-            if let Json::Obj(members) = item {
-                if !is_value_or_list(&members) {
-                    self.node(members, graph)?;
-                }
+            let Json::Obj(mut members) = item else {
+                continue;
+            };
+            if let Some(list) = members.iter().position(|(k, _)| k == "@list") {
+                self.nodes(members.swap_remove(list).1, graph)?;
+            } else if !is_value_or_list(&members) {
+                self.node(members, graph)?;
             }
         }
         Ok(())
     }
 
     /// Converts a node object and everything nested in it. The result is its term.
-    fn node(
-        &mut self,
-        members: Vec<(String, Json)>,
-        graph: &Graph<S::Term>,
-    ) -> Object<S::Term> {
+    fn node(&mut self, members: Vec<(String, Json)>, graph: &Graph<S::Term>) -> Object<S::Term> {
         let id = match members.iter().find(|(k, _)| k == "@id") {
             // An identifier that expanded to null: neither a term nor a node.
             Some((_, id)) if id.is_null() => return Ok(None),
@@ -207,6 +229,8 @@ impl<S: RdfSink> Converter<'_, S> {
             }
             None => (None, Some(self.fresh_blank())),
         };
+        // Set once needed.
+        let mut number = None;
         for (key, value) in members {
             match key.as_str() {
                 "@id" => {}
@@ -220,8 +244,8 @@ impl<S: RdfSink> Converter<'_, S> {
                     }
                 }
                 "@graph" => {
-                    let name = id.clone().unwrap_or_default();
-                    self.nodes(value, &Graph::Named(name, subject.clone()))?;
+                    let number = *number.get_or_insert_with(|| self.number(id.as_deref()));
+                    self.nodes(value, &Graph::Named(number, subject.clone()))?;
                 }
                 "@reverse" => {
                     let Json::Obj(properties) = value else {
@@ -242,14 +266,45 @@ impl<S: RdfSink> Converter<'_, S> {
                 property if property.starts_with('@') => {}
                 property => {
                     let predicate = self.predicate(property);
+                    let live = subject.is_some()
+                        && predicate.is_some()
+                        && !matches!(graph, Graph::Named(_, None));
                     for item in distinct_items(value) {
-                        let object = self.object(item, graph)?;
+                        if live && self.is_compound(&item) {
+                            let number = *number.get_or_insert_with(|| self.number(id.as_deref()));
+                            let mut text = String::new();
+                            item.write(&mut text);
+                            let literal = (graph.number(), number, property.to_string(), text);
+                            if !self.compounds.insert(literal) {
+                                continue;
+                            }
+                        }
+                        let object = self.object(item, graph, live)?;
                         self.emit(&subject, &predicate, object, graph)?;
                     }
                 }
             }
         }
         Ok(subject)
+    }
+
+    /// A number for a node: the same one for the same identifier, otherwise a new one.
+    fn number(&mut self, id: Option<&str>) -> usize {
+        if let Some(&number) = id.and_then(|id| self.numbers.get(id)) {
+            return number;
+        }
+        self.nodes += 1;
+        if let Some(id) = id {
+            self.numbers.insert(id.to_string(), self.nodes);
+        }
+        self.nodes
+    }
+
+    /// Whether a value object becomes a blank node of its own.
+    fn is_compound(&self, item: &Json) -> bool {
+        self.options.rdf_direction == RdfDirection::CompoundLiteral
+            && item.is_value_object()
+            && item.get("@direction").is_some()
     }
 
     /// Two occurrences of a node cannot give it different indexes.
@@ -260,11 +315,7 @@ impl<S: RdfSink> Converter<'_, S> {
         index: Json,
     ) -> Result<(), JsonLdError> {
         let Some(id) = id else { return Ok(()) };
-        let graph = match graph {
-            Graph::Default => None,
-            Graph::Named(name, _) => Some(name.clone()),
-        };
-        let known = self.indexes.entry((graph, id.to_string()));
+        let known = self.indexes.entry((graph.number(), id.to_string()));
         if *known.or_insert_with(|| index.clone()) != index {
             return Err(JsonLdError::new(E::ConflictingIndexes));
         }
@@ -331,24 +382,32 @@ impl<S: RdfSink> Converter<'_, S> {
         Ok(())
     }
 
-    /// The term of a property value or list item, converting any node or list in it.
-    fn object(&mut self, item: Json, graph: &Graph<S::Term>) -> Object<S::Term> {
+    /// The term of a property value or list item, converting any node or list in it. If the quad
+    /// that links to it is dropped (`live` is false), only the nodes in it are converted.
+    fn object(&mut self, item: Json, graph: &Graph<S::Term>, live: bool) -> Object<S::Term> {
         let Json::Obj(mut members) = item else {
             return Ok(None);
         };
         if members.iter().any(|(k, _)| k == "@value") {
-            return self.literal(members, graph);
+            return if live {
+                self.literal(members, graph)
+            } else {
+                Ok(None)
+            };
         }
         match members.iter().position(|(k, _)| k == "@list") {
-            Some(list) => self.list(members.swap_remove(list).1, graph),
+            Some(list) => self.list(members.swap_remove(list).1, graph, live),
             None => self.node(members, graph),
         }
     }
 
-    fn list(&mut self, items: Json, graph: &Graph<S::Term>) -> Object<S::Term> {
+    fn list(&mut self, items: Json, graph: &Graph<S::Term>, live: bool) -> Object<S::Term> {
         let mut objects = Vec::new();
         for item in into_items(items) {
-            objects.push(self.object(item, graph)?);
+            objects.push(self.object(item, graph, live)?);
+        }
+        if !live {
+            return Ok(None);
         }
         let mut tail = self.iri(rdf!("nil"));
         if objects.is_empty() {
@@ -373,11 +432,7 @@ impl<S: RdfSink> Converter<'_, S> {
         }
     }
 
-    fn literal(
-        &mut self,
-        members: Vec<(String, Json)>,
-        graph: &Graph<S::Term>,
-    ) -> Object<S::Term> {
+    fn literal(&mut self, members: Vec<(String, Json)>, graph: &Graph<S::Term>) -> Object<S::Term> {
         let (mut value, mut datatype, mut language, mut direction) = (None, None, None, None);
         for (key, member) in members {
             match (key.as_str(), member) {
@@ -416,16 +471,14 @@ impl<S: RdfSink> Converter<'_, S> {
                 if !n.is_finite() {
                     return Err(JsonLdError::new(E::InvalidValueObjectValue));
                 }
-                let (lexical, native) = if datatype == Some(xsd!("double"))
-                    || n.fract() != 0.0
-                    || n.abs() >= 1e21
-                {
-                    (double(n), xsd!("double"))
-                } else if n == 0.0 {
-                    ("0".into(), xsd!("integer"))
-                } else {
-                    (format!("{n:.0}"), xsd!("integer"))
-                };
+                let (lexical, native) =
+                    if datatype == Some(xsd!("double")) || n.fract() != 0.0 || n.abs() >= 1e21 {
+                        (double(n), xsd!("double"))
+                    } else if n == 0.0 {
+                        ("0".into(), xsd!("integer"))
+                    } else {
+                        (format!("{n:.0}"), xsd!("integer"))
+                    };
                 return Ok(Some(self.typed(lexical, datatype.unwrap_or(native))));
             }
             _ => return Err(JsonLdError::new(E::InvalidValueObjectValue)),
@@ -479,7 +532,7 @@ fn into_items(value: Json) -> Vec<Json> {
 const LINEAR_DEDUP: usize = 16;
 
 /// The items of a property's value, without the repeated ones if there are few. A repeated
-/// type, literal or node reference states no new quad. Other nodes and lists can hold new blank
+/// type, literal or node reference adds nothing to the dataset. Other nodes and lists can hold new blank
 /// nodes, so they stay.
 fn distinct_items(value: Json) -> Vec<Json> {
     let mut items = into_items(value);

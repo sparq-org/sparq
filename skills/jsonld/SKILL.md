@@ -182,7 +182,8 @@ regardless of their diagnostic text.
 To load a store without an intermediate `Vec<RdfQuad>`, implement `to_rdf::RdfSink`
 and call `to_rdf_sink(&input, &options, &loader, limits, &mut sink)`. The sink makes
 its own term for each IRI, blank node and literal, keeps the document's blank-node
-labels apart from fresh ones, and receives the quads in document order. It must
+labels (any string, so check them) apart from fresh ones, and receives the quads as the
+document is walked, those of a nested node before the quad that links to it. It must
 tolerate a repeated quad, and must discard what it holds if the call fails.
 
 For compacted flattening, call
