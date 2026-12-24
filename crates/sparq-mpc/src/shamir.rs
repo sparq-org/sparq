@@ -1114,8 +1114,16 @@ impl MacSession<'_> {
         values: &[crate::authenticated::AuthenticatedShare],
     ) -> Result<Vec<Fp>, MpcError> {
         self.mac_check(values)?;
-        // A share that lies only now is still caught: the strict open rejects it. That is
-        // an abort too, and `aborted` must cover it, or the caller could just open again.
+        self.release(values)
+    }
+
+    /// Step 6 of the check: open values that have just passed it. A party that lies only
+    /// now is still caught, because the strict open rejects its share. That is an abort
+    /// too, so it kills the session; otherwise the caller could just open again.
+    fn release(
+        &mut self,
+        values: &[crate::authenticated::AuthenticatedShare],
+    ) -> Result<Vec<Fp>, MpcError> {
         let opened: Result<Vec<Fp>, MpcError> = values
             .iter()
             .map(|v| self.open_strict(v.value_shares()))
@@ -3178,6 +3186,30 @@ mod tests {
 
         session.auth_mul(&x, &shifted(&x, Fp::one())).unwrap();
         assert_mac_abort(session.mac_check(&[]), "gate-only check");
+    }
+
+    /// A party can follow the protocol through the check and send a wrong share only at the
+    /// final open. In process, one vector serves both, so the open is called directly.
+    #[test]
+    fn a_lie_at_the_final_open_kills_the_session() {
+        let backend = ShamirBackend::new_seeded(5, 0x4153_000F).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let good = session.authenticated_share(Fp::new(7));
+        session.mac_check(std::slice::from_ref(&good)).unwrap();
+
+        let mut lying = good.value_shares().to_vec();
+        lying[4].y = lying[4].y.add(Fp::one());
+        let lying =
+            crate::authenticated::AuthenticatedShare::new(lying, good.mac_shares().to_vec())
+                .unwrap();
+        assert!(session.release(&[lying]).is_err());
+        assert!(
+            session
+                .mac_check_and_open(std::slice::from_ref(&good))
+                .is_err(),
+            "the honest value must not open after the abort"
+        );
     }
 
     /// An abort is final. Otherwise a caller could drop the bad gate and check again.
