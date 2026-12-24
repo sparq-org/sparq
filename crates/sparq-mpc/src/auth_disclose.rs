@@ -250,6 +250,17 @@ fn experimental_tamper_evident_threshold_over_sum(
 
     let mut dealer = backend.dealer();
     let mut session = dealer.new_mac_session();
+    threshold_over_sum_in_session(&mut session, sum_shares, public_threshold)
+}
+
+/// The protocol steps of [`experimental_tamper_evident_threshold_over_sum`], on a session
+/// the caller owns so that a test can count the MAC checks they spend. The caller has
+/// already bounded the party count and the threshold.
+fn threshold_over_sum_in_session(
+    session: &mut MacSession,
+    sum_shares: &[Share],
+    public_threshold: u64,
+) -> Result<bool, MpcError> {
     let key = session.mac_key();
 
     // 1. Authenticate the EXISTING sum sharing (no reconstruction).
@@ -260,7 +271,7 @@ fn experimental_tamper_evident_threshold_over_sum(
     //    bit-add, bit-sub) is a `MacSession::auth_mul`, and the single masked open
     //    `c = (sum + r) mod p` is MAC-checked before `c` is read. The recovered
     //    `auth_sum_bits[k]` is `[[a_k]]` (the k-th bit of the sum), MAC-carried.
-    let auth_sum_bits = auth_bit_decompose_rabbit(&mut session, &auth_sum, &key)?;
+    let auth_sum_bits = auth_bit_decompose_rabbit(session, &auth_sum, &key)?;
 
     // 3. IN-PROTOCOL range proof of the secret-shared sum, MAC-CHECKED end to end
     //    (sq-m4zi/sq-e7ma): the zero-test `v·r` open is routed through the §2.5 IT-MAC
@@ -271,12 +282,12 @@ fn experimental_tamper_evident_threshold_over_sum(
     //    But NOT a tampered zero-test MASK: it sits in `auth_mul`'s adopted
     //    second operand slot, so zeroing it defeats this whole step and the pipeline
     //    returns a wrong verdict. See the module docs' "Integrity coverage is NOT total".
-    auth_verify_value_in_range_rabbit(&mut session, &auth_sum, &auth_sum_bits)?;
+    auth_verify_value_in_range_rabbit(session, &auth_sum, &auth_sum_bits)?;
 
     // 4. Authenticated MSB-first comparison of the recovered sum bits against the
     //    PUBLIC threshold; the verdict is MAC-carried.
     let verdict =
-        auth_greater_than_public_bits(&mut session, &auth_sum_bits, public_threshold, &key)?;
+        auth_greater_than_public_bits(session, &auth_sum_bits, public_threshold, &key)?;
 
     // 5. MAC-CHECK the verdict and open ONLY that bit (the third and final open). The
     //    bit acted on is the one the check covered.
@@ -1807,6 +1818,35 @@ mod tests {
         );
         // Sanity: the decomposition it produced is still the honest one.
         assert_eq!(recover_bits(&backend, &bits), 12_345);
+    }
+
+    /// The zero-test runs one MAC check, on the product it is about to open. The tamper
+    /// tests replay the zero-test inline, so only this count notices if the production
+    /// function opens the product unchecked.
+    #[test]
+    fn the_zero_test_spends_one_mac_check() {
+        for v in [0u64, 7] {
+            let backend = ShamirBackend::new_seeded(5, 0x2E21 + v).unwrap();
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            let auth_v = session.authenticate_existing(&share_sum(&backend, v)).unwrap();
+            assert_eq!(auth_secret_is_zero(&mut session, &auth_v).unwrap(), v == 0);
+            assert_eq!(session.sigma_opens_for_test(), 1);
+        }
+    }
+
+    /// The whole production pipeline checks every value it opens: the decomposition's
+    /// budget (`the_rabbit_decomposition_spends_exactly_one_sigma_open_per_open`), one for the range proof's zero-test and one
+    /// for the verdict.
+    #[test]
+    fn the_pipeline_mac_checks_the_range_proof_and_the_verdict() {
+        let backend = ShamirBackend::new_seeded(3, 6).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let sum = share_sum(&backend, 12_345);
+        assert!(threshold_over_sum_in_session(&mut session, &sum, 12_344).unwrap());
+        let decomposition = RABBIT_MASK_BITS as u64 + 1;
+        assert_eq!(session.sigma_opens_for_test(), decomposition + 1 + 1);
     }
 
     // ---- tamper helper (test-only) ---------------------------------------------
