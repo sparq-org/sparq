@@ -514,7 +514,8 @@ this design:
 SUM aggregate and the all-pairs equality join each have a second cell for their form with
 IT-MACs, at the same `N` and scale, and `examples/mpc_bench_matrix.rs` prints both. The model
 behind those cells is compared in a test with counters kept by the dealer and the session while
-the real protocol runs. What it counts, by mechanism:
+the real protocol runs: openings, gates, checks and dealt shares, but not rounds, which the
+protocol does not count. What the model counts, by mechanism:
 
 - **Shares: two sharings per value**, `([x], [m_x])` (§2.2), plus one sharing of `α` per
   session.
@@ -525,12 +526,13 @@ the real protocol runs. What it counts, by mechanism:
   re-share to all `n`.
 - **Output: one batched check** (§2.5) for a whole batch of gates and results. It costs three
   sharings (`ρ`, its MAC, `s`), one coin toss, two masked opens and one reduction, over five
-  rounds, whatever the batch size. The join runs an extra check only when a fixed number of
-  operands is waiting, to bound memory.
+  rounds, whatever the batch size. The join also runs a check whenever a fixed number of
+  operands is waiting, to bound memory, so its number of checks grows with the number of pairs.
 
 This record predicted that the malicious form would be close to free at honest majority. The
-counts support that for **rounds**: once independent pairs share a round, the checks add a
-constant. They do not support it for **bytes**, for two reasons.
+counts support that in part for **rounds**: once independent pairs share a round, a query pays
+five rounds per check, which is one check for a small join and one more for every fixed number of
+pairs after that. They do not support it for **bytes**, for two reasons.
 
 1. The semi-honest equality test opens its product at degree `2t` and never reduces it. With
    MACs, each test takes two reductions, and their traffic grows with `n`. That outweighs the

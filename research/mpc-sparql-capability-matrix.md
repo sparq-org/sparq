@@ -466,8 +466,9 @@ The directive asks the cost of hardening each operator. Per primitive:
 this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]** The IT-MAC
 machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
 (`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`), and for the equality join
-(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The IT-MAC route built here is close
-to free in rounds, not in bytes: see `mpc-malicious-security-design.md` §5 and the
+(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The IT-MAC route built here adds
+five rounds per check (one check for each fixed number of join pairs) and is not close to free in
+bytes: see `mpc-malicious-security-design.md` §5 and the
 `experimental-tamper-evident` cells of `bench::run_matrix`. The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell

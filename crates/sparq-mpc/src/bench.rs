@@ -1121,8 +1121,9 @@ mod tests {
         );
     }
 
-    /// Every counter of the two models with IT-MACs, against counters kept by the dealer and
-    /// the session while the real protocol runs. The largest scale needs a check midway.
+    /// The openings, gates, checks and dealt shares of the two models with IT-MACs, against
+    /// counters kept by the dealer and the session while the real protocol runs. The largest
+    /// scale needs a check midway. The run keeps no count of rounds, so those are not compared.
     #[test]
     fn the_tamper_evident_models_count_what_the_protocol_does() {
         type Protocol = fn(&mut MacSession, usize) -> usize;
@@ -1201,18 +1202,18 @@ mod tests {
         assert!(tamper_evident_cell(QueryClass::HiddenValueEquiJoin, 5, 1 << 10).is_err());
     }
 
-    /// What the checks add to the batched rounds does not depend on the number of pairs, and
-    /// a class without a checked protocol gets no cell.
+    /// Each check adds five batched rounds. The join needs one check, and a second one from
+    /// scale 91. A class without a checked protocol gets no cell.
     #[test]
-    fn the_checks_add_constant_rounds_and_are_only_modelled_where_they_exist() {
+    fn each_check_adds_five_rounds_and_only_existing_protocols_are_modelled() {
         for &n in DEFAULT_PARTIES {
-            for scale in [1usize, 4, 16] {
+            for (scale, checks) in [(1usize, 1), (16, 1), (90, 1), (91, 2)] {
                 let plain = cell(QueryClass::HiddenValueEquiJoin, n, scale).unwrap();
                 let checked =
                     tamper_evident_cell(QueryClass::HiddenValueEquiJoin, n, scale).unwrap();
                 assert_eq!(
                     checked.rounds_batched().unwrap(),
-                    plain.rounds_batched().unwrap() + 5
+                    plain.rounds_batched().unwrap() + 5 * checks
                 );
                 assert!(checked.bytes_per_party().unwrap() > plain.bytes_per_party().unwrap());
                 // The registry's answer for the operator, not a claim for the checked form.
