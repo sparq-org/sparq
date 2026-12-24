@@ -148,10 +148,10 @@ this way:
   key `sk_publish`. The broker registers the corresponding `pk_publish` for the topic;
   commits additionally carry an author signature. Possession is intended to permit
   publication, not administration.
-- A repository **admin capability** contains a distinct `sk_admin`, the key that signs its own
-  grant, plus repository metadata authority. It permits intended creation/rotation of branches, publisher-set
-  changes, and signed epoch-transition commits. It does not reuse `K_read` or
-  `sk_publish`.
+- A repository **admin capability** contains a distinct `sk_admin`, the key that signs its
+  own grant, plus repository metadata authority. It permits intended creation/rotation of
+  branches, publisher-set changes, and signed epoch-transition commits. It does not reuse
+  `K_read` or `sk_publish`.
 
 Capabilities are bearer secrets. They MUST be transferred inside a separately protected
 channel or recipient wrapping envelope; they MUST NOT appear in RDF, broker requests,
@@ -387,12 +387,11 @@ All read secrets are for the epoch in field 4. A single-branch capability has ne
 **What a recipient checks.** The recipient needs the admin's verification key from somewhere
 other than the capability. Before it uses any field, it MUST check that the capability is
 canonical and valid as above, that field 14 is present and verifies under that key, and that
-field 12, when present, is that admin's own private key. It rejects the whole capability if any
-check fails. Every secret in an accepted capability is then covered by the signature: read
-secrets through field 20, the publisher key through field 15. So an admin's signature never delivers another admin's key.
-The recipient separately checks
-that the repository is the one it expects and that the current time and epoch are within
-fields 4, 7 and 17.
+field 12, when present, is that admin's own private key. It rejects the whole capability if
+any check fails. Every secret in an accepted capability is then covered by the signature:
+read secrets through field 20, the publisher key through field 15. So an admin's signature
+never delivers another admin's key. The recipient separately checks that the repository is
+the one it expects and that the current time and epoch are within fields 4, 7 and 17.
 
 It MUST use a read secret only for the epoch in field 4, also when field 17 is absent or later:
 fields 4 and 17 say when the grant may be exercised, not which epochs its secrets open. Each

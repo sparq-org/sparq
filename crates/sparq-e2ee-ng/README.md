@@ -1,13 +1,13 @@
 <!-- sq-tag1q.9: internal-stub README for a publish=false crate; full posture + public-API surface live in skills/e2ee-ng/SKILL.md and the design record. -->
 # sparq-e2ee-ng
 
-Opt-in **E2EE-NG profile primitives** for sparq: the *capability / envelope /
-epoch* layer of the NextGraph-style E2EE-queryable design — deterministic
-capability encoding with strict read/publish/admin separation and per-branch read
-secrets covered by the admin signature, recipient-wrapped secrets, randomized padded
-block/commit envelopes with a key commitment, a Merkle-linked object chunker with
-on-demand block fetching, a domain-separated key schedule, Ed25519 signatures, epoch transitions, a fail-closed deterministic-CBOR
-codec with explicit parser limits, and golden test vectors. API and disclosure ledger:
+Opt-in **E2EE-NG profile primitives** for sparq: the *capability / envelope / epoch* layer of
+the NextGraph-style E2EE-queryable design — deterministic capability encoding with strict
+read/publish/admin separation and per-branch read secrets covered by the admin signature,
+recipient-wrapped secrets, randomized padded block/commit envelopes with a key commitment, a
+Merkle-linked object chunker with on-demand block fetching, a domain-separated key schedule,
+Ed25519 signatures, epoch transitions, a fail-closed deterministic-CBOR codec with explicit
+parser limits, and golden test vectors. API and disclosure ledger:
 [`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKILL.md); design:
 [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md).
 
