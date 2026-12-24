@@ -1180,6 +1180,21 @@ fn digests_match_read_authority_and_the_branch_set() {
     assert!(matches!(checked(&adm), Err(Error::Separation(_))));
 }
 
+/// Digests go by position in the branch set, so they do not outlive it, and an
+/// admin capability built from a read grant has none.
+#[test]
+fn digests_are_cleared_with_what_they_describe() {
+    let read = Capability::new_read_set(branch_set_grant(), branch_set_secrets()).unwrap();
+    let mut rescoped = read.grant.clone();
+    rescoped.set_branch_scope(vec![sb(0x20, 0xA2), sb(0x30, 0xA3), sb(0x40, 0xA4)]).unwrap();
+    assert!(rescoped.read_secret_digests.is_empty());
+
+    let mut adm = Capability::new_admin(read.grant.clone(), &admin()).unwrap();
+    assert!(adm.grant.read_secret_digests.is_empty());
+    adm.grant.sign(&admin());
+    checked(&adm).unwrap();
+}
+
 #[test]
 fn a_capability_must_be_signed_by_the_expected_admin() {
     let other = SecretSigningKey::from_seed([8u8; 32]);
