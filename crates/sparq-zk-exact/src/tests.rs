@@ -87,8 +87,13 @@ pub(super) fn imported(i: u8, dates: &[&str], flag: bool) -> Imported {
     Imported::import(&licence(i, dates, flag)).unwrap()
 }
 
+// A witness the prover cannot even compute (for example a nonce that
+// disagrees with the recovered R, or a key with no prime-order half)
+// counts as unsatisfied.
 fn satisfied(r: Relation) -> bool {
-    let a = r.assignment().unwrap();
+    let Ok(a) = r.assignment() else {
+        return false;
+    };
     let m = &TEMPLATE.matrices;
     let eval = |j: usize, i: usize| m[j][i].iter().map(|(x, k)| *x * a[*k]).sum::<Fr>();
     (0..m[0].len()).all(|i| eval(0, i) * eval(1, i) == eval(2, i))
