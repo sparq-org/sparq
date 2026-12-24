@@ -4,7 +4,7 @@
 use crate::filters::filters;
 use crate::query::Row;
 use crate::range::Bounds;
-use crate::{Error, Result};
+use crate::{Error, Profile, Result};
 use oxrdf::{Literal, Term, Variable};
 use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
 use spargebra::term::{GroundTerm, TermPattern};
@@ -37,6 +37,7 @@ pub(crate) struct Patterns {
     pub scopes: Vec<Scope>,
     pub choices: Vec<Variable>,
     variables: Vec<Variable>,
+    pub profile: Profile,
     keep_filters: bool,
     pub optional: bool,
 }
@@ -45,6 +46,7 @@ impl Patterns {
     pub fn prepare(
         pattern: Pattern,
         required: &[Variable],
+        profile: Profile,
         keep_filters: bool,
     ) -> Result<(Self, Pattern)> {
         let mut variables = Vec::new();
@@ -60,6 +62,7 @@ impl Patterns {
             scopes: vec![Scope::default()],
             choices: vec![],
             optional: false,
+            profile,
             keep_filters,
             variables,
         };
@@ -112,13 +115,10 @@ impl Patterns {
                                 .or_insert_with(|| self.fresh());
                             *part = TermPattern::Variable(var.clone());
                         }
-                        if !matches!(
-                            part,
-                            TermPattern::Variable(_)
-                                | TermPattern::NamedNode(_)
-                                | TermPattern::Literal(_)
-                        ) {
-                            return Err(Error::UnsupportedQuery);
+                        match part {
+                            TermPattern::Variable(_) | TermPattern::NamedNode(_) => {}
+                            TermPattern::Literal(l) if self.profile.permits(l) => {}
+                            _ => return Err(Error::UnsupportedQuery),
                         }
                     }
                     self.scopes[scope].patterns.push([
@@ -155,6 +155,7 @@ impl Patterns {
                             &mut self.scopes[scope],
                             expr,
                             &|v| binds(&left, v) || binds(&right, v),
+                            self.profile,
                             self.keep_filters,
                         )
                     })
@@ -179,6 +180,7 @@ impl Patterns {
                     &mut self.scopes[scope],
                     expr,
                     &|v| binds(&inner, v),
+                    self.profile,
                     self.keep_filters,
                 )?;
                 Pattern::Filter {
@@ -194,7 +196,7 @@ impl Patterns {
                 let inner = Box::new(self.lower(*inner, scope)?);
                 let value = match &expression {
                     Expr::NamedNode(n) => Term::NamedNode(n.clone()),
-                    Expr::Literal(l) => Term::Literal(l.clone()),
+                    Expr::Literal(l) if self.profile.permits(l) => Term::Literal(l.clone()),
                     _ => return Err(Error::UnsupportedQuery),
                 };
                 self.scopes[scope].required.push((variable.clone(), value));
@@ -215,8 +217,10 @@ impl Patterns {
                     for (var, value) in variables.iter().zip(&*cells) {
                         if let Some(value) = value {
                             let t = Term::from(value.clone());
-                            if !matches!(t, Term::NamedNode(_) | Term::Literal(_)) {
-                                return Err(Error::UnsupportedQuery);
+                            match &t {
+                                Term::NamedNode(_) => {}
+                                Term::Literal(l) if self.profile.permits(l) => {}
+                                _ => return Err(Error::UnsupportedQuery),
                             }
                             provided.push((var.clone(), t));
                         }
@@ -253,6 +257,22 @@ impl Patterns {
         self.active(row).flat_map(|(_, s)| &s.patterns)
     }
 
+    // The UNION arm or VALUES row used at each choice in query order. The
+    // left arm precedes the right, and an unused choice precedes both.
+    pub fn choice_order(&self, row: &Row) -> Vec<Option<i64>> {
+        self.choices
+            .iter()
+            .map(|v| match row.get(v) {
+                Some(Term::Literal(l)) => Some(match l.value() {
+                    "true" => 0,
+                    "false" => 1,
+                    index => index.parse().expect("generated VALUES row marker"),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     // An absent marker distinguishes a left-only solution even when a
     // later join supplies every variable of the missing right pattern.
     pub fn left_only(&self, row: &Row) -> bool {
@@ -265,9 +285,23 @@ impl Patterns {
             })
     }
 
+    pub fn signed_variables<'a>(&'a self, row: &'a Row) -> HashSet<&'a Variable> {
+        #[cfg(test)]
+        crate::tests::SIGNED_SCANS.set(crate::tests::SIGNED_SCANS.get() + 1);
+        self.triples(row)
+            .flatten()
+            .filter_map(|part| match part {
+                TermPattern::Variable(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
     // Validate external bindings before they can stand in for a signed
     // position. Only a bound VALUES cell imposes a public term constraint.
     pub fn inputs<'a>(&'a self, row: &Row) -> Result<HashSet<&'a Variable>> {
+        #[cfg(test)]
+        crate::tests::INPUT_CHECKS.set(crate::tests::INPUT_CHECKS.get() + 1);
         let mut public = HashSet::new();
         for scope in self.scopes.iter().filter(|s| s.active(row)) {
             let mut check = |bindings: &'a Bindings| -> Result<()> {
@@ -300,23 +334,24 @@ fn lower_filter(
     scope: &mut Scope,
     expr: Expr,
     bound: &impl Fn(&Variable) -> bool,
+    profile: Profile,
     keep_filters: bool,
 ) -> Result<Expr> {
     if let Expr::And(a, b) = expr {
         return Ok(Expr::And(
-            Box::new(lower_filter(scope, *a, bound, keep_filters)?),
-            Box::new(lower_filter(scope, *b, bound, keep_filters)?),
+            Box::new(lower_filter(scope, *a, bound, profile, keep_filters)?),
+            Box::new(lower_filter(scope, *b, bound, profile, keep_filters)?),
         ));
     }
     let mut local = BTreeMap::new();
-    filters(&expr, false, &mut local)?;
+    filters(&expr, profile, &mut local)?;
     // A later join must not supply a value missing at the FILTER.
     let mut vars = local.into_keys();
     let var = vars.next().ok_or(Error::UnsupportedComparison)?;
     if vars.next().is_some() || !bound(&var) {
         return Err(Error::UnsupportedQuery);
     }
-    filters(&expr, false, &mut scope.ranges)?;
+    filters(&expr, profile, &mut scope.ranges)?;
     if keep_filters {
         return Ok(expr);
     }

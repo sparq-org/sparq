@@ -1,9 +1,11 @@
 use super::*;
 use bbs::SecretKey;
-use oxrdf::NamedNode;
+use oxrdf::{Literal, NamedNode};
 use range::{Bounds, Kind};
 
 thread_local! {
+    pub(super) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SIGNED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INDICES: std::cell::Cell<Option<&'static [usize]>> = const { std::cell::Cell::new(None) };
 }
@@ -20,7 +22,7 @@ pub(super) fn scripted_index(len: usize) -> Option<usize> {
     Some(i)
 }
 
-fn with_indices<T>(indices: &'static [usize], run: impl FnOnce() -> T) -> T {
+pub(super) fn with_indices<T>(indices: &'static [usize], run: impl FnOnce() -> T) -> T {
     assert!(INDICES.replace(Some(indices)).is_none());
     let result = run();
     assert_eq!(INDICES.take(), Some(&[][..]));
@@ -573,7 +575,7 @@ fn verifier_recomputes_bags_even_if_the_holder_binds_a_different_answer() {
 
 #[test]
 fn check_result_requires_the_requested_columns_form_and_row_budget() {
-    let plan = Plan::parse("SELECT ?o { ?s <urn:p> ?o }", false).unwrap();
+    let plan = Plan::parse("SELECT ?o { ?s <urn:p> ?o }", Profile::Matches).unwrap();
     let select = |name: &str, rows| Answer::Select {
         variables: vec![name.into()],
         rows,
@@ -585,7 +587,7 @@ fn check_result_requires_the_requested_columns_form_and_row_budget() {
     let graph = Answer::Construct {
         nquads: "<urn:x> <urn:p> <urn:o> .\n<urn:y> <urn:p> <urn:o> .\n".into(),
     };
-    let construct = Plan::parse("CONSTRUCT WHERE { ?s <urn:p> ?o }", false).unwrap();
+    let construct = Plan::parse("CONSTRUCT WHERE { ?s <urn:p> ?o }", Profile::Matches).unwrap();
     assert_eq!(construct.check_result(&graph, 2), Ok(()));
     assert_eq!(construct.check_result(&graph, 1), Err(Error::Capacity));
     assert_eq!(
@@ -869,6 +871,8 @@ fn signing_domains_are_checked_even_if_a_credential_is_relabelled() {
         (Profile::Ask, Profile::AskV3, "ASK"),
         (Profile::Matches, Profile::AskV3, "SELECT ?s"),
         (Profile::Matches, Profile::Ask, "SELECT ?s"),
+        (Profile::Matches, Profile::TypedMatches, "SELECT ?s"),
+        (Profile::TypedMatches, Profile::Matches, "SELECT ?s"),
     ] {
         let req = QueryRequest {
             profile,
@@ -927,6 +931,44 @@ fn assignment_budget_counts_each_independent_choice() {
     assert_eq!(indices, [1, 0]);
     assert!(!advance(&mut indices, &[2, 2], &mut remaining));
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn an_ask_query_has_no_solution_modifier() {
+    let pattern = "{ ?s <urn:p> ?n FILTER(?n > 3) }";
+    for profile in [Profile::Ask, Profile::AskV3] {
+        let declaration = profile.declaration();
+        for end in ["", " # HAVING(?n > 3)", " # }\n"] {
+            assert_eq!(declaration.admit(&format!("ASK {pattern}{end}")), Ok(()));
+        }
+        for end in [
+            "HAVING(?n > 3)",
+            "HAVING(?n > 3)#",
+            "having (?n > 3) (?n < 9)",
+            "HAVING(true)",
+            "HAVING(?n > 3) LIMIT 1",
+            "ORDER BY ?n",
+            "LIMIT 1",
+            "OFFSET 0",
+            "VALUES () { () }",
+        ] {
+            let query = format!("ASK {pattern} {end}");
+            assert!(declaration.admit(&query).is_err(), "{query}");
+            let query = format!("ASK {{ ?s <urn:p> ?n }} {end}");
+            assert!(declaration.admit(&query).is_err(), "{query}");
+        }
+    }
+    // In the other forms HAVING without a group is a filter.
+    let query = "SELECT ?s { ?s <urn:p> ?n } HAVING(?n > 3)";
+    assert_eq!(Profile::Matches.declaration().admit(query), Ok(()));
+}
+
+#[test]
+fn only_the_first_ask_method_refuses_a_separate_sign() {
+    let query = "ASK { ?s <urn:p> ?n FILTER(?n > - 3) }";
+    let admit = |profile: Profile| profile.declaration().admit(query);
+    assert_eq!(admit(Profile::Ask), Err(Error::UnsupportedComparison));
+    assert_eq!(admit(Profile::AskV3), Ok(()));
 }
 
 #[test]
@@ -1041,20 +1083,20 @@ fn construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices() {
     let plain = "<urn:r> <urn:seen> <urn:s> .\n";
     let facts = |start, end, value| {
         (start..end)
-            .map(|i| format!("<urn:x{i}> <urn:p> <urn:{value}> .\n"))
+            .map(|i| format!("<urn:x{i}> <urn:{value}> <urn:v{i}> .\n"))
             .collect::<String>()
     };
     let left = facts(0, 6, "s");
     let right = facts(6, 12, "s");
     let check = |template: &str, slice: &str, a: &str, b: &str, answer, expected| {
-        let query = format!("CONSTRUCT {{ {template} }} WHERE {{ [] <urn:p> ?s }}{slice}");
-        let (req, p) = signed_views(&query, &[a, b], answer, false);
+        let query = format!("CONSTRUCT {{ {template} }} WHERE {{ VALUES ?s {{ <urn:s> <urn:t> }} [] ?s [] }}{slice}");
+        let (req, p) = signed_views(&query, &[a, b], answer, true);
         assert_eq!(req.max_result_size, 12);
         PAIR_COMPARISONS.set(0);
         assert_eq!(verify(&req, &p), expected);
         PAIR_COMPARISONS.get()
     };
-    // Both issuers contribute to one group. All pairs need checking.
+    // Subjects are masked. Only the visible objects distinguish facts across issuers.
     let ok = Ok(ResultKind::AuthenticatedMatches);
     let template = "<urn:r> <urn:seen> ?s";
     assert_eq!(
@@ -1107,7 +1149,33 @@ fn construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices() {
         graph(&both),
         Err(Error::Capacity),
     );
-    assert!(matches!(pairs, 28 | 45));
+    assert_eq!(pairs, 0);
+}
+
+#[test]
+fn construct_reserves_all_pairs_before_comparing_masked_groups() {
+    // The two-row group alone has no visible distinction across issuers.
+    // In either order, the other group already exceeds the entire budget.
+    for (large, small) in [("s", "t"), ("t", "s")] {
+        let docs = [0, 1].map(|issuer| {
+            let mut body = format!("<urn:y{issuer}> <urn:p> <urn:{small}> .\n");
+            for i in (issuer..13).step_by(2) {
+                body.push_str(&format!("<urn:x{i}> <urn:p> <urn:{large}> .\n"));
+            }
+            body
+        });
+        let (req, p) = signed_views(
+            "CONSTRUCT { <urn:r> <urn:seen> ?s } WHERE { [] <urn:p> ?s } LIMIT 15",
+            &[&docs[0], &docs[1]],
+            Answer::Construct {
+                nquads: "<urn:r> <urn:seen> <urn:s> .\n<urn:r> <urn:seen> <urn:t> .\n".into(),
+            },
+            true,
+        );
+        PAIR_COMPARISONS.set(0);
+        assert_eq!(verify(&req, &p), Err(Error::Capacity));
+        assert_eq!(PAIR_COMPARISONS.get(), 0);
+    }
 }
 
 #[test]
@@ -1210,7 +1278,7 @@ fn witness_ties_only_choose_between_alternatives_for_one_key() {
         "SELECT DISTINCT ?o { ?s <urn:p> ?o }",
         "SELECT ?o { ?s <urn:p> ?o } GROUP BY ?o",
     ] {
-        let plan = Plan::parse(q, false).unwrap();
+        let plan = Plan::parse(q, Profile::Matches).unwrap();
         let rows = plan
             .wallet_rows(facts.clone().into(), Selection::Strict)
             .unwrap();
@@ -1226,7 +1294,11 @@ fn witness_ties_only_choose_between_alternatives_for_one_key() {
         assert_eq!(choose([0, 1]), rows[0][&s]);
     }
 
-    let plan = Plan::parse("SELECT DISTINCT ?s { ?s <urn:p> ?o } LIMIT 1", false).unwrap();
+    let plan = Plan::parse(
+        "SELECT DISTINCT ?s { ?s <urn:p> ?o } LIMIT 1",
+        Profile::Matches,
+    )
+    .unwrap();
     let rows = plan.wallet_rows(facts.into(), Selection::Strict).unwrap();
     let choices = plan.ranked_witnesses(rows, || panic!("no interchangeable witnesses"));
     assert_eq!(choices.groups.len(), 1);
@@ -1236,7 +1308,11 @@ fn witness_ties_only_choose_between_alternatives_for_one_key() {
 #[test]
 fn tied_projected_groups_keep_their_local_order_under_limit() {
     let facts = ["urn:x", "urn:y"].map(|s| [iri_term(s), iri_term("urn:p"), iri_term("urn:o")]);
-    let plan = Plan::parse("SELECT ?o { ?s <urn:p> ?o } GROUP BY ?s ?o LIMIT 1", false).unwrap();
+    let plan = Plan::parse(
+        "SELECT ?o { ?s <urn:p> ?o } GROUP BY ?s ?o LIMIT 1",
+        Profile::Matches,
+    )
+    .unwrap();
     let mut rows = plan.wallet_rows(facts.into(), Selection::Strict).unwrap();
     assert_eq!(rows.len(), 2);
     for _ in 0..2 {
@@ -1300,7 +1376,7 @@ fn exact_candidate_size_precedes_initialization_for_every_range_witness() {
 
 #[test]
 fn limited_selection_enumerates_only_distinct_occurrences_at_the_boundary() {
-    let plan = Plan::parse("SELECT ?o { ?s <urn:p> ?o } LIMIT 3", false).unwrap();
+    let plan = Plan::parse("SELECT ?o { ?s <urn:p> ?o } LIMIT 3", Profile::Matches).unwrap();
     let facts = ["urn:a", "urn:b", "urn:c", "urn:d", "urn:e"].map(|s| {
         [
             iri_term(s),
@@ -1609,7 +1685,7 @@ fn tied_witnesses_can_vary_every_key_after_the_budget_is_spent() {
     for mask in 0..512usize {
         let mut bits = mask;
         let (rows, all) = choices
-            .draw(&plan, 0, |n| {
+            .draw(&plan, 0, &[], |n| {
                 assert_eq!(n, 2);
                 let next = bits & 1;
                 bits >>= 1;
@@ -1677,7 +1753,7 @@ fn equal_framing_prefers_fewer_disclosed_statements_before_sampling() {
 
 #[test]
 fn cost_precedes_an_adverse_order_for_every_distinct_key() {
-    let plan = Plan::parse("SELECT DISTINCT ?s { ?s ?p <urn:v> }", false).unwrap();
+    let plan = Plan::parse("SELECT DISTINCT ?s { ?s ?p <urn:v> }", Profile::Matches).unwrap();
     let long = iri_term(&format!("urn:z{}", "x".repeat(190)));
     let mut facts = Vec::new();
     for i in 0..7 {
@@ -1698,29 +1774,7 @@ fn cost_precedes_an_adverse_order_for_every_distinct_key() {
 }
 
 #[test]
-fn mask_draw_reaches_the_middle_of_three_conflicting_rows() {
-    let q =
-        "SELECT DISTINCT ?x { { ?x <urn:p> ?y } UNION { ?x <urn:p> ?x } UNION { ?z <urn:p> ?x } }";
-    let plan = Plan::parse(q, false).unwrap();
-    let facts = vec![[iri_term("urn:a"), iri_term("urn:p"), iri_term("urn:a")]];
-    let rows = plan
-        .wallet_rows(facts.clone(), Selection::Available)
-        .unwrap();
-    assert_eq!(rows.len(), 3);
-    let mut seen = HashSet::new();
-    // Fisher-Yates draws that put each of the three arms first.
-    for indices in [&[2, 1], &[2, 0], &[0, 1]] {
-        let chosen = with_indices(indices, || plan.alternate_masks(facts.clone(), true))
-            .unwrap()
-            .first();
-        assert_eq!(chosen.len(), 1);
-        seen.insert(rows.iter().position(|r| r == &chosen[0]).unwrap());
-    }
-    assert_eq!(seen.len(), 3);
-}
-
-#[test]
-fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
+fn equal_masks_of_one_statement_are_both_drawn() {
     let key = SecretKey::generate();
     let req = QueryRequest {
         profile: Profile::Matches,
@@ -1739,29 +1793,13 @@ fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
     let cred = req.profile.issue(&key, doc).unwrap();
     let cover = [&cred];
     let plan = req.plan().unwrap();
-    let choices = plan.witnesses(
-        plan.wallet_rows(facts(&cover), Selection::SeparateMasks)
-            .unwrap(),
-    );
-    let answer = plan.answer(&choices.first(), None, 1).unwrap();
     let mut positions = HashSet::new();
     for _ in 0..80 {
-        let mut remaining = MAX_SELECTIONS;
         let holder = Holder {
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
         };
-        let sample = try_cover(
-            &req,
-            &plan,
-            &cover,
-            &choices,
-            &answer,
-            holder,
-            &mut remaining,
-        )
-        .unwrap();
-        assert_eq!(sample.ties, 2);
+        let sample = masks::select(&req, &plan, &cover, holder, Error::ResultNotProvable).unwrap();
         let edge = sample.view[0]
             .statements
             .iter()
@@ -1890,7 +1928,7 @@ fn statement_delta_matches_the_fixed_width_frame() {
 fn hidden_term_width_and_repeated_patterns_do_not_break_ties() {
     let plan = Plan::parse(
         "SELECT DISTINCT ?s { { ?s <urn:p> ?a . ?s <urn:p> ?a } UNION { ?s <urn:q> ?b } }",
-        false,
+        Profile::Matches,
     )
     .unwrap();
     for len in [1, 1024] {
@@ -1906,7 +1944,7 @@ fn hidden_term_width_and_repeated_patterns_do_not_break_ties() {
         assert_eq!(choices.count, 1);
         for i in [0, 1] {
             let (selected, all) = choices
-                .draw(&plan, 0, |n| {
+                .draw(&plan, 0, &[], |n| {
                     assert_eq!(n, 2);
                     i
                 })
@@ -1921,7 +1959,7 @@ fn hidden_term_width_and_repeated_patterns_do_not_break_ties() {
 fn repeated_union_positions_stay_reachable_across_the_retry_boundary() {
     let q =
         "SELECT DISTINCT ?s { { ?s <urn:a> <urn:v> } UNION { ?s <urn:z> <urn:v> ; <urn:z> ?x } }";
-    let plan = Plan::parse(q, false).unwrap();
+    let plan = Plan::parse(q, Profile::Matches).unwrap();
     let x = Variable::new("x").unwrap();
     let mut facts = Vec::new();
     for i in 0..7 {
@@ -1943,7 +1981,7 @@ fn repeated_union_positions_stay_reachable_across_the_retry_boundary() {
         assert_eq!(choices.selections().count(), 1 << n);
         for mut bits in 0..(1 << n) {
             let (rows, all) = choices
-                .draw(&plan, 0, |k| {
+                .draw(&plan, 0, &[], |k| {
                     assert_eq!(k, 2);
                     let next = bits & 1;
                     bits >>= 1;
@@ -2028,13 +2066,17 @@ fn repeated_single_covers_are_checked_once_and_signed_once() {
 #[test]
 fn strict_retry_matches_repeated_terms_in_each_triple_position() {
     for (pattern, left, right) in [("?x ?x ?o", 0, 1), ("?x ?p ?x", 0, 2), ("?s ?x ?x", 1, 2)] {
-        let plan = Plan::parse(&format!("SELECT DISTINCT ?x {{ {pattern} }}"), false).unwrap();
+        let plan = Plan::parse(
+            &format!("SELECT DISTINCT ?x {{ {pattern} }}"),
+            Profile::Matches,
+        )
+        .unwrap();
         let mut fact = [iri_term("urn:a"), iri_term("urn:b"), iri_term("urn:c")];
         assert!(!plan.may_use(&fact));
         fact[right] = fact[left].clone();
         assert!(plan.may_use(&fact));
     }
-    let plan = Plan::parse("SELECT DISTINCT ?x { ?x ?x ?x }", false).unwrap();
+    let plan = Plan::parse("SELECT DISTINCT ?x { ?x ?x ?x }", Profile::Matches).unwrap();
     let mut fact = [iri_term("urn:a"), iri_term("urn:a"), iri_term("urn:c")];
     assert!(!plan.may_use(&fact));
     fact[2] = fact[1].clone();
@@ -2059,7 +2101,7 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
         { ?s <urn:a> ?n FILTER (?n >= 1 && ?n <= 7) }
         UNION { ?s <urn:longer> ?n FILTER (?n >= 1 && ?n <= 7) }
     }",
-        false,
+        Profile::Matches,
     )
     .unwrap();
     let choices = |n, repeated_last| {
@@ -2094,11 +2136,11 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
         plan.witnesses(rows)
     };
     for repeated_last in [false, true] {
-        assert!(choices(3, repeated_last)
-            .marginal(&plan, Selection::Strict)
-            .is_none());
+        assert!(choices(3, repeated_last).marginal(&plan).is_none());
         let candidates = choices(2, repeated_last);
-        let shared = candidates.marginal(&plan, Selection::Strict).unwrap();
+        let mut proposals = candidates.marginal(&plan).unwrap();
+        assert_eq!(proposals.len(), 1);
+        let shared = candidates.rows(proposals.pop().unwrap());
         // The short arm also contains 2, but uses a different FILTER.
         assert_eq!(
             plan.origins(&shared),
@@ -2120,7 +2162,7 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
         "SELECT DISTINCT ?s {
         ?s <urn:a> ?x ; <urn:b> ?y FILTER (?x >= 1 && ?x <= 7 && ?y >= 1 && ?y <= 7)
     }",
-        false,
+        Profile::Matches,
     )
     .unwrap();
     let rows = plan
@@ -2135,13 +2177,10 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
             Selection::Strict,
         )
         .unwrap();
-    assert!(plan
-        .witnesses(rows)
-        .marginal(&plan, Selection::Strict)
-        .is_none());
+    assert!(plan.witnesses(rows).marginal(&plan).is_none());
 }
 
-fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
+pub(crate) fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
     QueryRequest {
         profile: Profile::Matches,
         query: query.into(),
@@ -2161,10 +2200,33 @@ fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
     }
 }
 
-fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Credential {
-    Profile::Matches.issue(&keys[i], &format!(
-        "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
-         <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"
+pub(crate) fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Credential {
+    cover_document_for(Profile::Matches, keys, i, body)
+}
+
+fn cover_document_for(profile: Profile, keys: &[SecretKey], i: usize, body: &str) -> Credential {
+    document_at(profile, "urn:r", keys, i, body)
+}
+
+pub(crate) fn cover_document_at(
+    root: &str,
+    keys: &[SecretKey],
+    i: usize,
+    body: &str,
+) -> Credential {
+    document_at(Profile::Matches, root, keys, i, body)
+}
+
+fn document_at(
+    profile: Profile,
+    root: &str,
+    keys: &[SecretKey],
+    i: usize,
+    body: &str,
+) -> Credential {
+    profile.issue(&keys[i], &format!(
+        "<{root}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <{root}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"
     )).unwrap()
 }
 
@@ -2288,7 +2350,7 @@ fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
 
 #[test]
 fn unvisited_tie_weights_exclude_the_prefix_exactly() {
-    let plan = Plan::parse("SELECT DISTINCT ?s { ?s ?p <urn:v> }", false).unwrap();
+    let plan = Plan::parse("SELECT DISTINCT ?s { ?s ?p <urn:v> }", Profile::Matches).unwrap();
     let mut data = Vec::new();
     for i in 0..7 {
         for p in ["urn:a", "urn:b"] {
@@ -2303,7 +2365,7 @@ fn unvisited_tie_weights_exclude_the_prefix_exactly() {
     let all: Vec<_> = choices.selections().collect();
     for (index, expected) in all.iter().skip(65).enumerate() {
         let (picked, weight) = choices
-            .draw(&plan, 65, |n| {
+            .draw(&plan, 65, &[], |n| {
                 assert_eq!(n, 63);
                 index
             })
@@ -2311,47 +2373,156 @@ fn unvisited_tie_weights_exclude_the_prefix_exactly() {
         assert_eq!(weight, 63);
         assert_eq!(picked, *expected);
     }
-    assert!(choices.draw(&plan, 128, |_| panic!("exhausted")).is_none());
-    let (last, weight) = choices.draw(&plan, 32, |n| n - 1).unwrap();
+    assert!(choices
+        .draw(&plan, 128, &[], |_| panic!("exhausted"))
+        .is_none());
+    let (last, weight) = choices.draw(&plan, 32, &[], |n| n - 1).unwrap();
     assert_eq!(last, all[127]);
     assert_eq!(weight, 96);
+
+    // One price overlaps the prefix. The other removes the last
+    // choice in both the indexed and rejection-sampling branches.
+    let priced = [
+        ((0..7).collect(), vec![0; 7]),
+        ((0..7).collect(), vec![1; 7]),
+    ];
+    let (pick, weight) = choices.draw(&plan, 65, &priced, |n| n - 1).unwrap();
+    assert_eq!((pick, weight), (all[126].clone(), 62));
+    let mut draws = [1; 14];
+    draws[13] = 0;
+    let mut draws = draws.into_iter();
+    let (pick, weight) = choices
+        .draw(&plan, 32, &priced, |_| draws.next().unwrap())
+        .unwrap();
+    assert_eq!((pick, weight), (all[126].clone(), 95));
+    assert!(draws.next().is_none());
+    assert!(choices
+        .draw(&plan, 127, &priced, |_| panic!("exhausted"))
+        .is_none());
 }
 
 #[test]
-fn overlapping_mask_orders_credit_only_the_new_sample() {
-    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
-    let req = cover_request(
-        "SELECT DISTINCT ?x { { ?x <urn:p> ?y . ?y <urn:q> ?a } UNION { ?z <urn:p> ?x . ?z <urn:r> ?b } }", &keys,
+fn witness_bags_preserve_union_choices_and_duplicate_counts() {
+    let plan = Plan::parse(
+        "SELECT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:p> ?x } }",
+        Profile::Matches,
+    )
+    .unwrap();
+    let rows = plan
+        .wallet_rows(
+            vec![[iri_term("urn:s"), iri_term("urn:p"), iri_term("urn:x")]],
+            Selection::Strict,
+        )
+        .unwrap();
+    let [a, b] = &rows[..] else {
+        panic!("one row per arm")
+    };
+    let pair = |first: &Row, second: &Row| [first.clone(), second.clone(), first.clone()];
+    let mut ids = HashMap::new();
+    let key = witness_bag(&pair(a, b), &mut ids);
+    assert_ne!(key, witness_bag(&pair(b, a), &mut ids));
+    assert_eq!(
+        key,
+        witness_bag(&[b.clone(), a.clone(), a.clone()], &mut ids)
     );
-    let plan = req.plan().unwrap();
-    let mut body = String::new();
-    for x in ["<urn:a>", "<urn:b>"] {
-        body.push_str(&format!("{x} <urn:p> {x} .\n"));
-        for p in ["<urn:q>", "<urn:r>"] {
-            body.push_str(&format!("{x} {p} <urn:y> .\n{x} {p} <urn:z> .\n"));
-        }
+}
+#[test]
+fn a_mask_choice_can_use_a_later_pair_of_equal_rows() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let data = "<urn:a> <urn:related> <urn:b> .
+        <urn:a> <urn:related> <urn:c> .
+        <urn:j> <urn:k> <urn:l> .
+        <urn:a> <urn:p> <urn:a> .
+        <urn:a> <urn:q> <urn:o> .";
+    let graph = sparq_core::Graph::load_str(data, "nt").unwrap();
+    let wallet = [cover_document(&keys, 0, data)];
+    let arms = ["{ ?x :p ?y . ?y :q ?a }", "{ ?z :p ?x }"];
+    for (a, b) in [(arms[0], arms[1]), (arms[1], arms[0])] {
+        let mut req=cover_request(&format!("PREFIX : <urn:> SELECT ?x {{ {{ ?x :related ?w . :j :k :l }} UNION {a} UNION {b} }} LIMIT 2"),&keys);
+        req.max_presentation_bytes = 2945;
+        let expected = Answer::Select {
+            variables: vec!["x".into()],
+            rows: vec![vec![iri_term("urn:a")]; 2],
+        };
+        let result = sparq_engine::query(&graph, &req.query).unwrap();
+        assert_eq!(result.rows, vec![vec![Some(iri_term("urn:a"))]; 2]);
+        let proof = prove_with_separate_masks(&req, &wallet).unwrap();
+        assert_eq!(proof.result, expected);
+        assert_eq!(proof.encode().unwrap().len(), req.max_presentation_bytes);
+        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+        req.max_presentation_bytes -= 1;
+        assert_eq!(
+            prove_with_separate_masks(&req, &wallet).unwrap_err(),
+            Error::Capacity
+        );
     }
-    let doc = cover_document(&keys, 0, &body);
+}
+
+#[test]
+fn visible_key_column_exempts_a_join_with_a_masked_object() {
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut docs = [String::new(), String::new()];
+    for i in 0..65 {
+        docs[i%2].push_str(&format!("<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:T{i}> .\n<urn:T{i}> <urn:p> <urn:o> .\n"));
+    }
+    let graph = sparq_core::Graph::load_str(&docs.concat(), "nt").unwrap();
+    let wallet = [0, 1].map(|i| cover_document(&keys, i, &docs[i]));
+    for object in ["[]", ":o"] {
+        let mut req=cover_request(&format!("PREFIX : <urn:> CONSTRUCT {{ :r :seen ?s }} WHERE {{ VALUES ?s {{ :s }} ?s a _:k . _:k :p {object} }} LIMIT 65"),&keys);
+        req.max_result_size = 64;
+        let expected = sparq_engine::construct_ntriples(&graph, &req.query).unwrap();
+        assert_eq!(expected.trim(), "<urn:r> <urn:seen> <urn:s> .");
+        PAIR_COMPARISONS.set(0);
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(p.result, Answer::Construct { nquads: expected });
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        assert_eq!(PAIR_COMPARISONS.get(), 0);
+        assert_eq!(p.view.len(), 2);
+        if object == "[]" {
+            assert!(p
+                .view
+                .iter()
+                .flat_map(|v| v.statements.iter().flatten())
+                .filter(|f| f[1] == iri_term("urn:p"))
+                .all(|f| f[2].is_blank_node()));
+        }
+        assert!(prove(&req, &wallet[..1]).is_err());
+    }
+}
+
+#[test]
+fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let doc = cover_document(
+        &keys,
+        0,
+        "<urn:a> <urn:p> <urn:o> .
+        <urn:b> <urn:p> <urn:o> .
+        <urn:c> <urn:p> <urn:o> .",
+    );
     let cover = [&doc];
     let holder = Holder {
-        policy: Selection::SeparateMasks,
+        policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
-    let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
-    let result = plan.answer(&choices.first(), None, 2).unwrap();
-    assert_eq!(choices.selections().count(), 4);
-    let reverse = plan.alternate_masks(facts(&cover), false).unwrap();
-    assert_eq!(reverse.selections().count(), 4);
-    // Four combinations per order. An exhaustive search must take no
-    // sample. After five visits, keep the input order and draw the first
-    // pair (visited), then reverse it and draw the last pair (new).
-    for (quota, visited, indices, votes) in [
-        (MAX_SELECTIONS, 8, &[][..], 8),
-        (4, 5, &[7, 6, 5, 4, 3, 2, 1, 0, 0], 5),
-        (4, 5, &[0, 1, 2, 3, 3, 2, 1, 1, 1], 6),
-    ] {
-        let mut remaining = quota;
-        let best = with_indices(indices, || {
+    for (first, second) in [(":b", ":c"), (":c", ":b")] {
+        let req = cover_request(
+            &format!(
+                "PREFIX : <urn:> SELECT DISTINCT ?s {{
+              {{ VALUES ?s {{ :x }} :a :p :o }}
+              UNION {{ VALUES ?s {{ {} }} :a :p :o }}
+              UNION {{ VALUES ?s {{ :y }} {first} :p :o }}
+              UNION {{ VALUES ?s {{ :y }} {second} :p :o }} }}",
+                ":y ".repeat(65)
+            ),
+            &keys,
+        );
+        let plan = req.plan().unwrap();
+        let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
+        let result = plan.answer(&choices.first(), None, 2).unwrap();
+        assert_eq!(choices.selections().count(), 67);
+        let mut remaining = 64;
+        let best = with_indices(&[0], || {
             try_cover(
                 &req,
                 &plan,
@@ -2363,9 +2534,632 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
             )
         })
         .unwrap();
-        assert_eq!(quota - remaining, visited - 1);
-        assert_eq!(best.ties, votes);
-        let proof = best.finish(&req).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(best.ties, 2);
+        let p = best.finish(&req).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    }
+}
+
+#[test]
+fn single_issuer_ask_prioritizes_a_complete_join_before_truncation() {
+    let mut scalar = [0; 32];
+    scalar[31] = 1;
+    let key = SecretKey::from_bytes(&scalar).unwrap();
+    let keys = [key];
+    let mut req = cover_request("ASK { <urn:s> <urn:p> ?x . <urn:s> <urn:q> ?y }", &keys);
+    req.profile = Profile::AskV3;
+    let document = |body: &str| {
+        format!(
+        "<urn:vc:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc:0> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:0> .\n{body}"
+    )
+    };
+    let mut text = String::new();
+    let mut docs = Vec::new();
+    for i in 0..=MAX_SELECTIONS {
+        let mut body = format!("<urn:s> <urn:p> <urn:v{i}> .\n");
+        if i == 1 {
+            body.push_str("<urn:s> <urn:q> <urn:w> .\n");
+        }
+        text.push_str(&body);
+        docs.push(req.profile.issue(&keys[0], &document(&body)).unwrap());
+    }
+    let complete = docs[1].document_hash();
+    assert_eq!(
+        docs.iter().filter(|d| d.document_hash() < complete).count(),
+        MAX_SELECTIONS
+    );
+    let graph = sparq_core::Graph::load_str(&document(&text), "nt").unwrap();
+    assert!(sparq_engine::ask(&graph, &req.query).unwrap());
+    for _ in 0..2 {
+        let p = prove(&req, &docs).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        docs.reverse();
+    }
+    docs.remove(1);
+    assert!(prove(&req, &docs).is_err());
+}
+
+#[test]
+fn a_late_issuer_choice_uses_its_own_cover_allowance() {
+    for n in [8, 12] {
+        let keys: Vec<_> = (1..=n)
+            .map(|i| SecretKey::from_bytes(&[i as u8; 32]).unwrap())
+            .collect();
+        let mut req = cover_request("SELECT DISTINCT ?s { ?s <urn:r> <urn:o> }", &keys);
+        req.max_result_size = n;
+        for (i, key) in req.trusted_issuers.iter_mut().enumerate() {
+            key.verification_method = format!("urn:key:{i:02}");
+        }
+        let issuer = n.min(10) - 1;
+        let fact = |i| format!("<urn:c{i}> <urn:r> <urn:o> .\n");
+        let body: String = (0..n).map(fact).collect();
+        let mut wallet: Vec<_> = (0..n)
+            .filter(|&i| i != issuer)
+            .map(|i| cover_document(&keys, i, &fact(i)))
+            .collect();
+        let full = cover_document(&keys, issuer, &body);
+        // Force the incomplete document to be considered first.
+        let other = (0..256)
+            .map(|i| {
+                cover_document(
+                    &keys,
+                    issuer,
+                    &format!("{}<urn:k> <urn:irrelevant> <urn:v{i}> .", fact(issuer)),
+                )
+            })
+            .find(|c| c.document_hash() < full.document_hash())
+            .unwrap();
+        let control = prove_with_separate_masks(&req, std::slice::from_ref(&full)).unwrap();
+        assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+        wallet.extend([other, full]);
+        for _ in 0..2 {
+            let mut p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(p.view[0].issuer, issuer);
+            assert_eq!(p.result, control.result);
+            assert_eq!(p.encode().unwrap().len(), control.encode().unwrap().len());
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            p.view[0].issuer = 0;
+            assert!(verify(&req, &p).is_err());
+            wallet.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_late_issuer_choice_can_still_supply_a_pair() {
+    let keys: Vec<_> = (1..=10)
+        .map(|i| SecretKey::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let req = cover_request("SELECT DISTINCT ?s { ?s <urn:r> <urn:o> }", &keys);
+    let fact = |i| format!("<urn:c{i}> <urn:r> <urn:o> .\n");
+    let mut wallet: Vec<_> = (0..9).map(|i| cover_document(&keys, i, &fact(i))).collect();
+    // Place the only sufficient pair at the end of the pair traversal.
+    let missing = (0..9).max_by_key(|&i| wallet[i].document_hash()).unwrap();
+    let body: String = (0..10).filter(|&i| i != missing).map(fact).collect();
+    let full = cover_document(&keys, 9, &body);
+    let partial = (0..256)
+        .map(|i| {
+            cover_document(
+                &keys,
+                9,
+                &format!("{}<urn:k> <urn:irrelevant> <urn:v{i}> .", fact(9)),
+            )
+        })
+        .find(|c| c.document_hash() < full.document_hash())
+        .unwrap();
+    // A second incomplete choice adds fresh pairs. Pairs comprising
+    // only the unchanged documents can still reuse the cache.
+    let intermediate = (0..256)
+        .map(|i| {
+            cover_document(
+                &keys,
+                9,
+                &format!(
+                    "{}{}<urn:k> <urn:irrelevant> <urn:v{i}> .",
+                    fact(9),
+                    fact(0)
+                ),
+            )
+        })
+        .find(|c| c.document_hash() < full.document_hash())
+        .unwrap();
+    let pair = [wallet[missing].clone(), full.clone()];
+    let control = prove_with_separate_masks(&req, &pair).unwrap();
+    assert_eq!(control.view.len(), 2);
+    assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+    wallet.extend([partial, intermediate, full]);
+    let mut bounded = req.clone();
+    bounded.max_presentation_bytes = control.encode().unwrap().len();
+    for request in [&req, &bounded] {
+        for _ in 0..2 {
+            let mut p = prove_with_separate_masks(request, &wallet).unwrap();
+            assert_eq!(p.view.len(), 2);
+            assert_eq!(p.result, control.result);
+            assert_eq!(p.encode().unwrap().len(), bounded.max_presentation_bytes);
+            assert_eq!(verify(request, &p), Ok(ResultKind::AuthenticatedMatches));
+            p.view.pop();
+            assert!(verify(request, &p).is_err());
+            wallet.reverse();
+        }
+    }
+    bounded.max_presentation_bytes -= 1;
+    for _ in 0..2 {
+        assert!(prove_with_separate_masks(&bounded, &wallet).is_err());
+        wallet.reverse();
+    }
+}
+
+struct MaskCost {
+    mask: usize,
+    suppliers: Vec<usize>,
+    bytes: usize,
+}
+
+impl MaskCost {
+    fn cost(&self) -> (usize, usize) {
+        (self.suppliers.len(), self.bytes)
+    }
+}
+
+// Each projection is a self-loop with two conflicting witnesses.
+// Enumerate suppliers independently of the holder's choice traversal.
+fn exhaustive_mask_cost(
+    case: &str,
+    req: &QueryRequest,
+    wallet: &[Credential],
+) -> (Answer, Vec<MaskCost>) {
+    let plan = req.plan().unwrap();
+    let docs: Vec<_> = wallet.iter().collect();
+    let (unsliced, limit) = req.query.rsplit_once(" LIMIT ").unwrap();
+    assert_eq!(limit, req.max_result_size.to_string());
+    let expected: Vec<_> = (0..req.max_result_size)
+        .map(|i| vec![iri_term(&format!("urn:c{i}"))])
+        .collect();
+    // An unordered engine LIMIT need not pick the holder's lexical
+    // slice. Sort the unsliced DISTINCT terms before taking the prefix.
+    let data: String = facts(&docs)
+        .into_iter()
+        .map(|[s, p, o]| format!("{s} {p} {o} .\n"))
+        .collect();
+    let graph = sparq_core::Graph::load_str(&data, "nt").unwrap();
+    let mut plain: Vec<_> = sparq_engine::query(&graph, unsliced)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| vec![row[0].clone().unwrap()])
+        .collect();
+    plain.sort_by_cached_key(|row| row[0].to_string());
+    plain.truncate(req.max_result_size);
+    assert_eq!(plain, expected, "{case}");
+    let answer = Answer::Select {
+        variables: vec!["s".into()],
+        rows: expected,
+    };
+    let bindings = plan
+        .wallet_rows(facts(&docs), Selection::Available)
+        .unwrap();
+    let s = oxrdf::Variable::new("s").unwrap();
+    let mut groups = BTreeMap::<String, Vec<Row>>::new();
+    for row in bindings {
+        groups.entry(row[&s].to_string()).or_default().push(row);
+    }
+    let mut groups: Vec<_> = groups.into_values().take(req.max_result_size).collect();
+    assert_eq!(groups.len(), req.max_result_size);
+    let y = oxrdf::Variable::new("y").unwrap();
+    for group in &mut groups {
+        assert_eq!(group.len(), 2);
+        // A clear bit selects the arm with the visible subject.
+        group.sort_by_key(|row| !row.contains_key(&y));
+        assert!(group[0].contains_key(&y) && !group[1].contains_key(&y));
+    }
+    let mut costs = Vec::new();
+    for order in 0..(1 << groups.len()) {
+        let rows: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g[(order >> i) & 1usize].clone())
+            .collect();
+        let result = plan.answer(&rows, None, req.max_result_size).unwrap();
+        assert_eq!(result, answer, "{case}, mask {order:b}");
+        let origins = plan.origins(&rows);
+        let mut assignments = vec![HashMap::new()];
+        for fact in &origins {
+            let mut next = Vec::new();
+            for (id, doc) in docs.iter().enumerate() {
+                if doc.facts.contains(fact) {
+                    for assignment in &assignments {
+                        let mut candidate = assignment.clone();
+                        candidate.insert(fact, id);
+                        next.push(candidate);
+                    }
+                }
+            }
+            assignments = next;
+        }
+        assert!(!assignments.is_empty(), "{case}, mask {order:b}");
+        for assignment in assignments {
+            let mut suppliers: Vec<_> = assignment.values().copied().collect();
+            suppliers.sort_unstable();
+            suppliers.dedup();
+            // Each fixture uses one signing key per issuer. Distinct
+            // documents from the same issuer cannot form a cover.
+            let mut issuers = HashSet::new();
+            if !suppliers
+                .iter()
+                .all(|&i| issuers.insert(docs[i].issuer.to_bytes()))
+            {
+                continue;
+            }
+            let holder = Holder {
+                policy: Selection::SeparateMasks,
+                budget: &|_| usize::MAX,
+            };
+            let candidate =
+                prepare_candidate(req, &plan, &docs, &rows, result.clone(), assignment, holder)
+                    .unwrap_or_else(|error| {
+                        panic!("{case}, mask {order:b}, suppliers {suppliers:?}: {error:?}")
+                    });
+            let (views, bytes, _) = candidate.cost();
+            assert_eq!(views, suppliers.len());
+            costs.push(MaskCost {
+                mask: order,
+                suppliers,
+                bytes,
+            });
+        }
+    }
+    (answer, costs)
+}
+
+fn check_mask_optimum(
+    case: &str,
+    mut req: QueryRequest,
+    mut wallet: Vec<Credential>,
+    slack: usize,
+) -> Vec<MaskCost> {
+    let (answer, costs) = exhaustive_mask_cost(case, &req, &wallet);
+    let (views, bytes) = costs.iter().map(MaskCost::cost).min().unwrap();
+    for cap in [req.max_presentation_bytes, bytes + slack, bytes] {
+        req.max_presentation_bytes = cap;
+        for _ in 0..2 {
+            let p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_eq!(p.result, answer, "{case}");
+            assert_eq!(p.view.len(), views, "{case}");
+            assert_eq!(p.encode().unwrap().len(), bytes, "{case}");
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            wallet.reverse();
+        }
+    }
+    costs
+}
+
+#[test]
+fn seeded_small_wallets_match_exhaustive_mask_and_provider_choices() {
+    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut state = 0x57e3_21f0_u32;
+    let mut draw = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize % n
+    };
+    for case in 0..8 {
+        let ties = 1 + case % 4;
+        let limit = 1 + draw(ties);
+        let mut body = vec![String::new(); 3 + draw(2)];
+        for i in 0..ties {
+            let fact = format!("<urn:c{i}> <urn:p> <urn:c{i}> .\n");
+            let joined = format!("<urn:c{i}> <urn:q> <urn:v{i}> .\n");
+            body[draw(3)].push_str(&fact);
+            body[draw(3)].push_str(&joined);
+            let duplicate = draw(body.len());
+            body[duplicate].push_str(&fact);
+        }
+        let wallet: Vec<_> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(i, b)| cover_document(&keys, i % 3, b))
+            .collect();
+        let mut arms = ["{ ?s :p ?y }", "{ ?z :p ?s . ?z :q ?w }"];
+        if draw(2) != 0 {
+            arms.reverse();
+        }
+        let mut req = cover_request(
+            &format!(
+                "PREFIX : <urn:> SELECT DISTINCT ?s {{ {} UNION {} }} LIMIT {limit}",
+                arms[0], arms[1]
+            ),
+            &keys,
+        );
+        req.max_result_size = limit;
+        check_mask_optimum(&format!("seed {case}"), req, wallet, draw(128));
+    }
+}
+
+#[test]
+fn exhaustive_masks_compare_a_cheaper_second_document_at_both_caps() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let p = "<urn:c0> <urn:p> <urn:c0> .\n";
+    let cheap = cover_document(&keys, 0, p);
+    let first = (0..64)
+        .map(|i| {
+            cover_document(
+                &keys,
+                0,
+                &format!("{p}<urn:c0> <urn:q> <urn:v> .\n<urn:x> <urn:unused> <urn:f{i}> ."),
+            )
+        })
+        .find(|doc| doc.document_hash() < cheap.document_hash())
+        .unwrap();
+    let mut req = cover_request(
+        "PREFIX : <urn:> SELECT DISTINCT ?s { { ?z :p ?s . ?z :q ?w } UNION { ?s :p ?y } } LIMIT 1",
+        &keys,
+    );
+    req.max_result_size = 1;
+    let loose = req.max_presentation_bytes;
+    let docs = [&first, &cheap];
+    let plan = req.plan().unwrap();
+    let rows = plan
+        .wallet_rows(facts(&docs), Selection::SeparateMasks)
+        .unwrap();
+    let choices = provider_choices(&req, &docs, &plan.origins(&rows), None);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].len(), 2);
+    assert!(std::ptr::eq(choices[0][0][0], &first));
+    let observed = docs.map(|doc| {
+        let proof = prove_with_separate_masks(&req, std::slice::from_ref(doc)).unwrap();
         assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+        proof.encode().unwrap().len()
+    });
+    let costs = check_mask_optimum("contested", req, vec![first, cheap], 32);
+    let minimum = |id| {
+        costs
+            .iter()
+            .filter(|c| c.suppliers == [id])
+            .map(|c| c.bytes)
+            .min()
+            .unwrap()
+    };
+    assert_eq!(observed, [minimum(0), minimum(1)]);
+    assert!(observed[1] < observed[0] && observed[0] <= loose);
+}
+
+#[test]
+fn exhaustive_masks_need_alternating_arms_for_one_view() {
+    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut body = [const { String::new() }; 4];
+    for i in 0..4 {
+        let (chosen, other) = if i % 2 == 0 {
+            ("left", "right")
+        } else {
+            ("right", "left")
+        };
+        let pair = |pred| {
+            format!("<urn:c{i}> <urn:p> <urn:c{i}> .\n<urn:c{i}> <urn:{pred}> <urn:v{i}> .\n")
+        };
+        body[0].push_str(&pair(chosen));
+        body[1 + i % 2].push_str(&pair(other));
+        if i == 1 {
+            body[3].push_str(&pair(other));
+        }
+    }
+    let wallet = body
+        .iter()
+        .enumerate()
+        .map(|(i, b)| cover_document(&keys, i % 3, b))
+        .collect();
+    let mut req = cover_request(
+        "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { ?s :p ?y . ?s :left ?m } UNION { ?z :p ?s . ?z :right ?w }
+        } LIMIT 4",
+        &keys,
+    );
+    req.max_result_size = 4;
+    let costs = check_mask_optimum("alternating", req, wallet, 32);
+    assert_eq!(
+        costs.iter().map(|c| c.mask).collect::<HashSet<_>>().len(),
+        16
+    );
+    assert!(costs.iter().any(|c| c.suppliers == [0]));
+    assert!(costs.iter().any(|c| c.suppliers.contains(&3)));
+    for c in costs {
+        if c.suppliers.len() == 1 {
+            assert_eq!(c.suppliers, [0]);
+            assert_eq!(c.mask, 0b1010);
+        }
+    }
+}
+
+#[test]
+fn exhaustive_masks_keep_a_supplier_unique_to_a_competing_arm() {
+    let keys = [1, 2, 3, 4].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut req = cover_request(
+        "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { ?s :p ?y . ?s :left ?m . ?s :extra ?n } UNION { ?z :p ?s . ?z :right ?w }
+        } LIMIT 1",
+        &keys,
+    );
+    req.max_result_size = 1;
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        req.profile = profile;
+        let issue = |i, body| cover_document_for(profile, &keys, i, body);
+        let first = [
+            issue(0, "<urn:c0> <urn:p> <urn:c0> ."),
+            issue(1, "<urn:c0> <urn:left> <urn:m> ."),
+            issue(2, "<urn:c0> <urn:extra> <urn:n> ."),
+        ];
+        // The right-hand document has no fact used by the natural pass.
+        // Try it as a new issuer and as another document of the left issuer.
+        for supplier in [3, 1] {
+            let mut wallet = first.to_vec();
+            wallet.push(issue(supplier, "<urn:c0> <urn:right> <urn:w> ."));
+            let (answer, costs) = exhaustive_mask_cost("split", &req, &wallet);
+            assert_eq!(costs.len(), 2);
+            assert_eq!(costs[0].suppliers, [0, 1, 2]);
+            assert_eq!(costs[1].suppliers, [0, 3]);
+            let cap = costs[1].bytes;
+            assert!(cap < costs[0].bytes && costs[0].bytes <= req.max_presentation_bytes);
+            let pair = [wallet[0].clone(), wallet[3].clone()];
+            let mut bounded = req.clone();
+            bounded.max_presentation_bytes = cap;
+            let control = prove_with_separate_masks(&bounded, &pair).unwrap();
+            assert_eq!(control.result, answer);
+            assert_eq!(
+                verify(&bounded, &control),
+                Ok(ResultKind::AuthenticatedMatches)
+            );
+            assert!(prove_with_separate_masks(&bounded, &first).is_err());
+            for allowance in [req.max_presentation_bytes, cap, cap - 1] {
+                bounded.max_presentation_bytes = allowance;
+                for _ in 0..2 {
+                    let result = prove_with_separate_masks(&bounded, &wallet);
+                    wallet.reverse();
+                    if allowance < cap {
+                        assert!(matches!(result, Err(Error::Capacity)), "{result:?}");
+                        continue;
+                    }
+                    let mut p = result.unwrap();
+                    assert_eq!(p.result, answer);
+                    assert_eq!(p.view.len(), 2);
+                    assert_eq!(p.encode().unwrap().len(), cap);
+                    assert_eq!(verify(&bounded, &p), Ok(ResultKind::AuthenticatedMatches));
+                    let statement = |issuer, predicate| {
+                        p.view
+                            .iter()
+                            .find(|v| v.issuer == issuer)
+                            .unwrap()
+                            .statements
+                            .iter()
+                            .flatten()
+                            .find(|f| f[1] == iri_term(predicate))
+                            .unwrap()
+                    };
+                    let shared = statement(0, "urn:p");
+                    let right = statement(supplier, "urn:right");
+                    assert_eq!(shared[2], iri_term("urn:c0"));
+                    assert!(shared[0].is_blank_node() && right[2].is_blank_node());
+                    assert_eq!(shared[0], right[0]);
+                    assert_ne!(shared[0], right[2]);
+                    p.view.pop();
+                    assert!(verify(&bounded, &p).is_err());
+                }
+            }
+        }
+    }
+}
+
+// The first of several solutions of equal rank, as the statement it uses.
+fn first_solution(query: &str, statements: &[[&str; 3]]) -> Fact {
+    let term = |text: &&str| match text.strip_prefix("_:") {
+        Some(label) => BlankNode::new(label).unwrap().into(),
+        None => iri_term(text),
+    };
+    let statements: Vec<_> = statements
+        .iter()
+        .map(|fact| Some(std::array::from_fn(|i| term(&fact[i]))))
+        .collect();
+    let view = [View {
+        issuer: 0,
+        statements,
+    }];
+    let plan = Plan::parse(query, Profile::Matches).unwrap();
+    let rows = plan.signed_rows(&view, &Claims::new()).unwrap();
+    assert_eq!(rows.len(), 1);
+    plan.origins(&rows).into_iter().next().unwrap()
+}
+
+#[test]
+fn solutions_of_equal_rank_follow_the_query_and_the_view_positions() {
+    let query = "SELECT ?o { ?s <urn:p> ?o } LIMIT 1";
+    let labels = ["_:b", "_:c", "_:a", "_:e", "_:d"];
+    for turn in 0..labels.len() {
+        let mut order = labels;
+        order.rotate_left(turn);
+        let view = order.map(|label| [label, "urn:p", "urn:o"]);
+        let first = first_solution(query, &view);
+        assert_eq!(first[0].to_string(), order[0]);
+    }
+    // An unrelated statement that names the terms in the other order first
+    // changes how the engine enumerates them, but not which one is used.
+    for [a, b] in [["_:a", "_:b"], ["_:b", "_:a"]] {
+        let [first, second] = [[b, "urn:p", "urn:o"], [a, "urn:p", "urn:o"]];
+        let view = [[a, "urn:r", b], first, second];
+        assert_eq!(first_solution(query, &view)[0].to_string(), b);
+    }
+    // The left arm comes first even if its statement comes later.
+    let union = "SELECT ?o { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } } LIMIT 1";
+    let [p, q] = [["_:a", "urn:p", "urn:o"], ["_:b", "urn:q", "urn:o"]];
+    for view in [[p, q], [q, p]] {
+        assert_eq!(first_solution(union, &view)[1], iri_term("urn:p"));
+    }
+    // An inline row keeps its written position, also past the tenth.
+    let rows: String = (0..12).map(|i| format!(" <urn:{}>", 90 - i)).collect();
+    let values = format!("SELECT ?o {{ ?s <urn:p> ?o VALUES ?s {{{rows} }} }} LIMIT 1");
+    let subjects: Vec<_> = (79..=90).map(|i| format!("urn:{i}")).collect();
+    let view: Vec<_> = subjects.iter().map(|s| [s, "urn:p", "urn:o"]).collect();
+    assert_eq!(first_solution(&values, &view)[0], iri_term("urn:90"));
+}
+
+#[test]
+fn an_oversized_join_is_a_capacity_refusal() {
+    let side = |predicate: &str| -> Vec<Fact> {
+        (0..320)
+            .map(|i| {
+                [
+                    iri_term(&format!("urn:{i}")),
+                    iri_term(predicate),
+                    iri_term("urn:o"),
+                ]
+            })
+            .collect()
+    };
+    let facts = [side("urn:p"), side("urn:q")].concat();
+    let plan = Plan::parse(
+        "SELECT ?s ?t { ?s <urn:p> ?o . ?t <urn:q> ?u }",
+        Profile::Matches,
+    )
+    .unwrap();
+    for policy in [Selection::Strict, Selection::Available] {
+        let rows = plan.wallet_rows(facts.clone(), policy);
+        assert_eq!(rows.unwrap_err(), Error::Capacity);
+    }
+}
+
+#[test]
+fn only_the_original_ask_can_prove_a_directional_literal() {
+    let key = SecretKey::generate();
+    let word = Literal::new_directional_language_tagged_literal_unchecked(
+        "word",
+        "en",
+        oxrdf::BaseDirection::Ltr,
+    );
+    for profile in [
+        Profile::Ask,
+        Profile::AskV3,
+        Profile::Matches,
+        Profile::TypedMatches,
+    ] {
+        let view = View {
+            issuer: 0,
+            statements: vec![Some([
+                iri_term("urn:s"),
+                iri_term("urn:p"),
+                word.clone().into(),
+            ])],
+        };
+        let layout = view.layout(profile, key.public_key()).map(|_| ());
+        let expected = if profile == Profile::Ask {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedRdf)
+        };
+        assert_eq!(layout, expected);
     }
 }

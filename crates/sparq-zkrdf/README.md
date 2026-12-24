@@ -15,11 +15,10 @@ The [adapter](../../proof-methods/answers/README.md#zkrdf) checks offers, audien
 
 ## ✨ Features
 
-- Ground N-Triples only (no source blanks, named graphs, triple terms); per-profile BBS domain and proof transcript.
+- Ground N-Triples only. Each profile has its own BBS domain and proof transcript.
 - `prove` reveals issuer and type objects, predicates, constants and projected
   terms. A projection can reveal its join partners in other rows.
-- `verify` checks signatures, equalities and ranges. It recomputes the
-  answer from visible facts and authenticated hidden comparisons.
+- `verify` checks signatures, equalities and ranges and recomputes the answer.
 
 ### Query and answer limits
 
@@ -33,13 +32,22 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
   JSON lengths vary. This profile permits a zero result limit.
 - `Profile::AskV3` uses `ask_v3_iri()`, `zkrdf-bbs-sha256-v2` and
   `Profile::AskV3.issue`. It skips unsupported operands, proves one witness,
-  needs a positive result limit and refuses directional query literals. The
-  spec's `zkrdf:v2` (listed issuer keys) is not implemented here.
-- `Profile::Matches` uses `matches_iri()` and its own declaration for nonempty
-  SELECT and CONSTRUCT. Its suite is `zkrdf-matches-bbs-sha256-ordered-v1`.
-  `ResultKind::AuthenticatedMatches` authenticates individual matches.
-  Only SELECT supports GROUP BY, with bound keys. CONSTRUCT reveals all named
-  bindings and returns sorted unique triples with fresh template nodes per solution.
+  needs a positive result limit. The
+  spec reserves `zkrdf:v2` for listed issuer keys. The PR #7604 header
+  fails under v3. Reissue, authorize `Key::BbsAskV3`, replace offers and
+  regenerate requests and presentations, including mixed offers.
+- `Profile::Matches` uses `matches_iri()` and `zkrdf-matches-bbs-sha256-ordered-v1`.
+- `Profile::TypedMatches` adds value-preserving integer and timestamp casts
+  of typed constants. Issue separately with `Profile::TypedMatches.issue`.
+  Pin `typed_matches_iri()` and `zkrdf-matches-bbs-sha256-typed-v1`.
+  This declaration names the hidden signature mode. The others name disclosed.
+
+Only `Profile::Ask` accepts a literal with a base direction. The others refuse
+one at issuance, in the query and in a proof.
+
+Both matches profiles return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
+CONSTRUCT. Only SELECT supports GROUP BY, with bound keys. CONSTRUCT shows
+all named bindings, with unique triples and fresh nodes per solution.
 
 Issuers must deduplicate triples. Multiplicities are lower bounds. Without
 DISTINCT, witness count and shape can be visible. Labels alone prove no
@@ -50,32 +58,29 @@ Fill LIMIT in lexical N-Triples order over all projected terms, including
 all named CONSTRUCT variables. `max_result_size` bounds SELECT rows after
 modifiers or unique graph triples. It also bounds pairwise witness checks.
 
-ASK v3 and matches group eligible providers by used facts. Strict retries
-include potential inputs to rejected rows. Try up to `MAX_SELECTIONS`
-issuer choices. Original ASK refuses excess choices up front. Prefer the
-wallet answer, then issuer and document hash order. Try larger covers as
-needed. Rank proofs of that answer by fewest views, bytes, then disclosed
-facts. Estimate shared costs across rows. Weight successful document sets
-once by estimated group size. Search can miss solutions and sample unevenly.
-Use up to four views from distinct issuers, two hundred and fifty-six
-statements per view and one hundred thousand working rows.
+ASK v3 and matches group providers by used facts, including possible
+inputs to rejected rows on strict retries. Try up to `MAX_SELECTIONS`
+issuer choices. Original ASK rejects excess choices. Single-issuer ASK v3
+prioritizes complete witnesses. Prefer the wallet answer, then issuer and
+document hash order. Rank by views, bytes, then facts. Exclude priced
+choices from the draw and its weight. Bounded search can bias ties.
+Use up to four views from distinct issuers and 256 statements per view.
+A join over 100,000 working rows returns `Error::Capacity`.
 
-All profiles allow conjunctive variable-versus-constant FILTERs with
-`<`, `<=`, `=`, `>=` or `>` on canonical signed 64-bit `xsd:integer`
-and timezone-free `YYYY-MM-DD` dates. Matches evaluate visible operands in
-their FILTER scope and require range proofs for hidden operands.
+Conjunctive FILTERs compare variables with constants (`<`, `<=`, `=`, `>=`, `>`)
+on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`. Matches
+check visible terms in scope and require ranges for hidden ones.
 
 Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
-Rows need a signed triple and bound projection and key terms. `prove`
-refuses missing OPTIONAL witnesses and unprovable comparisons.
-`prove_available_matches` can skip them. `prove_with_separate_masks` also
-skips visibility conflicts and separates independent hidden bindings,
-which can require more range proofs. Left-only rows never prove a match.
-Matches also support `xsd:unsignedInt` and whole-second zoned
-`xsd:dateTime` and `xsd:dateTimeStamp`. Comparisons use the instant while
-signed terms retain offsets and datatypes. Query blank nodes and fixed paths
-lowered to triples are existential matches. Absence, aggregates, ordering,
-offsets, general paths, named graphs and arbitrary expressions are refused.
+Bind projections and keys. Each row needs a signed triple. `prove` refuses
+missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
+can skip them. `prove_with_separate_masks` gives each signed position one
+visibility and separates hidden bindings. It finds the smallest view of the
+chosen answer within its [limits](../../skills/zkrdf/SKILL.md).
+Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
+`xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
+Signed terms must round-trip. Query blanks and expanded paths are existential.
+Refuse absence, aggregates, ORDER BY, OFFSET, general paths, named graphs and arbitrary expressions.
 
 ### Evidence and trust
 
@@ -92,28 +97,23 @@ BBS, discrete logs and the composite proof construction. No trusted setup.
 Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
 Original ASK reveals lexical rank. Matches and ASK v3 use derived suite keys
 for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
-Issuance order is fixed per issuer and suite, so known lines constrain
-which hidden lines can precede a disclosed line.
-Ranking can signal that no preferred proof was found. Consider asynchronous
-delivery to limit exposure of wallet-dependent search time.
+Relative order is stable for a signing key and suite. Known lines bound
+hidden order. Ranking can signal that no preferred proof was found.
+Consider asynchronous delivery to limit exposure of wallet search time.
 
-Supply `QueryRequest.trusted_issuers` as `IssuerKey` entries sorted by
-verification method IRI. Each binds an issuer IRI to a unique method and key.
-Every signed view must show exactly one `rdf:type cred:VerifiableCredential`
-and one `cred:issuer` with the listed issuer IRI. Their subject must be the same
-IRI or the same placeholder. Every filled type entry must show its object.
-The verifier rejects `vcq:verifiedIssuer` in any filled entry.
+Sort `QueryRequest.trusted_issuers` by unique method IRI. Pin each key once.
+Show exactly one `rdf:type cred:VerifiableCredential` and one `cred:issuer` per view
+with the listed issuer and a shared subject IRI or placeholder. Show every type
+object. The verifier rejects `vcq:verifiedIssuer` in any filled entry.
 
-Rust callers must now set `QueryRequest.profile`, handle `Answer::Construct`
-and `ResultKind::AuthenticatedMatches`, and use `Presentation::decode(&request, bytes)`
-in place of `Deserialize`. Upgrade matches verifiers first for OPTIONAL and
-FILTER. Reissue interim `zkrdf-matches:v1` credentials with `Key::BbsMatches`.
-Enforce expiry, consume challenges once and keep refusal details local.
+Use `Presentation::decode(&request, bytes)`. Upgrade both endpoints together and
+follow the [upgrade notes](../../skills/zkrdf/SKILL.md) for stored proofs.
+Reissue `zkrdf-matches:v1` with `Key::BbsMatches`. Enforce expiry,
+consume challenges once and keep refusal details local.
 
 ## 📚 Learn more
 
-See the [usage skill](../../skills/zkrdf/SKILL.md) and
-[answer specification](../../site/specs/zksparql-answers.typ).
+See the [skill](../../skills/zkrdf/SKILL.md) and [spec](../../site/specs/zksparql-answers.typ).
 
 ## License
 

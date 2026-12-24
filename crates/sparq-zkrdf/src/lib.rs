@@ -37,6 +37,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 mod filters;
 mod legacy;
+mod masks;
 mod patterns;
 mod query;
 mod range;
@@ -83,7 +84,7 @@ pub enum ResultKind {
     AuthenticatedMatches,
 }
 
-/// Fixed version of the proof method. Its only signature mode is disclosed.
+/// Fixed version of the proof method. Its declaration names the disclosed mode.
 pub fn iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf:v1"
 }
@@ -98,6 +99,11 @@ pub fn matches_iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf-matches:ordered-v1"
 }
 
+/// Authenticated matches with typed literal arguments to integer and timestamp casts.
+pub fn typed_matches_iri() -> &'static str {
+    "urn:sparq:vcq:method:zkrdf-matches:typed-v1"
+}
+
 /// The verifier selects the method and result semantics before requesting a proof.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub enum Profile {
@@ -106,9 +112,15 @@ pub enum Profile {
     /// A single positive witness, with fixed-width framing.
     AskV3,
     Matches,
+    /// Matches with value-preserving casts of typed comparison constants.
+    TypedMatches,
 }
 
 impl Profile {
+    fn is_matches(self) -> bool {
+        matches!(self, Self::Matches | Self::TypedMatches)
+    }
+
     fn is_v1(&self) -> bool {
         *self == Self::Ask
     }
@@ -119,6 +131,13 @@ impl Profile {
             Self::AskV3 => Declaration {
                 method: ask_v3_iri(),
                 cryptosuite: "zkrdf-bbs-sha256-v2",
+                ..declaration()
+            },
+            Self::TypedMatches => Declaration {
+                method: typed_matches_iri(),
+                signature_mode: "hidden",
+                cryptosuite: "zkrdf-matches-bbs-sha256-typed-v1",
+                result_kind: ResultKind::AuthenticatedMatches,
                 ..declaration()
             },
             Self::Matches => Declaration {
@@ -155,26 +174,32 @@ pub fn declaration() -> Declaration {
 }
 
 impl Declaration {
-    fn permits(&self, ask: bool) -> bool {
-        let expected = match (ask, self.method) {
-            (true, name) if name == ask_v3_iri() => Profile::AskV3,
-            (true, _) => Profile::Ask,
-            (false, _) => Profile::Matches,
+    fn profile(&self) -> Profile {
+        match self.method {
+            name if name == matches_iri() => Profile::Matches,
+            name if name == typed_matches_iri() => Profile::TypedMatches,
+            name if name == ask_v3_iri() => Profile::AskV3,
+            _ => Profile::Ask,
         }
-        .declaration();
+    }
+
+    fn permits(&self, ask: bool) -> bool {
+        let profile = self.profile();
+        let expected = profile.declaration();
         // Original ASK admission checked only the method and result kind.
         // Actual requests always use the declaration pinned by the profile.
-        self.method == expected.method
+        ask != profile.is_matches()
+            && self.method == expected.method
             && self.result_kind == expected.result_kind
             && (self.method == iri() || self.cryptosuite == expected.cryptosuite)
     }
 
     fn plan(&self, query: &str) -> Result<Plan> {
-        let ask = self.method != matches_iri();
+        let ask = !self.profile().is_matches();
         if !self.permits(ask) {
             return Err(Error::UnsupportedQuery);
         }
-        let plan = Plan::parse(query, self.method == iri())?;
+        let plan = Plan::parse(query, self.profile())?;
         if plan.is_ask() != ask {
             return Err(Error::UnsupportedQuery);
         }
@@ -188,7 +213,7 @@ impl Declaration {
 
     /// Positive evidence cannot attest to the absence of solutions.
     pub fn admit_answer(&self, result: &Answer) -> Result<()> {
-        if matches!(result, Answer::Ask(false)) && self.method != matches_iri() {
+        if matches!(result, Answer::Ask(false)) && !self.profile().is_matches() {
             return Err(Error::FalseAsk);
         }
         if !self.permits(matches!(result, Answer::Ask(_))) {
@@ -389,7 +414,7 @@ impl Presentation {
         {
             return Err(Error::InvalidProof);
         }
-        if request.profile != Profile::Matches
+        if !request.profile.is_matches()
             && presentation.ranges.iter().any(|(key, _)| key.scope != 0)
         {
             return Err(Error::InvalidProof);
@@ -465,6 +490,7 @@ fn challenge(
             Profile::Ask => b"SPARQ_ZKRDF_COMPOSITE_V1_",
             Profile::AskV3 => b"SPARQ_ZKRDF_COMPOSITE_V2_",
             Profile::Matches => b"SPARQ_ZKRDF_MATCHES_ORDERED_V1_",
+            Profile::TypedMatches => b"SPARQ_ZKRDF_MATCHES_TYPED_V1_",
         },
     ))
 }
@@ -483,7 +509,10 @@ fn contributors<'a>(
     selection: &[&'a Credential],
     rows: &[Row],
 ) -> Vec<&'a Credential> {
-    let used = plan.origins(rows);
+    supplying(selection, &plan.origins(rows))
+}
+
+fn supplying<'a>(selection: &[&'a Credential], used: &HashSet<Fact>) -> Vec<&'a Credential> {
     selection
         .iter()
         .copied()
@@ -518,6 +547,51 @@ fn conflicts<'a>(
             group.sort_by_cached_key(|c| c.document_hash());
             group
         })
+        .collect()
+}
+
+// Rank a document only if it contains a complete witness for each
+// required tuple. Start with the least common fact of each alternative.
+// The caller still evaluates the original query on every chosen cover.
+fn complete_documents<'r>(
+    plan: &Plan,
+    credentials: &[&Credential],
+    groups: impl IntoIterator<Item = &'r [Row]>,
+) -> HashSet<*const Credential> {
+    let mut owners = HashMap::<&Fact, Vec<usize>>::new();
+    for (i, doc) in credentials.iter().enumerate() {
+        for fact in &doc.facts {
+            owners.entry(fact).or_default().push(i);
+        }
+    }
+    let mut covered = vec![0; credentials.len()];
+    let mut required = 0;
+    for alternatives in groups {
+        let mut any = false;
+        for row in alternatives {
+            let facts = plan.origins(std::slice::from_ref(row));
+            let Some(first) = facts.iter().min_by_key(|f| owners[*f].len()) else {
+                continue;
+            };
+            for &i in &owners[first] {
+                if covered[i] == required
+                    && facts.iter().all(|f| owners[f].binary_search(&i).is_ok())
+                {
+                    covered[i] += 1;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return HashSet::new();
+        }
+        required += 1;
+    }
+    credentials
+        .iter()
+        .zip(covered)
+        .filter(|(_, n)| *n == required)
+        .map(|(&c, _)| std::ptr::from_ref(c))
         .collect()
 }
 
@@ -570,7 +644,8 @@ fn provider_choices<'a>(
 /// keep the first feasible answer in issuer IRI and document hash order.
 /// For that answer prefer fewer views, then smaller frames, and sample
 /// among tied candidates. Try up to [`MAX_SELECTIONS`] issuer choices
-/// and the same number of smaller covers per choice. The full selection
+/// and up to that many smaller-cover trials per choice, including
+/// witness and provider retries. The full selection
 /// is the fallback. Original ASK refuses excess issuer choices up front.
 /// A failed ungrouped SELECT bag without LIMIT can retry one witness
 /// per tuple, including after a row or byte overflow. A full choice
@@ -583,7 +658,7 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
 }
 
 /// Opt in to omitting rows lacking an OPTIONAL witness or a provable
-/// comparison operand. Only available for [`Profile::Matches`]. The
+/// comparison operand. Only available for the two matches profiles. The
 /// original query, its limits and the verifier are unchanged. Use [`prove`]
 /// to retain explicit refusals for these cases.
 pub fn prove_available_matches(
@@ -593,13 +668,24 @@ pub fn prove_available_matches(
     Selection::Available.prove_with_budget(request, credentials, |_| usize::MAX)
 }
 
-/// Keep independent hidden positions separate for [`Profile::Matches`].
+/// Give each signed position one visibility in either matches profile.
 /// As in [`prove_available_matches`], the holder may omit unprovable rows.
-/// In projection order, skip a row if a shared position would have to be
-/// hidden in one match and public in another. Use a separate placeholder
-/// and, if needed, range proof for each independent hidden binding.
-/// This can reduce the answer or increase proof size. No fallback to wider
-/// disclosure is allowed. The verifier checks the original query and limits.
+/// Two rows share a signed statement only if they agree which of its terms
+/// are public. Independent hidden bindings get separate placeholders and,
+/// if needed, separate range proofs.
+///
+/// Without LIMIT the holder adds tuples in projection order and skips one
+/// that conflicts with every choice of witnesses for the earlier ones. With
+/// LIMIT it proves the first slice in projection order that fits. For that
+/// answer it minimises the views, then the encoded bytes, then the shown
+/// statements, and samples among the best candidates that remain. A
+/// CONSTRUCT shows one solution per triple unless only more solutions fit.
+/// If no issuer choice proves the full answer, an ungrouped SELECT bag can
+/// lose repeated rows.
+///
+/// The search has a fixed work allowance. Past it the holder uses the best
+/// candidate found so far or refuses. It never falls back to shared masks.
+/// The verifier checks the original query and limits.
 pub fn prove_with_separate_masks(
     request: &QueryRequest,
     credentials: &[Credential],
@@ -623,7 +709,8 @@ impl Selection {
     /// Reserve room for a local carrier without modifying the signed request.
     /// The callback returns the maximum native evidence length in bytes for
     /// a candidate answer. Keep trial answers local. The request cap always
-    /// applies, even when the callback returns a larger budget.
+    /// applies, even when the callback returns a larger budget. A larger
+    /// answer must not get more room than the answers it contains.
     pub fn prove_with_budget(
         self,
         request: &QueryRequest,
@@ -653,7 +740,7 @@ fn prove_with(
     holder: Holder<'_>,
 ) -> Result<Presentation> {
     let policy = holder.policy;
-    if policy != Selection::Strict && request.profile != Profile::Matches {
+    if policy != Selection::Strict && !request.profile.is_matches() {
         return Err(Error::UnsupportedQuery);
     }
     let plan = request.plan()?;
@@ -686,6 +773,20 @@ fn prove_with(
     });
     // Equal copies from the same signing key are one document choice.
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
+    if policy == Selection::SeparateMasks {
+        return masks::select(request, &plan, &wallet, holder, no_match)?.finish(request);
+    }
+    search_wallet(request, &plan, holder, wallet, no_match)
+}
+
+fn search_wallet(
+    request: &QueryRequest,
+    plan: &Plan,
+    holder: Holder<'_>,
+    mut wallet: Vec<&Credential>,
+    no_match: Error,
+) -> Result<Presentation> {
+    let policy = holder.policy;
     let mut first_error = None;
     let rows = match plan.wallet_rows(facts(&wallet), policy) {
         Ok(rows) => rows,
@@ -708,13 +809,9 @@ fn prove_with(
     if rows.is_empty() {
         return Err(first_error.unwrap_or(no_match));
     }
-    let candidates = contributors(&plan, &wallet, &rows);
-    let groups = provider_choices(
-        request,
-        &candidates,
-        &plan.origins(&rows),
-        first_error.map(|_| &plan),
-    );
+    let used = plan.origins(&rows);
+    let candidates = supplying(&wallet, &used);
+    let mut groups = provider_choices(request, &candidates, &used, first_error.map(|_| plan));
     if let Some(error) = first_error {
         // Replace only issuers with a candidate. An unsupported row from
         // a different issuer must still cause a strict refusal.
@@ -732,6 +829,18 @@ fn prove_with(
     // A large product of distinct provider sets still has a deterministic
     // prefix. Limit the work, even if the product would overflow usize.
     let attempts = selection_count(groups.iter().map(Vec::len));
+    if attempts.is_err()
+        && plan.is_ask()
+        && candidates
+            .iter()
+            .all(|c| issuer_iri(request, c) == issuer_iri(request, candidates[0]))
+    {
+        // A single issuer cannot combine two documents. Prioritize a
+        // complete join before truncation, preserving hash order within
+        // each class. Each bucket has an identical set of used facts.
+        let complete = complete_documents(plan, &candidates, [rows.as_slice()]);
+        groups[0].sort_by_key(|bucket| !complete.contains(&std::ptr::from_ref(bucket[0])));
+    }
     // Positive rows can identify the desired answer even when their
     // union failed strict evaluation. They never authorize a proof.
     let mut search = Search::default();
@@ -753,38 +862,15 @@ fn prove_with(
         }
         None
     };
-    let select = |choice: usize| {
-        // The last group varies fastest.
-        let mut left_out = HashSet::new();
-        let mut rest = choice;
-        for group in groups.iter().rev() {
-            let keep = rest % group.len();
-            rest /= group.len();
-            left_out.extend(
-                group
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != keep)
-                    .flat_map(|(_, docs)| docs.iter().map(|&doc| std::ptr::from_ref(doc))),
-            );
-        }
-        wallet
-            .iter()
-            .copied()
-            .filter(|&c| !left_out.contains(&std::ptr::from_ref(c)))
-            .collect::<Vec<_>>()
-    };
     // Retain only choice numbers and retry budgets. Keeping the rows of
     // every failed bag would multiply the working set by the issuer limit.
     let mut retries = Vec::new();
     for choice in 0..attempts.unwrap_or(MAX_SELECTIONS) {
-        let selection = select(choice);
+        let selection = choose_documents(&wallet, &groups, choice);
         let outcome = initial
             .take()
             .map_or_else(|| plan.wallet_rows(facts(&selection), policy), Ok)
-            .and_then(|rows| {
-                search.build(request, &plan, &selection, rows, holder, MAX_SELECTIONS)
-            });
+            .and_then(|rows| search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS));
         match outcome {
             Ok(Some(remaining)) => retries.push((choice, remaining)),
             Ok(None) => (),
@@ -805,10 +891,10 @@ fn prove_with(
     }
     let mut reduced_error = None;
     for (choice, remaining) in retries {
-        let selection = select(choice);
+        let selection = choose_documents(&wallet, &groups, choice);
         let outcome = plan
             .wallet_rows(facts(&selection), policy)
-            .and_then(|rows| reduced.build(request, &plan, &selection, rows, holder, remaining));
+            .and_then(|rows| reduced.build(request, plan, &selection, rows, holder, remaining));
         if let Err(error) = outcome {
             reduced_error.get_or_insert(error);
         }
@@ -823,6 +909,32 @@ fn prove_with(
     Err(reduced_error
         .or(first_error)
         .unwrap_or(Error::ResultNotProvable))
+}
+
+// Keep one bucket of each issuer with several. The last group varies fastest.
+fn choose_documents<'a>(
+    wallet: &[&'a Credential],
+    groups: &[Vec<Vec<&Credential>>],
+    choice: usize,
+) -> Vec<&'a Credential> {
+    let mut left_out = HashSet::new();
+    let mut rest = choice;
+    for group in groups.iter().rev() {
+        let keep = rest % group.len();
+        rest /= group.len();
+        left_out.extend(
+            group
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != keep)
+                .flat_map(|(_, docs)| docs.iter().map(|&doc| std::ptr::from_ref(doc))),
+        );
+    }
+    wallet
+        .iter()
+        .copied()
+        .filter(|&c| !left_out.contains(&std::ptr::from_ref(c)))
+        .collect()
 }
 
 // The product of the group sizes, if it is at most `MAX_SELECTIONS`.
@@ -934,15 +1046,35 @@ impl<'a> Search<'a> {
         } else {
             groups
         };
+        let first = groups.first();
         let attempt = plan
-            .answer(&groups.first(), None, request.max_result_size)
+            .answer(&first, None, request.max_result_size)
             .and_then(|result| {
                 plan.check_result(&result, request.max_result_size)?;
                 if self.require_target && self.target.as_ref() != Some(&result) {
                     return Ok(());
                 }
+                let answer = digest(&result)?;
                 let mut smaller = remaining;
-                if self.smaller_cover(request, plan, &candidates, &result, holder, &mut smaller) {
+                let mut ordered = candidates.clone();
+                if ordered.len() > 1 {
+                    let complete = if self.reduced && remaining < ordered.len() {
+                        // The last trial must reach a document known to
+                        // support every tuple before any partial cover.
+                        complete_documents(plan, &ordered, groups.groups.iter().map(Vec::as_slice))
+                    } else {
+                        HashSet::new()
+                    };
+                    ordered.sort_by_cached_key(|&c| {
+                        (
+                            !complete.contains(&std::ptr::from_ref(c)),
+                            c.facts.len(),
+                            c.document_hash(),
+                            c.issuer.to_bytes(),
+                        )
+                    });
+                }
+                if self.smaller_cover(request, plan, &ordered, &result, holder, &mut smaller) {
                     return Ok(());
                 }
                 // Full answers have an independent cover allowance. A
@@ -950,7 +1082,7 @@ impl<'a> Search<'a> {
                 if self.reduced {
                     remaining = smaller;
                 }
-                self.check_cover(&candidates, digest(&result)?, &mut remaining, |retries| {
+                self.check_cover(&candidates, answer, &mut remaining, |retries| {
                     try_cover(
                         request,
                         plan,
@@ -994,8 +1126,7 @@ impl<'a> Search<'a> {
         }
         let mut found = false;
         let target = digest(result).expect("serializable answer");
-        let mut candidates = credentials.to_vec();
-        candidates.sort_by_cached_key(|c| (c.facts.len(), c.document_hash(), c.issuer.to_bytes()));
+        let candidates = credentials;
         for size in 1..=candidates.len().saturating_sub(1).min(MAX_CREDENTIALS) {
             // Share the budget across covers of this size. Bound the binomial
             // calculation by the number of candidates we can actually reach.
@@ -1054,6 +1185,21 @@ fn advance(indices: &mut [usize], sizes: &[usize], remaining: &mut usize) -> boo
     false
 }
 
+// A shuffled order can revisit a combination in reverse. Keep every
+// binding (including UNION markers) and the number of equal occurrences.
+fn witness_bag(rows: &[Row], ids: &mut HashMap<BTreeMap<Variable, Term>, usize>) -> Vec<usize> {
+    let mut bag = Vec::with_capacity(rows.len());
+    for row in rows {
+        let next = ids.len();
+        bag.push(
+            *ids.entry(row.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .or_insert(next),
+        );
+    }
+    bag.sort_unstable();
+    bag
+}
+
 fn try_cover<'a>(
     request: &QueryRequest,
     plan: &Plan,
@@ -1065,19 +1211,6 @@ fn try_cover<'a>(
 ) -> Result<Feasible<'a>> {
     let mut best = None;
     let mut error = None;
-    // The opposite mask order may yield a different subset. It can
-    // compete only for the very same public answer and uses the same
-    // budget, after all the primary candidates.
-    let alternate = if holder.policy == Selection::SeparateMasks {
-        plan.alternate_masks(facts(credentials), false)
-    } else {
-        None
-    };
-    let compatible = alternate.as_ref().filter(|other| {
-        let first = other.first();
-        first != choices.first()
-            && plan.answer(&first, None, request.max_result_size).as_ref() == Ok(expected)
-    });
     let check = |rows: &[Row]| {
         if plan.answer(rows, None, request.max_result_size).as_ref() != Ok(expected) {
             return Err(Error::ResultNotProvable);
@@ -1096,19 +1229,18 @@ fn try_cover<'a>(
             holder,
         )
     };
-    // One extra trial per cover, outside the enumeration allowance.
-    // Keep the original prefix intact, including its provider retries.
+    // Marginal witness orders compete after the bounded prefix. They
+    // can overlap that prefix or each other. Check each bag once.
+    let mut ids = HashMap::new();
+    let mut visited = HashSet::new();
     let marginal = if choices.exceeds(*remaining + 1) {
-        choices
-            .marginal(plan, holder.policy)
-            .and_then(|rows| check(&rows).ok())
+        choices.marginal(plan)
     } else {
         None
     };
     let mut tried = 0;
-    let sets = std::iter::once(choices).chain(compatible);
     let mut truncated = false;
-    for (attempt, rows) in sets.flat_map(query::Witnesses::selections).enumerate() {
+    for (attempt, rows) in choices.selections().enumerate() {
         if attempt > 0 {
             if *remaining == 0 {
                 truncated = true;
@@ -1118,6 +1250,9 @@ fn try_cover<'a>(
         }
         if plan.answer(&rows, None, request.max_result_size).as_ref() != Ok(expected) {
             return Err(Error::ResultNotProvable);
+        }
+        if marginal.is_some() {
+            visited.insert(witness_bag(&rows, &mut ids));
         }
         tried += 1;
         let assignments = providers(plan, &rows, credentials);
@@ -1148,11 +1283,14 @@ fn try_cover<'a>(
             }
         }
     }
-    // The seed can overlap either the prefix or the tied group. Use
-    // it only for a strict improvement so it cannot get a second vote.
-    if let Some(candidate) = marginal {
-        if best.as_ref().is_none_or(|b| candidate.cost() < b.cost()) {
-            best = Some(candidate);
+    // The forward and revised choices can overlap the prefix or each
+    // other. Size each new bag once, including the actual join disclosure.
+    for pick in marginal.iter().flatten() {
+        let rows = choices.rows(pick.clone());
+        if visited.insert(witness_bag(&rows, &mut ids)) {
+            if let Ok(candidate) = check(&rows) {
+                Feasible::consider(&mut best, candidate);
+            }
         }
     }
     let fallback = best
@@ -1162,24 +1300,16 @@ fn try_cover<'a>(
     // A sampled assignment may join the reservoir only at the exact
     // established cost. Its weight counts the represented alternatives
     // outside the deterministic prefix. It never overrides the draw.
-    let sample = if !truncated {
-        None
-    } else if alternate.is_some() {
-        // A shuffled mask order overlaps both deterministic orders.
-        // Credit only the observed combination, and only if it is new.
-        plan.alternate_masks(facts(credentials), true)
-            .and_then(|other| other.draw(plan, 0, query::draw_index))
-            .filter(|(rows, _)| {
-                !std::iter::once(choices)
-                    .chain(compatible)
-                    .flat_map(query::Witnesses::selections)
-                    .take(tried)
-                    .any(|visited| visited == *rows)
-            })
-            .map(|(rows, _)| (rows, 1))
-    } else {
-        choices.draw(plan, tried, query::draw_index)
-    };
+    let sample = truncated
+        .then(|| {
+            choices.draw(
+                plan,
+                tried,
+                marginal.as_deref().unwrap_or_default(),
+                query::draw_index,
+            )
+        })
+        .flatten();
     if let Some((rows, weight)) = sample {
         if let Ok(mut candidate) = check(&rows) {
             if candidate.cost() == fallback {
@@ -1249,6 +1379,15 @@ struct Feasible<'a> {
     ties: u128,
 }
 
+// The masked graphs and range openings of one choice of witnesses. Neither
+// the answer over this view nor its exact size has been checked yet.
+struct Draft<'a> {
+    view: Vec<View>,
+    contributors: Vec<&'a Credential>,
+    openings: Vec<(RangeKey, &'a Term, range::Bounds)>,
+    claims: Claims,
+}
+
 fn prepare_candidate<'a>(
     request: &QueryRequest,
     plan: &Plan,
@@ -1258,147 +1397,192 @@ fn prepare_candidate<'a>(
     selected_facts: HashMap<&Fact, usize>,
     holder: Holder<'_>,
 ) -> Result<Feasible<'a>> {
-    let policy = holder.policy;
-    let mut origins = HashMap::new();
-    // Select credentials before adding mandatory statements. A shared root
-    // fact still needs its own signed position in each contributing view.
-    let mut selected = Vec::new();
-    let mut shown = Vec::new();
-    let mut roots = Vec::new();
-    let mut issuers = HashSet::new();
-    for (owner, &credential) in credentials.iter().enumerate() {
-        let filled: Vec<_> = credential
-            .facts
-            .iter()
-            .map(|fact| selected_facts.get(fact) == Some(&owner))
-            .collect();
-        if !filled.contains(&true) {
-            continue;
-        }
-        check_view_count(selected.len() + 1)?;
-        let issuer = request
-            .trusted_issuers
-            .iter()
-            .position(|entry| entry.key == credential.issuer)
-            .ok_or(Error::UntrustedIssuer)?;
-        request.view_key(issuer, &mut issuers)?;
-        let mut root = None;
-        let positions: Vec<_> = filled
-            .into_iter()
-            .zip(&credential.facts)
-            .map(|(show, fact)| {
-                let required = rdf::required(fact);
-                if !show && !required {
-                    return None;
-                }
-                let index = shown.len();
-                if show {
-                    origins.insert(fact, 3 * index);
-                }
-                if required {
-                    if let Some(other) = root.replace(index) {
-                        roots.push((other, index));
+    let draft = Draft::new(
+        request,
+        plan,
+        credentials,
+        rows,
+        selected_facts,
+        holder.policy,
+    )?;
+    draft.check(request, plan, &result)?;
+    draft.measure(request, result, holder)
+}
+
+impl<'a> Draft<'a> {
+    fn new(
+        request: &QueryRequest,
+        plan: &Plan,
+        credentials: &[&'a Credential],
+        rows: &[Row],
+        selected_facts: HashMap<&Fact, usize>,
+        policy: Selection,
+    ) -> Result<Self> {
+        let mut origins = HashMap::new();
+        // Select credentials before adding mandatory statements. A shared root
+        // fact still needs its own signed position in each contributing view.
+        let mut selected = Vec::new();
+        let mut shown = Vec::new();
+        let mut roots = Vec::new();
+        let mut issuers = HashSet::new();
+        for (owner, &credential) in credentials.iter().enumerate() {
+            let filled: Vec<_> = credential
+                .facts
+                .iter()
+                .map(|fact| selected_facts.get(fact) == Some(&owner))
+                .collect();
+            if !filled.contains(&true) {
+                continue;
+            }
+            check_view_count(selected.len() + 1)?;
+            let issuer = request
+                .trusted_issuers
+                .iter()
+                .position(|entry| entry.key == credential.issuer)
+                .ok_or(Error::UntrustedIssuer)?;
+            request.view_key(issuer, &mut issuers)?;
+            let mut root = None;
+            let positions: Vec<_> = filled
+                .into_iter()
+                .zip(&credential.facts)
+                .map(|(show, fact)| {
+                    let required = rdf::required(fact);
+                    if !show && !required {
+                        return None;
                     }
-                }
-                shown.push(fact);
-                Some(index)
-            })
-            .collect();
-        selected.push((credential, issuer, positions));
-    }
-    let disclosure = plan.disclosure(rows, &shown, &origins, &roots)?;
-    // Separate labels use the equality classes required by this view,
-    // including root links and cross-credential joins. The ordinary
-    // holder reuses a label for every hidden occurrence of an RDF term.
-    let mask_class = |class| (policy == Selection::SeparateMasks).then_some(class);
-    let mut placeholders = HashMap::new();
-    let mut labels = HashSet::new();
-    let mut view = vec![];
-    let mut contributors = vec![];
-    for (credential, issuer, positions) in selected {
-        let statements = positions
-            .into_iter()
-            .map(|position| {
-                position.map(|index| {
-                    std::array::from_fn(|i| match disclosure.classes[3 * index + i] {
-                        None => shown[index][i].clone(),
-                        Some(class) => Term::BlankNode(
-                            placeholders
-                                .entry((&shown[index][i], mask_class(class)))
-                                .or_insert_with(|| fresh_placeholder(&mut labels))
-                                .clone(),
-                        ),
+                    let index = shown.len();
+                    if show {
+                        origins.insert(fact, 3 * index);
+                    }
+                    if required {
+                        if let Some(other) = root.replace(index) {
+                            roots.push((other, index));
+                        }
+                    }
+                    shown.push(fact);
+                    Some(index)
+                })
+                .collect();
+            selected.push((credential, issuer, positions));
+        }
+        let disclosure = plan.disclosure(rows, &shown, &origins, &roots)?;
+        // Separate labels use the equality classes required by this view,
+        // including root links and cross-credential joins. The ordinary
+        // holder reuses a label for every hidden occurrence of an RDF term.
+        let mask_class = |class| (policy == Selection::SeparateMasks).then_some(class);
+        let mut placeholders = HashMap::new();
+        let mut labels = HashSet::new();
+        let mut view = vec![];
+        let mut contributors = vec![];
+        for (credential, issuer, positions) in selected {
+            let statements = positions
+                .into_iter()
+                .map(|position| {
+                    position.map(|index| {
+                        std::array::from_fn(|i| match disclosure.classes[3 * index + i] {
+                            None => shown[index][i].clone(),
+                            Some(class) => Term::BlankNode(
+                                placeholders
+                                    .entry((&shown[index][i], mask_class(class)))
+                                    .or_insert_with(|| fresh_placeholder(&mut labels))
+                                    .clone(),
+                            ),
+                        })
                     })
                 })
-            })
-            .collect();
-        let graph = View { issuer, statements };
-        graph.check_issuer(&request.trusted_issuers[issuer].issuer)?;
-        view.push(graph);
-        contributors.push(credential);
-    }
-    let mut claims = Claims::new();
-    let mut openings = vec![];
-    for (class, var, scope) in disclosure.ranges {
-        let term = &shown[class / 3][class % 3];
-        let node = &placeholders[&(term, mask_class(class))];
-        if claims.insert((node.clone(), var.clone(), scope)) {
-            let bounds = plan.bounds(scope, &var)?;
-            let key = RangeKey {
-                scope,
-                node: node.clone(),
-                variable: var.as_str().to_owned(),
-            };
-            openings.push((key, term, bounds));
+                .collect();
+            let graph = View { issuer, statements };
+            graph.check_issuer(&request.trusted_issuers[issuer].issuer)?;
+            view.push(graph);
+            contributors.push(credential);
         }
+        let mut claims = Claims::new();
+        let mut openings = vec![];
+        for (class, var, scope) in disclosure.ranges {
+            let term = &shown[class / 3][class % 3];
+            let node = &placeholders[&(term, mask_class(class))];
+            if claims.insert((node.clone(), var.clone(), scope)) {
+                let bounds = plan.bounds(scope, &var)?;
+                let key = RangeKey {
+                    scope,
+                    node: node.clone(),
+                    variable: var.as_str().to_owned(),
+                };
+                openings.push((key, term, bounds));
+            }
+        }
+        Ok(Self {
+            view,
+            contributors,
+            openings,
+            claims,
+        })
     }
+
     // Check multiplicities with the same information as the verifier, before
     // spending work on proofs. A failed selection can then yield to the next.
-    if plan
-        .view_answer(&view, &claims, request.max_result_size, &result)
-        .as_ref()
-        != Ok(&result)
-    {
-        return Err(Error::ResultNotProvable);
+    fn check(&self, request: &QueryRequest, plan: &Plan, result: &Answer) -> Result<()> {
+        if plan
+            .view_answer(&self.view, &self.claims, request.max_result_size, result)
+            .as_ref()
+            != Ok(result)
+        {
+            return Err(Error::ResultNotProvable);
+        }
+        Ok(())
     }
-    // Measure the exact JSON frame with fixed-width samples. Account for
-    // range arrays arithmetically so a small budget never allocates them.
-    let cap = request.max_presentation_bytes.min((holder.budget)(&result));
-    let bits = openings.iter().fold(0usize, |size, (_, _, bounds)| {
-        size.saturating_add(bounds.bit_bytes())
-    });
-    if bits > cap {
-        return Err(Error::Capacity);
+
+    fn measure(
+        self,
+        request: &QueryRequest,
+        result: Answer,
+        holder: Holder<'_>,
+    ) -> Result<Feasible<'a>> {
+        let Self {
+            view,
+            contributors,
+            openings,
+            ..
+        } = self;
+        // Measure the exact JSON frame with fixed-width samples. Account for
+        // range arrays arithmetically so a small budget never allocates them.
+        let cap = request.max_presentation_bytes.min((holder.budget)(&result));
+        let bits = openings.iter().fold(0usize, |size, (_, _, bounds)| {
+            size.saturating_add(bounds.bit_bytes())
+        });
+        if bits > cap {
+            return Err(Error::Capacity);
+        }
+        let sample = Presentation {
+            profile: request.profile,
+            request_digest: [0; 32],
+            input_commitment: [0; 32],
+            result_kind: request.profile.declaration().result_kind,
+            signatures: view
+                .iter()
+                .map(|graph| Proof::size_sample(graph.hidden_responses()))
+                .collect(),
+            ranges: openings
+                .iter()
+                .map(|(key, _, _)| key.clone().size_sample())
+                .collect(),
+            challenge: Scalar::ZERO,
+            view,
+            result,
+        };
+        let predicted = sample.encode()?.len().saturating_add(bits);
+        if predicted > cap {
+            return Err(Error::Capacity);
+        }
+        Ok(Feasible {
+            view: sample.view,
+            result: sample.result,
+            contributors,
+            openings,
+            predicted,
+            ties: 1,
+        })
     }
-    let sample = Presentation {
-        profile: request.profile,
-        request_digest: [0; 32],
-        input_commitment: [0; 32],
-        result_kind: request.profile.declaration().result_kind,
-        signatures: view
-            .iter()
-            .map(|graph| Proof::size_sample(graph.hidden_responses()))
-            .collect(),
-        ranges: openings
-            .iter()
-            .map(|(key, _, _)| key.clone().size_sample())
-            .collect(),
-        challenge: Scalar::ZERO,
-        view,
-        result,
-    };
-    let predicted = sample.encode()?.len().saturating_add(bits);
-    if predicted > cap {
-        return Err(Error::Capacity);
-    }
-    Ok(Feasible {
-        view: sample.view,
-        result: sample.result,
-        contributors,
-        openings,
-        predicted,
-        ties: 1,
-    })
 }
 
 impl<'a> Feasible<'a> {
@@ -1480,7 +1664,7 @@ impl<'a> Feasible<'a> {
                 return Err(Error::UnsupportedComparison);
             };
             let (kind, x) = filters::number(lit).ok_or(Error::UnsupportedComparison)?;
-            let kind = if request.profile != Profile::Matches {
+            let kind = if !request.profile.is_matches() {
                 bounds.kind
             } else {
                 kind
@@ -1553,7 +1737,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         Profile::Ask => serde_json::to_vec(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
-        Profile::AskV3 | Profile::Matches => encode_presentation(p)
+        Profile::AskV3 | Profile::Matches | Profile::TypedMatches => encode_presentation(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
     };

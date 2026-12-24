@@ -11,28 +11,45 @@ pub struct ZkRdfAskV3;
 /// Individually authenticated matches under a separate method and result kind.
 pub struct ZkRdfMatches;
 
+/// Authenticated matches with typed comparison constants, under a separate suite.
+pub struct ZkRdfTypedMatches;
+
+struct Available<T>(T);
+struct Separate<T>(T);
+
+impl<T: MaskedMethod> MaskedMethod for Available<T> {
+    const PROFILE: Profile = T::PROFILE;
+    const SELECTION: Selection = Selection::Available;
+}
+impl<T: MaskedMethod> MaskedMethod for Separate<T> {
+    const PROFILE: Profile = T::PROFILE;
+    const SELECTION: Selection = Selection::SeparateMasks;
+}
+
 impl ZkRdfMatches {
     /// Let the holder omit solutions with an unwitnessed OPTIONAL or an
     /// unsupported operand. Use the ordinary matches declaration and verifier.
     pub fn available(self) -> impl ProofMethod {
-        struct Available;
-        impl MaskedMethod for Available {
-            const PROFILE: Profile = Profile::Matches;
-            const SELECTION: Selection = Selection::Available;
-        }
-        Available
+        Available(self)
     }
 
     /// Omit rows that need incompatible visibility for a shared position.
     /// Use separate placeholders for independent hidden terms, even if equal.
     /// Like [`Self::available`], this changes only the holder's selection.
     pub fn separate_masks(self) -> impl ProofMethod {
-        struct Separate;
-        impl MaskedMethod for Separate {
-            const PROFILE: Profile = Profile::Matches;
-            const SELECTION: Selection = Selection::SeparateMasks;
-        }
-        Separate
+        Separate(self)
+    }
+}
+
+impl ZkRdfTypedMatches {
+    /// As [`ZkRdfMatches::available`], using the typed matches verifier.
+    pub fn available(self) -> impl ProofMethod {
+        Available(self)
+    }
+
+    /// As [`ZkRdfMatches::separate_masks`], using the typed matches verifier.
+    pub fn separate_masks(self) -> impl ProofMethod {
+        Separate(self)
     }
 }
 
@@ -47,6 +64,9 @@ impl MaskedMethod for ZkRdf {
 }
 impl MaskedMethod for ZkRdfAskV3 {
     const PROFILE: Profile = Profile::AskV3;
+}
+impl MaskedMethod for ZkRdfTypedMatches {
+    const PROFILE: Profile = Profile::TypedMatches;
 }
 impl MaskedMethod for ZkRdfMatches {
     const PROFILE: Profile = Profile::Matches;
@@ -79,6 +99,7 @@ fn refusal(error: Error) -> Rejection {
         Error::InvalidKey | Error::UntrustedIssuer => Rejection::Issuer,
         Error::InvalidSignature | Error::UnsupportedRdf => Rejection::Credential,
         Error::InvalidRequest => Rejection::InvalidRequest,
+        // The specification's RESOURCE_LIMIT_ERROR.
         Error::Capacity => Rejection::Capacity,
         Error::WrongAnswer => Rejection::ResultMismatch,
         Error::InvalidProof | Error::Evaluation => Rejection::InvalidProof,
@@ -86,16 +107,19 @@ fn refusal(error: Error) -> Rejection {
     }
 }
 
-pub(super) fn admit(method: &Declaration, query: &str) -> Outcome<()> {
-    let profile = if method == &ZkRdf.declaration() {
-        Profile::Ask
-    } else if method == &ZkRdfAskV3.declaration() {
-        Profile::AskV3
+pub(super) fn extended_profile(method: &Declaration) -> Option<Profile> {
+    if method == &ZkRdfAskV3.declaration() {
+        Some(Profile::AskV3)
     } else if method == &ZkRdfMatches.declaration() {
-        Profile::Matches
+        Some(Profile::Matches)
+    } else if method == &ZkRdfTypedMatches.declaration() {
+        Some(Profile::TypedMatches)
     } else {
-        return Err(Rejection::Pin);
-    };
+        None
+    }
+}
+
+pub(super) fn admit(profile: Profile, query: &str) -> Outcome<()> {
     profile.declaration().admit(query).map_err(refusal)
 }
 
@@ -107,7 +131,8 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
         .filter_map(|k| match (profile, &k.key) {
             (Profile::Ask, Key::Bbs(pk))
             | (Profile::AskV3, Key::BbsAskV3(pk))
-            | (Profile::Matches, Key::BbsMatches(pk)) => Some((
+            | (Profile::Matches, Key::BbsMatches(pk))
+            | (Profile::TypedMatches, Key::BbsTypedMatches(pk)) => Some((
                 &k.verification_method,
                 sparq_zkrdf::IssuerKey {
                     issuer: k.issuer.clone(),
@@ -152,7 +177,10 @@ impl<T: MaskedMethod> ProofMethod for T {
             suite: native.cryptosuite,
             profile: QueryProfile::PositiveDisclosed,
             result_kind: native.result_kind,
-            mode: Mode::Disclosed,
+            mode: match native.signature_mode {
+                "hidden" => Mode::Hidden,
+                _ => Mode::Disclosed,
+            },
             disclosure: Disclosure::MaskedStatements,
             verification_key: vec![],
             parameters: BTreeMap::new(),

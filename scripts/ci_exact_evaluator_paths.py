@@ -35,8 +35,11 @@ EXACT_FILES = {
 PR_PREFIXES = (
     "zk/sparql-evaluator/", "bench/zk-bindings/", "crates/sparq-canon/",
     "crates/sparq-engine/", "crates/sparq-core/", "crates/sparq-substrate/",
-    "crates/sparq-query-protocol/", "crates/sparq-vc/", "crates/sparq-zkrdf/",
-    "vendor/spargebra/", "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/", "rust-toolchain", ".github/actions/zk-exact-setup/",
+    "crates/sparq-query-protocol/", "crates/sparq-engine-serialize/",
+    "crates/sparq-engine-service/", "crates/sparq-introspect/", "crates/sparq-jsonld/",
+    "crates/sparq-vc/", "crates/sparq-zkrdf/", "vendor/smallstr-shim/",
+    "vendor/spargebra/", "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/",
+    "rust-toolchain", ".github/actions/zk-exact-setup/",
 )
 PR_FILES = (EXACT_FILES - {"Cargo.toml", "Cargo.lock"}) | {
     "crates/sparq-engine/tests/fixtures/builtin_edges.json",

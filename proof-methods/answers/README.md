@@ -49,6 +49,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
 | `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
+| `zkrdf-matches:typed-v1` | `ZkRdfTypedMatches` | `zkrdf-matches-bbs-sha256-typed-v1` | Hidden, matches with typed casts |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
@@ -108,7 +109,7 @@ the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
 dataset except that every ECDSA SD adapter, selective disclosure, `ZkRdf` and `ZkRdfAskV3`
-return `ResultKind::Contained`. The `ZkRdfMatches` extension returns
+return `ResultKind::Contained`. Both zkRDF matches methods return
 `ResultKind::AuthenticatedMatches`, encoded as `authenticatedMatches`.
 
 To enable receipts, build the local helper with the
@@ -247,6 +248,23 @@ projection order, including all named bindings for CONSTRUCT. A different
 unordered slice can also be valid.
 The commitment covers the view and fresh placeholders. `Options::salt` has no effect.
 
+For typed FILTER constants such as
+`xsd:integer("18"^^xsd:unsignedByte)`, bind the `xsd:` prefix and use
+`sparq_zkrdf::Profile::TypedMatches.issue(&issuer, triples)?`.
+Authorize `Key::BbsTypedMatches(issuer.public_key())`, offer
+`ZkRdfTypedMatches.declaration()` with `Mode::Hidden` and pass
+`&ZkRdfTypedMatches` at both ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
+`ZkRdfTypedMatches.available()` or `ZkRdfTypedMatches.separate_masks()`.
+Keep the verifier and offer fixed. This method accepts integer widening
+and whole-second zoned timestamp casts that preserve the instant.
+Typed bounds and query-only VALUES or static BIND inputs accept end-of-day
+midnight. The request keeps the original spelling. A variable in a signed
+triple in the active arm still requires a timestamp that round-trips.
+Query-only integer inputs use the constant rules, including subtype
+checks. The result retains each original RDF spelling.
+Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
+Regenerate requests and presentations when changing the offer.
+
 By default the holder refuses rows missing an OPTIONAL witness or a
 provable comparison operand. To allow the holder to omit these rows,
 pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
@@ -257,15 +275,19 @@ may try one match per tuple for queries without GROUP BY or LIMIT.
 With ordinary or available matches, projecting a signed position can
 reveal its join partners in another row. Equal hidden terms share a
 placeholder. To limit both disclosures, pass `&ZkRdfMatches.separate_masks()`
-to `prove` only. This also allows the omissions above. The holder considers
-rows in lexical projection order and skips conflicting uses of a position.
-It separates independent hidden bindings, even when equal. This may cost
+to `prove` only. This also allows the omissions above. Two rows can use the
+same signed statement only if they agree which of its terms are public.
+Independent hidden bindings stay separate, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
-A short LIMIT or byte cap can cause refusal. The verifier slices the
-view in the same lexical projection order. Tied witnesses can differ.
-At a LIMIT boundary the holder may try other occurrences of the same
-tuple without replacement. Left-only OPTIONAL combinations of signed
-facts never contribute to a verified result.
+Without LIMIT the holder adds tuples in projection order and skips one that
+conflicts with every choice of witnesses for the earlier ones. With LIMIT it
+proves the first full slice in projection order that fits the byte cap. For
+that answer it minimises the views, then the encoded bytes, then the shown
+statements. The [search limits](../../skills/zkrdf/SKILL.md) apply within a proof.
+The verifier slices the view in the same lexical projection order. Tied
+witnesses can differ. At a LIMIT boundary the holder may use other
+occurrences of the same tuple without replacement. Left-only OPTIONAL
+combinations of signed facts never contribute to a verified result.
 
 Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
 all matching witnesses in its chosen credentials and refuses incomparable
@@ -274,12 +296,43 @@ for original credentials. For one witness issue with
 `sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
 `Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
 and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
-unsupported operands, refuses directional query literals and returns
+unsupported operands, refuses literals with a base direction and returns
 `ResultKind::Contained`. The signing domains are separate.
+Single-witness credentials from PR #7604 used an earlier header and
+cannot verify under ASK v3. Reissue them with `Profile::AskV3.issue`,
+authorize `Key::BbsAskV3` and replace the offer with `ZkRdfAskV3`.
+Regenerate requests and presentations for any offer that changed,
+even when another method answered. Original ASK and matches credentials
+need no reissuance for this change.
 
-Upgrade matches verifiers first. Earlier verifiers under the same ordered
-identifier can reject positive rows if their signed facts also produce an
+For `typed-v1`, upgrade both endpoints together and regenerate affected
+presentations. Earlier holders could skip a public end-of-day timestamp
+or a noncanonical integer in VALUES or BIND. For example, midnight at the
+end of a day and at the start of the next can both contribute the same
+projected row. Both revisions can decode the other presentation and
+then reject it with `WrongAnswer` because their row counts differ.
+The credential encoding is unchanged.
+
+Upgrade ordered matches verifiers first. Earlier verifiers under the
+same ordered identifier can reject positive rows if their signed facts also produce an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+Earlier ordered verifiers can also reject a CONSTRUCT view across issuers
+when fully visible columns distinguish rows beyond the pair budget.
+A newer verifier can reject an older `ordered-v1` proof
+even if its CONSTRUCT graph fits. With N = `max_result_size`, all
+groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
+columns distinguishes all the tuples. Each such column must use one
+common credential or fully visible facts throughout the group.
+Exceeding the allowance returns `Capacity` at verification.
+A failed holder self-check can instead yield `ResultNotProvable`.
+
+Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the
+query and the view positions instead of the engine's order. If a LIMIT or a
+repeated row leaves a choice between them, an endpoint without this rule can
+reject a proof that the other accepts. Terms with a base direction are refused,
+also by ASK v3. Upgrade both endpoints together, regenerate stored proofs with
+such rows, and reissue credentials that contain directional literals.
+
 Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Strict selection checks proof support after the engine applies the original
 scoped FILTERs. The verifier applies visible comparisons in the same scope.
@@ -288,7 +341,15 @@ Hidden operands still require range proofs.
 ASK v3 and matches group equivalent providers by the facts they cover.
 Strict retries check repeated variables in potential input triples.
 Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
-refuses excess choices before the search.
+refuses excess choices before the search. For a single issuer, ASK v3
+tries documents supporting a complete solution before truncating the
+search, retaining hash order within each class.
+For a large set of equivalent answers, the holder can check up to two
+extra combinations per cover. It keeps the forward choice and revisits
+choices once in reverse order to estimate shared costs. Both compete on
+actual frame size. Each distinct witness bag gets one trial per provider
+assignment. Previously priced choices are excluded
+from both the draw and the count of remaining alternatives.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,
@@ -311,8 +372,10 @@ Original ASK retains detailed errors and the generic query restrictions.
 Original ASK, VM, circuit and disclosure verifiers reject a CONSTRUCT
 result or `authenticatedMatches` kind as `Rejection::Malformed` before
 validating the digest.
-SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER,
-`-1` is admissible while `- 1` and `+ 7` give `Rejection::UnsupportedQuery`.
+SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER
+of an original ASK request, this adapter admits `-1`, while `- 1` and `+ 7` give
+`Rejection::UnsupportedQuery`. The native API and the other zkRDF methods
+admit all three.
 Keep refusal details local. Verify the received envelope against the
 original request. Native `Presentation::decode` also needs that request
 to recover the correct encoding from cached JSON.
@@ -320,8 +383,8 @@ to recover the correct encoding from cached JSON.
 Original ASK statement indices reveal lexical rank. New matches and
 ASK v3 issuance uses HMAC-SHA-256 order with a suite key derived from
 the issuer secret. Verifiers rely on issuers to follow this order.
-Issuance order is fixed per issuer and suite, so known lines constrain
-which hidden lines can precede a disclosed line.
+Relative order is stable for a signing key and suite. Key rotation can
+change it. Known lines limit which hidden lines can precede a shown line.
 Reissue older matches credentials to change their order. Views reveal
 graph sizes and stable positions can link presentations. Without DISTINCT,
 witness count and shape are visible. Multiplicities are lower bounds. The

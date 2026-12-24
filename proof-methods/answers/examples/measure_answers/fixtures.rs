@@ -226,6 +226,7 @@ impl Issuers {
             sparq_zkrdf::Profile::Ask => Key::Bbs,
             sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
+            sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches,
         };
         let entry = |i: usize, suffix: &str, key: Key| IssuerKey {
             issuer: self.iris[i].clone(),
@@ -313,11 +314,12 @@ pub fn request(query: &str, keys: &[IssuerKey], method: Method) -> Request {
     let mut challenge = [0; 32];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut challenge);
     let start = now();
+    let declaration = method.proof_method().declaration();
     Request {
         query: query.into(),
         keys: keys.to_vec(),
-        methods: vec![method.proof_method().declaration()],
-        modes: vec![Mode::Disclosed],
+        modes: vec![declaration.mode],
+        methods: vec![declaration],
         challenge,
         audience: AUDIENCE.into(),
         valid_from: start,

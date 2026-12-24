@@ -8,19 +8,27 @@ from pathlib import Path
 
 
 def trigger_paths(workflow: Path, event: str) -> list[str]:
-    """The quoted `paths:` entries under the top-level `on.<event>` trigger."""
+    """Read every quoted path or fail if this small reader cannot parse the list."""
     lines = workflow.read_text().splitlines()
     start = lines.index(f"  {event}:") + 1
     globs, in_paths = [], False
-    for line in lines[start:]:
+    for number, line in enumerate(lines[start:], start + 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
         if re.match(r"^ {0,2}\S", line):  # next trigger or top-level key
             break
-        if line == "    paths:":
-            in_paths = True
-        elif in_paths and (m := re.fullmatch(r"      - '([^']+)'", line)):
-            globs.append(m.group(1))
-        elif in_paths and not line.lstrip().startswith("#"):
-            in_paths = False
+        if not in_paths:
+            if line.startswith("    paths:"):
+                if not re.fullmatch(r"    paths:(?:\s+#.*)?\s*", line):
+                    raise ValueError(f"{workflow}:{number}: unsupported {event} paths list")
+                in_paths = True
+            continue
+        if re.match(r"^    [\w-]+:", line):  # sibling event setting
+            break
+        item = re.fullmatch(r"""      - (?:'([^']+)'|"([^"\\]+)")(?:\s+#.*)?\s*""", line)
+        if not item:
+            raise ValueError(f"{workflow}:{number}: unsupported {event} path entry: {line!r}")
+        globs.append(item[1] or item[2])
     return globs
 
 
