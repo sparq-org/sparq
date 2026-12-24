@@ -15,6 +15,10 @@
 //  * SSR/prerender-safe — importing this module touches no DOM; calling the picker outside
 //    a browser resolves to an empty result instead of throwing.
 //
+// Where the browser has the File System Access API, a picked or dropped file also comes with its
+// `FileSystemFileHandle`, through which the same file can be read again later. Nothing here
+// stores it; lib/local-files.ts does, for RDF imports.
+//
 // Format guessing intentionally stays in `rdf-format.ts` (`guessFormat`) — consumers call it
 // per accepted file; this module only moves bytes.
 
@@ -37,6 +41,20 @@ export interface RejectedFile {
  */
 export interface IngestResult {
   accepted: IngestedFile[];
+  rejected: RejectedFile[];
+}
+
+/** A file the user chose, not yet read. */
+export interface PickedFile {
+  file: File;
+  /** Lets the page read this file again later, where the browser supports that. */
+  handle: LocalFileHandle | null;
+}
+
+/** What a pick or a drop yielded, before any file is read. */
+export interface PickResult {
+  files: PickedFile[];
+  /** Items that are not readable files, such as directories. */
   rejected: RejectedFile[];
 }
 
@@ -73,7 +91,6 @@ export function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
   return !!dataTransfer && Array.from(dataTransfer.types ?? []).includes("Files");
 }
 
-const emptyResult = (): IngestResult => ({ accepted: [], rejected: [] });
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -92,10 +109,10 @@ function rejectedReasonUnsupported(accept: string[]): string {
  * single-file cap second, then `File.text()` — a per-file read failure becomes a rejection,
  * never an exception and never a silent drop.
  */
-async function readFiles(files: File[], opts: IngestOptions): Promise<IngestResult> {
+async function readFiles(picked: PickResult, opts: IngestOptions): Promise<IngestResult> {
   const accepted: IngestedFile[] = [];
-  const rejected: RejectedFile[] = [];
-  for (const file of files) {
+  const rejected: RejectedFile[] = [...picked.rejected];
+  for (const { file } of picked.files) {
     if (!matchesAccept(file.name, opts.accept)) {
       rejected.push({ name: file.name, reason: rejectedReasonUnsupported(opts.accept ?? []) });
       continue;
@@ -115,11 +132,18 @@ async function readFiles(files: File[], opts: IngestOptions): Promise<IngestResu
   return { accepted, rejected };
 }
 
-// ── File System Access (opportunistic; typed locally — not yet in TS lib.dom) ─────────────────
+// ── File System Access (opportunistic; what TS lib.dom lacks is typed locally) ────────────────
 
-interface PickerFileHandle {
-  readonly name: string;
-  getFile(): Promise<File>;
+/** `FileSystemFileHandle` with the permission calls that only Chromium has. */
+export interface LocalFileHandle extends FileSystemFileHandle {
+  queryPermission?(descriptor: { mode: "read" }): Promise<PermissionState>;
+  /** Needs a user gesture. */
+  requestPermission?(descriptor: { mode: "read" }): Promise<PermissionState>;
+}
+
+/** Whether this browser hands out {@link LocalFileHandle}s. */
+export function canReadFilesAgain(): boolean {
+  return typeof window !== "undefined" && "showOpenFilePicker" in window;
 }
 
 interface OpenFilePickerOptions {
@@ -128,11 +152,19 @@ interface OpenFilePickerOptions {
   types?: { description?: string; accept: Record<string, string[]> }[];
 }
 
-type ShowOpenFilePicker = (options?: OpenFilePickerOptions) => Promise<PickerFileHandle[]>;
+type ShowOpenFilePicker = (options?: OpenFilePickerOptions) => Promise<LocalFileHandle[]>;
 
 // ── The universal fallback: a hidden <input type="file" multiple> ─────────────────────────────
 
-function pickViaInput(opts: PickOptions): Promise<IngestResult> {
+/** Files from an `<input type="file">`, which carry no handle. */
+export function filesFromInput(input: HTMLInputElement): PickResult {
+  const files = Array.from(input.files ?? [], (file) => ({ file, handle: null }));
+  // So that picking the same file again fires another change event.
+  input.value = "";
+  return { files, rejected: [] };
+}
+
+function pickViaInput(opts: PickOptions): Promise<PickResult> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -141,40 +173,41 @@ function pickViaInput(opts: PickOptions): Promise<IngestResult> {
     input.style.display = "none";
     // The input must be in the document for some engines (notably iOS Safari) to open it.
     document.body.appendChild(input);
-    const finish = (result: Promise<IngestResult> | IngestResult) => {
+    const finish = () => {
       input.remove();
-      resolve(result instanceof Promise ? result : Promise.resolve(result));
+      resolve(filesFromInput(input));
     };
-    input.addEventListener(
-      "change",
-      () => finish(readFiles(Array.from(input.files ?? []), opts)),
-      { once: true },
-    );
+    input.addEventListener("change", finish, { once: true });
     // Modern browsers fire `cancel` when the dialog is dismissed; nothing was selected,
     // so an empty result upholds the no-silent-drop invariant.
-    input.addEventListener("cancel", () => finish(emptyResult()), { once: true });
+    input.addEventListener("cancel", finish, { once: true });
     input.click();
   });
 }
 
 /**
- * Open a (multi-)file picker and read every selected file as text.
+ * Open a (multi-)file picker.
  *
  * Uses File System Access `showOpenFilePicker` when the browser provides it; otherwise —
  * and whenever the picker fails for any reason other than a user cancel (cross-origin
  * frame `SecurityError`, option `TypeError`, …) — falls back to a hidden
  * `<input type="file" multiple>`, which is the browser-parity floor. A user cancel
  * resolves to an empty result. Outside a browser (SSR/prerender) resolves empty, never throws.
+ *
+ * `opts.accept` only sets the filter of the dialog, which the user can switch off.
  */
-export async function pickTextFiles(opts: PickOptions = {}): Promise<IngestResult> {
-  if (typeof window === "undefined" || typeof document === "undefined") return emptyResult();
+export async function pickFiles(opts: PickOptions = {}): Promise<PickResult> {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return { files: [], rejected: [] };
+  }
   const picker = (window as { showOpenFilePicker?: ShowOpenFilePicker }).showOpenFilePicker;
   if (typeof picker !== "function") return pickViaInput(opts);
+  let handles: LocalFileHandle[];
   try {
-    const handles = await picker({
+    handles = await picker({
       multiple: opts.multiple !== false,
-      // Keep "All files" available: the extension filter below REJECTS with a reason
-      // rather than pretending off-list files were never selected.
+      // Keep "All files" available: callers REJECT an unsupported file with a reason
+      // rather than pretending it was never selected.
       excludeAcceptAllOption: false,
       types: opts.accept?.length
         ? [
@@ -186,65 +219,89 @@ export async function pickTextFiles(opts: PickOptions = {}): Promise<IngestResul
           ]
         : undefined,
     });
-    const preRejected: RejectedFile[] = [];
-    const files: File[] = [];
-    for (const handle of handles) {
-      try {
-        files.push(await handle.getFile());
-      } catch (err) {
-        preRejected.push({ name: handle.name, reason: `could not be read: ${errorMessage(err)}` });
-      }
-    }
-    const read = await readFiles(files, opts);
-    return { accepted: read.accepted, rejected: [...preRejected, ...read.rejected] };
   } catch (err) {
-    if (isAbortError(err)) return emptyResult(); // user cancelled — nothing was selected
+    if (isAbortError(err)) return { files: [], rejected: [] }; // nothing was selected
     return pickViaInput(opts); // any other picker failure → the fallback floor
   }
+  const result: PickResult = { files: [], rejected: [] };
+  for (const handle of handles) {
+    try {
+      result.files.push({ file: await handle.getFile(), handle });
+    } catch (err) {
+      result.rejected.push({
+        name: handle.name,
+        reason: `could not be read: ${errorMessage(err)}`,
+      });
+    }
+  }
+  return result;
+}
+
+/** {@link pickFiles}, reading every selected file as text. */
+export async function pickTextFiles(opts: PickOptions = {}): Promise<IngestResult> {
+  return readFiles(await pickFiles(opts), opts);
 }
 
 /**
- * Read every file in a drop's `DataTransfer` as text.
+ * The files in a drop's `DataTransfer`.
  *
- * MUST be called synchronously from the `drop` handler: the `File` objects are extracted
- * from `dataTransfer.items` before this function's first `await`, because browsers neuter
+ * MUST be called synchronously from the `drop` handler: everything is extracted from
+ * `dataTransfer.items` before this function's first `await`, because browsers neuter
  * the item list once the drop event handler returns. Dropped directories and non-file drag
  * items that claim to be files are rejected with explicit reasons; dragged text/links
  * (`kind !== "file"`) are not files and are ignored.
  */
-export async function readDroppedFiles(
-  dataTransfer: DataTransfer | null,
-  opts: IngestOptions = {},
-): Promise<IngestResult> {
-  if (!dataTransfer) return emptyResult();
-  const files: File[] = [];
-  const preRejected: RejectedFile[] = [];
-  if (dataTransfer.items?.length) {
+export async function collectDroppedFiles(dataTransfer: DataTransfer | null): Promise<PickResult> {
+  const files: Promise<PickedFile>[] = [];
+  const rejected: RejectedFile[] = [];
+  if (dataTransfer?.items?.length) {
     // Synchronous extraction — no await before this loop completes (see doc comment).
     for (const item of Array.from(dataTransfer.items)) {
       if (item.kind !== "file") continue;
       const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
       const file = item.getAsFile();
       if (entry?.isDirectory) {
-        preRejected.push({
+        rejected.push({
           name: entry.name || file?.name || "(directory)",
           reason: "directories cannot be ingested — drop the files inside it instead",
         });
         continue;
       }
       if (!file) {
-        preRejected.push({
+        rejected.push({
           name: entry?.name ?? "(unreadable item)",
           reason: "the browser could not expose this dropped item as a file",
         });
         continue;
       }
-      files.push(file);
+      files.push(droppedHandle(item).then((handle) => ({ file, handle })));
     }
   } else {
     // Engines without DataTransferItemList expose the flat FileList instead.
-    files.push(...Array.from(dataTransfer.files ?? []));
+    for (const file of Array.from(dataTransfer?.files ?? [])) {
+      files.push(Promise.resolve({ file, handle: null }));
+    }
   }
-  const read = await readFiles(files, opts);
-  return { accepted: read.accepted, rejected: [...preRejected, ...read.rejected] };
+  return { files: await Promise.all(files), rejected };
+}
+
+/** The handle of a dropped file, or `null` where the browser has none to give. */
+async function droppedHandle(item: DataTransferItem): Promise<LocalFileHandle | null> {
+  const { getAsFileSystemHandle } = item as DataTransferItem & {
+    getAsFileSystemHandle?: () => Promise<FileSystemHandle | null>;
+  };
+  try {
+    const handle = await getAsFileSystemHandle?.call(item);
+    return handle?.kind === "file" ? (handle as LocalFileHandle) : null;
+  } catch {
+    return null; // the file itself is still readable
+  }
+}
+
+/** {@link collectDroppedFiles}, reading every file as text. Same synchronous-call rule. */
+export async function readDroppedFiles(
+  dataTransfer: DataTransfer | null,
+  opts: IngestOptions = {},
+): Promise<IngestResult> {
+  return readFiles(await collectDroppedFiles(dataTransfer), opts);
 }

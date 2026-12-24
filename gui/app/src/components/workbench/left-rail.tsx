@@ -5,8 +5,8 @@
 //   (1) workspace switcher — ●saved/○unsaved (the persistent-workspace model is sq-atb0; this
 //       foundation shows the default workspace; the picker is a later-phase stub);
 //   (2) datasets tree of the LIVE store — default + named graphs with per-graph counts, plus the
-//       Imports subgroup (each WorkspaceSourceMeta with its format + recorded bytes, and RE-FETCH
-//       on a URL source) and the "+ Import" entry point onto the Import drawer (sq-ixc3.13);
+//       Imports subgroup (each WorkspaceSourceMeta with its format + recorded bytes, RE-FETCH
+//       on a URL source, and RE-READ on a file the browser can read again) and the "+ Import" entry point onto the Import drawer (sq-ixc3.13);
 //   (3) TOOLS list — each a VERB opened as a tab with an honesty-tier dot (NOT a page).
 
 import * as React from "react";
@@ -19,6 +19,7 @@ import {
   Link2,
   Loader2,
   RefreshCw,
+  Unlink,
 } from "lucide-react";
 import type { WorkspaceSourceMeta } from "@sparq/client";
 
@@ -47,16 +48,33 @@ function shortenGraph(iri: string | null): string {
 }
 
 function DatasetsTree() {
-  const { graphs, status, importRdf, trackIngest, snapshotStore, refreshDiskUsage } = useEngine();
+  const { graphs, status, trackIngest, snapshotStore, refreshDiskUsage } = useEngine();
   // [OPUS-4.8] sq-ixc3.13 — the live Imports subgroup (WorkspaceSourceMeta) + the working
   // "+ Import" entry point that opens the Import drawer.
-  const { sources, recordImport } = useWorkspace();
+  const { sources, importRdf, recordImport, rereadFile, forgetFile } = useWorkspace();
   const { setOpen } = useImportDrawer();
 
-  // [OPUS-5] sq-ixc3.13 — RE-FETCH state, keyed by the source URL (only one runs at a time).
-  const [refetching, setRefetching] = React.useState<string | null>(null);
-  const [refetchError, setRefetchError] = React.useState<{ url: string; message: string } | null>(
-    null,
+  // The row whose action is running (one at a time), and what the last action came to.
+  const [busyRow, setBusyRow] = React.useState<string | null>(null);
+  const [outcome, setOutcome] = React.useState<RowOutcome | null>(null);
+
+  /** Run one source's action. Its outcome stays on its row until the next action. */
+  const act = React.useCallback(
+    async (source: WorkspaceSourceMeta, failure: string, work: () => Promise<string | null>) => {
+      const key = rowKey(source);
+      setBusyRow(key);
+      setOutcome(null);
+      try {
+        const message = await work();
+        if (message) setOutcome({ key, ok: true, message });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        setOutcome({ key, ok: false, message: `${failure}: ${reason}` });
+      } finally {
+        setBusyRow(null);
+      }
+    },
+    [],
   );
 
   /**
@@ -69,28 +87,31 @@ function DatasetsTree() {
    * merge in — but triples DELETED at the source are NOT removed. That is stated in the tooltip
    * rather than papered over.
    */
-  const onRefetch = React.useCallback(
-    async (source: WorkspaceSourceMeta) => {
-      const url = source.url;
-      if (!url) return;
-      setRefetching(url);
-      setRefetchError(null);
-      try {
-        const outcome = await importUrlDocument(
-          url,
-          { mode: "add", preserveGraphs: true },
-          { importRdf, trackIngest },
-        );
-        await recordImport(outcome.source, snapshotStore());
-        refreshDiskUsage();
-      } catch (err) {
-        setRefetchError({ url, message: err instanceof Error ? err.message : String(err) });
-      } finally {
-        setRefetching(null);
-      }
-    },
-    [importRdf, trackIngest, recordImport, snapshotStore, refreshDiskUsage],
-  );
+  const onRefetch = (source: WorkspaceSourceMeta, url: string) =>
+    act(source, "Re-fetch failed", async () => {
+      const outcome = await importUrlDocument(
+        url,
+        { mode: "add", preserveGraphs: true },
+        { importRdf, trackIngest },
+      );
+      await recordImport(outcome.source, snapshotStore());
+      refreshDiskUsage();
+      return null;
+    });
+
+  const onReread = (source: WorkspaceSourceMeta) =>
+    act(source, "Nothing was changed", async () => {
+      const { added, removed } = await rereadFile(source);
+      return added + removed === 0
+        ? "Read again: no changes."
+        : `Read again: ${added.toLocaleString()} added, ${removed.toLocaleString()} removed.`;
+    });
+
+  const onForget = (source: WorkspaceSourceMeta) =>
+    act(source, "Could not forget the file", async () => {
+      await forgetFile(source);
+      return null;
+    });
 
   return (
     <div className="px-1 pb-2">
@@ -132,14 +153,14 @@ function DatasetsTree() {
               .sort((a, b) => b.importedAt - a.importedAt)
               .map((s) => (
                 <SourceRow
-                  key={`${s.kind}-${s.url ?? s.label}-${s.importedAt}`}
+                  key={rowKey(s)}
                   source={s}
-                  busy={s.url !== undefined && refetching === s.url}
-                  disabled={refetching !== null}
-                  error={
-                    s.url !== undefined && refetchError?.url === s.url ? refetchError.message : null
-                  }
+                  busy={busyRow === rowKey(s)}
+                  disabled={busyRow !== null}
+                  outcome={outcome?.key === rowKey(s) ? outcome : null}
                   onRefetch={onRefetch}
+                  onReread={onReread}
+                  onForget={onForget}
                 />
               ))}
           </ul>
@@ -165,34 +186,67 @@ function DatasetsTree() {
   );
 }
 
+/** Identifies a row across an action on it, which updates the source's `importedAt`. */
+function rowKey(source: WorkspaceSourceMeta): string {
+  return source.fileId ?? source.url ?? `${source.label}-${source.importedAt}`;
+}
+
+/** The outcome of the last action on a row. */
+interface RowOutcome {
+  key: string;
+  ok: boolean;
+  message: string;
+}
+
+/** What the rail can truthfully say about getting a source's current contents. */
+function sourceTitle(source: WorkspaceSourceMeta): string {
+  if (source.kind === "url" && source.url !== undefined) {
+    return `${source.url} · ${source.format} — re-fetch merges the current document into the store (deletions at the source are not removed)`;
+  }
+  if (source.fileId) {
+    return (
+      `${source.label} · ${source.format} — opens from the workspace snapshot. Reading it again ` +
+      "replaces the triples that only this file supplied; triples that another import supplied too stay"
+    );
+  }
+  return `${source.label} · ${source.format} (re-hydrated from the workspace snapshot — this file cannot be re-read without picking it again)`;
+}
+
 /**
  * [OPUS-5] sq-ixc3.13 — one row of the Imports subgroup: the source label, its parsed format +
- * recorded byte size, and — for a `url` source — the RE-FETCH action.
- *
- * A `local` source has NO re-fetch button, and says so: the browser cannot silently re-read a
- * previously chosen disk file across sessions, so it re-hydrates from the workspace snapshot only
- * (the honest limitation `WorkspaceSourceMeta` documents).
+ * recorded byte size, and what can be done to refresh it: RE-FETCH for a `url` source, RE-READ for
+ * a file the browser gave a lasting handle to. Any other local file re-hydrates from the workspace
+ * snapshot only, and the row says so.
  */
 function SourceRow({
   source,
   busy,
   disabled,
-  error,
+  outcome,
   onRefetch,
+  onReread,
+  onForget,
 }: {
   source: WorkspaceSourceMeta;
-  /** This row's own re-fetch is in flight. */
+  /** This row's own action is in flight. */
   busy: boolean;
-  /** Some row's re-fetch is in flight — every button is inert while one runs. */
+  /** Some row's action is in flight — every button is inert while one runs. */
   disabled: boolean;
-  /** The message from this row's last failed re-fetch, or `null`. */
-  error: string | null;
-  onRefetch: (source: WorkspaceSourceMeta) => void;
+  outcome: RowOutcome | null;
+  onRefetch: (source: WorkspaceSourceMeta, url: string) => void;
+  onReread: (source: WorkspaceSourceMeta) => void;
+  onForget: (source: WorkspaceSourceMeta) => void;
 }) {
-  const refetchable = source.kind === "url" && source.url !== undefined;
+  const url = source.kind === "url" ? source.url : undefined;
+  const refreshIcon = busy ? (
+    <Loader2 className="size-3 animate-spin" />
+  ) : (
+    <RefreshCw className="size-3" />
+  );
+  const button = "shrink-0 text-muted-foreground hover:text-foreground disabled:opacity-40";
   return (
     <li
-      data-import-source={source.url ?? source.label}
+      data-import-source={url ?? source.label}
       className="rounded px-2 py-1 text-xs hover:bg-sidebar-accent/40"
     >
       <div className="flex items-center gap-1.5">
@@ -201,39 +255,57 @@ function SourceRow({
         ) : (
           <FileUp className="size-3 shrink-0 text-muted-foreground" />
         )}
-        <span
-          className="min-w-0 flex-1 truncate"
-          title={
-            refetchable
-              ? `${source.url} · ${source.format} — re-fetch merges the current document into the store (deletions at the source are not removed)`
-              : `${source.label} · ${source.format} (re-hydrated from the workspace snapshot — a local file cannot be re-read without picking it again)`
-          }
-        >
+        <span className="min-w-0 flex-1 truncate" title={sourceTitle(source)}>
           {source.label}
         </span>
-        {refetchable && (
+        {url !== undefined && (
           <button
-            data-refetch-source={source.url}
-            onClick={() => onRefetch(source)}
+            data-refetch-source={url}
+            onClick={() => onRefetch(source, url)}
             disabled={disabled}
             aria-label={`Re-fetch ${source.label}`}
-            className="shrink-0 text-muted-foreground hover:text-foreground disabled:opacity-40"
+            className={button}
           >
-            {busy ? (
-              <Loader2 className="size-3 animate-spin" />
-            ) : (
-              <RefreshCw className="size-3" />
-            )}
+            {refreshIcon}
           </button>
+        )}
+        {source.fileId && (
+          <>
+            <button
+              onClick={() => onReread(source)}
+              disabled={disabled}
+              aria-label={`Re-read ${source.label} from disk`}
+              title="Re-read from disk"
+              className={button}
+            >
+              {refreshIcon}
+            </button>
+            <button
+              onClick={() => onForget(source)}
+              disabled={disabled}
+              aria-label={`Forget the file ${source.label}`}
+              title="Give up access to this file (the imported data stays)"
+              className={button}
+            >
+              <Unlink className="size-3" />
+            </button>
+          </>
         )}
       </div>
       <div className="pl-[18px] text-[10px] text-muted-foreground">
         <span className="uppercase">{source.format}</span>
         {source.bytes !== undefined && <> · {formatBytes(source.bytes)}</>}
       </div>
-      {error && (
-        <p role="status" data-refetch-error className="pl-[18px] text-[10px] text-destructive">
-          Re-fetch failed: {error}
+      {outcome && (
+        <p
+          role="status"
+          data-source-outcome={outcome.ok ? "ok" : "error"}
+          className={cn(
+            "pl-[18px] text-[10px]",
+            outcome.ok ? "text-muted-foreground" : "text-destructive",
+          )}
+        >
+          {outcome.message}
         </p>
       )}
     </li>

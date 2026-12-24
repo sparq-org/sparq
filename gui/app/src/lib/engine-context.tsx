@@ -74,6 +74,7 @@ import {
   type ReportProgress,
 } from "@/lib/ingest-progress";
 import { isLineFormat, parseLineDocument } from "@/lib/parse-lines";
+import { newScope, scopeGeneratedNodes } from "@/lib/source-quads";
 import { nextPaint } from "@/lib/yield";
 
 /**
@@ -260,6 +261,12 @@ export interface ImportRequest {
   url?: string;
 }
 
+/**
+ * Bring the parsed `incoming` document into the `current` store: returns the whole store
+ * afterwards. All three are N-Quads. Throwing leaves the store as it was.
+ */
+export type CombineQuads = (current: string, incoming: string) => string;
+
 /** The outcome of a successful import — what the drawer reports + records as workspace metadata. */
 export interface ImportResult {
   /** Quads ADDED by this import (the parsed document's whole-dataset count). */
@@ -372,8 +379,10 @@ export interface EngineContextValue {
    * the in-tab WASM engine (no disk / compressed-file / HDT path — the drawer says so honestly).
    * `mode: "add"` MERGES into the current store (named-graph-preserving) instead of replacing it.
    * Resolves with the import outcome; rejects with the loader's error message on a parse failure.
+   * `combine` replaces the merge that `mode` describes. UI code calls the workspace context's
+   * `importRdf` instead, which also keeps track of files that can be read again.
    */
-  importRdf: (req: ImportRequest) => Promise<ImportResult>;
+  importRdf: (req: ImportRequest, combine?: CombineQuads) => Promise<ImportResult>;
   /**
    * Show work that precedes an import (reading a picked file, a download) in the ingest meter.
    * An {@link importRdf} for the same label inside it continues the same entry.
@@ -1165,6 +1174,10 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       req: ImportRequest,
       Store: WasmStoreCtor,
       report: ReportProgress,
+      combine: CombineQuads = (current, incoming) => {
+        const quads = scopeGeneratedNodes(incoming, newScope());
+        return req.mode === "replace" || current === "" ? quads : `${current}\n${quads}`;
+      },
     ): Promise<ImportResult> => {
       const hydration = hydrationRef.current;
       // 1. Decode the incoming document to N-Quads (native loader when available, else in-tab).
@@ -1229,12 +1242,9 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       if (hydration !== hydrationRef.current) {
         throw new Error("Another workspace was opened during the import. Nothing was imported.");
       }
-      let combined = incomingNQuads;
-      if (req.mode === "add" && storeRef.current) {
-        const current = storeToNQuads(storeRef.current);
-        combined = current === "" ? incomingNQuads : `${current}\n${incomingNQuads}`;
-      }
-      const merged = Store.loadDataset(combined, "nquads");
+      const current =
+        req.mode === "add" && storeRef.current ? storeToNQuads(storeRef.current) : "";
+      const merged = Store.loadDataset(combine(current, incomingNQuads), "nquads");
       storeRef.current = merged;
       // [OPUS-4.8] sq-tp1m — the base store changed: bump the epoch so an active regime rebuilds
       // its closure over the newly-imported data.
@@ -1261,12 +1271,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // target (no native loader), `paste`/`url` parse directly in the in-tab WASM engine; a `file`
   // import is rejected there with a clear message (browsers cannot read an arbitrary disk path).
   const importRdf = React.useCallback(
-    async (req: ImportRequest): Promise<ImportResult> => {
+    async (req: ImportRequest, combine?: CombineQuads): Promise<ImportResult> => {
       const Store = ctorRef.current;
       if (!Store) {
         throw new Error("The engine is not ready yet — wait for the store to warm.");
       }
-      return trackIngest(req.label, (report) => runImport(req, Store, report));
+      return trackIngest(req.label, (report) => runImport(req, Store, report, combine));
     },
     [runImport, trackIngest],
   );

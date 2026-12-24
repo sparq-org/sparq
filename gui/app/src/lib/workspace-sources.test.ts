@@ -76,3 +76,11 @@ test("upsertSource: never mutates the input array", () => {
   upsertSource(before, url("https://c.example/d.ttl", 3));
   assert.deepEqual(before, snapshot);
 });
+
+test("upsertSource: a file read again replaces its entry, whatever it is called now", () => {
+  const file = (label: string, fileId: string, at: number) => ({ ...local(label, at), fileId });
+  const before = [file("a.ttl", "1", 1), local("a.ttl", 2)];
+  const after = upsertSource(before, file("renamed.ttl", "1", 9));
+  assert.deepEqual(after, [file("renamed.ttl", "1", 9), before[1]]);
+  assert.equal(upsertSource(after, file("a.ttl", "2", 10)).length, 3);
+});

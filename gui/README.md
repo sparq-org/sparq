@@ -149,9 +149,34 @@ in the wasm bundle) instead of pretending.
 
 The **file ingest library** is a shared zero-server multi-file upload harness for the RDF import (sq-eydh9), SHACL shapes (sq-txrui), and N3 rules (sq-glo5r) surfaces. It operates on a single `IngestResult` contract: every file is `accepted[]` (name, text, bytes) or `rejected[]` (name, reason) — **no silent drops**. 
 
-**Entry points** — `pickTextFiles(opts)` opens a file picker using File System Access `showOpenFilePicker` where available, falling back to `<input type="file" multiple>` for browser parity (the floor); `readDroppedFiles(dataTransfer, opts)` extracts files from a drop event (must be called synchronously from the drop handler). Both work in the static `/app` export with no server and no Tauri global.
+**Entry points** — `pickFiles(opts)` opens a file picker using File System Access `showOpenFilePicker` where available, falling back to `<input type="file" multiple>` for browser parity (the floor); `collectDroppedFiles(dataTransfer)` extracts files from a drop event (must be called synchronously from the drop handler). Both return each `File` with its `FileSystemFileHandle`, or `null` where the browser has none. `pickTextFiles` and `readDroppedFiles` add the reading as text. All work in the static `/app` export with no server and no Tauri global.
 
 **UI layer** — `<Dropzone>` (standalone dashed panel + keyboard-accessible button), `<DropTarget>` (wraps children as a drop surface with a hover overlay), and `useFileDrop` (raw drag/drop wiring for custom affordances). All three consume the same `IngestResult` contract, so callers surface accepted and rejected files identically.
+
+## Reading an imported file again (`lib/local-files.ts`)
+
+The **workspace snapshot is the durable copy** of imported data in every browser. Where the browser
+has the File System Access API (Chromium), a file that was picked or dropped, compressed or not,
+also gets a **Re-read from disk** button on its row in the rail. The app keeps the file's handle in
+IndexedDB, next to the workspace, and the browser may ask for permission again when the button is
+pressed. Firefox and Safari show no such button. The desktop app reads files through its native
+loader and does not offer it either.
+
+The store does not know where a quad came from, so for each such file the app also keeps the quads
+that the file **added**. A re-read:
+
+- removes the quads that belong to the file and are no longer in it, and adds what is new;
+- keeps a quad that another import supplied as well, even if every file later drops it. A triple
+  added by a SPARQL UPDATE counts as the file's own if the file had already added the same one;
+- puts back what the file contains, including triples that were deleted by an UPDATE;
+- changes nothing at all if the file is missing, unreadable, not permitted or not valid RDF.
+
+Picking the same file again updates its row instead of adding one. The handle is dropped when the
+user gives up the access (the button next to Re-read) or deletes the workspace.
+
+Blank nodes that a parser generates (`[]` in Turtle) get labels of their own per import
+(`lib/source-quads.ts`), so nodes of two imports are never taken for one. Labels written in a
+document are kept, and equal labels in two documents still mean the same node.
 
 ## Inference (per-workspace entailment) — `sq-tp1m`, `sq-glo5r`
 

@@ -102,13 +102,14 @@ test("parseWorkspace round-trips a valid record and rejects junk", () => {
   const ws = newWorkspace("RT", "ASK {}");
   ws.dataSnapshot = "<a> <b> <c> .";
   ws.sources = [
-    { kind: "local", label: "f.ttl", format: "turtle", bytes: 12, importedAt: 5 },
+    { kind: "local", label: "f.ttl", format: "turtle", bytes: 12, importedAt: 5, fileId: "1" },
     { kind: "url", label: "remote", url: "https://x/y.ttl", format: "turtle", importedAt: 6 },
   ];
   const parsed = parseWorkspace(JSON.parse(JSON.stringify(ws)));
   assert.ok(parsed);
   assert.equal(parsed.name, "RT");
   assert.equal(parsed.sources.length, 2);
+  assert.equal(parsed.sources[0].fileId, "1");
   assert.equal(parsed.sources[1].url, "https://x/y.ttl");
   // junk / stale-schema / missing fields are rejected
   assert.equal(parseWorkspace(null), null);

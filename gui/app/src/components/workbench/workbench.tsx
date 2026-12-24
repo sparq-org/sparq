@@ -29,11 +29,7 @@ import { StatusBar } from "@/components/workbench/status-bar";
 import { ToolPanel } from "@/components/workbench/tool-panel";
 import { TOOLS, toolById } from "@/data/tools";
 import { useEngine } from "@/lib/engine-context";
-// (sq-eydh9) [SONNET-4.6] — global workbench drop zone: dropping RDF files ANYWHERE on the
-// workbench opens the import drawer and runs the multi-file import (both personas — Tauri
-// webview drops also deliver File objects, so the browser path handles them too).
-import { useFileDrop } from "@/components/workbench/dropzone";
-import { guessFormat } from "@/lib/rdf-format";
+import { collectDroppedFiles, filesFromInput, hasDraggedFiles } from "@/lib/file-ingest";
 // [OPUS-4.8] sq-ixc3.10 — the keyboard-first spine: the Cmd-K palette provider + the shell's own
 // contributed commands (open every tool, switch / close open tabs). Tools register their OWN verbs
 // (the Query tool: run / EXPLAIN / recent queries) from inside their panels.
@@ -352,92 +348,46 @@ function ShellPaletteCommands({
 
 // ── (sq-eydh9) GlobalDropOverlay — drop RDF files ANYWHERE to import them ───────────────────
 //
-// Mounts a window-level drag/drop surface (via `useFileDrop`) so the user never has to open the
-// Import drawer just to drop a file. On drop: reads each file in-tab (File.text()), imports it
-// sequentially into the live store, then opens the drawer to show the aggregate result. Both the
-// Tauri webview and a plain browser deliver File objects on drop, so this path works in both
-// personas.
+// Listens on the window, so the user never has to open the Import drawer just to drop a file. The
+// files go to the drawer, which opens, imports them and shows the outcome of each. A drop target
+// of its own (the drawer's, a tool's) handles its drops first and marks them as handled.
 //
 // The hidden `data-global-drop-input` is a stable <input type="file"> for Playwright
 // `setInputFiles()` — it exercises the same import code path the window-level drop uses.
 
-const GLOBAL_RDF_ACCEPT = [".ttl", ".nt", ".nq", ".trig", ".jsonld", ".json"];
-
 function GlobalDropOverlay() {
-  const { importRdf } = useEngine();
-  const { setOpen } = useImportDrawer();
-  const inputRef = React.useRef<HTMLInputElement>(null);
+  const { importFiles } = useImportDrawer();
+  const [dragActive, setDragActive] = React.useState(false);
 
-  // Import a batch of already-read files: sequential, non-aborting per-file errors.
-  const runImportBatch = React.useCallback(
-    async (files: Array<{ name: string; text: string }>) => {
-      for (const file of files) {
-        try {
-          await importRdf({
-            kind: "paste",
-            mode: "add",
-            preserveGraphs: true,
-            label: file.name,
-            format: guessFormat(file.name),
-            text: file.text,
-          });
-        } catch {
-          // Per-file failure must not abort the rest — invariant from sq-eydh9.
-        }
-      }
-    },
-    [importRdf],
-  );
-
-  // Drop handler: extract File objects synchronously (before first await), then read + import.
-  const handleFiles = React.useCallback(
-    (result: import("@/lib/file-ingest").IngestResult) => {
-      if (result.accepted.length === 0) return;
-      // Open the drawer so the user can see the result after import.
-      setOpen(true);
-      void runImportBatch(result.accepted);
-    },
-    [runImportBatch, setOpen],
-  );
-
-  const { dragActive, targetProps } = useFileDrop({
-    onFiles: handleFiles,
-    accept: GLOBAL_RDF_ACCEPT,
-  });
-
-  // Hidden input: lets Playwright setInputFiles() exercise the global-drop code path.
-  const handleInputChange = React.useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const fileArr = Array.from(e.target.files ?? []);
-      if (fileArr.length === 0) return;
-      if (inputRef.current) inputRef.current.value = "";
-      const accepted: Array<{ name: string; text: string }> = [];
-      for (const file of fileArr) {
-        try {
-          const text = await file.text();
-          accepted.push({ name: file.name, text });
-        } catch {
-          // Unreadable files are silently skipped at the global-drop level; the drawer's own
-          // per-file upload shows explicit rejection reasons for user-initiated picks.
-        }
-      }
-      if (accepted.length > 0) {
-        setOpen(true);
-        void runImportBatch(accepted);
-      }
-    },
-    [runImportBatch, setOpen],
-  );
+  React.useEffect(() => {
+    const onDragOver = (event: DragEvent) => {
+      const ours = !event.defaultPrevented && hasDraggedFiles(event.dataTransfer);
+      // Without this the browser would navigate to the dropped file.
+      if (ours) event.preventDefault();
+      setDragActive(ours);
+    };
+    // Entering another element of the page also fires this, but then names that element.
+    const onDragLeave = (event: DragEvent) => {
+      if (event.relatedTarget === null) setDragActive(false);
+    };
+    const onDrop = (event: DragEvent) => {
+      setDragActive(false);
+      if (event.defaultPrevented || !hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      void collectDroppedFiles(event.dataTransfer).then(importFiles);
+    };
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [importFiles]);
 
   return (
-    // Full-screen transparent overlay: spread the drop handlers onto a fixed inset-0 div so the
-    // ENTIRE workbench surface is a drop target, not just a specific panel.
-    <div
-      data-global-drop
-      className="pointer-events-none fixed inset-0 z-40"
-      {...targetProps}
-      style={{ pointerEvents: dragActive ? "auto" : "none" }}
-    >
+    <div data-global-drop className="pointer-events-none fixed inset-0 z-40">
       {/* Visible feedback ring only while a files drag is active over the window. */}
       {dragActive && (
         <div
@@ -455,15 +405,13 @@ function GlobalDropOverlay() {
       </span>
       {/* Stable input for Playwright setInputFiles() — not visible; does not intercept pointer events. */}
       <input
-        ref={inputRef}
         type="file"
         multiple
-        accept={GLOBAL_RDF_ACCEPT.join(",")}
         data-global-drop-input
         aria-label="Drop files or use this input to import RDF"
         className="sr-only"
         style={{ pointerEvents: "auto" }}
-        onChange={handleInputChange}
+        onChange={(event) => importFiles(filesFromInput(event.currentTarget))}
       />
     </div>
   );
