@@ -14,8 +14,6 @@ use sparq_engine::{query_prepared_with_budget, PreparedQuery, QueryBudget};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-mod masks;
-pub(crate) use masks::{LocalOrders, MaskBudget, Preferred, Stage as MaskStage, WalletRows};
 const MAX_ROWS: usize = 100_000;
 
 pub(crate) type Row = HashMap<Variable, Term>;
@@ -268,17 +266,6 @@ impl Plan {
     }
 
     pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
-        self.wallet_selection(
-            facts,
-            policy,
-            &MaskBudget::default(),
-            MaskStage::Selection,
-            &Preferred::default(),
-        )
-        .map(|rows| rows.first)
-    }
-
-    fn wallet_bindings(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
         // Only single-witness ASK can skip an unprovable candidate in
         // both the wallet and signed view. The original ASK checks all.
         let omit = (self.is_ask() && !self.v1) || policy != Selection::Strict;
@@ -292,9 +279,7 @@ impl Plan {
 
     // Price alternatives with the same per-position visibility used for
     // mask compatibility. Repeated patterns may use one signed position.
-    fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
-        #[cfg(test)]
-        masks::DISCLOSURES.set(masks::DISCLOSURES.get() + 1);
+    pub(crate) fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
         let single = std::slice::from_ref(row);
         let facts: Vec<_> = self.origins(single).into_iter().collect();
         let origins = facts.iter().enumerate().map(|(i, f)| (f, 3 * i)).collect();
@@ -435,7 +420,7 @@ impl Plan {
         self.by_keys(rows, self.witness_keys(), |r| self.witness_cost(r), tie)
     }
 
-    fn witness_keys(&self) -> Option<&[Variable]> {
+    pub(crate) fn witness_keys(&self) -> Option<&[Variable]> {
         match &self.form {
             Form::Ask => Some(&[][..]),
             // Equal named bindings produce the same graph triples. Retain
@@ -464,19 +449,12 @@ impl Plan {
     // The holder may omit indistinguishable duplicates from an unsliced
     // SELECT bag. The verifier always uses the original query unchanged.
     pub fn bag_representatives(&self, choices: Witnesses) -> Option<Witnesses> {
-        let Form::Select {
-            variables,
-            distinct: false,
-        } = &self.form
-        else {
-            return None;
-        };
-        if self.limit.is_some() || !self.group.is_empty() {
+        if !self.is_reducible() {
             return None;
         }
         Some(self.by_keys(
             choices.take_first(),
-            Some(variables),
+            Some(self.form.projection()),
             |r| self.witness_cost(r),
             || 0,
         ))
@@ -486,8 +464,6 @@ impl Plan {
     // credential. Only the complete frame can account for cross-row reuse,
     // mandatory roots and the eventual choice of providers.
     fn witness_cost(&self, row: &Row) -> (i128, usize) {
-        #[cfg(test)]
-        masks::COSTS.set(masks::COSTS.get() + 1);
         let Ok(terms) = self
             .row_disclosure(row)
             .and_then(|(facts, local)| self.cost_terms(row, facts, local))
@@ -518,22 +494,67 @@ impl Plan {
             }
         }
         for (_, var, scope) in local.ranges {
-            let bounds = self.patterns.scopes[scope].ranges[&var];
-            let key = crate::RangeKey {
-                node: crate::placeholder(0),
-                variable: var.as_str().to_owned(),
-                scope,
-            };
-            let header = crate::encode_presentation(&key.size_sample())
-                .expect("serializable range entry")
-                .len();
+            let bytes = self.range_bytes(scope, &var);
             let (var, value) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
-            terms.push((
-                Expense::Range(scope, var, value, header + 1 + bounds.bit_bytes()),
-                0,
-            ));
+            terms.push((Expense::Range(scope, var, value, bytes), 0));
         }
         Ok(terms)
+    }
+
+    // The frame's share of one range proof, with its separator.
+    pub(crate) fn range_bytes(&self, scope: usize, var: &Variable) -> usize {
+        let key = crate::RangeKey {
+            node: crate::placeholder(0),
+            variable: var.as_str().to_owned(),
+            scope,
+        };
+        let header = crate::encode_presentation(&key.size_sample())
+            .expect("serializable range entry")
+            .len();
+        header + 1 + self.patterns.scopes[scope].ranges[var].bit_bytes()
+    }
+
+    pub(crate) fn tuple(&self, row: &Row) -> Vec<Term> {
+        let columns = self.form.projection().iter();
+        columns.map(|v| row[v].clone()).collect()
+    }
+
+    // The triples that one solution adds to the graph of a CONSTRUCT whose
+    // solutions are a set. No other form can vary its rows for one answer.
+    pub(crate) fn output(&self, tuple: &[Term]) -> Option<Vec<String>> {
+        let Form::Construct {
+            variables,
+            template,
+        } = &self.form
+        else {
+            return None;
+        };
+        self.witness_keys()?;
+        let rows = [tuple.to_vec()];
+        let graph = construct(template, variables, &rows, template.len());
+        Some(match graph {
+            Ok(Answer::Construct { nquads }) => nquads.lines().map(str::to_owned).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    // Whether a holder may leave out indistinguishable duplicates.
+    pub(crate) fn is_reducible(&self) -> bool {
+        let bag = matches!(self.form, Form::Select { distinct, .. } if !distinct);
+        bag && self.limit.is_none() && self.group.is_empty()
+    }
+
+    // The part of a result known from some of its rows, for size bounds.
+    pub(crate) fn partial(&self, rows: Vec<Vec<Term>>) -> Answer {
+        match &self.form {
+            Form::Select { variables, .. } => Answer::Select {
+                variables: variables.iter().map(|v| v.as_str().to_owned()).collect(),
+                rows,
+            },
+            _ => Answer::Construct {
+                nquads: String::new(),
+            },
+        }
     }
 
     // Retain the original signed-view order. A holder estimate must
@@ -569,7 +590,7 @@ impl Plan {
         cost
     }
 
-    fn sort_rows<T>(&self, rows: &mut [T], first: impl Fn(&T) -> &Row) {
+    pub(crate) fn sort_rows<T>(&self, rows: &mut [T], first: impl Fn(&T) -> &Row) {
         rows.sort_by_cached_key(|item| {
             self.form
                 .projection()
@@ -584,30 +605,13 @@ impl Plan {
         rows: Vec<Row>,
         keys: Option<&[Variable]>,
         price: impl Fn(&Row) -> K,
-        tie: impl FnMut() -> u64,
-    ) -> Witnesses {
-        self.grouped(rows, keys, |row| row, price, tie)
-    }
-
-    // The holder can pass indexed references and reuse the estimates
-    // already computed for conflicting rows. The signed view still
-    // uses its own rank and the original rows.
-    fn grouped<T, K: Ord>(
-        &self,
-        rows: Vec<T>,
-        keys: Option<&[Variable]>,
-        binding: impl Fn(&T) -> &Row,
-        price: impl Fn(&T) -> K,
         mut tie: impl FnMut() -> u64,
-    ) -> Witnesses<T> {
-        let mut groups: Vec<Vec<T>> = Vec::new();
+    ) -> Witnesses {
+        let mut groups: Vec<Vec<Row>> = Vec::new();
         if let Some(keys) = keys {
             let mut positions = HashMap::new();
             for row in rows {
-                let key = keys
-                    .iter()
-                    .map(|v| binding(&row)[v].clone())
-                    .collect::<Vec<_>>();
+                let key = keys.iter().map(|v| row[v].clone()).collect::<Vec<_>>();
                 let index = *positions.entry(key).or_insert_with(|| {
                     groups.push(Vec::new());
                     groups.len() - 1
@@ -622,13 +626,13 @@ impl Plan {
         if self.limit.is_some() {
             // Every group agrees on the projection. Keep all candidates
             // tied at the boundary before pricing the surviving groups.
-            self.sort_rows(&mut groups, |group| binding(&group[0]));
+            self.sort_rows(&mut groups, |group| &group[0]);
             if count > 0 && count < groups.len() {
-                let same = |g: &Vec<T>| {
+                let same = |g: &Vec<Row>| {
                     self.form
                         .projection()
                         .iter()
-                        .all(|v| binding(&g[0])[v] == binding(&groups[count - 1][0])[v])
+                        .all(|v| g[0][v] == groups[count - 1][0][v])
                 };
                 let extra = groups[count..].iter().take_while(|g| same(g)).count();
                 if extra > 0 {
@@ -679,6 +683,22 @@ impl Plan {
         }
     }
 
+    // The solutions over a masked view that an answer has to match.
+    pub(crate) fn signed_rows(&self, view: &[View], claims: &Claims) -> Result<Vec<Row>> {
+        let facts = view
+            .iter()
+            .flat_map(|g| g.statements.iter().flatten().cloned())
+            .collect();
+        Ok(self
+            .by_keys(
+                self.evaluate(facts, claims, Evaluation::SignedView)?,
+                self.witness_keys(),
+                |row| self.view_rank(row),
+                || 0,
+            )
+            .take_first())
+    }
+
     pub fn view_answer(
         &self,
         view: &[View],
@@ -686,23 +706,13 @@ impl Plan {
         max_size: usize,
         expected: &Answer,
     ) -> Result<Answer> {
-        let facts = view
-            .iter()
-            .flat_map(|g| g.statements.iter().flatten().cloned())
-            .collect();
         let as_verification_error = |err| match err {
             Error::ResultNotProvable => Error::WrongAnswer,
             other => other,
         };
         let rows = self
-            .by_keys(
-                self.evaluate(facts, claims, Evaluation::SignedView)
-                    .map_err(as_verification_error)?,
-                self.witness_keys(),
-                |row| self.view_rank(row),
-                || 0,
-            )
-            .take_first();
+            .signed_rows(view, claims)
+            .map_err(as_verification_error)?;
         if let Answer::Select { rows: claimed, .. } = expected {
             if rows.len() != claimed.len() {
                 return Err(Error::WrongAnswer);
@@ -1278,8 +1288,8 @@ fn choose_tied(
     }
 }
 
-pub(crate) struct Witnesses<T = Row> {
-    pub groups: Vec<Vec<T>>,
+pub(crate) struct Witnesses {
+    pub groups: Vec<Vec<Row>>,
     pub count: usize,
     tied_from: usize,
 }
@@ -1323,7 +1333,7 @@ impl Witnesses {
     // Price a combination across the answer. A short ground fact
     // saves hidden responses only the first time it is disclosed.
     // A range can be cheaper across many groups than in any one row.
-    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Picks>> {
+    pub fn marginal(&self, plan: &Plan) -> Option<Vec<Picks>> {
         if self.count < 2 {
             return None;
         }
@@ -1336,10 +1346,6 @@ impl Witnesses {
                 let mut cost = RowCost::default();
                 let (facts, local) = plan.row_disclosure(row).ok()?;
                 for (item, mask) in plan.cost_terms(row, facts, local).ok()? {
-                    if !item.is_fact() && policy == Selection::SeparateMasks {
-                        cost.fixed.0 += item.bytes(mask);
-                        continue;
-                    }
                     let id = *index.entry(item).or_insert_with_key(|item| {
                         charges.push(Charge::new(item.clone()));
                         charges.len() - 1

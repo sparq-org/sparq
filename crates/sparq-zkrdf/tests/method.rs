@@ -5321,25 +5321,42 @@ fn wallet_fallback_can_be_the_smaller_covers_preferred_answer() {
             assert_eq!(full.view.len(), 2);
             let below = full.encode().unwrap().len() - 1;
             assert!(below > cap);
+            // One byte less leaves room for the next slice from both documents.
+            // At the size of the control its single view is the first to fit.
             for allowance in [below, cap] {
                 req.max_presentation_bytes = allowance;
                 for _ in 0..2 {
                     let mut p = prove_with_separate_masks(&req, &wallet).unwrap();
-                    assert_eq!(p.result, control.result);
-                    assert_eq!(p.view.len(), 1);
-                    assert_eq!(p.view[0].issuer, 1);
-                    assert_eq!(p.encode().unwrap().len(), cap);
+                    if allowance == cap {
+                        assert_eq!(p.result, control.result);
+                        assert_eq!(p.view.len(), 1);
+                        assert_eq!(p.view[0].issuer, 1);
+                        assert_eq!(p.encode().unwrap().len(), cap);
+                    } else {
+                        assert_eq!(p.view.len(), 2);
+                        assert_ne!(p.result, control.result);
+                    }
+                    assert!(p.encode().unwrap().len() <= allowance);
                     assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
                     p.result = full.result.clone();
                     assert!(verify(&req, &p).is_err());
                     wallet.reverse();
                 }
             }
+            // A later slice can still fit once this one does not.
             req.max_presentation_bytes = cap - 1;
             for _ in 0..2 {
-                assert!(prove_with_separate_masks(&req, &wallet).is_err());
+                let p = prove_with_separate_masks(&req, &wallet).unwrap();
+                assert_ne!(p.result, control.result);
+                assert!(p.encode().unwrap().len() < cap);
+                assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
                 wallet.reverse();
             }
+            req.max_presentation_bytes = 1000;
+            assert!(matches!(
+                prove_with_separate_masks(&req, &wallet),
+                Err(Error::Capacity)
+            ));
         }
     }
 }
@@ -5583,11 +5600,20 @@ fn wallet_fallback_prefers_a_local_slice_over_a_redundant_issuer() {
                 wallet.reverse();
             }
         }
+        // A later slice can still fit once this one does not.
         req.max_presentation_bytes = cap - 1;
         for _ in 0..2 {
-            assert!(prove_with_separate_masks(&req, &wallet).is_err());
+            let p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_ne!(p.result, fallback);
+            assert!(p.encode().unwrap().len() < cap);
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
             wallet.reverse();
         }
+        req.max_presentation_bytes = 1000;
+        assert!(matches!(
+            prove_with_separate_masks(&req, &wallet),
+            Err(Error::Capacity)
+        ));
     }
 }
 

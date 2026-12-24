@@ -1481,9 +1481,6 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
         let choices = plan.witnesses(rows);
         let expected = plan.answer(&choices.first(), None, 1).unwrap();
         let holder = Holder {
-            choice: 0,
-            pricing: crate::Pricing::Search(None),
-            orders: &query::MaskBudget::default(),
             policy,
             budget: &|_| usize::MAX,
         };
@@ -1518,9 +1515,6 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let expected = plan.answer(&plan.witnesses(rows).first(), None, 1).unwrap();
     let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -1528,14 +1522,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     for _ in 0..80 {
         let mut remaining = MAX_SELECTIONS;
         let mut search = Search::default();
-        assert!(search.smaller_cover(
-            &req,
-            &plan,
-            &cover,
-            (&expected, &query::Preferred::default()),
-            holder,
-            &mut remaining,
-        ));
+        assert!(search.smaller_cover(&req, &plan, &cover, &expected, holder, &mut remaining,));
         let sample = search.best.unwrap();
         assert_eq!(sample.ties, 4);
         assert_eq!(sample.view.len(), 1);
@@ -1585,9 +1572,6 @@ fn large_witness_sets_share_the_cover_budget() {
     assert_eq!(choices.selections().count(), 128);
     let expected = plan.answer(&choices.first(), None, 7).unwrap();
     let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -1595,14 +1579,7 @@ fn large_witness_sets_share_the_cover_budget() {
     for _ in 0..40 {
         let mut remaining = MAX_SELECTIONS;
         let mut search = Search::default();
-        assert!(search.smaller_cover(
-            &req,
-            &plan,
-            &cover,
-            (&expected, &query::Preferred::default()),
-            holder,
-            &mut remaining,
-        ));
+        assert!(search.smaller_cover(&req, &plan, &cover, &expected, holder, &mut remaining,));
         let sample = search.best.unwrap();
         assert_eq!(remaining, 0);
         // Both covers represent every combination, independent of quota.
@@ -1720,7 +1697,6 @@ fn equal_framing_prefers_fewer_disclosed_statements_before_sampling() {
                 .collect(),
         }],
         contributors: vec![],
-        seed: Vec::new(),
         result: Answer::Ask(true),
         openings: vec![],
         predicted: 100,
@@ -1760,32 +1736,7 @@ fn cost_precedes_an_adverse_order_for_every_distinct_key() {
 }
 
 #[test]
-fn mask_draw_reaches_the_middle_of_three_conflicting_rows() {
-    let q =
-        "SELECT DISTINCT ?x { { ?x <urn:p> ?y } UNION { ?x <urn:p> ?x } UNION { ?z <urn:p> ?x } }";
-    let plan = Plan::parse(q, Profile::Matches).unwrap();
-    let facts = vec![[iri_term("urn:a"), iri_term("urn:p"), iri_term("urn:a")]];
-    let rows = plan
-        .wallet_rows(facts.clone(), Selection::Available)
-        .unwrap();
-    assert_eq!(rows.len(), 3);
-    let mut seen = HashSet::new();
-    // Fisher-Yates draws that put each of the three arms first.
-    for indices in [&[2, 1], &[2, 0], &[0, 1]] {
-        let chosen = with_indices(indices, || {
-            plan.alternate_masks(facts.clone(), true, &query::MaskBudget::default())
-                .pop()
-        })
-        .unwrap()
-        .first();
-        assert_eq!(chosen.len(), 1);
-        seen.insert(rows.iter().position(|r| r == &chosen[0]).unwrap());
-    }
-    assert_eq!(seen.len(), 3);
-}
-
-#[test]
-fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
+fn equal_masks_of_one_statement_are_both_drawn() {
     let key = SecretKey::generate();
     let req = QueryRequest {
         profile: Profile::Matches,
@@ -1804,32 +1755,13 @@ fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
     let cred = req.profile.issue(&key, doc).unwrap();
     let cover = [&cred];
     let plan = req.plan().unwrap();
-    let choices = plan.witnesses(
-        plan.wallet_rows(facts(&cover), Selection::SeparateMasks)
-            .unwrap(),
-    );
-    let answer = plan.answer(&choices.first(), None, 1).unwrap();
     let mut positions = HashSet::new();
     for _ in 0..80 {
-        let mut remaining = MAX_SELECTIONS;
         let holder = Holder {
-            choice: 0,
-            pricing: crate::Pricing::Search(None),
-            orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
         };
-        let sample = try_cover(
-            &req,
-            &plan,
-            &cover,
-            &choices,
-            &answer,
-            holder,
-            &mut remaining,
-        )
-        .unwrap();
-        assert_eq!(sample.ties, 2);
+        let sample = masks::select(&req, &plan, &cover, holder, Error::ResultNotProvable).unwrap();
         let edge = sample.view[0]
             .statements
             .iter()
@@ -2166,11 +2098,9 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
         plan.witnesses(rows)
     };
     for repeated_last in [false, true] {
-        assert!(choices(3, repeated_last)
-            .marginal(&plan, Selection::Strict)
-            .is_none());
+        assert!(choices(3, repeated_last).marginal(&plan).is_none());
         let candidates = choices(2, repeated_last);
-        let mut proposals = candidates.marginal(&plan, Selection::Strict).unwrap();
+        let mut proposals = candidates.marginal(&plan).unwrap();
         assert_eq!(proposals.len(), 1);
         let shared = candidates.rows(proposals.pop().unwrap());
         // The short arm also contains 2, but uses a different FILTER.
@@ -2209,10 +2139,7 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
             Selection::Strict,
         )
         .unwrap();
-    assert!(plan
-        .witnesses(rows)
-        .marginal(&plan, Selection::Strict)
-        .is_none());
+    assert!(plan.witnesses(rows).marginal(&plan).is_none());
 }
 
 pub(crate) fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
@@ -2263,9 +2190,6 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
     };
     let checks = std::cell::Cell::new(0);
     let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|answer| {
             assert_eq!(answer, &result);
@@ -2283,7 +2207,7 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
                 &req,
                 &plan,
                 &[&a, &b, tail],
-                (&result, &query::Preferred::default()),
+                &result,
                 holder,
                 &mut budget
             ));
@@ -2358,9 +2282,6 @@ fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
     let cover = [&wallet[0], &wallet[2]];
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -2424,135 +2345,6 @@ fn unvisited_tie_weights_exclude_the_prefix_exactly() {
 }
 
 #[test]
-fn overlapping_mask_orders_credit_only_the_new_sample() {
-    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
-    let req = cover_request(
-        "SELECT DISTINCT ?x { { ?x <urn:p> ?y . ?y <urn:q> ?a } UNION { ?z <urn:p> ?x . ?z <urn:r> ?b } }", &keys,
-    );
-    let plan = req.plan().unwrap();
-    let mut body = String::new();
-    for x in ["<urn:a>", "<urn:b>"] {
-        body.push_str(&format!("{x} <urn:p> {x} .\n"));
-        for p in ["<urn:q>", "<urn:r>"] {
-            body.push_str(&format!("{x} {p} <urn:y> .\n{x} {p} <urn:z> .\n"));
-        }
-    }
-    let doc = cover_document(&keys, 0, &body);
-    let cover = [&doc];
-    let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
-        policy: Selection::SeparateMasks,
-        budget: &|_| usize::MAX,
-    };
-    let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
-    let result = plan.answer(&choices.first(), None, 2).unwrap();
-    assert_eq!(choices.selections().count(), 4);
-    let reverse = plan
-        .alternate_masks(facts(&cover), false, holder.orders)
-        .into_iter()
-        .next()
-        .unwrap();
-    assert_eq!(reverse.selections().count(), 4);
-    // Four combinations for each of the four distinct mask pairs.
-    // After five visits, keep the input order and draw the first
-    // pair (visited), then reverse it and draw the last pair (new).
-    for (quota, visited, indices, votes) in [
-        (MAX_SELECTIONS, 16, &[][..], 16),
-        (4, 5, &[7, 6, 5, 4, 3, 2, 1, 0, 0], 5),
-        (4, 5, &[0, 1, 2, 3, 3, 2, 1, 1, 1], 6),
-    ] {
-        let mut remaining = quota;
-        let best = with_indices(indices, || {
-            try_cover(
-                &req,
-                &plan,
-                &cover,
-                &choices,
-                &result,
-                holder,
-                &mut remaining,
-            )
-        })
-        .unwrap();
-        assert_eq!(quota - remaining, visited - 1);
-        assert_eq!(best.ties, votes);
-        let proof = best.finish(&req).unwrap();
-        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
-    }
-}
-
-#[test]
-fn shuffled_limit_pairs_count_each_witness_bag_once() {
-    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
-    let req = cover_request(
-        "SELECT ?x { { ?x <urn:p> ?y . ?y <urn:q> ?a } UNION { ?z <urn:p> ?x . ?z <urn:r> ?b } } LIMIT 2", &keys,
-    );
-    let plan = req.plan().unwrap();
-    let mut body = String::from("<urn:a> <urn:p> <urn:a> .\n");
-    for p in ["q", "r"] {
-        for i in 0..12 {
-            body.push_str(&format!("<urn:a> <urn:{p}> <urn:y{i}> .\n"));
-        }
-    }
-    let doc = cover_document(&keys, 0, &body);
-    let cover = [&doc];
-    let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
-        policy: Selection::SeparateMasks,
-        budget: &|_| usize::MAX,
-    };
-    let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
-    let result = plan.answer(&choices.first(), None, 2).unwrap();
-    assert_eq!(choices.selections().count(), 66);
-    let reverse = plan
-        .alternate_masks(facts(&cover), false, holder.orders)
-        .into_iter()
-        .next()
-        .unwrap();
-    assert_eq!(reverse.selections().count(), 66);
-    // Swap only the first two elements. Sample those in reverse order,
-    // then the last (unvisited) pair from the same arm.
-    for (indices, votes) in [
-        (
-            &[
-                23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0,
-                0, 0,
-            ],
-            65,
-        ),
-        (
-            &[
-                23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0,
-                10, 10,
-            ],
-            66,
-        ),
-    ] {
-        let mut remaining = MAX_SELECTIONS;
-        let best = with_indices(indices, || {
-            try_cover(
-                &req,
-                &plan,
-                &cover,
-                &choices,
-                &result,
-                holder,
-                &mut remaining,
-            )
-        })
-        .unwrap();
-        assert_eq!(remaining, 0);
-        assert_eq!(best.ties, votes);
-        let proof = best.finish(&req).unwrap();
-        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
-    }
-}
-
-#[test]
 fn witness_bags_preserve_union_choices_and_duplicate_counts() {
     let plan = Plan::parse(
         "SELECT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:p> ?x } }",
@@ -2578,7 +2370,7 @@ fn witness_bags_preserve_union_choices_and_duplicate_counts() {
     );
 }
 #[test]
-fn reverse_mask_search_keeps_later_choices_after_the_same_first_pair() {
+fn a_mask_choice_can_use_a_later_pair_of_equal_rows() {
     let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
     let data = "<urn:a> <urn:related> <urn:b> .
         <urn:a> <urn:related> <urn:c> .
@@ -2587,7 +2379,6 @@ fn reverse_mask_search_keeps_later_choices_after_the_same_first_pair() {
         <urn:a> <urn:q> <urn:o> .";
     let graph = sparq_core::Graph::load_str(data, "nt").unwrap();
     let wallet = [cover_document(&keys, 0, data)];
-    let cover = [&wallet[0]];
     let arms = ["{ ?x :p ?y . ?y :q ?a }", "{ ?z :p ?x }"];
     for (a, b) in [(arms[0], arms[1]), (arms[1], arms[0])] {
         let mut req=cover_request(&format!("PREFIX : <urn:> SELECT ?x {{ {{ ?x :related ?w . :j :k :l }} UNION {a} UNION {b} }} LIMIT 2"),&keys);
@@ -2598,30 +2389,8 @@ fn reverse_mask_search_keeps_later_choices_after_the_same_first_pair() {
         };
         let result = sparq_engine::query(&graph, &req.query).unwrap();
         assert_eq!(result.rows, vec![vec![Some(iri_term("urn:a"))]; 2]);
-        let plan = req.plan().unwrap();
-        let holder = Holder {
-            choice: 0,
-            pricing: crate::Pricing::Search(None),
-            orders: &query::MaskBudget::default(),
-            policy: Selection::SeparateMasks,
-            budget: &|_| usize::MAX,
-        };
-        let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
-        let mut remaining = MAX_SELECTIONS;
-        let best = try_cover(
-            &req,
-            &plan,
-            &cover,
-            &choices,
-            &expected,
-            holder,
-            &mut remaining,
-        )
-        .unwrap();
-        assert_eq!(1 + MAX_SELECTIONS - remaining, 5);
-        let p = best.finish(&req).unwrap();
-        assert_eq!(p.result, expected);
         let proof = prove_with_separate_masks(&req, &wallet).unwrap();
+        assert_eq!(proof.result, expected);
         assert_eq!(proof.encode().unwrap().len(), req.max_presentation_bytes);
         assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
         req.max_presentation_bytes -= 1;
@@ -2676,9 +2445,6 @@ fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
     );
     let cover = [&doc];
     let holder = Holder {
-        choice: 0,
-        pricing: crate::Pricing::Search(None),
-        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -2974,11 +2740,8 @@ fn exhaustive_mask_cost(
                 continue;
             }
             let holder = Holder {
-                choice: 0,
-                pricing: crate::Pricing::Search(None),
                 policy: Selection::SeparateMasks,
                 budget: &|_| usize::MAX,
-                orders: &query::MaskBudget::default(),
             };
             let candidate =
                 prepare_candidate(req, &plan, &docs, &rows, result.clone(), assignment, holder)
@@ -3233,181 +2996,4 @@ fn exhaustive_masks_keep_a_supplier_unique_to_a_competing_arm() {
             }
         }
     }
-}
-
-// The cheapest way to prove one answer from any issuer choice. Take one
-// witness per tuple, one credential per issuer and every supplier.
-fn cheapest(req: &QueryRequest, wallet: &[Credential], answer: &Answer) -> Option<(usize, usize)> {
-    let plan = req.plan().unwrap();
-    let mut best = None;
-    for set in 1..(1usize << wallet.len()) {
-        let docs: Vec<_> = wallet
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| (set >> i & 1 != 0).then_some(d))
-            .collect();
-        let mut issuers = HashSet::new();
-        if !docs.iter().all(|d| issuers.insert(d.issuer.to_bytes())) {
-            continue;
-        }
-        let rows = plan
-            .wallet_rows(facts(&docs), Selection::Available)
-            .unwrap();
-        let mut tuples = BTreeMap::<Vec<String>, Vec<Row>>::new();
-        for row in rows {
-            let key = plan.columns(&row).iter().map(ToString::to_string).collect();
-            tuples.entry(key).or_default().push(row);
-        }
-        // Skip any tuple outside the answer. Omission is permitted.
-        let mut bags = vec![Vec::new()];
-        for group in tuples.into_values() {
-            let keep = |row: &Row| match answer {
-                Answer::Select { rows, .. } => rows.contains(&plan.columns(row)),
-                _ => true,
-            };
-            if !keep(&group[0]) {
-                continue;
-            }
-            bags = bags
-                .iter()
-                .flat_map(|bag: &Vec<Row>| {
-                    group.iter().map(|row| {
-                        let mut next = bag.clone();
-                        next.push(row.clone());
-                        next
-                    })
-                })
-                .filter(|bag| plan.mutually_compatible(bag))
-                .collect();
-        }
-        for bag in bags {
-            if bag.is_empty()
-                || plan.answer(&bag, None, req.max_result_size).as_ref() != Ok(answer)
-            {
-                continue;
-            }
-            let mut suppliers = vec![HashMap::new()];
-            let origins = plan.origins(&bag);
-            for fact in &origins {
-                suppliers = suppliers
-                    .iter()
-                    .flat_map(|chosen: &HashMap<_, _>| {
-                        (0..docs.len())
-                            .filter(|&i| docs[i].facts.contains(fact))
-                            .map(|i| {
-                                let mut next = chosen.clone();
-                                next.insert(fact, i);
-                                next
-                            })
-                    })
-                    .collect();
-            }
-            for assignment in suppliers {
-                let holder = Holder {
-                    choice: 0,
-                    pricing: crate::Pricing::Search(None),
-                    policy: Selection::SeparateMasks,
-                    budget: &|_| usize::MAX,
-                    orders: &query::MaskBudget::default(),
-                };
-                if let Ok(candidate) = prepare_candidate(
-                    req,
-                    &plan,
-                    &docs,
-                    &bag,
-                    answer.clone(),
-                    assignment,
-                    holder,
-                ) {
-                    let (views, bytes, _) = candidate.cost();
-                    best = best.into_iter().chain([(views, bytes)]).min();
-                }
-            }
-        }
-    }
-    best
-}
-
-#[test]
-fn explore() {
-    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
-    let n: u32 = std::env::var("N").map_or(100, |n| n.parse().unwrap());
-    let from: u32 = std::env::var("FROM").map_or(0, |n| n.parse().unwrap());
-    let (mut infeasible, mut missed, mut costly, mut total) = (0, 0, 0, 0);
-    let (mut nolimit, mut shared) = (0, 0);
-    for case in from..from + n {
-        let mut state = 0x9e37_79b9_u32.wrapping_mul(case + 1) | 1;
-        let mut draw = |n: usize| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state >> 7) as usize % n
-        };
-        let mut body = vec![String::new(); 2 + draw(3)];
-        let len = body.len();
-        for i in 0..3 {
-            let mut put = |fact: String, draw: &mut dyn FnMut(usize) -> usize| {
-                for _ in 0..1 + draw(2) {
-                    let to = draw(len);
-                    if !body[to].contains(&fact) {
-                        body[to].push_str(&fact);
-                    }
-                }
-            };
-            put(format!("<urn:g{i}> <urn:p> <urn:g{i}> .\n"), &mut draw);
-            put(format!("<urn:f{i}> <urn:p> <urn:o{}> .\n", draw(2)), &mut draw);
-            put(format!("<urn:g{i}> <urn:q> <urn:v{i}> .\n"), &mut draw);
-        }
-        let wallet: Vec<_> = body
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| !b.is_empty())
-            .map(|(i, b)| cover_document(&keys, i % 3, b))
-            .collect();
-        let mut arms = Vec::new();
-        for _ in 0..3 + draw(3) {
-            let g = draw(3);
-            let join = ["", " . ?b :q ?c", " . ?b :q :v0"][draw(3)];
-            arms.push(match draw(6) {
-                0 => "{ ?s :p ?y }".to_owned(),
-                1 => "{ ?z :p ?s . ?z :q ?w }".to_owned(),
-                2 | 3 => format!("{{ VALUES ?s {{ :g{g} }} ?x :p :o{}{join} }}", draw(2)),
-                4 => format!("{{ VALUES ?s {{ :g{g} }} :f{} :p ?y{join} }}", draw(3)),
-                _ => format!("{{ VALUES ?s {{ :g{g} }} :g{} :p ?y{join} }}", draw(3)),
-            });
-        }
-        let arms = arms.join(" UNION ");
-        let query = match draw(4) {
-            0 => format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} }}"),
-            1 => format!("PREFIX : <urn:> SELECT ?s {{ {arms} }} GROUP BY ?s"),
-            _ => format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} }} LIMIT {}", 1 + draw(3)),
-        };
-        let mut req = cover_request(&query, &keys);
-        req.max_result_size = 10;
-        let plan = req.plan().unwrap();
-        let docs: Vec<_> = wallet.iter().collect();
-        let budget = query::MaskBudget::default();
-        let Ok(target) = plan
-            .wallet_selection(facts(&docs), Selection::SeparateMasks, &budget, query::MaskStage::Selection, &query::Preferred::default())
-            .and_then(|w| plan.answer(&plan.witnesses(w.first).first(), None, 10))
-        else { continue };
-        let best = cheapest(&req, &wallet, &target);
-        let proof = prove_with_separate_masks(&req, &wallet);
-        total += 1;
-        let Some((views, bytes)) = best else { infeasible += 1; continue };
-        let mut bad = "";
-        match &proof {
-            Ok(p) if p.result == target => {
-                let got = (p.view.len(), p.encode().unwrap().len());
-                assert!(got >= (views, bytes));
-                if got != (views, bytes) { costly += 1; bad = "costly"; println!("{case} {got:?} vs {:?}", (views, bytes)); }
-            }
-            _ => { missed += 1; bad = "missed"; }
-        }
-        if !bad.is_empty() {
-            if query.contains("LIMIT") { shared += 1 } else { nolimit += 1 }
-            println!("case {case} {bad}\n{query}\n{body:#?}\ntarget {target:?}\n");
-        }
-    }
-    println!("total {total} infeasible {infeasible} missed {missed} costly {costly}; limit {shared} nolimit {nolimit}");
 }

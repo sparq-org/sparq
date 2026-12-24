@@ -37,6 +37,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 mod filters;
 mod legacy;
+mod masks;
 mod patterns;
 mod query;
 mod range;
@@ -713,41 +714,17 @@ impl Selection {
             request,
             credentials,
             Holder {
-                choice: 0,
-                pricing: Pricing::Search(None),
                 policy: self,
                 budget: &budget,
-                orders: &query::MaskBudget::default(),
             },
         )
     }
 }
 
 #[derive(Clone, Copy)]
-enum Pricing<'a> {
-    Search(Option<&'a query::LocalOrders>),
-    Removal,
-}
-
-#[derive(Clone, Copy)]
 struct Holder<'a> {
-    choice: usize,
-    pricing: Pricing<'a>,
     policy: Selection,
     budget: &'a dyn Fn(&Answer) -> usize,
-    orders: &'a query::MaskBudget,
-}
-
-impl Holder<'_> {
-    // A competing mask can use a join partner absent from the first
-    // compatible order. Count every positive supplier on this input,
-    // both when grouping issuer choices and when trying smaller covers.
-    fn supplier_rows<'r>(&'r self, rows: &'r [Row]) -> &'r [Row] {
-        match self.pricing {
-            Pricing::Search(Some(local)) => local.available(),
-            _ => rows,
-        }
-    }
 }
 
 fn prove_with(
@@ -789,38 +766,10 @@ fn prove_with(
     });
     // Equal copies from the same signing key are one document choice.
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
-    let initial = plan.wallet_selection(
-        facts(&wallet),
-        policy,
-        holder.orders,
-        query::MaskStage::Selection,
-        &query::Preferred::default(),
-    );
-    let query::WalletRows {
-        first,
-        others,
-        local,
-    } = match initial {
-        Ok(rows) => rows,
-        Err(error) => return search_wallet(request, &plan, holder, wallet, Err(error), no_match),
-    };
-    let holder = Holder {
-        pricing: Pricing::Search(local.as_ref()),
-        ..holder
-    };
-    if let Some(others) = others {
-        // Try the wallet projection first. A later full slice can need
-        // different providers, including a different issuer choice.
-        let mut last = Err(no_match);
-        for rows in std::iter::once(first).chain(others) {
-            last = search_wallet(request, &plan, holder, wallet.clone(), Ok(rows), no_match);
-            if last.is_ok() {
-                break;
-            }
-        }
-        return last;
+    if policy == Selection::SeparateMasks {
+        return masks::select(request, &plan, &wallet, holder, no_match)?.finish(request);
     }
-    search_wallet(request, &plan, holder, wallet, Ok(first), no_match)
+    search_wallet(request, &plan, holder, wallet, no_match)
 }
 
 fn search_wallet(
@@ -828,12 +777,11 @@ fn search_wallet(
     plan: &Plan,
     holder: Holder<'_>,
     mut wallet: Vec<&Credential>,
-    initial: Result<Vec<Row>>,
     no_match: Error,
 ) -> Result<Presentation> {
     let policy = holder.policy;
     let mut first_error = None;
-    let rows = match initial {
+    let rows = match plan.wallet_rows(facts(&wallet), policy) {
         Ok(rows) => rows,
         Err(e @ (Error::UnsupportedComparison | Error::ResultNotProvable))
             if policy == Selection::Strict
@@ -854,7 +802,7 @@ fn search_wallet(
     if rows.is_empty() {
         return Err(first_error.unwrap_or(no_match));
     }
-    let used = plan.origins(holder.supplier_rows(&rows));
+    let used = plan.origins(&rows);
     let candidates = supplying(&wallet, &used);
     let mut groups = provider_choices(request, &candidates, &used, first_error.map(|_| plan));
     if let Some(error) = first_error {
@@ -893,13 +841,9 @@ fn search_wallet(
         reduced: true,
         ..Search::default()
     };
-    let mut preferred_rows = query::Preferred::default();
     let mut initial = if groups.is_empty() {
         first_error.is_none().then_some(rows)
     } else {
-        if policy == Selection::SeparateMasks {
-            preferred_rows = query::Preferred::new(&rows);
-        }
         let preferred = plan.witnesses(rows);
         search.target = plan
             .answer(&preferred.first(), None, request.max_result_size)
@@ -911,123 +855,20 @@ fn search_wallet(
         }
         None
     };
-    let select = |choice: usize| {
-        // The last group varies fastest.
-        let mut left_out = HashSet::new();
-        let mut rest = choice;
-        for group in groups.iter().rev() {
-            let keep = rest % group.len();
-            rest /= group.len();
-            left_out.extend(
-                group
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != keep)
-                    .flat_map(|(_, docs)| docs.iter().map(|&doc| std::ptr::from_ref(doc))),
-            );
-        }
-        wallet
-            .iter()
-            .copied()
-            .filter(|&c| !left_out.contains(&std::ptr::from_ref(c)))
-            .collect::<Vec<_>>()
-    };
+    // Retain only choice numbers and retry budgets. Keeping the rows of
+    // every failed bag would multiply the working set by the issuer limit.
     let mut retries = Vec::new();
-    let mut mask_retries = Vec::new();
-    let mut retained = 0;
     for choice in 0..attempts.unwrap_or(MAX_SELECTIONS) {
-        let holder = Holder { choice, ..holder };
-        let selection = select(choice);
-        let outcome = if let Some(rows) = initial.take() {
-            search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS)
-        } else {
-            plan.wallet_selection(
-                facts(&selection),
-                policy,
-                holder.orders,
-                search
-                    .target
-                    .as_ref()
-                    .map_or(query::MaskStage::Selection, |target| {
-                        query::MaskStage::Choice {
-                            target,
-                            max_size: request.max_result_size,
-                        }
-                    }),
-                &preferred_rows,
-            )
-            .and_then(
-                |query::WalletRows {
-                     first: rows,
-                     others,
-                     local,
-                 }| {
-                    let holder = Holder {
-                        pricing: Pricing::Search(local.as_ref()),
-                        ..holder
-                    };
-                    let outcome =
-                        search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS);
-                    // A fitting local answer is provisional. The other
-                    // ordinary pass can still supply the wallet target.
-                    if let Some(mut others) = others {
-                        let mut tried_target = search.last_target;
-                        while !(tried_target && search.won_target()) {
-                            let Some(rows) = others.immediate(retained) else {
-                                if let Some(deferred) = others.defer(&mut retained) {
-                                    mask_retries.push((choice, tried_target, deferred, local));
-                                }
-                                break;
-                            };
-                            if let Err(error) = search.build(
-                                request,
-                                plan,
-                                &selection,
-                                rows,
-                                holder,
-                                MAX_SELECTIONS,
-                            ) {
-                                first_error.get_or_insert(error);
-                            }
-                            tried_target |= search.last_target;
-                        }
-                    }
-                    outcome
-                },
-            )
-        };
+        let selection = choose_documents(&wallet, &groups, choice);
+        let outcome = initial
+            .take()
+            .map_or_else(|| plan.wallet_rows(facts(&selection), policy), Ok)
+            .and_then(|rows| search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS));
         match outcome {
             Ok(Some(remaining)) => retries.push((choice, remaining)),
             Ok(None) => (),
             Err(error) => {
                 first_error.get_or_insert(error);
-            }
-        }
-    }
-    if !mask_retries.is_empty() {
-        search.checked.retain(|_, check| check.outcome.is_ok());
-        for (choice, tried_target, others, local) in mask_retries {
-            // Each iterator yields a projected slice only once. A
-            // fallback must never replace the wallet's target here.
-            search.require_target = search.won_target();
-            if tried_target && search.require_target {
-                continue;
-            }
-            let holder = Holder {
-                choice,
-                pricing: Pricing::Search(local.as_ref()),
-                ..holder
-            };
-            let selection = select(choice);
-            for rows in others {
-                if let Err(error) =
-                    search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS)
-                {
-                    first_error.get_or_insert(error);
-                }
-                if search.last_target && search.won_target() {
-                    break;
-                }
             }
         }
     }
@@ -1043,23 +884,10 @@ fn search_wallet(
     }
     let mut reduced_error = None;
     for (choice, remaining) in retries {
-        let holder = Holder { choice, ..holder };
-        let selection = select(choice);
+        let selection = choose_documents(&wallet, &groups, choice);
         let outcome = plan
-            .wallet_selection(
-                facts(&selection),
-                policy,
-                holder.orders,
-                query::MaskStage::Reduced,
-                &preferred_rows,
-            )
-            .and_then(|rows| {
-                let holder = Holder {
-                    pricing: Pricing::Search(rows.local.as_ref()),
-                    ..holder
-                };
-                reduced.build(request, plan, &selection, rows.first, holder, remaining)
-            });
+            .wallet_rows(facts(&selection), policy)
+            .and_then(|rows| reduced.build(request, plan, &selection, rows, holder, remaining));
         if let Err(error) = outcome {
             reduced_error.get_or_insert(error);
         }
@@ -1068,17 +896,38 @@ fn search_wallet(
         Feasible::consider_answer(&mut search.best, candidate, reduced.target.as_ref());
     }
     if let Some(candidate) = search.best {
-        let candidate = if holder.policy == Selection::SeparateMasks {
-            candidate.minimize(request, plan, holder)
-        } else {
-            candidate
-        };
         return candidate.finish(request);
     }
     attempts?;
     Err(reduced_error
         .or(first_error)
         .unwrap_or(Error::ResultNotProvable))
+}
+
+// Keep one bucket of each issuer with several. The last group varies fastest.
+fn choose_documents<'a>(
+    wallet: &[&'a Credential],
+    groups: &[Vec<Vec<&Credential>>],
+    choice: usize,
+) -> Vec<&'a Credential> {
+    let mut left_out = HashSet::new();
+    let mut rest = choice;
+    for group in groups.iter().rev() {
+        let keep = rest % group.len();
+        rest /= group.len();
+        left_out.extend(
+            group
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != keep)
+                .flat_map(|(_, docs)| docs.iter().map(|&doc| std::ptr::from_ref(doc))),
+        );
+    }
+    wallet
+        .iter()
+        .copied()
+        .filter(|&c| !left_out.contains(&std::ptr::from_ref(c)))
+        .collect()
 }
 
 // The product of the group sizes, if it is at most `MAX_SELECTIONS`.
@@ -1126,7 +975,6 @@ struct Checked {
 
 #[derive(Default)]
 struct Search<'a> {
-    last_target: bool,
     target: Option<Answer>,
     require_target: bool,
     reduced: bool,
@@ -1135,12 +983,6 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn won_target(&self) -> bool {
-        self.best
-            .as_ref()
-            .is_some_and(|best| self.target.as_ref() == Some(&best.result))
-    }
-
     fn check_cover(
         &mut self,
         credentials: &[&'a Credential],
@@ -1184,54 +1026,12 @@ impl<'a> Search<'a> {
         credentials: &[&'a Credential],
         rows: Vec<Row>,
         holder: Holder<'_>,
-        remaining: usize,
-    ) -> Result<Option<usize>> {
-        // Once the target wins, a different result cannot improve it.
-        // Do this before every primary and immediate pass as well as
-        // deferred retries. Keep looking for a cheaper matching cover.
-        if holder.policy == Selection::SeparateMasks {
-            self.require_target |= self.won_target();
-        }
-        let primary = self.build_order(request, plan, credentials, rows, holder, remaining);
-        let Pricing::Search(local) = holder.pricing else {
-            return primary;
-        };
-        if self.last_target && self.won_target() {
-            return primary;
-        }
-        let Some(other) = plan.unsliced_seed(local).next() else {
-            return primary;
-        };
-        let second = self.build_order(request, plan, credentials, other, holder, remaining);
-        // One reduced evaluation will also try both local orders. Keep
-        // its reservation if either full bag can use a reduction.
-        match (primary, second) {
-            (Ok(Some(a)), Ok(Some(b))) => Ok(Some(a.max(b))),
-            (Ok(Some(n)), _) | (_, Ok(Some(n))) => Ok(Some(n)),
-            (Ok(None), _) | (_, Ok(None)) => Ok(None),
-            (Err(error), Err(_)) => Err(error),
-        }
-    }
-
-    fn build_order(
-        &mut self,
-        request: &QueryRequest,
-        plan: &Plan,
-        credentials: &[&'a Credential],
-        rows: Vec<Row>,
-        holder: Holder<'_>,
         mut remaining: usize,
     ) -> Result<Option<usize>> {
-        self.last_target = false;
         if rows.is_empty() {
             return Ok(None);
         }
-        let candidates = contributors(plan, credentials, holder.supplier_rows(&rows));
-        let preferred = if candidates.len() > 1 && holder.policy == Selection::SeparateMasks {
-            query::Preferred::new(&rows)
-        } else {
-            query::Preferred::default()
-        };
+        let candidates = contributors(plan, credentials, &rows);
         let groups = plan.witnesses(rows);
         let groups = if self.reduced {
             plan.bag_representatives(groups)
@@ -1248,7 +1048,6 @@ impl<'a> Search<'a> {
                     return Ok(());
                 }
                 let answer = digest(&result)?;
-                self.last_target = self.target.as_ref() == Some(&result);
                 let mut smaller = remaining;
                 let mut ordered = candidates.clone();
                 if ordered.len() > 1 {
@@ -1268,14 +1067,7 @@ impl<'a> Search<'a> {
                         )
                     });
                 }
-                if self.smaller_cover(
-                    request,
-                    plan,
-                    &ordered,
-                    (&result, &preferred),
-                    holder,
-                    &mut smaller,
-                ) {
+                if self.smaller_cover(request, plan, &ordered, &result, holder, &mut smaller) {
                     return Ok(());
                 }
                 // Full answers have an independent cover allowance. A
@@ -1318,7 +1110,7 @@ impl<'a> Search<'a> {
         request: &QueryRequest,
         plan: &Plan,
         credentials: &[&'a Credential],
-        (result, preferred): (&Answer, &query::Preferred),
+        result: &Answer,
         holder: Holder<'_>,
         remaining: &mut usize,
     ) -> bool {
@@ -1345,53 +1137,14 @@ impl<'a> Search<'a> {
                 let mut retries = share - 1;
                 let reduced = self.reduced;
                 let success = self.check_cover(&cover, target, &mut retries, |budget| {
-                    // The wallet's fallback can be the smaller cover's
-                    // preferred answer or vice versa. Match the answer
-                    // itself, independently of the wallet's search order.
-                    let query::WalletRows {
-                        first,
-                        others,
-                        local,
-                    } = plan.wallet_selection(
-                        facts(&cover),
-                        holder.policy,
-                        holder.orders,
-                        query::MaskStage::Cover {
-                            choice: holder.choice,
-                            reduced,
-                        },
-                        preferred,
-                    )?;
-                    for matches in std::iter::once(first)
-                        .chain(plan.unsliced_seed(local.as_ref()))
-                        .chain(others.into_iter().flatten())
-                    {
-                        let choices = plan.witnesses(matches);
-                        let choices = if reduced {
-                            plan.bag_representatives(choices).expect("reducible bag")
-                        } else {
-                            choices
-                        };
-                        if plan
-                            .answer(&choices.first(), None, request.max_result_size)
-                            .as_ref()
-                            == Ok(result)
-                        {
-                            return try_cover(
-                                request,
-                                plan,
-                                &cover,
-                                &choices,
-                                result,
-                                Holder {
-                                    pricing: Pricing::Search(local.as_ref()),
-                                    ..holder
-                                },
-                                budget,
-                            );
-                        }
-                    }
-                    Err(Error::ResultNotProvable)
+                    let matches = plan.wallet_rows(facts(&cover), holder.policy)?;
+                    let choices = plan.witnesses(matches);
+                    let choices = if reduced {
+                        plan.bag_representatives(choices).expect("reducible bag")
+                    } else {
+                        choices
+                    };
+                    try_cover(request, plan, &cover, &choices, result, holder, budget)
                 });
                 found |= success.is_ok();
                 *remaining -= share - 1 - retries;
@@ -1440,29 +1193,6 @@ fn witness_bag(rows: &[Row], ids: &mut HashMap<BTreeMap<Variable, Term>, usize>)
     bag
 }
 
-// A local order may also reproduce the target as a lower-bound bag.
-fn matching_witnesses(
-    request: &QueryRequest,
-    plan: &Plan,
-    rows: Vec<Row>,
-    expected: &Answer,
-) -> Option<query::Witnesses> {
-    if rows.is_empty() {
-        return None;
-    }
-    let matches = |w: &query::Witnesses| {
-        plan.answer(&w.first(), None, request.max_result_size)
-            .as_ref()
-            == Ok(expected)
-    };
-    let choices = plan.witnesses(rows);
-    if matches(&choices) {
-        Some(choices)
-    } else {
-        plan.bag_representatives(choices).filter(matches)
-    }
-}
-
 fn try_cover<'a>(
     request: &QueryRequest,
     plan: &Plan,
@@ -1474,21 +1204,6 @@ fn try_cover<'a>(
 ) -> Result<Feasible<'a>> {
     let mut best = None;
     let mut error = None;
-    // The two ordinary orders do not spend a speculative order. Price
-    // both even when the primary order already fits. A different
-    // witness for the same projection can require fewer disclosures.
-    let (local, alternatives) = match holder.pricing {
-        Pricing::Search(local) if holder.policy == Selection::SeparateMasks => (
-            local.filter(|passes| passes.has_seeded()),
-            plan.alternate_masks(facts(credentials), false, holder.orders),
-        ),
-        _ => (None, Vec::new()),
-    };
-    let compatible = alternatives.iter().filter(|other| {
-        plan.answer(&other.first(), None, request.max_result_size)
-            .as_ref()
-            == Ok(expected)
-    });
     let check = |rows: &[Row]| {
         if plan.answer(rows, None, request.max_result_size).as_ref() != Ok(expected) {
             return Err(Error::ResultNotProvable);
@@ -1507,86 +1222,57 @@ fn try_cover<'a>(
             holder,
         )
     };
-    // Marginal witness orders compete after the bounded prefix.
+    // Marginal witness orders compete after the bounded prefix. They
+    // can overlap that prefix or each other. Check each bag once.
+    let mut ids = HashMap::new();
+    let mut visited = HashSet::new();
     let marginal = if choices.exceeds(*remaining + 1) {
-        choices.marginal(plan, holder.policy)
+        choices.marginal(plan)
     } else {
         None
     };
-    let mut primary_prefix = 0;
-    let local: Vec<_> = local
-        .into_iter()
-        .flat_map(query::LocalOrders::rows)
-        .filter_map(|rows| matching_witnesses(request, plan, rows, expected))
-        .collect();
-    let sets = std::iter::once((choices, false))
-        .chain(local.iter().map(|w| (w, true)))
-        .chain(compatible.map(|w| (w, false)));
+    let mut tried = 0;
     let mut truncated = false;
-    // Two mask orders can start with the same bag but disagree later.
-    // Charge a bag once and try every permitted provider assignment for it.
-    let mut ids = HashMap::new();
-    let mut visited = HashSet::new();
-    // Bound traversal as well as charged trials, even when an order
-    // repeats a bag. Each order gets to inspect the same prefix.
-    let per_order = *remaining + 1;
-    for (index, (set, ordinary)) in sets.enumerate() {
-        for (attempt, rows) in set.selections().enumerate() {
-            if attempt == per_order {
+    for (attempt, rows) in choices.selections().enumerate() {
+        if attempt > 0 {
+            if *remaining == 0 {
                 truncated = true;
                 break;
             }
-            let bag = (!alternatives.is_empty() || marginal.is_some() || !local.is_empty())
-                .then(|| witness_bag(&rows, &mut ids));
-            if bag.as_ref().is_some_and(|key| visited.contains(key)) {
-                continue;
-            }
-            // Always price the first bag of each ordinary order. Later
-            // assignments and bags share the normal retry allowance.
-            if primary_prefix > 0 && !(ordinary && attempt == 0) {
-                if *remaining == 0 {
-                    truncated = true;
-                    break;
+            *remaining -= 1;
+        }
+        if plan.answer(&rows, None, request.max_result_size).as_ref() != Ok(expected) {
+            return Err(Error::ResultNotProvable);
+        }
+        if marginal.is_some() {
+            visited.insert(witness_bag(&rows, &mut ids));
+        }
+        tried += 1;
+        let assignments = providers(plan, &rows, credentials);
+        let counts: Vec<_> = assignments.iter().map(|(_, v)| v.len()).collect();
+        let mut options = vec![0; assignments.len()];
+        loop {
+            let selected = assignments
+                .iter()
+                .zip(&options)
+                .map(|((fact, available), &i)| (*fact, available[i]))
+                .collect();
+            match prepare_candidate(
+                request,
+                plan,
+                credentials,
+                &rows,
+                expected.clone(),
+                selected,
+                holder,
+            ) {
+                Ok(candidate) => Feasible::consider(&mut best, candidate),
+                Err(e) => {
+                    error.get_or_insert(e);
                 }
-                *remaining -= 1;
             }
-            if plan.answer(&rows, None, request.max_result_size).as_ref() != Ok(expected) {
-                return Err(Error::ResultNotProvable);
-            }
-            if let Some(key) = bag {
-                visited.insert(key);
-            }
-            // Only the primary order's own prefix can be subtracted
-            // when drawing its remaining witnesses.
-            if index == 0 {
-                primary_prefix = attempt + 1;
-            }
-            let assignments = providers(plan, &rows, credentials);
-            let counts: Vec<_> = assignments.iter().map(|(_, v)| v.len()).collect();
-            let mut options = vec![0; assignments.len()];
-            loop {
-                let selected = assignments
-                    .iter()
-                    .zip(&options)
-                    .map(|((fact, available), &i)| (*fact, available[i]))
-                    .collect();
-                match prepare_candidate(
-                    request,
-                    plan,
-                    credentials,
-                    &rows,
-                    expected.clone(),
-                    selected,
-                    holder,
-                ) {
-                    Ok(candidate) => Feasible::consider(&mut best, candidate),
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
-                }
-                if !advance(&mut options, &counts, remaining) {
-                    break;
-                }
+            if !advance(&mut options, &counts, remaining) {
+                break;
             }
         }
     }
@@ -1607,31 +1293,16 @@ fn try_cover<'a>(
     // A sampled assignment may join the reservoir only at the exact
     // established cost. Its weight counts the represented alternatives
     // outside the deterministic prefix. It never overrides the draw.
-    let sample = if !truncated {
-        None
-    } else if !alternatives.is_empty() {
-        // A shuffled mask order can overlap deterministic orders.
-        // Credit only the observed combination, and only if it is new.
-        plan.alternate_masks(facts(credentials), true, holder.orders)
-            .pop()
-            .and_then(|other| other.draw(plan, 0, &[], query::draw_index))
-            .filter(|(rows, _)| !visited.contains(&witness_bag(rows, &mut ids)))
-            .map(|(rows, _)| (rows, 1))
-    } else {
-        choices
-            .draw(
+    let sample = truncated
+        .then(|| {
+            choices.draw(
                 plan,
-                primary_prefix,
+                tried,
                 marginal.as_deref().unwrap_or_default(),
                 query::draw_index,
             )
-            .filter(|(rows, _)| {
-                visited.is_empty() || !visited.contains(&witness_bag(rows, &mut ids))
-            })
-            // Another local order may already have priced part of the
-            // tail. In that case only the observed bag earns a vote.
-            .map(|(rows, weight)| (rows, if local.is_empty() { weight } else { 1 }))
-    };
+        })
+        .flatten();
     if let Some((rows, weight)) = sample {
         if let Ok(mut candidate) = check(&rows) {
             if candidate.cost() == fallback {
@@ -1693,13 +1364,21 @@ fn providers<'a>(
 // An exact-size, self-checked candidate, before any signature or range
 // commitment. Selection retains just one sample, regardless of the cap.
 struct Feasible<'a> {
-    seed: Vec<Row>,
     view: Vec<View>,
     result: Answer,
     contributors: Vec<&'a Credential>,
     openings: Vec<(RangeKey, &'a Term, range::Bounds)>,
     predicted: usize,
     ties: u128,
+}
+
+// The masked graphs and range openings of one choice of witnesses. Neither
+// the answer over this view nor its exact size has been checked yet.
+struct Draft<'a> {
+    view: Vec<View>,
+    contributors: Vec<&'a Credential>,
+    openings: Vec<(RangeKey, &'a Term, range::Bounds)>,
+    claims: Claims,
 }
 
 fn prepare_candidate<'a>(
@@ -1711,204 +1390,195 @@ fn prepare_candidate<'a>(
     selected_facts: HashMap<&Fact, usize>,
     holder: Holder<'_>,
 ) -> Result<Feasible<'a>> {
-    let policy = holder.policy;
-    let mut origins = HashMap::new();
-    // Select credentials before adding mandatory statements. A shared root
-    // fact still needs its own signed position in each contributing view.
-    let mut selected = Vec::new();
-    let mut shown = Vec::new();
-    let mut roots = Vec::new();
-    let mut issuers = HashSet::new();
-    for (owner, &credential) in credentials.iter().enumerate() {
-        let filled: Vec<_> = credential
-            .facts
-            .iter()
-            .map(|fact| selected_facts.get(fact) == Some(&owner))
-            .collect();
-        if !filled.contains(&true) {
-            continue;
-        }
-        check_view_count(selected.len() + 1)?;
-        let issuer = request
-            .trusted_issuers
-            .iter()
-            .position(|entry| entry.key == credential.issuer)
-            .ok_or(Error::UntrustedIssuer)?;
-        request.view_key(issuer, &mut issuers)?;
-        let mut root = None;
-        let positions: Vec<_> = filled
-            .into_iter()
-            .zip(&credential.facts)
-            .map(|(show, fact)| {
-                let required = rdf::required(fact);
-                if !show && !required {
-                    return None;
-                }
-                let index = shown.len();
-                if show {
-                    origins.insert(fact, 3 * index);
-                }
-                if required {
-                    if let Some(other) = root.replace(index) {
-                        roots.push((other, index));
+    let draft = Draft::new(
+        request,
+        plan,
+        credentials,
+        rows,
+        selected_facts,
+        holder.policy,
+    )?;
+    draft.check(request, plan, &result)?;
+    draft.measure(request, result, holder)
+}
+
+impl<'a> Draft<'a> {
+    fn new(
+        request: &QueryRequest,
+        plan: &Plan,
+        credentials: &[&'a Credential],
+        rows: &[Row],
+        selected_facts: HashMap<&Fact, usize>,
+        policy: Selection,
+    ) -> Result<Self> {
+        let mut origins = HashMap::new();
+        // Select credentials before adding mandatory statements. A shared root
+        // fact still needs its own signed position in each contributing view.
+        let mut selected = Vec::new();
+        let mut shown = Vec::new();
+        let mut roots = Vec::new();
+        let mut issuers = HashSet::new();
+        for (owner, &credential) in credentials.iter().enumerate() {
+            let filled: Vec<_> = credential
+                .facts
+                .iter()
+                .map(|fact| selected_facts.get(fact) == Some(&owner))
+                .collect();
+            if !filled.contains(&true) {
+                continue;
+            }
+            check_view_count(selected.len() + 1)?;
+            let issuer = request
+                .trusted_issuers
+                .iter()
+                .position(|entry| entry.key == credential.issuer)
+                .ok_or(Error::UntrustedIssuer)?;
+            request.view_key(issuer, &mut issuers)?;
+            let mut root = None;
+            let positions: Vec<_> = filled
+                .into_iter()
+                .zip(&credential.facts)
+                .map(|(show, fact)| {
+                    let required = rdf::required(fact);
+                    if !show && !required {
+                        return None;
                     }
-                }
-                shown.push(fact);
-                Some(index)
-            })
-            .collect();
-        selected.push((credential, issuer, positions));
-    }
-    let disclosure = plan.disclosure(rows, &shown, &origins, &roots)?;
-    // Separate labels use the equality classes required by this view,
-    // including root links and cross-credential joins. The ordinary
-    // holder reuses a label for every hidden occurrence of an RDF term.
-    let mask_class = |class| (policy == Selection::SeparateMasks).then_some(class);
-    let mut placeholders = HashMap::new();
-    let mut labels = HashSet::new();
-    let mut view = vec![];
-    let mut contributors = vec![];
-    for (credential, issuer, positions) in selected {
-        let statements = positions
-            .into_iter()
-            .map(|position| {
-                position.map(|index| {
-                    std::array::from_fn(|i| match disclosure.classes[3 * index + i] {
-                        None => shown[index][i].clone(),
-                        Some(class) => Term::BlankNode(
-                            placeholders
-                                .entry((&shown[index][i], mask_class(class)))
-                                .or_insert_with(|| fresh_placeholder(&mut labels))
-                                .clone(),
-                        ),
+                    let index = shown.len();
+                    if show {
+                        origins.insert(fact, 3 * index);
+                    }
+                    if required {
+                        if let Some(other) = root.replace(index) {
+                            roots.push((other, index));
+                        }
+                    }
+                    shown.push(fact);
+                    Some(index)
+                })
+                .collect();
+            selected.push((credential, issuer, positions));
+        }
+        let disclosure = plan.disclosure(rows, &shown, &origins, &roots)?;
+        // Separate labels use the equality classes required by this view,
+        // including root links and cross-credential joins. The ordinary
+        // holder reuses a label for every hidden occurrence of an RDF term.
+        let mask_class = |class| (policy == Selection::SeparateMasks).then_some(class);
+        let mut placeholders = HashMap::new();
+        let mut labels = HashSet::new();
+        let mut view = vec![];
+        let mut contributors = vec![];
+        for (credential, issuer, positions) in selected {
+            let statements = positions
+                .into_iter()
+                .map(|position| {
+                    position.map(|index| {
+                        std::array::from_fn(|i| match disclosure.classes[3 * index + i] {
+                            None => shown[index][i].clone(),
+                            Some(class) => Term::BlankNode(
+                                placeholders
+                                    .entry((&shown[index][i], mask_class(class)))
+                                    .or_insert_with(|| fresh_placeholder(&mut labels))
+                                    .clone(),
+                            ),
+                        })
                     })
                 })
-            })
-            .collect();
-        let graph = View { issuer, statements };
-        graph.check_issuer(&request.trusted_issuers[issuer].issuer)?;
-        view.push(graph);
-        contributors.push(credential);
-    }
-    let mut claims = Claims::new();
-    let mut openings = vec![];
-    for (class, var, scope) in disclosure.ranges {
-        let term = &shown[class / 3][class % 3];
-        let node = &placeholders[&(term, mask_class(class))];
-        if claims.insert((node.clone(), var.clone(), scope)) {
-            let bounds = plan.bounds(scope, &var)?;
-            let key = RangeKey {
-                scope,
-                node: node.clone(),
-                variable: var.as_str().to_owned(),
-            };
-            openings.push((key, term, bounds));
+                .collect();
+            let graph = View { issuer, statements };
+            graph.check_issuer(&request.trusted_issuers[issuer].issuer)?;
+            view.push(graph);
+            contributors.push(credential);
         }
+        let mut claims = Claims::new();
+        let mut openings = vec![];
+        for (class, var, scope) in disclosure.ranges {
+            let term = &shown[class / 3][class % 3];
+            let node = &placeholders[&(term, mask_class(class))];
+            if claims.insert((node.clone(), var.clone(), scope)) {
+                let bounds = plan.bounds(scope, &var)?;
+                let key = RangeKey {
+                    scope,
+                    node: node.clone(),
+                    variable: var.as_str().to_owned(),
+                };
+                openings.push((key, term, bounds));
+            }
+        }
+        Ok(Self {
+            view,
+            contributors,
+            openings,
+            claims,
+        })
     }
+
     // Check multiplicities with the same information as the verifier, before
     // spending work on proofs. A failed selection can then yield to the next.
-    if plan
-        .view_answer(&view, &claims, request.max_result_size, &result)
-        .as_ref()
-        != Ok(&result)
-    {
-        return Err(Error::ResultNotProvable);
+    fn check(&self, request: &QueryRequest, plan: &Plan, result: &Answer) -> Result<()> {
+        if plan
+            .view_answer(&self.view, &self.claims, request.max_result_size, result)
+            .as_ref()
+            != Ok(result)
+        {
+            return Err(Error::ResultNotProvable);
+        }
+        Ok(())
     }
-    // Measure the exact JSON frame with fixed-width samples. Account for
-    // range arrays arithmetically so a small budget never allocates them.
-    let cap = request.max_presentation_bytes.min((holder.budget)(&result));
-    let bits = openings.iter().fold(0usize, |size, (_, _, bounds)| {
-        size.saturating_add(bounds.bit_bytes())
-    });
-    if bits > cap {
-        return Err(Error::Capacity);
+
+    fn measure(
+        self,
+        request: &QueryRequest,
+        result: Answer,
+        holder: Holder<'_>,
+    ) -> Result<Feasible<'a>> {
+        let Self {
+            view,
+            contributors,
+            openings,
+            ..
+        } = self;
+        // Measure the exact JSON frame with fixed-width samples. Account for
+        // range arrays arithmetically so a small budget never allocates them.
+        let cap = request.max_presentation_bytes.min((holder.budget)(&result));
+        let bits = openings.iter().fold(0usize, |size, (_, _, bounds)| {
+            size.saturating_add(bounds.bit_bytes())
+        });
+        if bits > cap {
+            return Err(Error::Capacity);
+        }
+        let sample = Presentation {
+            profile: request.profile,
+            request_digest: [0; 32],
+            input_commitment: [0; 32],
+            result_kind: request.profile.declaration().result_kind,
+            signatures: view
+                .iter()
+                .map(|graph| Proof::size_sample(graph.hidden_responses()))
+                .collect(),
+            ranges: openings
+                .iter()
+                .map(|(key, _, _)| key.clone().size_sample())
+                .collect(),
+            challenge: Scalar::ZERO,
+            view,
+            result,
+        };
+        let predicted = sample.encode()?.len().saturating_add(bits);
+        if predicted > cap {
+            return Err(Error::Capacity);
+        }
+        Ok(Feasible {
+            view: sample.view,
+            result: sample.result,
+            contributors,
+            openings,
+            predicted,
+            ties: 1,
+        })
     }
-    let sample = Presentation {
-        profile: request.profile,
-        request_digest: [0; 32],
-        input_commitment: [0; 32],
-        result_kind: request.profile.declaration().result_kind,
-        signatures: view
-            .iter()
-            .map(|graph| Proof::size_sample(graph.hidden_responses()))
-            .collect(),
-        ranges: openings
-            .iter()
-            .map(|(key, _, _)| key.clone().size_sample())
-            .collect(),
-        challenge: Scalar::ZERO,
-        view,
-        result,
-    };
-    let predicted = sample.encode()?.len().saturating_add(bits);
-    if predicted > cap {
-        return Err(Error::Capacity);
-    }
-    Ok(Feasible {
-        seed: if policy == Selection::SeparateMasks && contributors.len() > 1 {
-            rows.to_vec()
-        } else {
-            Vec::new()
-        },
-        view: sample.view,
-        result: sample.result,
-        contributors,
-        openings,
-        predicted,
-        ties: 1,
-    })
 }
 
 impl<'a> Feasible<'a> {
-    // Recheck each one-document removal before generating the proof.
-    // Each remainder shares one evaluation between its two local
-    // orders. Keep the answer fixed even on a reduced bag.
-    // The rows compatible with the winner guide the second order.
-    fn minimize(mut self, request: &QueryRequest, plan: &Plan, holder: Holder<'_>) -> Self {
-        let holder = Holder {
-            pricing: Pricing::Removal,
-            ..holder
-        };
-        while self.contributors.len() > 1 {
-            let mut smaller = None;
-            let winner = query::Preferred::new(&self.seed);
-            let preferred = plan
-                .removal_orders(facts(&self.contributors), &winner, holder.orders)
-                .map_or(winner, |orders| orders.guide());
-            for skip in 0..self.contributors.len() {
-                let mut rest = self.contributors.clone();
-                rest.remove(skip);
-                let Ok(orders) = plan.removal_orders(facts(&rest), &preferred, holder.orders)
-                else {
-                    continue;
-                };
-                for rows in orders.rows() {
-                    let Some(choices) = matching_witnesses(request, plan, rows, &self.result)
-                    else {
-                        continue;
-                    };
-                    let mut remaining = MAX_SELECTIONS - 1;
-                    if let Ok(candidate) = try_cover(
-                        request,
-                        plan,
-                        &rest,
-                        &choices,
-                        &self.result,
-                        holder,
-                        &mut remaining,
-                    ) {
-                        Self::consider(&mut smaller, candidate);
-                    }
-                }
-            }
-            let Some(next) = smaller else {
-                break;
-            };
-            self = next;
-        }
-        self
-    }
-
     fn cost(&self) -> (usize, usize, usize) {
         let facts = self
             .view
