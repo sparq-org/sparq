@@ -1,15 +1,24 @@
 //! Ordered, leftmost-bit-first, multi-purpose snapshot tree. Supply already
 //! validated local snapshots. No fetches occur at presentation time.
+//!
+//! A leaf word holds 81 status bits, the first one lowest. Three words fill
+//! one rate block of the sponge, so nodes are ternary and every tree has the
+//! same nine levels. An index is therefore thirteen ternary digits: four
+//! select a bit and nine a path. Bits past the end of the list read as set,
+//! which makes an index out of range fail like a revoked one. The fixed depth
+//! gives each hash one position, so nodes need no tag of their own.
 use crate::{Digest, Error, Result};
 use ark_bn254::Fr;
-use ark_ff::{BigInteger, PrimeField};
+use ark_ff::{BigInteger, PrimeField, Zero};
 use sparq_merkle_suite::columns::{url_id, Entry, Purpose};
 use sparq_zk::poseidon2::hash;
+use std::sync::LazyLock;
 
-const LEAF: u64 = u64::from_be_bytes(*b"EXACTSL1");
-const EMPTY: u64 = u64::from_be_bytes(*b"EXACTSP1");
-const NODE: u64 = u64::from_be_bytes(*b"EXACTSN2");
-const HEADER: u64 = u64::from_be_bytes(*b"EXACTSH1");
+const HEADER: u64 = u64::from_be_bytes(*b"EXACTSH2");
+const ARITY: usize = 3;
+const DIGITS: usize = 4;
+const LEVELS: usize = 9;
+const LEAF: usize = ARITY.pow(DIGITS as u32);
 
 pub(crate) fn field(d: &Digest) -> Option<Fr> {
     let f = Fr::from_be_bytes_mod_order(d);
@@ -24,11 +33,30 @@ pub struct Snapshot {
     digest: Digest,
 }
 
-#[derive(Clone, Default)]
+/// The children of every node from the leaf words to the root.
+#[derive(Clone)]
 pub(crate) struct Path {
-    pub len: u64,
     pub purposes: u8,
-    pub siblings: [Fr; 32],
+    pub nodes: [[Fr; ARITY]; LEVELS],
+}
+
+// Unused entries walk a consistent path at index zero, so the hash rows need
+// no condition. Its result is never compared.
+impl Default for Path {
+    fn default() -> Self {
+        static EMPTY: LazyLock<[[Fr; ARITY]; LEVELS]> = LazyLock::new(|| {
+            let mut node = Fr::zero();
+            std::array::from_fn(|_| {
+                let children = [node, Fr::zero(), Fr::zero()];
+                node = hash(&children);
+                children
+            })
+        });
+        Self {
+            purposes: 0,
+            nodes: *EMPTY,
+        }
+    }
 }
 
 impl Snapshot {
@@ -37,6 +65,7 @@ impl Snapshot {
 
     /// Use the exact uncompressed bit length. Unused low bits must be zero.
     pub fn new(url: &str, purposes: &[Purpose], bytes: &[u8], len: u64) -> Result<Self> {
+        const { assert!(Self::MAX_BITS <= (ARITY as u64).pow((DIGITS + LEVELS) as u32)) };
         if !(1..=Self::MAX_BITS).contains(&len)
             || len.div_ceil(8) != bytes.len() as u64
             || (!len.is_multiple_of(8) && bytes[bytes.len() - 1] & ((1 << (8 - len % 8)) - 1) != 0)
@@ -52,40 +81,28 @@ impl Snapshot {
             }
             mask |= *p as u8;
         }
-        let depth = u64::BITS - (len - 1).leading_zeros();
-        let leaves = [
-            hash(&[LEAF.into(), 0u64.into()]),
-            hash(&[LEAF.into(), 1u64.into()]),
-        ];
-        let mut layer = (0..len as usize)
-            .map(|i| leaves[((bytes[i / 8] >> (7 - i % 8)) & 1) as usize])
+        let len_bits = len as usize;
+        let bit = |i: usize| i >= len_bits || (bytes[i / 8] >> (7 - i % 8)) & 1 != 0;
+        let mut layer = (0..len_bits.div_ceil(LEAF))
+            .map(|w| Fr::from((0..LEAF).fold(0u128, |v, i| v | u128::from(bit(w * LEAF + i)) << i)))
             .collect::<Vec<_>>();
-        let mut empty = hash(&[EMPTY.into()]);
-        let mut levels = vec![];
-        let node = |l, r| hash(&[NODE.into(), l, r]);
-        while layer.len() > 1 {
-            if !layer.len().is_multiple_of(2) {
-                layer.push(empty);
-            }
-            let next = layer.chunks_exact(2).map(|p| node(p[0], p[1])).collect();
-            levels.push(layer);
-            layer = next;
-            empty = node(empty, empty);
+        // Everything to the right of the list is one repeated subtree.
+        let mut fill = Fr::from((1u128 << LEAF) - 1);
+        let mut levels = Vec::with_capacity(LEVELS);
+        for _ in 0..LEVELS {
+            layer.resize(layer.len().next_multiple_of(ARITY), fill);
+            let next = layer.chunks_exact(ARITY).map(hash).collect();
+            levels.push(std::mem::replace(&mut layer, next));
+            fill = hash(&[fill; ARITY]);
         }
-        let digest = hash(&[
-            HEADER.into(),
-            url[0],
-            url[1],
-            mask.into(),
-            len.into(),
-            depth.into(),
-            layer[0],
-        ])
-        .into_bigint()
-        .to_bytes_be()
-        .try_into()
-        .expect("BN254");
-        levels.push(layer);
+        let [root] = layer[..] else {
+            unreachable!("bounded list")
+        };
+        let digest = hash(&[HEADER.into(), url[0], url[1], mask.into(), root])
+            .into_bigint()
+            .to_bytes_be()
+            .try_into()
+            .expect("BN254");
         Ok(Self {
             url,
             purposes: mask,
@@ -98,22 +115,24 @@ impl Snapshot {
         self.digest
     }
     pub(crate) fn path(&self, e: &Entry) -> Option<Path> {
+        let index = e.index as usize;
         if e.url != self.url
             || e.purpose as u8 & self.purposes == 0
             || e.index as u64 >= self.len
-            || self.levels[0][e.index as usize] != hash(&[LEAF.into(), 0u64.into()])
+            || self.levels[0][index / LEAF]
+                .into_bigint()
+                .get_bit(index % LEAF)
         {
             return None;
         }
-        let mut path = Path {
-            len: self.len,
+        let mut node = index / LEAF;
+        Some(Path {
             purposes: self.purposes,
-            ..Default::default()
-        };
-        for (i, level) in self.levels[..self.levels.len() - 1].iter().enumerate() {
-            path.siblings[i] = level[((e.index as usize) >> i) ^ 1];
-        }
-        Some(path)
+            nodes: std::array::from_fn(|k| {
+                node /= ARITY;
+                std::array::from_fn(|i| self.levels[k][node * ARITY + i])
+            }),
+        })
     }
 }
 
@@ -122,19 +141,41 @@ use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::Result as Synthesis;
 use sparq_merkle_suite::columns::{MAX_ENTRIES, STATUS_DOMAIN};
 
+// A ternary digit as two exclusive bits, for one and for two.
+struct Trit(Bit, Bit);
+
+impl Trit {
+    fn new(cs: &Cs, digit: u32) -> Synthesis<Self> {
+        let one = Bit::new_witness(cs.clone(), || Ok(digit == 1))?;
+        let two = Bit::new_witness(cs.clone(), || Ok(digit == 2))?;
+        one.conditional_enforce_equal(&Bit::FALSE, &two)?;
+        Ok(Self(one, two))
+    }
+    fn value(&self) -> Wire {
+        Wire::from(self.0.clone()) + Wire::from(self.1.clone()) * Fr::from(2u64)
+    }
+    fn select(&self, [a, b, c]: [&Wire; ARITY]) -> Wire {
+        a + Wire::from(self.0.clone()) * (b - a) + Wire::from(self.1.clone()) * (c - a)
+    }
+}
+
+/// Check up to four signed entries against the accepted digests and return
+/// the signed digest of the entry list.
 pub(crate) fn check(
     cs: Cs,
     entries: &[Option<Entry>; MAX_ENTRIES],
     paths: &[Path; MAX_ENTRIES],
     live: &Bit,
     allow: &Bit,
-    accepted: &[(Wire, Bit)],
+    accepted: &[Wire],
 ) -> Synthesis<Wire> {
     let mut words = vec![constant(STATUS_DOMAIN), constant(0)];
     let mut prev = live.clone();
+    let zero = constant(0);
     let private = |v: Fr| Wire::new_witness(cs.clone(), || Ok(v));
+    let bit = |v: bool| Bit::new_witness(cs.clone(), || Ok(v));
     for (i, (entry, path)) in entries.iter().zip(paths).enumerate() {
-        let active = Bit::new_witness(cs.clone(), || Ok(entry.is_some()))?;
+        let active = bit(entry.is_some())?;
         active.conditional_enforce_equal(&Bit::FALSE, &!&prev)?;
         if i == 0 {
             active.conditional_enforce_equal(live, &!allow)?;
@@ -143,45 +184,73 @@ pub(crate) fn check(
         let off = !&active;
         let [a, b] = entry.map_or([Fr::from(0); 2], |e| e.url);
         let (a, b) = (private(a)?, private(b)?);
-        let purpose = private(entry.map_or(0, |e| e.purpose as u8).into())?;
-        let index = private(entry.map_or(0, |e| e.index).into())?;
-        let len = private(path.len.into())?;
-        let mask = private(path.purposes.into())?;
-        for w in [&a, &b, &purpose, &index, &len, &mask] {
-            w.conditional_enforce_equal(&constant(0), &off)?;
+        for w in [&a, &b] {
+            w.conditional_enforce_equal(&zero, &off)?;
         }
-        words[1] += Wire::from(active.clone());
-        words.extend([a.clone(), b.clone(), purpose.clone(), index.clone()]);
-        let (mask_bits, _) = mask.to_bits_le_with_top_bits_zero(2)?;
-        let allowed = (purpose.is_eq(&constant(1))? & &mask_bits[0])
-            | (purpose.is_eq(&constant(2))? & &mask_bits[1]);
-        allowed.enforce_equal(&active)?;
+        // An active entry has exactly one purpose and the list covers it.
+        let mut purpose = constant(0);
+        let mut mask = constant(0);
+        let mut named = constant(0);
+        for p in [Purpose::Revocation, Purpose::Suspension].map(|p| p as u8) {
+            let own = bit(entry.is_some_and(|e| e.purpose as u8 == p))?;
+            let covered = bit(path.purposes & p != 0)?;
+            own.conditional_enforce_equal(&covered, &own)?;
+            purpose += Wire::from(own.clone()) * Fr::from(p);
+            mask += Wire::from(covered) * Fr::from(p);
+            named += Wire::from(own);
+        }
+        named.enforce_equal(&Wire::from(active.clone()))?;
 
-        let (directions, _) = index.to_bits_le_with_top_bits_zero(32)?;
-        let last = &len - Wire::from(active.clone());
-        let (bits, _) = last.to_bits_le_with_top_bits_zero(32)?;
-        let _ = (last - index).to_bits_le_with_top_bits_zero(32)?;
-        // Depth is the bit length of len - 1. Unused path positions are zero.
-        let mut used = vec![Bit::FALSE; 33];
-        for j in (0..32).rev() {
-            used[j] = &used[j + 1] | &bits[j];
+        // The digits determine the index. Every value they can take is far
+        // below the field size, so an index has one representation. Path
+        // building refuses a larger signed index.
+        let index = entry.map_or(0, |e| e.index);
+        let mut digits = Vec::with_capacity(DIGITS + LEVELS);
+        let mut weight = 1u32;
+        let mut position = constant(0);
+        for _ in 0..DIGITS + LEVELS {
+            let digit = Trit::new(&cs, index / weight % ARITY as u32)?;
+            position += digit.value() * Fr::from(weight);
+            weight *= ARITY as u32;
+            digits.push(digit);
         }
-        let mut root = sponge(&[constant(LEAF), constant(0)])?;
-        let mut depth = constant(0);
-        for j in 0..32 {
-            let sibling = private(path.siblings[j])?;
-            sibling.conditional_enforce_equal(&constant(0), &!&used[j])?;
-            let l = directions[j].select(&sibling, &root)?;
-            let r = &root + &sibling - &l;
-            root = used[j].select(&sponge(&[constant(NODE), l, r])?, &root)?;
-            depth += Wire::from(used[j].clone());
+        position.conditional_enforce_equal(&zero, &off)?;
+        words[1] += Wire::from(active.clone());
+        words.extend([a.clone(), b.clone(), purpose, position]);
+
+        let (select, climb) = digits.split_at(DIGITS);
+        let mut node: Option<Wire> = None;
+        for (digit, children) in climb.iter().zip(&path.nodes) {
+            let children = children.map(private);
+            let [x, y, z] = children;
+            let children = [x?, y?, z?];
+            let own = digit.select(children.each_ref());
+            if let Some(node) = node {
+                own.enforce_equal(&node)?;
+            } else {
+                // The leaf word is unique in 81 bits. The selected bit
+                // must be clear.
+                let (bits, _) = own.to_bits_le_with_top_bits_zero(LEAF)?;
+                let mut bits = bits.into_iter().map(Wire::from).collect::<Vec<_>>();
+                for digit in select {
+                    bits = bits
+                        .chunks_exact(ARITY)
+                        .map(|c| digit.select([&c[0], &c[1], &c[2]]))
+                        .collect();
+                }
+                bits[0].conditional_enforce_equal(&zero, &active)?;
+            }
+            node = Some(sponge(&children)?);
         }
-        let digest = sponge(&[constant(HEADER), a, b, mask, len, depth, root])?;
-        let mut found = Bit::FALSE;
-        for (d, enabled) in accepted {
-            found |= enabled & digest.is_eq(d)?;
+        let root = node.expect("fixed depth");
+        let digest = sponge(&[constant(HEADER), a, b, mask, root])?;
+        // Zero is padding in the accepted list and never a snapshot.
+        digest.enforce_not_equal(&zero)?;
+        let mut product = Wire::from(active);
+        for d in accepted {
+            product *= &digest - d;
         }
-        found.conditional_enforce_equal(&Bit::TRUE, &active)?;
+        product.enforce_equal(&zero)?;
     }
     sponge(&words)
 }

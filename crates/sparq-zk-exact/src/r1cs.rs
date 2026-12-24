@@ -35,43 +35,46 @@ fn fifth(x: Wire) -> Wire {
     &square * &square * x
 }
 
+pub type State = [Wire; 4];
+
+/// An empty sponge with this capacity word, the length times 2^64.
+pub fn start(capacity: Wire) -> State {
+    [constant(0), constant(0), constant(0), capacity]
+}
+
+/// Add up to three words to the rate and apply the permutation.
+pub fn absorb(x: &mut State, block: &[Wire]) {
+    let (diag, rounds) = sparq_zk::poseidon2::parameters();
+    for (v, w) in x.iter_mut().zip(block) {
+        *v += w
+    }
+    *x = external(x);
+    for (i, rc) in rounds.iter().enumerate() {
+        if (4..60).contains(&i) {
+            x[0] = fifth(&x[0] + rc[0]);
+            let sum = &x[0] + &x[1] + &x[2] + &x[3];
+            *x = std::array::from_fn(|j| &x[j] * diag[j] + &sum);
+        } else {
+            *x = external(&std::array::from_fn(|j| fifth(&x[j] + rc[j])));
+        }
+    }
+}
+
 pub fn sponge(words: &[Wire]) -> Result<Wire> {
     let cs = words.cs();
     if hints::enabled(&cs) {
         return hints::sponge(&cs, words);
     }
-    let (diag, rounds) = sparq_zk::poseidon2::parameters();
-    let mut x = [
-        constant(0),
-        constant(0),
-        constant(0),
-        Wire::Constant(Fr::from((words.len() as u128) << 64)),
-    ];
+    let mut x = start(Wire::Constant(Fr::from((words.len() as u128) << 64)));
     for block in words.chunks(3) {
-        for (v, w) in x.iter_mut().zip(block) {
-            *v += w
-        }
-        x = external(&x);
-        for (i, rc) in rounds.iter().enumerate() {
-            if (4..60).contains(&i) {
-                x[0] = fifth(&x[0] + rc[0]);
-                let sum = &x[0] + &x[1] + &x[2] + &x[3];
-                x = std::array::from_fn(|j| &x[j] * diag[j] + &sum);
-            } else {
-                x = external(&std::array::from_fn(|j| fifth(&x[j] + rc[j])));
-            }
-        }
+        absorb(&mut x, block);
     }
     Ok(x[0].clone())
 }
 
-// Derive the packed word from bounded calendar components. Missing slots
-// use a valid dummy date internally and contribute exactly zero.
-pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)> {
-    let code = Wire::new_witness(cs.clone(), || Ok(Fr::from(value)))?;
-    let present = code.is_neq(&constant(0))?;
-    present.conditional_enforce_equal(&Bit::FALSE, &!live)?;
-    let v = if value == 0 { 10101 } else { value };
+/// A code derived from bounded calendar components. No assignment gives a
+/// value outside the positive four-digit Gregorian calendar.
+pub fn calendar(cs: &Cs, v: u32) -> Result<Wire> {
     let part = |n: u32, size| -> Result<(Wire, Vec<Bit>)> {
         let w = Wire::new_witness(cs.clone(), || Ok(Fr::from(n)))?;
         let (bits, _) = w.to_bits_le_with_top_bits_zero(size)?;
@@ -103,27 +106,14 @@ pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)
     }
     flags.enforce_equal(&constant(1))?;
     let _ = (limit - &day).to_bits_le_with_top_bits_zero(5)?;
-    let calendar = year * Fr::from(10000) + month * Fr::from(100) + day;
-    calendar.conditional_enforce_equal(&code, &present)?;
-    let delta = cutoff + Fr::from(1u64 << 27) - &code;
+    Ok(year * Fr::from(10000) + month * Fr::from(100) + day)
+}
+
+/// Compare a date code with a cutoff below 2^27. This also confines the code
+/// to `cutoff - 2^27 < code <= cutoff + 2^27`, which holds for every code that
+/// an issuer signs.
+pub fn at_most(code: &Wire, cutoff: &Wire) -> Result<Bit> {
+    let delta = cutoff + Fr::from(1u64 << 27) - code;
     let (bits, _) = delta.to_bits_le_with_top_bits_zero(28)?;
-    Ok((code, present & &bits[27]))
-}
-
-/// Canonical compressed Edwards encoding, split into y and its high flag.
-/// For odd p the low bit of canonical 2x mod p is one exactly when x > -x.
-pub fn compressed(k: &Point) -> Result<[Wire; 2]> {
-    let sign = (&k.x + &k.x).to_bits_le()?[0].clone();
-    Ok([k.y.clone(), sign.into()])
-}
-
-/// High word first. Final padding is literal zero, with no witness slots.
-pub fn pack(block: &[Wire]) -> Result<Wire> {
-    let mut packed = constant(0);
-    for i in 0..7 {
-        let word = block.get(i).cloned().unwrap_or_else(|| constant(0));
-        let _ = word.to_bits_le_with_top_bits_zero(32)?;
-        packed = packed * Fr::from(1u64 << 32) + word;
-    }
-    Ok(packed)
+    Ok(bits[27].clone())
 }

@@ -1,6 +1,6 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v12` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v13` request profile.
 They affect unsliced orders and DISTINCT as well as pages. Upgrade holders and
 verifiers together, regenerate setup and pins for the ordered constraint factors
 and recreate all stored requests. Include in-circuit dateTime comparisons, graph

@@ -124,7 +124,7 @@ fn assert_expected_prover() {
 fn e2e() {
     use crate::witness::encode;
     use ark_bn254::{Bn254, Fq2, G2Affine};
-    use ark_groth16::{Groth16, Proof};
+    use ark_groth16::Proof;
     use ark_serialize::CanonicalDeserialize;
     assert_expected_prover();
     let setup = Setup::generate().unwrap();
@@ -274,7 +274,7 @@ fn e2e() {
     let proof = Proof::<Bn254>::deserialize_compressed(e.proof.as_slice()).unwrap();
     let k =
         ark_ed_on_bn254::EdwardsAffine::deserialize_compressed(e.commitment.as_slice()).unwrap();
-    let u = statement::Statement::new(
+    let mut inputs = statement::Statement::new(
         &req,
         &req.admit(verifier.digest()).unwrap(),
         true,
@@ -282,9 +282,9 @@ fn e2e() {
         Default::default(),
     )
     .public();
-    assert!(
-        !Groth16::<Bn254>::verify_proof(&verifier.prepared, &proof, &[u + Fr::from(1)]).unwrap()
-    );
+    assert!(verifier.accepts(&proof, &inputs).unwrap());
+    inputs[0] += Fr::from(1);
+    assert!(!verifier.accepts(&proof, &inputs).unwrap());
     for change in [
         |e: &mut Evidence| e.answer = !e.answer,
         |e: &mut Evidence| e.commitment[1] ^= 4,
@@ -344,14 +344,14 @@ fn ordered_profile_statement_context() {
         Default::default(),
     );
     // Independent Python hashlib calculation over EXACTX02, the seven
-    // length-prefixed v12 ASK strings and the fixed big-endian fields.
+    // length-prefixed v13 ASK strings and the fixed big-endian fields.
     // Split the SHA-256 digest into two big-endian limbs.
     // Both endpoints share the encoder, so a round trip cannot pin this.
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x456d394579af49ef076aa049b947e214_u128),
-            Fr::from(0x19d466a79d002c45faaae46b687b0f66_u128),
+            Fr::from(0x8adcfa9cdd9e5032d4a2673c270bb6a5_u128),
+            Fr::from(0x767d4e136b4ae23358c0770e4512cccc_u128),
         ]
     );
 }
@@ -448,7 +448,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     assert_eq!(
         malformed["proofMethod"][0]["parameters"]["profile"],
-        "algebra-bn254-v12"
+        "algebra-bn254-v13"
     );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
@@ -456,7 +456,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     // other request fields and the verifier pin match.
     let current = std::str::from_utf8(stored.bytes()).unwrap();
     let legacy = current.replace(PROFILE, "algebra-bn254-v10");
-    let other = current.replace(PROFILE, "algebra-bn254-v11");
+    let other = current.replace(PROFILE, "algebra-bn254-v12");
     assert_ne!(current, legacy);
     assert_ne!(current, other);
     for case in [
@@ -1024,14 +1024,21 @@ fn signed_schema_and_required_slot() {
     for change in [
         |r: &mut Relation| r.slots[0].selected = false,
         |r: &mut Relation| r.slots[0].schema ^= 1,
-        |r: &mut Relation| r.statement.schema_digest[0] += Fr::from(1),
-        |r: &mut Relation| r.statement.schema_digest[1] += Fr::from(1),
         |r: &mut Relation| r.statement.keys[0][4] += Fr::from(1),
         |r: &mut Relation| r.slots[0].count = 0,
     ] {
         let mut bad = r.clone();
         change(&mut bad);
         assert!(!satisfied(bad));
+    }
+    // The relation reads the schema through the authorization digests. The
+    // schema words themselves are bound by the first public input alone.
+    for i in 0..2 {
+        let mut bad = r.statement.clone();
+        bad.schema_digest[i] += Fr::from(1);
+        let (bad, good) = (bad.public(), r.statement.public());
+        assert_ne!(bad[0], good[0]);
+        assert_eq!(bad[1..], good[1..]);
     }
     for change in [
         |r: &mut Request| r.min_credentials = 2,
@@ -1093,27 +1100,59 @@ fn issuer_membership_and_padding() {
 }
 
 #[test]
-fn bounded_packing_and_zero_fill() {
-    use crate::r1cs::{pack, Wire};
+fn date_column_has_one_opening_and_an_exact_comparison() {
+    use crate::{r1cs::Wire, relation::scan};
     use ark_r1cs_std::prelude::*;
     use ark_relations::gr1cs::ConstraintSystem;
-    let check = |words: &[u64]| {
+    let run = |codes: &[u32], cutoff: u32| {
         let cs = ConstraintSystem::new_ref();
-        let block = words
-            .iter()
-            .map(|&x| Wire::new_witness(cs.clone(), || Ok(Fr::from(x))).unwrap())
-            .collect::<Vec<_>>();
-        let packed = pack(&block).unwrap();
-        (packed.value().unwrap(), cs.is_satisfied().unwrap())
+        let cutoff = Wire::new_input(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
+        let (digest, hit) = scan(&cs, codes, &cutoff).unwrap();
+        (
+            digest.value().unwrap(),
+            hit.value().unwrap(),
+            cs.is_satisfied().unwrap(),
+        )
     };
-    let (expected, ok) = check(&[20090524, 0]);
-    assert!(ok);
-    assert_eq!(check(&[20090524]), (expected, true));
-    assert_eq!(check(&[20090523, 1 << 32]), (expected, false));
-    for i in 0..7 {
-        let mut words = [0; 7];
-        words[i] = 1 << 32;
-        assert!(!check(&words).1);
+    let cutoff = 20090523;
+    // Every calendar code is comparable at both ends of the cutoff range.
+    for cutoff in [10101, cutoff, 99991231] {
+        for code in [0, 10101, 20090522, 20090523, 20090524, 99991231] {
+            for position in [0, 6, 7, 63] {
+                let mut codes = [0; 64];
+                codes[position] = code;
+                let (_, hit, ok) = run(&codes, cutoff);
+                assert!(ok);
+                assert_eq!(hit, code != 0 && code <= cutoff, "{code} {cutoff}");
+            }
+        }
+    }
+    // The gadget recomputes the issuer's digest, including literal padding.
+    let c = licence(1, &["2009-05-23", "2010-01-01"], false);
+    let opening = columns::open(&c).unwrap();
+    let (digest, hit, ok) = run(&opening.dates[..columns::CAPACITY], cutoff);
+    assert!(hit && ok);
+    assert_eq!(digest, opening.date_digest());
+    // Moving 2^32 between neighbours keeps the packed word. The digits
+    // leave the window of the comparison, on either side.
+    let word = |a: u64, b: u64| Fr::from(a) * Fr::from(1u64 << 32) + Fr::from(b);
+    assert_eq!(
+        word(20100101, 20090524),
+        word(20100100, 20090524 + (1 << 32))
+    );
+    for cutoff in [10101u32, 20090523, 99991231] {
+        for code in [
+            Fr::from(u64::from(cutoff) + (1 << 27) + 1),
+            Fr::from(cutoff) - Fr::from(1u64 << 27),
+            Fr::from(20090524u64 + (1 << 32)),
+            Fr::from(20090524) - Fr::from(1u64 << 32),
+        ] {
+            let cs = ConstraintSystem::new_ref();
+            let [code, cutoff] =
+                [code, Fr::from(cutoff)].map(|v| Wire::new_witness(cs.clone(), || Ok(v)).unwrap());
+            let _ = crate::r1cs::at_most(&code, &cutoff).unwrap();
+            assert!(!cs.is_satisfied().unwrap());
+        }
     }
 }
 
@@ -1149,30 +1188,32 @@ fn canonical_challenge_bits() {
 }
 
 #[test]
-fn canonical_commitment_bases_and_encoding() {
-    use crate::{
-        r1cs::{compressed, Point},
-        statement::BASES,
-        witness::encode,
-    };
+fn canonical_commitment_bases_and_coordinates() {
+    use crate::{statement::BASES, witness::encode};
     use ark_ec::{AffineRepr, CurveGroup};
-    use ark_r1cs_std::prelude::*;
-    use ark_relations::gr1cs::ConstraintSystem;
     for (i, base) in BASES.iter().enumerate() {
         let p = base.into_affine();
         assert!(!p.is_zero() && p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve());
         assert!(!BASES[..i].contains(base));
-        for p in [p, -p] {
-            let cs = ConstraintSystem::new_ref();
-            let k = Point::new_witness(cs.clone(), || Ok(p)).unwrap();
-            let [y, flag] = compressed(&k).unwrap();
-            let mut bytes = encode(&y.value().unwrap());
-            if flag.value().unwrap() == Fr::from(1) {
-                bytes[31] |= 128;
-            }
-            assert_eq!(bytes, encode(&p));
-            assert!(cs.is_satisfied().unwrap());
-        }
+    }
+    // Opposite points share y. Both coordinates are inputs, and the relation
+    // accepts neither the negated point nor one changed coordinate.
+    let req = request([1; 32]);
+    let c = imported(1, &["2009-05-23"], false);
+    let r = Relation::prepare(&req, &req.admit([1; 32]).unwrap(), &c).unwrap();
+    assert!(satisfied(r.clone()));
+    let k = r.statement.commitment;
+    let public = r.statement.public();
+    assert_eq!(public[public.len() - 2..], [k.x, k.y]);
+    assert_ne!(encode(&k), encode(&-k));
+    for change in [
+        |r: &mut Relation| r.statement.commitment = -r.statement.commitment,
+        |r: &mut Relation| r.statement.commitment.x += Fr::from(1),
+        |r: &mut Relation| r.statement.commitment.y += Fr::from(1),
+    ] {
+        let mut bad = r.clone();
+        change(&mut bad);
+        assert!(!satisfied(bad));
     }
 }
 
@@ -1193,7 +1234,10 @@ fn companion_signature_domains() {
 
 #[test]
 fn calendar_agreement() {
-    use crate::r1cs::{date, Bit, Wire};
+    use crate::{
+        r1cs::{at_most, calendar, Wire},
+        relation::scan,
+    };
     use ark_r1cs_std::prelude::*;
     use ark_relations::gr1cs::ConstraintSystem;
     use oxrdf::{Literal, NamedNode};
@@ -1217,12 +1261,21 @@ fn calendar_agreement() {
             let issuer = columns::date_code(&literal).ok();
             let code = year * 10000 + month * 100 + day;
             let cs = ConstraintSystem::new_ref();
-            let live = Bit::new_witness(cs.clone(), || Ok(true)).unwrap();
-            let through = Wire::new_witness(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
-            let (_, hit) = date(cs.clone(), code, &live, &through).unwrap();
+            let derived = calendar(&cs, code).unwrap();
             assert_eq!(cs.is_satisfied().unwrap().then_some(code), issuer, "{text}");
             if let Some(v) = issuer {
+                assert_eq!(derived.value().unwrap(), Fr::from(v), "{text}");
+                let through = Wire::new_witness(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
+                let hit = at_most(&derived, &through).unwrap();
                 assert_eq!(hit.value().unwrap(), v <= cutoff, "{text}");
+                assert!(cs.is_satisfied().unwrap());
+            }
+            // A code outside the calendar never yields a positive answer.
+            if issuer.is_none() && (1..=cutoff).contains(&code) {
+                let cs = ConstraintSystem::new_ref();
+                let through = Wire::new_witness(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
+                let _ = scan(&cs, &[code; 7], &through).unwrap();
+                assert!(!cs.is_satisfied().unwrap(), "{text}");
             }
         }
     }

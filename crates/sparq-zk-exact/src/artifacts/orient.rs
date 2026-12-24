@@ -30,8 +30,8 @@ pub(super) fn orient(t: &mut Template) {
         unreachable!("checked R1CS template");
     };
     let mut columns = vec![Column::default(); t.variables];
-    // The reduction appends the constant and public input on A.
-    for col in &mut columns[..2] {
+    // The reduction appends the constant and public inputs on A.
+    for col in &mut columns[..t.inputs] {
         col.original[0] = true;
         col.chosen[0] = true;
     }

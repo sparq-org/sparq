@@ -4,41 +4,49 @@ use super::*;
 use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};
 
 fn require(when: &Bit, valid: Bit) -> Result<()> {
-    Wire::from(when & !valid).require_zero()
+    Wire::from(!valid).require_zero_when(when)
+}
+
+// The one predicate of a page that is dedicated to it.
+pub(super) fn named(page: usize) -> Option<&'static str> {
+    PAGES.get(page).filter(|_| page != 0).map(|(name, _)| *name)
 }
 
 pub(super) fn row(profile: u64, page: usize, w: &[Wire], on: &Bit) -> Result<()> {
     let subject_iri = w[1].is_eq(&constant(IRI))?;
     let kind = |k| w[4].is_eq(&constant(k));
-    let numeric = kind(INT)? | kind(DEC)? | kind(DEC_ZERO)?;
+    // The kinds are distinct constants, so at most one of these bits is set
+    // and their sum is again a bit.
+    let numeric = Wire::from(kind(INT)?) + Wire::from(kind(DEC)?) + Wire::from(kind(DEC_ZERO)?);
     let compact = profile == SCHEMA;
     require(on, !kind(promotion::DOUBLE)?)?;
     require(on, &subject_iri | w[1].is_eq(&constant(BLANK))?)?;
-    for field in &w[2..5] {
-        require(on, field.is_neq(&constant(0))?)?;
+    // Named pages compare the predicate with a nonzero constant below.
+    for i in if named(page).is_some() { 3..5 } else { 2..5 } {
+        require(on, w[i].is_neq(&constant(0))?)?;
     }
     // A strict bound on both signs. The shift must exclude zero as
     // well as carrying no bits above the signed interval.
     let width = if compact { 96 } else { 123 };
-    let shifted = numeric.select(&w[5], &constant(0))? + Fr::from(1u128 << width);
+    let shifted = &numeric * &w[5] + Fr::from(1u128 << width);
     let _ = shifted.bounded_bits(width + 1)?;
     Wire::from(shifted.is_eq(&constant(0))?).require_zero()?;
 
-    let Some(&(name, _)) = PAGES.get(page).filter(|_| page != 0) else {
+    let Some(name) = named(page) else {
         require(&w[2].is_eq(&iri(BIRTH).id)?, kind(DATE)?)?;
         return require(
             &kind(OTHER)?,
             w[2].is_eq(&iri("https://w3id.org/security#publicKeyMultibase").id)?,
         );
     };
-    require(on, w[2].is_eq(&iri(name).id)?)?;
+    (&w[2] - &iri(name).id).require_zero_when(on)?;
     require(on, !kind(OTHER)?)?;
     if ground(name) || ordered_subject(page, profile) {
         require(on, subject_iri)?;
         require(on, !kind(BLANK)?)?;
     }
     if quantity(name, profile) {
-        require(on, numeric)?;
+        (constant(1) - &numeric).require_zero_when(on)?;
     }
     if account_iri(name, profile) {
         require(on, kind(IRI)?)?;

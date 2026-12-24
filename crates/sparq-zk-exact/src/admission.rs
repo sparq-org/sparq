@@ -1,6 +1,5 @@
 use crate::plan::{ExactQuery, Program, ResourceReport};
 use crate::{Digest, Error, Result};
-use oxrdf::NamedNode;
 use sha2::{Digest as _, Sha256};
 use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
