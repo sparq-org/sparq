@@ -1743,32 +1743,55 @@ fn subject_starts<const COL: usize>(
     mut len: usize,
 ) -> Option<[usize; 8]> {
     let keys: &[Id; 8] = keys.try_into().ok()?;
+    debug_assert!(keys.is_sorted());
     if rows.get(len - 1)?[COL] >= keys[7] {
         return None;
     }
     #[cfg(test)]
     indexed_probe_tests::GROUPED_SEEKS.set(true);
+    // Sorted probes can share a walk over block ends. Fall back to
+    // exponential search if the group spans too many blocks per key.
+    const BLOCK: usize = 32;
+    let limit = 4 * keys.len() * BLOCK;
+    if len >= BLOCK && rows.get(limit - 1).is_none_or(|row| row[COL] >= keys[7]) {
+        #[cfg(test)]
+        indexed_probe_tests::BLOCK_SEEKS.set(true);
+        let mut start = 0;
+        let mut starts = [0; 8];
+        for i in 0..8 {
+            while start + BLOCK < rows.len() && rows[start + BLOCK - 1][COL] < keys[i] {
+                start += BLOCK;
+            }
+            // Back up for a partial tail. Every extra row is below this key.
+            starts[i] = start.min(rows.len() - BLOCK);
+        }
+        return Some(lower_bounds::<COL>(keys, rows, starts, BLOCK));
+    }
     // Grow only to cover this group. The last key advances the cursor
     // past at least half the window, even when every lookup misses.
     while len < rows.len() && rows[len - 1][COL] < keys[7] {
         len *= 2;
     }
-    Some(lower_bounds::<COL>(keys, &rows[..len.min(rows.len())]))
+    Some(lower_bounds::<COL>(keys, rows, [0; 8], len.min(rows.len())))
 }
 
-/// Each key has its own interval in the same nonempty, sorted slice.
+/// Refine equal-width, nonempty search intervals in the same sorted slice.
 /// The queries themselves need not be ordered or distinct.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn lower_bounds<const COL: usize>(keys: &[Id; 8], rows: &[[Id; 3]]) -> [usize; 8] {
-    let mut len = rows.len();
+#[inline(always)]
+fn lower_bounds<const COL: usize>(
+    keys: &[Id; 8],
+    rows: &[[Id; 3]],
+    mut starts: [usize; 8],
+    mut len: usize,
+) -> [usize; 8] {
     // Keep all intervals the same width. On an odd split the halves
     // overlap at the midpoint. Resolve the final element separately.
     // Avoid a data-dependent branch between consecutive probes.
-    let mut starts = [0; 8];
     while len > 1 {
         let half = len / 2;
         for i in 0..8 {
@@ -1907,7 +1930,7 @@ fn project_unique_chain(
                     break;
                 }
                 // The last build key is hi, so each lower bound is in the slice.
-                let starts = lower_bounds::<1>(&objects, &keys.rows);
+                let starts = lower_bounds::<1>(&objects, &keys.rows, [0; 8], keys.rows.len());
                 for (&[_, s, o], pos) in group.iter().zip(starts) {
                     let [_, key, value] = keys.rows[pos];
                     if key == o && value != NO_ID {
@@ -2548,6 +2571,8 @@ mod indexed_probe_tests {
     thread_local! {
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static GROUPED_SEEKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static BLOCK_SEEKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static OBJECT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -3276,6 +3301,37 @@ mod indexed_probe_tests {
             let mut ids: Vec<_> = (0..n).rev().map(|i| 97 * i + 2).collect();
             ids.extend_from_within(..);
             check(ids, n >= 8);
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn sorted_probe_blocks_preserve_first_matches_and_decline_wide_gaps() {
+        // Equal subjects straddle block ends. The last block can overlap
+        // its predecessor, including when the final probe misses.
+        let rows: Vec<_> = (0..4099).map(|i| [1, 2 * (i / 5), i]).collect();
+        let check = |n: usize, keys: [Id; 8], blocked| {
+            let rows = &rows[..n];
+            BLOCK_SEEKS.take();
+            let starts = subject_starts::<1>(&keys, rows, 64).unwrap();
+            assert_eq!(BLOCK_SEEKS.take(), blocked, "{n} {keys:?}");
+            assert_eq!(starts, keys.map(|key| bind_seek(rows, 1, key)));
+        };
+        let boundary = rows[1023][1];
+        for last in [boundary, boundary + 1, Id::MAX] {
+            let keys = [0, 12, 12, 13, 24, 25, 38, last];
+            check(rows.len(), keys, last == boundary);
+        }
+        let mut seed = 93_u64;
+        for n in 65..1024 {
+            let mut keys = [0; 8];
+            for key in &mut keys {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *key = (seed >> 32) as Id % (rows[n - 1][1] + 3);
+            }
+            keys.sort_unstable();
+            keys[7] = keys[7].max(rows[63][1] + 1);
+            check(n, keys, true);
         }
     }
 
