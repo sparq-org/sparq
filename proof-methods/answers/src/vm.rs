@@ -128,7 +128,7 @@ impl ZkVm {
         }
     }
 
-    /// Native development control. Its separate IRI and disclosed mode cannot
+    /// Native development control. Its separate IRI cannot
     /// satisfy a request for a receipt. It sends public credentials for replay.
     pub fn development() -> Self {
         Self {
@@ -197,7 +197,7 @@ impl ProofMethod for ZkVm {
         } else {
             (
                 "urn:sparq:vcq:method:development-replay:v5",
-                Mode::Disclosed,
+                Mode::of_credentials(self.suite),
                 Disclosure::Credentials,
             )
         };

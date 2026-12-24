@@ -45,15 +45,21 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
-| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
-| `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
-| `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
-| `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
+| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. All available statements |
+| `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Revealed for `ecdsa-sd-2023`, hidden for `bbs-2023`. Authenticated subset |
+| `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Hidden, true ASK |
+| `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Hidden, single-witness ASK |
 | `zkrdf-matches:typed-v1` | `ZkRdfTypedMatches` | `zkrdf-matches-bbs-sha256-typed-v1` | Hidden, matches with typed casts |
-| `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
-| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
-| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
+| `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Hidden, individually authenticated matches |
+| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. Native replay with public evidence, no receipt |
+| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. Public credentials and salt, re-evaluated by the verifier |
 | `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
+
+The signature mode says who checks the issuer signatures. In hidden mode the
+verifier receives a proof that they are valid. In revealed mode it checks them
+itself. The mode does not say how much of a credential is shown. For that see
+`Declaration::disclosure`. Requests and presentations no longer accept
+`disclosed`. Regenerate those that used it, including zkRDF presentations.
 
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
 Use `.with_suite(suite)` on each adapter to select another V5 suite. For

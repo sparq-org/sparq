@@ -82,9 +82,22 @@ pub enum Rejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// The verifier receives a proof that the issuer signatures are valid.
     Hidden,
+    /// The verifier checks the issuer signatures itself, either from records
+    /// or on the credentials in the evidence.
     Revealed,
-    Disclosed,
+}
+
+impl Mode {
+    /// Mode of evidence that carries credentials under this suite. A derived
+    /// BBS proof hides the signature. Every other suite sends one to check.
+    pub(crate) fn of_credentials(suite: VmSuite) -> Self {
+        match suite {
+            VmSuite::Bbs2023 => Self::Hidden,
+            _ => Self::Revealed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

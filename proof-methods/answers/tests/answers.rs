@@ -384,13 +384,48 @@ fn zkrdf_refuses_empty_results_absence_and_unsupported_patterns() {
 }
 
 #[test]
+fn the_mode_says_who_checks_the_issuer_signatures() {
+    let development = ZkVm::development();
+    let replay_bbs = ZkVm::development().with_suite(VmSuite::Bbs2023);
+    let public_bbs = DisclosedReevaluation.with_suite(VmSuite::Bbs2023);
+    let revealed: [&dyn ProofMethod; 9] = [
+        &FullDisclosure,
+        &FullDisclosureMlDsa44,
+        &FullDisclosureEcdsa,
+        &FullDisclosureVcJwt,
+        &FullDisclosureEcdsaSd,
+        &FullDisclosureMerkle,
+        &SelectiveDisclosure,
+        &DisclosedReevaluation,
+        &development,
+    ];
+    let hidden: [&dyn ProofMethod; 8] = [
+        &FullDisclosureBbs,
+        &SelectiveDisclosureBbs,
+        &replay_bbs,
+        &public_bbs,
+        &ZkRdf,
+        &ZkRdfAskV3,
+        &ZkRdfMatches,
+        &ZkRdfTypedMatches,
+    ];
+    for (methods, mode) in [(&revealed[..], Mode::Revealed), (&hidden, Mode::Hidden)] {
+        for method in methods {
+            let declaration = method.declaration();
+            assert_eq!(declaration.mode, mode, "{}", declaration.iri);
+        }
+    }
+    assert!(serde_json::from_str::<Mode>(r#""disclosed""#).is_err());
+}
+
+#[test]
 fn zkrdf_checks_issuer_method_and_entire_offer_before_consumption() {
     let (wallet, keys) = bank();
     let query = "ASK { ?payment <https://bank.example/vocab#amount> ?n }";
     let req = request(query, &keys, &DISCLOSURE_METHODS);
     let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
     assert_eq!(p.method, "urn:sparq:vcq:method:zkrdf:v1");
-    assert_eq!(p.mode, Mode::Disclosed);
+    assert_eq!(p.mode, Mode::Hidden);
     assert_eq!(ZkRdf.declaration().suite, "zkrdf-bbs-sha256-v1");
     let store = Store::default();
     let v = verifier(&store);
@@ -1605,7 +1640,7 @@ fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
             request_digest: digest,
             challenge: req.challenge,
             audience: req.audience.clone(),
-            mode: Mode::Disclosed,
+            mode: Mode::Hidden,
             commitment: commitment.finalize().into(),
             result_kind: ResultKind::Contained,
             result: Answer::Ask(true),

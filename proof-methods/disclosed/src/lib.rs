@@ -59,8 +59,6 @@ pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation:v1";
 pub const METHOD_VERSION: u32 = 1;
 /// Kind of evidence, as named in the answer specification.
 pub const EVIDENCE_KIND: &str = "disclosed credentials";
-/// Signature mode this method uses.
-pub const SIGNATURE_MODE: &str = "disclosed";
 
 /// The `proof` member of a presentation under this method.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -178,7 +178,6 @@ impl Request {
             let name = match mode {
                 Mode::Hidden => "hidden",
                 Mode::Revealed => "revealed",
-                Mode::Disclosed => "disclosed",
             };
             emit("_:r", VCQ, "signatureMode", format!("<{VCQ}{name}>"));
         }

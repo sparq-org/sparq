@@ -177,10 +177,9 @@ impl<T: MaskedMethod> ProofMethod for T {
             suite: native.cryptosuite,
             profile: QueryProfile::PositiveDisclosed,
             result_kind: native.result_kind,
-            mode: match native.signature_mode {
-                "hidden" => Mode::Hidden,
-                _ => Mode::Disclosed,
-            },
+            // The older native declarations keep the word that their proofs
+            // sign. Every profile proves knowledge of the signatures.
+            mode: Mode::Hidden,
             disclosure: Disclosure::MaskedStatements,
             verification_key: vec![],
             parameters: BTreeMap::new(),

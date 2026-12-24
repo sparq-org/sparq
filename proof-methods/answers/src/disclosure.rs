@@ -574,13 +574,18 @@ impl ProofMethod for Reevaluation {
             Self::Full(_) => (QueryProfile::CredentialGraphs, ResultKind::Exact),
             Self::Selective(_) => (QueryProfile::PositiveDisclosed, ResultKind::Contained),
         };
+        let mode = match self {
+            Self::Full(suite) => Mode::of_credentials(*suite),
+            Self::Selective(SdCryptosuite::EcdsaSd2023) => Mode::Revealed,
+            Self::Selective(SdCryptosuite::Bbs2023) => Mode::Hidden,
+        };
         Declaration {
             iri,
             suite,
             disclosure,
             profile,
             result_kind,
-            mode: Mode::Disclosed,
+            mode,
             verification_key: vec![],
             parameters: BTreeMap::new(),
         }
