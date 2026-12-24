@@ -62,9 +62,13 @@ test("facets narrow the results, and every count follows the filters", async ({ 
 test("search matches labels and IRIs, whatever the case, and prefixed names", async ({ page }) => {
   const panel = await openBrowse(page);
   const search = panel.locator("[data-browse-search]");
-  await search.fill("ANN");
+  // In a label only, then in an IRI only.
+  await search.fill("mOUSER");
   await search.press("Enter");
-  await expect(total(panel)).toHaveText("1 resource");
+  await expect(panel.locator("[data-browse-results] [data-entity-link]")).toHaveText(["Mouser"]);
+  await search.fill("GENERIC");
+  await search.press("Enter");
+  await expect(panel.locator("[data-browse-results] [data-entity-link]")).toHaveText(["ex:generic"]);
   await search.fill("ex:generic");
   await search.press("Enter");
   await expect(panel.locator("[data-browse-filter]")).toHaveText(["contains: ex:generic"]);

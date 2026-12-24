@@ -17,7 +17,7 @@ export const EXPLORE_QUADS = `
   ex:owns rdfs:domain ex:Person ; rdfs:range ex:Animal .
   ex:rex a ex:Dog ; rdfs:label "Rex" .
   ex:fido a ex:Dog ; rdfs:label "Fido" .
-  ex:tom a ex:Cat ; rdfs:label "Tom" .
+  ex:tom a ex:Cat ; rdfs:label "Mouser" .
   ex:generic a ex:Animal .
   ex:ann a ex:Person ; rdfs:label "Ann"@en ; ex:owns ex:rex, ex:tom ; ex:livesIn ex:york ;
     ex:address [ ex:street "1 High Street" ; ex:town ex:york ] .
