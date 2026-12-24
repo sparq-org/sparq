@@ -26,6 +26,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  confidential-space-recipe:
+    name: Confidential Space recipe (offline)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Lint scripts
+        run: shellcheck deploy/gcp/confidential-space/*.sh
+
+      - name: Test release shim
+        run: python3 deploy/gcp/confidential-space/test_attested_kek.py
+
+      - name: Test scripts
+        run: python3 deploy/gcp/confidential-space/test_scripts.py
+
   helm-validate:
     name: Helm lint, render, and schema validation (advisory)
     runs-on: ubuntu-latest
