@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 
 import { importUrlDocument } from "./import-url.js";
 import type { FetchedRdfDocument } from "./file-decompress.js";
-import type { ImportRequest, ImportResult } from "@/lib/engine-context";
+import type { ImportRequest, ImportResult, TrackIngest } from "@/lib/engine-context";
 
 /** A stub fetch result. `contentType: null` models a server that sent no usable media type. */
 function fetched(
@@ -27,6 +27,8 @@ function fetched(
 ): FetchedRdfDocument {
   return { text, contentType, effectiveName, wasDecompressed: false };
 }
+
+const trackIngest: TrackIngest = (_label, work) => work(() => {});
 
 /** Records the request it was handed and reports a fixed engine outcome. */
 function recordingImporter(result: Partial<ImportResult> = {}) {
@@ -52,6 +54,7 @@ test("importUrlDocument: an RDF Content-Type decides the format", async () => {
     { mode: "add", preserveGraphs: true },
     {
       importRdf,
+      trackIngest,
       // The name says Turtle, the server says TriG — the server wins.
       fetchDocument: async () => fetched("<a> <b> <c> .", "application/trig", "data.ttl"),
     },
@@ -66,6 +69,7 @@ test("importUrlDocument: with no usable Content-Type the INNER archive name deci
     { mode: "add", preserveGraphs: true },
     {
       importRdf,
+      trackIngest,
       // Outer container is `.zip`; the decompressor reported the member as `data.nq`.
       fetchDocument: async () => fetched("<a> <b> <c> <g> .", "application/zip", "data.nq"),
     },
@@ -78,7 +82,7 @@ test("importUrlDocument: mode, preserveGraphs and the URL reach the importer unc
   await importUrlDocument(
     "  https://example.org/data.ttl  ",
     { mode: "replace", preserveGraphs: false },
-    { importRdf, fetchDocument: async () => fetched("body", null, "data.ttl") },
+    { importRdf, trackIngest, fetchDocument: async () => fetched("body", null, "data.ttl") },
   );
   const req = seen[0];
   assert.equal(req.kind, "url");
@@ -94,7 +98,7 @@ test("importUrlDocument: the recorded source is re-fetchable and reports the ENG
   const outcome = await importUrlDocument(
     "https://example.org/data.ttl",
     { mode: "add", preserveGraphs: true },
-    { importRdf, fetchDocument: async () => fetched("body", null, "data.ttl"), now: () => 1234 },
+    { importRdf, trackIngest, fetchDocument: async () => fetched("body", null, "data.ttl"), now: () => 1234 },
   );
 
   assert.equal(outcome.source.kind, "url");
@@ -117,6 +121,7 @@ test("importUrlDocument: an empty URL is rejected before any fetch", async () =>
         { mode: "add", preserveGraphs: true },
         {
           importRdf,
+          trackIngest,
           fetchDocument: async () => {
             fetches += 1;
             return fetched("body", null, "x.ttl");
@@ -137,6 +142,7 @@ test("importUrlDocument: a fetch failure propagates and nothing is imported", as
         { mode: "add", preserveGraphs: true },
         {
           importRdf,
+          trackIngest,
           fetchDocument: async () => {
             throw new Error("Fetch failed: HTTP 404 Not Found");
           },

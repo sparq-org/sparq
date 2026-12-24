@@ -47,7 +47,7 @@ function shortenGraph(iri: string | null): string {
 }
 
 function DatasetsTree() {
-  const { graphs, status, importRdf, snapshotStore, refreshDiskUsage } = useEngine();
+  const { graphs, status, importRdf, trackIngest, snapshotStore, refreshDiskUsage } = useEngine();
   // [OPUS-4.8] sq-ixc3.13 — the live Imports subgroup (WorkspaceSourceMeta) + the working
   // "+ Import" entry point that opens the Import drawer.
   const { sources, recordImport } = useWorkspace();
@@ -79,7 +79,7 @@ function DatasetsTree() {
         const outcome = await importUrlDocument(
           url,
           { mode: "add", preserveGraphs: true },
-          { importRdf },
+          { importRdf, trackIngest },
         );
         await recordImport(outcome.source, snapshotStore());
         refreshDiskUsage();
@@ -89,7 +89,7 @@ function DatasetsTree() {
         setRefetching(null);
       }
     },
-    [importRdf, recordImport, snapshotStore, refreshDiskUsage],
+    [importRdf, trackIngest, recordImport, snapshotStore, refreshDiskUsage],
   );
 
   return (

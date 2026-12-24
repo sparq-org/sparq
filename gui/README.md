@@ -113,10 +113,16 @@ behind the crate's opt-in `hdt` feature) — is decoded by the native engine (th
 wasm-tab ceiling) and handed back as N-Quads for the in-tab store to merge (named-graph-
 preserving). On the hosted web target, the drawer parses paste, file uploads, and URL responses in
 the in-tab WASM engine; compressed uploads and URL responses (`.gz` / `.zip` / `.zst` / `.bz2`)
-are decoded in the browser before parsing, while HDT remains native-only. A successful import
-records a `WorkspaceSourceMeta` + a workspace snapshot (the `sq-atb0` save/open cache). The full
-on-disk workspace persistence path activates once the shell grants the `fs` capability
-(`sq-ixc3.6`).
+are decoded in the browser before parsing, while HDT remains native-only. An import is
+described by the ingest meter (`lib/ingest-progress.ts`) while it runs: the current step, the
+measured time so far, and, only for a step with a known total, a percentage and a time left.
+Those steps are a file read or a same-origin download, gzip/ZIP decompression, an N-Triples /
+N-Quads parse in the tab (cut into slices of whole lines), and the native loader's file read,
+which it reports over a Tauri IPC channel. A Turtle, TriG or JSON-LD parse, a cross-origin
+download, zstd/bzip2 decompression and the merge into the store have no such total and stay
+indeterminate. A successful import records a `WorkspaceSourceMeta` + a workspace snapshot (the
+`sq-atb0` save/open cache). The full on-disk workspace persistence path activates once the shell
+grants the `fs` capability (`sq-ixc3.6`).
 
 For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK in the Query tool routes to the
 native `query_service` command (behind the crate's opt-in `federation` feature, which forwards to

@@ -16,3 +16,19 @@ export function yieldToBrowser(): Promise<void> {
     port2.postMessage(null);
   });
 }
+
+/**
+ * Resolve once the browser has had the chance to paint what has changed so far. Call it before
+ * long synchronous work, or the last state the user sees is the one before it.
+ */
+export function nextPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    // A hidden tab gets no animation frames, and there is nothing to paint then either.
+    const fallback = setTimeout(done, 100);
+    function done() {
+      clearTimeout(fallback);
+      resolve();
+    }
+    requestAnimationFrame(() => void yieldToBrowser().then(done));
+  });
+}

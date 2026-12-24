@@ -313,6 +313,9 @@ const rdfText = new TextDecoder().decode(bytes);
 // Route rdfText using innerName (for example, "dataset.nt") and record codec if useful.
 ```
 
+For a progress bar, pass `(done, total) => …` as the fourth argument: it counts the compressed bytes
+taken in for gzip and deflated ZIP members. zstd and bzip2 decode in one step and never call it.
+
 ZIP selects the first RDF-looking STORED or DEFLATE member and reports its member name. Encrypted
 ZIP, ZIP64, unsupported ZIP methods, zstd dictionary frames, and malformed streams reject rather
 than returning undecoded bytes. Browser gzip follows `DecompressionStream` semantics; do not rely

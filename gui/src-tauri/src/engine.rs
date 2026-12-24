@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sparq_core::Graph;
+use tauri::ipc::JavaScriptChannelId;
 
 /// [OPUS-4.8] sq-w2sod — the single GENERIC error the native disk loader returns for ANY
 /// open/read/authorisation failure. It carries NO OS error string, NO errno, and NO path, so a
@@ -163,11 +164,60 @@ fn to_loaded_document(graph: &Graph, format: String) -> LoadedDocument {
     }
 }
 
+/// How far a [`load_path`] call has got, sent to the webview over an IPC channel.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LoadProgress {
+    /// `read` while bytes come off the disk (decompression, and for N-Triples the parse, run
+    /// along with it); `parse` for the rest, which has no measurable end.
+    pub phase: &'static str,
+    /// File bytes read so far, as stored on disk (so before decompression).
+    pub done: u64,
+    /// The file size, or `None` where no total is known.
+    pub total: Option<u64>,
+}
+
+/// The smallest part [`CountingReader`] cuts a read into.
+const MIN_READ: usize = 64 << 10;
+
+/// Counts the bytes read through it. Reports at most once per thousandth of the file, which
+/// bounds the messages however large the file is.
+struct CountingReader<R, F> {
+    inner: R,
+    done: u64,
+    total: u64,
+    reported: u64,
+    report: F,
+}
+
+impl<R: std::io::Read, F: Fn(LoadProgress)> std::io::Read for CountingReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // The N-Triples pipeline asks for blocks of tens of megabytes; hand them out in parts so
+        // that there is something to report along the way.
+        let limit = buf.len().min(
+            usize::try_from(self.total / 1000)
+                .unwrap_or(usize::MAX)
+                .max(MIN_READ),
+        );
+        let n = self.inner.read(&mut buf[..limit])?;
+        self.done += n as u64;
+        if n > 0 && self.done - self.reported >= self.total / 1000 {
+            self.reported = self.done;
+            (self.report)(LoadProgress {
+                phase: "read",
+                done: self.done,
+                // A file that grew while being read no longer has a known size.
+                total: (self.done <= self.total).then_some(self.total),
+            });
+        }
+        Ok(n)
+    }
+}
+
 /// Decode an in-memory RDF document and return it as N-Quads for the in-tab store to merge.
 /// The PASTE path: a document typed/pasted into the drawer. Mirrors [`load_path`]'s output so
 /// the frontend's merge logic is one branch. Returns the whole dataset as N-Quads, the count,
-/// and the (echoed) format.
-#[tauri::command]
+/// and the (echoed) format. `(async)` keeps the parse off the main thread.
+#[tauri::command(async)]
 pub fn load_text(
     text: String,
     format: String,
@@ -188,8 +238,9 @@ pub fn load_text(
 /// controls can add to the approved set. This replaces the frontend's direct `plugin:dialog|open`
 /// call, letting us drop the `dialog:allow-open` capability grant and shrink the invocable
 /// surface. `blocking_pick_files` runs the dialog on the OS thread and blocks this command's
-/// worker until the user confirms/cancels; a cancel returns an empty list.
-#[tauri::command]
+/// worker until the user confirms/cancels; a cancel returns an empty list. `(async)` is what gives
+/// the command a worker: on the main thread the blocking dialog would deadlock the event loop.
+#[tauri::command(async)]
 pub fn pick_rdf_files(
     app: tauri::AppHandle,
     state: tauri::State<'_, EngineState>,
@@ -247,14 +298,26 @@ pub fn pick_rdf_files(
 /// through [`pick_rdf_files`] (recorded canonicalised in [`EngineState`]); any other path, and
 /// any open/read/parse failure, returns the single GENERIC [`LOAD_FAILED_MESSAGE`] (no OS detail,
 /// no path echo) so it cannot be used as a filesystem existence/permission oracle. Fails closed.
-#[tauri::command]
-pub fn load_path(
+/// Nothing is sent to `on_progress` before the path has been authorised.
+///
+/// `(async)` runs the load on a worker thread: on the main thread it would freeze the window, and
+/// the progress messages would only be delivered once the load had finished.
+#[tauri::command(async)]
+pub fn load_path<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: tauri::State<'_, EngineState>,
     path: String,
     format: String,
     preserve_graphs: bool,
+    on_progress: Option<JavaScriptChannelId>,
 ) -> Result<LoadedDocument, String> {
-    load_approved_path(&state, &path, &format, preserve_graphs)
+    let channel = on_progress.map(|id| id.channel_on::<R, LoadProgress>(webview));
+    load_approved_path(&state, &path, &format, preserve_graphs, move |progress| {
+        if let Some(channel) = &channel {
+            // A webview that no longer listens must not fail the load.
+            let _ = channel.send(progress);
+        }
+    })
 }
 
 /// The gated load body, factored out of the [`load_path`] command so it can be unit-tested
@@ -268,6 +331,7 @@ fn load_approved_path(
     path: &str,
     format: &str,
     preserve_graphs: bool,
+    report: impl Fn(LoadProgress) + Clone + Send + 'static,
 ) -> Result<LoadedDocument, String> {
     // Fail closed: only a path the user actually picked through the native dialog this session is
     // loadable. Everything else is rejected with the SAME generic error as any other failure, so
@@ -286,18 +350,35 @@ fn load_approved_path(
     // a build without the `hdt` feature reports the actionable rebuild hint rather than
     // silently mis-parsing the binary as Turtle.
     if format == "hdt" || lower.ends_with(".hdt") || lower.ends_with(".hdt.gz") {
+        report(LoadProgress {
+            phase: "parse",
+            done: 0,
+            total: None,
+        });
         return load_hdt(path);
     }
 
-    let graph = decode_file_to_graph(path, format, preserve_graphs)?;
+    let graph = decode_file_to_graph(path, format, preserve_graphs, report)?;
     Ok(to_loaded_document(&graph, format.to_string()))
 }
 
 /// Open a (possibly compressed) file as a streaming reader. Mirrors the CLI's `open_reader`
 /// codec matrix (crates/sparq-cli/src/main.rs): a `.gz` is MultiGzDecoder, a `.bz2` is
 /// MultiBzDecoder, a `.zst`/`.zstd` is the zstd stream decoder, anything else is the raw file.
-fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+/// Progress is counted below the decompressor: those are the only bytes whose total is known.
+fn open_reader(
+    path: &str,
+    report: impl Fn(LoadProgress) + Send + 'static,
+) -> std::io::Result<Box<dyn std::io::Read + Send>> {
     let file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let file = CountingReader {
+        inner: file,
+        done: 0,
+        total,
+        reported: 0,
+        report,
+    };
     let lower = path.to_ascii_lowercase();
     Ok(if lower.ends_with(".gz") {
         Box::new(flate2::read::MultiGzDecoder::new(file))
@@ -310,23 +391,35 @@ fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
     })
 }
 
-/// Decode a non-HDT file into a `Graph`. N-Triples streams block-by-block through the parallel
-/// pipelined parser (no whole-decompressed copy held in RAM); the other formats need the whole
-/// document buffered for the statement splitter. This mirrors the CLI's `load_quiet` shape.
-fn decode_file_to_graph(path: &str, format: &str, preserve_graphs: bool) -> Result<Graph, String> {
+/// Decode a non-HDT file into a `Graph`. N-Triples (which has no named graphs to preserve) streams
+/// block-by-block through the parallel pipelined parser (no whole-decompressed copy held in RAM);
+/// the other formats need the whole document buffered for the statement splitter. This mirrors
+/// the CLI's `load_quiet` shape.
+fn decode_file_to_graph(
+    path: &str,
+    format: &str,
+    preserve_graphs: bool,
+    report: impl Fn(LoadProgress) + Clone + Send + 'static,
+) -> Result<Graph, String> {
     // Every failure edge below maps to the SAME generic error (the OS detail is logged
     // server-side, not returned) so a caller cannot distinguish "does not exist" from
     // "permission denied" from "not valid RDF" — closing the oracle (sq-w2sod).
-    if matches!(format, "ntriples" | "n-triples") && !preserve_graphs {
-        let reader = open_reader(path).map_err(|e| log_load_failure("open", &e.to_string()))?;
+    let mut reader =
+        open_reader(path, report.clone()).map_err(|e| log_load_failure("open", &e.to_string()))?;
+    if matches!(format, "ntriples" | "n-triples") {
         return Graph::load_reader_parallel(reader, format)
             .map_err(|e| log_load_failure("parse", &e));
     }
     use std::io::Read;
     let mut text = String::new();
-    open_reader(path)
-        .and_then(|mut r| r.read_to_string(&mut text))
+    reader
+        .read_to_string(&mut text)
         .map_err(|e| log_load_failure("read", &e.to_string()))?;
+    report(LoadProgress {
+        phase: "parse",
+        done: 0,
+        total: None,
+    });
     parse_graph(&text, format, preserve_graphs).map_err(|e| log_load_failure("parse", &e))
 }
 
@@ -428,7 +521,7 @@ mod tests {
         let state = EngineState::new();
         // Approve the pick exactly as the dialog flow would, then load it.
         let approved = state.approve(&path).expect("canonicalise + approve");
-        let doc = load_approved_path(&state, &approved, "ntriples", false)
+        let doc = load_approved_path(&state, &approved, "ntriples", false, |_| {})
             .expect("ntriples file loads");
         assert_eq!(doc.count, 1);
         assert!(doc.nquads.contains("http://example.org/a"));
@@ -449,7 +542,7 @@ mod tests {
         let state = EngineState::new();
         let approved = state.approve(&path).expect("canonicalise + approve");
         // The frontend strips the .gz suffix to derive the format; the loader sniffs .gz itself.
-        let doc = load_approved_path(&state, &approved, "ntriples", false)
+        let doc = load_approved_path(&state, &approved, "ntriples", false, |_| {})
             .expect("gzip file decodes + parses natively");
         assert_eq!(doc.count, 1);
         assert!(doc.nquads.contains("http://example.org/b"));
@@ -468,12 +561,9 @@ mod tests {
         std::fs::write(&path, TTL).expect("write nt file");
         let state = EngineState::new(); // nothing approved
 
-        let err = load_approved_path(
-            &state,
-            &path.to_string_lossy(),
-            "ntriples",
-            false,
-        )
+        let err = load_approved_path(&state, &path.to_string_lossy(), "ntriples", false, |_| {
+            panic!("an unauthorised path must report nothing")
+        })
         .expect_err("an un-approved path must be rejected");
 
         // Fail closed with the EXACT generic message — no path, no OS detail.
@@ -497,14 +587,105 @@ mod tests {
             "/definitely/not/a/real/path/data.nt",
             "ntriples",
             false,
+            |_| panic!("an unauthorised path must report nothing"),
         )
         .expect_err("a missing / un-approved file is an Err");
 
         assert_eq!(err, LOAD_FAILED_MESSAGE, "exact generic message");
         // Assert the oracle is CLOSED: no path echo, no errno/OS-detail leakage.
-        for leak in ["/definitely", "data.nt", "No such file", "os error", "cannot open"] {
-            assert!(!err.contains(leak), "generic error must not contain {leak:?}: {err}");
+        for leak in [
+            "/definitely",
+            "data.nt",
+            "No such file",
+            "os error",
+            "cannot open",
+        ] {
+            assert!(
+                !err.contains(leak),
+                "generic error must not contain {leak:?}: {err}"
+            );
         }
+    }
+
+    /// Write `bytes` to a fresh temp file, load it, and return the outcome plus every report.
+    fn load_reporting(
+        name: &str,
+        bytes: &[u8],
+        format: &str,
+    ) -> (Result<LoadedDocument, String>, Vec<LoadProgress>) {
+        let dir = std::env::temp_dir().join(format!("sparq-gui-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mk tmp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write file");
+        let state = EngineState::new();
+        let approved = state.approve(&path).expect("approve");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let doc = load_approved_path(&state, &approved, format, true, move |p| {
+            tx.send(p).expect("receiver alive")
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        (doc, rx.iter().collect())
+    }
+
+    /// `n` N-Triples lines whose blank nodes link across the whole document.
+    fn linked_ntriples(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("_:n{i} <http://example.org/next> _:n{} .\n", (i + 1) % n))
+            .collect()
+    }
+
+    #[test]
+    fn loading_reports_the_bytes_read_over_the_file_size() {
+        let text = linked_ntriples(50_000);
+        for format in ["ntriples", "turtle"] {
+            let (doc, reports) = load_reporting("progress.rdf", text.as_bytes(), format);
+            assert_eq!(doc.expect("loads").count, 50_000);
+            let reads: Vec<_> = reports.iter().filter(|p| p.phase == "read").collect();
+            assert!(reads.len() > 2, "{format}: {reports:?}");
+            assert!(reads.len() <= 1_001, "{format}: {} messages", reads.len());
+            assert!(reads.windows(2).all(|w| w[0].done < w[1].done));
+            assert!(reads.iter().all(|p| p.total == Some(text.len() as u64)));
+            // The buffered formats still have the parse ahead of them: no made-up share of it.
+            let last = reports.last().expect("reported");
+            assert_eq!(
+                (last.phase, last.total),
+                match format {
+                    "turtle" => ("parse", None),
+                    _ => ("read", Some(text.len() as u64)),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn progress_of_a_compressed_file_counts_compressed_bytes() {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(linked_ntriples(50_000).as_bytes())
+            .expect("gz write");
+        let gz = enc.finish().expect("gz finish");
+        let (doc, reports) = load_reporting("progress.nt.gz", &gz, "ntriples");
+        assert_eq!(doc.expect("loads").count, 50_000);
+        assert!(!reports.is_empty());
+        assert!(reports
+            .iter()
+            .all(|p| p.total == Some(gz.len() as u64) && p.done <= gz.len() as u64));
+    }
+
+    #[test]
+    fn a_file_that_outgrows_its_size_reports_no_total() {
+        use std::io::Read;
+        let reports = std::cell::RefCell::new(Vec::new());
+        let mut reader = CountingReader {
+            inner: std::io::repeat(b'x').take(10),
+            done: 0,
+            total: 4,
+            reported: 0,
+            report: |p: LoadProgress| reports.borrow_mut().push((p.done, p.total)),
+        };
+        let mut buf = [0; 4];
+        while reader.read(&mut buf).expect("reads") > 0 {}
+        assert_eq!(*reports.borrow(), [(4, Some(4)), (8, None), (10, None)]);
     }
 
     #[test]
@@ -547,7 +728,7 @@ mod tests {
         std::fs::write(&path, b"not really hdt").expect("write stub .hdt");
         let state = EngineState::new();
         let approved = state.approve(&path).expect("approve");
-        let err = load_approved_path(&state, &approved, "hdt", false)
+        let err = load_approved_path(&state, &approved, "hdt", false, |_| {})
             .expect_err("HDT in a lean build is an Err");
         assert!(err.contains("--features hdt"), "got: {err}");
         let _ = std::fs::remove_dir_all(&dir);

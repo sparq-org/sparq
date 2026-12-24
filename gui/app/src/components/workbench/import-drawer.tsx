@@ -62,7 +62,12 @@ import {
 
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { useEngine, type ImportKind, type ImportMode } from "@/lib/engine-context";
+import {
+  useEngine,
+  type ImportKind,
+  type ImportMode,
+  type TrackIngest,
+} from "@/lib/engine-context";
 import {
   runImportBatch,
   summariseImportedBatch,
@@ -86,6 +91,7 @@ import { maybeDecompressFile } from "@/lib/file-decompress";
 // [OPUS-5] sq-ixc3.13 — the URL ingest step, shared with the rail's re-fetch action.
 import { importUrlDocument } from "@/lib/import-url";
 import type { WorkspaceSourceMeta } from "@sparq/client";
+import { IngestMeter } from "@/components/workbench/ingest-meter";
 
 // ── Open-state context (so the rail / top bar / Cmd-K can open the drawer) ─────────────────────
 
@@ -199,7 +205,7 @@ function ImportDrawer({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const { importRdf, snapshotStore, refreshDiskUsage } = useEngine();
+  const { importRdf, trackIngest, snapshotStore, refreshDiskUsage } = useEngine();
   const { recordImport } = useWorkspace();
   const native = hasNativeLoader();
 
@@ -403,9 +409,9 @@ function ImportDrawer({
     // `import-url.ts`, shared with the rail's RE-FETCH of a recorded URL source, so the same URL
     // can never be parsed one way on import and another way on refresh.
     void finishImport("url", () =>
-      importUrlDocument(target, { mode, preserveGraphs }, { importRdf }),
+      importUrlDocument(target, { mode, preserveGraphs }, { importRdf, trackIngest }),
     );
-  }, [url, finishImport, importRdf, mode, preserveGraphs]);
+  }, [url, finishImport, importRdf, trackIngest, mode, preserveGraphs]);
 
   // ── PASTE ────────────────────────────────────────────────────────────────────────────────────
 
@@ -563,6 +569,8 @@ function ImportDrawer({
               </p>
             )}
 
+            <IngestMeter className="min-w-0 text-xs" />
+
             <Button className="w-full" disabled={importDisabled} onClick={onImport}>
               {busy ? (
                 <>
@@ -628,12 +636,15 @@ function DrawerTab({
  * (sq-ljc12) Keeps `effectiveName` so the caller guesses the RDF format from the archive's INNER
  * document (`bundle.zip` → member `data.nq` → nquads), not the container's extension.
  */
-async function readFilesWithDecompress(files: File[]): Promise<WebUploadResult> {
+async function readFilesWithDecompress(
+  files: File[],
+  trackIngest: TrackIngest,
+): Promise<WebUploadResult> {
   const accepted: WebUploadFile[] = [];
   const rejected: RejectedFile[] = [];
   for (const file of files) {
     try {
-      const decoded = await maybeDecompressFile(file);
+      const decoded = await trackIngest(file.name, (report) => maybeDecompressFile(file, report));
       accepted.push({
         name: file.name,
         text: decoded.text,
@@ -667,6 +678,7 @@ function WebFilePane({
   fileStatuses: Record<string, FileItemStatus>;
   busy: boolean;
 }) {
+  const { trackIngest } = useEngine();
   // Stable <input type="file"> in the DOM so Playwright setInputFiles() can target it.
   // The Dropzone "Browse files…" button uses pickTextFiles (a dynamic hidden input) for the
   // keyboard/mouse path. This input is an additional test-accessible hook and accessible label.
@@ -688,10 +700,10 @@ function WebFilePane({
       // [SONNET-4.6] sq-1y04h — readFilesWithDecompress routes each file through
       // maybeDecompressFile (binary read + codec detection + decode) before handing text to
       // the RDF parser; uncompressed files fall through with File.arrayBuffer() semantics.
-      const result = await readFilesWithDecompress(fileArr);
+      const result = await readFilesWithDecompress(fileArr, trackIngest);
       onIngest(result);
     },
-    [onIngest],
+    [onIngest, trackIngest],
   );
 
   // [SONNET-4.6] sq-1y04h — custom drag handlers that bypass the text-read path.
@@ -741,10 +753,10 @@ function WebFilePane({
     } else {
       files.push(...Array.from(e.dataTransfer.files ?? []));
     }
-    void readFilesWithDecompress(files).then((res) => {
+    void readFilesWithDecompress(files, trackIngest).then((res) => {
       onIngest({ accepted: res.accepted, rejected: [...rejected, ...res.rejected] });
     });
-  }, [busy, onIngest]);
+  }, [busy, onIngest, trackIngest]);
 
   const handleBrowse = React.useCallback(async () => {
     // pickTextFiles opens a file picker; we then re-read the File objects as binary so

@@ -203,3 +203,61 @@ for (const { file, codec, inner, format, text } of NON_GZIP_CASES) {
     assert.strictEqual(guessFormat(result.effectiveName), format);
   });
 }
+
+// ── Progress: a total is reported only where one is known ────────────────────────────────────
+
+type Report = [phase: string, done: number | undefined, total: number | null | undefined];
+
+function recorder() {
+  const reports: Report[] = [];
+  return {
+    reports,
+    report: (...entry: Report) => void reports.push(entry),
+  };
+}
+
+test("reading and inflating a picked file report bytes over the file size", async () => {
+  // Incompressible text, so that the compressed file spans several chunks.
+  const text = Array.from({ length: 20_000 }, (_, i) => `<urn:${(i * 2654435761) % 2 ** 32}>`).join();
+  const bytes = gzipSync(text);
+  const { reports, report } = recorder();
+  const result = await maybeDecompressFile(new File([new Uint8Array(bytes)], "d.nt.gz"), report);
+  assert.equal(result.text, text);
+  for (const phase of ["read", "decompress"]) {
+    const steps = reports.filter((entry) => entry[0] === phase);
+    assert.ok(steps.every((entry) => entry[2] === bytes.length), phase);
+    assert.equal(steps.at(-1)?.[1], bytes.length, phase);
+  }
+});
+
+const PART = new TextEncoder().encode(SAMPLE_NT);
+
+for (const [name, headers, type, total] of [
+  ["a same-origin response", {}, "basic", 2 * PART.length],
+  // The length counts bytes on the wire; the body arrives already decoded.
+  ["a response with Content-Encoding", { "content-encoding": "gzip" }, "basic", null],
+  // Whether it was encoded is not exposed to the page.
+  ["a cross-origin response", {}, "cors", null],
+] as const) {
+  test(`a download reports ${total === null ? "no total" : "its total"} for ${name}`, async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(PART);
+        controller.enqueue(PART);
+        controller.close();
+      },
+    });
+    const response = new Response(body, {
+      headers: { "content-length": String(2 * PART.length), ...headers },
+    });
+    Object.defineProperty(response, "type", { value: type });
+    const { reports, report } = recorder();
+    const document = await fetchRdfDocument("https://example.org/d.nt", async () => response, report);
+    assert.equal(document.text, SAMPLE_NT + SAMPLE_NT);
+    assert.deepEqual(reports, [
+      ["download", 0, total],
+      ["download", PART.length, total],
+      ["download", 2 * PART.length, total],
+    ]);
+  });
+}

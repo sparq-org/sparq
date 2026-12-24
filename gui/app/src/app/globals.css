@@ -328,6 +328,9 @@
     box-shadow: 0 0 8px var(--teal-glow);
     animation: sq-ingest-sweep 1.1s ease-in-out infinite;
   }
+  .sq-ingest-fill[data-determinate] {
+    animation: none;
+  }
   @keyframes sq-ingest-sweep {
     0% {
       transform: translateX(-120%);

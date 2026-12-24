@@ -116,11 +116,14 @@ function innerNameForSource(name: string): string | null {
   return inner.length > 0 ? inner : null;
 }
 
-async function collectStream(
+/** Collects a byte stream, passing the running byte count to `onBytes`, from 0 on. */
+export async function collectByteStream(
   stream: ReadableStream<Uint8Array>,
+  onBytes?: (done: number) => void,
 ): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   let total = 0;
+  onBytes?.(total);
   const reader = stream.getReader();
   for (;;) {
     const { done, value } = await reader.read();
@@ -128,6 +131,7 @@ async function collectStream(
     if (value) {
       chunks.push(value);
       total += value.length;
+      onBytes?.(total);
     }
   }
   const output = new Uint8Array(total);
@@ -139,21 +143,35 @@ async function collectStream(
   return output;
 }
 
+/** Told how many of the `total` compressed bytes the decoder has taken in so far. */
+export type DecompressProgress = (done: number, total: number) => void;
+
 async function inflate(
   bytes: Uint8Array,
   format: "gzip" | "deflate-raw",
+  onProgress?: DecompressProgress,
 ): Promise<Uint8Array> {
   if (typeof DecompressionStream === "undefined") {
     throw new Error(
       `${format} decompression requires the browser DecompressionStream API.`,
     );
   }
+  let consumed = 0;
+  // Counted on the way in: the decoded size is not known until the end.
+  const counter = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+      consumed += chunk.byteLength;
+      onProgress?.(consumed, bytes.byteLength);
+    },
+  });
   const stream = new Blob([bytes as BlobPart])
     .stream()
+    .pipeThrough(counter)
     .pipeThrough(
       new DecompressionStream(format),
     ) as unknown as ReadableStream<Uint8Array>;
-  return collectStream(stream);
+  return collectByteStream(stream);
 }
 
 async function decodeZstd(bytes: Uint8Array): Promise<Uint8Array> {
@@ -270,6 +288,7 @@ function isRdfMember(name: string): boolean {
 async function readZipEntry(
   bytes: Uint8Array,
   entry: ZipEntry,
+  onProgress?: DecompressProgress,
 ): Promise<Uint8Array> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const offset = entry.localHeaderOffset;
@@ -293,7 +312,7 @@ async function readZipEntry(
   }
   const compressed = bytes.subarray(dataStart, dataEnd);
   if (entry.method === 0) return compressed.slice();
-  if (entry.method === 8) return inflate(compressed, "deflate-raw");
+  if (entry.method === 8) return inflate(compressed, "deflate-raw", onProgress);
   throw new Error(
     `Unsupported zip compression method ${entry.method} for "${entry.name}" — ` +
       "only STORED and DEFLATE are supported.",
@@ -302,6 +321,7 @@ async function readZipEntry(
 
 async function unzipFirstRdfMember(
   bytes: Uint8Array,
+  onProgress?: DecompressProgress,
 ): Promise<{ bytes: Uint8Array; innerName: string }> {
   const files = readCentralDirectory(bytes).filter(
     (entry) => !entry.name.endsWith("/"),
@@ -310,7 +330,7 @@ async function unzipFirstRdfMember(
     throw new Error("Zip contains only directories, no files.");
   const selected = files.find((entry) => isRdfMember(entry.name)) ?? files[0];
   return {
-    bytes: await readZipEntry(bytes, selected),
+    bytes: await readZipEntry(bytes, selected, onProgress),
     innerName: selected.name,
   };
 }
@@ -322,23 +342,27 @@ async function unzipFirstRdfMember(
  *
  * gzip and ZIP use native browser APIs. zstd and bzip2 load `fzstd` and
  * `seek-bzip`, respectively, through lazy ESM `import()` calls on first use.
+ *
+ * `onProgress` is called for gzip and deflated ZIP members only: the zstd and bzip2 decoders run
+ * in one synchronous call that reveals nothing until it returns.
  */
 export async function decompressDatasetBytes(
   bytes: Uint8Array,
   sourceName = "",
   codec?: DatasetCompressionCodec,
+  onProgress?: DecompressProgress,
 ): Promise<DecompressedDatasetBytes> {
   const resolved =
     codec ?? sniffDatasetCodec(bytes) ?? datasetCodecFromName(sourceName);
   switch (resolved) {
     case "gzip":
       return {
-        bytes: await inflate(bytes, "gzip"),
+        bytes: await inflate(bytes, "gzip", onProgress),
         codec: resolved,
         innerName: innerNameForSource(sourceName),
       };
     case "zip": {
-      const decoded = await unzipFirstRdfMember(bytes);
+      const decoded = await unzipFirstRdfMember(bytes, onProgress);
       return { ...decoded, codec: resolved };
     }
     case "zstd":

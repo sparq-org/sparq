@@ -58,12 +58,23 @@ export interface DiskUsage {
 /** Re-export the runtime detector so callers need only one import. */
 export { isTauriRuntime };
 
+/** One progress report of `load_path` (engine.rs `LoadProgress`): bytes of the file as stored. */
+export interface LoadProgress {
+  phase: "read" | "parse";
+  done: number;
+  total: number | null;
+}
+
 /** The IPC invoker shape `window.__TAURI__.core.invoke` exposes. */
 type TauriInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
 /** The subset of the injected `window.__TAURI__` global this module reads. */
 interface TauriGlobal {
-  core?: { invoke?: TauriInvoke };
+  core?: {
+    invoke?: TauriInvoke;
+    /** An ordered message stream from a command to the webview, passed as a command argument. */
+    Channel?: new (onmessage: (message: unknown) => void) => unknown;
+  };
 }
 
 /** Read the injected Tauri global (present only inside the desktop webview), or `null`. */
@@ -116,15 +127,25 @@ export async function pickRdfFile(): Promise<string[]> {
  * picked through the native dialog, which the Rust side recorded as approved). Any other path — and
  * any open/read/parse failure — throws the SAME generic error string (no OS detail, no path echo),
  * so this cannot be used as a filesystem existence/permission oracle.
+ *
+ * `onProgress` receives what the Rust loader has measured so far.
  */
 export async function nativeLoadPath(
   path: string,
   format: string,
   preserveGraphs: boolean,
+  onProgress?: (progress: LoadProgress) => void,
 ): Promise<LoadedDocument | null> {
   const invoke = tauriInvoke();
   if (!invoke) return null;
-  return invoke<LoadedDocument>("load_path", { path, format, preserveGraphs });
+  const Channel = tauriGlobal()?.core?.Channel;
+  return invoke<LoadedDocument>("load_path", {
+    path,
+    format,
+    preserveGraphs,
+    onProgress:
+      onProgress && Channel ? new Channel((message) => onProgress(message as LoadProgress)) : null,
+  });
 }
 
 /**
