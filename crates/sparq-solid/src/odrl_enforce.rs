@@ -224,6 +224,15 @@ impl OdrlEnforcement {
         }
     }
 
+    pub(crate) fn remove_asset_membership(&mut self, asset: &str, collection: &str) {
+        if let Some(memberships) = self.asset_memberships.get_mut(asset) {
+            memberships.retain(|c| c != collection);
+            if memberships.is_empty() {
+                self.asset_memberships.remove(asset);
+            }
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.policies.clear();
         self.change_policies.clear();

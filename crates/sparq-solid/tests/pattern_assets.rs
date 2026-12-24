@@ -598,6 +598,8 @@ fn a_rule_on_a_collection_covers_the_pattern_assets_in_it() {
     assert_eq!(rows(&store, &s), 5);
     store.add_odrl_asset_membership(PHONES, "urn:private");
     assert_eq!(rows(&store, &s), 3);
+    store.remove_odrl_asset_membership(PHONES, "urn:private");
+    assert_eq!(rows(&store, &s), 5);
 }
 
 /// Nothing of a refused document takes effect, and what was attached before stays.
