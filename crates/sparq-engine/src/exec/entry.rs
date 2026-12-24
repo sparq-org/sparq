@@ -260,15 +260,35 @@ fn seek_predicate(
     let subjects = graph.store().scan(&anchor.id_pat);
     let mut rest = subjects.rows.as_ref();
     let mut rows = Vec::new();
-    for (n, &[p, s, o]) in matches.rows.iter().enumerate() {
-        if n.is_multiple_of(1024) {
-            budget::check(0)?;
-        }
-        // Two bound slots leave the subject last in either index.
-        rest = &rest[bind_seek(rest, 2, s)..];
-        let Some(first) = rest.first() else { break };
-        if first[2] == s {
-            rows.push(smallvec::smallvec![s, p, o]);
+    'blocks: for block in matches.rows.chunks(1024) {
+        budget::check(0)?;
+        #[cfg(all(
+            feature = "dp-planner",
+            feature = "parallel",
+            not(target_arch = "wasm32")
+        ))]
+        let block = {
+            let mut probes = block;
+            if matches.rows.len() <= subjects.rows.len() / BIND_PROBE_COST {
+                while let Some(batch) = sparse_subjects::<1>(&mut probes, &mut rest) {
+                    for (&[p, s, o], found) in batch {
+                        if found {
+                            rows.push(smallvec::smallvec![s, p, o]);
+                        }
+                    }
+                }
+            }
+            probes
+        };
+        for &[p, s, o] in block {
+            // Two bound slots leave the subject last in either index.
+            rest = &rest[bind_seek(rest, 2, s)..];
+            let Some(first) = rest.first() else {
+                break 'blocks;
+            };
+            if first[2] == s {
+                rows.push(smallvec::smallvec![s, p, o]);
+            }
         }
     }
     Ok(Some(rows))
