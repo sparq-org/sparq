@@ -3,6 +3,7 @@
 //! New callers use this crate. The frozen detached evaluator still carries its
 //! original SHA-256 implementation; the parity test exercises the existing vectors.
 
+pub mod columns;
 /// Member signed with the stateful hash-based signature.
 pub mod hbs;
 pub mod keys;

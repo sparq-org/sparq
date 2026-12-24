@@ -271,6 +271,9 @@ including V2 scan/join members, and every value member by name.
 
 ## Field hex values
 
+For a constraint backend mirroring the native hash, `sparq_zk::poseidon2::parameters()`
+returns the internal diagonal and round constants in permutation order.
+
 Hardening: field-hex values compare by field element, with a canonical serialized form.
 `manifest::FieldHex` accepts short, uppercase and prefix-free spellings without
 changing their field value. `to_field()` uses

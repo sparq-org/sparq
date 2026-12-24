@@ -7,6 +7,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "proof-methods/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-core/**"
       - "crates/sparq-zk-query/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
@@ -15,6 +17,8 @@ on:
     branches: [main]
     paths:
       - "proof-methods/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-core/**"
       - "crates/sparq-zk-query/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
@@ -60,6 +64,11 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features
+
+      - name: Test answer encoding with insertion-ordered JSON
+        run: |
+          cargo test --locked --release --manifest-path proof-methods/Cargo.toml \
+            -p sparq-zk-answers --features sparq-zk-query/ordered-json --lib
 
       - name: Clippy
         run: cargo clippy --locked --release --manifest-path proof-methods/Cargo.toml --all-features --all-targets -- -D warnings
