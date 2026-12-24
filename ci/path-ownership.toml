@@ -481,9 +481,14 @@ pattern = "docs/**"
 safe = true
 
 # The marketing/explanatory website (Next.js). Owns its own CI lane (pages.yml).
-# EXCEPTION (first-match-wins): the two zk-anchor files attributed to
-# sparq-zk-compose above (sq-1s2.4) are matched before this entry; NO other Rust
-# crate reads site/ (the out-of-crate-input audit re-verifies every run).
+# EXCEPTIONS (first-match-wins): the two zk-anchor files attributed to
+# sparq-zk-compose above (sq-1s2.4) and the specification whose examples and
+# grammar sparq-shaclc runs (tests/spec_examples.rs) are matched before this entry;
+# NO other Rust crate reads site/ (the out-of-crate-input audit re-verifies every run).
+[[map]]
+pattern = "site/specs/shacl-compact-extended.typ"
+crates = ["sparq-shaclc"]
+
 [[map]]
 pattern = "site/**"
 safe = true

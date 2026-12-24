@@ -2,7 +2,7 @@
 //! (1.2 + extended) parser for sparq — **rdf-shuttle-generated**.
 //!
 //! Two checked-in parsers generated from ONE Shuttle grammar
-//! (`grammar/shaclc12ext.shuttle`, vendored; provenance in [`provenance`]):
+//! (`grammar/shaclc12ext.shuttle`; provenance in [`provenance`]):
 //!
 //! * **strict** ([`Profile::Strict`], `src/raw/shaclc12.rs`): the W3C CG
 //!   SHACL Compact Syntax surface plus the RDF 1.2 layer (triple terms in
@@ -14,6 +14,9 @@
 //!   plus the shaclc-js extensions (turtle-style node-shape annotation
 //!   lists, `% … %` property-shape escapes, trailing arbitrary Turtle
 //!   statements, the `a` keyword).
+//!
+//! The language is specified in `site/specs/shacl-compact-extended.typ`;
+//! `tests/spec_examples.rs` runs every example of that document.
 //!
 //! The crate-root API converts the generated term model into
 //! [`oxrdf::Triple`] shapes triples — the same model `sparq-shacl` consumes
