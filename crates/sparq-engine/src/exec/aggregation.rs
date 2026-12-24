@@ -495,16 +495,17 @@ pub(super) fn sum_values(vals: &[Value], errored: bool) -> Option<Num> {
     Some(acc)
 }
 
-/// The order `minmax_values` gives two members.
-#[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
-pub(super) fn minmax_order(x: &Value, y: &Value) -> Ordering {
-    let dec = |v| as_numeric(v).and_then(Num::to_dec);
-    if let (Some(a), Some(b)) = (dec(x), dec(y)) {
-        if let Some(o) = a.cmp(b).filter(|o| *o != Ordering::Equal) {
-            return o;
-        }
-    }
-    compare_values(x, y).unwrap_or(Ordering::Equal)
+/// The order MIN and MAX give two members, each with its exact number if it has one.
+///
+/// It is the order of ORDER BY: `compare_values(..).unwrap_or(Equal)`. Two in-tower
+/// int/decimal members with a decidable, unequal exact order are settled by that order
+/// first, which `compare_values` refines but never contradicts; every other pair (a tie, a
+/// float, a scale overflow, a strict-capacity pair) goes to it.
+pub(super) fn minmax_order(x: &Value, exact_x: Option<Dec>, y: &Value, exact_y: Option<Dec>) -> Ordering {
+    let exact = exact_x.zip(exact_y).and_then(|(x, y)| x.cmp(y));
+    exact
+        .filter(|o| *o != Ordering::Equal)
+        .unwrap_or_else(|| compare_values(x, y).unwrap_or(Ordering::Equal))
 }
 
 /// MIN/MAX: an all-numeric group compares by VALUE (exact for int/decimal) and returns
@@ -514,11 +515,7 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     if vals.is_empty() {
         return Value::Unbound;
     }
-    // One order for MIN/MAX and ORDER BY: `compare_values(..).unwrap_or(Equal)`, with MIN
-    // keeping the FIRST of equal members and MAX the LAST (`Iterator::min_by`/`max_by`).
-    // Two in-tower int/decimal members with a decidable, unequal exact order are settled
-    // by that order first, which `compare_values` refines but never contradicts; every
-    // other pair (a tie, a float, a scale overflow, a strict-capacity pair) goes to it.
+    // MIN keeps the FIRST of equal members and MAX the LAST (`Iterator::min_by`/`max_by`).
     // Reading each member as a number also records a strict-budget capacity failure.
     let nums: Vec<Option<Num>> = vals.iter().map(as_numeric).collect();
     let decs: Vec<_> = if budget::strict_numeric() {
@@ -526,17 +523,10 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     } else {
         nums.iter().map(|n| n.and_then(Num::to_dec)).collect()
     };
-    let ord = |i: usize, j: usize| {
-        if let (Some(Some(x)), Some(Some(y))) = (decs.get(i), decs.get(j)) {
-            if let Some(o) = (*x).cmp(*y).filter(|o| *o != Ordering::Equal) {
-                return o;
-            }
-        }
-        compare_values(&vals[i], &vals[j]).unwrap_or(Ordering::Equal)
-    };
+    let exact = |i: usize| decs.get(i).copied().flatten();
     let mut best = 0;
     for i in 1..vals.len() {
-        let o = ord(i, best);
+        let o = minmax_order(&vals[i], exact(i), &vals[best], exact(best));
         if if keep == Ordering::Less { o == Ordering::Less } else { o != Ordering::Less } {
             best = i;
         }

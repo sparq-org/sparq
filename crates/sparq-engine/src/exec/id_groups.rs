@@ -4,8 +4,11 @@
 //! aggregate's argument for every member and folds the resulting terms. When the argument is
 //! a plain variable the ID already decides most of that: an ID names one term, so counting,
 //! removing duplicates and choosing a member need no term at all, and a sum only needs its
-//! numeric value. This module folds the columns in blocks, keeping one accumulator per group
-//! and no member lists. A single triple pattern is folded straight from its index range.
+//! numeric value. A single triple pattern is folded straight from its index range.
+//!
+//! Aggregates that a few bytes per group can hold are folded in row order, a block of a column
+//! at a time. The others, and any that meets a member it cannot hold, get each group's member
+//! IDs laid out together and fold one group after another, on several threads for large inputs.
 //!
 //! Groups are numbered in first-seen row order and members are folded in row order, so the
 //! output rows (and the order-dependent results: SAMPLE, GROUP_CONCAT, floating sums, ties in
@@ -45,7 +48,7 @@ impl IdRows for [[Id; 3]] {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Fold<'q> {
+pub(super) enum Fold<'q> {
     Rows,
     Count,
     CountDistinct,
@@ -58,12 +61,12 @@ enum Fold<'q> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Plan<'q> {
-    fold: Fold<'q>,
+pub(super) struct Plan<'q> {
+    pub(super) fold: Fold<'q>,
     /// `None` when no solution binds the variable (or the fold reads no column).
-    col: Option<usize>,
+    pub(super) col: Option<usize>,
     /// Skip repeated members. Counting distinct members has its own fold.
-    distinct: bool,
+    pub(super) distinct: bool,
 }
 
 impl<'q> Plan<'q> {
@@ -194,152 +197,235 @@ fn blocks<R: IdRows + ?Sized>(
     Ok(())
 }
 
-/// One aggregate's accumulators, indexed by group number.
-enum Acc<'q> {
+/// An aggregate folded in row order. It holds a few bytes per group, which is all that
+/// counting, choosing a member and adding small integers need.
+pub(super) enum Acc {
     Count(Vec<u32>),
     /// The distinct members so far, as long as each group's IDs never decrease.
-    Rising { last: Vec<Id>, count: Vec<u32>, holds: bool },
-    /// The running total and the number of members. `None` marks a type error.
-    Sum(Vec<(Option<Num>, u32)>),
+    Rising { last: Vec<Id>, count: Vec<u32> },
+    Sum(Vec<i64>),
+    Avg(Vec<i64>, Vec<u32>),
     /// The chosen member, `NO_ID` before the first.
     Pick(Vec<Id>),
-    Concat(&'q str, Vec<Option<String>>),
 }
 
-impl<'q> Acc<'q> {
-    fn new(fold: Fold<'q>) -> Self {
-        match fold {
+impl Acc {
+    /// `None` for an aggregate that has to see a group's members together.
+    fn new(plan: &Plan) -> Option<Self> {
+        Some(match plan.fold {
             Fold::Rows | Fold::Count => Acc::Count(Vec::new()),
-            Fold::CountDistinct => Acc::Rising { last: Vec::new(), count: Vec::new(), holds: true },
-            Fold::Sum | Fold::Avg => Acc::Sum(Vec::new()),
+            Fold::CountDistinct => Acc::Rising { last: Vec::new(), count: Vec::new() },
+            Fold::Sum if !plan.distinct => Acc::Sum(Vec::new()),
+            Fold::Avg if !plan.distinct => Acc::Avg(Vec::new(), Vec::new()),
+            // Repeating a member never changes these.
             Fold::Min | Fold::Max | Fold::Sample => Acc::Pick(Vec::new()),
-            Fold::Concat(sep) => Acc::Concat(sep, Vec::new()),
-        }
+            Fold::Sum | Fold::Avg | Fold::Concat(_) => return None,
+        })
     }
 
     fn grow(&mut self, groups: usize) {
         match self {
             Acc::Count(count) => count.resize(groups, 0),
-            Acc::Rising { last, count, .. } => {
+            Acc::Rising { last, count } => {
                 last.resize(groups, NO_ID);
                 count.resize(groups, 0);
             }
-            Acc::Sum(sums) => sums.resize(groups, (Some(Num::Int(0)), 0)),
+            Acc::Sum(sum) => sum.resize(groups, 0),
+            Acc::Avg(sum, count) => {
+                sum.resize(groups, 0);
+                count.resize(groups, 0);
+            }
             Acc::Pick(best) => best.resize(groups, NO_ID),
-            Acc::Concat(_, text) => text.resize(groups, None),
         }
     }
 
-    /// Folds one block of bound members.
-    fn fold(&mut self, terms: &Terms, fold: Fold, members: impl Iterator<Item = (usize, Id)>) {
+    /// Folds one block of bound members. `false` if they need more than this holds, and the
+    /// aggregate has to start again from each group's members.
+    pub(super) fn fold(&mut self, fold: Fold, mut members: impl Iterator<Item = (usize, Id)>) -> bool {
+        // Inline IDs are the small integers, in numeric order.
+        let add = |sum: &mut i64, id: Id| {
+            let next = dict::is_inline(id).then(|| sum.checked_add((id - dict::INLINE_BASE).into())).flatten();
+            next.map(|next| *sum = next).is_some()
+        };
         match self {
-            Acc::Count(count) => members.for_each(|(g, _)| count[g] += 1),
-            Acc::Rising { last, count, holds } => {
-                for (g, id) in members {
-                    if id != last[g] {
-                        *holds &= id > last[g];
-                        last[g] = id;
-                        count[g] += 1;
-                    }
-                }
+            Acc::Count(count) => {
+                members.for_each(|(g, _)| count[g] += 1);
+                true
             }
-            Acc::Sum(sums) => {
-                // Consecutive members often repeat one value.
-                let mut seen = (NO_ID, None);
-                for (g, id) in members {
-                    if seen.0 != id {
-                        seen = (id, terms.number(id));
+            Acc::Rising { last, count } => members.all(|(g, id)| {
+                let old = std::mem::replace(&mut last[g], id);
+                count[g] += u32::from(id != old);
+                id >= old
+            }),
+            Acc::Sum(sum) => members.all(|(g, id)| add(&mut sum[g], id)),
+            Acc::Avg(sum, count) => members.all(|(g, id)| {
+                count[g] += 1;
+                add(&mut sum[g], id)
+            }),
+            Acc::Pick(best) if fold == Fold::Sample => {
+                members.for_each(|(g, id)| {
+                    if best[g] == NO_ID {
+                        best[g] = id;
                     }
-                    let (sum, count) = &mut sums[g];
-                    *count += 1;
-                    *sum = match (*sum, seen.1) {
-                        (Some(Num::Int(a)), Some(Num::Int(b))) if a.checked_add(b).is_some() => Some(Num::Int(a + b)),
-                        (Some(a), Some(b)) => numeric_capacity::binop(a, b, ArithOp::Add),
-                        _ => None,
-                    };
-                }
+                });
+                true
             }
-            Acc::Pick(best) => match fold {
-                Fold::Sample => {
-                    for (g, id) in members {
-                        if best[g] == NO_ID {
-                            best[g] = id;
-                        }
-                    }
+            Acc::Pick(best) => members.all(|(g, id)| {
+                if best[g] == NO_ID || (id < best[g]) == (fold == Fold::Min) {
+                    best[g] = id;
                 }
-                // MIN keeps the first of equal members and MAX the last.
-                _ => {
-                    let min = fold == Fold::Min;
-                    for (g, id) in members {
-                        let old = best[g];
-                        if old == NO_ID || (terms.order(id, old) == Ordering::Less) == min {
-                            best[g] = id;
-                        }
-                    }
-                }
-            },
-            Acc::Concat(sep, text) => {
-                for (g, id) in members {
-                    terms.append(id, sep, &mut text[g]);
-                }
+                dict::is_inline(id)
+            }),
+        }
+    }
+
+    fn finish(&self, g: usize) -> Answer {
+        Answer::New(Value::Num(match self {
+            Acc::Count(count) | Acc::Rising { count, .. } => Num::Int(count[g].into()),
+            Acc::Sum(sum) => Num::Int(sum[g]),
+            Acc::Avg(sum, count) => return average(Num::Int(sum[g]), count[g]),
+            Acc::Pick(best) => return Answer::Member(best[g]),
+        }))
+    }
+}
+
+/// An aggregate's result for one group.
+pub(super) enum Answer {
+    Member(Id),
+    New(Value),
+}
+
+fn average(sum: Num, count: u32) -> Answer {
+    Answer::New(match count {
+        0 => Value::Num(Num::Int(0)),
+        n => numeric_capacity::binop(sum, Num::Int(n.into()), ArithOp::Div).map_or(Value::Error, Value::Num),
+    })
+}
+
+/// Looks at the deadline after a fair amount of text, however few terms hold it.
+pub(super) struct Meter {
+    pub(super) limits: budget::Limits,
+    pub(super) read: usize,
+}
+
+impl Meter {
+    fn read(&mut self, bytes: usize) -> Result<(), crate::BudgetExceeded> {
+        self.read += bytes + 16;
+        if self.read >= 1 << 18 {
+            self.read = 0;
+            if let Some(why) = self.limits.why(0) {
+                return Err(why);
             }
         }
+        Ok(())
     }
 }
 
 /// Reads terms by ID, borrowing them where possible.
-struct Terms<'a> {
-    graph: &'a Graph,
-    local: &'a LocalVocab<'a>,
+pub(super) struct Terms<'a> {
+    pub(super) graph: &'a Graph,
+    pub(super) local: &'a LocalVocab<'a>,
 }
 
-impl Terms<'_> {
-    fn value(&self, id: Id) -> Value {
-        Value::Term(term_of(self.graph, self.local, id).expect("aggregate member id resolves"))
+/// A member of a MIN or MAX, read once however often it is compared.
+struct Member<'a> {
+    id: Id,
+    key: MemberKey<'a>,
+    /// The term and its exact number, once a comparison has needed them.
+    value: Option<(Value, Option<Dec>)>,
+}
+
+enum MemberKey<'a> {
+    Text(&'a str),
+    Number(f64),
+    Time(ExactTemporal<'a>),
+    Other,
+}
+
+impl<'a> Terms<'a> {
+    fn value(&self, id: Id, meter: &mut Meter) -> Result<Value, crate::BudgetExceeded> {
+        let term = term_of(self.graph, self.local, id).expect("aggregate member id resolves");
+        meter.read(match &term {
+            Term::Literal(l) => l.value().len(),
+            Term::NamedNode(n) => n.as_str().len(),
+            Term::BlankNode(_) => 0,
+            // Anything may be nested in a triple term.
+            _ => 1 << 12,
+        })?;
+        #[cfg(test)]
+        BUILT.set(BUILT.get() + 1);
+        Ok(Value::Term(term))
     }
 
-    fn number(&self, id: Id) -> Option<Num> {
+    fn number(&self, id: Id, meter: &mut Meter) -> Result<Option<Num>, crate::BudgetExceeded> {
         if dict::is_inline(id) {
-            return Some(Num::Int((id - dict::INLINE_BASE).into()));
+            return Ok(Some(Num::Int((id - dict::INLINE_BASE).into())));
         }
         if is_local(id) {
-            return match self.local.term(id) {
-                Term::Literal(l) => numeric_capacity::operand(l),
-                _ => None,
-            };
+            let Term::Literal(l) = self.local.term(id) else { return Ok(None) };
+            meter.read(l.value().len())?;
+            return Ok(numeric_capacity::operand(l));
         }
-        match self.graph.dict().term_parts(id) {
-            dict::TermParts::Lit { value, datatype, lang: None } => Num::of_parts(value, datatype),
+        Ok(match self.graph.dict().term_parts(id) {
+            dict::TermParts::Lit { value, datatype, lang: None } => {
+                meter.read(value.len())?;
+                Num::of_parts(value, datatype)
+            }
             _ => None,
-        }
+        })
+    }
+
+    fn member(&self, id: Id) -> Member<'a> {
+        let key = if is_local(id) {
+            MemberKey::Other
+        } else if let Some(number) = self.graph.numeric_value(id) {
+            MemberKey::Number(number)
+        } else if let Some(text) = self.graph.dict().plain_string_value(id) {
+            MemberKey::Text(text)
+        } else {
+            temporal_of_id(self.graph, id).map_or(MemberKey::Other, MemberKey::Time)
+        };
+        Member { id, key, value: None }
     }
 
     /// The order MIN and MAX use on two members (see `minmax_values`).
-    fn order(&self, a: Id, b: Id) -> Ordering {
-        if a == b {
-            return Ordering::Equal;
-        }
-        if dict::is_inline(a) && dict::is_inline(b) {
-            return a.cmp(&b);
-        }
-        if !is_local(a) && !is_local(b) {
-            let dict = self.graph.dict();
-            if let (Some(x), Some(y)) = (dict.plain_string_value(a), dict.plain_string_value(b)) {
-                return x.cmp(y);
+    fn order(
+        &self,
+        a: &mut Member<'a>,
+        b: &mut Member<'a>,
+        meter: &mut Meter,
+    ) -> Result<Ordering, crate::BudgetExceeded> {
+        match (&a.key, &b.key) {
+            (MemberKey::Text(x), MemberKey::Text(y)) => {
+                meter.read(x.len().min(y.len()))?;
+                return Ok(x.cmp(y));
             }
-            if let (Some(x), Some(y)) = (self.graph.numeric_value(a), self.graph.numeric_value(b)) {
-                return cmp_sort_num(self.graph, x, a, y, b);
-            }
-            if let (Some(x), Some(y)) = (temporal_of_id(self.graph, a), temporal_of_id(self.graph, b)) {
-                return ExactTemporal::compare_total(x, y);
+            // Unequal numbers can still round to one float.
+            (MemberKey::Number(x), MemberKey::Number(y)) if x != y => return Ok(x.total_cmp(y)),
+            (MemberKey::Time(x), MemberKey::Time(y)) => return Ok(ExactTemporal::compare_total(*x, *y)),
+            _ => {}
+        }
+        for member in [&mut *a, &mut *b] {
+            if member.value.is_none() {
+                let value = self.value(member.id, meter)?;
+                let exact = as_numeric(&value).and_then(Num::to_dec);
+                member.value = Some((value, exact));
             }
         }
-        minmax_order(&self.value(a), &self.value(b))
+        let ((x, dx), (y, dy)) = a.value.as_ref().zip(b.value.as_ref()).expect("both were just set");
+        Ok(minmax_order(x, *dx, y, *dy))
     }
 
     /// Adds a member to a GROUP_CONCAT. A term without a string form is skipped.
-    fn append(&self, id: Id, sep: &str, text: &mut Option<String>) {
+    fn append(
+        &self,
+        id: Id,
+        sep: &str,
+        text: &mut Option<String>,
+        meter: &mut Meter,
+    ) -> Result<(), crate::BudgetExceeded> {
         use std::fmt::Write;
+        let before = text.as_ref().map_or(0, String::len);
         let mut push = |parts: std::fmt::Arguments| {
             let text = match text {
                 Some(text) => {
@@ -350,26 +436,116 @@ impl Terms<'_> {
             };
             text.write_fmt(parts).expect("writing to a string");
         };
-        if dict::is_inline(id) {
-            return push(format_args!("{}", id - dict::INLINE_BASE));
-        }
-        if !is_local(id) {
-            match self.graph.dict().term_parts(id) {
-                dict::TermParts::Lit { value, .. } => return push(format_args!("{value}")),
-                dict::TermParts::Iri { prefix, suffix } => return push(format_args!("{prefix}{suffix}")),
-                _ => {}
+        let parts = if is_local(id) { None } else { Some(self.graph.dict().term_parts(id)) };
+        match parts {
+            _ if dict::is_inline(id) => push(format_args!("{}", id - dict::INLINE_BASE)),
+            Some(dict::TermParts::Lit { value, .. }) => push(format_args!("{value}")),
+            Some(dict::TermParts::Iri { prefix, suffix }) => push(format_args!("{prefix}{suffix}")),
+            _ => {
+                if let Some(value) = value_str(&self.value(id, meter)?) {
+                    push(format_args!("{value}"));
+                }
             }
         }
-        if let Some(value) = value_str(&self.value(id)) {
-            push(format_args!("{value}"));
-        }
+        meter.read(text.as_ref().map_or(0, String::len) - before)
     }
 }
 
-/// Counts the distinct bound members of each group from a full list of them.
-fn count_distinct<R: IdRows + ?Sized>(rows: &R, col: usize, groups: &[u32], total: usize) -> Result<Vec<u32>, String> {
-    // Lay the members out group by group.
+/// What a thread needs to fold one group after another.
+pub(super) struct Work {
+    pub(super) meter: Meter,
+    pub(super) ids: Vec<Id>,
+    pub(super) bits: Vec<u64>,
+}
+
+impl Work {
+    /// Folds one group from its members, in row order.
+    pub(super) fn group(&mut self, terms: &Terms, plan: &Plan, members: &[Id]) -> Result<Answer, crate::BudgetExceeded> {
+        let Work { meter, ids, bits } = self;
+        ids.clear();
+        let mut members = members;
+        if plan.fold == Fold::CountDistinct {
+            ids.extend_from_slice(members);
+            meter.read(members.len())?;
+            return Ok(Answer::New(Value::Num(Num::Int(distinct_ids(ids, bits).into()))));
+        }
+        if plan.distinct {
+            unique(members, ids);
+            meter.read(members.len())?;
+            members = ids;
+        }
+        let members = members.iter().copied().filter(|&id| id != NO_ID);
+        Ok(match plan.fold {
+            Fold::Rows | Fold::Count | Fold::CountDistinct | Fold::Sample => unreachable!("needs no terms"),
+            Fold::Sum | Fold::Avg => {
+                let (mut sum, mut count) = (Num::Int(0), 0);
+                // Consecutive members often repeat one value.
+                let mut last = (NO_ID, None);
+                for id in members {
+                    if last.0 != id {
+                        last = (id, terms.number(id, meter)?);
+                    }
+                    let next = last.1.and_then(|n| numeric_capacity::binop(sum, n, ArithOp::Add));
+                    let Some(next) = next else { return Ok(Answer::New(Value::Error)) };
+                    sum = next;
+                    count += 1;
+                }
+                // SUM trims its lexical form and AVG keeps the quotient's, as `eval_aggregate` does.
+                match plan.fold {
+                    Fold::Sum => Answer::New(num_canonical_term(sum)),
+                    _ => average(sum, count),
+                }
+            }
+            Fold::Min | Fold::Max => {
+                let mut best: Option<Member> = None;
+                for id in members {
+                    let mut next = terms.member(id);
+                    if let Some(best) = &mut best {
+                        // MIN keeps the first of equal members and MAX the last.
+                        if best.id == id
+                            || (terms.order(&mut next, best, meter)? == Ordering::Less) != (plan.fold == Fold::Min)
+                        {
+                            continue;
+                        }
+                    }
+                    best = Some(next);
+                }
+                Answer::Member(best.map_or(NO_ID, |best| best.id))
+            }
+            Fold::Concat(sep) => {
+                let mut text = None;
+                for id in members {
+                    terms.append(id, sep, &mut text, meter)?;
+                }
+                Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(text.unwrap_or_default()))))
+            }
+        })
+    }
+}
+
+/// Copies the first of each distinct member to `out`.
+fn unique(members: &[Id], out: &mut Vec<Id>) {
+    if members.len() <= 16 {
+        for &id in members {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    } else {
+        let mut seen = FxHashSet::default();
+        out.extend(members.iter().filter(|&&id| seen.insert(id)));
+    }
+}
+
+/// A column's cells laid out group by group, and where each group's cells end.
+fn members<R: IdRows + ?Sized>(
+    rows: &R,
+    col: Option<usize>,
+    groups: &[u32],
+    total: usize,
+) -> Result<(Vec<Id>, Vec<u32>), String> {
     let mut ends = vec![0u32; total];
+    let Some(col) = col else { return Ok((Vec::new(), ends)) };
     for &g in groups {
         ends[g as usize] += 1;
     }
@@ -386,27 +562,12 @@ fn count_distinct<R: IdRows + ?Sized>(rows: &R, col: usize, groups: &[u32], tota
             *slot += 1;
         }
     })?;
-    let mut bits: Vec<u64> = Vec::new();
-    let mut start = 0;
-    let mut since_check = 0;
-    let mut counts = ends;
-    for slot in &mut counts {
-        let end = *slot as usize;
-        let ids = &mut members[start..end];
-        since_check += ids.len() + 1;
-        if since_check >= 1 << 16 {
-            since_check = 0;
-            budget::check(0)?;
-        }
-        *slot = distinct_ids(ids, &mut bits);
-        start = end;
-    }
-    Ok(counts)
+    Ok((members, ends))
 }
 
 /// The number of distinct bound IDs, reordering `ids`. `bits` is scratch space, all zero
 /// between calls.
-fn distinct_ids(ids: &mut [Id], bits: &mut Vec<u64>) -> u32 {
+pub(super) fn distinct_ids(ids: &mut [Id], bits: &mut Vec<u64>) -> u32 {
     let bound = ids.iter().filter(|&&id| id != NO_ID);
     if ids.len() > 64 {
         let (Some(&lo), Some(&hi)) = (bound.clone().min(), bound.clone().max()) else { return 0 };
@@ -432,6 +593,48 @@ fn distinct_ids(ids: &mut [Id], bits: &mut Vec<u64>) -> u32 {
     n
 }
 
+/// Evaluates an aggregate for every group and finds or makes the ID of each result. At most
+/// one batch of new terms is held next to the vocabulary.
+fn resolve(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    groups: usize,
+    parallel: bool,
+    answer: impl Fn(&mut Work, &LocalVocab, usize) -> Result<Answer, crate::BudgetExceeded> + Sync,
+) -> Result<Vec<Id>, String> {
+    let limits = budget::snapshot();
+    let work = || Work { meter: Meter { limits, read: 0 }, ids: Vec::new(), bits: Vec::new() };
+    let mut ids = Vec::with_capacity(groups);
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        for start in (0..groups).step_by(PAR_THRESHOLD) {
+            let vocab: &LocalVocab = local;
+            let batch: Vec<Result<Id, Term>> = (start..groups.min(start + PAR_THRESHOLD))
+                .into_par_iter()
+                .map_init(work, |work, g| {
+                    Ok(match answer(work, vocab, g)? {
+                        Answer::Member(id) => Ok(id),
+                        Answer::New(value) => value_to_id_readonly(graph, vocab, &value),
+                    })
+                })
+                .collect::<Result<_, _>>()
+                .map_err(budget::worker_error)?;
+            ids.extend(batch.into_iter().map(|id| id.unwrap_or_else(|term| local.intern(term))));
+        }
+        return Ok(ids);
+    }
+    let _ = parallel;
+    let mut work = work();
+    for g in 0..groups {
+        ids.push(match answer(&mut work, local, g).map_err(budget::worker_error)? {
+            Answer::Member(id) => id,
+            Answer::New(value) => value_to_id(graph, local, &value),
+        });
+    }
+    Ok(ids)
+}
+
 fn fold_rows<R: IdRows + ?Sized>(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -453,17 +656,15 @@ fn fold_rows<R: IdRows + ?Sized>(
             })
         })
         .collect();
-    let mut accs: Vec<Acc> = folds.iter().map(|p| Acc::new(p.fold)).collect();
-    let mut seen: Vec<FxHashSet<(u32, Id)>> = folds.iter().map(|_| FxHashSet::default()).collect();
+    let mut accs: Vec<Option<Acc>> = folds.iter().map(Acc::new).collect();
     let mut first: Vec<u32> = Vec::new();
-    // Row numbers are only needed again if a group's IDs turn out not to rise.
-    let keep = folds.iter().any(|p| p.fold == Fold::CountDistinct && p.col.is_some());
+    // Laying out a group's members takes every row's group number.
+    let keep = folds.iter().any(|p| p.col.is_some() && !matches!(p.fold, Fold::Count | Fold::Sample));
     let mut numbers: Vec<u32> = Vec::with_capacity(if keep { rows.len() } else { 0 });
 
     let mut cols: Vec<Option<usize>> = bound_keys.iter().map(|&c| Some(c)).collect();
-    cols.extend(folds.iter().map(|p| p.col));
+    cols.extend(folds.iter().zip(&accs).map(|(p, acc)| acc.as_ref().and(p.col)));
     let mut block = vec![0; BLOCK];
-    let terms = Terms { graph, local };
     blocks(rows, &cols, |start, cols| {
         let (keys, args) = cols.split_at(bound_keys.len());
         let len = BLOCK.min(rows.len() - start);
@@ -472,34 +673,49 @@ fn fold_rows<R: IdRows + ?Sized>(
         if keep {
             numbers.extend_from_slice(block);
         }
-        for (((plan, acc), seen), arg) in folds.iter().zip(&mut accs).zip(&mut seen).zip(args) {
+        for ((plan, slot), arg) in folds.iter().zip(&mut accs).zip(args) {
+            let Some(acc) = slot else { continue };
             acc.grow(first.len());
             if let (Fold::Rows, Acc::Count(count)) = (plan.fold, &mut *acc) {
                 block.iter().for_each(|&g| count[g as usize] += 1);
                 continue;
             }
             let members = block.iter().zip(arg).filter(|(_, &id)| id != NO_ID);
-            if plan.distinct {
-                let members = members.filter(|(&g, &id)| seen.insert((g, id)));
-                acc.fold(&terms, plan.fold, members.map(|(&g, &id)| (g as usize, id)));
-            } else {
-                acc.fold(&terms, plan.fold, members.map(|(&g, &id)| (g as usize, id)));
+            if !acc.fold(plan.fold, members.map(|(&g, &id)| (g as usize, id))) {
+                *slot = None;
             }
         }
     })?;
-    drop(seen);
-    for (plan, acc) in folds.iter().zip(&mut accs) {
-        if let (Acc::Rising { holds: false, .. }, Some(col)) = (&*acc, plan.col) {
-            *acc = Acc::Count(count_distinct(rows, col, &numbers, first.len())?);
-        }
-    }
-    drop((groups, numbers));
+    drop(groups);
 
     // Without GROUP BY an empty input still forms one group.
     if keys.is_empty() && first.is_empty() {
         first.push(0);
-        accs.iter_mut().for_each(|acc| acc.grow(1));
+        accs.iter_mut().flatten().for_each(|acc| acc.grow(1));
     }
+    #[cfg(feature = "parallel")]
+    let parallel = rows.len() >= PAR_THRESHOLD && first.len() > 1;
+    #[cfg(not(feature = "parallel"))]
+    let parallel = false;
+    let mut results: Vec<Vec<Id>> = Vec::with_capacity(folds.len());
+    for (plan, acc) in folds.iter().zip(&mut accs) {
+        results.push(match acc.take() {
+            Some(acc) => {
+                // Only a quotient takes longer to resolve than to hand to another thread.
+                let parallel = parallel && matches!(acc, Acc::Avg(..)) && first.len() >= BLOCK;
+                resolve(graph, local, first.len(), parallel, |_, _, g| Ok(acc.finish(g)))?
+            }
+            None => {
+                let (members, ends) = members(rows, plan.col, &numbers, first.len())?;
+                resolve(graph, local, first.len(), parallel, |work, local, g| {
+                    let start = g.checked_sub(1).map_or(0, |before| ends[before]);
+                    work.group(&Terms { graph, local }, plan, &members[start as usize..ends[g] as usize])
+                })?
+            }
+        });
+    }
+    drop(numbers);
+
     let mut out = Vec::with_capacity(first.len());
     let mut key = [NO_ID];
     for (g, &row_number) in first.iter().enumerate() {
@@ -511,33 +727,10 @@ fn fold_rows<R: IdRows + ?Sized>(
             }
             row.push(key[0]);
         }
-        for &slot in &slots {
-            row.push(accs[slot].finish(graph, local, folds[slot].fold, g));
-        }
+        row.extend(slots.iter().map(|&slot| results[slot][g]));
         out.push(row);
     }
     Ok(out)
-}
-
-impl Acc<'_> {
-    fn finish(&self, graph: &Graph, local: &mut LocalVocab, fold: Fold, g: usize) -> Id {
-        let value = match self {
-            Acc::Count(count) | Acc::Rising { count, .. } => Value::Num(Num::Int(count[g].into())),
-            // SUM trims its lexical form and AVG keeps the quotient's, as `eval_aggregate` does.
-            Acc::Sum(sums) => match sums[g] {
-                (Some(sum), _) if fold == Fold::Sum => num_canonical_term(sum),
-                (Some(_), 0) => Value::Num(Num::Int(0)),
-                (Some(sum), n) => numeric_capacity::binop(sum, Num::Int(n.into()), ArithOp::Div)
-                    .map_or(Value::Error, Value::Num),
-                (None, _) => Value::Error,
-            },
-            Acc::Pick(best) => return best[g],
-            Acc::Concat(_, text) => Value::Term(Term::Literal(Literal::new_simple_literal(
-                text[g].as_deref().unwrap_or_default(),
-            ))),
-        };
-        value_to_id(graph, local, &value)
-    }
 }
 
 /// Whether IDs alone may decide this evaluation. The strict capacity limits inspect every
@@ -612,4 +805,10 @@ pub(super) fn try_group_scan(
     let rows = fold_rows(graph, local, scan.rows.as_ref(), &keys, &plans)?;
     let vars = group_vars.iter().chain(aggregates.iter().map(|(v, _)| v)).cloned().collect();
     Ok(Some(Bindings::unsorted(vars, rows)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The terms built on this thread.
+    pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

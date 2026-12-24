@@ -1,4 +1,4 @@
-use super::id_groups::{try_group_rows, try_group_scan};
+use super::id_groups::*;
 use super::*;
 
 const AGGREGATES: &str = "(COUNT(*) AS ?a0) (COUNT(?v) AS ?a1) (COUNT(DISTINCT ?v) AS ?a2) \
@@ -50,6 +50,29 @@ impl Rng {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((self.0 >> 33) as usize) % n
     }
+}
+
+/// Checks the folds against the general path row by row, and returns the number of rows.
+fn compare(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    b: Bindings,
+    group_vars: &[Variable],
+    aggregates: &[(Variable, AggregateExpression)],
+) -> usize {
+    let got = try_group_rows(graph, local, &b, group_vars, aggregates).unwrap().expect("supported");
+    let n = b.rows.len();
+    let want = group_aggregate_general(graph, local, b, group_vars, aggregates).unwrap();
+    assert_eq!(got.len(), want.rows.len(), "{group_vars:?} {n}");
+    for (x, y) in got.iter().zip(&want.rows) {
+        if x != y {
+            let k = group_vars.len();
+            let [x, y] = [x, y].map(|row| terms(graph, local, &[row[k..].into()]));
+            assert_eq!(x, y, "{group_vars:?} {n}");
+            panic!("one term, two IDs");
+        }
+    }
+    got.len()
 }
 
 /// Every aggregate over members of every kind matches the general path, row for row.
@@ -105,25 +128,34 @@ fn id_folds_match_the_general_path() {
                     .collect();
                 // `?g` and `?i` hold IDs that need not name a term, so compare them as IDs.
                 let b = Bindings::unsorted(vars.clone(), rows);
-                let got = try_group_rows(&graph, &mut local, &b, &group_vars, &aggregates).unwrap().expect("supported");
-                let want = group_aggregate_general(&graph, &mut local, b, &group_vars, &aggregates).unwrap();
-                assert_eq!(got.len(), want.rows.len(), "{keys} {n}");
-                for (x, y) in got.iter().zip(&want.rows) {
-                    if x != y {
-                        let k = group_vars.len();
-                        assert_eq!(
-                            terms(&graph, &local, &[x[k..].into()]),
-                            terms(&graph, &local, &[y[k..].into()]),
-                            "{keys} {n}"
-                        );
-                        panic!("one term, two IDs");
-                    }
-                }
-                checked += got.len();
+                checked += compare(&graph, &mut local, b, &group_vars, &aggregates);
             }
         }
     }
     assert!(checked > 10_000);
+}
+
+/// From the threshold on, groups are folded on several threads and in more than one batch.
+#[test]
+fn large_inputs_match_the_general_path() {
+    let graph = Graph::load_str(&format!("{PREFIXES}{POOL}"), "turtle").unwrap();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let pool: Vec<Id> = graph.iter_ids().map(|t| t[2]).chain([NO_ID]).collect();
+    let small: Vec<Id> = pool.iter().copied().filter(|&id| dict::is_inline(id)).collect();
+    let (_, group_vars, aggregates) = group(&format!("SELECT {AGGREGATES} WHERE {{ ?g ?v ?w }} GROUP BY ?g"));
+    let mut rng = Rng(23);
+    for (groups, kinds) in [(1, &pool), (30, &pool), (4000, &small), (60_000, &pool)] {
+        let rows = (0..60_000)
+            .map(|i| {
+                let g = if groups == 60_000 { i } else { rng.below(groups) };
+                let mut pick = || kinds[rng.below(kinds.len())];
+                Row::from_slice(&[1 + g as Id, pick(), pick()])
+            })
+            .collect();
+        let vars = ["g", "v", "w"].map(Variable::new_unchecked).to_vec();
+        let n = compare(&graph, &mut local, Bindings::unsorted(vars, rows), &group_vars, &aggregates);
+        assert_eq!(n, groups);
+    }
 }
 
 /// A scanned pattern gives the rows its solutions would, in the same order.
@@ -189,6 +221,127 @@ fn distinct_counts_fall_back_when_ids_do_not_rise() {
     assert!(counts[0].starts_with("\"13\"") && counts[1].starts_with("\"4001\""), "{counts:?}");
 }
 
+/// The dense case marks bits, and unbound cells must not count or widen its range.
+#[test]
+fn distinct_ids_skips_unbound_cells() {
+    let mut bits = Vec::new();
+    for spread in [1, 1000] {
+        for unbound in [0, 1, 50] {
+            let mut ids: Vec<Id> = (0..200).map(|i| 70_000 + i % 90 * spread).chain(vec![NO_ID; unbound]).collect();
+            assert_eq!(distinct_ids(&mut ids, &mut bits), 90);
+        }
+        assert_eq!(distinct_ids(&mut [NO_ID; 80], &mut bits), 0);
+    }
+    assert!(bits.iter().all(|&word| word == 0));
+}
+
+/// Row-order folds hold inline integers and sums of one word. Anything else starts again.
+#[test]
+fn row_order_folds_stop_at_what_they_cannot_hold() {
+    let small = dict::INLINE_BASE + 5;
+    let run = |mut acc: Acc, fold, ids: &[Id]| acc.fold(fold, ids.iter().map(|&id| (0, id)));
+    for (fold, acc) in [
+        (Fold::Sum, (|| Acc::Sum(vec![0])) as fn() -> Acc),
+        (Fold::Avg, || Acc::Avg(vec![0], vec![0])),
+        (Fold::Min, || Acc::Pick(vec![NO_ID])),
+        (Fold::Max, || Acc::Pick(vec![NO_ID])),
+    ] {
+        assert!(run(acc(), fold, &[small, small + 1, small]));
+        assert!(!run(acc(), fold, &[small, 7, small]));
+    }
+    assert!(run(Acc::Sum(vec![i64::MAX - 5]), Fold::Sum, &[small]));
+    assert!(!run(Acc::Sum(vec![i64::MAX - 4]), Fold::Sum, &[small]));
+    let rising = || Acc::Rising { last: vec![NO_ID], count: vec![0] };
+    assert!(run(rising(), Fold::CountDistinct, &[3, 3, 9]));
+    assert!(!run(rising(), Fold::CountDistinct, &[3, 9, 3]));
+}
+
+/// A member is read once, however many it is compared with.
+#[test]
+fn min_and_max_build_each_member_once() {
+    let long = "a".repeat(5000);
+    let mut ttl = format!("<urn:s> <urn:long> \"{long}\", \"{long}\"@en, <urn:{long}> .\n");
+    for i in 0..400 {
+        ttl.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}>, \"b{i}\"@en, \"{i}\"^^<urn:dt> .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let (inner, vars, aggs) = group("SELECT (MIN(?o) AS ?a) (MAX(?o) AS ?b) WHERE { ?s ?p ?o } GROUP BY ?none");
+    let b = eval_graph_pattern(&graph, &mut local, &inner).unwrap();
+    BUILT.set(0);
+    try_group_rows(&graph, &mut local, &b, &vars, &aggs).unwrap().unwrap();
+    let built = BUILT.get();
+    assert!((400..=2 * b.rows.len()).contains(&built), "{built} of {}", b.rows.len());
+}
+
+/// The clock is read by the amount of text, so a few long members cannot hide a deadline.
+#[test]
+fn long_members_reach_the_deadline_check() {
+    let mut ttl = String::new();
+    for i in 0..40 {
+        let text = format!("{i:020000}");
+        ttl.push_str(&format!("{PREFIXES} :s :p \"{text}\", \"{text}\"@en, \"{text}\"^^xsd:integer .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let ids: Vec<Id> = graph.iter_ids().map(|t| t[2]).collect();
+    let local = LocalVocab::for_dataset(&graph);
+    let terms = Terms { graph: &graph, local: &local };
+    let (tagged, other): (Vec<Id>, Vec<Id>) =
+        ids.into_iter().partition(|&id| matches!(term_of(&graph, &local, id), Some(Term::Literal(l)) if l.language().is_some()));
+    let (texts, numbers): (Vec<Id>, Vec<Id>) =
+        other.into_iter().partition(|&id| graph.dict().plain_string_value(id).is_some());
+    let run = |fold, ids: &[Id]| {
+        let mut work = Work { meter: Meter { limits: budget::snapshot(), read: 0 }, ids: Vec::new(), bits: Vec::new() };
+        work.group(&terms, &Plan { fold, col: Some(0), distinct: false }, ids).is_ok()
+    };
+    let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+    for (fold, ids) in [
+        (Fold::Min, &tagged),
+        (Fold::Min, &texts),
+        (Fold::Concat(","), &tagged),
+        (Fold::Concat(","), &texts),
+        (Fold::Sum, &numbers),
+    ] {
+        assert_eq!(ids.len(), 40);
+        assert!(run(fold, ids));
+        budget::with_query_budget(&cancelled, Default::default(), || {
+            assert!(run(fold, &ids[..2]));
+            assert!(!run(fold, ids));
+        });
+    }
+}
+
+/// A view may hide the default graph, which the index scan does not know.
+#[test]
+fn an_empty_default_view_has_no_groups() {
+    let graph = Graph::load_str("<urn:a> <urn:b> 1, 2 .", "turtle").unwrap();
+    let q = "SELECT ?s (SUM(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s";
+    assert_eq!(crate::query(&graph, q).unwrap().rows.len(), 1);
+    let view = crate::DatasetView { base: &graph, named: Default::default(), default: crate::DefaultGraphMode::Empty };
+    assert_eq!(crate::query_view(&view, q).unwrap().rows.len(), 0);
+}
+
+/// An EXISTS body evaluated for one outer row, and a traced query, keep the general path.
+#[test]
+fn correlated_and_traced_scans_decline() {
+    let graph = Graph::load_str("<urn:a> <urn:b> 1, 2 .", "turtle").unwrap();
+    let (inner, vars, aggs) = group("SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s");
+    let run = |local: &mut LocalVocab| {
+        let scan = try_group_scan(&graph, local, &inner, &vars, &aggs).unwrap().is_some();
+        let b = eval_graph_pattern(&graph, &mut LocalVocab::for_dataset(&graph), &inner).unwrap();
+        (scan, try_group_rows(&graph, local, &b, &vars, &aggs).unwrap().is_some())
+    };
+    assert_eq!(run(&mut LocalVocab::for_dataset(&graph)), (true, true));
+    let mut local = LocalVocab::for_dataset(&graph);
+    local.substitute_exists_domains = true;
+    assert_eq!(run(&mut local), (false, true));
+    let mut local = LocalVocab::for_dataset(&graph);
+    local.correlation.insert(Variable::new_unchecked("s"), oxrdf::NamedNode::new_unchecked("urn:a").into());
+    assert_eq!(run(&mut local), (false, false));
+    let _trace = trace::install();
+    assert_eq!(run(&mut LocalVocab::for_dataset(&graph)), (false, true));
+}
+
 #[test]
 fn unsupported_shapes_decline() {
     let graph = Graph::load_str("<urn:a> <urn:b> 1, 2 . <urn:a> <urn:a> <urn:c> .", "turtle").unwrap();
@@ -213,9 +366,10 @@ fn unsupported_shapes_decline() {
     check(count, "?s <urn:absent> ?o", true, false);
 }
 
-/// Strict capacity limits inspect each member, and row limits charge the solutions.
+/// Strict capacity limits inspect each member. Limits on rows or bytes charge the solutions,
+/// so they keep a pattern from being folded in its index, but not the rows it gave.
 #[test]
-fn limits_keep_the_general_path() {
+fn limits_choose_the_path() {
     let graph = Graph::load_str("<urn:a> <urn:b> 1, 2, 3 .", "turtle").unwrap();
     let (inner, vars, aggs) = group("SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s");
     let run = |budget: &crate::QueryBudget| {
