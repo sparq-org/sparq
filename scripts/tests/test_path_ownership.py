@@ -435,9 +435,33 @@ class ScanRefsTests(unittest.TestCase):
                 '#[path = "../../crate-b/example.rs"]\nmod example;\n'
                 'let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/only");\n'
             )
+            # Reads the join scan does not follow: through a variable, from a directory above
+            # the crate, relative to the working directory, and other attribute spellings.
+            shapes = {
+                "variable": 'let root = Path::new(env!("CARGO_MANIFEST_DIR"));\nroot.join("../crate-b/variable.txt");',
+                "parent": 'let r = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();\nr.join("crate-b/parent.txt");',
+                "ancestors": 'let r = std::env::var("CARGO_MANIFEST_DIR").ancestors().nth(2).unwrap();\n'
+                             'r.join("notes/ancestors.txt");',
+                "climb": 'let r = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");\nr.join("notes/climb.txt");',
+                "cwd": 'std::fs::read_to_string("../crate-b/cwd.txt");',
+                "plain": 'include!("../../crate-b/plain.txt");',
+                "raw": 'include_str! [r"../../crate-b/raw.txt"];',
+                "cfg": '#[cfg_attr(feature = "x", path = "../../crate-b/cfg.txt")]\nmod cfg;',
+            }
+            (root / "notes").mkdir()
+            for name, code in shapes.items():
+                (root / ("notes" if "notes/" in code else "crates/crate-b") / f"{name}.txt").write_text("")
+                (root / "crates" / "crate-a" / "tests" / f"{name}.rs").write_text(code + "\n")
+            (root / "crates" / "crate-a" / "tests" / "quiet.rs").write_text(
+                '// see "../crate-b/quiet.txt"\nlet a = ["../..", "../../../etc/passwd", "../crate-b/absent.txt"];\n')
+            (root / "crates" / "crate-b" / "quiet.txt").write_text("")
             roots = audit.enumerate_crates(str(root))
             refs = audit.scan_refs(str(root), roots)
             resolved = {(r.crate, r.resolved) for r in refs}
+            for name, code in shapes.items():
+                where = "notes" if "notes/" in code else "crates/crate-b"
+                self.assertIn(("crate-a", f"{where}/{name}.txt"), resolved)
+            self.assertFalse({r.resolved for r in refs if r.src.endswith("quiet.rs")})
             for name in ("top", "nested", "example"):
                 self.assertIn(("crate-a", f"crates/crate-b/{name}.rs"), resolved)
             self.assertNotIn(("crate-a", "runtime/only"), resolved)

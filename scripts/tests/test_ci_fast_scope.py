@@ -151,32 +151,68 @@ class Wiring(unittest.TestCase):
     def setUp(self):
         self.workflow = yaml.safe_load(WORKFLOW.read_text())
         self.jobs = self.workflow["jobs"]
-        self.core = [c for c in self.workflow["env"]["CORE_CRATES"].split() if c != "-p"]
 
-    def test_every_condition_reads_a_scope_step_that_names_the_crate(self):
-        """A misspelt id or crate would make a condition false forever."""
-        checked = 0
+    def test_every_gated_step_runs_exactly_when_its_crates_are_affected(self):
+        """A misspelt id, output or crate would make a condition false forever."""
+        gated = 0
         for name, job in self.jobs.items():
             named = {}
             for step in job["steps"]:
                 run = str(step.get("run", ""))
                 if "ci_fast_scope.py" in run:
                     self.assertNotIn("if", step)
-                    crates = run.split("ci_fast_scope.py", 1)[1].split()
-                    named[step["id"]] = {c for arg in crates if arg != "-p" for c in
-                                         (self.core if arg == "$CORE_CRATES" else [arg])}
+                    named[step["id"]] = self.crates(run.split("ci_fast_scope.py", 1)[1])
                     self.assertEqual(job["steps"][0]["with"]["fetch-depth"], 2, name)
+                    continue
+                tested = self.crates(run) if re.search(r"cargo (clippy|nextest|test|run) ", run) else []
                 condition = str(step.get("if", ""))
-                for step_id, output in re.findall(r"steps\.(\w+)\.outputs\.(any|affected)\b", condition):
-                    checked += 1
-                    self.assertIn(step_id, named, (name, step["name"]))
-                    if output == "affected":
-                        crate = re.search(r"\), ' (\S+) '\)$", condition)
-                        self.assertIsNotNone(crate, condition)
-                        self.assertIn(crate[1], named[step_id], (name, step["name"]))
+                with self.subTest(job=name, step=step.get("name")):
+                    for step_id, output in re.findall(r"steps\.(\w+)\.outputs\.(\w+)", str(step)):
+                        if step_id in named:
+                            self.assertIn(output, ("affected", "any", "filterset"))
+                    if any_of := re.fullmatch(r"steps\.(\w+)\.outputs\.any == 'true'", condition):
+                        gated += 1
+                        scope = named[any_of[1]]
+                        self.assertLessEqual(set(tested), set(scope))
+                        if name != "lint" and tested:
+                            self.assertEqual(tested, scope)
+                    elif one := re.fullmatch(
+                            r"contains\(format\(' \{0\} ', steps\.(\w+)\.outputs\.affected\), ' (\S+) '\)", condition):
+                        gated += 1
+                        self.assertIn(one[2], named[one[1]])
+                        self.assertEqual(tested, [one[2]])
                     else:
-                        self.assertRegex(condition, r"^steps\.\w+\.outputs\.any == 'true'$")
-        self.assertGreater(checked, 10)
+                        self.assertEqual(tested, [], "tests crates without asking the scope")
+        self.assertGreater(gated, 15)
+
+    def crates(self, command: str) -> list[str]:
+        """The crates a command line names, with $CORE_CRATES expanded."""
+        words = re.split(r"\s", command.replace("$CORE_CRATES", self.workflow["env"]["CORE_CRATES"]))
+        if "cargo" in words:
+            return [crate for flag, crate in zip(words, words[1:]) if flag == "-p"]
+        return [word for word in words if word and word != "-p"]
+
+    def test_the_core_tests_run_the_affected_filterset(self):
+        step = next(s for s in self.jobs["test"]["steps"] if s.get("name") == "Tests (nextest)")
+        self.assertEqual(step["env"], {"AFFECTED": "${{ steps.core.outputs.filterset }}"})
+        self.assertIn('-E "($AFFECTED) and ', step["run"])
+
+    def test_the_scopes_cover_the_crates_this_check_has_always_tested(self):
+        scopes = {name: [self.crates(s["run"].split("ci_fast_scope.py", 1)[1])
+                         for s in job["steps"] if "ci_fast_scope.py" in str(s.get("run", ""))]
+                  for name, job in self.jobs.items()}
+        core = self.crates("$CORE_CRATES")
+        self.assertEqual({name: found for name, found in scopes.items() if found}, {
+            "lint": [[*core, "sparq-reason"]],
+            "test": [core, ["sparq-merkle-suite", "sparq-zkrdf"]],
+            "test-backing": [["sparq-core"]],
+            "test-reason": [["sparq-reason"]],
+            "conformance": [["sparq-conformance"]],
+        })
+
+    def test_the_input_audit_gates_the_lint_job(self):
+        step = next(s for s in self.jobs["lint"]["steps"] if "ci_audit_inputs.py" in str(s.get("run", "")))
+        self.assertEqual((step["if"], step.get("continue-on-error")), ("!cancelled()", None))
 
 
 if __name__ == "__main__":

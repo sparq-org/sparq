@@ -463,7 +463,12 @@ readers = ["sparq-acbench"]
 pattern = "bench/pattern-scope/**"
 safe = true
 
-# Design records / research notes. No crate compiles or reads research/.
+# sparq-gpu's tests pin what this record says.
+[[map]]
+pattern = "research/gpu-threat-model-deferral.md"
+crates = ["sparq-gpu"]
+
+# Design records / research notes. No crate compiles or reads the rest of research/.
 [[map]]
 pattern = "research/**"
 safe = true
@@ -569,6 +574,10 @@ crates = ["sparq-zk-query"]
 # (tests/closed_operators.rs, tests/closed_plan_group.rs).
 [[map]]
 pattern = "zk/sparql-evaluator/fixtures/conformance/core.nt"
+crates = ["sparq-zk-query"]
+
+[[map]]
+pattern = "zk/sparql-evaluator/coverage.json"
 crates = ["sparq-zk-query"]
 
 # sparq-zk-query's and sparq-zk-acir's native tests copy the Noir library roots they compile against

@@ -110,9 +110,6 @@ jobs:
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The selection below is only as sound as the ownership map, so check that first.
-      - name: Every out-of-crate test input is declared
-        run: python3 scripts/ci_audit_inputs.py
       - name: Which of these crates can the change affect?
         id: scope
         run: python3 scripts/ci_fast_scope.py $CORE_CRATES -p sparq-reason
@@ -136,6 +133,11 @@ jobs:
         run: |
           cargo fmt --version
           cargo fmt --all -- --check
+      # The selection in every job is only as sound as the ownership map. Last, and also
+      # after a clippy failure, so one run reports both.
+      - name: Every out-of-crate test input is declared
+        if: '!cancelled()'
+        run: python3 scripts/ci_audit_inputs.py
 
   test:
     name: test (core crates, default features)
