@@ -1,7 +1,8 @@
 //! SPARQL-CRDT replication for sparq: the add-wins replicated RDF dataset
 //! state and its join, the bounded canonical delta envelope, causal summaries,
 //! the durable journal and snapshots, a crash-recovering [`Replica`] tying them
-//! together, and peer-exchange primitives. The normative text is the proposal
+//! together, peer-exchange primitives, and optionally SPARQL Update at the
+//! origin. The normative text is the proposal
 //! draft `site/specs/sparql-crdt.typ`; the design background is
 //! `research/sparql-crdt-gpt56-2026-07.md`.
 //!
@@ -14,6 +15,9 @@
 //! * [`Replica`] — a [`DatasetState`] with its [`Journal`] and [`Snapshot`] in
 //!   one locked directory: open/recover, receive, commit, checkpoint, and
 //!   moving to a later membership epoch;
+//! * `OriginEvaluator` (feature `origin-update`) — a [`Replica`] that evaluates
+//!   SPARQL Update requests once, commits each as one envelope, and keeps the
+//!   visible dataset as a queryable `sparq_core::Graph`;
 //! * [`SkolemBase`] / [`SkolemId`] — the IRIs that stand in for blank nodes
 //!   (`CRDT-BNODE-1/2`);
 //! * [`ReplicaId`] / [`DatasetId`] / [`Dot`] — the identifier contract
@@ -35,10 +39,9 @@
 //!   handshake and reconciliation primitives of research §6.2 and the
 //!   membership-epoch / causal-stability frontier rule of research §4.3.
 //!
-//! There is no SPARQL here: the **evaluate-at-origin SPARQL Update compiler**
-//! and the sparq-core materialisation adapter are not in this crate yet, so it
-//! is `publish = false` and claims no conformance class from the proposal
-//! draft. `tests/convergence` checks an executable model of the proposal
+//! The crate claims no conformance class from the proposal draft.
+//! `tests/fixtures` holds conformance cases written from that draft.
+//! `tests/convergence` checks an executable model of the proposal
 //! exhaustively within small bounds, and this crate against that model on
 //! generated schedules. That is evidence for convergence, not a proof of it.
 //! Peers are assumed honest (`CRDT-SEC-1`); authenticating and authorising
@@ -57,9 +60,10 @@
 //!
 //! # Dependencies
 //!
-//! Only existing, attested workspace dependencies are used (`oxrdf` + `oxttl`
+//! Only existing, attested workspace dependencies are used: `oxrdf` + `oxttl`
 //! for quad validation, `serde_json` as the strict JSON reader, `sha2` for
-//! checksums/content hashes).
+//! checksums/content hashes. By default no store and no query engine is linked;
+//! `origin-update` adds `sparq-core` and `sparq-engine`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -243,6 +247,11 @@ impl From<std::io::Error> for CrdtError {
         CrdtError::Io(e)
     }
 }
+
+/// Runs the README's example.
+#[cfg(all(doctest, feature = "origin-update"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {

@@ -4,16 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Opt-in SPARQL-CRDT replication for the sparq RDF engine: add-wins replicated dataset state, canonical delta-envelope codec, durable crash-recovering replica, snapshots, and sync/stability primitives"
+description = "Offline-first replication of RDF datasets: an add-wins CRDT of quads with canonical delta envelopes, crash-recovering replicas, snapshots, and SPARQL Update evaluated at the origin"
 repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-# Unpublished until the evaluate-at-origin SPARQL Update compiler lands and a
-# conformance class from site/specs/sparql-crdt.typ can be claimed. Opt-in by
-# construction: nothing in the workspace depends on this crate, so core builds and
-# bundles carry zero CRDT code.
+# Not in the crates.io publish set (release-plz.toml), which grows by a maintainer's decision;
+# see docs/release.md "crates.io publish set". Every sparq crate it depends on is in that set.
 publish = false
 
 [package.metadata.docs.rs]
@@ -53,6 +51,10 @@ fs4.workspace = true
 tempfile = "3"
 # Generated schedules for the model/production differential test.
 proptest = "1"
+
+[[example]]
+name = "bench_crdt"
+required-features = ["origin-update"]
 
 [[test]]
 name = "origin_update"
