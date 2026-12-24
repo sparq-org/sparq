@@ -632,7 +632,9 @@ A receiver may bound the size of its state. Refusing an otherwise valid envelope
 because of such a bound is not a rejection under `CRDT-WIRE-4`: the receiver does not add the envelope
 to its journal frontier, and can accept it later, for example once other envelopes have filled the gaps
 in its causal context. Since each envelope carries the whole context as `basis`, a replica that bounds
-the size of envelopes ought to bound its context below that, or it can be left unable to commit.
+the size of envelopes ought to bound its context below that, or it can be left unable to commit. The
+bounds should not let one origin use up the room of the others. Two facts help: an honest origin's
+sequences have no gaps, and an envelope whose causes have all arrived adds no gap to the context.
 
 == Journal frontier, relay, and catch-up
 
