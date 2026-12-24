@@ -45,9 +45,11 @@ let _public_only = store.query_as(&Session::default(), Mode::Read, q)?.rows.len(
   zero-copy dataset view, with a v1 `FROM NAMED` rewrite as a standard-SPARQL portability path. The default-graph semantics are **spec-compliant by default** ([solid-sparql-query](https://github.com/jeswr/solid-sparql-query) Editor's Draft, issue #1546): the standing default graph is **empty** and a bare `{ ?s ?p ?o }` opts into the authorized union only via `FROM <…#union-default-graph>`; the opt-in `legacy-union-default-graph` feature reinstates the old union-always default — see the SKILL.
 - **Write-path gating, WAC-Allow, per-resource decision + ACL write-through (#992 FR-1/3/5/6/7)** — `update_as` gates writes (`update_as_with_budget`/`update_as_acp_with_budget` are the twins that run the same gate under a cooperative `QueryBudget`, for a caller that must bound every SPARQL *evaluation* it issues — the budget does not reach `CLEAR`/`DROP`/`LOAD`, whose cost is set by the store and by loaded files rather than by the request; see the SKILL — `sq-yhlf0`); `put_acl`/`delete_acl` are the authoritative LDP-`PUT`/`DELETE`-on-`.acl` write-through (atomic graph replace + re-materialize, fail-closed rollback; a single-`.acl` write uses **diff-based** invalidation — `reindex_with` diffs old vs new `AuthIndex` per-origin and invalidates exactly the origins whose buckets changed, so other pods stay warm and cross-origin dependencies (WAC agentGroup, foreign-subject grants, ACP cross-doc indirection) are caught automatically; sound by construction, `sq-b7k7u`); `wac_allow` builds the header; `decide`/`decide_batch`/`resolve_acl` answer the per-request *"may X do M on R?"* with the
   governing-ACL + `accessTo`/`default` scope (FR-5: `WacDecision::acl_link_header()` → the `Link: rel="acl"` value) and a typed fail-closed `AclStatus` (absent/unloaded/transient ⇒ deny, never open — for a server's 403-vs-503 mapping; the shipped `solid-authz` shell maps every definitive deny to 403 — an LDP resource server owes an *anonymous* requester the Solid-required 401 + `WWW-Authenticate` challenge and must add that lane from its own authentication state, a known limitation documented on `AclStatus`). `decide_removal` is the decision for removing a whole resource (static `Write` narrowed by attached ODRL prohibitions; attached permissions grant data changes only). `decide_create` adds the **create** decision: a container child needs only `acl:Append` but an access-control document is governed by `acl:Control`, so the child NAME goes through `is_control_document_name` (case variants, container-child trailing slash, percent-encoded spellings) BEFORE the mode question and `.acl`/`.acr` is refused for every principal — `Control` holders included — as a definitive, non-retryable deny; the legitimate route to author an ACL stays the `Control`-gated write of the governed resource's own ACL.
-- **ODRL bridge (opt-in `odrl-bridge`, research-track — not a production cutover)** — runs the
-  [`sparq-policy`](../sparq-policy) ODRL evaluator and materializes the equivalent WAC/ACP grant (or dual
-  `auth:deny*`) into the auth view — no new enforcement engine (zero ODRL code by default; see below).
+- **Write-path profile** — `MaterializeStats` splits `millis` into `assemble_millis`/`reason_millis`/`install_millis`, plus `index_millis`
+  (the store's post-install work); `store.last_rebuild()` returns the last successful rebuild's stats, a `put_acl`'s included.
+  `examples/acl_write_bench.rs` reports the split (design record `research/solid-pod-scoped-materializer-design.md` §5.1; SKILL for details).
+- **ODRL bridge (opt-in `odrl-bridge`, research track)** — evaluates attached policies per request
+  through [`sparq-policy`](../sparq-policy). The materializing API also supports stored decisions.
 - **Trust-graph admission PoC (opt-in `trust-graph`, research — NOT a security guarantee)** — a [`sparq-trust`](../sparq-trust)
   admission stratum injects an issuer-signed, trusted-source-scoped credential fact ahead of the materialiser; OFF = byte-identical WAC/ACP. No privacy/ZK (`sq-qhy4` unaudited).
 - **Pattern-scoped masking (opt-in `pattern-scope`, spike `sq-lrtc3.3`)** — an ODRL target as allow/deny **triple patterns** over a
@@ -55,19 +57,21 @@ let _public_only = store.query_as(&Session::default(), Mode::Read, q)?.rows.len(
 - **Concurrent reads (`&self`, no feature flag)** — every read entry point (`accessible`, `view_for`,
   `query_as`/`query_json_as`/`ask_as`, `wac_allow`) takes `&self`, so N threads sharing one `Arc<PodStore>` query at once via a **sharded + bounded** session cache (interior `RwLock` stripes, LRU eviction); writes stay `&mut self`.
 
-## ODRL → AUTH_GRAPH bridge (opt-in `odrl-bridge`)
+## ODRL policies (opt-in `odrl-bridge`)
 
-A matched ODRL `Permission` becomes a concrete `principal auth:<mode> graph` triple **appended** to
-`<urn:sparq:auth>`; the *request* action maps conservatively to the narrowest WAC mode (`odrl:use`
-deliberately **unmapped → no grant**), and a Prohibition maps to the dual `auth:deny*`. **Fail-closed:**
-a grant materializes **only** on a definite Permit + mappable action + concrete party + target (a deny
-**only** on a genuine prohibition match); a Deny, unsatisfied constraint, undischarged duty, unmapped
-action, or partyless/targetless request materializes **nothing**.
+**Per request.** After WAC or ACP materialization, call `PodStore::attach_odrl_policy(policy)` with a trusted
+validated policy. Each request uses the accessing session's agent and clock (`Session::at`). Permissions can add Read,
+Write or Append on eligible existing graphs. Explicit denies take precedence. Use `add_odrl_asset_membership(asset,
+collection)` when an asset joins a collection and `remove_odrl_asset_membership(asset, collection)` when it leaves.
+The next decision uses the updated evidence without a ledger refresh. An attached policy supplies no usage count, so a
+permission requiring one cannot grant access here.
 
 **SPARQL-query action contract (sq-lrtc3.2).** Represent a query request with standard `odrl:read`, which maps exactly to `Mode::Read`; sparq does not mint a profile-specific query action IRI. A request carrying only the `odrl:use` umbrella remains unmapped and grants no `query_as` visibility. Although ODRL defines `read` below `use`, hierarchy matching is the policy evaluator's concern: the bridge maps the concrete request action and will not guess that the broader `use` request meant read rather than one of the mutation actions it also covers.
 
-**Conditions, refresh & revocation.** Allows are one-shot: the bridge stores the `party auth:<mode> target` triple from the `Permit` `decide` issued, only for a single-agent party and only when the permit depends on nothing that can change (`Permit::lasting`: an unconstrained grant to the named party, in a policy with no prohibitions). `materialize_odrl_permission_conditional` stores the same one-shot grant; constrained grants, and grants under any prohibition, are tracked in [#6743](https://github.com/sparq-org/sparq/issues/6743). Bridged grants are ledger-tracked; `refresh_odrl_grant(s)`
-rebuilds the view (static baseline + replay of valid entries), retracting lapsed ones. **Deny retraction is asymmetric (fail-OPEN risk):** an `auth:deny*` is retracted **only** on a *definite* `Withdrawn` verdict. Full detail in the SKILL.
+**Stored decisions.** The separate `materialize_odrl_*` methods, including `materialize_odrl_permission_conditional`,
+store a `party auth:<mode> target` grant only for a single agent with a lasting permit. `refresh_odrl_grants()`
+replays the ledger using its recorded requests and retracts a stored `auth:deny*` only on a definite withdrawal. Use
+attached policies for recipient sets, time windows and changing collection membership.
 
 ## WASM support
 
@@ -77,7 +81,7 @@ transitive `oxrdf 0.3.3 → rand → getrandom` needs the host bundle to select 
 `sparq-wasm` does (`getrandom`'s `wasm_js` feature + the `getrandom_backend` cfg; see the
 [migration guide](../../docs/migrating-from-oxigraph.md#wasm-compilation)). **Timing on wasm32:**
 `std::time::Instant` panics (no monotonic clock), so `materialize_wac`/`materialize_acp` `cfg`-gate the
-wall-clock plumbing off and report `stats.millis == 0.0` (rest of `MaterializeStats` unchanged); a wasm32
+wall-clock plumbing off and report `stats.millis == 0.0`, and every phase timing as `0.0` (rest of `MaterializeStats` unchanged); a wasm32
 smoke test (`tests/wasm_materialize.rs`, `wasm-pack test --node`) guards it. Deno-wasm / Workers run-feasible.
 
 ## Conformance, security & containment
