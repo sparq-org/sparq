@@ -64,6 +64,7 @@
 //!
 //! ```
 //! use sparq_e2ee_ng::ids::{BranchId, Epoch, RepoId, Secret32, TopicId};
+//! use sparq_e2ee_ng::keyschedule::read_secret_digest;
 //! use sparq_e2ee_ng::repo::{BranchTrust, EpochAuthority, Repo, RepoLimits, Status};
 //! use sparq_e2ee_ng::sign::SecretSigningKey;
 //!
@@ -74,12 +75,13 @@
 //!     admin: admin.public(),
 //! };
 //! // Usually `EpochAuthority::from_grants`.
+//! let k_read = Secret32::random();
 //! let first = EpochAuthority {
 //!     epoch: Epoch::ZERO,
 //!     topic: TopicId::random(),
 //!     publishers: [publisher.public().to_bytes()].into(),
+//!     read_secret_digest: read_secret_digest(&k_read, &trust.repo, &trust.branch, Epoch::ZERO),
 //! };
-//! let k_read = Secret32::random();
 //! let mut alice = Repo::new(trust, first.clone(), RepoLimits::default())?;
 //! let mut bob = Repo::new(trust, first, RepoLimits::default())?;
 //!

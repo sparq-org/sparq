@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::ids::{
     AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32,
 };
+use crate::keyschedule::read_secret_digest;
 use crate::object::{seal_object, ObjectLimits, SealedObject};
 use crate::sign::SecretSigningKey;
 use std::collections::{BTreeSet, HashMap};
@@ -161,8 +162,9 @@ pub struct CommitDraft {
 
 impl CommitDraft {
     /// Sign as `author` and seal every object under `k_read`. Fails if the
-    /// commit exceeds one of the format's fixed limits; whether it is valid
-    /// otherwise is for [`super::Repo::admit`] to say.
+    /// commit exceeds one of the format's fixed limits, or is a transition that
+    /// names another read secret; whether it is valid otherwise is for
+    /// [`super::Repo::admit`] to say.
     pub fn seal(&self, k_read: &Secret32, author: &SecretSigningKey) -> Result<SealedCommit> {
         if self.parents.len() > MAX_PARENTS || self.payloads.len() > MAX_OPERATIONS {
             return Err(Error::LimitExceeded("commit has too many parents or operations"));
@@ -172,7 +174,11 @@ impl CommitDraft {
         }
         if self.kind == EPOCH_TRANSITION_KIND {
             for record in &self.payloads {
-                decode_transition(record)?;
+                let t = decode_transition(record)?;
+                let digest = read_secret_digest(k_read, &t.repo, &t.branch, t.new_epoch);
+                if digest != t.new_read_secret_digest {
+                    return Err(Error::Integrity("transition names another read secret"));
+                }
             }
         }
         let seal = |kind, plaintext: &[u8]| {
@@ -232,6 +238,12 @@ impl SealedCommit {
     }
 
     /// [`CommitHeader::open`] followed by [`CommitHeader::attach`].
+    ///
+    /// `k_read` must be checked already, by [`Capability::verify`] or
+    /// [`EpochTransition::verify_read_secret`]: whoever knows a wrong one could
+    /// have sealed another member's commit under it.
+    ///
+    /// [`Capability::verify`]: crate::capability::Capability::verify
     pub fn open(&self, k_read: &Secret32, scope: &CommitScope) -> Result<OpenedCommit> {
         CommitHeader::open(k_read, scope, &self.commit)?.attach(k_read, &self.operations)
     }

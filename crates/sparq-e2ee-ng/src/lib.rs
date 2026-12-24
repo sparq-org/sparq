@@ -19,6 +19,10 @@
 //!   randomized leaf blocks and linked by **Merkle node** blocks whose child
 //!   digests are authenticated inside the encrypted parent;
 //! * [`epoch`] — signed **epoch transitions** (the revocation mechanism);
+//! * [`repo`] — the **commit DAG** of one branch: which commits count, in which
+//!   order they are replayed, epoch transitions, and snapshots;
+//! * `crdt` (feature `crdt`, off by default) — replays a branch into a
+//!   `sparq-crdt` dataset;
 //! * [`broker_protocol`] — the versioned **client/broker messages**, a sans-IO
 //!   client session and the transport trait it runs over. The broker itself is
 //!   the separate crate `sparq-e2ee-ng-broker`.
@@ -35,9 +39,9 @@
 //! SPARQL into ciphertext-side evaluation — the profile keeps querying *local*
 //! over decrypted, materialized state.
 //!
-//! The broker messages move opaque blocks; they do not sync a repository by
-//! themselves. The sync, CRDT, and materialization layers of the profile (§6,
-//! §8.5) are **not** implemented in this crate.
+//! The broker messages move opaque blocks, and [`repo`] works on commits that
+//! the caller moves. A sync client that connects the two (§6, §8.5) is **not**
+//! implemented in this crate.
 //!
 //! ## Crate-boundary invariant
 //!

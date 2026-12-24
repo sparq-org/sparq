@@ -1,0 +1,9 @@
+# Feature-matrix fragment for `sparq-e2ee-ng`. See README.md in this directory.
+# SCOPE (issue #2384): adding, removing or renaming a leg is a TWO-FILE change: this
+# fragment AND scripts/tests/feature-matrix-legnames.golden.txt.
+
+# The `crdt` module and tests/crdt.rs only exist under this opt-in feature.
+- name: "sparq-e2ee-ng (crdt — branch replay into a SPARQL-CRDT dataset)"
+  crate: "sparq-e2ee-ng"
+  features: "crdt"
+  test: true

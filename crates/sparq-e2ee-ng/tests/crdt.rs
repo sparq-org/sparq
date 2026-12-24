@@ -12,6 +12,7 @@ use sparq_crdt::{
 use sparq_e2ee_ng::crdt::{dataset_id, CrdtDataset};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, Secret32, TopicId};
+use sparq_e2ee_ng::keyschedule::read_secret_digest;
 use sparq_e2ee_ng::object::ObjectLimits;
 use sparq_e2ee_ng::repo::*;
 use sparq_e2ee_ng::sign::SecretSigningKey;
@@ -38,7 +39,9 @@ fn trust() -> BranchTrust {
 
 fn new_repo() -> Repo {
     let publishers = [publisher().public().to_bytes()].into();
-    let first = EpochAuthority { epoch: Epoch(0), topic: TopicId([0; 32]), publishers };
+    let read_secret_digest = read_secret_digest(&k_read(Epoch(0)), &REPO, &BRANCH, Epoch(0));
+    let topic = TopicId([0; 32]);
+    let first = EpochAuthority { epoch: Epoch(0), topic, publishers, read_secret_digest };
     Repo::new(trust(), first, RepoLimits::default()).unwrap()
 }
 
@@ -73,8 +76,9 @@ fn write(repo: &mut Repo, payloads: Vec<Vec<u8>>) -> Commit {
 
 fn rotation(repo: &Repo, policy: HistoryPolicy) -> CommitDraft {
     let publishers = vec![publisher().public().to_bytes()];
-    let topic = TopicId([repo.authority().epoch.0 as u8 + 1; 32]);
-    repo.draft_transition(&admin(), topic, publishers, policy).unwrap()
+    let next = repo.authority().epoch.next();
+    let topic = TopicId([next.0 as u8; 32]);
+    repo.draft_transition(&admin(), topic, &k_read(next), publishers, policy).unwrap()
 }
 
 fn rotate(repo: &mut Repo) -> Commit {

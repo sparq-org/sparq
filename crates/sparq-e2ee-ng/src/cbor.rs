@@ -203,6 +203,20 @@ pub fn enc_map(entries: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
 // Reader
 // ===========================================================================
 
+/// A declared length or count as `N` (`usize`, except in tests), if it is within
+/// `limit`. The conversion is checked, so what is accepted does not depend on the
+/// target's pointer width.
+fn within<N: TryFrom<u64> + PartialOrd>(
+    declared: u64,
+    limit: N,
+    too_big: &'static str,
+) -> Result<N> {
+    N::try_from(declared)
+        .ok()
+        .filter(|n| *n <= limit)
+        .ok_or(Error::LimitExceeded(too_big))
+}
+
 /// A canonical, limit-checked CBOR decoder over a borrowed buffer.
 pub struct Reader<'a> {
     data: &'a [u8],
@@ -306,10 +320,8 @@ impl<'a> Reader<'a> {
 
     /// Read a byte string (length-limited).
     pub fn bytes(&mut self) -> Result<&'a [u8]> {
-        let n = self.expect(MAJOR_BYTES, "expected byte string")? as usize;
-        if n > self.limits.max_str_len {
-            return Err(Error::LimitExceeded("byte string too long"));
-        }
+        let n = self.expect(MAJOR_BYTES, "expected byte string")?;
+        let n = within(n, self.limits.max_str_len, "byte string too long")?;
         self.take(n)
     }
 
@@ -326,30 +338,22 @@ impl<'a> Reader<'a> {
 
     /// Read a UTF-8 text string (length-limited).
     pub fn text(&mut self) -> Result<&'a str> {
-        let n = self.expect(MAJOR_TEXT, "expected text string")? as usize;
-        if n > self.limits.max_str_len {
-            return Err(Error::LimitExceeded("text string too long"));
-        }
+        let n = self.expect(MAJOR_TEXT, "expected text string")?;
+        let n = within(n, self.limits.max_str_len, "text string too long")?;
         let s = self.take(n)?;
         core::str::from_utf8(s).map_err(|_| Error::Malformed("invalid utf-8"))
     }
 
     /// Read an array header, returning its element count (count-limited).
     pub fn array_header(&mut self) -> Result<usize> {
-        let n = self.expect(MAJOR_ARRAY, "expected array")? as usize;
-        if n > self.limits.max_array_len {
-            return Err(Error::LimitExceeded("array too long"));
-        }
-        Ok(n)
+        let n = self.expect(MAJOR_ARRAY, "expected array")?;
+        within(n, self.limits.max_array_len, "array too long")
     }
 
     /// Read a map header, returning its entry count (count-limited).
     pub fn map_header(&mut self) -> Result<usize> {
-        let n = self.expect(MAJOR_MAP, "expected map")? as usize;
-        if n > self.limits.max_map_len {
-            return Err(Error::LimitExceeded("map too many entries"));
-        }
-        Ok(n)
+        let n = self.expect(MAJOR_MAP, "expected map")?;
+        within(n, self.limits.max_map_len, "map too many entries")
     }
 
     /// Read a map key, distinguishing a mandatory positive key from a negative
@@ -382,27 +386,18 @@ impl<'a> Reader<'a> {
         match major {
             MAJOR_UINT | MAJOR_NINT => Ok(()),
             MAJOR_BYTES | MAJOR_TEXT => {
-                let n = arg as usize;
-                if n > self.limits.max_str_len {
-                    return Err(Error::LimitExceeded("string too long"));
-                }
+                let n = within(arg, self.limits.max_str_len, "string too long")?;
                 self.take(n).map(|_| ())
             }
             MAJOR_ARRAY => {
-                let n = arg as usize;
-                if n > self.limits.max_array_len {
-                    return Err(Error::LimitExceeded("array too long"));
-                }
+                let n = within(arg, self.limits.max_array_len, "array too long")?;
                 for _ in 0..n {
                     self.skip_value_depth(depth + 1)?;
                 }
                 Ok(())
             }
             MAJOR_MAP => {
-                let n = arg as usize;
-                if n > self.limits.max_map_len {
-                    return Err(Error::LimitExceeded("map too many entries"));
-                }
+                let n = within(arg, self.limits.max_map_len, "map too many entries")?;
                 // Keys in a skipped map are held to the same rules as decoded
                 // maps: integer-only, strictly ascending canonical rank
                 // (encoded length first, then major type, then argument), no
@@ -493,4 +488,44 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `u32` stands in for a 32-bit `usize`: a length is accepted by its value,
+    /// not by its low bits, whatever the width.
+    #[test]
+    fn declared_lengths_are_compared_by_value() {
+        for declared in [0, 1, 5] {
+            assert_eq!(within(declared, 5u32, "x"), Ok(declared as u32));
+            assert_eq!(within(declared, 5usize, "x"), Ok(declared as usize));
+        }
+        for declared in [6, 1 << 32, (1 << 32) + 5, u64::MAX] {
+            assert_eq!(within(declared, 5u32, "x"), Err(Error::LimitExceeded("x")));
+            assert_eq!(within(declared, 5usize, "x"), Err(Error::LimitExceeded("x")));
+        }
+        assert_eq!(within(1 << 32, u32::MAX, "x"), Err(Error::LimitExceeded("x")));
+    }
+
+    /// Every length-bearing read goes through that check.
+    #[test]
+    fn oversized_heads_are_refused_by_every_read() {
+        let head = |major| {
+            let mut b = Vec::new();
+            push_head(&mut b, major, (1 << 32) + 1);
+            b.push(0);
+            b
+        };
+        let refused = |r: Result<()>| assert!(matches!(r, Err(Error::LimitExceeded(_))), "{r:?}");
+        let limits = Limits::default();
+        refused(Reader::new(&head(MAJOR_BYTES), limits).bytes().map(drop));
+        refused(Reader::new(&head(MAJOR_TEXT), limits).text().map(drop));
+        refused(Reader::new(&head(MAJOR_ARRAY), limits).array_header().map(drop));
+        refused(Reader::new(&head(MAJOR_MAP), limits).map_header().map(drop));
+        for major in [MAJOR_BYTES, MAJOR_TEXT, MAJOR_ARRAY, MAJOR_MAP] {
+            refused(Reader::new(&head(major), limits).skip_value());
+        }
+    }
 }

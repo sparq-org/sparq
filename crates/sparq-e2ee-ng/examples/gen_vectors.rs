@@ -1,13 +1,16 @@
 //! Throwaway generator that prints the deterministic golden vectors baked into
 //! `tests/vectors.rs`. Run: `cargo run -p sparq-e2ee-ng --example gen_vectors`.
 
-use sparq_e2ee_ng::capability::{base_grant, Authority, Capability, Validity};
+use sparq_e2ee_ng::capability::{
+    base_grant, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
+    CAPABILITY_WRAP_AAD,
+};
 use sparq_e2ee_ng::envelope::{seal_block, BlockContext, Commit, ObjectKind};
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
     AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32, TopicId,
 };
-use sparq_e2ee_ng::keyschedule::{block_key, object_key};
+use sparq_e2ee_ng::keyschedule::{block_key, object_key, read_secret_digest};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey};
@@ -22,6 +25,8 @@ fn main() {
     let bk = block_key(&ok, &BlockId::from_bytes([6u8; 32]), 0);
     println!("OBJECT_KEY = {}", hex::encode(ok));
     println!("BLOCK_KEY  = {}", hex::encode(bk));
+    let digest = read_secret_digest(&k, &repo, &branch, Epoch(7));
+    println!("READ_SECRET_DIGEST = {}", hex::encode(digest.as_bytes()));
 
     // capability public grant (admin-signed; ed25519 is deterministic)
     let admin = SecretSigningKey::from_seed([1u8; 32]);
@@ -34,6 +39,7 @@ fn main() {
         vec!["wss://broker.example".to_string()],
     );
     grant.authority = vec![Authority::Read];
+    grant.read_secret_digests = vec![read_secret_digest(&k, &repo, &branch, Epoch(7))];
     grant.cap_nonce = [0x11u8; 32]; // pin the otherwise-random nonce for a stable vector
     grant.sign(&admin);
     println!("GRANT_PUBLIC = {}", hex::encode(grant.encode()));
@@ -82,6 +88,12 @@ fn main() {
         new_topic: TopicId::from_bytes([4u8; 32]),
         new_publishers: vec![SecretSigningKey::from_seed([2u8; 32]).public().to_bytes()],
         history_policy: HistoryPolicy::ForwardOnly,
+        new_read_secret_digest: read_secret_digest(
+            &Secret32([10u8; 32]),
+            &repo,
+            &branch,
+            Epoch(8),
+        ),
         admin_sig: None,
     };
     t.sign(&admin).unwrap();
@@ -110,4 +122,31 @@ fn main() {
     write.grant.cap_nonce = [0x42; 32];
     write.grant.sign(&admin);
     println!("CAP_SECRET = {}", hex::encode(write.encode_secret()));
+
+    // secret-bearing read capability over two branches (field 19), and wrapped
+    let branch2 = BranchId::from_bytes([6u8; 32]);
+    let mut grant = write.grant.clone();
+    grant
+        .set_branch_scope(vec![
+            ScopedBranch { branch, topic: TopicId::from_bytes([3u8; 32]) },
+            ScopedBranch { branch: branch2, topic: TopicId::from_bytes([4u8; 32]) },
+        ])
+        .unwrap();
+    let secrets = vec![
+        BranchReadSecret { branch, secret: Secret32([9u8; 32]) },
+        BranchReadSecret { branch: branch2, secret: Secret32([10u8; 32]) },
+    ];
+    let mut read = Capability::new_read_set(grant, secrets).unwrap();
+    read.grant.sign(&admin);
+    println!("CAP_ID_MULTI_BRANCH = {}", hex::encode(read.grant.cap_id().as_bytes()));
+    println!("CAP_SECRET_MULTI_BRANCH = {}", hex::encode(read.encode_secret()));
+    let w = wrap_with(
+        [11u8; 32],
+        [12u8; AEAD_NONCE_LEN],
+        &recipient.public(),
+        &read.encode_secret(),
+        CAPABILITY_WRAP_AAD,
+    )
+    .unwrap();
+    println!("CAP_WRAPPED_MULTI_BRANCH = {}", hex::encode(w.encode()));
 }

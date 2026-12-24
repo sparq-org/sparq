@@ -7,13 +7,15 @@
 //! separately signed [`crate::broker_protocol::EpochAdvance`] (§8.4).
 //!
 //! The transition binds the old/new epoch, old/new topics, the new
-//! verification-key set, and the history policy under an admin signature (§8.3).
-//! It does **not** carry the new read secret or new capabilities — those travel
-//! recipient-wrapped, out of band (§4.2).
+//! verification-key set, the history policy, and the digest of the new read
+//! secret under an admin signature (§8.3). It does **not** carry the secret itself
+//! or new capabilities — those travel recipient-wrapped, out of band (§4.2).
+//! [`EpochTransition::verify_read_secret`] checks a received secret against it.
 
 use crate::cbor::{enc_array, enc_bytes, enc_map, enc_text, enc_uint, read_struct_map, Limits, Reader};
 use crate::error::{Error, Result};
-use crate::ids::{BranchId, Epoch, RepoId, TopicId};
+use crate::ids::{BranchId, Epoch, ReadSecretDigest, RepoId, Secret32, TopicId};
+use crate::keyschedule::read_secret_digest;
 use crate::sign::{PublicVerifyingKey, SecretSigningKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 
 /// How historical (pre-transition) state is treated after the epoch advances
@@ -64,7 +66,10 @@ pub struct EpochTransition {
     pub new_publishers: Vec<[u8; PUBLIC_KEY_LEN]>,
     /// Declared treatment of historical state.
     pub history_policy: HistoryPolicy,
-    /// Admin signature over fields 1..9 (set by [`EpochTransition::sign`]).
+    /// Which read secret this branch has in [`Self::new_epoch`]:
+    /// [`read_secret_digest`] of it.
+    pub new_read_secret_digest: ReadSecretDigest,
+    /// Admin signature over every other field (set by [`EpochTransition::sign`]).
     pub admin_sig: Option<[u8; SIGNATURE_LEN]>,
 }
 
@@ -79,6 +84,7 @@ const T_NEW_TOPIC: u64 = 7;
 const T_PUBLISHERS: u64 = 8;
 const T_HISTORY: u64 = 9;
 const T_SIG: u64 = 10;
+const T_READ_SECRET_DIGEST: u64 = 11;
 const T_VERSION_VAL: u64 = 0;
 
 impl EpochTransition {
@@ -96,10 +102,11 @@ impl EpochTransition {
                 enc_array(&self.new_publishers.iter().map(|p| enc_bytes(p)).collect::<Vec<_>>()),
             ),
             (T_HISTORY, enc_text(self.history_policy.as_str())),
+            (T_READ_SECRET_DIGEST, enc_bytes(self.new_read_secret_digest.as_bytes())),
         ]
     }
 
-    /// The exact bytes the admin signs (fields 1..9).
+    /// The exact bytes the admin signs: every field but the signature.
     pub fn signing_bytes(&self) -> Vec<u8> {
         enc_map(self.signing_entries())
     }
@@ -127,6 +134,22 @@ impl EpochTransition {
         admin_pub.verify(&self.signing_bytes(), &sig)
     }
 
+    /// [`verify`](Self::verify) this transition and check that `k_read` is the
+    /// read secret it names for the new epoch. Fails with [`Error::Integrity`] on
+    /// any other secret.
+    pub fn verify_read_secret(
+        &self,
+        admin_pub: &PublicVerifyingKey,
+        k_read: &Secret32,
+    ) -> Result<()> {
+        self.verify(admin_pub)?;
+        let got = read_secret_digest(k_read, &self.repo, &self.branch, self.new_epoch);
+        if got != self.new_read_secret_digest {
+            return Err(Error::Integrity("read secret is not the one the transition names"));
+        }
+        Ok(())
+    }
+
     /// Canonical CBOR including the admin signature when set.
     pub fn encode(&self) -> Vec<u8> {
         let mut e = self.signing_entries();
@@ -149,6 +172,7 @@ impl EpochTransition {
         let mut pubs: Option<Vec<[u8; PUBLIC_KEY_LEN]>> = None;
         let mut hist: Option<HistoryPolicy> = None;
         let mut sig = None;
+        let mut digest = None;
         read_struct_map(&mut r, |r, key| match key {
             T_VERSION => {
                 version = Some(r.uint()?);
@@ -195,6 +219,10 @@ impl EpochTransition {
                 sig = Some(r.bytes_fixed::<SIGNATURE_LEN>()?);
                 Ok(true)
             }
+            T_READ_SECRET_DIGEST => {
+                digest = Some(ReadSecretDigest(r.bytes_fixed::<32>()?));
+                Ok(true)
+            }
             _ => Ok(false),
         })?;
         r.finish()?;
@@ -210,6 +238,7 @@ impl EpochTransition {
             new_topic: nt.ok_or(Error::Schema("missing new_topic"))?,
             new_publishers: pubs.ok_or(Error::Schema("missing publishers"))?,
             history_policy: hist.ok_or(Error::Schema("missing history policy"))?,
+            new_read_secret_digest: digest.ok_or(Error::Schema("missing read-secret digest"))?,
             admin_sig: sig,
         };
         t.check_monotonic()?;
