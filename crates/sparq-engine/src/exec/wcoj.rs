@@ -3840,16 +3840,13 @@ pub(super) fn try_keyed_star(
         Some(y) => Some(range(y, Perm::Pso)?),
         None => None,
     };
-    #[cfg(test)]
-    wcoj_tests::KEYED_STAR.set(true);
-
     let rows = merge_keyed_star(left, right, payload, second);
     Some(Bindings::new(vars, rows, sorted_by))
 }
 
-/// Intersect the two unique subject ranges and one payload on the same
-/// ID. With two payloads, seek the second only for surviving subjects and
-/// expand in the original left-major order.
+/// Intersect the two unique subject ranges and all required payloads.
+/// Seek the second payload only for surviving subjects and expand in
+/// the original left-major order.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
@@ -3873,6 +3870,13 @@ pub(super) fn merge_keyed_star(
             break;
         }
         let key = u[2].max(v[2]).max(p[1]);
+        // The second payload can rule out a whole gap before we seek
+        // through the other ranges, even when those ranges agree.
+        let key = match second {
+            Some([q, ..]) => key.max(q[1]),
+            Some([]) => break,
+            None => key,
+        };
         if u[2] < key {
             left = &left[bind_seek(left, 2, key)..];
             continue;
@@ -3915,6 +3919,8 @@ pub(super) fn merge_keyed_star(
             }
         }
     }
+    #[cfg(test)]
+    wcoj_tests::KEYED_STAR_STEPS.set(Some(steps));
     rows
 }
 
