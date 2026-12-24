@@ -495,7 +495,7 @@ import init, { initSync, Store } from './wasm/sparq_wasm.js'; // js/wasm/ glue (
 await init();                                   // or: await init({ module_or_path: bytes })
 // (b) initSync — when you ALREADY hold the compiled module/bytes (no top-level await,
 // e.g. a bundler that inlines the wasm, or a Cloudflare-Worker WebAssembly.Module import).
-initSync({ module_or_path: wasmModuleOrBytes });
+initSync({ module: wasmModuleOrBytes });
 
 const store = Store.load('<a> <b> <c> .', 'ntriples');
 ```
@@ -527,7 +527,7 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Lifetime.** Call `.free()` (or use `using`) to release wasm linear memory; the store and any held cursors must not be used afterward. wasm32 caps linear memory at 4 GB (a real tab is happier under ~2 GB): ~30 M triples raw, ~75 M with `compressed`.
 - **Raw `Store` budget knobs are wasm-portable only.** `askWithMaxRows` bounds the working set by row count; the engine's wall-clock deadline budget is native-only (`std::time::Instant` is unusable on wasm32).
 - **`explainAnalyze` wall times read 0 on wasm32.** There is no monotonic clock in the wasm bundle, so the per-operator trace reports 0 for every wall time; the per-operator **row counts are exact**. `explainAnalyze` executes the query (SELECT/ASK only) — CONSTRUCT/DESCRIBE/UPDATE are rejected; use `explain` (a non-executing dry run that accepts every query form) for those.
-- **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise JSON-LD, SHACL and pattern parsing for size. The query engine retains its speed settings. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
+- **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise JSON-LD, SHACL and pattern parsing for size. The query engine retains its speed settings. The `wasm-opt` level comes from `[package.metadata.wasm-pack.profile.custom]` in the crate's `Cargo.toml`; wasm-pack ignores the `release` block for `--profile release-wasm`. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
 - **Benchmarking the bundle vs the JS/WASM ecosystem (sq-hmd7l.17).** `bench/wasm-compare/run.sh --bundle-only` is the DETERMINISTIC shipped-bundle-bytes comparison vs the pinned `oxigraph` npm artifact (the one wasm metric that can be canonical without a quiet box); `bench/wasm-compare/browser/` holds the per-phase browser harness (sq-3ul2n.1: Chromium/Firefox/WebKit + Node, shipped bundle only) and `compare.mjs`, the cross-library latency comparison (sparq vs oxigraph-npm vs N3.js+quadstore) on the same oracle-checked workload — no latency row without row-count agreement. Competitor packages are gather-only installs; first-read gap record `research/gap-wasm-2026-07.md`.
 
 ## See also

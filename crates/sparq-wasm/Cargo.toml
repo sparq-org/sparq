@@ -217,9 +217,15 @@ wasm-bindgen-test = "0.3"
 # Optimise the wasm for size.
 wasm-opt = ["-Oz"]
 
-# sq-7d3dj.1: the npm builds use the custom Cargo profile `release-wasm`,
-# so wasm-pack uses its default `-O` for custom profiles. The web and Node
-# builds pass `--config npm.toml` to tune the additional dependencies for size.
+[package.metadata.wasm-pack.profile.custom]
+# The npm builds use the Cargo profile `release-wasm`, and wasm-pack reads this
+# block, not `release`, for every `--profile <name>` build (#3081). Measured on
+# the full bundle: `-Oz` and `-O3` change neither the compressed size nor query
+# speed materially, so this states the level the bundles have always shipped.
+wasm-opt = ["-O"]
+
+# sq-7d3dj.1: the web and Node builds pass `--config npm.toml` to tune the
+# additional dependencies for size.
 # Both that file and the lean npm script disable Cargo stripping to preserve
 # `target_features` for wasm-opt's SIMD validation. The raw `wasm_bundle_bytes`
 # gate keeps the workspace profile's `strip = "symbols"`.

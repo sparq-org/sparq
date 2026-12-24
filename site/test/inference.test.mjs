@@ -1,5 +1,5 @@
 // [OPUS-4.8] sq-0po6 — unit tests for the pure inference helpers that back the live
-// /surface/inference page: the N-Triples line parser, the materializeStats / why() JSON
+// /surface/inference page: the output-triple reader, the materializeStats / why() JSON
 // parsers, the CURIE shortening, and the proof-tree flattening. The wasm `Reasoner`
 // bindings themselves are proven by the Rust tests in crates/sparq-reason-wasm; here we
 // only test the framework-free JS shaping of their string outputs. Run via
@@ -8,8 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  parseNTriplesLine,
-  parseNTriples,
+  outputTriples,
   parseStats,
   parseProof,
   shortenTerm,
@@ -18,58 +17,70 @@ import {
   ruleLabel,
 } from "../src/lib/inference.ts";
 
-test("parseNTriplesLine: an IRI triple", () => {
-  const t = parseNTriplesLine(
-    "<http://ex/Socrates> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Mortal> .",
+const P = "<http://ex/p>";
+/** The object of `<a> <p> OBJECT .`, or null when the line is dropped. */
+const objectOf = (object) => outputTriples(`<http://ex/a> ${P} ${object} .`)[0]?.object ?? null;
+
+test("outputTriples: subject, predicate and object of an IRI triple", () => {
+  assert.deepEqual(
+    outputTriples(
+      "<http://ex/Socrates> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Mortal> .",
+    ),
+    [
+      {
+        subject: "<http://ex/Socrates>",
+        predicate: "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
+        object: "<http://ex/Mortal>",
+      },
+    ],
   );
-  assert.deepEqual(t, {
-    subject: "<http://ex/Socrates>",
-    predicate: "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
-    object: "<http://ex/Mortal>",
-  });
 });
 
-test("parseNTriplesLine: a literal with datatype, lang, and escapes", () => {
-  const dt = parseNTriplesLine(
-    '<http://ex/a> <http://ex/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .',
-  );
-  assert.equal(dt?.object, '"30"^^<http://www.w3.org/2001/XMLSchema#integer>');
-
-  const lang = parseNTriplesLine('<http://ex/a> <http://ex/n> "hi"@en-GB .');
-  assert.equal(lang?.object, '"hi"@en-GB');
-
-  // A quote and a space inside the literal must NOT split the term early.
-  const esc = parseNTriplesLine('<http://ex/a> <http://ex/n> "a \\"b\\" c" .');
-  assert.equal(esc?.object, '"a \\"b\\" c"');
+// `Reasoner.why` takes the terms back, so every escape must survive undecoded.
+test("outputTriples: terms keep their verbatim spelling", () => {
+  for (const term of [
+    '"30"^^<http://www.w3.org/2001/XMLSchema#integer>',
+    '"hi"@en-GB',
+    '"hi"@ar--rtl',
+    '"a \\"b\\" c"',
+    '"line\\nbreak \\u00E9 \\\\"',
+    '"ends in a dot ."',
+    "<http://ex/caf\\u00E9>",
+    "_:b1",
+    "_:b.1",
+    '<<( <http://ex/s> <http://ex/p> "o . >"@en )>>',
+  ]) {
+    assert.equal(objectOf(term), term);
+  }
+  assert.equal(outputTriples(`_:b0 ${P} _:b1 .`)[0].subject, "_:b0");
 });
 
-test("parseNTriplesLine: blank node subject/object", () => {
-  const t = parseNTriplesLine("_:b0 <http://ex/p> _:b1 .");
-  assert.deepEqual(t, {
-    subject: "_:b0",
-    predicate: "<http://ex/p>",
-    object: "_:b1",
-  });
+test("outputTriples: drops lines that are not a default-graph triple", () => {
+  for (const line of [
+    "",
+    "   ",
+    "# a comment",
+    "<a> <b> <c>", // missing terminator
+    "<a> <b> .", // only two terms
+    "<a> <b> <c> <d> .", // four terms
+    '<a> <b> "unterminated .',
+  ]) {
+    assert.deepEqual(outputTriples(line), [], line);
+  }
 });
 
-test("parseNTriplesLine: rejects blank, comment, and malformed lines", () => {
-  assert.equal(parseNTriplesLine(""), null);
-  assert.equal(parseNTriplesLine("   "), null);
-  assert.equal(parseNTriplesLine("# a comment"), null);
-  assert.equal(parseNTriplesLine("<a> <b> <c>"), null); // missing terminator
-  assert.equal(parseNTriplesLine("<a> <b> ."), null); // only two terms
-  assert.equal(parseNTriplesLine("<a> <b> <c> <d> ."), null); // four terms
-  assert.equal(parseNTriplesLine('<a> <b> "unterminated .'), null);
-});
-
-test("parseNTriples: parses a document, skipping blanks", () => {
+test("outputTriples: parses a document, skipping blanks and comments", () => {
   const doc = [
     "<http://ex/Socrates> <http://ex/p> <http://ex/Human> .",
     "",
     "# comment",
     "<http://ex/Socrates> <http://ex/p> <http://ex/Mortal> .",
+    "",
   ].join("\n");
-  assert.equal(parseNTriples(doc).length, 2);
+  assert.deepEqual(
+    outputTriples(doc).map((t) => t.object),
+    ["<http://ex/Human>", "<http://ex/Mortal>"],
+  );
 });
 
 test("parseStats: valid and invalid", () => {

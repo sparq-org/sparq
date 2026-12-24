@@ -38,7 +38,7 @@ import {
 } from "@/lib/reason-wasm";
 import {
   formatTriple,
-  parseNTriples,
+  outputTriples,
   parseProof,
   parseStats,
   proofRows,
@@ -121,10 +121,10 @@ export function InferencePlayground() {
       let stats: MaterializeStats | null = null;
       let entailed: Triple[];
       if (mode === "n3") {
-        entailed = parseNTriples(Reasoner.reasonN3(data));
+        entailed = outputTriples(Reasoner.reasonN3(data));
       } else {
         stats = parseStats(Reasoner.materializeStats(data, "turtle", profile));
-        entailed = parseNTriples(Reasoner.entailed(data, "turtle", profile));
+        entailed = outputTriples(Reasoner.entailed(data, "turtle", profile));
       }
       const ms = performance.now() - t0;
       setEngine("ready");
