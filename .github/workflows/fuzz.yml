@@ -182,8 +182,8 @@ jobs:
         env:
           SECS: ${{ steps.budget.outputs.secs }}
           MODE: ${{ steps.budget.outputs.mode }}
-          # The combined per-target output, for the failure report below.
-          RUN_LOG: ${{ runner.temp }}/fuzz-run-log.txt
+          # One log per crashed target, for the failure report below.
+          RUN_LOGS: ${{ runner.temp }}/fuzz-logs
         run: |
           set -euo pipefail
           # `cargo fuzz list` enumerates the targets so adding a new fuzz_target file
@@ -205,7 +205,7 @@ jobs:
             libfuzzer_args=(-max_total_time="${SECS}" -rss_limit_mb=2048 -print_final_stats=1)
             echo "MODE=fuzz — randomized fuzzing at ${SECS}s/target."
           fi
-          : > "$RUN_LOG"
+          mkdir -p "$RUN_LOGS"
           status=0
           for t in $targets; do
             echo "::group::fuzz $t (mode=$MODE, args=${libfuzzer_args[*]})"
@@ -226,13 +226,14 @@ jobs:
             fi
             # A nonzero exit (a crash/leak/timeout) is a genuine finding: RECORD it in
             # `status` and keep going so the remaining targets still run, then fail the
-            # gate once at the end (`exit "$status"`). Tee to $RUN_LOG for
-            # the failure report.
+            # gate once at the end (`exit "$status"`), and keep its log for the report.
             if ! cargo +nightly-2026-06-11 fuzz run --target "$FUZZ_BUILD_TARGET" "$t" \
                   "corpus/$t" "seeds/$t" -- \
-                  "${libfuzzer_args[@]}" 2>&1 | tee -a "$RUN_LOG"; then
+                  "${libfuzzer_args[@]}" 2>&1 | tee "$RUN_LOGS/$t.txt"; then
               echo "::error::fuzz target '$t' reported a crash/leak/timeout — see the log + the saved reproducer artifact."
               status=1
+            else
+              rm "$RUN_LOGS/$t.txt"
             fi
             echo "::endgroup::"
           done
@@ -247,11 +248,13 @@ jobs:
         with:
           path: fuzz/corpus
           key: fuzz-corpus-v1-${{ github.run_id }}
-      - name: Report the finding (nightly-alerts.yml puts it on the lane's issue)
+      - name: Report each crashed target (nightly-alerts.yml puts it on the lane's issue)
         if: failure()
         run: |
-          python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/fuzz-run-log.txt" \
-            --title "cargo-fuzz"
+          for log in "$RUNNER_TEMP"/fuzz-logs/*.txt; do
+            python3 scripts/ci_report_finding.py --log "$log" \
+              --title "cargo-fuzz $(basename "$log" .txt)"
+          done
       # On a crash, libFuzzer writes the reproducing input to fuzz/artifacts/<target>/.
       # Upload it so the failing case can be replayed locally with `cargo fuzz run
       # <target> <artifact>`.

@@ -11,8 +11,10 @@ writes the failing seeds, the replay command and the first failing case
 
 A log without that contract (cargo-fuzz, or a panic before any verdict) is reported by its
 crash lines and its tail. The first line identifies the finding, so that it is posted once:
-by lane and seeds, or by crash site (target, kind and panic location, not the input). Needs
-no token: the job that builds and runs the fuzzer stays read-only.
+by title and seeds, or by crash site (panic location, kind of crash or error line, not the
+input or tonight's numbers). Two out-of-memory bugs in one target therefore look the same:
+their stacks carry no symbols and the largest allocation varies between runs of one bug.
+Needs no token: the job that builds and runs the fuzzer stays read-only.
 
     scripts/ci_report_finding.py --log LOG --title TITLE \\
         [--replay 'cargo run ... {seed} {count}' --seed-start N --count M]
@@ -31,8 +33,10 @@ SEED_RE = re.compile(r"^(?:MISMATCH|VIOLATION|ENGINE-FAILURE) seed=(\d+)\b", re.
 SUMMARY_RE = re.compile(r"^(?:fuzz\[\w+\]|update-fuzz|metamorph) seeds .*$", re.MULTILINE)
 CRASH_RE = re.compile(r"^.*(?:panicked at |Test unit written to ).*$|^(?:SUMMARY|Base64): .*$",
                       re.MULTILINE)
-SITE_RE = re.compile(r"panicked at (\S+)|^SUMMARY: (.+)$|artifacts/([\w-]+/[a-z]+)-[0-9a-f]{40}",
-                     re.MULTILINE)
+SITE_RE = re.compile(r"panicked at (\S+)|^(SUMMARY: .+|(?:ERROR|error)\b.+)$"
+                     r"|artifacts/([\w-]+/[a-z]+)-[0-9a-f]{40}", re.MULTILINE)
+# What changes from night to night in the lines of one failure.
+VOLATILE_RE = re.compile(r"0x[0-9a-f]+|[0-9a-f]{40}|\d+")
 CASE_MARK = "FIRST FAILING CASE:"
 # The runner cuts an annotation at 4096 characters.
 ANNOTATION_CHARS = 3500
@@ -42,9 +46,11 @@ SUMMARY_CHARS = 200_000
 def report(title: str, log: str, replay: str, start: str, count: str, limit: int) -> str:
     seeds = list(dict.fromkeys(SEED_RE.findall(log)))
     crashes = [] if seeds else CRASH_RE.findall(log)
-    identity = seeds or sorted({"".join(m) for m in SITE_RE.findall(log)}) or [log]
+    sites = {panic or VOLATILE_RE.sub("#", line + artifact)
+             for panic, line, artifact in SITE_RE.findall(log)}
+    identity = seeds or sorted(sites) or [VOLATILE_RE.sub("#", log.strip().split("\n")[-1])]
     key = hashlib.sha256("\n".join([title, *identity]).encode()).hexdigest()[:12]
-    lines = [f"Finding {key}"]
+    lines = [f"Finding {key}", title]
     if seeds:
         more = f" and {len(seeds) - 20} more" if len(seeds) > 20 else ""
         lines.append(f"{len(seeds)} failing seed(s): {', '.join(seeds[:20])}{more}")

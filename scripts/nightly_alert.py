@@ -12,7 +12,8 @@ was skipped stays, marked as not run since. Comments are for news:
     about it, and their issue never claims a recovery;
   * a job that had not failed before in this episode, or a failure after a recorded pass.
     An episode ends when every listed job has passed. The numbered shards of one job count
-    as that job here: which shard draws the failing test changes from night to night.
+    as that job here: which shard draws the failing test changes from night to night. A job
+    that passes and fails again while others stay red is silent by design.
 
 Runs can finish out of order (the weekly sweep outlasts the next nightly runs). A job that a
 newer completed run also ran is judged by that run, not by this one.

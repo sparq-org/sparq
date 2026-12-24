@@ -48,6 +48,7 @@ class GitHub:
     def __init__(self):
         self.runs, self.jobs, self.issues, self.comments = {}, {}, [], []
         self.refuse = set()  # path suffixes of writes that fail
+        self.commenter = bot_issues.BOT
 
     def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True):
         self.jobs[run_id] = jobs
@@ -94,7 +95,7 @@ class GitHub:
                 assert "state=open" in query
                 return self.issues[::-1]  # newest first, like GitHub
             case ["issues", number, "comments"]:
-                return [{"user": {"login": bot_issues.BOT}, "body": body}
+                return [{"user": {"login": self.commenter}, "body": body}
                         for n, body in self.comments if n == int(number)]
             case ["actions", "workflows", lane, "runs"]:
                 assert "event=schedule&branch=main&status=completed" in query
@@ -279,6 +280,12 @@ class Findings(AlertCase):
         self.handle(2, "failure", job("build", "failure", "no space"), lane="differential.yml")
         self.assertComments("Replay", "Newly failing in [2026-12-02](https://x.test/2): `build`.")
         self.assertIn("no space", self.body)
+
+    def test_a_marker_in_someone_elses_comment_does_not_count(self):
+        self.night(1, 11)
+        self.github.commenter = "someone"
+        self.night(2, 11)
+        self.assertComments("Replay: run 11 1", "Replay: run 11 1")
 
     def test_several_shards_each_keep_their_finding(self):
         self.night(1, *range(1, 25))
@@ -473,16 +480,25 @@ class Finding(unittest.TestCase):
         self.assertEqual(self.key(crash()), self.key(crash(digest="1" * 40)))
         self.assertNotEqual(self.key(crash()), self.key(crash(site="src/n3.rs:9:9")))
         self.assertNotEqual(self.key(crash()), self.key(crash(target="parse_ttl")))
-        self.assertNotEqual(self.key("no known shape 1"), self.key("no known shape 2"))
         text = self.report(crash())
         for line in ("panicked at src/n3.rs:4:2", "crash-" + "0" * 40, "Base64: Zm9v"):
             self.assertIn(line, text)
         self.assertLessEqual(len(text), 3500)
 
+    def test_a_failure_without_seeds_keeps_its_key_the_next_night(self):
+        for text in ("   Compiling a v{0}\nERROR: fuzz[bgp] checked 0 of 9 seeds\nseeds {0}..{0}1",
+                     "SUMMARY: AddressSanitizer: {0} byte(s) leaked in {0} allocation(s).",
+                     "SUMMARY: AddressSanitizer: SEGV (/t/parse_n3+0x{1}) (BuildId: " + "{1}" * 20 + ")",
+                     "seeds {0}..{0}1\nkilled after {0}s"):
+            self.assertEqual(self.key(text.format(1, "a1")),
+                             self.key(text.format(2, "2b")), text)
+        self.assertNotEqual(self.key("noise\nno such file"), self.key("noise\nkilled"))
+        self.assertNotEqual(self.key("ERROR: no seeds\nend"), self.key("ERROR: no graph\nend"))
+
     def test_seeds_replay_summary_and_case(self):
         for prefix in ("fuzz[path] seeds", "update-fuzz seeds", "metamorph seeds"):
             text = self.report(self.LOG.replace("@SUMMARY", prefix))
-            self.assertIn("2 failing seed(s): 42, 57\nReplay: run 42 1\n" + prefix, text)
+            self.assertIn("t\n2 failing seed(s): 42, 57\nReplay: run 42 1\n" + prefix, text)
             self.assertIn(self.CASE, text)
 
     def test_replay_follows_the_lane(self):
@@ -512,6 +528,7 @@ class Finding(unittest.TestCase):
             log.write_text("100%\n::error::forged\n```\n", encoding="utf-8")
             out = subprocess.run(argv, env=env, check=True, capture_output=True, text=True).stdout
             self.assertRegex(out, r"^::error title=a%2C b%3A c::Finding [0-9a-f]{12}%0A"
+                                  r"a, b: c%0A"
                                   r"End of the log:%0A100%25%0A::error::forged%0A```\n$")
             self.assertIn("````text\n", summary.read_text(encoding="utf-8"))
 
@@ -567,8 +584,42 @@ class Wiring(unittest.TestCase):
             self.assertEqual(step["if"], "failure()", name)
             text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"(?m)^\s+(issues|contents): write", name)
-            [log] = re.findall(r'--log "\$RUNNER_TEMP/(\S+)"', step["run"])
+            [log] = re.findall(r'\$RUNNER_TEMP"?/([\w-]+)', step["run"])
             self.assertGreaterEqual(text.count(log), 2, f"{name}: nothing writes {log}")
+
+    def test_cargo_fuzz_reports_each_crashed_target_on_its_own(self):
+        steps = {s["name"].split(" (")[0]: s for s in WORKFLOWS["fuzz.yml"]["jobs"]["fuzz"]["steps"]
+                 if "name" in s}
+
+        def night(*crashing):
+            """Run the lane's real steps with a cargo that crashes in the given targets."""
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "fuzz").mkdir()
+                Path(tmp, "scripts").symlink_to(ROOT / "scripts")
+                cargo = Path(tmp, "cargo")
+                cargo.write_text(
+                    "#!/bin/bash\n[ $3 = list ] && { echo a b c; exit; }\n"
+                    f"case ' {' '.join(crashing)} ' in *\" $6 \"*) ;; *) echo fine; exit;; esac\n"
+                    "echo SUMMARY: libFuzzer: out-of-memory\n"
+                    f"echo Test unit written to artifacts/$6/oom-{'0' * 40}\nexit 1\n",
+                    encoding="utf-8")
+                cargo.chmod(0o755)
+                env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                       "RUN_LOGS": f"{tmp}/fuzz-logs", "MODE": "fuzz", "SECS": "1",
+                       "FUZZ_BUILD_TARGET": "x", "GITHUB_STEP_SUMMARY": f"{tmp}/summary"}
+                self.assertEqual(steps["Run each target"]["env"]["RUN_LOGS"],
+                                 "${{ runner.temp }}/fuzz-logs")
+                done = subprocess.run(["bash", "-euc", steps["Run each target"]["run"]],
+                                      cwd=f"{tmp}/fuzz", env=env, capture_output=True)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                out = subprocess.run(["bash", "-euc", steps["Report each crashed target"]["run"]],
+                                     cwd=tmp, env=env, check=True, capture_output=True, text=True)
+            return dict(re.findall(r"^::error title=cargo-fuzz (\w)::Finding (\w{12})%0A",
+                                   out.stdout, re.MULTILINE))
+        alone, joined = night("b"), night("b", "c")
+        self.assertEqual((list(alone), list(joined)), (["b"], ["b", "c"]))
+        self.assertEqual(alone["b"], joined["b"])
+        self.assertNotEqual(joined["b"], joined["c"])
 
     def test_replay_commands_reproduce_the_shard(self):
         for name, env, replay in (
