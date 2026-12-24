@@ -160,7 +160,7 @@ fn correlated_exists_reenters_with_captured_outer_variables() {
         r#"
         SELECT ?x WHERE {
             VALUES ?x { "a" "d" "a" }
-            FILTER (EXISTS { ?s <urn:p> ?y FILTER(BOUND(?x) && sameTerm(?x, ?y)) })
+            FILTER (EXISTS { ?s <urn:p> ?y FILTER(BOUND(?x) && sameTerm(?x, ?y)) } || ?x = "e")
         }
     "#,
         12,

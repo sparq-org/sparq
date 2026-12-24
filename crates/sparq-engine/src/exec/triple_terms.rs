@@ -463,6 +463,23 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
             continue;
         }
 
+        // Two or three shared columns still form an index prefix. Only plans
+        // that start from an input table take it, so other joins keep theirs.
+        #[cfg(not(target_arch = "wasm32"))]
+        if MIXED
+            && bound_input
+            && connecting.len() > 1
+            && distinct_pattern_vars(&prepared[i].pos_vars)
+            && prepared[i].prefer_bind(result.rows.len())
+        {
+            result = restrict::bind_join_keys(graph, store_for(i), result, &prepared[i], pfilter(i))?;
+            record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
+            if result.rows.is_empty() {
+                break;
+            }
+            continue;
+        }
+
         // Execute: a pushed-down filter forces the scan into its own column order
         // (and filters inline); otherwise sort by the join variable for a merge.
         let filt = pfilter(i);

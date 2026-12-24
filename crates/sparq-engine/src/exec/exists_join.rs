@@ -1,0 +1,399 @@
+//! Set-at-a-time EXISTS and NOT EXISTS.
+//!
+//! The general path evaluates the inner pattern once per solution. When the
+//! pattern only sees an outer solution through its shared columns and through
+//! conditions at its top level, one evaluation serves every solution: EXISTS
+//! is a semijoin, with those conditions checked on each candidate pair.
+//! Everything else keeps the substitution path in `compiled.rs`.
+
+use super::*;
+use crate::algebra_walk::{all_expr, Visitor};
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Strip negations from a conjunct that is only an EXISTS test.
+fn as_exists(e: &Expression) -> Option<(&GraphPattern, bool)> {
+    let mut e = e;
+    let mut wanted = true;
+    while let Expression::Not(inner) = e {
+        wanted = !wanted;
+        e = inner;
+    }
+    match e {
+        Expression::Exists(p) => Some((p, wanted)),
+        _ => None,
+    }
+}
+
+/// Apply a conjunction containing EXISTS tests. Returns `false`, leaving the
+/// solutions untouched, unless at least one test runs set-at-a-time.
+pub(super) fn try_filter(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    expr: &Expression,
+) -> Result<bool, String> {
+    let conjuncts = match expr {
+        Expression::Exists(_) | Expression::Not(_) | Expression::And(..) => split_and(expr),
+        _ => return Ok(false),
+    };
+    if !conjuncts.iter().any(|e| as_exists(e).is_some())
+        || b.rows.len() < 2
+        || !local.correlation.is_empty()
+        || local.substitute_exists_domains
+        || local.substitute_nested_exists
+        || budget::evaluation_capacity_active()
+        || !all_expr(expr, &mut Repeatable)
+    {
+        return Ok(false);
+    }
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if DISABLED.get() {
+        return Ok(false);
+    }
+    if !conjuncts
+        .iter()
+        .filter_map(|e| as_exists(e))
+        .any(|(p, _)| !correlated(b, p) || Plan::new(b, p).is_some())
+    {
+        return Ok(false);
+    }
+    // The caller installed the column kinds for one consumer. The columns
+    // stay the same between conjuncts, so hand them to each.
+    #[cfg(feature = "id-filter-fastpath")]
+    let kinds = IDFAST_NONLIT_COLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    for conjunct in conjuncts {
+        if b.rows.is_empty() {
+            break;
+        }
+        if let Some((pattern, wanted)) = as_exists(conjunct) {
+            if let Some(found) = matches(graph, local, b, pattern)? {
+                let mut found = found.into_iter();
+                b.retain_rows(|_| found.next() == Some(wanted));
+                continue;
+            }
+        }
+        #[cfg(feature = "id-filter-fastpath")]
+        with_idfast_nonlit_cols(kinds.clone(), || {
+            apply_filter_scalar(graph, local, b, conjunct)
+        })?;
+        #[cfg(not(feature = "id-filter-fastpath"))]
+        apply_filter_scalar(graph, local, b, conjunct)?;
+    }
+    Ok(true)
+}
+
+/// Accepts expressions whose value depends only on the solution, so evaluating
+/// them a different number of times or in another order is not observable.
+struct Repeatable;
+
+impl Visitor for Repeatable {
+    fn pattern(&mut self, p: &GraphPattern) -> bool {
+        !matches!(p, GraphPattern::Service { .. })
+    }
+    fn expression(&mut self, e: &Expression) -> bool {
+        match e {
+            Expression::FunctionCall(f, _) => can_skip_call(f),
+            _ => true,
+        }
+    }
+}
+
+/// A pattern split into a part that never reads the outer solution and the
+/// conditions that do.
+struct Plan<'a> {
+    core: GraphPattern,
+    conditions: Vec<&'a Expression>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(outer: &Bindings, pattern: &'a GraphPattern) -> Option<Self> {
+        let mut core = pattern;
+        let mut conditions = Vec::new();
+        let mut local = Vec::new();
+        while let GraphPattern::Filter { expr, inner } = core {
+            let certain = certain(inner);
+            for e in split_and(expr) {
+                if !can_skip_expression(e) {
+                    return None;
+                }
+                if reads_outer(outer, &certain, e) {
+                    conditions.push(e);
+                } else {
+                    local.push(e);
+                }
+            }
+            core = inner;
+        }
+        if !independent(outer, core) {
+            return None;
+        }
+        // Rebuild from the inside, preserving the original evaluation order.
+        let mut core = core.clone();
+        for e in local.into_iter().rev() {
+            core = GraphPattern::Filter { expr: e.clone(), inner: Box::new(core) };
+        }
+        Some(Self { core, conditions })
+    }
+}
+
+fn certain(p: &GraphPattern) -> FxHashSet<Variable> {
+    let mut vars = FxHashSet::default();
+    certain_vars(p, &mut vars);
+    vars
+}
+
+/// Would substitution change the value of `e`? A variable that is bound in
+/// every inner solution equals the outer one in every compatible pair.
+fn reads_outer(outer: &Bindings, certain: &FxHashSet<Variable>, e: &Expression) -> bool {
+    outer
+        .vars
+        .iter()
+        .any(|v| !certain.contains(v) && expr_has_var(e, v))
+}
+
+/// Can the pattern be evaluated once, with compatibility checked afterwards?
+/// Projection and OPTIONAL follow the substitution rule, and MINUS compares
+/// domains, so they stay on the general path.
+fn independent(outer: &Bindings, p: &GraphPattern) -> bool {
+    use GraphPattern as G;
+    match p {
+        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => true,
+        G::Join { left, right } | G::Union { left, right } => {
+            independent(outer, left) && independent(outer, right)
+        }
+        G::Graph { inner, .. } => independent(outer, inner),
+        G::Filter { expr, inner } => {
+            can_skip_expression(expr)
+                && !reads_outer(outer, &certain(inner), expr)
+                && independent(outer, inner)
+        }
+        _ => false,
+    }
+}
+
+fn correlated(outer: &Bindings, pattern: &GraphPattern) -> bool {
+    outer.vars.iter().any(|v| pattern_has_var(pattern, v))
+}
+
+/// One verdict per outer solution, or `None` to test them one at a time.
+fn matches(
+    graph: &Graph,
+    local: &LocalVocab,
+    outer: &Bindings,
+    pattern: &GraphPattern,
+) -> Result<Option<Vec<bool>>, String> {
+    if !correlated(outer, pattern) {
+        // Nothing to substitute: every solution has the same verdict.
+        let found = eval_exists(graph, local, outer, &outer.rows[0], pattern)?;
+        return Ok(Some(vec![found; outer.rows.len()]));
+    }
+    let Some(plan) = Plan::new(outer, pattern) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    BATCHED.set(BATCHED.get() + 1);
+    if plan.conditions.is_empty() {
+        if let GraphPattern::Bgp { patterns } = &plan.core {
+            if let [tp] = patterns.as_slice() {
+                if let Some(found) = probe(graph, local, outer, tp)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+    }
+
+    // Only the shared columns and those read by a condition matter.
+    let mut needed: Vec<Variable> = Vec::new();
+    plan.core.on_in_scope_variable(|v| {
+        if !needed.contains(v)
+            && (outer.col(v).is_some() || plan.conditions.iter().any(|e| expr_has_var(e, v)))
+        {
+            needed.push(v.clone());
+        }
+    });
+    let mut inner_local = local.nested();
+    let inner = restrict::eval_restricted(
+        graph,
+        &mut inner_local,
+        &plan.core,
+        &[outer],
+        (!needed.is_empty()).then_some(&needed),
+    )?;
+    budget::check(inner.rows.len())?;
+    if inner.rows.is_empty() {
+        return Ok(Some(vec![false; outer.rows.len()]));
+    }
+    pair(graph, local, outer, &inner, &plan.conditions)
+}
+
+/// An outer cell as an ID of the active graph. A computed term that the graph
+/// does not contain matches no stored one.
+fn stored(graph: &Graph, local: &LocalVocab, id: Id) -> Option<Id> {
+    if is_local(id) {
+        graph.id_of(local.term(id))
+    } else {
+        Some(id)
+    }
+}
+
+/// A single triple pattern is an index lookup per solution, unless reading
+/// the pattern once is cheaper.
+fn probe(
+    graph: &Graph,
+    local: &LocalVocab,
+    outer: &Bindings,
+    tp: &TriplePattern,
+) -> Result<Option<Vec<bool>>, String> {
+    if has_quoted_triple_term(tp) || has_intra_triple_repeated_var(tp) {
+        return Ok(None);
+    }
+    let (id_pat, vars, unsatisfiable) = prepare_pattern(graph, tp)?;
+    if unsatisfiable || view::default_is_empty() {
+        return Ok(Some(vec![false; outer.rows.len()]));
+    }
+    if outer.rows.len() / 4 > graph.store().estimate(&id_pat) {
+        return Ok(None);
+    }
+    let columns: [Option<usize>; 3] =
+        std::array::from_fn(|pos| vars[pos].as_ref().and_then(|v| outer.col(v)));
+    let test = |rows: &[Row]| -> Result<Vec<bool>, String> {
+        let mut last: Option<(IdPattern, bool)> = None;
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                if i.is_multiple_of(1024) {
+                    budget::check(0)?;
+                }
+                let mut bound = id_pat;
+                for (slot, col) in bound.iter_mut().zip(columns) {
+                    let Some(id) = col.map(|c| row[c]).filter(|&id| id != NO_ID) else {
+                        continue;
+                    };
+                    match stored(graph, local, id) {
+                        Some(id) => *slot = Some(id),
+                        None => return Ok(false),
+                    }
+                }
+                if let Some((_, found)) = last.filter(|(key, _)| *key == bound) {
+                    return Ok(found);
+                }
+                let found = !graph.store().scan(&bound).rows.is_empty();
+                last = Some((bound, found));
+                Ok(found)
+            })
+            .collect()
+    };
+    #[cfg(feature = "parallel")]
+    if outer.rows.len() >= PAR_THRESHOLD {
+        use rayon::prelude::*;
+        let chunks: Vec<Vec<bool>> = outer
+            .rows
+            .par_chunks(PAR_THRESHOLD / 4)
+            .map(test)
+            .collect::<Result<_, _>>()?;
+        return Ok(Some(chunks.concat()));
+    }
+    test(&outer.rows).map(Some)
+}
+
+/// Does some inner solution agree with each outer one and pass the conditions?
+fn pair(
+    graph: &Graph,
+    local: &LocalVocab,
+    outer: &Bindings,
+    inner: &Bindings,
+    conditions: &[&Expression],
+) -> Result<Option<Vec<bool>>, String> {
+    let (vars, shared, extra) = join_layout(outer, inner);
+    let (outer_cols, inner_cols): (Vec<usize>, Vec<usize>) = shared.iter().copied().unzip();
+    // Each evaluation has its own vocabulary for computed terms, and an
+    // unbound inner cell is compatible with every key.
+    if inner.rows.iter().any(|row| row.iter().any(|&id| is_local(id)))
+        || any_unbound(&inner.rows, &inner_cols)
+    {
+        return Ok(None);
+    }
+    let layout = Bindings::unsorted(vars, Vec::new());
+    let conditions: Vec<CompiledExpr> = conditions
+        .iter()
+        .map(|e| compile_expr(e, &layout, local))
+        .collect();
+    let mut groups: FxHashMap<Key, SmallVec<[u32; 4]>> = FxHashMap::default();
+    for (i, row) in inner.rows.iter().enumerate() {
+        let group = groups
+            .entry(inner_cols.iter().map(|&c| row[c]).collect())
+            .or_default();
+        // Without a condition the first match settles the test.
+        if !conditions.is_empty() || group.is_empty() {
+            let Ok(i) = u32::try_from(i) else {
+                return Ok(None);
+            };
+            group.push(i);
+        }
+    }
+
+    let pairs = std::cell::Cell::new(0usize);
+    let passes = |left: &Row, right: &Row| -> Result<bool, String> {
+        pairs.set(pairs.get() + 1);
+        if pairs.get().is_multiple_of(1024) {
+            budget::check(0)?;
+        }
+        if conditions.is_empty() {
+            return Ok(true);
+        }
+        let row = merge_rows(left, right, &shared, &extra);
+        for e in &conditions {
+            let value = eval_compiled(graph, local, &layout, &row, e)?;
+            if !effective_boolean(&value, local.ebv_semantics) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let mut found = Vec::with_capacity(outer.rows.len());
+    for (i, row) in outer.rows.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget::check(0)?;
+        }
+        let key: Option<Key> = outer_cols.iter().map(|&c| stored(graph, local, row[c])).collect();
+        let hit = match key {
+            None => false,
+            Some(key) if key.contains(&NO_ID) => {
+                // An unbound outer cell was never substituted.
+                let mut hit = false;
+                for candidate in &inner.rows {
+                    let compatible = key
+                        .iter()
+                        .zip(&inner_cols)
+                        .all(|(&id, &c)| id == NO_ID || id == candidate[c]);
+                    if compatible && passes(row, candidate)? {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            }
+            Some(key) => {
+                let mut hit = false;
+                for &i in groups.get(&key).into_iter().flatten() {
+                    if passes(row, &inner.rows[i as usize])? {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            }
+        };
+        found.push(hit);
+    }
+    Ok(Some(found))
+}
