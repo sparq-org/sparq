@@ -54,10 +54,9 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   results for point, line, polygon, and multipart operands in both orders.
 - **External compliance benchmark** — the fixture-gated [`geosparql_benchmark`](tests/geosparql_benchmark.rs) runner executes the upstream corpus separately from the hand-curated probes.
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
-- **Geometry results** — single-surface buffers and polygon overlays return `POLYGON`.
-  Single-ring surface boundaries return `LINESTRING`. Hulls and envelopes start at the
-  least coordinate in internal X/Y order. The primary overlay retains collinear
-  nodes. The OGC extractor and `geo::BooleanOps` serve as validated fallbacks.
+- **Geometry results** — polygon overlays keep operand coordinates unchanged and wind
+  shells counter-clockwise. A single surface is a `POLYGON`; a single boundary ring is a
+  `LINESTRING`.
 - **WKT and GML** — `geo:wktLiteral` and GML Simple Features `geo:gmlLiteral` can
   interoperate in one `geof:` call. Blank lexical forms represent empty geometries in
   CRS84. GML `Point` and `LineString` accept a blank `posList` without `count`

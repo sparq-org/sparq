@@ -415,14 +415,6 @@ fn set_operations_on_polygons() {
 }
 
 #[test]
-fn constructed_rings_have_stable_wkt() {
-    let polygon = "POLYGON((4 3,0 3,0 0,4 0,4 3))";
-    let clockwise = "POLYGON((0 0,0 3,4 3,4 0,0 0))";
-    assert_eq!(lex::convex_hull(polygon).unwrap(), clockwise);
-    assert_eq!(lex::envelope("LINESTRING(4 3,0 0)").unwrap(), clockwise);
-}
-
-#[test]
 fn polygon_boundary_preserves_the_ring_and_handles_empty_input() {
     let polygon = "POLYGON((4 3,0 3,0 0,4 0,4 3))";
     assert_eq!(
@@ -440,36 +432,54 @@ fn polygon_boundary_preserves_the_ring_and_handles_empty_input() {
 }
 
 #[test]
-fn polygon_overlay_preserves_nodes_and_coordinate_precision() {
-    let a = "POLYGON((2.1 1.3,6.8 1.3,6.8 5.2,2.1 5.2,2.1 1.3))";
-    let b = "POLYGON((2.1 1.3,3.4 1.3,3.4 3.5,2.1 3.5,2.1 1.3))";
-    assert_eq!(
-        lex::intersection(a, b).unwrap(),
-        "POLYGON((3.4 1.3,2.1 1.3,2.1 3.5,3.4 3.5,3.4 1.3))"
-    );
-    let union = lex::union(a, b).unwrap();
-    assert_eq!(
-        union,
-        "POLYGON((3.4 1.3,2.1 1.3,2.1 3.5,2.1 5.2,6.8 5.2,6.8 1.3,3.4 1.3))"
-    );
-    assert_geo_eq(&union, a);
-    assert_eq!(
-        lex::difference(a, b).unwrap(),
-        "POLYGON((2.1 3.5,2.1 5.2,6.8 5.2,6.8 1.3,3.4 1.3,3.4 3.5,2.1 3.5))"
-    );
-    assert_eq!(
-        lex::sym_difference(a, b).unwrap(),
-        lex::difference(a, b).unwrap()
-    );
+fn polygon_overlay_returns_operand_ordinates_unchanged() {
+    use geo::Winding;
+    use geo_types::Geometry;
 
-    // A clockwise operand keeps its direction. Its first edge runs downwards
-    // and is split by the second operand's endpoints.
-    let clockwise = "POLYGON((7 7,7 0,0 0,0 7,7 7))";
-    let inset = "POLYGON((7 5,7 2,5 2,5 5,7 5))";
-    assert_eq!(
-        lex::union(clockwise, inset).unwrap(),
-        "POLYGON((7 7,7 5,7 2,7 0,0 0,0 7,7 7))"
-    );
+    let a = "POLYGON((2.1 1.3,6.8 1.3,6.8 5.2,2.1 5.2,2.1 1.3))";
+    // Shares three of its edges' lines with `a`; clockwise on purpose.
+    let b = "POLYGON((2.1 1.3,2.1 3.5,3.4 3.5,3.4 1.3,2.1 1.3))";
+    // The result keeps the vertices at which the operands' boundaries meet.
+    let union = [
+        (2.1, 1.3),
+        (3.4, 1.3),
+        (6.8, 1.3),
+        (6.8, 5.2),
+        (2.1, 5.2),
+        (2.1, 3.5),
+    ];
+    let difference = [
+        (3.4, 1.3),
+        (6.8, 1.3),
+        (6.8, 5.2),
+        (2.1, 5.2),
+        (2.1, 3.5),
+        (3.4, 3.5),
+    ];
+    let intersection = [(2.1, 1.3), (3.4, 1.3), (3.4, 3.5), (2.1, 3.5)];
+    for (result, expected) in [
+        (lex::intersection(a, b), &intersection[..]),
+        (lex::union(a, b), &union),
+        (lex::difference(a, b), &difference),
+        (lex::sym_difference(a, b), &difference),
+    ] {
+        let result = result.unwrap();
+        let Geometry::Polygon(polygon) = parse_wkt_literal(&result).unwrap().geometry else {
+            panic!("expected one polygon, got {result}");
+        };
+        // Simple Features and GeoJSON wind shells counter-clockwise.
+        assert!(polygon.exterior().is_ccw(), "{result}");
+        let sorted = |mut points: Vec<(f64, f64)>| {
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            points
+        };
+        let ring = &polygon.exterior().0[1..];
+        assert_eq!(
+            sorted(ring.iter().map(|c| (c.x, c.y)).collect()),
+            sorted(expected.to_vec()),
+            "{result}"
+        );
+    }
 }
 
 #[test]

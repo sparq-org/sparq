@@ -231,7 +231,7 @@ let crs84 = to_crs84_lex(
 - **Relations are PLANAR DE-9IM** (via `geo`'s `Relate`) in coordinate/degree space, not geodesic. The hand-curated `tests/ogc_compliance_ratchet.rs` ratchet pins the exact DE-9IM truth value of every `sf*`/`eh*`/`rcc8*` relation over point/line/polygon/`MULTI*` operands in both orders (floor rises only with genuinely-passing assertions). `geof:distance` with metric units (`metre`/`kilometre`/`mile`) requires a geographic CRS (CRS84/EPSG:4326) and is **exact haversine for point↔point and point↔extended geometry** (spherical closest point via `HaversineClosestPoint`). **Extended↔extended geometry** uses **vertex-HaversineClosestPoint iteration** (sq-lk3aw.3): for each vertex of each operand the haversine distance to the nearest point on the other geometry is computed; the minimum is returned. This resolves the prior equirectangular projection distortion and is exact when the closest pair involves at least one vertex (the common case). Remaining approximation: interior-of-segment↔interior-of-segment closest pairs, bounded by vertex arc spacing — uncommon for typical GeoSPARQL geometries; a continent-spanning differential test (`tests/distance_differential.rs`) pins this to ≤ 1 % vs a Geodesic (WGS84 Karney) oracle. `geof:buffer` in metric units still uses a local equirectangular frame centred on the geometry's bounding box. `Unit::Degree`/`Radian` measure euclidean coordinate-space distance.
 - **Metric measurements are LOCAL-PLANAR.** `geof:metricArea`, `metricLength`, and `metricPerimeter` require CRS84/EPSG:4326 and use the same bounding-box-centred equirectangular metre frame as metric `buffer`; distortion grows with geographic extent and towards the poles. `metricArea` accepts polygonal inputs (holes subtracted; degenerate rings return zero), while `metricLength` / `metricPerimeter` accept curves and polygonal boundaries; dimensionally undefined inputs return `GeoError::Unsupported`. This strict unsupported dispatch intentionally follows the crate's honest-error policy, including `metricArea(POINT)`, rather than manufacturing a numeric result. `geof:centroid` returns a point in the input CRS; geographic inputs use that same frame and other CRSs use their coordinate space. sq-lsp7k.18
 - **Simplification uses coordinate-space Douglas–Peucker.** `geof:simplify(g, tolerance)` preserves the input CRS and retains only input vertices. Non-positive tolerances, points, multipoints, and two-vertex lines are unchanged. Line strings and polygon rings use `geo`'s Ramer–Douglas–Peucker implementation; it is not topology-preserving, so a simplified polygon can be invalid. Rectangles, triangles, geometry collections, and non-finite positive tolerances return `GeoError::Unsupported`. sq-lsp7k.23
-- **Set ops cover the point/line/polygon matrix.** Polygon×polygon `intersection`/`union`/`difference`/`symDifference` use `i_overlay` with a 64-bit grid and a validated `geo::BooleanOps` fallback. Point and line cases include **1-D set subtraction** (`line−line`, `line−polygon` and their `symDifference`), done via `i_overlay`'s string-line clip plus a linear-referencing collinear-overlap subtraction (point-set semantics: crossing points are measure-zero, so `line−line` drops only collinear overlaps; `line−polygon` keeps the line strictly outside the polygon closure; `polygon−line/point` is unchanged). Set operations return `GeoError::Unsupported` for operands the dimension dispatch cannot classify (e.g. a heterogeneous `GEOMETRYCOLLECTION`) or when every overlay attempt yields an invalid geometry. Full operand matrix in the "Set-operation operand matrix" section below.
+- **Set ops cover the point/line/polygon matrix.** Polygon×polygon `intersection`/`union`/`difference`/`symDifference` use an `i_overlay` 64-bit grid, which keeps operand ordinates exact; when rounding to `f64` would break the result's topology, `geo` `BooleanOps` recomputes it on its coarser grid. Point and line cases include **1-D set subtraction** (`line−line`, `line−polygon` and their `symDifference`), done via `i_overlay`'s string-line clip plus a linear-referencing collinear-overlap subtraction (point-set semantics: crossing points are measure-zero, so `line−line` drops only collinear overlaps; `line−polygon` keeps the line strictly outside the polygon closure; `polygon−line/point` is unchanged). The only remaining `GeoError::Unsupported` set-op cases are operands the dimension dispatch can't classify (e.g. a heterogeneous `GEOMETRYCOLLECTION`). Full operand matrix in the "Set-operation operand matrix" section below.
 - **`GeoIndex` only indexes geographic-CRS, non-empty geometries** reached via `geo:asWKT` or `geo:asGML` (default graph + named graphs), with the indexed *entity* resolved through `geo:hasGeometry` / `geo:hasDefaultGeometry` when present (else the serialization subject itself). Other CRSs, empties, non-geometry-typed objects, and unparseable WKT/GML are counted in `index.skipped()` and excluded — check it to detect mis-typed data. `intersects` also requires a geographic-CRS argument.
 - **Spatial FILTER pushdown (`SpatialProvider` seam) is a candidate SUPERSET, never a filter.** Wrap a `GeoIndex` as `GeoIndexProvider::new(index)` and install it with `sparq_engine::with_spatial_index(Arc<dyn SpatialProvider>, || …)` (alongside `with_functions(&geof_registry(), …)`): the engine recognises a pushable FILTER — `geof:sfWithin`/`sfIntersects(?g, box)` and `geof:distance(?g, pt, unit) OP r` with `OP ∈ {<,<=}` (metric units only; `>`/`>=` is an unbounded exterior and stays post-hoc) — asks the provider for the candidate literals over the geometry variable, restricts rows to them, and still runs the EXACT `geof:` FILTER. Results are byte-identical to running without the index; only fewer geometries are exact-checked. **Answer-safety:** a binding the index has NO opinion on (bound via a non-`geo:asWKT` predicate, a non-geographic CRS, a different graph, …) is NEVER dropped — it is kept for the exact FILTER. The keep decision is made at the ID level: `SpatialProvider::indexed_ids(dict_ptr)` (backed by `GeoIndex::indexed_ids_for`) returns the indexed-literal id-set as an `Arc<FxHashSet<Id>>` ONLY when `dict_ptr` (`std::ptr::from_ref(graph.dict()) as usize`) matches the dict the index was built over — a pure integer-lookup fast path that avoids per-row `Term` materialisation; on any dict mismatch it returns `None` and the engine falls back to the per-row `is_indexed(&Term)` check (always correct). Rebuild or `apply_delta` the inner index on data change and wrap afresh. sq-7jt80
 - **EXACT-candidate pushdown (`spatial-exact-pushdown` engine feature, OFF by default; driven by sparq-geo's `topology_index`) may SKIP the residual `geof:` FILTER — but ONLY for provider-CERTIFIED rows.** For the within-region orientations — `geof:sfWithin(?g, REGION)` and (newly recognised) `geof:sfContains(REGION, ?g)`, Simple Features converses — the engine first asks `SpatialProvider::candidates_exact(SpatialExactQuery::WithinRegion)`: a `Some(v)` CERTIFIES `v` is EXACTLY the indexed bindings satisfying the predicate (no false positives/negatives over the indexed universe — a strictly stronger contract than `candidates`' superset). Rows are restricted to `certified ∪ not-indexed`; the residual FILTER is skipped only when EVERY surviving row is certified (then it is provably an identity). **Soundness invariant: a NOT-indexed binding is never certified — if any survives, the residual FILTER still runs (identity on certified rows, sole judge of the rest).** Declining (`None`, the default) falls back to the superset path. Differentials: `sparq-engine/tests/spatial_exact_pushdown.rs` (mock, mutation-checked) + `sparq-geo/tests/exact_pushdown.rs` (end-to-end, zero residual DE-9IM checks on an all-indexed corpus). sq-lk3aw.4
@@ -256,14 +256,10 @@ The four point-set operations dispatch on operand dimension:
 | polygon × line/point | (symmetric) | (symmetric) | ✅ polygon unchanged (measure-zero) | ✅ (symmetric) |
 
 Results serialise back to `geo:wktLiteral` for both WKT and GML operands.
-A polygon overlay or buffer with one surface returns `POLYGON`. A surface
-boundary with a single ring returns `LINESTRING` in input order. Multipart
-results retain their aggregate types. Hull and envelope shells wind clockwise
-in internal coordinates and start at the least (X, Y) coordinate. The primary
-polygon overlay winds shells clockwise, retains collinear boundary nodes, and
-starts rings at the first surviving operand boundary run. If validation fails,
-it tries the OGC extractor and then `geo::BooleanOps` if needed. Each retry must
-pass validation and can use a different ring order or coordinate precision.
+A polygon overlay or buffer with one surface returns `POLYGON`, and a surface
+boundary with one ring returns `LINESTRING`; several parts return the `MULTI*`
+type. Overlay shells wind counter-clockwise and holes clockwise, as in Simple
+Features and GeoJSON, and keep the vertices where operand boundaries meet.
 
 Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved). **Roll-your-own + upstream:** `geo 0.33`'s `BooleanOps` overlays only polygons, so the line cases are done locally (`i_overlay`'s `FloatClip::clip_by` + an in-crate linear-referencing subtraction); a `geo`-side `LineString` difference is queued upstream for [georust/geo](https://github.com/georust/geo) (bead `sq-fxv3`). GML's parser is likewise a roll-your-own profile (no maintained pure-Rust GML *geometry* crate exists) queued for [georust](https://github.com/georust) (bead `sq-zy0`).
 
@@ -318,20 +314,17 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   The benchmark omits some of those bindings. RDFS closure also adds
   geometry-property solutions absent from some expected answers.
 
-  In R19, the distance queries differ in both spelling (`0` versus `0.0`)
-  and value. Under the crate's spherical model, the expected distances from
-  C to G and E exceed the distances between known points on those geometries.
-  The buffer queries request ten metres, but the reference buffers extend
-  ten degrees beyond the input bounds.
-
-  The envelope answers use `BOX`, `ENVELOPE`, malformed polygon WKT or the
-  GML ontology namespace. The remaining boundary and symmetric-difference
-  queries have no accepted answer in the emitted WKT form or in a standard
-  GML namespace.
-  Ring order, singleton wrapping, coordinate precision and the choice of
-  WKT or GML can all affect lexical matches for spatially equivalent results.
-  This community benchmark measures answer agreement. Passing it does not
-  confer OGC certification.
+  In R19, the hull, intersection, union, difference and symmetric-difference
+  answers have the same vertices as sparq's but wind shells clockwise. The
+  distance answers differ in spelling (`0.0`) and value: under the crate's
+  spherical model, the expected distances from C to G and E exceed the distances
+  between known points on those geometries. The buffer queries request ten
+  metres, but the reference buffers extend ten degrees beyond the input bounds.
+  The envelope answers use `BOX`, `ENVELOPE` or malformed polygons. GML
+  answers use the GeoSPARQL ontology's `gml` IRI as their XML namespace.
+  These mismatches do not by themselves establish an incorrect geometry: the
+  benchmark compares serialization, not spatial equivalence. This community
+  corpus is not an official OGC ETS and passing it does not confer certification.
 
   The `gsb_compliance` example uses the same `crates/sparq-geo/fetch-geosparql-benchmark.sh`
   recipe; pass `"$GSB/src/main/resources"` when `GSB` holds its returned checkout.
