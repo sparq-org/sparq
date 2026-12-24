@@ -1,5 +1,7 @@
 #[path = "support/authenticated.rs"]
 mod authenticated;
+#[path = "support/case_part.rs"]
+mod case_part;
 #[path = "support/corpus_sources.rs"]
 mod corpus_sources;
 #[path = "support/corpus.rs"]
@@ -1417,6 +1419,22 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
     let manifest = merged_manifest();
     let mut workspaces = std::collections::BTreeMap::new();
     let mut executed = 0;
+    let passing: std::collections::BTreeSet<_> = manifest["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "passing")
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    let scope: Vec<_> = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| in_scope(f) && f["expected"]["kind"] == "result")
+        .filter(|f| passing.contains(f["id"].as_str().unwrap()) || corpus_plan(f).is_ok())
+        .map(|f| f["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut part = case_part::CasePart::from_env(&scope);
     for fixture in corpus["cases"]
         .as_array()
         .unwrap()
@@ -1439,6 +1457,11 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
         };
+        let id = fixture["id"].as_str().unwrap();
+        assert!(scope.iter().any(|s| s == id), "case outside its scope");
+        if !part.selects(id) {
+            continue;
+        }
         let (data, trace, credential) = host_fixture(fixture, &plan);
         eprintln!("Executing {} ({mode:?})", fixture["id"]);
         let package = corpus_package(&plan, mode);
@@ -1554,9 +1577,11 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
         };
         fixture_support::assert_digest_refused(&driver, &input, &alternate);
         executed += 1;
+        part.passed(id);
         eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
     }
     assert!(executed > 0, "no admitted corpus cases executed");
+    part.finish();
 }
 
 #[test]
@@ -1584,14 +1609,28 @@ fn compiler_agreement_for_every_passing_plan() {
             .find(|f| f["id"] == entry["id"])
             .unwrap();
         let (plan, mode) = corpus_plan(fixture).unwrap();
-        programs.entry(plan.hash_for(mode)).or_insert((plan, mode));
+        let program = programs
+            .entry(plan.hash_for(mode))
+            .or_insert((plan, mode, vec![]));
+        program.2.push(entry["id"].as_str().unwrap().to_owned());
     }
     assert!(
         !programs.is_empty(),
         "compiler ratchet has no passing plans"
     );
+    // One item is a program with the passing cases that share it.
+    let item = |(plan, mode, cases): &(Plan, GenerationMode, Vec<String>)| {
+        let mut cases = cases.clone();
+        cases.sort();
+        let program = descriptors::plan_hash(plan, *mode);
+        format!("{program}={}", cases.join(","))
+    };
+    let scope: Vec<_> = programs.values().map(item).collect();
+    let mut part = case_part::CasePart::from_env(&scope);
+    programs.retain(|_, program| part.selects(&item(program)));
     let mut compared = std::collections::BTreeMap::new();
-    for (hash, (plan, mode)) in &programs {
+    for (hash, program) in &programs {
+        let (plan, mode, _) = program;
         let package = corpus_package(plan, *mode);
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -1633,11 +1672,13 @@ fn compiler_agreement_for_every_passing_plan() {
         assert_eq!(record["native_artifact_digest"], digest);
         eprintln!("Compiler agreement {}: {record}", package.name);
         assert!(compared.insert(*hash, record).is_none());
+        part.passed(&item(program));
     }
     assert_eq!(
         compared.keys().collect::<Vec<_>>(),
         programs.keys().collect::<Vec<_>>()
     );
+    part.finish();
     support::complete(gate);
 }
 

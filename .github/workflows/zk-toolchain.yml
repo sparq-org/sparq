@@ -63,6 +63,14 @@ on:
         description: Run the complete query compiler and proof sweep
         type: boolean
         default: false
+      full_query_parallel:
+        description: Shards of the complete sweep to run at once
+        type: number
+        default: 8
+      full_query_only:
+        description: Re-run only the work units matching this regular expression (a partial run, never full evidence)
+        type: string
+        default: ''
   pull_request:
     # + ready_for_review so the un-draft moment re-runs this lane.
     types: [opened, synchronize, reopened, ready_for_review]
@@ -139,7 +147,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: zk-toolchain-${{ github.workflow }}-${{ github.ref }}
+  # A complete query sweep lasts for hours, so later runs on its ref must not cancel it.
+  group: zk-toolchain-${{ github.workflow }}-${{ github.ref }}${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -293,17 +302,26 @@ jobs:
       - name: Verify hosted query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-hosted
 
-  query-full:
-    name: Noir query full contracts
-    needs: forge-suite
-    if: needs.forge-suite.outputs.zk == 'true' && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs
+  # The dispatch-only complete sweep: the whole Noir core suite, every live and host
+  # Rust test, and both compiler agreement drivers. scripts/zk_query_ci.py assigns each
+  # work unit to one shard and records its evidence. "Re-run failed jobs" keeps
+  # the units that already passed in this run. `query-full` accepts the run only
+  # when the merged records equal the complete inventory.
+  query-shard:
+    name: Noir query shard ${{ matrix.shard }}/24
+    if: github.event_name == 'workflow_dispatch' && inputs.full_query_proofs
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.full_query_parallel || '8') }}
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     runs-on: ubuntu-latest
-    # Dispatch-only: the whole Noir core suite plus every live Rust test, serially.
     timeout-minutes: 360
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      QUERY_ONLY: ${{ inputs.full_query_only }}
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -324,10 +342,72 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Check query execution profiles
         run: python3 scripts/tests/test_zk_query_ci.py
-      - name: Run full query profile
-        run: python3 scripts/zk_query_ci.py full
+      - name: Restore the completed units of an earlier attempt
+        if: github.run_attempt != '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zk-query-evidence-${{ matrix.shard }}
+          path: ${{ github.workspace }}/.zk-query-evidence
+          merge-multiple: true
+      - name: Run query shard
+        run: python3 scripts/zk_query_ci.py full --shard "${{ matrix.shard }}/24" --only "$QUERY_ONLY" --evidence "${{ github.workspace }}/.zk-query-evidence"
+      - name: Upload query shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zk-query-evidence-${{ matrix.shard }}
+          path: ${{ github.workspace }}/.zk-query-evidence
+          include-hidden-files: true
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+      - name: Verify query shard ledger
+        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-full --evidence "${{ github.workspace }}/.zk-query-evidence" --shard "${{ matrix.shard }}/24" --only "$QUERY_ONLY"
+
+  query-full:
+    name: Noir query full contracts
+    needs: query-shard
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs && inputs.full_query_only == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Install query gate dependencies
+        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
+      - name: Download query shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zk-query-evidence-*
+          path: ${{ github.workspace }}/.zk-query-evidence
+      - name: Merge query shard evidence
+        run: python3 scripts/zk_query_ci.py aggregate --shards 24 --shard-result "${{ needs.query-shard.result }}" --evidence "${{ github.workspace }}/.zk-query-evidence"
       - name: Verify full query ledger
-        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-full
+        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-full --evidence "${{ github.workspace }}/.zk-query-evidence"
+
+  query-partial:
+    name: Noir query PARTIAL selection (not full evidence)
+    needs: query-shard
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs && inputs.full_query_only != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QUERY_ONLY: ${{ inputs.full_query_only }}
+      SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Install query gate dependencies
+        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
+      - name: Download query shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zk-query-evidence-*
+          path: ${{ github.workspace }}/.zk-query-evidence
+      - name: Merge query shard evidence
+        run: python3 scripts/zk_query_ci.py aggregate --shards 24 --shard-result "${{ needs.query-shard.result }}" --only "$QUERY_ONLY" --evidence "${{ github.workspace }}/.zk-query-evidence"
+      - name: Verify partial query ledger
+        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-full --evidence "${{ github.workspace }}/.zk-query-evidence" --only "$QUERY_ONLY"
 
   forge-suite:
     # Off draft PR heads: ready_for_review runs this lane on the head that will merge.

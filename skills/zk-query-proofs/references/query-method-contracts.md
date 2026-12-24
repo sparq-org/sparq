@@ -534,7 +534,25 @@ committed Noir manifests unchanged, runs the operator contracts, portable host
 checks and small live controls, and checks agreement for every passing operator
 plan. `full` runs the complete core, corpus, expressions and proof sweep and is
 selected by explicit workflow dispatch. Both require the real pinned tools.
-`--list` prints commands and `--root` selects a frozen checkout. Separate runtime
+`--list` prints commands or work units and `--root` selects a frozen checkout.
+
+`full` divides the sweep into work units. `--shard i/N` runs one of N disjoint
+shards (default `1/1`) and `--evidence DIR`, which is required, receives one record
+per unit. `--workers`, `--unit-timeout` and `--deadline` (minutes) bound the run; a failed
+unit does not stop the others, and a second run with the same directory and
+revision keeps the units that passed. `aggregate --evidence DIR` accepts the
+merged records only when they equal the complete inventory. `--only REGEX`
+selects units for a quick repetition; such a run is always reported as partial.
+The dispatch inputs `full_query_parallel` and `full_query_only` set the number of
+concurrent shards and that selection.
+
+A long corpus test is split by case. `SPARQ_QUERY_CASE_PART=i/n` (default: every
+case) keeps every n-th case, and requires `SPARQ_QUERY_CASE_EVIDENCE`, the path of
+a new file for the complete scope and each case that passed. Both are for the
+`full` runner: the workflow may not set them, no ledger verifies while they are
+set, and the aggregate requires the parts to add up to the recorded scope.
+
+Separate runtime
 ledger profiles require every declared live entry and completion; a named XPath
 failure records unavailable comparison rather than claiming byte or key identity.
 

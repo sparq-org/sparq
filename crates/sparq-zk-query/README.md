@@ -100,7 +100,7 @@ The agreement ratchet compares native and WebAssembly bytecode and keys for pass
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
 native proof sweep. Hosted CI runs small authenticated and operator controls.
-Workflow dispatch with `full_query_proofs` selects the complete core, corpus and proof sweep.
+Workflow dispatch with `full_query_proofs` runs the complete core, corpus and proof sweep in shards.
 `SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
 for native proof-test plans and measurements. Keep the output outside the repository.
 
