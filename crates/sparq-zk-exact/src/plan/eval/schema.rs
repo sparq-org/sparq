@@ -58,7 +58,7 @@ pub(super) fn row(
     page: usize,
     w: &[Wire],
     on: &Bit,
-    index: usize,
+    (index, slots): (usize, usize),
     values: bool,
 ) -> Result<[Sort; 2]> {
     let used = Wire::from(on.clone());
@@ -91,7 +91,9 @@ pub(super) fn row(
     for field in &w[3..] {
         field.require_zero_when(&!on)?;
     }
-    nonzero_when(on, &w[3])?;
+    // Zero is unbound, and the next words name the credential graphs.
+    let object = (1..=slots as u64).fold(w[3].clone(), |p, k| p * (&w[3] - constant(k)));
+    nonzero_when(on, &object)?;
 
     // Name the permitted kinds where they are few, else exclude the others.
     let mut excluded = vec![0, promotion::DOUBLE];
@@ -167,7 +169,7 @@ mod tests {
     use sparq_merkle_suite::columns::{NUMERIC_SCHEMA, WIDE_SCHEMA};
 
     fn accepts(profile: u64, page: usize, raw: [Fr; 6]) -> bool {
-        let run = |w: &[Wire], on: &Bit| row(profile, page, w, on, 0, true).is_ok();
+        let run = |w: &[Wire], on: &Bit| row(profile, page, w, on, (0, 4), true).is_ok();
         let cs = ConstraintSystem::new_ref();
         let w = raw
             .into_iter()
@@ -211,6 +213,11 @@ mod tests {
             for i in [1, 2, 3, 4] {
                 let mut w = values(2, INT);
                 w[i] = Fr::from(0);
+                assert!(!accepts(profile, 2, w));
+            }
+            for k in 1..=4 {
+                let mut w = values(2, INT);
+                w[3] = Fr::from(k);
                 assert!(!accepts(profile, 2, w));
             }
             for i in [1, 4] {

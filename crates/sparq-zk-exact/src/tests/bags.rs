@@ -351,7 +351,7 @@ fn table_and_multiplicity() {
     for change in [
         |m: &mut Relation| m.slots[0].date_digest += Fr::from(1),
         |m: &mut Relation| m.slots[0].count += 1,
-        |m: &mut Relation| m.statement.release.labels[4] = Fr::from(7),
+        |m: &mut Relation| m.statement.release.labels.push(Fr::from(7)),
         |m: &mut Relation| m.slots[0].table.pages[2][1] = Default::default(),
         |m: &mut Relation| m.slots[0].table.pages[2][7][3] = Fr::from(1),
         |m: &mut Relation| m.statement.release.words[3] += Fr::from(1),
@@ -1280,8 +1280,11 @@ fn breadth_constraints() {
         }
         if rel.graph.is_some() {
             let mut m = p.clone();
-            m.statement.release.labels[0] = m.statement.release.labels[1] + Fr::from(1);
-            assert!(!valid(&t, m), "{q}");
+            // A graph without a blank node column has no labels.
+            if let Some(label) = m.statement.release.labels.first_mut() {
+                *label += Fr::from(1);
+                assert!(!valid(&t, m), "{q}");
+            }
         }
     }
 }

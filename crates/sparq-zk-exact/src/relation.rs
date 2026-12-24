@@ -133,10 +133,14 @@ impl Slot {
 /// value, whose weighted sum is a nonzero integer below the field size. The
 /// opening is therefore the signed one.
 ///
-/// A miss requires that no nonzero code passes. The codes are signed and below
-/// 2^27, so the sum of those that pass vanishes only when each of them does. A
-/// hit names one passing code and derives it from the calendar. Any other code
-/// cannot change the answer, whatever it encodes.
+/// A miss requires that no nonzero code passes. The regular codes are at least
+/// zero and below 2^27, so the sum of those that pass vanishes only when each of
+/// them does. A hit names one passing code and derives it from the calendar.
+///
+/// An issuer may sign other words. A hit still shows one regular date that
+/// passes. A miss is the answer of an empty column, which the same issuer could
+/// have signed. The column belongs to one credential and only its issuer's
+/// answer depends on it, so nothing changes for the others.
 pub(crate) fn scan(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wire, Bit)> {
     let through = cutoff.value().ok();
     let first = dates
@@ -227,8 +231,10 @@ fn check_times(values: &[Wire], requested: &[Wire], live: &Bit) -> Result<()> {
     let zero = constant(0);
     // Nonzero codes lie in 1..=2^64. A negative difference cannot
     // decompose into 64 bits, including at either signed endpoint. The
-    // verifier encodes the request and the issuer signs the stamps, so
-    // neither needs a separate range check.
+    // verifier encodes the request. The issuer may sign any stamps, but one
+    // that passes lies less than 2^64 above or below the requested code. The
+    // nearest regular stamp, or none for an expiry past the last code, then
+    // passes every comparison as well. The stamps decide nothing else.
     let ge = |a: &Wire, b: &Wire, strict: bool, on: &Bit| -> Result<()> {
         let delta = a - b - constant(u64::from(strict));
         let _ = on

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 // The holder also evaluates without a constraint system. Apply the same
 // bounds to constants before proving and to allocated fields during synthesis.
-trait BoundedField {
+pub(super) trait BoundedField {
     fn require_zero(&self) -> Result<()>;
     fn require_zero_when(&self, on: &Bit) -> Result<()>;
     fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>>;
@@ -385,7 +385,7 @@ impl Database {
                     page,
                     &w,
                     &on,
-                    index,
+                    (index, plan.slots),
                     plan.reads_values(),
                 )?);
                 prev = on.clone();
@@ -1152,4 +1152,53 @@ fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
     let _ = remainder.bounded_bits(14)?;
     let _ = (d + d - constant(1) - remainder).bounded_bits(14)?;
     positive.select(&q, &(constant(0) - &q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+
+    // Whether each evaluator accepts `a < b`, and what it then answers.
+    fn less(a: [u64; 3], b: [u64; 3], live: bool) -> Option<bool> {
+        let run = |cs: &Cs| -> Result<bool> {
+            let cell = |raw: [u64; 3]| -> Result<Cell> {
+                Ok(Cell {
+                    id: alloc(cs, raw[0].into())?,
+                    kind: alloc(cs, raw[1].into())?,
+                    value: alloc(cs, raw[2].into())?,
+                })
+            };
+            let live = alloc(cs, Fr::from(live))?.is_eq(&constant(1))?;
+            Ok(cell(a)?
+                .compare(&Comparison::Lt, &cell(b)?, &live)?
+                .yes()
+                .value()?)
+        };
+        let cs = ConstraintSystem::new_ref();
+        let proved = run(&cs).ok().filter(|_| cs.is_satisfied().unwrap_or(false));
+        assert_eq!(proved, run(&Cs::None).ok());
+        proved
+    }
+
+    #[test]
+    fn an_order_that_needs_the_rest_of_a_long_string_is_refused() {
+        let [short, other] = [[100, STRING, 1], [101, STRING, 2]];
+        assert_eq!(less(short, other, true), Some(true));
+        let tagged = [104, LANG_BASE + 1, 1];
+        for long in [[102, LONG, 0], [103, LANG_LONG, 0]] {
+            for text in [short, tagged, [105, LONG, 0], [106, LANG_LONG, 0]] {
+                for [a, b] in [[long, text], [text, long]] {
+                    assert_eq!(less(a, b, true), None);
+                    assert_eq!(less(a, b, false), Some(false));
+                }
+            }
+            // An expression error, or an unbound operand.
+            for free in [[107, INT, 3], [108, DATE, 3], [0, 0, 0]] {
+                for [a, b] in [[long, free], [free, long]] {
+                    assert_eq!(less(a, b, true), Some(false));
+                }
+            }
+        }
+    }
 }

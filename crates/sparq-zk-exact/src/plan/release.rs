@@ -2,7 +2,7 @@
 //! of every distinct released row. No scan rank is part of the answer.
 use super::promotion;
 use super::{
-    eval::{alloc, any},
+    eval::{alloc, any, BoundedField},
     Construct, Database, Program,
 };
 use crate::{r1cs::*, relation::Slot, Error, Result};
@@ -720,6 +720,9 @@ impl Program {
                     count += Wire::from(hit);
                 }
                 let active = run[0].is_neq(&constant(0))?;
+                for id in &run[1..] {
+                    id.require_zero_when(&!&active)?;
+                }
                 // Each position has exactly one preimage. A row has one
                 // position and total cardinality covers the entire input.
                 count.enforce_equal(&Wire::from(active.clone()))?;
@@ -784,13 +787,11 @@ fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)
         let target = targets.get(i);
         let live = row.map_or(&unused, |r| &r[0]);
         live.enforce_equal(target.map_or(&unused, |t| &t.0))?;
-        if let (Some(row), Some((live, cells))) = (row, target) {
-            for (own, (id, blank)) in row[1..].chunks_exact(2).zip(cells) {
-                (live * (&own[0] - id)).enforce_equal(&unused)?;
-                if !(own[1].is_constant() && blank.is_constant()) {
-                    (live * (&own[1] - blank)).enforce_equal(&unused)?;
-                }
-            }
+        for (k, (id, blank)) in target.iter().flat_map(|t| t.1.iter().enumerate()) {
+            let own = |at: usize| row.map_or(&unused, |r| &r[1 + 2 * k + at]);
+            // A live row equals its released row, and padding is zero.
+            live.mul_equals(own(0), id)?;
+            live.mul_equals(own(1), blank)?;
         }
     }
     Ok(())
@@ -938,8 +939,9 @@ fn canonical_json_blank_node_ties_use_sorted_object_keys() {
     }
 
     // Only exercise the public label check on a two-row projection here.
-    // These synthetic labels are independent of the signed input.
-    let program = Program::compile(
+    // These synthetic labels are independent of the signed input, whose
+    // accounts are IRIs.
+    let mut program = Program::compile(
         "SELECT ?z ?a { ?z <urn:payments:account> ?a }",
         1,
         2,
@@ -947,6 +949,8 @@ fn canonical_json_blank_node_ties_use_sorted_object_keys() {
         &mut Default::default(),
     )
     .unwrap();
+    program.blanks = vec![true; 2];
+    program.label_capacity = 3;
     program.release(Some(expected)).unwrap();
     let other = select(vec![pair("b0", "b1"), pair("b1", "b2")]);
     assert!(matches!(program.release(Some(other)), Err(Error::Encoding)));
