@@ -1974,6 +1974,13 @@ impl Graph {
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
+            #[cfg(feature = "rdfxml")]
+            _ if is_rdfxml_format(format) => {
+                for t in RdfXmlParser::new().for_reader(reader) {
+                    let t = t.map_err(|e| e.to_string())?;
+                    push_triple!(&t.subject, &t.predicate, &t.object);
+                }
+            }
             _ => {
                 for t in NTriplesParser::new().for_reader(reader) {
                     let t = t.map_err(|e| e.to_string())?;
@@ -2862,6 +2869,13 @@ impl Graph {
                 }
                 "turtle" | "ttl" => {
                     for t in TurtleParser::new().for_reader(reader) {
+                        let t = t.map_err(|e| e.to_string())?;
+                        push_triple!(&t.subject, &t.predicate, &t.object);
+                    }
+                }
+                #[cfg(feature = "rdfxml")]
+                _ if is_rdfxml_format(format) => {
+                    for t in RdfXmlParser::new().for_reader(reader) {
                         let t = t.map_err(|e| e.to_string())?;
                         push_triple!(&t.subject, &t.predicate, &t.object);
                     }
@@ -11366,6 +11380,39 @@ mod tests {
                 && o == "<http://base.example/dir/bob>"),
             "relative IRIs must resolve against the base: {terms:?}"
         );
+    }
+
+    /// The streaming reader and the external build take the RDF/XML arm too, instead of
+    /// falling through to N-Triples.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn rdfxml_streaming_loads_match_load_str() {
+        let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://ex/">
+              <rdf:Description rdf:about="http://ex/alice">
+                <ex:name>Alice</ex:name>
+                <ex:knows rdf:resource="http://ex/bob"/>
+              </rdf:Description>
+            </rdf:RDF>"#;
+        for fmt in ["rdfxml", "rdf-xml", "application/rdf+xml"] {
+            let expected = dump_terms(&Graph::load_str(doc, fmt).unwrap());
+            assert_eq!(expected.len(), 2);
+            assert_eq!(dump_terms(&Graph::load_reader(doc.as_bytes(), fmt).unwrap()), expected);
+            assert_eq!(
+                dump_terms(&Graph::load_reader_parallel(doc.as_bytes(), fmt).unwrap()),
+                expected
+            );
+            #[cfg(feature = "mmap")]
+            {
+                let dir = std::env::temp_dir()
+                    .join(format!("sparq-rdfxml-build-{}-{}", std::process::id(), fmt.len()));
+                let _ = std::fs::remove_dir_all(&dir);
+                Graph::build_external(doc.as_bytes(), fmt, &dir, 256).unwrap();
+                assert_eq!(dump_terms(&Graph::open(&dir).unwrap()), expected);
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert!(Graph::build_external(&b"<rdf:RDF>"[..], fmt, &dir, 256).is_err());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// Malformed RDF/XML surfaces a parse error (not a silent empty graph), so a loader can

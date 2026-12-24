@@ -28,7 +28,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # sq-oy1f epic). This is a deliberate exception to sparq's opt-in-by-default principle — JSON-LD
 # is the dominant linked-data interchange format and the native binary has no bundle-size floor.
 # Still TOGGLEABLE: `--no-default-features --features mmap,mimalloc,dict-spill` drops it.
-default = ["mmap", "mimalloc", "dict-spill", "jsonld"]
+# `rdfxml` is in the default set for the same reason: published ontologies are often RDF/XML only.
+default = ["mmap", "mimalloc", "dict-spill", "jsonld", "rdfxml"]
 mmap = ["sparq-core/mmap"]
 # Trade some scan orders for a smaller native store. Independent of compression.
 compact-index = ["sparq-core/compact-index"]
@@ -50,6 +51,14 @@ spqcprm2 = ["sparq-core/spqcprm2"]
 # `dump … jsonld[-…]` EMITS one). Toggleable: drop it via `--no-default-features` to omit the
 # `oxjsonld` parser. Native-only; the lean wasm bundle keeps JSON-LD opt-in (sparq-wasm/jsonld).
 jsonld = ["sparq-core/jsonld", "serialize-rdf"]
+# RDF/XML input (`rdfxml`, `.rdf` / `.owl` in `diff`), DEFAULT ON. Forwards the oxrdfxml parser of
+# `sparq-core/rdfxml`. Without it an RDF/XML format is an exit-2 usage error.
+rdfxml = ["sparq-core/rdfxml"]
+# `dump … --allow-remote-contexts <host[:port],…>` fetches the remote contexts that `--context`
+# and `--frame` documents name, from the listed hosts only. OFF by default because it links an
+# HTTP + TLS client; without it the flag exits 2. It takes sparq-engine-service's vetted resolver
+# directly: `sparq-engine/service` would also switch SPARQL SERVICE on in `query`.
+remote-contexts = ["serialize-rdf", "dep:sparq-engine-service", "dep:ureq", "dep:oxiri"]
 # (sq-678h) `dump <file> <in-format> <out-format>` — load an RDF document and
 # re-serialize it as Turtle / TriG / N-Quads / JSON-LD (the writer matrix). Forwards sparq-engine's
 # `serialize-rdf` feature (no new dependencies — the JSON-LD writer is a hand-rolled emitter).
@@ -186,6 +195,10 @@ sparq-core = { path = "../sparq-core", version = "0.1.9", features = ["mmap"] }
 # plan, the LIBRARY default stays OFF, zero new deps / no `unsafe`. Its equivalence witnesses
 # run in the `sparq-engine (antijoin-static-decline)` feature-matrix leg.
 sparq-engine = { path = "../sparq-engine", version = "0.1.9", features = ["dp-planner", "algebra-rewrite", "antijoin-static-decline"] }
+# `remote-contexts` only. The ureq settings mirror sparq-engine-service's own.
+sparq-engine-service = { path = "../sparq-engine-service", version = "0.1.9", features = ["service"], optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+oxiri = { version = "0.2", optional = true }
 # (sq-l4ki) `query` reuses sparq-server's W3C SELECT result serialisers
 # (XML/CSV/TSV) for its `--format` flag instead of re-implementing them. We take ONLY
 # the pure serialiser library (`results`) — `default-features = false` drops the `server`

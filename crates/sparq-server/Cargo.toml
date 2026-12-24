@@ -52,7 +52,8 @@ required-features = ["server"]
 # binary planned joins with greedy GOO while every CLI-measured build planned them with the
 # cost-optimal DP — the two shipped surfaces disagreed on join order. See the feature's own
 # comment below.
-default = ["server", "jsonld", "algebra-rewrite", "explain-json", "dp-planner", "value-join"]
+# `rdfxml` lets the server load an RDF/XML file at startup, as it already does for request bodies.
+default = ["server", "jsonld", "rdfxml", "algebra-rewrite", "explain-json", "dp-planner", "value-join"]
 # (sq-ixc3.19) `explain-json` (default ON): the STRUCTURED explain response —
 # `Accept: application/x-sparq-explain+json` on `/sparql` answers with sparq-engine's typed
 # plan tree (`explain_json::PlanNode`, sq-u4lgr/#902) as camelCase JSON
@@ -328,6 +329,10 @@ backup = ["server", "dep:arc-swap", "sparq-serve/backup"]
 # its write-body arm are `#[cfg]`-stripped, so an `application/ld+json` request gets the same
 # 406/415 it did before and the default build is byte-identical. Needs `server`.
 jsonld = ["server", "sparq-core/jsonld", "sparq-engine/serialize-rdf"]
+# RDF/XML startup files (`sparq-core/rdfxml`), DEFAULT ON. Request bodies and responses speak
+# RDF/XML in every build through the unconditional `oxrdfxml` dependency below, so this adds no
+# dependency. Without it an RDF/XML startup file is refused.
+rdfxml = ["sparq-core/rdfxml"]
 # (sq-vczh2, epic sq-2m6zm, design research/llm-ergonomic-sparql-surface.md §4)
 # `terse` (default OFF) mounts the OPT-IN, VERIFIABLE LLM-ergonomic transpiler endpoint
 # `POST /terse/transpile`: the client POSTs a *terse* query (the `K:<name>` keyword layer +

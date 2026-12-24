@@ -16,7 +16,7 @@ decompression; SELECT/ASK results render as a table, TSV, CSV, XML or JSON.
 ## 🚀 Quickstart
 
 ```sh
-# Query a file (Turtle / N-Triples / N-Quads / TriG, optionally .gz / .bz2 / .zst)
+# Query a file (Turtle / N-Triples / N-Quads / TriG / JSON-LD / RDF/XML, optionally .gz / .bz2 / .zst)
 cargo run --release -p sparq-cli -- query data.ttl turtle \
   'SELECT ?s ?o WHERE { ?s <http://schema.org/name> ?o } LIMIT 10'
 
@@ -41,7 +41,8 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   with optional `--json <path>` (`name`, `rows`, `min_micros`). Keep timings out of commits.
 - **`dump <file> <in-fmt> <out-fmt>`** — re-serialize to stdout: `turtle[-pretty]` / `trig[-pretty]` /
   `nquads` / `ntriples` / `jsonld[-expanded|-flattened|-compacted]` / `jsonld-pretty…`; `jsonld-compact[-pretty]`
-  runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>`. The matrix is the `serialize-rdf`
+  runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>` and `jsonld-framed[-pretty]` Framing
+  with `--frame <frame.jsonld>`; `--jsonld-base` and `--rdf-direction` set the processor options. The matrix is the `serialize-rdf`
   feature (default-on via `jsonld`). <!-- sq-0kq6k --> Opt-in **`streaming-serialization`** streams
   `turtle`/`trig` straight to stdout (byte-identical, no whole-document `String`); a broken pipe
   (`dump … | head`) exits quietly instead of panicking.
@@ -58,6 +59,10 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   drops the `oxjsonld` parser (and a `jsonld` input then errors, exit 2). What is default-on now:
   JSON-LD **parse + serialise + full 1.1 Compaction/Framing**; full conneg-conformance ratcheting
   is on the [sq-oy1f](https://github.com/sparq-org/sparq/issues/757) roadmap.
+- **RDF/XML input is default-on** (`rdfxml` / `rdf-xml` / `application/rdf+xml`), for `query`, `build` and
+  every other loading subcommand. Drop it with `--no-default-features`.
+- **`dump … --allow-remote-contexts <host[:port],…>`** *(opt-in `remote-contexts` feature)* fetches the
+  remote contexts a `--context` or `--frame` file names, from the listed hosts only.
 - **`--reason <rdfs|owl-rl|n3>`** — opt-in forward-chaining materialization before query.
 - **`--reason datalog:<rules.dlog>`** *(opt-in `datalog`; sq-p4zci)* — run a **stratified Datalog** program
   over the parsed triples, then query the closure: negation as failure + `AGGREGATE`/`FILTER`, which monotone RDFS/OWL-RL

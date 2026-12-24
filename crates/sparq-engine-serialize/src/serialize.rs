@@ -1888,7 +1888,7 @@ fn coerce_native(value: &str, datatype: &str) -> Option<String> {
 }
 
 /// Renders a JSON-LD *value object* for a literal: `{"@value": …}` plus `@language` (for a
-/// language-tagged string) or `@type` (for any non-string datatype). `xsd:string` /
+/// language-tagged string, with `@direction` when it has a base direction) or `@type` (for any non-string datatype). `xsd:string` /
 /// `rdf:langString` stay implicit. `prefixes`, when `Some`, abbreviates the `@type` IRI.
 fn write_jsonld_literal(lit: &oxrdf::Literal, prefixes: Option<&Prefixes>, out: &mut String) {
     let dt = lit.datatype().as_str();
@@ -1906,6 +1906,10 @@ fn write_jsonld_literal(lit: &oxrdf::Literal, prefixes: Option<&Prefixes>, out: 
     if let Some(lang) = lit.language() {
         out.push_str(",\"@language\":");
         json_str(lang, out);
+        if let Some(dir) = lit.direction() {
+            out.push_str(",\"@direction\":");
+            json_str(&dir.to_string(), out);
+        }
     } else if dt != format!("{XSD}string") && dt != RDF_LANG_STRING {
         out.push_str(",\"@type\":");
         write_jsonld_iri_value(dt, prefixes, out);
@@ -2275,7 +2279,26 @@ pub fn graph_to_jsonld_with(graph: &Graph, form: JsonLdForm, prefixes: &Prefixes
 // compact / frame), the same code the W3C conformance lanes measure.
 // ===========================================================================
 mod compact;
-pub use compact::{parse_context_json, write_jsonld_compact, ActiveContext, Json as JsonLdValue};
+pub use compact::{
+    parse_context_json, write_jsonld_compact, write_jsonld_document, ActiveContext, DocumentLoader,
+    Json as JsonLdValue, JsonLdDocument, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader,
+    RdfDirection, RemoteDocument,
+};
+
+/// [`write_jsonld_document`] over a [`Graph`] (default + named graphs).
+pub fn graph_to_jsonld_document(
+    graph: &Graph,
+    form: JsonLdDocument<'_>,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+) -> Result<String, JsonLdError> {
+    let owned = dataset_graphs(graph);
+    let view: Vec<NamedGraph<'_>> = owned
+        .iter()
+        .map(|(n, ts)| (n.as_ref(), ts.as_slice()))
+        .collect();
+    write_jsonld_document(&view, form, options, loader)
+}
 
 /// Serialises a [`Graph`] as a **compacted** JSON-LD 1.1 document against a caller-supplied
 /// `@context`, applying the full W3C Compaction Algorithm. Unlike
@@ -2440,6 +2463,12 @@ fn reindent_json(minified: &str, indent: &str) -> String {
         }
     }
     out
+}
+
+/// Re-indents a JSON-LD document from any of the minified writers (whitespace only, so it
+/// parses back to the same RDF).
+pub fn pretty_jsonld(document: &str, opts: &JsonLdPrettyOptions) -> String {
+    reindent_json(document, &opts.indent)
 }
 
 /// Serializes an RDF dataset as a *pretty* (indented) JSON-LD 1.1 document in `form`,

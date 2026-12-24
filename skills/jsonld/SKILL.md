@@ -1,6 +1,6 @@
 ---
 name: jsonld
-description: Parse, expand, flatten, compact, and frame W3C JSON-LD 1.1 with sparq — the native document-level pipeline in the `sparq-jsonld` crate (expand/flatten/compact/frame/toRdf/fromRdf over a JSON AST, deny-by-default document loader) and how each surface exposes it (native CLI `dump … jsonld[-compact] --context`; CLI framing is planned, the HTTP server's `application/ld+json` content-negotiation, the Solid/LWS server's profile-aware expanded/compacted negotiation, the wasm `serializeCompact`, the engine's RDF-first writer matrix). Use when converting JSON-LD document forms, choosing a surface, or reasoning about the honest conformance / remote-loading posture.
+description: Parse, expand, flatten, compact, and frame W3C JSON-LD 1.1 with sparq — the native document-level pipeline in the `sparq-jsonld` crate (expand/flatten/compact/frame/toRdf/fromRdf over a JSON AST, deny-by-default document loader) and how each surface exposes it (native CLI `dump … jsonld-compact --context` / `jsonld-framed --frame`, Python `Graph.serialize` and `sparq.expand/compact/flatten/frame`, the HTTP server's `application/ld+json` content-negotiation, the Solid/LWS server's profile-aware expanded/compacted negotiation, the wasm `serializeCompact`, the engine's RDF-first writer matrix). Use when converting JSON-LD document forms, choosing a surface, or reasoning about the honest conformance / remote-loading posture.
 license: MIT
 metadata:
   version: "0.1.0"
@@ -264,14 +264,18 @@ exception, `sq-oy1f.4`), so JSON-LD read/write works out of the box; drop it wit
 #           | jsonld[-expanded|-flattened|-compacted]
 #           | jsonld-pretty[-expanded|-flattened|-compacted]
 #           | jsonld-compact[-pretty]   (FULL W3C Compaction; needs --context <ctx.jsonld>)
+#           | jsonld-framed[-pretty]    (W3C Framing; needs --frame <frame.jsonld>)
 sparq-cli dump data.ttl turtle jsonld-flattened
 sparq-cli dump data.ttl turtle jsonld-compact --context ctx.jsonld
+sparq-cli dump data.ttl turtle jsonld-framed --frame frame.jsonld
 ```
 
 Bare `jsonld` == `jsonld-expanded`. `jsonld-compacted` is the *light* prefix-only
 `@context` (CURIE abbreviation); `jsonld-compact --context` runs the **full** W3C
-Compaction Algorithm against your own context. Framing on the CLI (`jsonld-framed
---frame`) is planned (`sq-oy1f.42`), not yet a CLI out-format.
+Compaction Algorithm against your own context, and `jsonld-framed --frame` runs Framing.
+Both exit 1 with the specification's error code when the context or frame is rejected.
+`--jsonld-base`, `--rdf-direction` and the opt-in `--allow-remote-contexts` set the
+processor options; see `skills/cli/SKILL.md`.
 
 ### HTTP server (`sparq-server`, `jsonld` default-on)
 
@@ -310,10 +314,13 @@ to the engine's `graph_to_jsonld_compact`. The expanded / flattened / compacted 
 come from the engine writer via the store's serialize methods; a wasm `serializeFramed`
 is **not** implemented (`sq-oy1f.44`). See `skills/javascript-wasm/SKILL.md`.
 
-### Python (`sparq-rdf`, JSON-LD ingest default-on)
+### Python (`sparq-rdf`, JSON-LD default-on)
 
-The Python wheel enables JSON-LD **ingest** by default (`sq-oy1f.20`); the document-form
-**output** operations are not yet a Python surface (`sq-oy1f.43`).
+The Python wheel reads and writes JSON-LD by default. `Graph.serialize(format=…)` takes the
+CLI's out-format names, with `context=` and `frame=` as Python values. `sparq.expand`,
+`sparq.compact`, `sparq.flatten` and `sparq.frame` transform JSON-LD documents with pyld's
+signatures and option names. They fetch nothing unless `options["documentLoader"]` is given.
+See `skills/python/SKILL.md`.
 
 ## Honest conformance status
 

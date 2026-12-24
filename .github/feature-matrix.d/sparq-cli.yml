@@ -122,3 +122,11 @@
   crate: "sparq-cli"
   features: "datalog"
   test: true
+
+# `dump --allow-remote-contexts`: the HTTP context loader and its loopback tests in
+# tests/dump_cli.rs (redirects, `Link` alternates, and that an unlisted host is never dialled)
+# are `#[cfg(feature = "remote-contexts")]`. The feature-OFF refusal runs in the default lane.
+- name: "sparq-cli (remote-contexts)"
+  crate: "sparq-cli"
+  features: "remote-contexts"
+  test: true

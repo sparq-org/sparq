@@ -69,7 +69,7 @@
 //!
 //! With no DATA_FILE the server starts with an empty default graph (still answers queries —
 //! they just return no rows). The format defaults to `turtle`; pass `--format ntriples |
-//! nquads | trig` to match the file.
+//! nquads | trig | jsonld | rdfxml` to match the file.
 //!
 //! Hardening flags (T15 + sq-ebii) — defaults in brackets; each flag overrides the matching
 //! `SPARQ_*` environment variable (see crates/sparq-server/README.md and the four-limit
@@ -733,7 +733,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("--shacl-shapes: cannot read {}: {e}", path.display()))?;
         let format = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
-            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig", _ => "turtle",
+            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig",
+            "rdf" | "owl" => "rdfxml",
+            _ => "turtle",
         };
         let shapes = Graph::load_str(&text, format)
             .map_err(|e| format!("--shacl-shapes: failed to load {} as {format}: {e}", path.display()))?;

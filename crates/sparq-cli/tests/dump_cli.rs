@@ -296,3 +296,234 @@ fn dump_jsonld_input_media_type_alias_default_build() {
     assert!(out.contains("<http://ex/p>"), "parsed predicate present: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs a dump that must succeed and returns stdout.
+fn dump_ok(args: &[&str]) -> String {
+    let (code, out, err) = run3(args);
+    assert_eq!(code, 0, "{args:?}: {err}");
+    out
+}
+
+/// Runs a dump that must exit with `code` and print nothing on stdout; returns stderr.
+fn dump_fails(code: i32, args: &[&str]) -> String {
+    let (actual, out, err) = run3(args);
+    assert_eq!(actual, code, "{args:?}: {err}");
+    assert_eq!(out, "", "{args:?}");
+    err
+}
+
+#[test]
+fn dump_jsonld_framed_selects_and_embeds() {
+    let dir = scratch("framed");
+    let data = write(&dir, "g.ttl", TTL);
+    let frame = write(
+        &dir,
+        "frame.jsonld",
+        r#"{"@context":{"@vocab":"http://schema.org/"},"@id":"http://schema.org/alice","knows":{"@embed":"@never"}}"#,
+    );
+    let base = ["dump", s(&data), "turtle"];
+    let args = |fmt| [&base[..], &[fmt, "--frame", s(&frame)]].concat();
+    let framed = dump_ok(&args("jsonld-framed"));
+    assert_eq!(
+        framed,
+        r#"{"@context":{"@vocab":"http://schema.org/"},"@id":"http://schema.org/alice","knows":{"@id":"http://schema.org/bob"},"name":"Alice"}"#
+    );
+    let pretty = dump_ok(&args("jsonld-framed-pretty"));
+    let squash = |t: &str| t.split_whitespace().collect::<String>();
+    assert!(pretty.lines().count() > 3, "{pretty}");
+    assert_eq!(squash(&pretty), squash(&framed));
+
+    let err = dump_fails(2, &[&base[..], &["jsonld-framed"]].concat());
+    assert!(err.contains("--frame"), "{err}");
+}
+
+#[test]
+fn dump_rejected_context_or_frame_is_an_error() {
+    let dir = scratch("rejected");
+    let data = write(&dir, "g.ttl", TTL);
+    let bad = write(&dir, "bad.jsonld", r#"{"@context":{"@version":2},"@embed":"@sometimes"}"#);
+    let remote = write(&dir, "remote.jsonld", r#"{"@context":"http://127.0.0.1:9/ctx"}"#);
+    let run = |fmt, flag, file: &Path| dump_fails(1, &["dump", s(&data), "turtle", fmt, flag, s(file)]);
+    let err = run("jsonld-compact", "--context", &bad);
+    assert!(err.contains("invalid @version value"), "{err}");
+    let err = run("jsonld-framed", "--frame", &bad);
+    assert!(err.contains("invalid @"), "{err}");
+    // Without the flag no remote context is fetched.
+    let err = run("jsonld-compact", "--context", &remote);
+    assert!(err.contains("loading remote context failed"), "{err}");
+}
+
+#[test]
+fn dump_jsonld_base_applies_to_input_and_output() {
+    let dir = scratch("base");
+    let ttl = write(&dir, "g.ttl", "<http://ex/dir/s> <http://ex/p> <http://ex/dir/o> .");
+    let ctx = write(&dir, "ctx.jsonld", r#"{"p":{"@id":"http://ex/p","@type":"@id"}}"#);
+    let compact = ["dump", s(&ttl), "turtle", "jsonld-compact", "--context", s(&ctx)];
+    assert!(dump_ok(&compact).contains(r#""@id":"http://ex/dir/s""#));
+    let relative = dump_ok(&[&compact[..], &["--jsonld-base", "http://ex/dir/doc"]].concat());
+    assert!(relative.contains(r#""@id":"s","p":"o""#), "{relative}");
+
+    let err = dump_fails(2, &[&compact[..], &["--jsonld-base", "dir/doc"]].concat());
+    assert!(err.contains("not an absolute IRI"), "{err}");
+    let err = dump_fails(2, &["dump", s(&ttl), "turtle", "nquads", "--jsonld-base", "http://ex/"]);
+    assert!(err.contains("--jsonld-base has no effect"), "{err}");
+
+    #[cfg(feature = "jsonld")]
+    {
+        let doc = write(&dir, "g.jsonld", r#"{"@id":"s","http://ex/p":{"@id":"../o"}}"#);
+        let args = ["dump", s(&doc), "jsonld", "ntriples", "--jsonld-base", "http://ex/dir/doc"];
+        assert_eq!(dump_ok(&args), "<http://ex/dir/s> <http://ex/p> <http://ex/o> .\n");
+    }
+}
+
+#[test]
+fn dump_rdf_direction_reads_direction_encodings() {
+    let dir = scratch("direction");
+    let data = write(
+        &dir,
+        "g.ttl",
+        "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         <http://ex/a> <http://ex/p> \"x\"^^<https://www.w3.org/ns/i18n#ar_rtl> .\n\
+         <http://ex/b> <http://ex/p> [ rdf:value \"y\" ; rdf:direction \"ltr\" ] .\n\
+         <http://ex/c> <http://ex/p> \"z\"@he--rtl .",
+    );
+    let native = r#"{"@value":"z","@language":"he","@direction":"rtl"}"#;
+    let ctx = write(&dir, "ctx.jsonld", "{}");
+    for (fmt, extra) in [
+        ("jsonld", &[][..]),
+        ("jsonld-flattened", &[][..]),
+        ("jsonld-compact", &["--context", s(&ctx)][..]),
+    ] {
+        let run = |direction: &[&str]| {
+            dump_ok(&[&["dump", s(&data), "turtle", fmt][..], extra, direction].concat())
+        };
+        let plain = run(&[]);
+        assert!(plain.contains(native) && plain.matches("@direction").count() == 1, "{plain}");
+        let i18n = run(&["--rdf-direction", "i18n-datatype"]);
+        assert!(i18n.contains(r#"{"@value":"x","@language":"ar","@direction":"rtl"}"#), "{i18n}");
+        assert!(i18n.contains(native), "{i18n}");
+        let compound = run(&["--rdf-direction", "compound-literal"]);
+        assert!(compound.contains(r#"{"@value":"y","@direction":"ltr"}"#), "{compound}");
+        assert!(compound.contains(native), "{compound}");
+    }
+    // The direction survives a round trip through the JSON-LD reader.
+    #[cfg(feature = "jsonld")]
+    for fmt in ["jsonld", "jsonld-compacted"] {
+        let doc = write(&dir, "g.jsonld", &dump_ok(&["dump", s(&data), "turtle", fmt]));
+        let nt = dump_ok(&["dump", s(&doc), "jsonld", "ntriples"]);
+        assert!(nt.contains(r#""z"@he--rtl"#), "{fmt}: {nt}");
+    }
+    let run = |args: &[&str]| dump_fails(2, &[&["dump", s(&data), "turtle"][..], args].concat());
+    assert!(run(&["jsonld", "--rdf-direction", "sideways"]).contains("i18n-datatype"));
+    assert!(run(&["jsonld-compacted", "--rdf-direction", "i18n-datatype"]).contains("no effect"));
+}
+
+#[test]
+fn dump_rejects_unknown_and_unused_options() {
+    let dir = scratch("options");
+    let data = write(&dir, "g.ttl", TTL);
+    let run = |args: &[&str]| dump_fails(2, &[&["dump", s(&data), "turtle"][..], args].concat());
+    assert!(run(&["jsonld", "--contxt", "c"]).contains("unknown dump option '--contxt'"));
+    assert!(run(&["jsonld", "--context", "c"]).contains("--context has no effect"));
+    assert!(run(&["turtle", "--frame", "f"]).contains("--frame has no effect"));
+    assert!(run(&["jsonld-framed", "--frame"]).contains("--frame needs a value"));
+}
+
+#[cfg(not(feature = "remote-contexts"))]
+#[test]
+fn dump_remote_contexts_need_the_feature() {
+    let dir = scratch("no-remote");
+    let data = write(&dir, "g.ttl", TTL);
+    let args = ["dump", s(&data), "turtle", "jsonld-compact", "--context", "c", "--allow-remote-contexts", "ex.org"];
+    assert!(dump_fails(2, &args).contains("--features remote-contexts"));
+}
+
+#[cfg(feature = "remote-contexts")]
+mod remote {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Serves `respond(path)` as a whole HTTP response on a loopback port, counting requests.
+    fn serve(respond: impl Fn(&str) -> String + Send + 'static) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let request = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                count.fetch_add(1, Ordering::SeqCst);
+                let path = request.split(' ').nth(1).unwrap();
+                stream.write_all(respond(path).as_bytes()).unwrap();
+            }
+        });
+        (host, hits)
+    }
+
+    fn response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const CONTEXT: &str = r#"{"@context":{"@vocab":"http://schema.org/"}}"#;
+
+    /// Dumps [`TTL`] compacted against the remote context `url`, with `hosts` allowed.
+    fn dump(tag: &str, url: &str, hosts: &str) -> (i32, String, String) {
+        let dir = scratch(tag);
+        let data = write(&dir, "g.ttl", TTL);
+        let ctx = write(&dir, "ctx.jsonld", &format!(r#"{{"@context":"{url}"}}"#));
+        run3(&[
+            "dump", s(&data), "turtle", "jsonld-compact", "--context", s(&ctx),
+            "--allow-remote-contexts", hosts,
+        ])
+    }
+
+    #[test]
+    fn fetches_a_listed_host_through_redirects_and_alternates() {
+        let (host, hits) = serve(|path| match path {
+            "/moved" => response("302 Found", "Location: /page\r\n", ""),
+            "/page" => response(
+                "200 OK",
+                "Content-Type: text/html\r\nLink: </c.jsonld>; rel=\"alternate\"; type=\"application/ld+json\"\r\n",
+                "<html></html>",
+            ),
+            "/c.jsonld" => response("200 OK", "Content-Type: application/ld+json\r\n", CONTEXT),
+            _ => response("404 Not Found", "", ""),
+        });
+        let url = format!("http://{host}/moved");
+        let (code, out, err) = dump("remote-ok", &url, &format!("example.org, {host}"));
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(&url) && out.contains(r#""name":"Alice""#), "{out}");
+        assert!(hits.load(Ordering::SeqCst) >= 3);
+
+        let (code, out, err) = dump("remote-404", &format!("http://{host}/none"), &host);
+        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        assert!(err.contains("loading remote context failed") && err.contains("404"), "{err}");
+    }
+
+    #[test]
+    fn never_dials_an_unlisted_host() {
+        let (host, hits) = serve(|_| response("200 OK", "Content-Type: application/ld+json\r\n", CONTEXT));
+        let port = host.rsplit(':').next().unwrap();
+        let url = format!("http://{host}/c");
+        for hosts in ["", "example.org", "127.0.0.1:1", &format!("example.org:{port}")] {
+            let (code, _, err) = dump("remote-unlisted", &url, hosts);
+            assert_eq!(code, 1, "{hosts:?}: {err}");
+            assert!(err.contains("not in --allow-remote-contexts"), "{hosts:?}: {err}");
+        }
+        // A listed host cannot redirect to an unlisted one.
+        let (first, _) = serve(move |_| response("302 Found", &format!("Location: {url}\r\n"), ""));
+        let (code, _, err) = dump("remote-redirect", &format!("http://{first}/c"), &first);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("not in --allow-remote-contexts"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+}
