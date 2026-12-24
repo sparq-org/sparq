@@ -3585,9 +3585,9 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: a restored ring restarts at generation zero. Clear a cached
-        // generation-zero index from the prior lineage so equality on the numeric generation
-        // cannot reuse completion data from the replaced graph.
+        // sq-lsp7k.9.3: drop the completion index of the replaced graph now, so it does not
+        // keep the old store in memory until the next request. An index is matched by the
+        // store version it was built from, not by number, so this is not needed for correctness.
         #[cfg(feature = "complete")]
         {
             *self
