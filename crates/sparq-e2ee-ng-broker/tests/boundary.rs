@@ -39,13 +39,18 @@ fn the_protocol_crate_is_the_only_workspace_dependency() {
     assert_eq!(ours, ["sparq-e2ee-ng", "sparq-e2ee-ng-broker"], "{tree}");
 }
 
-/// The broker is opt-in: no other member uses it, and a plain `cargo build`
-/// leaves it out.
+/// The broker is opt-in: no other member uses it except in tests, and a plain
+/// `cargo build` leaves it out.
 #[test]
 fn nothing_else_brings_the_broker_in() {
     let root = "--manifest-path=../../Cargo.toml";
     let meta = cargo(&["metadata", root, "--no-deps", "--format-version", "1"]);
-    let used = |name: &str| meta.contains(&format!(r#""name":"{name}","source":"#));
+    // Whether a member depends on it, other than for its tests.
+    let used = |name: &str| {
+        let entry = format!(r#""name":"{name}","source":"#);
+        let mut uses = meta.split(&entry).skip(1);
+        uses.any(|rest| !rest.split_once('}').unwrap().0.contains(r#""kind":"dev""#))
+    };
     assert!(used("sparq-e2ee-ng"), "the broker itself uses this one");
     assert!(!used("sparq-e2ee-ng-broker"));
     let defaults = meta

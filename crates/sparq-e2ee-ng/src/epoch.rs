@@ -120,9 +120,13 @@ impl EpochTransition {
         }
     }
 
-    /// Sign the transition with an admin key (after checking monotonicity).
-    pub fn sign(&mut self, admin: &SecretSigningKey) -> Result<()> {
+    /// Sign the transition with an admin key. `k_read` is the read secret of the
+    /// new epoch. Fails unless the epoch increases and
+    /// [`Self::new_read_secret_digest`] is the digest of `k_read`
+    /// ([`Error::Integrity`]), so members can use the secret they are sent.
+    pub fn sign(&mut self, admin: &SecretSigningKey, k_read: &Secret32) -> Result<()> {
         self.check_monotonic()?;
+        self.check_read_secret(k_read)?;
         self.admin_sig = Some(admin.sign(&self.signing_bytes()));
         Ok(())
     }
@@ -143,6 +147,10 @@ impl EpochTransition {
         k_read: &Secret32,
     ) -> Result<()> {
         self.verify(admin_pub)?;
+        self.check_read_secret(k_read)
+    }
+
+    pub(crate) fn check_read_secret(&self, k_read: &Secret32) -> Result<()> {
         let got = read_secret_digest(k_read, &self.repo, &self.branch, self.new_epoch);
         if got != self.new_read_secret_digest {
             return Err(Error::Integrity("read secret is not the one the transition names"));

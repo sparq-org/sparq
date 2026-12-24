@@ -139,8 +139,7 @@ pub enum Missing {
 struct Pending {
     header: Option<(CommitHeader, SealedObject)>,
     missing: BTreeMap<Digest, Missing>,
-    /// By the read secret that was tried.
-    opened: HashMap<(Epoch, ReadSecretDigest), Opened>,
+    opened: Opened,
 }
 
 /// Turns blocks, received in any order, into commits for [`super::Repo::admit`].
@@ -357,25 +356,14 @@ impl Inbox {
         let Pending { header, opened, .. } = pending;
         if header.is_none() {
             let root = find(id.as_bytes()).ok_or(vec![(*id.as_bytes(), Missing::Commit(id))])?;
-            // The block does not say its epoch. Most are in the latest.
-            // Prefer a secret that gives a valid commit.
-            let mut read = None;
-            for (key, k_read) in self.secrets.iter().rev() {
-                let (scope, opened) = (self.scope(key.0), opened.entry(*key).or_default());
-                let Ok(this) = CommitHeader::read(k_read, &scope, root, &find, opened) else {
-                    continue;
-                };
-                let invalid = matches!(&this, Ok((header, _)) if header.commit().is_err());
-                if read.is_none() || !invalid {
-                    read = Some(this);
-                }
-                if !invalid {
-                    break;
-                }
-            }
+            // A block opens under one secret only, and does not say which. Most are
+            // in the latest epoch.
+            let read = self.secrets.iter().rev().find_map(|(key, k_read)| {
+                CommitHeader::read(k_read, &self.scope(key.0), root, &find, opened).ok()
+            });
             let Some(read) = read else { return Ok(None) };
             *header = Some(read?);
-            opened.clear();
+            *opened = Opened::default();
         }
         let Some((header, commit)) = header else {
             return Ok(None);
@@ -383,11 +371,7 @@ impl Inbox {
         let Some(k_read) = self.secrets.get(&header.read_secret()) else {
             return Ok(None);
         };
-        let (opened, operations) = header.read_operations(
-            k_read,
-            &find,
-            opened.entry(header.read_secret()).or_default(),
-        )?;
+        let (opened, operations) = header.read_operations(k_read, &find, opened)?;
         Ok(Some((
             SealedCommit {
                 commit: commit.clone(),

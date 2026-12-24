@@ -113,7 +113,7 @@ pub use commit::{
     EPOCH_TRANSITION_KIND, MAX_OBJECT_BLOCKS, MAX_OPERATIONS, MAX_OPERATION_LEN, MAX_PARENTS,
     MAX_PUBLISHERS, MAX_RECORD_LEN,
 };
-pub use dag::{Repo, RepoLimits, ReplayCommit, Report, Status};
+pub use dag::{ReplayCommit, Repo, RepoLimits, Report, Status};
 pub use fetch::{Inbox, Missing};
 pub use replay::{Apply, Materialized, Skipped};
 pub use snapshot::{FrontierLabel, Snapshot};

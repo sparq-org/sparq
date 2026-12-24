@@ -393,7 +393,8 @@ impl<S: Store> Client<S> {
         }
         let scope = grant.branch_scope();
         let topic = scope.iter().find(|e| e.branch == self.branch.trust.branch);
-        let k_read = next.capability.read_secret_for(&self.branch.trust.branch);
+        let branch = &self.branch.trust.branch;
+        let k_read = next.capability.read_secret_for(branch, grant.epoch);
         let k_read = k_read.ok_or(schema("capability does not cover this branch"))?;
         let key = (
             grant.epoch,

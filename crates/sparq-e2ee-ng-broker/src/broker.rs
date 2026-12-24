@@ -34,8 +34,8 @@ pub struct BrokerConfig {
     pub max_topic_bytes: u64,
     /// Most stored bytes overall, counting encoded blocks. Blocks are held in
     /// memory, also with a journal, and with the smallest blocks the bookkeeping
-    /// is larger than the blocks. Each publisher's connection can hold one more
-    /// message.
+    /// is larger than the blocks. A [`crate::Server`] needs more for messages in
+    /// transit, see [`crate::ServerConfig::max_unsent_bytes`].
     pub max_total_bytes: u64,
     /// Seconds after its last upload at which an unpinned block is dropped;
     /// `u64::MAX` keeps everything.
@@ -248,6 +248,10 @@ impl Broker {
     /// Forget a connection.
     pub fn disconnect(&mut self, id: ConnectionId) {
         self.connections.remove(&id.0);
+    }
+
+    pub(crate) fn limits(&self) -> WireLimits {
+        self.cfg.limits
     }
 
     /// Whether the connection has completed a `Hello`.
@@ -777,7 +781,9 @@ impl Broker {
     /// is history, or after a failed write, which until then makes the broker
     /// refuse changes. Call it from time to time.
     ///
-    /// Dropped blocks stay in the journal file until it is rewritten.
+    /// Dropped blocks stay in the journal file until it is rewritten. Between two
+    /// calls the file grows with every change that is accepted, also by repeated
+    /// uploads and pin changes, which add no stored bytes.
     pub fn collect_garbage(&mut self, now: u64) -> io::Result<GcReport> {
         let mut report = GcReport::default();
         if let Some(cutoff) = now.checked_sub(self.cfg.unpinned_ttl_secs) {

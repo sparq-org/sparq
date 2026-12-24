@@ -358,7 +358,7 @@ impl<S: Store> Client<S> {
                 return Err(schema("admission grant does not fit the capability"));
             }
         }
-        if let Some(k_read) = capability.read_secret_for(&trust.branch) {
+        if let Some(k_read) = capability.read_secret_for(&trust.branch, grant.epoch) {
             self.add_topic((grant.epoch, topic), k_read, grant, writer)?;
         }
         if let Some(repo) = &mut self.repo {
