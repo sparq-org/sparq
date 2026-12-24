@@ -103,6 +103,10 @@ class Scope(unittest.TestCase):
                 self.make_merge("crates/leaf/src/lib.rs", path)
                 self.assertEqual(self.affected(), CRATES)
 
+    def test_an_empty_diff_runs_everything(self):
+        self.make_merge()
+        self.assertEqual(self.affected(), CRATES)
+
     def test_an_unexpected_checkout_or_error_runs_everything(self):
         self.make_merge("crates/leaf/src/lib.rs")
         self.assertEqual(self.affected(sha="0" * 40), CRATES)
