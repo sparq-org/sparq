@@ -13,6 +13,8 @@ use sparq_lws_crypt::{LocalKeyProvider, SecretKey};
 
 use crate::store::tests::common;
 
+#[cfg(any(feature = "crypt-aws-kms", feature = "crypt-azure-kv"))]
+mod cloud;
 mod rotation;
 
 #[derive(Default)]

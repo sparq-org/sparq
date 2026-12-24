@@ -37,11 +37,15 @@ const ENV_CRYPT_SCOPE: &str = "SOLID_SERVER_CRYPT_POD_SCOPE";
 #[cfg(feature = "crypt-aws-kms")]
 const ENV_CRYPT_AWS_KEY_ID: &str = "SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID";
 #[cfg(feature = "crypt-aws-kms")]
+const ENV_PREVIOUS_AWS_KEY_ID: &str = "SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID";
+#[cfg(feature = "crypt-aws-kms")]
 const ENV_CRYPT_AWS_REGION: &str = "SOLID_SERVER_CRYPT_AWS_KMS_REGION";
 #[cfg(feature = "crypt-aws-kms")]
 const ENV_CRYPT_AWS_ENDPOINT: &str = "SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT";
 #[cfg(feature = "crypt-azure-kv")]
 const ENV_CRYPT_AZURE_KEY_URL: &str = "SOLID_SERVER_CRYPT_AZURE_KEY_URL";
+#[cfg(feature = "crypt-azure-kv")]
+const ENV_PREVIOUS_AZURE_KEY_URL: &str = "SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL";
 #[cfg(feature = "crypt-azure-kv")]
 const ENV_CRYPT_AZURE_WRAP_ALG: &str = "SOLID_SERVER_CRYPT_AZURE_WRAP_ALG";
 
@@ -119,7 +123,7 @@ impl CryptKeys {
                     "the workload credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or \
                      AWS_CONTAINER_CREDENTIALS_FULL_URI or AWS_CONTAINER_CREDENTIALS_RELATIVE_URI \
                      with any AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE), {ENV_CRYPT_AWS_KEY_ID}, \
-                     {ENV_CRYPT_AWS_REGION}, {ENV_CRYPT_AWS_ENDPOINT} and the key's grants"
+                     {ENV_PREVIOUS_AWS_KEY_ID}, {ENV_CRYPT_AWS_REGION}, {ENV_CRYPT_AWS_ENDPOINT} and the key's grants"
                 ),
             ),
             #[cfg(feature = "crypt-azure-kv")]
@@ -127,7 +131,8 @@ impl CryptKeys {
                 "azure-kv",
                 format!(
                     "the managed identity (IDENTITY_ENDPOINT, IDENTITY_HEADER, AZURE_CLIENT_ID), \
-                     {ENV_CRYPT_AZURE_KEY_URL}, {ENV_CRYPT_AZURE_WRAP_ALG} and the key's grants"
+                     {ENV_CRYPT_AZURE_KEY_URL}, {ENV_PREVIOUS_AZURE_KEY_URL}, \
+                     {ENV_CRYPT_AZURE_WRAP_ALG} and the key's grants"
                 ),
             ),
         };
@@ -151,17 +156,19 @@ fn crypt_keys(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| invalid(format!("{key} is required for provider={provider}")))
     };
+    let optional = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
     #[cfg(not(any(feature = "crypt-aws-kms", feature = "crypt-azure-kv")))]
-    let _ = &required;
+    let _ = (&required, &optional);
     match provider {
         #[cfg(feature = "crypt-aws-kms")]
         "aws-kms" => {
             let key_id = required(var(ENV_CRYPT_AWS_KEY_ID), ENV_CRYPT_AWS_KEY_ID)?;
             // A key ARN already names its region; anything else must say so.
-            let region = match var(ENV_CRYPT_AWS_REGION)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-            {
+            let region = match optional(var(ENV_CRYPT_AWS_REGION)) {
                 Some(region) => region,
                 None => sparq_lws_crypt::AwsKmsOptions::region_from_key_arn(&key_id)
                     .map(str::to_owned)
@@ -181,10 +188,19 @@ fn crypt_keys(
                 )));
             }
             let mut options = sparq_lws_crypt::AwsKmsOptions::new(key_id, region);
-            if let Some(endpoint) = var(ENV_CRYPT_AWS_ENDPOINT)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
+            options.previous_key_id = optional(var(ENV_PREVIOUS_AWS_KEY_ID));
+            // One endpoint serves both keys, and KMS re-encrypts within a region only.
+            if options
+                .previous_key_id
+                .as_deref()
+                .and_then(sparq_lws_crypt::AwsKmsOptions::region_from_key_arn)
+                .is_some_and(|region| region != options.region)
             {
+                return Err(invalid(format!(
+                    "{ENV_PREVIOUS_AWS_KEY_ID} must be in the region of {ENV_CRYPT_AWS_KEY_ID}"
+                )));
+            }
+            if let Some(endpoint) = optional(var(ENV_CRYPT_AWS_ENDPOINT)) {
                 options.endpoint = endpoint;
             }
             options
@@ -195,10 +211,7 @@ fn crypt_keys(
         #[cfg(feature = "crypt-azure-kv")]
         "azure-kv" => {
             let key_url = required(var(ENV_CRYPT_AZURE_KEY_URL), ENV_CRYPT_AZURE_KEY_URL)?;
-            let algorithm = match var(ENV_CRYPT_AZURE_WRAP_ALG)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-            {
+            let algorithm = match optional(var(ENV_CRYPT_AZURE_WRAP_ALG)) {
                 None => sparq_lws_crypt::WrapAlgorithm::RsaOaep256,
                 Some(value) => sparq_lws_crypt::WrapAlgorithm::parse(&value).map_err(|_| {
                     invalid(format!(
@@ -206,12 +219,17 @@ fn crypt_keys(
                     ))
                 })?,
             };
-            let options = sparq_lws_crypt::AzureKeyVaultOptions::new(key_url, algorithm);
-            options.validate().map_err(|_| {
-                invalid(format!(
-                    "{ENV_CRYPT_AZURE_KEY_URL} must be https://<vault-host>/keys/<name>, optionally with a version"
-                ))
-            })?;
+            let mut options = sparq_lws_crypt::AzureKeyVaultOptions::new(key_url, algorithm);
+            let valid = |options: &sparq_lws_crypt::AzureKeyVaultOptions, key| {
+                options.validate().map_err(|_| {
+                    invalid(format!(
+                        "{key} must be https://<vault-host>/keys/<name>, optionally with a version"
+                    ))
+                })
+            };
+            valid(&options, ENV_CRYPT_AZURE_KEY_URL)?;
+            options.previous_key_url = optional(var(ENV_PREVIOUS_AZURE_KEY_URL));
+            valid(&options, ENV_PREVIOUS_AZURE_KEY_URL)?;
             Ok(CryptKeys::AzureKeyVault(options))
         }
         _ => Ok(CryptKeys::Local {

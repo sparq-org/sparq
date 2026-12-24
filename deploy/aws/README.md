@@ -187,12 +187,13 @@ EKS Pod Identity container credential endpoint; no static access key belongs in 
 definition. Every call carries an encryption context of `{pod, scheme}`, so a wrapped data
 key issued for one pod cannot be decrypted under another pod's context.
 
-Two policy snippets accompany the templates. Substitute the placeholders:
+Three policy snippets accompany the templates. Substitute the placeholders:
 
 | File | Attach to | Grants |
 |---|---|---|
 | `crypt-kms-task-policy.json` | the ECS task role (the workload identity) | `GenerateDataKey` and `Decrypt` on the one key, only with an encryption context whose keys are `pod`/`scheme` |
 | `crypt-kms-key-policy.json` | the KMS key itself | key administration for a named admin role, data-plane use for the task role only, and an explicit deny of `Decrypt`/`GenerateDataKey`/`ReEncrypt*`/`CreateGrant` for every other principal |
+| `crypt-kms-key-change-policy.json` | the task role, only while moving to another key | `Decrypt` and `ReEncryptFrom` on the previous key, `ReEncryptTo` on the new one, under the same encryption context condition |
 
 The key policy's deny statement keeps every other principal, including a key administrator
 or an account administrator, from unwrapping a data key **until the key policy is changed**.
@@ -207,6 +208,22 @@ alias at a new key makes KMS refuse every data key the old one wrapped, and the 
 reports `wrong KEK`. The default endpoint is in the `amazonaws.com` domain; a key in another
 partition (`arn:aws-cn:`) needs `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT`. The endpoint must be
 `https`, except towards a loopback address.
+
+**Rotation.** KMS automatic and on-demand rotation keep the key and its earlier material, so
+they need no configuration change and no rewrap. To move to a different key in the same region:
+
+1. Create the new key with `crypt-kms-key-policy.json`, and grant it to the task role with
+   `crypt-kms-task-policy.json`. Attach `crypt-kms-key-change-policy.json` to the task role. The
+   key policies name their actions too: for the time of the move, add `kms:ReEncryptFrom` to the
+   task role's statement on the previous key and `kms:ReEncryptTo` to the one on the new key.
+2. Set `SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID` to the value that
+   `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` had, spelled the same, set the latter to the new key ARN,
+   and restart.
+3. POST `/admin/crypt/rewrap` and wait for a 204. Then unset the previous key, restart, and
+   take the extra grants away. Keep the previous key enabled for as long as a backup or online
+   snapshot from before the rewrap may be restored.
+
+The same steps, with the alias as the previous key id, replace an alias by the ARN of its key.
 
 CloudTrail logs KMS calls, including each `Decrypt`, as **management events**: use a trail
 that records read and write management events and does not exclude KMS. Keep the data volume

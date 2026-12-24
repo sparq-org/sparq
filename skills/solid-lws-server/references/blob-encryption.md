@@ -17,9 +17,11 @@ The envelope uses the `e1` format from
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds (`0` expires immediately) for all unwrapped keys, including the current write key; expiry unwraps the existing key and skips its unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity; otherwise Solid uses the first path segment. LWS uses the storage root. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required by `aws-kms`: key ARN (recommended), key id or alias, recorded in every wrapped key. Pointing an alias at a new key makes existing data keys fail with `wrong KEK`. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID` | unset | Key being replaced, spelled as `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` was, for unwrap and rewrap while moving to another key in the same region. An ARN naming another region aborts startup. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region; required when the key id is not an ARN. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com`, or a local test endpoint (`http` only for loopback). Anything else aborts startup. |
 | `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required by `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL` | unset | Key being replaced, in the same form, for unwrap and rewrap while moving to another key. It may be in another vault or Managed HSM. |
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW`; any other value aborts startup. Only `A256KW` authenticates wrapped keys, as described below. |
 
 Each provider reads only its own key settings; the TTL and scope settings apply to all
@@ -28,9 +30,9 @@ region cannot be resolved aborts startup. The `aws-kms` provider binds `{pod, sc
 the KMS encryption context; the `azure-kv` provider, whose wrap operations take no
 additional authenticated data, seals a domain-separated commitment to the same canonical
 context inside the wrapped block and compares it in constant time after unwrapping. Both
-record the configured key reference and refuse a wrapped-key record naming another key
-before any service call; `azure-kv` accepts exactly one alphanumeric version segment
-after the configured key. Neither enters the wasm graph or the default build.
+record the configured key reference and refuse a wrapped-key record naming neither that
+key nor the previous one before any service call; `azure-kv` accepts exactly one
+alphanumeric version segment after the key. Neither enters the wasm graph or the default build.
 
 The commitment is an unkeyed hash of public values. It stops a genuine wrapped key from
 being used for another pod or scheme, but does not show who made one. `local`, `aws-kms`
@@ -132,7 +134,7 @@ maintenance requests return 409 while one job is in progress.
 | POST path | Effect |
 | --- | --- |
 | `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old bodies stay readable. Repeating rotation creates another key. A pod with neither a key nor a stored body returns 404. |
-| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. |
+| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. A 500 means it stopped at a record it could not move: the log names the cause, that record is unchanged, and a repeat continues. |
 | `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. The server log says when it starts and whether it ended complete or incomplete. |
 
 Supply exactly one `pod` field for the two per-pod operations. Use the first
@@ -143,21 +145,36 @@ already determines the pod for every resource under that base. Use
 `https://pods.example/tenant/` for both operations with the default policy.
 Missing or incompatible scopes return 400. Rewrap takes no parameters.
 
-1. Back up both KEKs separately from the data. Set
-   `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` to the new file and
-   `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` to the old one, then restart.
+Whether a KEK change needs a rewrap depends on the provider:
+
+| Change | What to do |
+| --- | --- |
+| `local`: a new KEK file | The procedure below. |
+| `aws-kms`: automatic or on-demand rotation of the key | Nothing. The key and its earlier material stay, and KMS picks the right one. A rewrap only checks the records. |
+| `azure-kv`: a new version of the key | POST the rewrap, with no setting changed. Each record moves to the version the vault uses now. Keep older versions enabled until the 204. |
+| `aws-kms`, `azure-kv`: another key | The procedure below. It needs extra grants: see `deploy/aws/README.md` and `deploy/azure/README.md`. |
+
+1. Back up both local KEKs separately from the data. Set the provider's key setting to the
+   new key and its previous-key setting to the old one, then restart: for `local`,
+   `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` and `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE`.
    Newly generated DEKs use the active KEK immediately.
 2. POST `/admin/crypt/rewrap`. Each index record commits separately, preserving
    its DEK id, context, current flag and seal reservation. On error or interruption,
    keep both KEKs configured and repeat. Already current wraps are authenticated
-   and left unchanged. Work scales with the number of stored DEKs, including
-   retired keys.
-3. After 204, unset the previous file and restart. Retain the necessary KEKs
+   and left unchanged. A cloud provider replaces a record only after unwrapping its
+   replacement. Work scales with the number of stored DEKs, including
+   retired keys, with one or more service calls for each under a cloud provider.
+3. After 204, unset the previous key and restart. Retain the necessary KEKs
    for each backup and each retained [online snapshot](native-storage.md#online-snapshots).
    A rewrap changes only the live index. A snapshot taken before it keeps the old
    wraps, so restoring that snapshot needs the previous KEK, and one taken midway
-   through rotation needs both. Set the previous file again before restoring, then
+   through rotation needs both. Set the previous key again before restoring, then
    repeat the rewrap.
+
+A rewrap keeps the data keys themselves. After moving from `RSA-OAEP-256` to `A256KW`,
+also rotate each pod's DEK, so that new bodies use a key made under the authenticated
+wrapping. Changing the provider itself is not supported: a record naming another provider
+refuses startup.
 
 Re-encryption scans the index and reads each selected body through the
 authenticated decoder, including retained versions and trash under the original

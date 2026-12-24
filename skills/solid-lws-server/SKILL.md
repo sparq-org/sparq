@@ -540,16 +540,18 @@ generation. A later independent request can retry after a failed call.
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
 | `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only local KEK during rotation. Same file requirements as the active KEK. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN (recommended), key id or alias. Recorded in each wrapped key, so the spelling must stay stable; pointing an alias at a new key makes every existing data key fail with `wrong KEK`. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID` | unset | Optional: the key being replaced, spelled as before, while moving to another key in the same region. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region. Required when the key id is not an ARN. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com` such as `aws-cn`, or a local test endpoint (`http` only for loopback). Anything else aborts the boot. |
 | `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL` | unset | Optional: the key being replaced, in the same form, while moving to another key, vault or Managed HSM. |
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
 | `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 
-Each provider reads only its own variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
-with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
+Each provider reads only its own key variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
+(and `ReEncrypt` for a rewrap from the previous key) with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
 identity's credentials from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or the ECS /
 EKS Pod Identity container credential endpoint; instance-metadata and web-identity
 credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a managed
@@ -559,7 +561,7 @@ Container Apps require for one); because those operations take no
 additional authenticated data, the server seals a commitment to the pod and scheme inside
 the wrapped block and refuses a data key it issued when presented under another pod's
 context. Both providers hold the configured key reference in every wrapped-key record and refuse a record
-naming a different key before contacting the service. `deploy/aws/crypt-kms-*.json` and
+naming neither that key nor the previous one before contacting the service. `deploy/aws/crypt-kms-*.json` and
 `deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity;
 their READMEs say which other principals could still obtain them.
 A token file named by `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is read again on every
@@ -591,8 +593,9 @@ as complete or incomplete. Rotating a pod with neither a key nor a stored body
 returns 404. Native Solid startup on an exclusive
 index and each pass retry pending reclaims even with history off. Startup limits
 the time it spends on them.
-For KEK rotation, restart with the new active and old previous
-file, POST `/admin/crypt/rewrap`, then remove the previous setting after a 204.
+To move to another KEK, restart with the new key and the provider's previous-key
+setting, POST `/admin/crypt/rewrap`, then remove the previous setting after a 204.
+KMS key rotation needs none of this. A new Azure key version needs only the POST.
 Keep the old KEK for older backups and retained online snapshots. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
 for retry behavior, holds and the Rust maintenance API.
 

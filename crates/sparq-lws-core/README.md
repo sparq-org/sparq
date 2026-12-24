@@ -40,15 +40,15 @@ Durable blobs with an ephemeral index refuse boot unless `SOLID_SERVER_ALLOW_INC
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `local` requires `--features crypt` and upgrades the blob format to major 2. |
-| `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required active local KEK, exactly 32 raw bytes with no group or other permissions. |
-| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only KEK during rotation, same file requirements. |
+| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `local`, `aws-kms` and `azure-kv` require `--features crypt`, `crypt-aws-kms` and `crypt-azure-kv`, and upgrade the blob format to major 2. The cloud key settings are in the [encryption reference](../../skills/solid-lws-server/references/blob-encryption.md). |
+| `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required active KEK for `local`, exactly 32 raw bytes with no group or other permissions. |
+| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only KEK for `local` during rotation, same file requirements. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Fixed Solid identity, otherwise the first path segment of the full URL, including any base prefix. LWS and subscriptions use the storage root. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Nonnegative cache lifetime in seconds. Zero expires immediately. |
 | `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Byte threshold for root and named graph WALs combined, checked once per minute, with or without encryption. Unset or `0` runs no check, and shutdown still compacts. A live compaction blocks index requests for a time that grows with the number of resources and can exceed the request timeout. See the [native storage guide](../../skills/solid-lws-server/references/native-storage.md#durability-and-shutdown). |
 
 Authenticated root writers can POST `/admin/crypt/rotate-dek?pod=…` for new writes and `/admin/crypt/reencrypt?pod=…` for background migration. Native startup on an exclusive index and each migration pass resume blob cleanup even with history off. The server log reports the start and the complete or incomplete end of each pass. A pass logged as complete leaves no plaintext body of that pod in the blob store. Repeat incomplete passes after writes settle, holds end or storage recovers. Remove online snapshots taken before encryption and restart first: they keep plaintext and cannot be restored any more.
-To rotate the KEK, restart with both versions, POST `/admin/crypt/rewrap` and remove the previous setting after 204. Preserve the previous key for backups and online snapshots made before the rewrap, and both for those made during rotation. See the [operator procedure and Rust API](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery).
+To move to another KEK, restart with both keys configured, POST `/admin/crypt/rewrap` and remove the previous setting after 204. KMS key rotation needs no action, and a new Azure key version only the POST. Preserve the previous key for backups and online snapshots made before the rewrap, and both for those made during rotation. See the [operator procedure and Rust API](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery).
 
 Encrypted bytes are protected on lost or stolen volumes and snapshots and from storage admins and cloud or backup operators with byte-plane access but no key grant. Root on the running host can read memory and the mmap'd index. **The sparq index holds RDF in plaintext on disk and requires a CMK-encrypted block volume (EBS, Azure Disk or dm-crypt).** Application-level index encryption is research (#2567). Equal plaintext and media types can yield equal ETags across pods. Stored inserts use opaque tags.
 

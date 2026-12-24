@@ -105,7 +105,21 @@ jobs:
                 and .Condition["ForAllValues:StringEquals"]["kms:EncryptionContextKeys"] == ["pod", "scheme"]
                 and .Condition.Null["kms:EncryptionContextKeys"] == "false")
             ' "${policy}" >/dev/null || { echo "ERROR: ${policy} has unexpected grants." >&2; exit 1; }
+            jq -e '
+              all(.Statement[] | select(.Effect == "Allow") | .Action[]; startswith("kms:ReEncrypt") | not)
+            ' "${policy}" >/dev/null || { echo "ERROR: ${policy} grants re-encryption." >&2; exit 1; }
           done
+          # Moving to another key needs re-encryption, for as long as the move takes.
+          policy=deploy/aws/crypt-kms-key-change-policy.json
+          jq -e '
+            ([.Statement[] | [.Effect, .Action]] == [
+              ["Allow", ["kms:Decrypt", "kms:ReEncryptFrom"]],
+              ["Allow", ["kms:ReEncryptTo"]]])
+            and (.Statement[0].Resource != .Statement[1].Resource)
+            and all(.Statement[];
+              .Condition["ForAllValues:StringEquals"]["kms:EncryptionContextKeys"] == ["pod", "scheme"]
+              and .Condition.Null["kms:EncryptionContextKeys"] == "false")
+          ' "${policy}" >/dev/null || { echo "ERROR: ${policy} has unexpected grants." >&2; exit 1; }
           # Key Vault Crypto Service Encryption User, not the broader Crypto User.
           bicep=deploy/azure/crypt-key-vault-access.bicep
           grep -q 'e147488a-f6f5-4113-8e2d-b22465e65bf6' "${bicep}"

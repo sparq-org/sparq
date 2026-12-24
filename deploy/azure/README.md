@@ -218,6 +218,18 @@ az keyvault role assignment create --hsm-name <HSM> --scope /keys/blob-kek \
   --assignee-object-id <IDENTITY_PRINCIPAL_ID> --assignee-principal-type ServicePrincipal
 ```
 
+**Rotation.** A new key version in the vault applies to new data keys at once. Existing records
+keep the version that wrapped them, which must stay enabled until POST `/admin/crypt/rewrap`
+answers 204: that wraps each data key again under the current version. Give the server the
+versionless key URL, or the pinned version keeps being used.
+
+To move to a different key, also from Key Vault to Managed HSM, grant the identity both keys,
+set `SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL` to the old key URL and
+`SOLID_SERVER_CRYPT_AZURE_KEY_URL` to the new one, and restart. `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG`
+names the algorithm of the new key; each record states its own. After a 204 from the rewrap,
+unset the previous key, restart, and remove its grant. Keep the previous key or version enabled
+for as long as a backup or online snapshot from before the rewrap may be restored.
+
 Only the public Azure cloud is supported: the token audience is fixed to `vault.azure.net` or
 `managedhsm.azure.net`, so a vault in a sovereign cloud refuses the server's token.
 

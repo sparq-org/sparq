@@ -1350,6 +1350,27 @@ fn aws_kms_provider_requires_a_key_and_a_resolvable_region() {
         (ENV_CRYPT_AWS_ENDPOINT, "http://127.0.0.1:4566"),
     ])
     .is_ok());
+    // KMS re-encrypts within one region, and one endpoint serves both keys.
+    let previous = |value| {
+        config(&[
+            (ENV_CRYPT_PROVIDER, "aws-kms"),
+            (ENV_CRYPT_AWS_KEY_ID, ARN),
+            (ENV_PREVIOUS_AWS_KEY_ID, value),
+        ])
+    };
+    for (value, kept) in [("alias/old", Some("alias/old")), (" ", None)] {
+        let cfg = previous(value).unwrap();
+        let CryptKeys::AwsKms(options) = &cfg.crypt.as_ref().unwrap().keys else {
+            panic!("aws-kms settings expected");
+        };
+        assert_eq!(options.previous_key_id.as_deref(), kept);
+        assert_eq!(options.key_id, ARN);
+    }
+    let error = previous("arn:aws:kms:us-east-1:123456789012:key/old").unwrap_err();
+    assert!(
+        error.to_string().contains(ENV_PREVIOUS_AWS_KEY_ID),
+        "{error}"
+    );
     // A missing credential is reported as one, not as a wrong key id.
     let error = cfg
         .crypt
@@ -1410,6 +1431,28 @@ fn azure_key_vault_provider_requires_a_key_url_and_a_vetted_algorithm() {
             error
         );
     }
+    let previous = |value| {
+        config(&[
+            (ENV_CRYPT_PROVIDER, "azure-kv"),
+            (
+                ENV_CRYPT_AZURE_KEY_URL,
+                "https://h.managedhsm.azure.net/keys/new",
+            ),
+            (ENV_PREVIOUS_AZURE_KEY_URL, value),
+        ])
+    };
+    for (value, kept) in [(KEY_URL, Some(KEY_URL)), (" ", None)] {
+        let cfg = previous(value).unwrap();
+        let CryptKeys::AzureKeyVault(options) = &cfg.crypt.as_ref().unwrap().keys else {
+            panic!("azure-kv settings expected");
+        };
+        assert_eq!(options.previous_key_url.as_deref(), kept);
+    }
+    let error = previous("http://sparq-lws.vault.azure.net/keys/old").unwrap_err();
+    assert!(
+        error.to_string().contains(ENV_PREVIOUS_AZURE_KEY_URL),
+        "{error}"
+    );
     for algorithm in ["RSA-OAEP-256", "A256KW"] {
         assert!(config(&[
             (ENV_CRYPT_PROVIDER, "azure-kv"),

@@ -89,6 +89,10 @@ pub(crate) async fn serve<S: Store + 'static>(
     match result {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(ServerError::NotFound) => StatusCode::NOT_FOUND,
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        Err(error) => {
+            // The caller sees only the status, so the reason must reach the operator here.
+            tracing::warn!(operation = path, %error, "key maintenance failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }

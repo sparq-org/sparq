@@ -1039,6 +1039,9 @@ mod durable {
                 },
             ))
         }
+        fn check_kek(&self, _: &sparq_lws_crypt::WrappedKey) -> sparq_lws_crypt::Result<()> {
+            Ok(())
+        }
         async fn unwrap(
             &self,
             _: &sparq_lws_crypt::WrappedKey,
