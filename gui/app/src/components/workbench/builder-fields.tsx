@@ -240,44 +240,26 @@ export function ValueField({
   );
 }
 
-/** Which part of the query an item is in. Hidden while everything is required and must stay so. */
+/** Which part of the query an item is in. Not shown while there is only the required one. */
 export function PartSelect({
   model,
   value,
   onChange,
-  onNew,
 }: {
   model: BuilderModel;
   value: string;
   onChange: (group: string) => void;
-  /** Offer new parts too. */
-  onNew?: (kind: "optional" | "union") => void;
 }) {
-  if (!onNew && model.groups.length === 0) return null;
+  if (model.groups.length === 0) return null;
   return (
     <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
       Part
-      <select
-        className={FIELD}
-        value={value}
-        onChange={(e) => {
-          const next = e.currentTarget.value;
-          if (next === "new:optional" || next === "new:union") onNew?.(next === "new:union" ? "union" : "optional");
-          else onChange(next);
-        }}
-        data-part
-      >
+      <select className={FIELD} value={value} onChange={(e) => onChange(e.currentTarget.value)} data-part>
         {groupChoices(model).map((g) => (
           <option key={g.id} value={g.id}>
             {g.label}
           </option>
         ))}
-        {onNew ? (
-          <>
-            <option value="new:optional">New optional part</option>
-            <option value="new:union">New either/or part</option>
-          </>
-        ) : null}
       </select>
     </label>
   );

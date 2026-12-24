@@ -100,30 +100,28 @@ const swap = (items: readonly string[], i: number, j: number) => {
   return next;
 };
 
-/** Choose-to-add: a select that acts at once and returns to its prompt. */
-function AddSelect({
-  label,
-  options,
-  onAdd,
-}: {
-  label: string;
-  options: readonly { value: string; label: string }[];
-  onAdd: (value: string) => void;
-}) {
-  if (options.length === 0) return null;
+/**
+ * One button per variable. Not a select: with the keyboard a select changes at every arrow
+ * press, so it would add the first variable on the way to any other.
+ */
+function AddButtons({ label, names, onAdd }: { label: string; names: readonly string[]; onAdd: (name: string) => void }) {
+  if (names.length === 0) return null;
   return (
-    <select className={FIELD} aria-label={label} value="" onChange={(e) => onAdd(e.currentTarget.value)}>
-      <option value="">{label}…</option>
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
+    <div role="group" aria-label={label} className="flex flex-wrap items-center gap-1 text-muted-foreground">
+      <span aria-hidden>{label}</span>
+      {names.map((name) => (
+        <button
+          key={name}
+          type="button"
+          className="rounded border px-1.5 py-0.5 font-mono text-[11px] text-foreground hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring"
+          onClick={() => onAdd(name)}
+        >
+          ?{name}
+        </button>
       ))}
-    </select>
+    </div>
   );
 }
-
-const asOptions = (names: readonly string[]) => names.map((name) => ({ value: name, label: `?${name}` }));
 
 function Columns({ model, edit, variables }: { model: BuilderModel; edit: Edit; variables: readonly string[] }) {
   const { columns } = model;
@@ -163,10 +161,10 @@ function Columns({ model, edit, variables }: { model: BuilderModel; edit: Edit; 
         })}
       </ul>
       {variables.length === 0 ? null : (
-        <div className="flex flex-wrap gap-1.5">
-          <AddSelect
+        <div className="space-y-1.5 pt-1">
+          <AddButtons
             label="Summarise by"
-            options={asOptions(variables)}
+            names={variables}
             onAdd={(name) => edit((m) => addAggregate(setOptions(m, { groupBy: [name] }), "COUNT", null))}
           />
           <Button size="sm" variant="outline" onClick={() => edit((m) => addAggregate(m, "COUNT", null))}>
@@ -194,14 +192,12 @@ function Summary({ model, edit, variables }: { model: BuilderModel; edit: Edit; 
           </li>
         ))}
         {groupBy.length === 0 ? <li className="text-muted-foreground">(all results together)</li> : null}
-        <li>
-          <AddSelect
-            label="Group by"
-            options={asOptions(variables.filter((v) => !groupBy.includes(v)))}
-            onAdd={(name) => set({ groupBy: [...groupBy, name] })}
-          />
-        </li>
       </ul>
+      <AddButtons
+        label="Group by"
+        names={variables.filter((v) => !groupBy.includes(v))}
+        onAdd={(name) => set({ groupBy: [...groupBy, name] })}
+      />
       <ul className="space-y-1.5">
         {aggregates.map((a) => (
           <li key={a.id}>
@@ -327,9 +323,9 @@ function Sorting({ model, edit }: { model: BuilderModel; edit: Edit }) {
           </li>
         ))}
       </ul>
-      <AddSelect
+      <AddButtons
         label={orderBy.length === 0 ? "Sort by" : "Then by"}
-        options={asOptions(free)}
+        names={free}
         onAdd={(variable) => set([...orderBy, { variable, descending: false }])}
       />
     </fieldset>

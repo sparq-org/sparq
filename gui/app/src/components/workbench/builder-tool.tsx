@@ -18,13 +18,13 @@ import {
   Workflow,
 } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { BuilderCanvas, type Selection } from "@/components/workbench/builder-canvas";
 import { FIELD } from "@/components/workbench/builder-fields";
 import { BuilderInspector, type Edit } from "@/components/workbench/builder-inspector";
 import { BuilderList } from "@/components/workbench/builder-list";
 import { BuilderOptions } from "@/components/workbench/builder-options";
+import { RunLocationBadge } from "@/components/workbench/federation-control";
 import { SelectTable } from "@/components/workbench/query-workbench";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
 import { useWorkbench } from "@/components/workbench/workbench-context";
@@ -117,9 +117,6 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-card px-3 py-1.5">
         <Workflow className="size-3.5 text-muted-foreground" aria-hidden />
         <h2 className="text-xs font-medium">Query builder</h2>
-        <Badge variant="outline" className="h-5 text-[10px]" title="Choices are counted in the live store">
-          LOCAL · in-tab WASM
-        </Badge>
         <div className="ml-2 flex items-center gap-1" inert={unshown !== null}>
           <Button size="sm" variant="outline" onClick={() => addTerm({ kind: "variable", name: freeName(model, "x") })}>
             <Plus className="size-3.5" /> Variable
@@ -231,6 +228,7 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
         <section aria-label="SPARQL" className="flex min-w-0 flex-1 flex-col border-r">
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-card px-3 py-1">
             <h3 className="text-xs font-medium">SPARQL</h3>
+            <RunLocationBadge query={text} />
             <div className="ml-auto flex items-center gap-1">
               <Button
                 size="sm"
@@ -403,6 +401,9 @@ function usePreview(text: string, active: boolean): Preview {
         if (form !== "select") {
           throw new Error(`Not run: the preview shows SELECT results and this is ${form.toUpperCase()}. Open it in Query to run it.`);
         }
+        // The engine holds the tab while it runs, so let "Running…" show first.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        signal.throwIfAborted();
         const { outcome, latencyMs } = await run(text, { rowCap: PREVIEW_ROWS, signal });
         if (outcome.kind === "select") return { rows: outcome, latencyMs };
         throw new Error(outcome.kind === "error" ? outcome.message : "The query was stopped.");

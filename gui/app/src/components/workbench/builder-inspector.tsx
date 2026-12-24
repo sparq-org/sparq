@@ -451,13 +451,25 @@ function Links({
 }
 
 function StatementPart({ statement, model, edit }: { statement: Statement; model: BuilderModel; edit: Edit }) {
+  const moveTo = (kind: "optional" | "union") => () => edit((m) => moveToNewGroup(m, statement.id, kind));
   return (
-    <PartSelect
-      model={model}
-      value={statement.group}
-      onChange={(group) => edit((m) => updateStatement(m, statement.id, { group }))}
-      onNew={(kind) => edit((m) => moveToNewGroup(m, statement.id, kind))}
-    />
+    <>
+      <PartSelect
+        model={model}
+        value={statement.group}
+        onChange={(group) => edit((m) => updateStatement(m, statement.id, { group }))}
+      />
+      {statement.group === REQUIRED ? (
+        <>
+          <Button size="sm" variant="ghost" onClick={moveTo("optional")}>
+            Make optional
+          </Button>
+          <Button size="sm" variant="ghost" onClick={moveTo("union")}>
+            Make either/or
+          </Button>
+        </>
+      ) : null}
+    </>
   );
 }
 
