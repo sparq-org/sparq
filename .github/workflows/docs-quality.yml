@@ -360,6 +360,14 @@ jobs:
       - name: Self-test raw commitment signer inventory
         run: python3 scripts/tests/test_raw_commitment_signers.py
 
+      # Machine-readable data of the ZK SPARQL specifications (site/public/ns/vcq). The
+      # requirement list and the proof method declarations must match the Typst sources.
+      # Standard library only, no Typst, no network.
+      - name: vcq requirement list is current — GATING
+        run: python3 site/scripts/gen-vcq-requirements.py --check
+      - name: vcq proof method declarations match the specifications — GATING
+        run: python3 site/scripts/check-vcq-methods.py
+
       # ---- former job: readme-template (template) ----
       # sq-8ic6 (deferred half): PROMOTED to a HARD gate. The README-overhaul epic
       # (sq-9jw5) cleared the backlog — sq-inzv (#751) brought 20 publish=true crate READMEs to

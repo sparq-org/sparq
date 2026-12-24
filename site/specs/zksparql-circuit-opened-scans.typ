@@ -519,10 +519,10 @@ This section is non-normative.
   ("RFC2119", [S. Bradner. #link("https://www.rfc-editor.org/rfc/rfc2119")[Key words for use in RFCs to Indicate Requirement Levels]. IETF, BCP 14, RFC 2119, March 1997.]),
   ("RFC8174", [B. Leiba. #link("https://www.rfc-editor.org/rfc/rfc8174")[Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words]. IETF, BCP 14, RFC 8174, May 2017.]),
   ("XMLSCHEMA11-2", [World Wide Web Consortium. #link("https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/")[W3C XML Schema Definition Language (XSD) 1.1 Part 2: Datatypes]. W3C Recommendation, 5 April 2012.]),
-  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
-  ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026.]),
-  ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
-  ("ZKSPARQL-CIRCUIT", [sparq project. #link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
+  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
+  ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026.]),
+  ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
+  ("ZKSPARQL-CIRCUIT", [sparq project. #link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
 ))
 
 == Informative references <sec-os-refs-informative>
@@ -531,5 +531,5 @@ This section is non-normative.
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. Informative. `zksparql-security`.]),
-  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 16 December 2026.]),
+  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 24 December 2026.]),
 ))

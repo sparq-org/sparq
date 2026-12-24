@@ -1,0 +1,308 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/noir-query-pos-v1.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:noir-query-pos:v1",
+  "$comment": "CIRC-34: no configuration is registered, so Supports refuses every entry. This schema states the form of an entry only. CIRC-38: openingProfile fixes how Compile Plan opens scans. CIRC-9: each credentialQuadBounds value is at most bounds.quadsPerCredential. CIRC-9: tableRowBounds has one value per node of the plan. CIRC-9: envelopeFeatures is the sum of the values of the checks that the request asks for. CIRC-8: generator names the release that generated the circuit. VCQ-DOC-8: planHash is a base64url multibase string of 32 bytes.",
+  "type": "object",
+  "required": [
+    "inputSuite",
+    "hash",
+    "backend",
+    "generator",
+    "planHash",
+    "bounds",
+    "credentialQuadBounds",
+    "envelopeFeatures",
+    "openingProfile"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "inputSuite": {
+      "const": "schnorr-poseidon2-merkle-pos-2026"
+    },
+    "hash": {
+      "const": "urn:sparq:vcq:noir-query:poseidon2-cells:v1"
+    },
+    "inProofHash": {
+      "enum": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"]
+    },
+    "backend": {
+      "enum": ["urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324", "urn:sparq:acir:bb:5.0.0-nightly.20260324"]
+    },
+    "generator": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "planHash": {
+      "type": "string",
+      "maxLength": 44,
+      "pattern": "^u[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "bounds": {
+      "type": "object",
+      "required": ["credentials", "quadsPerCredential", "rowsPerTable", "openedRun"],
+      "additionalProperties": false,
+      "properties": {
+        "credentials": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "quadsPerCredential": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "rowsPerTable": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "openedRun": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        }
+      }
+    },
+    "credentialQuadBounds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 64
+      }
+    },
+    "tableRowBounds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "enum": [2, 4, 8, 16, 32]
+      }
+    },
+    "openingProfile": {
+      "enum": ["indexed", "indexed-presence"]
+    },
+    "envelopeFeatures": {
+      "enum": [0, 2, 4, 6, 8, 10, 12, 14]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["credentials"],
+            "properties": {
+              "credentials": {
+                "const": 1
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "credentialQuadBounds": {
+            "minItems": 1,
+            "maxItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["credentials"],
+            "properties": {
+              "credentials": {
+                "const": 2
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "credentialQuadBounds": {
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["credentials"],
+            "properties": {
+              "credentials": {
+                "const": 3
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "credentialQuadBounds": {
+            "minItems": 3,
+            "maxItems": 3
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["credentials"],
+            "properties": {
+              "credentials": {
+                "const": 4
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "credentialQuadBounds": {
+            "minItems": 4,
+            "maxItems": 4
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["rowsPerTable"],
+            "properties": {
+              "rowsPerTable": {
+                "maximum": 31
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "tableRowBounds": {
+            "items": {
+              "maximum": 31
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["rowsPerTable"],
+            "properties": {
+              "rowsPerTable": {
+                "maximum": 15
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "tableRowBounds": {
+            "items": {
+              "maximum": 15
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["rowsPerTable"],
+            "properties": {
+              "rowsPerTable": {
+                "maximum": 7
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "tableRowBounds": {
+            "items": {
+              "maximum": 7
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["rowsPerTable"],
+            "properties": {
+              "rowsPerTable": {
+                "maximum": 3
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "tableRowBounds": {
+            "items": {
+              "maximum": 3
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["rowsPerTable"],
+            "properties": {
+              "rowsPerTable": {
+                "maximum": 1
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "tableRowBounds": {
+            "items": {
+              "maximum": 1
+            }
+          }
+        }
+      }
+    }
+  ]
+}

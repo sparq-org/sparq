@@ -146,10 +146,10 @@ Brackets give the main specification’s item numbers. A dash marks a supplement
   [#decl("4")],[Queries \[3\]],[SPARQL 1.2 SELECT, ASK and CONSTRUCT, default graph, simple entailment (@sec-zkvm-queries)],
   [#decl("5")],[Result kind \[4\]],[Exact answer (#rref("ZKVM-5"))],
   [#decl("6")],[Trust \[5\]],[@sec-zkvm-trust and @sec-zkvm-pq],
-  [#decl("7")],[Beyond the statement \[6\]],[@sec-zkvm-learns and @sec-zkvm-link],
+  [#decl("7")],[Disclosures \[6\]],[Only the query answer conveys credential claims. See @sec-zkvm-learns and @sec-zkvm-link.],
   [#decl("8a")],[Compatibility \[7\]],[The guest reads RDF quads (Table~3). The holder service runs all of Obtain Credential Graph (#mreq("VCQ-ISS-1")). Verify Proof and Convert Payload both use the #msec("sec-issuance-model") loader for RDF conversion. It allows only the two protocol contexts with #mreq("VCQ-DOC-3") digests, including `https://www.w3.org/ns/credentials/v2` (#msec("sec-vocab-defs")). Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR` on the first attempt to load another context, including through a credential’s or node’s `@context`, a scoped context or `@import`.],
   [#decl("8b")],[Dataset \[8\]],[Whole credentials in ascending d order with distinct e and d (#rref("ZKVM-19"), #rref("ZKVM-20"))],
-  [#decl("8c")],[Issuer policy and modes \[7\]],[Tables 4–5],
+  [#decl("8c")],[Issuer policy and modes \[7\]],[Tables 4–5. Revealed mode uses records (#mreq("VCQ-MOD-2")).],
   [#decl("8d")],[Checks and trust lists \[9\]],[Supports step 1 rejects every credential check, including status. Step 4 rejects trust-list references.],
   [#decl("8e")],[Limits and capacities \[10\]],[Table~8 gives evaluation limits. Table~9 fixes additional request limits for this version.],
   [#decl("9")],[Entry \[10\]],[`verificationKey` encodes the image ID (#rref("ZKVM-10"), @sec-zkvm-key). Table~7 defines `parameters`.],
@@ -239,7 +239,7 @@ ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS
 
 #note[Native tests run outside the zkVM. Executor tests run compiled guests through journal publication #cite("ZKSPARQL-IMPL"). The #link("../zksparql-disclosure-methods/#sec-disc-vectors")[P-256 commitment comparison] uses full disclosure and native development replay (`ZkVm::development()`) #cite("ZKSPARQL-DISCLOSURE").
 
-For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issuer’s original proof (the base proof, #mreq("VCQ-ISS-1")). Native development replay uses disclosed mode and verifies derived views. Table~3 lists the private paths separately from the `vcq:DataIntegritySd` profile for derived views.]
+For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issuer’s original proof (the base proof, #mreq("VCQ-ISS-1")). Native development replay verifies derived views. Under #msec("sec-modes"), BBS proofs of knowledge give hidden mode and direct signature checks for the other suites give revealed mode. Table~3 lists the private paths separately from the `vcq:DataIntegritySd` profile for derived views.]
 
 *Table 3. Compatibility and missing constructions*
 
@@ -266,7 +266,7 @@ For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issue
   [`vcq:MerkleRoot` `lms-poseidon2-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[G],
   [`vcq:MerkleRoot` `mldsa44-sha256-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[H],
   [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-pos-2026`],[—],[—],[—],[—],[—],[—],[—],[I],
-  [`vcq:Columns` `schnorr-poseidon2-columns-v2`],[—],[—],[—],[—],[—],[—],[—],[J],
+  [`vcq:Columns` `schnorr-poseidon2-columns-v3`],[—],[—],[—],[—],[—],[—],[—],[J],
   [`vcq:VcSdJwt` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
   [`vcq:SdJwtVc` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
 )
@@ -1016,7 +1016,7 @@ This section is non-normative.
 #table(columns:(auto,1fr),
   [Low-level host],[`zk/sparql-evaluator/host` supports seven suites in hidden mode. In revealed mode it checks detached signatures against journal messages for Ed25519 RDFC and Merkle, P-256 RDFC and ML-DSA-44 RDFC.],
   [Protocol host],[`host/src/vcq_authenticated.rs` admits only hidden `eddsa-rdfc-2022` and `mldsa44-rdfc-2024` with listed keys.],
-  [Answers adapter],[With a runner, `proof-methods/answers` offers all seven suites in hidden mode with listed keys. It accepts default-graph SELECT and ASK subject to the Table~3 result restriction. Disclosed development replay uses a separate IRI.],
+  [Answers adapter],[With a runner, `proof-methods/answers` offers all seven suites in hidden mode with listed keys. It accepts default-graph SELECT and ASK subject to the Table~3 result restriction. Native development replay uses a separate IRI.],
 )
 
 = Appendix C: Requirement index <sec-zkvm-req-index>
@@ -1107,10 +1107,10 @@ The first method draft dates to 14 December 2026. Decisions through 16 December 
     W3C Recommendation, 21 March 2017.]),
   ("ZK-MERKLE-CRYPTOSUITE", [sparq project.
     #link("../zk-merkle-cryptosuite/")[_Merkle-Root Cryptosuites for RDF Verifiable Credentials_].
-    Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026. `zk-merkle-cryptosuite`.]),
+    Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026. `zk-merkle-cryptosuite`.]),
   ("ZK-TERM-ENCODINGS", [sparq project.
     #link("../zk-term-encodings/")[_RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs_].
-    Unofficial Proposal Draft, 16 December 2026. `zk-term-encodings`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zk-term-encodings`.]),
   ("ZKSPARQL-ANSWERS", [sparq project.
     #link("../zksparql-answers/")[_SPARQL Query Answers over Verifiable Credentials_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-answers`.]),
@@ -1135,16 +1135,16 @@ This section is non-normative.
     W3C Recommendation, 15 May 2025.]),
   ("ZK-COLUMNAR-CREDENTIALS", [sparq project.
     #link("../zk-columnar-credentials/")[_Columnar Credentials for Zero-Knowledge Proofs over RDF_].
-    Unofficial Proposal Draft, 16 December 2026. `zk-columnar-credentials`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zk-columnar-credentials`.]),
   ("ZK-SIGNATURE-ALGORITHMS", [sparq project.
     #link("../zk-signature-algorithms/")[_Poseidon2 Signature Algorithms for Verifiable Credentials_].
-    Unofficial Proposal Draft, 16 December 2026. `zk-signature-algorithms`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zk-signature-algorithms`.]),
   ("ZKSPARQL-DISCLOSURE", [sparq project.
     #link("../zksparql-disclosure-methods/")[_Disclosure Proof Methods for SPARQL Query Answers_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-disclosure-methods`.]),
   ("ZKSPARQL-IMPL", [sparq project.
     #link("../zksparql-implementation-report/")[_Implementation Report for SPARQL Query Answers over Verifiable Credentials_].
-    Non-normative report, 16 December 2026. `zksparql-implementation-report`.]),
+    Non-normative report, 24 December 2026. `zksparql-implementation-report`.]),
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
     Specifications]. Informative. Published on this site as `zksparql-security`,
     #link("../zksparql-security/").]),

@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/methods.schema.json",
+  "title": "Proof methods of the ZK SPARQL specifications",
+  "description": "One record per proof method IRI. The specification of a method governs where a record differs from it. A service can use a record to refuse a request early. The Supports algorithm of the method still decides.",
+  "type": "object",
+  "required": ["$schema", "methods"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "const": "https://w3id.org/sparq/vcq/methods.schema.json"
+    },
+    "methods": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/method"
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    }
+  },
+  "$defs": {
+    "methodIri": {
+      "type": "string",
+      "pattern": "^urn:sparq:vcq:method:[a-z0-9-]+(:[a-z0-9-]+)+$"
+    },
+    "sectionUrl": {
+      "type": "string",
+      "pattern": "^https://sparq\\.jeswr\\.org/specs/[a-z0-9-]+/#sec-[a-z0-9-]+$"
+    },
+    "modes": {
+      "description": "Values of signatureMode.",
+      "type": "array",
+      "items": {
+        "enum": ["hidden", "revealed"]
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "method": {
+      "type": "object",
+      "required": ["iri", "label", "status", "specification"],
+      "additionalProperties": false,
+      "properties": {
+        "iri": {
+          "$ref": "#/$defs/methodIri",
+          "description": "Value of method in a proof method entry."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The rdfs:label in the vocabulary."
+        },
+        "status": {
+          "enum": ["current", "provisional", "superseded", "reserved"],
+          "description": "A provisional method can change under the same IRI. Implementations refuse a superseded or reserved IRI."
+        },
+        "supersededBy": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/methodIri"
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "description": "The methods that replace this one."
+        },
+        "specification": {
+          "$ref": "#/$defs/sectionUrl",
+          "description": "The section that defines the method, or that retires the IRI."
+        },
+        "resultKinds": {
+          "type": "array",
+          "items": {
+            "enum": ["exact", "contained", "authenticatedMatches"]
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "description": "Kinds that the ResultKind algorithm of the method can return."
+        },
+        "queryForms": {
+          "type": "array",
+          "items": {
+            "enum": ["SELECT", "ASK", "CONSTRUCT"]
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "description": "Query forms that the method accepts, before its other limits on the query."
+        },
+        "reuseModes": {
+          "type": "array",
+          "items": {
+            "enum": ["freshProof"]
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "description": "Values of reuseMode."
+        },
+        "issuance": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/issuance"
+          },
+          "uniqueItems": true,
+          "description": "One item per supported profile and suite. An empty array means that no configuration is registered, so Supports refuses every entry."
+        },
+        "agreedCommitment": {
+          "type": "boolean",
+          "description": "Whether the method accepts a request with inputCommitment."
+        },
+        "commitmentSalt": {
+          "type": "boolean",
+          "description": "Whether a secret or disclosed salt enters the input commitment."
+        },
+        "inProofHashes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^urn:sparq:vcq:hash:[a-z0-9-]+$"
+          },
+          "uniqueItems": true,
+          "minItems": 1,
+          "description": "Values that the effective in-proof hash (VCQ-HASH-2) can take. The parameters schema states whether the inProofHash member is allowed."
+        },
+        "parametersSchema": {
+          "type": "string",
+          "pattern": "^https://w3id\\.org/sparq/vcq/parameters/[a-z0-9-]+\\.schema\\.json$",
+          "description": "JSON Schema of parameters in a proof method entry."
+        },
+        "assurance": {
+          "$ref": "#/$defs/sectionUrl",
+          "description": "The security statement of the method."
+        },
+        "vectors": {
+          "enum": ["none", "partial", "published"],
+          "description": "Publication of the test vector sets of the method document, from vectors/index.json."
+        }
+      },
+      "if": {
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "enum": ["current", "provisional"]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "resultKinds",
+          "queryForms",
+          "reuseModes",
+          "issuance",
+          "agreedCommitment",
+          "commitmentSalt",
+          "inProofHashes",
+          "parametersSchema",
+          "assurance",
+          "vectors"
+        ],
+        "not": {
+          "required": ["supersededBy"]
+        }
+      },
+      "else": {
+        "properties": {
+          "iri": true,
+          "label": true,
+          "status": true,
+          "supersededBy": true,
+          "specification": true
+        },
+        "additionalProperties": false,
+        "if": {
+          "required": ["status"],
+          "properties": {
+            "status": {
+              "const": "superseded"
+            }
+          }
+        },
+        "then": {
+          "required": ["supersededBy"]
+        },
+        "else": {
+          "not": {
+            "required": ["supersededBy"]
+          }
+        }
+      }
+    },
+    "issuance": {
+      "type": "object",
+      "required": ["profile", "policies", "credentialChecks"],
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "anyOf": [
+            {
+              "enum": ["DataIntegrityRdfc", "DataIntegrityJcs", "DataIntegritySd", "JoseCose", "MerkleRoot", "Columns"]
+            },
+            {
+              "type": "string",
+              "pattern": "^urn:[a-z0-9-]+:.+$"
+            }
+          ],
+          "description": "Value of securingMechanism."
+        },
+        "cryptosuite": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A suite or algorithm that Table 4 of the main specification registers. The `cryptosuite` member of a request lists it if it is a cryptosuite name."
+        },
+        "suite": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A suite that only the method or its issuance document defines."
+        },
+        "variant": {
+          "enum": ["P-256", "P-384", "baseline"],
+          "description": "Curve or feature option, where the suite name covers several."
+        },
+        "policies": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "description": "Signature modes per issuer policy form.",
+          "properties": {
+            "IssuerKeys": {
+              "$ref": "#/$defs/modes"
+            },
+            "TrustListReference": {
+              "$ref": "#/$defs/modes"
+            },
+            "OpenIssuers": {
+              "$ref": "#/$defs/modes"
+            }
+          }
+        },
+        "credentialChecks": {
+          "type": "array",
+          "items": {
+            "enum": ["holderBinding", "statusPolicy", "validityTime", "earliestCreated"]
+          },
+          "uniqueItems": true,
+          "description": "Request members whose checks the configuration supports."
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["cryptosuite"]
+        },
+        {
+          "required": ["suite"]
+        }
+      ]
+    }
+  }
+}
