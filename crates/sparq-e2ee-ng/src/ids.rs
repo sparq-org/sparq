@@ -72,6 +72,18 @@ id32!(
     CommitId
 );
 id32!(
+    /// The digest of a sealed object's canonical encrypted root block
+    /// ([`crate::object::SealedObject::merkle_root`]), which commits to every
+    /// block of the object. Unlike an [`ObjectId`] it names one exact content.
+    ObjectRoot
+);
+id32!(
+    /// The digest of what a commit's author signed
+    /// ([`crate::envelope::Commit::content_id`]). Sealing is randomized, so one
+    /// signed commit can have several [`CommitId`]s; it has one `ContentId`.
+    ContentId
+);
+id32!(
     /// `cap_id = SHA-256(canonical public grant)` — a local lookup handle that
     /// is never itself a secret (§4.2).
     CapId

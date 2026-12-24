@@ -14,7 +14,8 @@ use crate::cbor::{
 };
 use crate::error::{Error, Result};
 use crate::ids::{
-    AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, RepoId, Secret32,
+    AuthorKeyId, BlockId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, RepoId,
+    Secret32,
 };
 use crate::keyschedule::{block_key, object_key};
 use crate::sign::{PublicVerifyingKey, SecretSigningKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
@@ -342,14 +343,17 @@ pub struct Commit {
     pub parents: Vec<CommitId>,
     /// Author public-key id (raw Ed25519 public key).
     pub author: AuthorKeyId,
-    /// Author logical clock.
+    /// Logical clock: one more than the largest clock among the parents, `1`
+    /// without parents. [`crate::repo`] rejects any other value.
     pub clock: u64,
-    /// CRDT kind (`"or-set-quads-v0"` in the initial profile).
+    /// What the operation objects hold: [`crate::repo::DELTA_KIND`] or
+    /// [`crate::repo::EPOCH_TRANSITION_KIND`].
     pub crdt_kind: String,
-    /// Operation-object roots.
-    pub operations: Vec<ObjectId>,
-    /// Optional snapshot root.
-    pub snapshot: Option<ObjectId>,
+    /// Merkle roots of the operation objects, so the author signature binds
+    /// their contents.
+    pub operations: Vec<ObjectRoot>,
+    /// Merkle root of the snapshot object, if the commit carries one.
+    pub snapshot: Option<ObjectRoot>,
     /// Author signature over fields 1..10 (set by [`Commit::sign`]).
     pub author_sig: Option<[u8; SIGNATURE_LEN]>,
 }
@@ -367,6 +371,9 @@ const C_OPS: u64 = 9;
 const C_SNAPSHOT: u64 = 10;
 const C_SIG: u64 = 11;
 const C_VERSION_VAL: u64 = 0;
+
+/// Domain label of [`Commit::content_id`].
+const CONTENT_ID_LABEL: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 commit-content v0";
 
 /// Canonicalize a parent frontier: it is a *set*, so it encodes sorted
 /// ascending (byte order of the 32-byte ids, which is also the order of their
@@ -422,6 +429,15 @@ impl Commit {
         enc_map(self.signing_entries())
     }
 
+    /// The digest of [`Self::signing_bytes`] under its own domain label: the same
+    /// for every sealing of one signed commit, unlike the `CommitId`.
+    pub fn content_id(&self) -> ContentId {
+        let mut h = Sha256::new();
+        h.update(CONTENT_ID_LABEL);
+        h.update(self.signing_bytes());
+        ContentId::from_bytes(h.finalize().into())
+    }
+
     /// Sign the commit with the author key (field 6 must match the author's
     /// public key). Sets `author_sig`.
     pub fn sign(&mut self, author: &SecretSigningKey) {
@@ -457,7 +473,7 @@ impl Commit {
         let mut author = None;
         let mut clock = None;
         let mut crdt: Option<String> = None;
-        let mut ops: Option<Vec<ObjectId>> = None;
+        let mut ops: Option<Vec<ObjectRoot>> = None;
         let mut snapshot = None;
         let mut sig = None;
         read_struct_map(&mut r, |r, key| match key {
@@ -511,13 +527,13 @@ impl Commit {
                 let n = r.array_header()?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
-                    v.push(ObjectId::from_bytes(r.bytes_fixed::<32>()?));
+                    v.push(ObjectRoot::from_bytes(r.bytes_fixed::<32>()?));
                 }
                 ops = Some(v);
                 Ok(true)
             }
             C_SNAPSHOT => {
-                snapshot = Some(ObjectId::from_bytes(r.bytes_fixed::<32>()?));
+                snapshot = Some(ObjectRoot::from_bytes(r.bytes_fixed::<32>()?));
                 Ok(true)
             }
             C_SIG => {

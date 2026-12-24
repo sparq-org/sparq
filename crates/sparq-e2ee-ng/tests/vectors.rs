@@ -16,7 +16,7 @@ use sparq_e2ee_ng::envelope::{
 };
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
-    AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, RepoId, Secret32, TopicId,
+    AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32, TopicId,
 };
 use sparq_e2ee_ng::keyschedule::{block_key, object_key};
 use sparq_e2ee_ng::object::{seal_object_deterministic, ObjectLayout, ObjectLimits, SealedObject};
@@ -273,7 +273,7 @@ fn vector_commit_plaintext_verifies() {
         author: AuthorKeyId::from_bytes([0u8; 32]),
         clock: 42,
         crdt_kind: "or-set-quads-v0".to_string(),
-        operations: vec![object],
+        operations: vec![ObjectRoot::from_bytes(*object.as_bytes())],
         snapshot: None,
         author_sig: None,
     };

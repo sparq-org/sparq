@@ -13,7 +13,7 @@ use sparq_e2ee_ng::envelope::{
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::error::Error;
 use sparq_e2ee_ng::ids::{
-    AuthorKeyId, BranchId, CommitId, Epoch, ObjectId, RepoId, Secret32, TopicId,
+    AuthorKeyId, BranchId, CommitId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32, TopicId,
 };
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
@@ -1057,7 +1057,7 @@ fn commit_sign_verify_and_id_stable() {
         author: AuthorKeyId::from_bytes([0u8; 32]),
         clock: 42,
         crdt_kind: "or-set-quads-v0".to_string(),
-        operations: vec![ObjectId::from_bytes([5u8; 32])],
+        operations: vec![ObjectRoot::from_bytes([5u8; 32])],
         snapshot: None,
         author_sig: None,
     };
@@ -1097,7 +1097,7 @@ fn two_parent_commit(parents: Vec<CommitId>) -> Commit {
         author: AuthorKeyId::from_bytes([0u8; 32]),
         clock: 42,
         crdt_kind: "or-set-quads-v0".to_string(),
-        operations: vec![ObjectId::from_bytes([5u8; 32])],
+        operations: vec![ObjectRoot::from_bytes([5u8; 32])],
         snapshot: None,
         author_sig: None,
     }

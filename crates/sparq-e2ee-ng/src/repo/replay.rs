@@ -1,0 +1,137 @@
+//! Deterministic replay of a branch history into an application state.
+
+use super::{FrontierLabel, Repo, ReplayCommit, Snapshot};
+use crate::error::{Error, Result};
+use crate::ids::{CommitId, ContentId, Epoch};
+use std::collections::BTreeSet;
+
+/// A state that commits are replayed into.
+///
+/// Replay always happens in the same order, so the result is a function of the
+/// history even if `apply` is order-sensitive. Pruning is not: a commit that
+/// arrives after a [`Snapshot`] was taken is applied on top of it, whatever its
+/// place in the order would have been. If snapshots are used, causally unrelated
+/// commits must therefore commute, as CRDT deltas do.
+pub trait Apply {
+    /// Why a commit's payloads, or a snapshot, were refused.
+    type Error;
+
+    /// Start over, from `base` or from the empty state.
+    fn restore(&mut self, base: Option<&Snapshot>) -> core::result::Result<(), Self::Error>;
+
+    /// Apply all payloads of one commit, or fail and change **nothing**. The
+    /// verdict must depend only on the state and the commit.
+    fn apply(&mut self, commit: &ReplayCommit<'_>) -> core::result::Result<(), Self::Error>;
+
+    /// Serialize the state for a snapshot with this label. `restore` accepts
+    /// the result.
+    fn save(&self, label: &FrontierLabel) -> core::result::Result<Vec<u8>, Self::Error>;
+}
+
+/// A state together with the frontier it is current at.
+///
+/// A commit whose payloads the state refuses stays in the history, and its
+/// descendants still count: it is skipped, on every replica alike.
+#[derive(Debug, Clone)]
+pub struct Materialized<S: Apply> {
+    state: S,
+    /// `None` until the first successful [`Self::update`].
+    label: Option<FrontierLabel>,
+    base: BTreeSet<ContentId>,
+    applied: Vec<(ContentId, Epoch)>,
+    refused: Vec<(CommitId, S::Error)>,
+}
+
+impl<S: Apply> Materialized<S> {
+    /// Wrap `state`, whose contents the first update replaces.
+    pub fn new(state: S) -> Self {
+        Materialized {
+            state,
+            label: None,
+            base: BTreeSet::new(),
+            applied: Vec::new(),
+            refused: Vec::new(),
+        }
+    }
+
+    /// Bring the state to the current frontier of `repo`. Only new commits are
+    /// applied if they all come last in the order; otherwise the replay starts
+    /// over from the base snapshot.
+    ///
+    /// An error means the base snapshot could not be restored. The state is then
+    /// undefined and has no label until an update succeeds.
+    pub fn update(&mut self, repo: &Repo) -> core::result::Result<(), S::Error> {
+        let label = repo.label();
+        let (snapshot, frontier) = repo.base();
+        let has_base = self.label.as_ref().is_some_and(|old| {
+            (old.repo, old.branch) == (label.repo, label.branch)
+                && (*frontier == self.base
+                    || frontier.iter().all(|c| self.applied.iter().any(|(a, _)| a == c)))
+        });
+        // What is applied beyond the base has to be how the replay starts.
+        let mut rest = repo.replay();
+        let continues = has_base
+            && self
+                .applied
+                .iter()
+                .filter(|(c, epoch)| !repo.is_below_base(c, *epoch))
+                .all(|(c, _)| rest.next().is_some_and(|(next, _)| next == *c));
+        if !continues {
+            self.label = None;
+            self.applied.clear();
+            self.refused.clear();
+            self.state.restore(snapshot)?;
+            rest = repo.replay();
+        }
+        self.applied.retain(|(c, epoch)| !repo.is_below_base(c, *epoch));
+        for (content, commit) in rest {
+            if let Err(e) = self.state.apply(&commit) {
+                self.refused.push((commit.id, e));
+            }
+            self.applied.push((content, commit.epoch));
+        }
+        self.base = frontier.clone();
+        self.label = Some(label);
+        Ok(())
+    }
+
+    /// The state.
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    /// What the state is current at; `None` before the first update.
+    pub fn label(&self) -> Option<&FrontierLabel> {
+        self.label.as_ref()
+    }
+
+    /// Commits the state refused since the last full replay.
+    pub fn refused(&self) -> &[(CommitId, S::Error)] {
+        &self.refused
+    }
+
+    /// A snapshot of this state, for [`Repo::prune`] or to publish with a commit
+    /// whose parents are exactly this frontier. The outer error is about the
+    /// frontier (empty, or not one that counts in `repo`), the inner one about
+    /// saving the state.
+    pub fn snapshot(&self, repo: &Repo) -> Result<core::result::Result<Snapshot, S::Error>> {
+        let label = self.label.as_ref().ok_or(Error::Schema("state has no frontier"))?;
+        match self.state.save(label) {
+            Ok(state) => repo.snapshot_at(label, state).map(Ok),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    /// The snapshot for a transition drafted at this frontier. Someone who joins
+    /// there gets this state as the start of the next epoch, and none of the
+    /// commits behind it.
+    pub fn transition_snapshot(&self) -> Result<core::result::Result<Snapshot, S::Error>> {
+        let label = self.label.as_ref().ok_or(Error::Schema("state has no frontier"))?;
+        let label = FrontierLabel { epoch: label.epoch.next(), ..label.clone() };
+        Ok(self.state.save(&label).map(|state| Snapshot {
+            label,
+            covered: Default::default(),
+            state,
+        }))
+    }
+}
