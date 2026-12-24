@@ -251,8 +251,7 @@ use crate::field::Fp;
 use crate::oblivious::{SecretColumn, ShuffleCost};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{
-    checked_oblivious_shuffle, checked_vss_own_input, require_canonical_sharing,
-    require_source_matches, DistributedRandomness,
+    checked_oblivious_shuffle, checked_vss_own_input, require_source_matches, DistributedRandomness,
 };
 use crate::shamir::{self, ShamirBackend, Share};
 use oxrdf::{Term, Variable};
@@ -1694,7 +1693,7 @@ pub(crate) fn output_stage_shuffled_through(
 /// A candidate row whose payload is already secret-shared.
 pub(crate) struct SharedRow {
     /// The payload as [`SlotPlan`] packs it: one degree-`t` sharing per limb, padded to the
-    /// plan's width.
+    /// plan's width. The select refuses a limb whose shares do not match the keep-bit's.
     pub(crate) limbs: Vec<Vec<Share>>,
     /// A degree-`t` sharing of 1 for a row to keep and 0 for a row to drop. Its producer
     /// guarantees that the value is 0 or 1.
@@ -1729,9 +1728,6 @@ pub(crate) fn oblivious_set_output_shared_through(
                 row.limbs.len(),
                 plan.limb_capacity()
             )));
-        }
-        for limb in &row.limbs {
-            require_canonical_sharing(limb, backend.parties())?;
         }
         limbs.push(row.limbs);
         selectors.push(MatchBit::SecretShared(row.keep));
@@ -2117,6 +2113,25 @@ impl<'a> SlotPlan<'a> {
             dummy_block,
         })
     }
+}
+
+/// One term as limbs of a public width: the packing of a one-column row whose declared term
+/// width is `term_bytes`. Refuses a term that does not fit.
+pub(crate) fn pack_term(term: &Term, term_bytes: usize) -> Result<Vec<Fp>, MpcError> {
+    let row = [Some(term.clone())];
+    let widths =
+        PayloadWidths::declare(1, term_bytes)?.resolve_rows(std::iter::once(&row[..]))?;
+    let mut limbs = bytes_to_limbs(&encode_payload_row(&row));
+    limbs.resize(widths.limb_capacity().unwrap_or(0), Fp::new(PAD_LIMB));
+    Ok(limbs)
+}
+
+/// The term packed by [`pack_term`]. The refusals carry no opened value.
+pub(crate) fn unpack_term(limbs: &[Fp]) -> Result<Term, MpcError> {
+    decode_payload_row(&limbs_to_bytes(limbs)?, 1)?
+        .pop()
+        .flatten()
+        .ok_or_else(|| MpcError::Protocol("a packed term is missing (corrupt entry)".into()))
 }
 
 /// Inverse of [`encode_payload_row`]: parse a byte stream back into `arity`

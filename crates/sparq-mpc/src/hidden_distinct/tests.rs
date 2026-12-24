@@ -823,11 +823,10 @@ fn the_operations_do_not_depend_on_the_number_of_duplicates() {
 #[test]
 fn a_sort_over_the_work_budget_is_refused_before_any_draw() {
     use crate::randomness::test_sources::RecordingSource;
-    // 2^32 = 2^10 * 2^20 * 4 * 1.
-    let limbs = (1 << 20) - PAIR_KEY_BITS;
-    assert!(check_sort_work(1 << 10, limbs, 4, 0).is_ok());
-    assert!(check_sort_work(1 << 10, limbs + 1, 4, 0).is_err());
-    assert!(check_sort_work(usize::MAX, usize::MAX, 3, 1).is_err());
+    // Two rows take one compare-exchange, and 2^32 = 1 * 2^30 * 4 * 1.
+    assert!(check_sort_work(2, 1 << 30, 4, 0).is_ok());
+    assert!(check_sort_work(2, (1 << 30) + 1, 4, 0).is_err());
+    assert!(check_sort_work(2, usize::MAX, 3, 1).is_err());
 
     let backend = ShamirBackend::new_seeded(3, 0xD15F0).unwrap();
     let pairs = vec![pair(1, 1, "a", "a"); 1024];
@@ -836,7 +835,7 @@ fn a_sort_over_the_work_budget_is_refused_before_any_draw() {
     let err = distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, 1024)
         .expect_err("over the budget");
     assert!(
-        matches!(&err, MpcError::Protocol(m) if m.contains("compare-exchanges")),
+        matches!(&err, MpcError::Protocol(m) if m.contains("sorting 1024 rows")),
         "{err:?}"
     );
     assert!(source.log.is_empty(), "drew before refusing");
@@ -862,6 +861,10 @@ fn the_output_stage_refuses_misshapen_shared_rows() {
             (
                 "a limb without all shares",
                 run(&|r| r[1].limbs[0].truncate(1), 2),
+            ),
+            (
+                "a limb with swapped shares",
+                run(&|r| r[1].limbs[0].swap(0, 1), 2),
             ),
             (
                 "a keep-bit without all shares",

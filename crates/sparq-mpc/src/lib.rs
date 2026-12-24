@@ -380,6 +380,7 @@ pub use bounded_path::{
 };
 // sq-py8h.2: the HIDDEN-intermediate exactly-`k` chain surface (the
 // cryptographic regime — intermediate node-sets never opened).
+pub use hidden_path::fixed_schedule::eval_bounded_path_fixed_schedule;
 pub use hidden_path::{
     eval_bounded_path_hidden, eval_bounded_path_hidden_slots, eval_bounded_path_hidden_with_widths,
     eval_exact_k_chain_hidden, eval_exact_k_chain_hidden_slots,

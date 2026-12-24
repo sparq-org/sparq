@@ -90,12 +90,12 @@ use crate::field::Fp;
 use crate::oblivious::SortingNetwork;
 use crate::oblivious_join::{
     oblivious_set_output_shared_through, ObliviousOutput, OutputSlot, PayloadWidths, SharedRow,
-    SlotPlan, MAX_SLOT_WORK,
+    SlotPlan,
 };
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{require_source_matches, DistributedRandomness};
 use crate::shamir::ShamirBackend;
-use crate::shared_table::{constant, one_minus, Lane, Sharing, TableCircuit};
+use crate::shared_table::{check_sort_work, constant, one_minus, Lane, Sharing, TableCircuit};
 use oxrdf::{Term, Variable};
 
 /// Reserved subject-end / object-end variable names the operator projects onto
@@ -192,31 +192,6 @@ fn check_params(backend: &ShamirBackend, row_count: usize, bound: usize) -> Resu
 
 /// Shared bits of a composite key.
 const PAIR_KEY_BITS: usize = 2 * KEY_BITS;
-
-/// Refuse a sort that would move more shared elements than [`MAX_SLOT_WORK`]. Every factor
-/// is a public size. The output stage has its own budget, but its work does not grow with the
-/// sort's.
-fn check_sort_work(
-    compare_exchanges: usize,
-    limbs: usize,
-    parties: usize,
-    threshold: usize,
-) -> Result<(), MpcError> {
-    let row = (PAIR_KEY_BITS as u64).checked_add(limbs as u64);
-    let work = [compare_exchanges, parties, 2 * threshold + 1]
-        .iter()
-        .try_fold(row, |work, &factor| {
-            work.map(|w| w.checked_mul(factor as u64))
-        });
-    match work.flatten() {
-        Some(work) if work <= MAX_SLOT_WORK => Ok(()),
-        _ => Err(MpcError::Protocol(format!(
-            "hidden-key DISTINCT: sorting with {compare_exchanges} compare-exchanges of rows of \
-             {PAIR_KEY_BITS} key bits and {limbs} term limbs among {parties} parties exceeds the \
-             MAX_SLOT_WORK budget of {MAX_SLOT_WORK} — refusing before any sharing"
-        ))),
-    }
-}
 
 /// Sort lanes by the number in their first `key_width` bits and return, for each sorted lane,
 /// a shared bit that is 1 on the first lane of every key. Opens nothing.
@@ -371,10 +346,9 @@ fn distinct_through(
         backend.parties(),
         backend.threshold(),
     )?;
-    let compare_exchanges = SortingNetwork::try_new(pairs.len())?.gate_count();
     check_sort_work(
-        compare_exchanges,
-        plan.limb_capacity(),
+        pairs.len(),
+        PAIR_KEY_BITS + plan.limb_capacity(),
         backend.parties(),
         backend.threshold(),
     )?;
@@ -383,7 +357,7 @@ fn distinct_through(
     let output = oblivious_set_output_shared_through(source, backend, rows, &plan, bound)?;
     let cost = DistinctCost {
         rows: pairs.len(),
-        sort_compare_exchanges: compare_exchanges,
+        sort_compare_exchanges: SortingNetwork::try_new(pairs.len())?.gate_count(),
         adjacent_equalities: pairs.len().saturating_sub(1),
         output_bound: bound,
     };
