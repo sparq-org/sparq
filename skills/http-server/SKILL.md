@@ -828,7 +828,11 @@ compaction swap + `recover_compaction` healer). **Fail-closed throughout:** the 
 **untouched** and no swap-sibling leftovers. A swap I/O error is recovered at once under the
 store's lock: rolled back, the OLD store is intact and the writer appends to it; completed, the
 restore succeeded. Only if neither works is the durable graph frozen (every later update refused
-until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. A
+until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. If
+the swap completes but a restored named graph cannot be opened, the directory holds the restored
+data while reads keep the data from before it; updates and `/admin/compact` are then `503` until a
+restore succeeds or the server restarts. Every durable-store failure is `503`, and the server log
+says which case it was. A
 store whose parent directory is not writable (no `<dir>.lock` beside it) serves, but its restores
 and compactions are refused: they rename the directory. `?persist=true` on an **in-memory** server is `409` (no durable dir). **Restore-on-start:**
 `--restore <FILE>` / `SPARQ_RESTORE` seeds the in-memory store before binding (bootstrap for

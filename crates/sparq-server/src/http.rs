@@ -2040,6 +2040,12 @@ const SHACL_GUARD_REJECTED_PREFIX: &str = "\u{1}shacl-guard-rejected\u{1}";
 #[cfg(feature = "shacl")]
 const SHACL_GUARD_UNEVALUABLE_PREFIX: &str = "\u{1}shacl-guard-unevaluable\u{1}";
 
+/// Why writes are refused after a restore whose snapshot could not be built (see
+/// [`DurableStore::restored_unserved`]).
+const RESTORED_UNSERVED: &str = "the persist directory holds the restored data, but it could not \
+    be opened for serving, so the data from before the restore is still served and updates and \
+    compaction are refused: restore again, or restart the server to serve the restored data";
+
 struct ServerApplier {
     inner: GraphApplier,
     /// The config the writer thread enforces around every engine call (carries the
@@ -2080,6 +2086,13 @@ struct ServerApplier {
 struct DurableStore {
     graph: Graph,
     batch: Vec<sparq_engine::UpdateEffect>,
+    /// A restore replaced the store on disk, but its snapshot could not be built, so the ring
+    /// still serves the data from before it. Updates are evaluated on what the ring serves, so
+    /// until a restore succeeds (or a restart opens the restored store) none may be written.
+    restored_unserved: bool,
+    /// TEST SEAM: runs between the swap of a restore and the build of its snapshot.
+    #[cfg(all(test, feature = "backup"))]
+    after_restore_swap: Option<Box<dyn FnMut() + Send>>,
     /// (sq-vpx4) TEST SEAM for injecting durable-write I/O failures into the
     /// seal path. In production this is `None` and the real [`sparq_engine::apply_effects`]
     /// runs. A test can install a hook that fails the durable commit (e.g. once with a
@@ -2096,6 +2109,9 @@ impl DurableStore {
         DurableStore {
             graph,
             batch: Vec::new(),
+            restored_unserved: false,
+            #[cfg(all(test, feature = "backup"))]
+            after_restore_swap: None,
             #[cfg(any(test, feature = "test-seams"))]
             fail_seal: None,
         }
@@ -2107,6 +2123,7 @@ impl DurableStore {
     /// acking, so a write that didn't durably commit is never observed.
     fn commit_batch(&mut self) -> Result<(), String> {
         let batch = std::mem::take(&mut self.batch);
+        self.refuse_restored_unserved()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(hook) = self.fail_seal.as_mut() {
             if let Some(e) = hook() {
@@ -2114,6 +2131,32 @@ impl DurableStore {
             }
         }
         sparq_engine::apply_effects(&mut self.graph, &batch)
+    }
+
+    /// `Err` while the store on disk is not the one being served (see `restored_unserved`).
+    fn refuse_restored_unserved(&self) -> Result<(), String> {
+        if self.restored_unserved {
+            return Err(RESTORED_UNSERVED.to_string());
+        }
+        Ok(())
+    }
+
+    /// Replace the store with `fresh`, returning the snapshot to serve.
+    fn restore(&mut self, fresh: Graph) -> Result<Graph, String> {
+        // The swap targets the directory the durable graph is backed by, under the lock it holds:
+        // its WAL handle is released first (its `wal.log` is renamed away with the directory),
+        // and the graph becomes the restored one, so subsequent updates WAL-append to it.
+        self.graph
+            .restore_in_place(fresh)
+            .map_err(|e| format!("restore-into-durable swap failed: {e}"))?;
+        #[cfg(all(test, feature = "backup"))]
+        if let Some(hook) = self.after_restore_swap.as_mut() {
+            hook();
+        }
+        // The restored named graphs are unopened, and this opens them all.
+        let served = self.graph.try_fork();
+        self.restored_unserved = served.is_err();
+        served.map_err(|e| format!("{RESTORED_UNSERVED}: {e}"))
     }
 
     /// (sq-x32t) WAL COMPACTION / VACUUM for erasure-completeness. Rewrites the
@@ -2138,6 +2181,7 @@ impl DurableStore {
             self.batch.is_empty(),
             "compaction must run between batches (the durable batch buffer must be drained by seal)"
         );
+        self.refuse_restored_unserved()?;
         // (sq-x32t) Use the ERASURE-GRADE `vacuum`, not the serving-path `compact`:
         // vacuum re-interns into a fresh dictionary so a term VALUE orphaned by a DELETE / DROP
         // GRAPH (e.g. a personal-data literal) is physically purged from the on-disk dict blob,
@@ -2344,22 +2388,17 @@ impl ApplyUpdates for ServerApplier {
     /// is recovered at once: completed (the restore succeeded) or rolled back (an error; the old
     /// store is intact and the durable graph keeps writing to it). When neither works the
     /// durable graph is frozen and refuses every later update until the server re-opens the
-    /// directory; a crash mid-swap heals to old-or-new on the next open. An in-memory applier
+    /// directory; a crash mid-swap heals to old-or-new on the next open. When the swap succeeds but
+    /// a restored named graph cannot be opened for the snapshot, that is an error too: the
+    /// directory holds the restored data, readers keep the last published snapshot, and updates
+    /// and compaction are refused until a restore succeeds or a restart. An in-memory applier
     /// (no durable store) is a clean `Err` — there is no durable dir to write through, so the
     /// in-memory restore path (the ring/writer swap) is used instead.
     fn restore_durable(&mut self, fresh: Graph) -> Result<Graph, String> {
         let durable = self.durable.as_mut().ok_or_else(|| {
             "restore-into-durable requested on an applier with no --persist store".to_string()
         })?;
-        // The swap targets the directory the durable graph is backed by, under the lock it holds:
-        // its WAL handle is released first (its `wal.log` is renamed away with the directory),
-        // and the graph becomes the restored one, so subsequent updates WAL-append to it.
-        durable
-            .graph
-            .restore_in_place(fresh)
-            .map_err(|e| format!("restore-into-durable swap failed: {e}"))?;
-        // The published snapshot is an independent in-memory image of the restored content.
-        Ok(durable.graph.snapshot().into_graph())
+        durable.restore(fresh)
     }
 }
 
@@ -2843,6 +2882,17 @@ fn registry_fingerprint(sparql: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{:016x}", hash)
+}
+
+/// Why [`AppState::restore`] failed.
+#[cfg(feature = "backup")]
+#[derive(Debug)]
+enum RestoreError {
+    /// The request: a corrupt or incompatible artifact, or a restore this server does not take.
+    /// Nothing was changed.
+    Refused(String),
+    /// The durable store failed; the message says what its directory holds now.
+    Durable(String),
 }
 
 /// (sq-fy8ci) RAII permit for the SINGLE-FLIGHT restore guard: while one of these is
@@ -3385,25 +3435,33 @@ impl AppState {
 
     #[cfg(feature = "backup")]
     pub fn restore_from<R: std::io::Read>(&self, input: R, persist: bool) -> Result<u64, String> {
+        self.restore(input, persist).map_err(|e| match e {
+            RestoreError::Refused(e) | RestoreError::Durable(e) => e,
+        })
+    }
+
+    /// [`restore_from`](Self::restore_from), saying whether the request or the store failed.
+    #[cfg(feature = "backup")]
+    fn restore<R: std::io::Read>(&self, input: R, persist: bool) -> Result<u64, RestoreError> {
         match (self.config.persist_dir.is_some(), persist) {
             // Durable server + persist opt-in: write the restore THROUGH to the durable store.
             (true, true) => self.restore_into_durable_through(input),
             // Durable server WITHOUT the opt-in: refuse (an in-memory swap would be lost on
             // restart — a footgun). The route maps this `Err` to 409.
-            (true, false) => Err(
+            (true, false) => Err(RestoreError::Refused(
                 "this is a --persist (durable) server: a restore must opt in to write-through \
                  (?persist=true / --restore-persist) so it survives a restart; an in-memory-only \
                  restore would be silently lost on the next restart and is refused"
                     .to_string(),
-            ),
+            )),
             // In-memory server + persist opt-in: there is no durable dir to write through.
-            (false, true) => Err(
+            (false, true) => Err(RestoreError::Refused(
                 "restore ?persist=true requires a --persist (durable) server; this server is \
                  in-memory (no durable directory to write the restore through to)"
                     .to_string(),
-            ),
+            )),
             // In-memory server, in-memory restore: the historical ring/writer core swap.
-            (false, false) => self.restore_in_memory(input),
+            (false, false) => self.restore_in_memory(input).map_err(RestoreError::Refused),
         }
     }
 
@@ -3582,12 +3640,18 @@ impl AppState {
     /// durable store is untouched. A swap I/O error is recovered at once: rolled back, the OLD
     /// durable store is intact and the writer alive; if even that fails the durable graph is
     /// frozen (every later update refused) until a restart re-opens the directory, which heals
-    /// it to old-or-new. Reads keep flowing from the last published snapshot either way.
+    /// it to old-or-new. A swap that completed but whose snapshot could not be built is an error
+    /// too, with updates refused until a restore succeeds or a restart. Reads keep flowing from
+    /// the last published snapshot in every case.
     /// Returns the artifact's source generation (for operator correlation), as the in-memory path.
     #[cfg(feature = "backup")]
-    fn restore_into_durable_through<R: std::io::Read>(&self, input: R) -> Result<u64, String> {
+    fn restore_into_durable_through<R: std::io::Read>(
+        &self,
+        input: R,
+    ) -> Result<u64, RestoreError> {
         // Import + FULLY validate the artifact first (fail-closed — nothing on disk is touched yet).
-        let (graph, meta) = sparq_serve::backup_import(input).map_err(|e| e.to_string())?;
+        let (graph, meta) = sparq_serve::backup_import(input)
+            .map_err(|e| RestoreError::Refused(e.to_string()))?;
         // Route the crash-safe durable swap through the existing writer thread (sequenced with
         // updates; no concurrent durable mutation possible). It publishes the restored snapshot.
         match self.writer().restore(graph) {
@@ -3605,9 +3669,15 @@ impl AppState {
             }
             // A durable-swap failure: rolled back (the old store intact, the writer appending to
             // it) or, when that failed too, the durable graph frozen until a restart re-opens
-            // the directory. The error says which; never claim more here.
-            Ok(Err(e)) => Err(format!("restore-into-durable failed: {}", e)),
-            Err(e) => Err(format!("restore-into-durable: update writer unavailable: {}", e)),
+            // the directory; or a completed swap whose snapshot could not be built
+            // ([`RESTORED_UNSERVED`]). The error says which; never claim more here.
+            Ok(Err(e)) => {
+                Err(RestoreError::Durable(format!("restore-into-durable failed: {}", e)))
+            }
+            Err(e) => Err(RestoreError::Durable(format!(
+                "restore-into-durable: update writer unavailable: {}",
+                e
+            ))),
         }
     }
 
@@ -6479,8 +6549,9 @@ async fn admin_backup(State(state): State<AppState>, headers: HeaderMap) -> Resp
 ///
 /// **Fail-closed.** A corrupt/mismatched/non-artifact body is rejected (400) and the live store is
 /// left UNTOUCHED — the artifact is imported + validated fully before anything is swapped, and the
-/// durable swap itself is rollback-safe. **Gated** behind the WRITE auth token (the existing admin
-/// gate); POST-only.
+/// durable swap itself is rollback-safe. A durable-store failure is a 503: reads continue from the
+/// last published snapshot, and the server log says what the directory holds. **Gated** behind the
+/// WRITE auth token (the existing admin gate); POST-only.
 #[cfg(feature = "backup")]
 async fn admin_restore(
     State(state): State<AppState>,
@@ -6497,7 +6568,7 @@ async fn admin_restore(
     let persist = params.get("persist").map(|v| env_truthy(v)).unwrap_or(false);
     let durable = state.config().persist_dir.is_some();
     // 409 cases (the request is incompatible with the server's durability posture) are decided
-    // HERE so any `Err` from `restore_from` below is unambiguously a corrupt/import problem (400).
+    // HERE, so `RestoreError::Refused` below is unambiguously a corrupt/import problem (400).
     if durable && !persist {
         return json_error(
             StatusCode::CONFLICT,
@@ -6529,7 +6600,7 @@ async fn admin_restore(
     let st = state.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = restore_permit;
-        st.restore_from(&body[..], persist)
+        st.restore(&body[..], persist)
     });
     match task.await {
         Ok(Ok(source_generation)) => text_response(
@@ -6545,12 +6616,21 @@ async fn admin_restore(
         // unchanged. It is a client-supplied-body problem, so a 400. The detail is withheld
         // from the body (it may quote artifact internals, the uploaded data's terms among them),
         // and redacted in the log unless the server logs full requests.
-        Ok(Err(e)) => content_error(
+        Ok(Err(RestoreError::Refused(e))) => content_error(
             StatusCode::BAD_REQUEST,
             "restore",
             "restore rejected (corrupt or incompatible backup artifact)",
             &e,
             state.config().redact_logs,
+        ),
+        // The artifact was valid and the durable store failed. The detail (a persist path, an I/O
+        // error) says what the directory holds now; as for a failed compaction, only the log has it.
+        Ok(Err(RestoreError::Durable(e))) => sanitized_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "restore-durable",
+            "restore into the durable store failed; the data from before it is still served; see \
+             server logs for recovery status",
+            &e,
         ),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "restore worker panicked"),
     }
@@ -13348,6 +13428,114 @@ mod apply_update_mvcc_tests {
             gen1,
             gen2
         );
+    }
+}
+
+/// A durable restore whose swap succeeds but whose restored store cannot be opened for serving.
+#[cfg(all(test, feature = "backup"))]
+mod unserved_restore_tests {
+    use super::*;
+
+    /// The number of `<http://ex/p>` triples served, default and named graphs together.
+    fn served(state: &AppState) -> usize {
+        let q = "SELECT * WHERE { { ?s <http://ex/p> ?o } UNION { GRAPH ?g { ?s <http://ex/p> ?o } } }";
+        sparq_engine::query(state.current().snapshot(), q).unwrap().rows.len()
+    }
+
+    #[tokio::test]
+    async fn an_unserved_restore_refuses_writes_until_it_is_served() {
+        use tower::ServiceExt;
+
+        let scratch = std::env::temp_dir().join(format!("sparq-unserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let dir = scratch.join("store");
+        let source = AppState::new(
+            Graph::load_dataset(
+                "<http://ex/a> <http://ex/p> <http://ex/o> .\n\
+                 <http://ex/b> <http://ex/p> <http://ex/o> <http://ex/g0> .\n\
+                 <http://ex/c> <http://ex/p> <http://ex/o> <http://ex/g1> .\n",
+                "nquads",
+            )
+            .unwrap(),
+        );
+        let mut artifact = Vec::new();
+        source.export_backup(&mut artifact).unwrap();
+
+        // The served data has one triple. Once the swap is done, one restored slot is moved away.
+        let seed = Graph::load_str("<http://ex/old> <http://ex/p> <http://ex/o> .", "turtle").unwrap();
+        let config = ServerConfig { persist_dir: Some(dir.clone()), ..ServerConfig::default() };
+        let mut state = AppState::new(Graph::new());
+        state.config = Arc::new(config.clone());
+        let durable = open_or_create_durable(&dir, seed).unwrap();
+        let ring = Arc::new(GenerationRing::new(durable.fork()));
+        let mut applier = ServerApplier::with_durable(state.config.clone(), durable);
+        let slot = dir.join("named").join("1");
+        let aside = scratch.join("aside");
+        let damage = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (from, to, armed) = (slot.clone(), aside.clone(), damage.clone());
+        applier.durable.as_mut().unwrap().after_restore_swap = Some(Box::new(move || {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                std::fs::rename(&from, &to).unwrap();
+            }
+        }));
+        let writer = spawn_server_writer(
+            ring.clone(),
+            applier,
+            writer_config(&config),
+            #[cfg(feature = "change-stream")]
+            None,
+        );
+        state.core.store(Arc::new(ServingCore { ring, writer }));
+
+        let app = router(state.clone());
+        let post = |uri: &str, kind: &str, body: Vec<u8>| {
+            let request = axum::http::Request::post(uri)
+                .header(header::CONTENT_TYPE, kind)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let answer = app.clone().oneshot(request);
+            async { answer.await.unwrap().status() }
+        };
+        let restore = || post("/admin/restore?persist=true", "application/octet-stream", artifact.clone());
+        let insert = |s: &str| {
+            let update = format!("INSERT DATA {{ <http://ex/{s}> <http://ex/p> <http://ex/o> }}");
+            post("/sparql", "application/sparql-update", update.into_bytes())
+        };
+
+        // Twice: a restore that fails in the same way again changes nothing for the callers.
+        for _ in 0..2 {
+            let _ = std::fs::remove_dir_all(&aside);
+            assert_eq!(restore().await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(served(&state), 1, "the data from before the restore is served");
+            assert_eq!(insert("refused").await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(post("/admin/compact", "text/plain", vec![]).await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(served(&state), 1);
+        }
+        let error = state.compact().unwrap_err();
+        assert!(error.contains("holds the restored data"), "{error}");
+        // Files that are readable again do not make the two agree: updates stay refused.
+        std::fs::rename(&aside, &slot).unwrap();
+        assert_eq!(insert("refused").await, StatusCode::SERVICE_UNAVAILABLE);
+
+        // A restore that is served ends it, and updates reach the restored store.
+        damage.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(restore().await, StatusCode::OK);
+        assert_eq!(served(&state), 3);
+        assert_eq!(insert("accepted").await, StatusCode::NO_CONTENT);
+        assert_eq!(served(&state), 4);
+
+        // So does a restart, which serves the restored data without the refused update.
+        damage.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(restore().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(insert("refused").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(served(&state), 4);
+        std::fs::rename(&aside, &slot).unwrap();
+        drop((app, state));
+        let state = AppState::try_with_config(Graph::new(), config).unwrap();
+        assert_eq!(served(&state), 3);
+        drop(state);
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }
 
