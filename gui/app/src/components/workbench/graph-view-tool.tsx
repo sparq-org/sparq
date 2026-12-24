@@ -6,7 +6,7 @@
 // The tool accepts any CONSTRUCT or DESCRIBE query typed in the compact textarea; the default is
 // CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100, which renders the live store (whatever the user has
 // imported) as a node-link graph immediately on first Run. The result is fed directly to the
-// existing <GraphView> component — this file imports it but DOES NOT EDIT it.
+// existing <GraphView> component. The Lens side (graph-lens-view.tsx) explores node by node.
 //
 // INVARIANT: renders REAL query results from the live store (never a canned figure). The
 // MAX_TRIPLES render cap is GraphView's own (and is labelled there — no perf claim here).
@@ -17,12 +17,15 @@ import * as React from "react";
 import { Play, Loader2, Network, Square } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { GraphLensView } from "@/components/workbench/graph-lens-view";
 import { RunLocationBadge } from "@/components/workbench/federation-control";
 import { useEngine, type QueryOutcome } from "@/lib/engine-context";
 import { GraphView, type InferredAffordance } from "@/components/workbench/graph-view";
 import { ProofPanel, type ExplainTarget } from "@/components/workbench/proof-panel";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
 import { graphViewRefusal } from "@/lib/query-form";
+import { cn } from "@/lib/utils";
+import { useWorkspace } from "@/lib/workspace-context";
 
 // [FABLE-5] sq-qgkwy.2 — the override lives in the sibling `.meta.ts` (eagerly bundled for the
 // rail/tab honesty read path) so THIS panel module can stay behind a lazy dynamic import().
@@ -34,6 +37,8 @@ const DEFAULT_CONSTRUCT = `CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100`;
 
 export function GraphViewTool() {
   const { run, status, entailedTripleKeys, inferenceMode, inferenceStatus } = useEngine();
+  const { workspace } = useWorkspace();
+  const [side, setSide] = React.useState<"query" | "lens">("query");
   const [query, setQuery] = React.useState(DEFAULT_CONSTRUCT);
   const [running, setRunning] = React.useState(false);
   const [outcome, setOutcome] = React.useState<QueryOutcome | null>(null);
@@ -90,13 +95,27 @@ export function GraphViewTool() {
   const ready = status.kind === "ready";
 
   return (
-    <div className="flex h-full flex-col" data-tool-panel="graph-view">
+    <div className="relative flex h-full flex-col" data-tool-panel="graph-view">
       {/* Action row */}
       <div className="flex items-center gap-2 border-b bg-card px-3 py-1.5">
         <Network className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="text-xs font-medium text-muted-foreground">Graph view</span>
-        <RunLocationBadge query={query} />
-        <div className="ml-auto flex items-center gap-1.5">
+        <div role="group" aria-label="Draw from" className="flex gap-1">
+          {(["query", "lens"] as const).map((s) => (
+            <Button
+              key={s}
+              size="sm"
+              variant={side === s ? "secondary" : "ghost"}
+              aria-pressed={side === s}
+              onClick={() => setSide(s)}
+              data-graph-side={s}
+            >
+              {s === "query" ? "One query" : "Lens"}
+            </Button>
+          ))}
+        </div>
+        {side === "query" && <RunLocationBadge query={query} />}
+        <div className={cn("ml-auto flex items-center gap-1.5", side === "lens" && "hidden")}>
           <Button
             size="sm"
             onClick={() => void onRun()}
@@ -121,11 +140,17 @@ export function GraphViewTool() {
         </div>
       </div>
 
+      {/* Both sides stay mounted, so switching between them keeps an open graph. */}
+      <div className={cn("relative flex min-h-0 flex-1 flex-col", side !== "lens" && "hidden")}>
+        {/* A lens graph and its saved lenses belong to one workspace. */}
+        <GraphLensView key={workspace?.id} inferred={inferred} />
+      </div>
+
       {/* (sq-plqfs) Syntax-highlighting SPARQL editor — replaces the plain <textarea>.
           The id="graph-view-query" hook is preserved on the inner <textarea>
           (WorkbenchSparqlEditor passes it through). Fixed-height wrapper keeps the editor
           compact so the result graph fills most of the panel. */}
-      <div className="flex h-28 flex-col border-b">
+      <div className={cn("flex h-28 flex-col border-b", side === "lens" && "hidden")}>
         <WorkbenchSparqlEditor
           id="graph-view-query"
           value={query}
@@ -136,7 +161,10 @@ export function GraphViewTool() {
       </div>
 
       {/* Result area */}
-      <div className="relative min-h-0 flex-1 overflow-auto" data-graph-view-result>
+      <div
+        className={cn("relative min-h-0 flex-1 overflow-auto", side === "lens" && "hidden")}
+        data-graph-view-result
+      >
         {outcome === null ? (
           <p className="p-4 text-sm text-muted-foreground">
             {ready
@@ -164,11 +192,11 @@ export function GraphViewTool() {
             graph result that can be visualised here.
           </p>
         )}
-        {/* [GPT-5.6] why() overlay for an inferred edge clicked in this standalone tool. */}
-        {explainTarget && (
-          <ProofPanel target={explainTarget} onClose={() => setExplainTarget(null)} />
-        )}
       </div>
+      {/* why() overlay for an inferred edge clicked on either side. */}
+      {explainTarget && (
+        <ProofPanel target={explainTarget} onClose={() => setExplainTarget(null)} />
+      )}
     </div>
   );
 }

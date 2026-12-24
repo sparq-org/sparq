@@ -148,6 +148,10 @@ export interface WorkspaceContextValue {
    * is excluded from the N3 closure (its cache-key hash changes, triggering a rebuild).
    */
   setRulesDocEnabled: (addedAt: number, enabled: boolean) => Promise<void>;
+  /** The active workspace's saved graph lenses as stored; `lib/graph-lens.ts` reads them. */
+  graphLenses: readonly unknown[] | undefined;
+  /** Replace the saved graph lenses of the active workspace (best-effort, like the others). */
+  setGraphLenses: (lenses: unknown[]) => Promise<void>;
   /**
    * (sq-7gdfp) Persist a snapshot of the live store into the active workspace after a
    * successful SPARQL UPDATE (INSERT/DELETE). Best-effort: a write failure never breaks the
@@ -334,6 +338,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const next: Workspace = { ...base, serviceAllowlist: cleaned, updatedAt: Date.now() };
       applyWorkspace(next);
       engineRef.current.setServiceAllowlist(cleaned);
+      await persist(next);
+    },
+    [applyWorkspace, persist],
+  );
+
+  const setGraphLenses = React.useCallback(
+    async (graphLenses: unknown[]): Promise<void> => {
+      const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
+      const next: Workspace = { ...base, graphLenses, updatedAt: Date.now() };
+      applyWorkspace(next);
       await persist(next);
     },
     [applyWorkspace, persist],
@@ -603,6 +617,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       addRulesDocs,
       removeRulesDoc,
       setRulesDocEnabled,
+      graphLenses: workspace?.graphLenses,
+      setGraphLenses,
       recordUpdateSnapshot,
     }),
     [
@@ -621,6 +637,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       addRulesDocs,
       removeRulesDoc,
       setRulesDocEnabled,
+      setGraphLenses,
       recordUpdateSnapshot,
     ],
   );

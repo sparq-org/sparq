@@ -44,6 +44,12 @@
   --success-on-tint: oklch(0.46 0.12 155);
   --warning: oklch(0.7 0.14 75);
 
+  /* Categorical marks in the graph views. The three hues stay apart under colour-vision
+     deficiency in any combination; each mark also has its own shape. */
+  --viz-1: #257de0;
+  --viz-2: #f47230;
+  --viz-3: #00b894;
+
   --border: oklch(0.91 0.012 220);
   --input: oklch(0.91 0.012 220);
   --ring: oklch(0.52 0.094 205);
@@ -96,6 +102,10 @@
      that clears AA on both the tinted and plain dark card backgrounds. */
   --success-on-tint: oklch(0.80 0.12 155);
   --warning: oklch(0.8 0.13 80);
+
+  --viz-1: #338ced;
+  --viz-2: #e76624;
+  --viz-3: #00a888;
 
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 12%);
@@ -220,6 +230,14 @@
   .sq-tok-comment {
     color: var(--muted-foreground);
     font-style: italic;
+  }
+
+  /* Captions in the graph views: a halo keeps them readable where they cross a line. */
+  .sq-graph-caption {
+    paint-order: stroke;
+    stroke: var(--background);
+    stroke-width: 3px;
+    stroke-linejoin: round;
   }
 
   /* ==========================================================================

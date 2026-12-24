@@ -40,12 +40,13 @@ export const WEB_FEDERATION_MESSAGE =
   "native engine under the workspace's federation allowlist.";
 
 /**
- * Strip SPARQL string literals (single/double/long), `#` comments, and IRI refs from a query,
+ * Blank out SPARQL string literals (single/double/long), `#` comments, and IRI refs in a query,
  * so keyword detection cannot be fooled by `"SERVICE"` inside a literal, a comment, or an IRI
  * like `<http://example.org/service>`. A `<` is treated as an IRI opener only when a
- * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched).
+ * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched). Each is
+ * replaced by as many spaces, so an offset in the result is an offset in the query.
  */
-function stripLiteralsCommentsAndIris(sparql: string): string {
+export function blankLiteralsCommentsAndIris(sparql: string): string {
   let out = "";
   let i = 0;
   const n = sparql.length;
@@ -53,11 +54,14 @@ function stripLiteralsCommentsAndIris(sparql: string): string {
     const c = sparql[i];
     if (c === "#") {
       // Comment: skip to end of line.
+      const start = i;
       while (i < n && sparql[i] !== "\n") i++;
+      out += " ".repeat(i - start);
       continue;
     }
     if (c === "'" || c === '"') {
       // String literal: honour long (triple-quoted) forms and backslash escapes.
+      const start = i;
       const quote = c;
       const long = sparql.startsWith(quote.repeat(3), i);
       const close = long ? quote.repeat(3) : quote;
@@ -73,7 +77,8 @@ function stripLiteralsCommentsAndIris(sparql: string): string {
         }
         i++;
       }
-      out += " ";
+      i = Math.min(i, n);
+      out += " ".repeat(i - start);
       continue;
     }
     if (c === "<") {
@@ -82,7 +87,7 @@ function stripLiteralsCommentsAndIris(sparql: string): string {
       const m = /^<[^<>"{}|^`\\\s]*>/.exec(sparql.slice(i));
       if (m) {
         i += m[0].length;
-        out += " ";
+        out += " ".repeat(m[0].length);
         continue;
       }
     }
@@ -99,7 +104,7 @@ function stripLiteralsCommentsAndIris(sparql: string): string {
  * native engine (which evaluates it identically), never to a wrong answer.
  */
 export function queryUsesService(sparql: string): boolean {
-  return /\bSERVICE\b/i.test(stripLiteralsCommentsAndIris(sparql));
+  return /\bSERVICE\b/i.test(blankLiteralsCommentsAndIris(sparql));
 }
 
 /**

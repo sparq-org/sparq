@@ -164,6 +164,12 @@ export interface Workspace {
    */
   serviceAllowlist?: string[];
   /**
+   * The workspace's saved graph lenses (the GUI's Graph view), absent in older records. Kept
+   * here exactly as stored: the GUI validates each one, says which it cannot use, and writes
+   * those back unchanged, so a lens from a newer version is not lost.
+   */
+  graphLenses?: unknown[];
+  /**
    * The schema version of this persisted record. Bumped if the on-disk shape changes so a
    * loader can migrate or discard an incompatible old record rather than crash.
    */
@@ -263,6 +269,11 @@ export function parseWorkspace(value: unknown): Workspace | null {
     rulesDocs: parseRulesDocs(v.rulesDocs),
     // [FABLE-5] sq-ixc3.14 — backward-compatible: no `serviceAllowlist` → empty (fail-closed).
     serviceAllowlist: parseServiceAllowlist(v.serviceAllowlist),
+    // Anything but a list is still passed on as one entry, for the GUI to report.
+    graphLenses:
+      v.graphLenses === undefined || Array.isArray(v.graphLenses)
+        ? v.graphLenses
+        : [v.graphLenses],
     schema: WORKSPACE_SCHEMA,
   };
 }
