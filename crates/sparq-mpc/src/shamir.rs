@@ -546,8 +546,9 @@ impl ShamirDealer {
     /// Reed–Solomon to flag even at over-provisioned `n`. It is COVERED one level up,
     /// on the authenticated path: [`MacSession::auth_mul`] calls this reduce TWICE
     /// over independent inputs (once for `[z]`, once for `[α·z] = reduce([α·x]·[y])`),
-    /// so a `δ` injected into either reduce breaks the `m_z = α·z` relation and
-    /// [`MacSession::mac_check`] aborts. A caller that uses this reduce directly,
+    /// so a `δ` injected into either reduce breaks the `m_z = α·z` relation, and
+    /// [`MacSession::mac_check_and_open`] aborts once `[[z]]` is used as an operand or
+    /// opened. A caller that uses this reduce directly,
     /// WITHOUT the MAC session, gets the semi-honest guarantee only.
     ///
     /// Returns a fresh degree-`t` sharing on the canonical points `x = 1..n`.
@@ -649,13 +650,11 @@ impl ShamirDealer {
     /// **`α` is never returned and never reconstructed.** The cleartext `α` is
     /// drawn, immediately consumed to compute the MAC of each shared value, and
     /// kept ONLY inside the returned [`MacSession`] (which exposes no opening path);
-    /// `[α]` lives behind the un-openable [`crate::authenticated::MacKey`]. This is
-    /// the foundation for honest-majority malicious-with-abort security (design
-    /// `research/mpc-malicious-security-design.md` §2.1–2.2); it is NOT
-    /// malicious-secure, even combined with the MAC-carrying multiplication
-    /// (sq-km34.2) and the batched MAC-check at open time (sq-km34.4): those give
-    /// tamper evidence on opened values, and multiplication gates are still not
-    /// verified on both operands.
+    /// `[α]` lives behind the un-openable [`crate::authenticated::MacKey`]. The session
+    /// verifies every multiplication gate and every opened value before it releases
+    /// anything (design `research/mpc-malicious-security-design.md` §2); the exact
+    /// property, and the trusted-dealer model it is stated in, are on
+    /// [`MacSession::mac_check_and_open`].
     ///
     /// Consumes a fresh `α` per session: call [`ShamirBackend::dealer`] +
     /// `new_mac_session` once per protocol run so two sessions never reuse a key.
@@ -671,8 +670,13 @@ impl ShamirDealer {
             dealer: self,
             alpha,
             key,
+            pending: Vec::new(),
+            checks: 0,
+            aborted: false,
             #[cfg(test)]
-            sigma_opens: 0,
+            transcript: Vec::new(),
+            #[cfg(test)]
+            lie: None,
         }
     }
 }
@@ -719,11 +723,57 @@ pub struct MacSession<'a> {
     /// The secret-shared, un-openable `[α]` handed to callers via [`Self::mac_key`]
     /// and consumed by the §2.3 add-constant MAC term.
     key: crate::authenticated::MacKey,
-    /// **Test-only.** Count of `σ` opens spent by [`Self::mac_check_and_open`] — the
-    /// instrument behind the §2.5/§5 amortisation test. Not present in a production
-    /// build, so it costs the session nothing.
+    /// Every operand [`Self::auth_mul`] has consumed since the last batched check. The
+    /// next [`Self::mac_check_and_open`] verifies all of them. Secret shares: scrubbed by
+    /// [`crate::authenticated::AuthenticatedShare`]'s own `Drop`.
+    pending: Vec<crate::authenticated::AuthenticatedShare>,
+    /// How many batched checks have run, so no two checks of this session share a coin
+    /// context.
+    checks: u64,
+    /// Set when a batched check did not pass. A dead session refuses every further
+    /// multiplication, check and open, so a caller cannot retry past an abort.
+    aborted: bool,
+    /// **Test-only.** What each batched check made public, in order.
     #[cfg(test)]
-    sigma_opens: u64,
+    transcript: Vec<CheckTranscript>,
+    /// **Test-only.** The shares the parties report at one kind of open, computed from the
+    /// true ones (a rushing adversary sees those first).
+    #[cfg(test)]
+    lie: Option<(OpenSite, Lie)>,
+}
+
+/// **Test-only.** Maps the true shares of one open to the shares the parties report.
+#[cfg(test)]
+type Lie = fn(&[Share]) -> Vec<Share>;
+
+/// The three opens of [`MacSession::mac_check_and_open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenSite {
+    /// `W = Σ_j χ_j·v_j + ρ`.
+    MaskedCombination,
+    /// `s·σ`.
+    MaskedSigma,
+    /// One of the caller's values, after the check has passed.
+    Value,
+}
+
+/// **Test-only.** The public values of one batched check: the coin and the two opens.
+/// The confidentiality tests compare them with the quantities they must not equal.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct CheckTranscript {
+    /// The check index the coin was bound to.
+    pub(crate) check_index: u64,
+    /// The challenge coefficients, operands first, then the caller's values.
+    pub(crate) chis: Vec<Fp>,
+    /// The opened masked combination `W = Σ_j χ_j·v_j + ρ`.
+    pub(crate) masked_combination: Fp,
+    /// The opened `s·σ`.
+    pub(crate) masked_sigma: Fp,
+    /// How many of the caller's values the check covered, besides the gate operands.
+    pub(crate) values: usize,
+    /// How many values were opened through the strict open after the check passed.
+    pub(crate) opened: usize,
 }
 
 impl std::fmt::Debug for MacSession<'_> {
@@ -733,6 +783,9 @@ impl std::fmt::Debug for MacSession<'_> {
             .field("dealer", &self.dealer)
             .field("alpha", &"<secret session MAC key α>")
             .field("key", &self.key)
+            .field("pending_operands", &self.pending.len())
+            .field("checks", &self.checks)
+            .field("aborted", &self.aborted)
             .finish()
     }
 }
@@ -798,92 +851,60 @@ impl MacSession<'_> {
             .collect()
     }
 
-    /// [OPUS-4.8] sq-ka8m / sq-km34.3 — **MAC-carrying secret×secret multiplication**
-    /// (design §2.4 route (a)). Given authenticated `[[x]] = ([x],[α·x])` and
-    /// `[[y]] = ([y],[α·y])`, produce the authenticated product `[[z]] = ([z],[α·z])`
-    /// with `z = x·y`, so the chain can keep multiplying while staying tamper-evident
-    /// under the batched MAC-check (§2.5, [`Self::mac_check`]).
+    /// **MAC-carrying secret×secret multiplication** (sq-km34.3, design §2.4 route (a)).
+    /// Given `[[x]] = ([x], [α·x])` and `[[y]] = ([y], [α·y])`, produce
+    /// `[[z]] = ([z], [α·z])` with `z = x·y`, and record both operands for the next
+    /// batched check.
     ///
-    /// ## How (two INDEPENDENT BGW mult-then-reduce rounds — the Chida-et-al. shape)
+    /// ## The two products
     ///
-    /// 1. The VALUE product `[z] = reduce([x]·[y])` — one degree-`2t`
-    ///    [`mul_shares_raw`] then one BGW [`ShamirDealer::degree_reduce`].
-    /// 2. The MAC `[α·z] = reduce([α·x]·[y])` — computed from the INPUT MAC `[α·x]`
-    ///    times the input value `[y]`, since `(α·x)·y = α·(x·y) = α·z`. This is a
-    ///    SECOND, INDEPENDENT product + reduce over DIFFERENT input shares than step
-    ///    1 (`[α·x]·[y]`, not `[z]·[α]`). Carrying the MAC forward through the input
-    ///    MAC — rather than recomputing it from the just-reduced value — is exactly
-    ///    what makes the multiplication TAMPER-EVIDENT (next paragraph). It borrows
-    ///    the MAC-carry half of the honest-majority malicious-multiplication shape of
-    ///    Chida et al. ("Fast Large-Scale Honest-Majority MPC for Malicious
-    ///    Adversaries", CRYPTO'18; the design's route (a)), but NOT the rest of it:
-    ///    malicious security would need the Chida et al. style check that binds
-    ///    BOTH operands of every multiplication gate, and that check is NOT
-    ///    implemented here (see the NOT malicious-secure note below).
+    /// 1. The VALUE `[z] = reduce([x]·[y])`: one degree-`2t` [`mul_shares_raw`], then one
+    ///    BGW [`ShamirDealer::degree_reduce`].
+    /// 2. The MAC `[α·z] = reduce([α·x]·[y])`, since `(α·x)·y = α·z`. This is an
+    ///    independent reduce over *different* input shares than step 1.
     ///
-    /// ## Why this MAC-COVERS the `degree_reduce` re-sharing (Hole 2)
+    /// `degree_reduce`'s re-sharing is where a deviating party can re-share `h_i + δ` and
+    /// produce a perfectly consistent degree-`t` sharing of a wrong product, which
+    /// Reed–Solomon cannot see at any `n` (Hole 2). With net shifts `δ_v` in the value
+    /// reduce and `δ_m` in the MAC reduce, the output is off by
+    /// `m_z − α·z = δ_m − α·δ_v`, which is zero only if the adversary guesses `α`.
+    /// Recomputing `[α·z]` as `reduce([z]·[α])` would lose this: that MAC tracks whatever
+    /// value `[z]` ended up holding (`mac_carry_soundness_distinguished_by_in_reduce_tamper`).
     ///
-    /// `degree_reduce`'s re-sharing step (`shamir.rs`) is the one place a deviating
-    /// party can re-share `h_i + δ` and produce a *perfectly consistent* degree-`t`
-    /// codeword of a WRONG product — undetectable by Reed–Solomon even at
-    /// over-provisioned `n`, because the tampering is on the value being shared, not
-    /// on the open. The value reduce (step 1) and the MAC reduce (step 2) are
-    /// SEPARATE re-sharings over DIFFERENT input shares, so a party that injects `δ`
-    /// into ONE of them cannot land both on a consistent `(z+δ, α·(z+δ))` pair:
-    /// - tamper the value reduce → `[z]` opens to `z+δ` while `[α·z]` still holds the
-    ///   true `α·z` (computed from `[α·x]·[y]`) → `σ = α·z − (z+δ)·α = −δ·α ≠ 0`;
-    /// - tamper the MAC reduce → `[α·z]` holds `α·z+δ` while `[z]` opens to the true
-    ///   `z` → `σ = δ ≠ 0`;
-    /// - tamper BOTH, coordinated (net shifts `δ_v`, `δ_m`) → `σ = δ_m − α·δ_v`, zero
-    ///   only if the adversary picks `δ_m = α·δ_v`, i.e. only by guessing the secret `α`
-    ///   (pinned by `auth_compare::tests::coordinated_tamper_in_both_reduces_is_caught`).
+    /// ## Why both operands are recorded
     ///
-    /// Every way the §2.5 batched check fires (`≈ 1 − 2^{−61}`): the adversary would
-    /// have to fix the OTHER side without knowing the secret `α`, which it cannot. The
-    /// reduction is therefore no longer *trusted* — its correctness is *checked*.
-    /// (Recomputing `[α·z]` from `[z]·[α]` instead would NOT have this property — the
-    /// MAC would just track whatever tampered value `[z]` carried, and `σ` would be 0.)
+    /// The MAC carry reads `[y]` but not `[α·y]`, so on its own it adopts an error in `y`:
+    /// if `[y]` holds `y + δ`, the gate returns `x·(y + δ)` with a matching MAC, and no
+    /// check on `[[z]]` can tell. The gate therefore records `[[x]]` and `[[y]]`, and
+    /// [`Self::mac_check_and_open`] verifies `m = α·v` for each of them before it opens
+    /// anything. Recording operands covers every gate output that matters: an output is
+    /// either used in a later gate, and recorded there, or it is opened, and checked there.
     ///
-    /// HONESTY (cost): route (a) roughly DOUBLES the per-multiplication work — two
-    /// `mul_shares_raw` + two `degree_reduce` rounds instead of one (design §5). This
-    /// is the documented price of authentication; it does NOT enter a preprocessing
-    /// phase (that is route (b) / the dishonest-majority continuation, sq-j5ok).
-    /// Honest-majority, tamper-evident-with-abort (the abort comes from
-    /// [`Self::mac_check`], not from this primitive alone). NOT malicious-secure: the
-    /// output MAC adopts a value tamper on `y`, the second operand. `[OPUS-4.8]`
+    /// Recording `x` is needed as well, although its error does propagate. An error `ε` in
+    /// `x`'s MAC reaches the output as `ε·y`, which vanishes when `y = 0`; checking only the
+    /// output would make the abort depend on a secret value and so reveal it.
+    ///
+    /// ## Cost
+    ///
+    /// Two products and two reduces instead of one of each (design §5), plus two recorded
+    /// operands, which the next check folds in locally. No preprocessing phase (that is
+    /// route (b) / the dishonest-majority continuation, sq-j5ok).
     pub fn auth_mul(
         &mut self,
         x: &crate::authenticated::AuthenticatedShare,
         y: &crate::authenticated::AuthenticatedShare,
     ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
-        // 1. Value product z = x·y: degree-2t product, then BGW reduce to degree-t.
+        self.refuse_if_aborted()?;
         let z_2t = mul_shares_raw(x.value_shares(), y.value_shares())?;
         let z = self.dealer.degree_reduce(&z_2t)?;
-        // 2. MAC [α·z] = reduce([α·x]·[y]) — computed from the INPUT MAC `[α·x]`
-        //    times the input value `[y]`, NOT from the just-reduced `[z]` times
-        //    `[α]`. This independence is what makes the multiplication TAMPER-EVIDENT
-        //    (Hole 2): the value reduction (step 1) and the MAC reduction (here) are
-        //    SEPARATE BGW re-sharings over DIFFERENT input shares, so a deviating
-        //    party that injects δ into ONE of them cannot make both land on a
-        //    consistent `(z+δ, α·(z+δ))` pair. If the value reduce is tampered, `[z]`
-        //    opens to `z+δ` while `[α·z]` still holds `α·z` → σ = α·z − (z+δ)·α =
-        //    −δ·α ≠ 0; if the MAC reduce is tampered, `[α·z]` holds `α·z+δ` while
-        //    `[z]` opens to `z` → σ = δ ≠ 0. Either way the §2.5 batched check fires
-        //    (the adversary cannot fix the other side without knowing the secret α).
-        //    Recomputing `[α·z]` from `[z]·[α]` would NOT have this property — the MAC
-        //    would just track whatever (tampered) value `[z]` carried. This is the
-        //    MAC-carry half of the Chida-et-al. honest-majority malicious multiplication
-        //    (the MAC is carried forward via the input MAC, then checked at output); the
-        //    Chida et al. style both-operand gate check that malicious security would
-        //    need is NOT implemented, so a value tamper on `y` is adopted (tamper-evident
-        //    only).
-        // [OPUS-4.8] The genuine regression test that DISTINGUISHES this sound carry
-        //    from the unsound `[z]·[α]` route must inject δ INSIDE this `degree_reduce`
-        //    over the independent input shares (a post-hoc output tamper cannot tell the
-        //    two routes apart — both leave the honest MAC opening to `α·z`). Tracked as
-        //    bead sq-81gd.
+        // From the INPUT MAC [α·x], never from the just-reduced [z] times [α].
         let mac_2t = mul_shares_raw(x.mac_shares(), y.value_shares())?;
         let mac = self.dealer.degree_reduce(&mac_2t)?;
+        self.pending.push(x.clone());
+        // A square has one operand; recording it twice would only cost a coefficient.
+        if !std::ptr::eq(x, y) {
+            self.pending.push(y.clone());
+        }
         crate::authenticated::AuthenticatedShare::new(z, mac)
     }
 
@@ -957,7 +978,9 @@ impl MacSession<'_> {
     /// With net secret shifts `δ_v` (value) and `δ_m` (MAC), the pair the adversary lands
     /// on is `(z + δ_v, α·z + δ_m)`, so the §2.5 check computes
     /// `σ = δ_m − α·δ_v`, which is zero only if `δ_m = α·δ_v` — i.e. only by guessing the
-    /// secret `α` (probability `1/p`). `#[cfg(test)]`; NOT on any production path.
+    /// secret `α` (probability `1/p`). `#[cfg(test)]`; NOT on any production path. It does
+    /// not record its operands, so a check after it sees only what a later
+    /// [`Self::auth_mul`] or the caller hands over.
     #[cfg(test)]
     pub(crate) fn auth_mul_with_both_reduces_tampered_for_test(
         &mut self,
@@ -989,7 +1012,7 @@ impl MacSession<'_> {
         crate::authenticated::AuthenticatedShare::new(z, mac)
     }
 
-    /// [OPUS-4.8] sq-ka8m — a degree-`t` AUTHENTICATED sharing of a PUBLIC constant
+    /// sq-ka8m — a degree-`t` AUTHENTICATED sharing of a PUBLIC constant
     /// `c`: value sharing `[c]` (the trivial constant sharing on `x = 1..=n`) paired
     /// with the MAC `[α·c]` (= `c·[α]` via `crate::authenticated::MacKey::scaled_constant_mac`).
     /// This is the authenticated analogue of `const_sharing` — it lets the
@@ -1019,16 +1042,18 @@ impl MacSession<'_> {
     /// half of [`Self::auth_mul`] — so `α·v` is never reconstructed and `[α]` is
     /// never opened. The value sharing `[v]` is reused VERBATIM (the caller's
     /// sharing, not re-dealt). The MAC reduction is itself covered by the later
-    /// batched [`Self::mac_check`]: a deviating party that re-shares `[α·v] + δ` here
-    /// makes `σ = δ ≠ 0` at the check, exactly as a tampered `auth_mul` MAC reduce
-    /// does. Honest-majority; tamper-evident under the §2.5 check. `[OPUS-4.8]`
+    /// batched check: a deviating party that re-shares `[α·v] + δ` here leaves
+    /// `m − α·v = δ ≠ 0`, exactly as a tampered `auth_mul` MAC reduce does.
+    ///
+    /// What gets authenticated is the value the honest parties' shares define **now**.
+    /// Any deviation in the protocol that produced `[v]` is outside this session.
     pub fn authenticate_existing(
         &mut self,
         value_shares: &[Share],
     ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
         // [α·v] = reduce([α] · [v]): degree-2t product of the session's secret-shared
         // MAC key and the value, then BGW-reduce back to degree t. No reconstruction
-        // of v, no opening of α — and the reduction is checked at output time.
+        // of v, no opening of α — and the next batched check covers the reduction.
         let mac_2t = mul_shares_raw(self.key.alpha_shares(), value_shares)?;
         let mac = self.dealer.degree_reduce(&mac_2t)?;
         crate::authenticated::AuthenticatedShare::new(value_shares.to_vec(), mac)
@@ -1049,145 +1074,236 @@ impl MacSession<'_> {
     // `auth_disclose::auth_verify_sum_in_range` over AUTHENTICATED shares, which uses
     // only the existing session API (`auth_mul` / `mac_check` / `authenticated_share`).
 
-    /// [OPUS-4.8] sq-ka8m / sq-km34.4 — **the batched random-challenge IT-MAC check**
-    /// (design §2.5), run ONCE just before any value on an authenticated path is
-    /// opened. This is the step that turns "the MACs were carried" into "tampering is
-    /// CAUGHT" — the catch-everything check that closes Holes 1, 2 and (via the
-    /// comparison chain) 4, **at the minimal `n = 2t+1`** where Reed–Solomon
-    /// redundancy is zero.
+    /// **Verify, then open, then return** (design §2.5). Check every multiplication
+    /// operand recorded since the last check together with `values`, and only if that
+    /// passes open `values` and return them, positionally aligned with the input.
     ///
-    /// Given the authenticated values `[[y_1]]..[[y_k]]` whose VALUES are about to be
-    /// opened (the verdict bit, the intermediate opens of a chain — every value whose
-    /// integrity the verdict depends on):
+    /// ## The check
     ///
-    /// 1. Derive the challenge coefficients `χ_1..χ_k ∈ F_p` by **Fiat–Shamir over the
-    ///    ALREADY-FIXED share vectors** (`mac_check_challenges`, crate-private — the
-    ///    coin is an implementation detail, not a public surface). CRITICAL ORDER: the
-    ///    challenges are a deterministic function of the `[[y_j]]` being checked, so
-    ///    "drawn after the shares are fixed" is a *structural* fact rather than a
-    ///    call-ordering convention. **Scope:** the transcript is the full share vectors,
-    ///    which only the trusted-dealer simulation has — this is NOT a coin `n` real
-    ///    parties could jointly derive; see `mac_check_challenges` for the trust model
-    ///    and for the grinding bound that binding the coin to the shares implies.
-    /// 2. Open the values `y_j` and form the public `y = Σ_j χ_j·y_j`.
-    /// 3. Each (simulated) party locally forms its share of
-    ///    `[σ] = Σ_j χ_j·[m_{y_j}] − y·[α]` (all LINEAR → free), then open `σ`.
-    /// 4. **Accept iff `σ == 0`.** For honest values `σ = Σχ_j(α·y_j) − (Σχ_jy_j)α = 0`;
-    ///    any tamper that changed a `y_j` without a consistent matching change to its
-    ///    MAC (impossible without `α`) makes `σ ≠ 0` with probability `≥ 1 − 1/p ≈
-    ///    1 − 2^{−61}` — against a deviation fixed BEFORE `χ` is known; an adversary
-    ///    that can re-choose its deviation and re-derive the coin faces the `≈ 2^61`
-    ///    grinding bound documented on `mac_check_challenges` instead. On `σ ≠ 0` this
-    ///    returns [`MpcError::MacCheckFailed`] (ABORT).
+    /// Let `v_j`, `m_j` range over the values and MACs of the recorded operands followed by
+    /// `values`. An honest run has `m_j = α·v_j` for all of them.
     ///
-    /// **One `σ` open per BATCH, not per value** — this is the amortisation the design
-    /// (§5, "Output: one batched MAC-check") banks on: an all-pairs hidden join's
-    /// `|L|·|R|` equality opens are authenticated by a *single* `σ` open, so the
-    /// marginal round cost of the IT-MAC (tamper-evident) upgrade is `O(1)` per
-    /// opened batch, not
-    /// `O(1)` per opened value. Pass the WHOLE batch in one call; calling this once
-    /// per value forfeits exactly that amortisation.
+    /// 1. Take a fresh authenticated random mask `[[ρ]]`.
+    /// 2. Agree on public random `χ_j` with a commit-then-reveal coin toss (the
+    ///    crate-private `coin` module). The shares are fixed before the coin exists.
+    /// 3. Open `W = Σ_j χ_j·v_j + ρ`. The mask makes `W` uniform, so this reveals nothing
+    ///    about the `v_j`, most of which are secret intermediates.
+    /// 4. Form `[σ] = Σ_j χ_j·[m_j] + [m_ρ] − W·[α]` locally. It is
+    ///    `Σ_j χ_j·(m_j − α·v_j)`, so `0` in an honest run.
+    /// 5. Open `s·σ` for a fresh random nonzero `[s]` and abort with
+    ///    [`MpcError::MacCheckFailed`] unless it is zero. The mask `s` keeps a failing check
+    ///    from revealing `σ`, which can depend on secret values.
     ///
-    /// `σ` is **leakage-free**: it is identically `0` for honest executions and is a
-    /// random-coefficient combination of MACs minus the same of values otherwise — it
-    /// reveals nothing about the inputs (design §2.5 confidentiality note; the
-    /// coZK-2025/1026 mitigation is that the check runs BEFORE the result is acted on).
-    /// `α` is never reconstructed: only `σ` (which is `0`) and the public `y_j` are
-    /// opened.
+    /// Every open here is strict ([`crate::robust::reconstruct_strict`]): any share off the
+    /// degree-`t` polynomial aborts. The error-correcting open is not usable for this. At
+    /// `n = 2t + 1`, `t ≥ 2`, `t` coordinated wrong shares can steer it to a value of the
+    /// adversary's choice, and steering `W` cancels a deviation in the `v_j`.
     ///
-    /// Returns the **opened, MAC-verified** values `y_1..y_k`, positionally aligned
-    /// with `values` — so the caller acts on exactly the values the check covered, and
-    /// on a failing check gets an `Err` and NO value at all (the abort-before-acting
-    /// discipline). Prefer this over [`Self::mac_check`] + a separate open: the latter
-    /// re-opens each value a second time and leaves the "checked" and "acted on"
-    /// quantities bound only by convention. `[OPUS-4.8]`
+    /// `α` is never opened, so the session stays usable after a passing check. (Chida et
+    /// al., CRYPTO'18, open the key at this point and can therefore check only once.) A
+    /// check that does not pass kills the session: every later multiplication, check or
+    /// open returns an error, so no caller can retry past an abort.
+    ///
+    /// ## What it guarantees, and in which model
+    ///
+    /// At most `t` statically corrupted parties with `n ≥ 2t + 1`, authenticated broadcast,
+    /// and a trusted dealer for the inputs, `[[ρ]]`, `[s]`, `[α]` and the re-sharings that
+    /// [`ShamirDealer`] simulates. In that model a corrupted party's power inside a gate is
+    /// to add a value of its choice, independent of the secrets, to the two reduced products
+    /// (Genkin et al., STOC'14). Two things follow:
+    ///
+    /// - **A deviation in any gate whose output reaches an opened value, or a wrong share at
+    ///   either open of the check, aborts before any of `values` is opened**, except with
+    ///   probability at most `3/p` per check, about `2^-59` (below).
+    /// - **A wrong share at the final open of `values` always aborts too, and nothing is
+    ///   returned.** But that abort comes during the open: a corrupted party that waits for
+    ///   the honest shares has already learned the values, and the honest parties get
+    ///   nothing. Security with abort allows this; it is not fairness.
+    ///
+    /// The `3/p` is the sum of:
+    ///
+    /// - `1/p`: the first operand with a nonzero error satisfies `m = α·v` anyway, which
+    ///   means the adversary guessed `α`;
+    /// - `1/p`: the errors are nonzero but `Σ_j χ_j·(m_j − α·v_j) = 0`;
+    /// - `1/p`: the deviation in the `s·σ` reduce hits `−s·σ`, which means it guessed `s`.
+    ///
+    /// This is a selective abort, not guaranteed output delivery, and the construction has
+    /// not been externally reviewed (sq-qhy4). A dealer that deviates, or that shows `α` to a
+    /// corrupted party, is outside the model.
+    ///
+    /// ## What it does not cover
+    ///
+    /// - Opening a sharing any other way: reconstructing
+    ///   [`crate::authenticated::AuthenticatedShare::value_shares`] directly skips both the
+    ///   check and the strict open.
+    /// - A gate output that leaves the session unopened. Put it in `values`, or run
+    ///   [`Self::mac_check`] over it, before relying on it.
+    ///
+    /// ## Cost
+    ///
+    /// One coin toss, two masked opens and one reduce per **call**, however many gates and
+    /// values it covers (design §5), then the opens of `values`. Batch opens that do not
+    /// depend on each other into one call.
     pub fn mac_check_and_open(
         &mut self,
         values: &[crate::authenticated::AuthenticatedShare],
     ) -> Result<Vec<Fp>, MpcError> {
-        if values.is_empty() {
-            return Ok(Vec::new());
-        }
-        let t = self.dealer.threshold();
-        let n = self.dealer.parties();
-        // 1. Challenge coefficients χ_j, bound by Fiat–Shamir to the shares being
-        //    checked (so they are unavoidably derived AFTER those are fixed). The
-        //    transcript is simulator-private state — see `mac_check_challenges` for why
-        //    that is NOT a distributed public coin.
-        let chis = mac_check_challenges(n, t, values);
-
-        // 2./3. Build [σ] = Σ_j χ_j·[m_{y_j}] − (Σ_j χ_j·y_j)·[α] as a free local
-        //       linear combination, and accumulate the public y = Σ_j χ_j·y_j.
-        let mut sigma_shares: Vec<Share> =
-            (1..=n as u64).map(|x| Share { x, y: Fp::zero() }).collect();
-        let mut y_pub = Fp::zero();
-        let mut opened = Vec::with_capacity(values.len());
-        for (chi, av) in chis.iter().zip(values.iter()) {
-            // Open the value y_j (public on this path) and accumulate χ_j·y_j.
-            let y_j = self.dealer.reconstruct(av.value_shares())?;
-            opened.push(y_j);
-            y_pub = y_pub.add(chi.mul(y_j));
-            // Add χ_j·[m_{y_j}] into [σ].
-            let weighted_mac = scale(av.mac_shares(), *chi);
-            sigma_shares = add_shares(&sigma_shares, &weighted_mac)?;
-        }
-        // Subtract y·[α]: scale the session's secret-shared [α] by the PUBLIC y.
-        let y_alpha = scale(self.key.alpha_shares(), y_pub);
-        sigma_shares = sub_shares(&sigma_shares, &y_alpha)?;
-
-        // 4. Open σ — leakage-free (identically 0 when honest) — and check it is 0.
-        //    σ is a degree-`t` sharing (a linear combination of degree-`t` MAC
-        //    sharings and [α]), so we open it via the backend's robust degree-`t`
-        //    path: at the minimal n = 2t+1 (zero RS redundancy) this is plain
-        //    Lagrange and the σ == 0 check below is the SOLE detector (soundness from
-        //    the secret α); with redundancy (n > 2t+1) the robust path additionally
-        //    flags a degree-`t` inconsistency. Either way a tamper is caught.
-        //    This is the ONE σ open the whole batch shares (the §5 amortisation).
+        self.mac_check(values)?;
+        // A party that lies only now is still caught, because the strict open rejects its
+        // share. That is an abort too, so it kills the session; otherwise the caller could
+        // just open again.
+        let opened: Result<Vec<Fp>, MpcError> = values
+            .iter()
+            .map(|v| self.open_strict(OpenSite::Value, v.value_shares()))
+            .collect();
+        self.aborted = opened.is_err();
         #[cfg(test)]
-        {
-            self.sigma_opens += 1;
+        if let (Ok(opened), Some(check)) = (&opened, self.transcript.last_mut()) {
+            check.opened = opened.len();
         }
-        let sigma = self.dealer.reconstruct(&sigma_shares)?;
-        if sigma != Fp::zero() {
-            return Err(MpcError::MacCheckFailed {
-                // The opened σ is a function of the batch's values and the secret
-                // α; "non-zero" is the whole verdict, so the message carries the
-                // batch SIZE and the parameters and no opened quantity.
-                detail: format!(
-                    "batched IT-MAC check over {} value(s) opened a non-zero σ — a value, share, \
-                     or degree-reduce re-sharing on the authenticated path was tampered (caught at \
-                     n = {n}, t = {t}; soundness ≈ 1 − 2^-61 from the secret α, not RS redundancy)",
-                    values.len()
-                ),
-            });
-        }
-        Ok(opened)
+        opened
     }
 
-    /// The §2.5 batched MAC-check as a pure GATE — [`Self::mac_check_and_open`] with the
-    /// opened values discarded. `Ok(())` means every `[[y_j]]` in the batch is
-    /// MAC-consistent; the caller then opens what it needs.
+    /// The check of [`Self::mac_check_and_open`] without the opens: verify every recorded
+    /// multiplication operand and `values`, and open none of them.
     ///
-    /// Prefer [`Self::mac_check_and_open`] on any path that goes on to open one of the
-    /// checked values: it hands back the values the check actually covered, so the
-    /// value acted on cannot drift from the value verified, and it avoids opening each
-    /// `y_j` a second time. Use this form only when the batch is checked for its own
-    /// sake (nothing is opened afterwards). `[OPUS-4.8]`
+    /// Use it for values that must be known good but stay secret, such as outputs handed to
+    /// another protocol. `mac_check(&[])` verifies just the recorded operands; it is free
+    /// when there are none.
     pub fn mac_check(
         &mut self,
         values: &[crate::authenticated::AuthenticatedShare],
     ) -> Result<(), MpcError> {
-        self.mac_check_and_open(values).map(|_| ())
+        self.refuse_if_aborted()?;
+        let operands = std::mem::take(&mut self.pending);
+        if operands.is_empty() && values.is_empty() {
+            return Ok(());
+        }
+        // Any early return below leaves the session dead.
+        self.aborted = true;
+        self.verify_batch(&operands, values)?;
+        self.aborted = false;
+        Ok(())
+    }
+
+    /// Steps 1 to 5 of [`Self::mac_check_and_open`].
+    fn verify_batch(
+        &mut self,
+        operands: &[crate::authenticated::AuthenticatedShare],
+        values: &[crate::authenticated::AuthenticatedShare],
+    ) -> Result<(), MpcError> {
+        let t = self.dealer.threshold();
+        let n = self.dealer.parties();
+
+        // 1. The one-time mask for W.
+        let rho = self.dealer.draw_fp();
+        let auth_rho = self.authenticated_share(rho);
+
+        // 2. The public coin, tossed only now that every share under check is fixed.
+        let context = crate::coin::CoinContext {
+            parties: n,
+            threshold: t,
+            check_index: self.checks,
+            batch_len: operands.len() + values.len(),
+        };
+        self.checks += 1;
+        let chis = crate::coin::toss(context, self.dealer.rng.as_mut())?.coefficients();
+
+        // 3. W = Σ χ_j·v_j + ρ, and the matching combination of MACs.
+        let mut masked = auth_rho.value_shares().to_vec();
+        let mut macs = auth_rho.mac_shares().to_vec();
+        for (chi, av) in chis.iter().zip(operands.iter().chain(values)) {
+            masked = add_shares(&masked, &scale(av.value_shares(), *chi))?;
+            macs = add_shares(&macs, &scale(av.mac_shares(), *chi))?;
+        }
+        let w = self.open_strict(OpenSite::MaskedCombination, &masked)?;
+
+        // 4. [σ] = Σ χ_j·[m_j] + [m_ρ] − W·[α].
+        let sigma = sub_shares(&macs, &scale(self.key.alpha_shares(), w))?;
+
+        // 5. Open s·σ, never σ itself.
+        let s = self.dealer.draw_nonzero_fp();
+        let s_shares = self.dealer.share(s);
+        let masked_sigma = self
+            .dealer
+            .degree_reduce(&mul_shares_raw(&s_shares, &sigma)?)?;
+        let masked_sigma = self.open_strict(OpenSite::MaskedSigma, &masked_sigma)?;
+        #[cfg(test)]
+        self.transcript.push(CheckTranscript {
+            check_index: context.check_index,
+            chis,
+            masked_combination: w,
+            masked_sigma,
+            values: values.len(),
+            opened: 0,
+        });
+        if masked_sigma != Fp::zero() {
+            return Err(MpcError::MacCheckFailed {
+                // Sizes and public parameters only: no opened quantity.
+                detail: format!(
+                    "batched IT-MAC check over {} multiplication operand(s) and {} value(s) \
+                     opened a non-zero masked σ: a value, a MAC or a degree-reduce re-sharing on the authenticated \
+                     path was tampered with (n = {n}, t = {t}); none of these \
+                     values was opened and the session is dead",
+                    operands.len(),
+                    values.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Open a degree-`t` sharing, aborting on any inconsistent share. `site` only tells the
+    /// tests which open this is, so they can make parties lie at exactly that one.
+    fn open_strict(&self, site: OpenSite, shares: &[Share]) -> Result<Fp, MpcError> {
+        #[cfg(test)]
+        let lied = match self.lie {
+            Some((at, lie)) if at == site => lie(shares),
+            _ => shares.to_vec(),
+        };
+        #[cfg(test)]
+        let shares = &lied[..];
+        #[cfg(not(test))]
+        let _ = site;
+        crate::robust::reconstruct_strict(shares, self.dealer.threshold())
+    }
+
+    /// An aborted session does nothing more.
+    fn refuse_if_aborted(&self) -> Result<(), MpcError> {
+        if self.aborted {
+            return Err(MpcError::Protocol(
+                "this MAC session aborted on an earlier check; start a new session with a \
+                 fresh key and fresh sharings"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// **Test-only.** How many `σ` opens this session has spent on batched MAC-checks
-    /// — one per [`Self::mac_check_and_open`] call over a NON-empty batch, regardless
-    /// of the batch size. It exists so the amortisation acceptance (a single batched
+    /// — one per check that had anything to verify, regardless of the batch size. It exists so the amortisation acceptance (a single batched
     /// check covers `|L|·|R|` equality opens) is MEASURED against the real code path
     /// rather than asserted in prose.
     #[cfg(test)]
     pub(crate) fn sigma_opens_for_test(&self) -> u64 {
-        self.sigma_opens
+        self.transcript.len() as u64
+    }
+
+    /// **Test-only.** For each check so far, how many of the caller's values it covered and
+    /// how many it then opened. An open that skips the check, or a check that leaves out the
+    /// value about to be opened, shows up as a missing or zero entry.
+    #[cfg(test)]
+    pub(crate) fn values_checked_and_opened_for_test(&self) -> Vec<(usize, usize)> {
+        self.transcript
+            .iter()
+            .map(|check| (check.values, check.opened))
+            .collect()
+    }
+
+    /// **Test-only.** What the most recent batched check made public.
+    #[cfg(test)]
+    pub(crate) fn last_check_for_test(&self) -> &CheckTranscript {
+        self.transcript.last().expect("a batched check has run")
     }
 
     /// **Test-only.** The cleartext session MAC key `α`, so tests can verify the
@@ -1207,118 +1323,6 @@ impl MacSession<'_> {
     pub(crate) fn alpha_shares_for_test(&self) -> Vec<Share> {
         self.key.shares_for_test()
     }
-}
-
-/// Domain-separation tag for the §2.5 batched MAC-check challenge. Versioned and
-/// fixed: changing it changes every derived challenge (which is harmless — the coin is
-/// re-derived from scratch on each check — but it must never collide with another
-/// hash use in the crate, e.g. [`crate::term_encode::DOMAIN_TAG`]).
-pub(crate) const MAC_CHECK_DOMAIN_TAG: &[u8] = b"sparq-mpc/mac-check-challenge/v1\0";
-
-/// [OPUS-4.8] sq-km34.4 — the challenge coefficients `χ_1..χ_k ∈ F_p` for the §2.5
-/// batched MAC-check, derived by Fiat–Shamir from a domain-separated transcript of the
-/// share vectors being checked.
-///
-/// ## SCOPE: a SIMULATED coin under the trusted dealer, not a distributed public coin
-///
-/// The design (§2.5 step 2) wants the `χ_j` to be a public coin derived AFTER the shares
-/// are fixed, so a deviating party cannot adapt its tampering to the challenge. Hashing
-/// the (already-fixed) `[[y_j]]` delivers the *after* half **structurally**: the coin is a
-/// deterministic function of exactly the shares under check, so it cannot precede them and
-/// any tamper re-randomises it — where a draw from the dealer's private masking CSPRNG
-/// achieved that only by call ORDERING. That is the whole of what this function buys.
-///
-/// It does **not** deliver the *public* half, and no such claim is made here. The
-/// transcript is the COMPLETE value and MAC share vectors, which exist in one place only
-/// because [`ShamirDealer`] is an in-process simulation of all `n` parties. In a real
-/// deployment party `i` holds its own `(x_i, y_i)` and nothing else: the full vectors are
-/// dealer-private state, not public transcript data, and broadcasting them would
-/// reconstruct the opened values and expose MAC-sharing material. So this coin is **not
-/// something `n` real parties could jointly derive, and it does not remove the trusted
-/// dealer** — the trusted-dealer simulation is precisely the trust model it is scoped to,
-/// and the tests below exercise it with one [`MacSession`] holding every share.
-///
-/// Making the coin genuinely public needs a protocol this crate does not implement: each
-/// party broadcasts a binding commitment to its own fixed shares (or the parties run a
-/// commit-then-reveal coin toss), then `χ = H(commitments)`, with specified broadcast,
-/// verification and abort behaviour. That is a DIFFERENT transcript carrying its own
-/// soundness argument — not a re-labelling of this one.
-///
-/// ## Grinding: what the bound actually is
-///
-/// For deviations `δ_{y,j}` / `δ_{m,j}` on the value and MAC sharings the check quantity
-/// is `σ = Σ_j χ_j·(δ_{m,j} − α·δ_{y,j})`. It is **not** true that testing a candidate
-/// `χ` always requires the secret `α`: for the value-only deviation class (`δ_m = 0` —
-/// the Hole-2 tamper, and exactly what `tamper_value` injects in the tests below) this
-/// collapses to `σ = −α·Σ_j χ_j·δ_{y,j}`, so `σ = 0` iff `Σ_j χ_j·δ_{y,j} = 0`. That is a
-/// condition on the `χ` and the attacker's OWN `δ`, testable with no knowledge of `α`.
-///
-/// So `≥ 1 − 1/p ≈ 1 − 2^{−61}` is the bound against a deviation fixed BEFORE `χ` is
-/// known. Binding `χ` to the shares makes the coin and the deviation co-determined, so an
-/// adversary free to re-choose `δ` and re-evaluate `H` is grinding: each trial costs one
-/// hash plus `k` multiplications and cancels with probability `≈ 1/p`, i.e. `≈ p ≈ 2^61`
-/// expected trials. In this 61-bit field that is a COMPUTATIONAL bound, not the
-/// information-theoretic one §2.5 states, and `2^61` is not a comfortable margin.
-///
-/// It does not bite as used here — the simulation has no party that could grind; test
-/// deviations are injected non-adaptively. But it is a live constraint on the distributed
-/// protocol sketched above, which must make each party's contribution BINDING before `χ`
-/// is derived (what commit-then-challenge is for) rather than inherit this transcript.
-/// Nothing here is externally audited — sq-qhy4; the MPC estate is research-grade and
-/// semi-honest outside this authenticated path.
-///
-/// The `χ_j` are uniform over ALL of `F_p`, zero included: a `χ_j = 0` drops value `j`
-/// from that check, which is exactly the `1/p` term already inside the soundness bound
-/// (forcing them nonzero would skew the distribution the bound is stated over).
-pub(crate) fn mac_check_challenges(
-    n: usize,
-    t: usize,
-    values: &[crate::authenticated::AuthenticatedShare],
-) -> Vec<Fp> {
-    use sha2::{Digest, Sha512};
-
-    /// Absorb one share vector: its length, then each `(x, y)` as fixed-width
-    /// big-endian words. Length-prefixing keeps the transcript unambiguous (two
-    /// different share layouts can never serialise to the same bytes).
-    fn absorb(hasher: &mut Sha512, shares: &[Share]) {
-        hasher.update((shares.len() as u64).to_be_bytes());
-        for s in shares {
-            hasher.update(s.x.to_be_bytes());
-            hasher.update(s.y.value().to_be_bytes());
-        }
-    }
-
-    // The transcript root commits to the whole batch: the protocol parameters, the
-    // batch size, and BOTH halves ([y_j] and [α·y_j]) of every authenticated sharing.
-    let mut transcript = Sha512::new();
-    transcript.update(MAC_CHECK_DOMAIN_TAG);
-    transcript.update((n as u64).to_be_bytes());
-    transcript.update((t as u64).to_be_bytes());
-    transcript.update((values.len() as u64).to_be_bytes());
-    for av in values {
-        absorb(&mut transcript, av.value_shares());
-        absorb(&mut transcript, av.mac_shares());
-    }
-    let root = transcript.finalize();
-
-    // Expand the root into one challenge per value. Each χ_j depends on the WHOLE
-    // batch (via the root), so tampering with any single [[y_j]] re-randomises every
-    // coefficient — an adversary cannot hold the other challenges fixed while it
-    // searches for a favourable one.
-    (0..values.len())
-        .map(|j| {
-            let mut h = Sha512::new();
-            h.update(MAC_CHECK_DOMAIN_TAG);
-            h.update(&root[..]);
-            h.update((j as u64).to_be_bytes());
-            let digest = h.finalize();
-            // 128 bits reduced mod the 61-bit p: statistically uniform over F_p, the
-            // same fold `crate::term_encode` uses.
-            let mut be = [0u8; 16];
-            be.copy_from_slice(&digest[..16]);
-            Fp::new((u128::from_be_bytes(be) % (crate::field::P as u128)) as u64)
-        })
-        .collect()
 }
 
 /// Evaluate a polynomial (coeffs low-to-high) at `x` by Horner's method.
@@ -2875,9 +2879,9 @@ mod tests {
     //       σ-open counter, not by prose;
     //   (b) a tamper anywhere in that batch ABORTS, and aborts *before* any opened
     //       value reaches the caller.
-    // Plus the binding property: the challenges are derived by Fiat–Shamir from the
-    // already-fixed shares. (These are centralized-simulation tests — one MacSession
-    // holds every share — so they say nothing about a distributed public coin.)
+    // The gate tests after them cover the other half of the check: every multiplication
+    // operand is verified, in both slots, before anything is opened. The coin itself is
+    // tested in `crate::coin`.
 
     /// Build the `|L|·|R|` authenticated masked products an all-pairs hidden-value join
     /// opens — `[[m_ij]] = [[l_i − r_j]] · [[mask_ij]]`, whose opened `m_ij` is `0`
@@ -3005,57 +3009,12 @@ mod tests {
         }
     }
 
-    /// The challenge is **Fiat–Shamir over the fixed shares**: deterministic given the
-    /// batch, and re-randomised by any tamper (so the challenge cannot precede the shares
-    /// it authenticates). That BINDING is all this pins — it is derived from the whole
-    /// share vectors, which only the trusted-dealer simulation holds, so it deliberately
-    /// asserts NOTHING about `n` real parties agreeing on `χ`; that would need the
-    /// commit-then-challenge protocol `mac_check_challenges` scopes out.
-    #[test]
-    fn mac_check_challenges_are_bound_to_the_fixed_shares() {
-        let backend = ShamirBackend::new_seeded(5, 0xC0DE).unwrap();
-        let mut dealer = backend.dealer();
-        let mut session = dealer.new_mac_session();
-        let batch: Vec<_> = [3u64, 5, 8]
-            .iter()
-            .map(|&v| session.authenticated_share(Fp::new(v)))
-            .collect();
-
-        let chis = mac_check_challenges(5, 2, &batch);
-        assert_eq!(chis.len(), batch.len(), "one challenge per value");
-        assert_eq!(
-            chis,
-            mac_check_challenges(5, 2, &batch),
-            "the coin must be a deterministic function of the fixed shares"
-        );
-
-        // Any tamper re-randomises the WHOLE challenge vector — an adversary cannot
-        // hold the other coefficients fixed while searching for a favourable one.
-        let mut tampered = batch.clone();
-        tampered[1] = tamper_value(&tampered[1], 1);
-        let chis_tampered = mac_check_challenges(5, 2, &tampered);
-        assert_ne!(
-            chis, chis_tampered,
-            "changing a share must change the Fiat–Shamir challenges"
-        );
-        assert_ne!(
-            chis[0], chis_tampered[0],
-            "the challenges are derived from a root over the whole batch, so even an \
-             untouched value's coefficient moves"
-        );
-
-        // Domain/parameter separation: the same shares under different (n, t) give a
-        // different coin, so a transcript cannot be replayed across parameterisations.
-        assert_ne!(chis, mac_check_challenges(5, 1, &batch));
-        assert_ne!(chis, mac_check_challenges(7, 2, &batch));
-    }
-
     /// **The random challenge has to be REAL.** Two tampers that cancel — pair `i`
     /// shifted by `+δ` and pair `j` by `−δ` — contribute `−α·(χ_i·δ − χ_j·δ)` to `σ`.
     /// Under an unweighted sum (`χ ≡ 1`) that is identically `0` and the batched check
     /// is FOOLED; under the §2.5 random challenges it is `−α·δ·(χ_i − χ_j) ≠ 0` except
     /// with probability `≈ 1/p`. This is the test that pins `mac_check_and_open` to the
-    /// actual [`mac_check_challenges`] coin rather than to any constant weighting.
+    /// tossed coin rather than to any constant weighting.
     #[test]
     fn cancelling_tampers_are_caught_because_the_challenges_are_random() {
         let left = [4u64, 5, 6];
@@ -3122,11 +3081,10 @@ mod tests {
         // The tampering delta itself must not survive into the message either.
         assert!(!text.contains("12345"), "{}", text);
 
-        // Every number the detail renders is a public parameter: the batch size,
-        // the party count, the threshold, and the digits of the `1 - 2^-61`
-        // soundness bound. An opened field element is ~61 bits wide and would not
-        // be among them.
-        let permitted: Vec<String> = [batch, backend.parties(), backend.threshold(), 61, 2, 1]
+        // Every number the detail renders is a public parameter: the operand count (two
+        // per product), the batch size, the party count and the threshold. An opened field
+        // element is ~61 bits wide and would not be among them.
+        let permitted: Vec<String> = [2 * batch, batch, backend.parties(), backend.threshold()]
             .iter()
             .map(|v| v.to_string())
             .collect();
@@ -3149,10 +3107,293 @@ mod tests {
             }
         }
         assert!(
-            detail.contains("non-zero σ"),
+            detail.contains("non-zero masked σ"),
             "the verdict is still named: {}",
             detail
         );
+    }
+
+    // ---- #4153: every multiplication gate is verified on BOTH operands ----------
+
+    /// Shift the honest value of `av` by `delta`, MAC untouched: the state a deviating
+    /// party leaves behind when it adds to a value re-sharing.
+    fn shifted(
+        av: &crate::authenticated::AuthenticatedShare,
+        delta: Fp,
+    ) -> crate::authenticated::AuthenticatedShare {
+        crate::authenticated::AuthenticatedShare::new(
+            add_constant(av.value_shares(), delta),
+            av.mac_shares().to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn assert_mac_abort<T: std::fmt::Debug>(got: Result<T, MpcError>, what: &str) {
+        assert!(
+            matches!(got, Err(MpcError::MacCheckFailed { .. })),
+            "{what}: expected MacCheckFailed, got {got:?}"
+        );
+    }
+
+    /// A single corrupted party deviates inside one gate; the wrong product is then fed to
+    /// a production `auth_mul` in either operand slot, and only that gate's output is
+    /// opened. Every placement and every combination of deviations aborts, including the
+    /// second slot, where the output's own MAC matches its wrong value.
+    #[test]
+    fn a_wrong_product_aborts_from_either_operand_slot() {
+        for n in [3usize, 4, 5, 6, 7] {
+            for (value_delta, mac_delta) in [(123u64, 0u64), (0, 456), (123, 456)] {
+                for second_slot in [false, true] {
+                    let backend = ShamirBackend::new_seeded(n, 0x4153 + value_delta).unwrap();
+                    let mut dealer = backend.dealer();
+                    let mut session = dealer.new_mac_session();
+                    let [x, y, z] = [6u64, 7, 8].map(|v| session.authenticated_share(Fp::new(v)));
+                    let xy = session
+                        .auth_mul_with_both_reduces_tampered_for_test(
+                            &x,
+                            &y,
+                            0,
+                            Fp::new(value_delta),
+                            Fp::new(mac_delta),
+                        )
+                        .unwrap();
+                    let out = if second_slot {
+                        session.auth_mul(&z, &xy).unwrap()
+                    } else {
+                        session.auth_mul(&xy, &z).unwrap()
+                    };
+                    assert_mac_abort(
+                        session.mac_check_and_open(&[out]),
+                        &format!("n={n} δ_v={value_delta} δ_m={mac_delta} second={second_slot}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the check aborts must not depend on the *other* operand's secret value.
+    /// With `y = 0` an error in `x` vanishes from the output (`ε·0`), so a check on outputs
+    /// alone would pass exactly when `y = 0` and leak that.
+    #[test]
+    fn the_abort_does_not_depend_on_the_other_operand() {
+        for other in [0u64, 1, 99] {
+            for second_slot in [false, true] {
+                let backend = ShamirBackend::new_seeded(5, 0x5E1F + other).unwrap();
+                let mut dealer = backend.dealer();
+                let mut session = dealer.new_mac_session();
+                let bad = shifted(&session.authenticated_share(Fp::new(4)), Fp::one());
+                let other_share = session.authenticated_share(Fp::new(other));
+                let out = if second_slot {
+                    session.auth_mul(&other_share, &bad).unwrap()
+                } else {
+                    session.auth_mul(&bad, &other_share).unwrap()
+                };
+                assert_mac_abort(
+                    session.mac_check_and_open(&[out]),
+                    &format!("other={other} second={second_slot}"),
+                );
+            }
+        }
+    }
+
+    /// A square hands `auth_mul` the same operand twice, and it is still recorded.
+    #[test]
+    fn a_wrong_operand_of_a_square_aborts() {
+        let backend = ShamirBackend::new_seeded(5, 0x50_4A).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let bad = shifted(&session.authenticated_share(Fp::new(4)), Fp::one());
+        let square = session.auth_mul(&bad, &bad).unwrap();
+        assert_mac_abort(session.mac_check_and_open(&[square]), "square");
+    }
+
+    /// Honest chains pass at every party count, odd and even, and open to the right value.
+    #[test]
+    fn honest_gates_pass_at_every_party_count() {
+        for n in 2usize..=9 {
+            let backend = ShamirBackend::new_seeded(n, 0x600D + n as u64).unwrap();
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            let [x, y, z] = [6u64, 7, 0].map(|v| session.authenticated_share(Fp::new(v)));
+            let xy = session.auth_mul(&x, &y).unwrap();
+            let xyy = session.auth_mul(&xy, &y).unwrap();
+            let zero = session.auth_mul(&xyy, &z).unwrap();
+            assert_eq!(
+                session.mac_check_and_open(&[xy, xyy, zero]).unwrap(),
+                [42, 294, 0].map(Fp::new),
+                "n = {n}"
+            );
+        }
+    }
+
+    /// `mac_check(&[])` verifies the recorded operands. It is not a no-op while a gate is
+    /// unverified, and it is free once they all are.
+    #[test]
+    fn the_empty_check_still_verifies_recorded_gates() {
+        let backend = ShamirBackend::new_seeded(5, 0xE0E0).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let x = session.authenticated_share(Fp::new(3));
+        session.auth_mul(&x, &x).unwrap();
+        session.mac_check(&[]).unwrap();
+        assert_eq!(session.sigma_opens_for_test(), 1);
+        session.mac_check(&[]).unwrap();
+        assert_eq!(session.sigma_opens_for_test(), 1, "nothing left to verify");
+
+        session.auth_mul(&x, &shifted(&x, Fp::one())).unwrap();
+        assert_mac_abort(session.mac_check(&[]), "gate-only check");
+    }
+
+    /// Parties 1 and 2 of 5 (`t = 2`) shift their shares by a multiple of
+    /// `(x − 4)(x − 5)`, which vanishes at parties 4 and 5, so that the error-correcting open
+    /// accepts `target` and blames honest party 3.
+    fn steer_to(shares: &[Share], target: Fp) -> Vec<Share> {
+        let truth = crate::robust::reconstruct_strict(shares, 2).unwrap();
+        let c = target.sub(truth).mul(Fp::new(20).inv());
+        let mut lying = shares.to_vec();
+        lying[0].y = lying[0].y.add(c.mul(Fp::new(12)));
+        lying[1].y = lying[1].y.add(c.mul(Fp::new(6)));
+        assert_eq!(
+            crate::robust::reconstruct_robust(&lying, 2).unwrap(),
+            target,
+            "the correcting open is steered"
+        );
+        lying
+    }
+
+    /// The check fails, and two parties lie so that `s·σ` would open as zero.
+    #[test]
+    fn lies_about_the_masked_sigma_cannot_pass_a_failing_check() {
+        let backend = ShamirBackend::new_seeded(5, 0x4153_5160).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let bad = shifted(&session.authenticated_share(Fp::new(4)), Fp::one());
+        session.lie = Some((OpenSite::MaskedSigma, |s| steer_to(s, Fp::zero())));
+        assert!(matches!(
+            session.mac_check_and_open(&[bad]),
+            Err(MpcError::Tampered { .. })
+        ));
+    }
+
+    /// The check passes, and two parties lie only at the open that follows, to flip a `0`
+    /// to a `1`. The value is not returned, and the session is dead.
+    #[test]
+    fn a_lie_at_the_final_open_kills_the_session() {
+        let backend = ShamirBackend::new_seeded(5, 0x4153_000F).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let verdict = session.authenticated_share(Fp::zero());
+        session.lie = Some((OpenSite::Value, |s| steer_to(s, Fp::one())));
+        assert!(matches!(
+            session.mac_check_and_open(std::slice::from_ref(&verdict)),
+            Err(MpcError::Tampered { .. })
+        ));
+        session.lie = None;
+        assert!(
+            matches!(
+                session.mac_check_and_open(&[verdict]),
+                Err(MpcError::Protocol(m)) if m.contains("aborted")
+            ),
+            "an honest retry must be refused"
+        );
+    }
+
+    /// Each check of a session binds its coin to a fresh index.
+    #[test]
+    fn successive_checks_bind_successive_indices() {
+        let backend = ShamirBackend::new_seeded(3, 0x1DE).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let x = session.authenticated_share(Fp::new(3));
+        for index in 0..3 {
+            session.mac_check(std::slice::from_ref(&x)).unwrap();
+            assert_eq!(session.last_check_for_test().check_index, index);
+        }
+    }
+
+    /// An abort is final. Otherwise a caller could drop the bad gate and check again.
+    #[test]
+    fn an_aborted_session_refuses_everything() {
+        let backend = ShamirBackend::new_seeded(5, 0xDEAD).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let good = session.authenticated_share(Fp::new(3));
+        session.auth_mul(&good, &shifted(&good, Fp::one())).unwrap();
+        assert_mac_abort(session.mac_check(&[]), "first check");
+
+        let dead = |e: MpcError| matches!(e, MpcError::Protocol(m) if m.contains("aborted"));
+        assert!(dead(session.mac_check(&[]).unwrap_err()));
+        assert!(dead(
+            session
+                .mac_check_and_open(std::slice::from_ref(&good))
+                .unwrap_err()
+        ));
+        assert!(dead(session.auth_mul(&good, &good).unwrap_err()));
+    }
+
+    /// Two corrupted parties of five make a gate use `v + δ`, then lie about their shares
+    /// when the check opens its masked combination. The error-correcting open would settle
+    /// on `v`, blame an honest party, and pass the check. The strict open aborts.
+    #[test]
+    fn coordinated_lies_at_the_check_cannot_cancel_a_deviation() {
+        let backend = ShamirBackend::new_seeded(5, 0x7E11).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let honest = session.authenticated_share(Fp::new(1000));
+
+        // q(x) = (x − 4)(x − 5) vanishes at parties 4 and 5 and has q(0) = 20. Every party
+        // holds v + 20; parties 1 and 2 then report v + 20 − q(x).
+        let mut lying = add_constant(honest.value_shares(), Fp::new(20));
+        lying[0].y = lying[0].y.sub(Fp::new(12));
+        lying[1].y = lying[1].y.sub(Fp::new(6));
+        let corrected = crate::robust::reconstruct_robust_attributed(&lying, 2).unwrap();
+        assert_eq!(
+            (corrected.secret, corrected.cheaters),
+            (Fp::new(1000), vec![3]),
+            "the correcting open hides the deviation and blames honest party 3"
+        );
+
+        // The combination is linear, so the lie survives the random coefficient.
+        session.pending.push(
+            crate::authenticated::AuthenticatedShare::new(lying, honest.mac_shares().to_vec())
+                .unwrap(),
+        );
+        assert!(matches!(
+            session.mac_check(&[]),
+            Err(MpcError::Tampered { .. })
+        ));
+        assert!(session.mac_check(&[]).is_err(), "and the session is dead");
+    }
+
+    /// Neither open of the check reveals what it combines: `W` carries the one-time mask
+    /// `ρ`, and a failing check shows `s·σ`, not `σ`.
+    #[test]
+    fn the_checks_two_opens_are_masked() {
+        let backend = ShamirBackend::new_seeded(5, 0x3A5C).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let alpha = session.alpha_for_test();
+        let (x, y) = (Fp::new(5), Fp::new(9));
+        let auth_x = session.authenticated_share(x);
+        let auth_y = session.authenticated_share(y);
+
+        // Honest: W is not Σ χ_j·v_j, and the second open is zero.
+        session.auth_mul(&auth_x, &auth_y).unwrap();
+        session.mac_check(&[]).unwrap();
+        let check = session.last_check_for_test();
+        assert_eq!(check.chis.len(), 2, "one coefficient per operand");
+        let unmasked = check.chis[0].mul(x).add(check.chis[1].mul(y));
+        assert_ne!(check.masked_combination, unmasked);
+        assert_eq!(check.masked_sigma, Fp::zero());
+
+        // Tampered: σ = −α·χ_2·δ, and that is not what gets opened.
+        let delta = Fp::new(77);
+        session.auth_mul(&auth_x, &shifted(&auth_y, delta)).unwrap();
+        assert_mac_abort(session.mac_check(&[]), "tampered operand");
+        let check = session.last_check_for_test();
+        let sigma = alpha.mul(check.chis[1]).mul(delta).neg();
+        assert_ne!(check.masked_sigma, Fp::zero());
+        assert_ne!(check.masked_sigma, sigma);
     }
 }
 
