@@ -7,7 +7,8 @@
 //!    action, its `target` and `assignee` (if specified) agree with the request,
 //!    and every one of its [`Constraint`]s is satisfied by the request context.
 //! 2. A [`Permission`] grants access iff it matches **and** all of its
-//!    [`Duty`]s are discharged (reported in the request context).
+//!    [`Duty`]s are discharged (reported in the request context). A caller can ask for the
+//!    looser reading, in which only a *violated* duty denies: [`decide_with_duties`].
 //! 3. A [`Prohibition`] that matches **overrides** any permission (it "carves
 //!    out" a forbidden sub-set — ODRL Formal Semantics §conflict).
 //! 4. **Fail-closed default:** no matching+discharged permission, OR any matching
@@ -93,6 +94,11 @@ pub struct Request {
     /// (e.g. `odrl:anonymize`, a custom `proveAttestation`). A permission with an
     /// undischarged duty is denied.
     pub discharged_duties: BTreeSet<String>,
+    /// The set of duty *action* IRIs the caller asserts have been violated: not merely
+    /// undischarged so far, but no longer dischargeable. Under either [`DutyMode`] a
+    /// permission carrying such a duty is denied, even if the duty is also reported
+    /// discharged.
+    pub violated_duties: BTreeSet<String>,
     /// The **subsumption** evidence the request supplies: the *transitive closure* of
     /// `(narrower, broader)` pairs — `narrower ⊑ broader`, i.e. the stated value
     /// `narrower` IS-A / is-part-of the broader value. Used for the two taxonomic
@@ -165,6 +171,12 @@ impl Request {
     /// Mark a duty action IRI as discharged (chainable).
     pub fn discharge(mut self, duty_action: impl Into<String>) -> Request {
         self.discharged_duties.insert(duty_action.into());
+        self
+    }
+
+    /// Mark a duty action IRI as violated (chainable).
+    pub fn violate(mut self, duty_action: impl Into<String>) -> Request {
+        self.violated_duties.insert(duty_action.into());
         self
     }
 
@@ -475,8 +487,8 @@ pub struct Decision {
     /// blocked by an unmet duty/constraint) on a DENY.
     pub matched_rules: Vec<String>,
     /// Human-readable explanations of why a candidate permission did *not* grant
-    /// (unmet constraint, undischarged duty, overriding prohibition). Empty on a
-    /// clean ALLOW with no caveats.
+    /// (unmet constraint, undischarged duty, overriding prohibition). Empty on an ALLOW,
+    /// except that a [`DutyMode::UnlessViolated`] grant lists the duties still owed.
     pub unmet_constraints: Vec<String>,
     /// The grant itself, present exactly when `allow` is true.
     pub permit: Option<Permit>,
@@ -513,6 +525,25 @@ impl Decision {
     }
 }
 
+/// How a duty whose state the request does not report bears on the permission it is
+/// attached to. ODRL leaves this open; the choice is the caller's, per decision, through
+/// [`decide_with_duties`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DutyMode {
+    /// The permission grants only once every duty is reported discharged. [`decide`], and
+    /// every enforcement path built on it, uses this.
+    #[default]
+    RequireDischarged,
+    /// The permission grants unless a duty is reported violated: a duty is an obligation
+    /// the grant creates, not a condition for it.
+    ///
+    /// **This is not fail-closed.** A duty nobody reports on does not stop the grant, so use
+    /// it only where something else watches the duties and reports violations. A grant made
+    /// this way names each duty still owed in [`Decision::unmet_constraints`], and is never
+    /// [`lasting`](Permit::lasting).
+    UnlessViolated,
+}
+
 /// Evaluate `policy` against `request`; the same as [`decide`].
 pub fn evaluate(policy: &ValidatedPolicy, request: &Request) -> Decision {
     decide(policy, request)
@@ -540,6 +571,33 @@ pub fn evaluate(policy: &ValidatedPolicy, request: &Request) -> Decision {
 /// assert!(!d.allow);
 /// ```
 pub fn decide(policy: &ValidatedPolicy, request: &Request) -> Decision {
+    decide_with_duties(policy, request, DutyMode::RequireDischarged)
+}
+
+/// [`decide`] with an explicit reading of duties whose state is unknown. Everything else,
+/// prohibitions and the declared conflict strategy included, is decided the same way.
+///
+/// # Examples
+///
+/// ```
+/// use sparq_policy::{decide, decide_with_duties, parse_policy_str, DutyMode, Request};
+/// let policy = parse_policy_str(r#"
+/// @prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+/// <urn:p> a odrl:Set ; odrl:permission [ odrl:action odrl:read ; odrl:target <urn:t> ;
+///     odrl:duty [ odrl:action odrl:inform ] ] .
+/// "#, "turtle").unwrap();
+/// let read = Request::new("http://www.w3.org/ns/odrl/2/read").on("urn:t");
+///
+/// // Nobody has said whether the duty was done.
+/// assert!(!decide(&policy, &read).allow);
+/// let granted = decide_with_duties(&policy, &read, DutyMode::UnlessViolated);
+/// assert!(granted.allow);
+/// assert_eq!(granted.unmet_constraints.len(), 1, "the duty is still owed");
+///
+/// let violated = read.violate("http://www.w3.org/ns/odrl/2/inform");
+/// assert!(!decide_with_duties(&policy, &violated, DutyMode::UnlessViolated).allow);
+/// ```
+pub fn decide_with_duties(policy: &ValidatedPolicy, request: &Request, duties: DutyMode) -> Decision {
     let req_action = Action(request.action.clone());
 
     // 0. A conflict strategy this engine cannot honour decides nothing (fail-closed).
@@ -579,7 +637,7 @@ pub fn decide(policy: &ValidatedPolicy, request: &Request) -> Decision {
         return Decision::deny(blocking, why);
     }
 
-    // 2. Find a permission that matches AND has all duties discharged.
+    // 2. Find a permission that matches AND whose duties do not stand in the way.
     let mut caveats: Vec<String> = Vec::new();
     for rule in &policy.permissions {
         let m = rule_matches(rule, request, &req_action);
@@ -587,23 +645,27 @@ pub fn decide(policy: &ValidatedPolicy, request: &Request) -> Decision {
             caveats.extend(m.reasons);
             continue;
         }
-        // Matched — now require every duty discharged. A duty's own constraints are
-        // not evaluated, so a constrained duty is never provably discharged.
-        let undischarged: Vec<&str> = rule
+        // Matched — now its duties. A duty's own constraints are not evaluated, so a
+        // constrained duty is never provably discharged.
+        let owed: Vec<String> = rule
             .duties
             .iter()
             .filter(|d| !duty_discharged(d, request))
-            .map(|d| d.action.0.as_str())
+            .map(|d| format!("permission {} requires undischarged duty {}", rule.id, d.action.0))
             .collect();
-        if undischarged.is_empty() {
-            return Decision::grant(rule, request, static_grant(policy, rule, request));
+        let granted = match duties {
+            DutyMode::RequireDischarged => owed.is_empty(),
+            DutyMode::UnlessViolated => {
+                !rule.duties.iter().any(|d| request.violated_duties.contains(&d.action.0))
+            }
+        };
+        if granted {
+            let mut decision =
+                Decision::grant(rule, request, static_grant(policy, rule, request));
+            decision.unmet_constraints = owed;
+            return decision;
         }
-        for a in undischarged {
-            caveats.push(format!(
-                "permission {} requires undischarged duty {a}",
-                rule.id
-            ));
-        }
+        caveats.extend(owed);
     }
 
     // 3. No grant → DENY (fail-closed).
@@ -642,10 +704,12 @@ fn static_grant(policy: &Policy, rule: &Rule, request: &Request) -> bool {
         && policy.prohibitions.is_empty()
 }
 
-/// Whether `request` reports `duty` discharged. A duty's own constraints are not
-/// evaluated, so a constrained duty is never provably discharged.
+/// Whether `request` reports `duty` discharged, and not violated. A duty's own constraints
+/// are not evaluated, so a constrained duty is never provably discharged.
 pub fn duty_discharged(duty: &crate::model::Duty, request: &Request) -> bool {
-    duty.constraints.is_empty() && request.discharged_duties.contains(&duty.action.0)
+    duty.constraints.is_empty()
+        && request.discharged_duties.contains(&duty.action.0)
+        && !request.violated_duties.contains(&duty.action.0)
 }
 
 /// The first [`Prohibition`](crate::model::Rule) in `policy` that **applies** to
