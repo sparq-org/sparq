@@ -192,12 +192,12 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
   deterministic SplitMix64 is reachable only behind a test-only feature gate, so
   the real protocol's masks are unpredictable.
 - **Configurability (Jesse's requirement):** the trust model is a property of
-  the chosen `MpcBackend` value (`BackendInfo::trust_model`), never hardcoded in
-  the join/proof layer. A dishonest-majority (SPDZ/MASCOT) backend slots in
-  behind the SAME trait — adds preprocessing (Beaver triples + MACs) and a
-  MAC-check before opening, changes only `type Share`, leaves
-  `share_private_input`/`run_secure`/`reconstruct_disclosed` SIGNATURES and all
-  callers untouched. Documented in `backend.rs`.
+  the chosen `MpcBackend` value (`BackendInfo::trust_model`). A dishonest-majority
+  (SPDZ/MASCOT) backend fits behind the SAME trait — adds preprocessing (Beaver
+  triples + MACs) and a MAC-check before opening, changes `type Share`, leaves the
+  `share_private_input`/`run_secure`/`reconstruct_disclosed` SIGNATURES untouched.
+  The trait covers only the sum: joins, comparisons and paths take Shamir types
+  and would have to be ported. Documented in `backend.rs`.
 - **Feasibility envelope (honest — minutes, not seconds):** one multiplication
   round per candidate pair → `|L|·|R|` secure equality tests for the join; the
   all-pairs structure IS the cost center the literature flags (ORQ SOSP'25: TPC-H

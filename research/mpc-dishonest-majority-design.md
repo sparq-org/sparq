@@ -65,9 +65,9 @@ Differences from the authenticated Shamir share that exists (`AuthenticatedShare
 | `run_secure` (`:830`) | Fits. It is specified as a sum, which stays local. It has no multiplication, so it would never use a triple. |
 | `reconstruct_disclosed` (`:839`) | Fits. The MAC check runs inside, and a failed check is an error. |
 
-The trait therefore covers only the aggregate. The module documentation says that a new backend
-"touches NO caller" (`backend.rs:43-46`). That holds for callers of these five methods. It does not
-hold for the operators below, which take concrete Shamir types.
+The trait therefore covers only the aggregate. Callers of these five methods need no change for a new
+backend. The operators below do, because they take concrete Shamir types. (The module documentation
+of `backend.rs` said that no caller is touched. It is corrected.)
 
 ### 3.2 The operators
 
@@ -240,7 +240,9 @@ Two mismatches in the existing types matter more than the new fields:
    `SecurityRequirement::dishonest_majority_malicious()` (`backend.rs:1115`) asks for *identifiable*
    abort and for attribution of the cheater. SPDZ gives neither. A correct SPDZ backend would be
    refused. Add a second constructor, `dishonest_majority_malicious_with_abort()`, with the floor
-   `Abort(Selective)`, and keep the stricter one.
+   `Abort(Selective)`, and keep the stricter one. The floor stays because a caller may rely on
+   attribution. The documentation of the constructor now says this, and shows how to state the weaker
+   request field by field.
 2. **The old enum gives a wrong name.** `malicious_security()` maps every detecting backend without
    correction to `HonestMajorityAbort` (`backend.rs:479-499`), also with a dishonest majority. Add
    `DishonestMajorityAbort`. This breaks callers that match on every variant.
