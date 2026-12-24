@@ -1,0 +1,306 @@
+//! A client that dies, or whose disk fails, at any point.
+
+mod common;
+
+use common::*;
+use sparq_e2ee_ng::broker_protocol::BrokerTransport;
+use sparq_e2ee_ng::epoch::HistoryPolicy;
+use sparq_e2ee_sync::{Client, Connection, ConnectionLimits, Error, Settings, Store};
+use std::io;
+
+/// Breaks after some frames; the last one may still arrive, without an answer.
+struct Breaking<T> {
+    link: T,
+    frames_left: usize,
+    delivers_last: bool,
+}
+
+impl<T: BrokerTransport> BrokerTransport for Breaking<T> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        if self.frames_left == 0 {
+            if self.delivers_last {
+                self.link.send(frame)?;
+            }
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.frames_left -= 1;
+        self.link.send(frame)
+    }
+
+    fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.link.recv()
+    }
+}
+
+#[test]
+fn a_client_killed_while_publishing_goes_on_after_it_is_opened_again() {
+    for delivers_last in [false, true] {
+        for frames_left in 0.. {
+            let world = World::new(2);
+            let (broker, disk) = (broker(), Disk::default());
+            let mut a = world.open(disk.clone(), 0);
+            insert(&mut a, 1, 1);
+            insert(&mut a, 2, 2);
+            let link = Breaking {
+                link: link(&broker),
+                frames_left,
+                delivers_last,
+            };
+            let done = Connection::open(link, ConnectionLimits::default())
+                .and_then(|mut connection| a.sync(&mut connection, NOW))
+                .is_ok();
+            drop(a);
+
+            let mut a = world.open(disk.clone(), 0);
+            assert_eq!(rows(&a).len(), 2);
+            insert(&mut a, 3, 3);
+            let mut b = world.client(1);
+            sync(&mut b, &broker);
+            assert!(sync(&mut a, &broker).complete);
+            assert!(a.unpublished().is_empty());
+            sync(&mut b, &broker);
+            assert_eq!(rows(&a), rows(&b));
+            assert_eq!(rows(&b).len(), 3);
+            assert!(b.gaps().is_empty(), "{:?}", b.gaps());
+            if done {
+                assert!(frames_left > 6, "the loop did not cover the whole exchange");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_that_may_not_be_stored_blocks_the_client_and_uses_up_nothing_twice() {
+    for writes_through in [false, true] {
+        let world = World::new(2);
+        let (broker, disk) = (broker(), Disk::default());
+        let mut a = world.open(disk.clone(), 0);
+        insert(&mut a, 1, 1);
+        disk.fail_after(Some(0));
+        disk.writes_through.set(writes_through);
+        assert!(matches!(a.edit([quad(2, 2)], []), Err(Error::StoreIo(_))));
+        assert_eq!(rows(&a).len(), 1, "it does not count before it is stored");
+        disk.fail_after(None);
+        assert!(matches!(a.edit([quad(3, 3)], []), Err(Error::StoreIo(_))));
+        assert!(matches!(
+            a.sync(&mut connect(&broker), NOW),
+            Err(Error::StoreIo(_))
+        ));
+        drop(a);
+
+        let mut a = world.open(disk.clone(), 0);
+        assert_eq!(rows(&a).len(), 1 + usize::from(writes_through));
+        insert(&mut a, 3, 3);
+        sync(&mut a, &broker);
+        let mut b = world.client(1);
+        sync(&mut b, &broker);
+        assert_eq!(rows(&b), rows(&a));
+        assert!(b.gaps().is_empty());
+    }
+}
+
+/// Members 0 and 1, and an edit of member 1 that the second epoch closed out.
+fn lost_edit(disk: &Disk) -> (World, SharedBroker, Client<sparq_e2ee_sync::MemoryStore>) {
+    let mut world = World::new(2);
+    let broker = broker();
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    sync(&mut a, &broker);
+    let mut b = world.open(disk.clone(), 1);
+    sync(&mut b, &broker);
+    insert(&mut b, 2, 2);
+    let keys = world.add_epoch(1);
+    world
+        .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    sync(&mut a, &broker);
+    (world, broker, a)
+}
+
+fn reopen(world: &World, disk: &Disk) -> Client<Disk> {
+    let access = [world.publisher(0, 1), world.publisher(1, 1)];
+    Client::open(disk.clone(), world.branch(), &access, Settings::default()).unwrap()
+}
+
+#[test]
+fn identities_of_an_edit_that_stopped_counting_are_not_used_again() {
+    for again in [false, true] {
+        let disk = Disk::default();
+        let (world, broker, mut a) = lost_edit(&disk);
+        let mut b = reopen(&world, &disk);
+        sync(&mut b, &broker);
+        assert_eq!(rows(&b).len(), 1);
+        let mut b = if again { reopen(&world, &disk) } else { b };
+        insert(&mut b, 3, 3);
+        assert_eq!(b.lost_writes().unwrap().len(), 1);
+        assert_eq!(b.reissue_lost().unwrap().len(), 1);
+        sync(&mut b, &broker);
+        sync(&mut a, &broker);
+        assert_eq!(rows(&a), rows(&b));
+        assert_eq!(rows(&a).len(), 3);
+        assert!(a.gaps().is_empty(), "{:?}", a.skipped());
+    }
+}
+
+#[test]
+fn discarded_edits_stay_discarded() {
+    let disk = Disk::default();
+    let (world, broker, mut a) = lost_edit(&disk);
+    let mut b = reopen(&world, &disk);
+    sync(&mut b, &broker);
+    b.discard_lost().unwrap();
+    for _ in 0..2 {
+        assert_eq!(b.lost_writes().unwrap(), vec![]);
+        assert_eq!(b.reissue_lost().unwrap(), vec![]);
+        insert(&mut b, 3, 3);
+        drop(b);
+        b = reopen(&world, &disk);
+    }
+    sync(&mut b, &broker);
+    sync(&mut a, &broker);
+    assert_eq!(rows(&a), rows(&b));
+    assert_eq!(rows(&a).len(), 2);
+    assert!(a.gaps().is_empty());
+}
+
+#[test]
+fn a_store_restored_from_an_old_copy_gets_a_new_replica_id() {
+    let world = World::new(2);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut a = world.open(disk.clone(), 0);
+    insert(&mut a, 1, 1);
+    let copy = disk.copy();
+    insert(&mut a, 2, 2);
+    sync(&mut a, &broker);
+    drop(a);
+
+    let mut a = world.open(copy, 0);
+    sync(&mut a, &broker);
+    insert(&mut a, 3, 3);
+    sync(&mut a, &broker);
+    let mut b = world.client(1);
+    sync(&mut b, &broker);
+    assert_eq!(rows(&a), rows(&b));
+    assert_eq!(rows(&b).len(), 3);
+    assert!(b.gaps().is_empty(), "{:?}", b.skipped());
+}
+
+#[test]
+fn a_damaged_record_is_fetched_again_unless_it_is_the_only_copy() {
+    let world = World::new(2);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    insert(&mut a, 2, 2);
+    sync(&mut a, &broker);
+    let mut b = world.open(disk.clone(), 1);
+    sync(&mut b, &broker);
+    insert(&mut b, 3, 3);
+    sync(&mut b, &broker);
+    sync(&mut a, &broker);
+    drop(b);
+
+    let damage = |name: &str, at: usize| {
+        let mut disk = disk.clone();
+        let mut bytes = disk.read(name).unwrap();
+        let at = at.min(bytes.len() - 1);
+        bytes[at] ^= 1;
+        disk.write(name, &bytes, true).unwrap();
+    };
+    let names = disk.names();
+    // In the head of the record, and in the ciphertext.
+    for at in [0, 700] {
+        for name in names.iter().filter(|name| name.starts_with("commit-")) {
+            damage(name, at);
+        }
+        let mut b = world.open(disk.clone(), 1);
+        sync(&mut b, &broker);
+        assert_eq!(rows(&b), rows(&a));
+        assert_eq!(rows(&world.open(disk.clone(), 1)), rows(&a));
+    }
+    let own = names.iter().find(|name| name.starts_with("own-")).unwrap();
+    damage(own, 0);
+    let access = [world.publisher(0, 1)];
+    let opened = Client::open(disk, world.branch(), &access, Settings::default());
+    assert!(matches!(opened.map(|_| ()), Err(Error::Store(_))));
+}
+
+#[test]
+fn an_own_commit_without_access_to_its_epoch_is_an_error() {
+    let mut world = World::new(1);
+    let disk = Disk::default();
+    let mut a = world.open(disk.clone(), 0);
+    let keys = world.add_epoch(1);
+    world
+        .begin(&mut a, keys, &[0], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    drop(a);
+    let access = [world.publisher(0, 0), world.administration(0)];
+    let opened = Client::open(disk, world.branch(), &access, Settings::default());
+    assert!(matches!(opened.map(|_| ()), Err(Error::Store(_))));
+}
+
+#[test]
+fn a_store_of_another_branch_is_refused() {
+    let (world, other) = (World::new(1), World::new(1));
+    let disk = Disk::default();
+    drop(world.open(disk.clone(), 0));
+    let access = [other.publisher(0, 0)];
+    let opened = Client::open(disk, other.branch(), &access, Settings::default());
+    assert!(matches!(opened.map(|_| ()), Err(Error::Store(_))));
+}
+
+#[test]
+fn neither_the_disk_nor_the_broker_gets_plaintext_or_keys() {
+    let world = World::new(1);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut a = world.open(disk.clone(), 0);
+    a.edit([quad(1, 1)], []).unwrap();
+    let secrets = [
+        world.k_read(0),
+        world.admin.to_seed(),
+        world.members[0].to_seed(),
+    ];
+    let names = [*world.trust.repo.as_bytes(), *world.trust.branch.as_bytes()];
+    let holds = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+    for name in disk.names() {
+        let bytes = disk.read(&name).unwrap();
+        assert!(!holds(&bytes, b"urn:s:"), "{name}");
+        assert!(
+            secrets.iter().all(|secret| !holds(&bytes, secret)),
+            "{name}"
+        );
+    }
+
+    let mut link = Recording {
+        link: link(&broker),
+        sent: Vec::new(),
+    };
+    let mut connection = Connection::open(&mut link, ConnectionLimits::default()).unwrap();
+    a.sync(&mut connection, NOW).unwrap();
+    assert!(link.sent.len() > 4);
+    for frame in &link.sent {
+        assert!(!holds(frame, b"urn:s:"));
+        assert!(secrets
+            .iter()
+            .chain(&names)
+            .all(|secret| !holds(frame, secret)));
+    }
+}
+
+struct Recording<T> {
+    link: T,
+    sent: Vec<Vec<u8>>,
+}
+
+impl<T: BrokerTransport> BrokerTransport for &mut Recording<T> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.sent.push(frame.to_vec());
+        self.link.send(frame)
+    }
+
+    fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.link.recv()
+    }
+}

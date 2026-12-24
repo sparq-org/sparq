@@ -43,13 +43,19 @@ impl Access {
                 AdmissionGrant::sign(admin, topic, epoch, Some(&key.public()), grant.validity)
             })
             .transpose()?;
-        Ok(Access { capability, admission })
+        Ok(Access {
+            capability,
+            admission,
+        })
     }
 
     /// Admin authority over the branch, for the admin's own client.
     pub fn admin(admin: &SecretSigningKey, grant: PublicGrant) -> Result<Self> {
         let mut capability = Capability::new_admin(grant, admin)?;
         capability.grant.sign(admin);
-        Ok(Access { capability, admission: None })
+        Ok(Access {
+            capability,
+            admission: None,
+        })
     }
 }

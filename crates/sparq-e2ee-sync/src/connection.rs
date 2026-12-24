@@ -41,6 +41,7 @@ pub(crate) struct Remote {
     /// Why it takes no uploads from us, if so.
     pub(crate) no_uploads: Option<ErrorCode>,
     pub(crate) subscribed: bool,
+    pub(crate) pinned: bool,
     pub(crate) cursor: Option<Cursor>,
     /// Blocks and announcements in the current log.
     pub(crate) blocks: HashSet<BlockId>,
@@ -107,7 +108,10 @@ impl<T: BrokerTransport> Connection<T> {
 
     fn receive(&mut self, frame: &[u8]) -> Result<Incoming, Error> {
         let incoming = self.client.receive(frame)?;
-        self.news |= matches!(incoming, Incoming::Event { .. } | Incoming::TopicRetired { .. });
+        self.news |= matches!(
+            incoming,
+            Incoming::Event { .. } | Incoming::TopicRetired { .. }
+        );
         Ok(incoming)
     }
 
@@ -121,9 +125,14 @@ impl<T: BrokerTransport> Connection<T> {
             let (id, frame) = make(&mut self.client)?;
             self.link.send(&frame).map_err(Error::Transport)?;
             for _ in 0..self.limits.max_frames_per_answer {
-                let Some(frame) = self.link.recv().map_err(Error::Transport)? else { break };
+                let Some(frame) = self.link.recv().map_err(Error::Transport)? else {
+                    break;
+                };
                 match self.receive(&frame)? {
-                    Incoming::Reply { request_id, response } if request_id == id => {
+                    Incoming::Reply {
+                        request_id,
+                        response,
+                    } if request_id == id => {
                         return match response {
                             Response::Error(code) => Err(Error::Refused(code)),
                             response => Ok(response),
@@ -165,10 +174,17 @@ impl<T: BrokerTransport> Connection<T> {
         ids: Vec<BlockId>,
         sink: impl FnMut(OpaqueBlock),
     ) -> Result<(), Error> {
-        self.fetch(ids, sink, |ids| Request::BlocksGet { topic, ids }, |response| match response {
-            Response::Blocks { found, deferred, .. } => Some((found, deferred)),
-            _ => None,
-        })
+        self.fetch(
+            ids,
+            sink,
+            |ids| Request::BlocksGet { topic, ids },
+            |response| match response {
+                Response::Blocks {
+                    found, deferred, ..
+                } => Some((found, deferred)),
+                _ => None,
+            },
+        )
     }
 
     /// Fetch the blocks with these digests.
@@ -180,7 +196,9 @@ impl<T: BrokerTransport> Connection<T> {
     ) -> Result<(), Error> {
         let make = |commits| Request::CommitGet { topic, commits };
         self.fetch(digests, sink, make, |response| match response {
-            Response::Commits { found, deferred, .. } => Some((found, deferred)),
+            Response::Commits {
+                found, deferred, ..
+            } => Some((found, deferred)),
             _ => None,
         })
     }
@@ -221,7 +239,10 @@ impl<T: BrokerTransport> Connection<T> {
                 }
                 batch.extend(blocks.next());
             }
-            self.request(&Request::BlocksPut { topic, blocks: batch })?;
+            self.request(&Request::BlocksPut {
+                topic,
+                blocks: batch,
+            })?;
         }
         Ok(())
     }
@@ -236,6 +257,9 @@ pub(crate) fn unexpected() -> Error {
 pub(crate) fn is_local(code: ErrorCode) -> bool {
     !matches!(
         code,
-        ErrorCode::RateLimited | ErrorCode::Protocol | ErrorCode::NotNegotiated | ErrorCode::Unsupported
+        ErrorCode::RateLimited
+            | ErrorCode::Protocol
+            | ErrorCode::NotNegotiated
+            | ErrorCode::Unsupported
     )
 }

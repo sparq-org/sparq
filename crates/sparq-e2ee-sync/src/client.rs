@@ -219,7 +219,9 @@ impl<S: Store> Client<S> {
         let mut known = false;
         for name in store.names().map_err(Error::StoreIo)? {
             known |= name == CLIENT;
-            let Some(own) = is_commit(&name) else { continue };
+            let Some(own) = is_commit(&name) else {
+                continue;
+            };
             let bytes = store.read(&name).map_err(Error::StoreIo)?;
             let record = CommitRecord::decode(&bytes).and_then(|r| Ok((r.sealed.id()?, r)));
             match record {
@@ -243,8 +245,13 @@ impl<S: Store> Client<S> {
             }
             record.replica
         } else if used.is_empty() {
-            let record = ClientRecord { trust, replica: random_replica() };
-            store.write(CLIENT, &record.encode(), true).map_err(Error::StoreIo)?;
+            let record = ClientRecord {
+                trust,
+                replica: random_replica(),
+            };
+            store
+                .write(CLIENT, &record.encode(), true)
+                .map_err(Error::StoreIo)?;
             record.replica
         } else {
             return Err(Error::Store("the client record is missing"));
@@ -259,7 +266,10 @@ impl<S: Store> Client<S> {
             topics: BTreeMap::new(),
             repo: None,
             data: Materialized::new(dataset),
-            kept_blocks: kept.values().flat_map(|k: &Kept| k.blocks.iter().copied()).collect(),
+            kept_blocks: kept
+                .values()
+                .flat_map(|k: &Kept| k.blocks.iter().copied())
+                .collect(),
             kept,
             held: HashMap::new(),
             evicted: BTreeMap::new(),
@@ -275,9 +285,15 @@ impl<S: Store> Client<S> {
         for access in access {
             client.add_access(access)?;
         }
-        if client.kept.values().any(|k| k.own.is_some() && !client.topics.contains_key(&k.topic)) {
+        if client
+            .kept
+            .values()
+            .any(|k| k.own.is_some() && !client.topics.contains_key(&k.topic))
+        {
             // Going on without it could close an epoch twice, for example.
-            return Err(Error::Store("there is an own commit in an epoch without access"));
+            return Err(Error::Store(
+                "there is an own commit in an epoch without access",
+            ));
         }
         client.load()?;
         Ok(client)
@@ -298,11 +314,16 @@ impl<S: Store> Client<S> {
         capability.verify(&trust.admin)?;
         let grant = &capability.grant;
         let scope = grant.branch_scope();
-        let topic = scope.iter().find(|e| e.branch == trust.branch).map(|e| e.topic);
+        let topic = scope
+            .iter()
+            .find(|e| e.branch == trust.branch)
+            .map(|e| e.topic);
         let topic = topic.ok_or(schema("capability does not cover this branch"))?;
         trust.check_grant(grant, grant.epoch, topic)?;
         let admission = access.admission.clone();
-        let writer = capability.publisher_key().map(|key| Writer { key, admission });
+        let writer = capability
+            .publisher_key()
+            .map(|key| Writer { key, admission });
         if let Some(admission) = &access.admission {
             admission.verify()?;
             let publisher = writer.as_ref().map(|w| w.key.public().to_bytes());
@@ -320,7 +341,11 @@ impl<S: Store> Client<S> {
         if let Some(repo) = &mut self.repo {
             repo.note_grant(grant)?;
         }
-        if self.latest_grant.as_ref().is_none_or(|g| g.epoch < grant.epoch) {
+        if self
+            .latest_grant
+            .as_ref()
+            .is_none_or(|g| g.epoch < grant.epoch)
+        {
             self.latest_grant = Some(grant.clone());
         }
         self.admin = capability.admin_key().or(self.admin.take());
@@ -380,10 +405,16 @@ impl<S: Store> Client<S> {
     fn load(&mut self) -> Result<(), Error> {
         let (mut found, mut damaged) = (Vec::new(), Vec::new());
         for (id, kept) in self.kept.iter().filter(|(_, k)| k.content.is_none()) {
-            let Some(topic) = self.topics.get(&kept.topic) else { continue };
+            let Some(topic) = self.topics.get(&kept.topic) else {
+                continue;
+            };
             let sealed = self.record(id)?.sealed;
             match sealed.open(&topic.k_read, &self.scope(kept.topic.0)) {
-                Ok(opened) => found.push(Held { topic: kept.topic, sealed, opened }),
+                Ok(opened) => found.push(Held {
+                    topic: kept.topic,
+                    sealed,
+                    opened,
+                }),
                 Err(_) if kept.own.is_some() => {
                     return Err(Error::Store("an own commit cannot be opened"))
                 }
@@ -404,7 +435,9 @@ impl<S: Store> Client<S> {
                 self.start(repo)?;
             } else {
                 let entries = found.iter().filter(|held| self.is_entry(held));
-                self.entries = entries.map(|held| (held.opened.id(), held.clone())).collect();
+                self.entries = entries
+                    .map(|held| (held.opened.id(), held.clone()))
+                    .collect();
                 self.enter()?;
             }
         }
@@ -427,7 +460,9 @@ impl<S: Store> Client<S> {
     /// Whether this is a transition that a client without epoch 0 can start from.
     pub(crate) fn is_entry(&self, held: &Held) -> bool {
         let (opened, admin) = (&held.opened, &self.branch.trust.admin);
-        let Some(topic) = self.topics.get(&held.topic) else { return false };
+        let Some(topic) = self.topics.get(&held.topic) else {
+            return false;
+        };
         self.branch.first.is_none()
             && opened.commit().is_some_and(|c| c.snapshot.is_some())
             && opened
@@ -436,18 +471,26 @@ impl<S: Store> Client<S> {
     }
 
     /// Start at the earliest transition whose snapshot is here; of competing ones,
-    /// at the one that counts. Returns whether the client has started.
+    /// at the one that counts. Returns whether the client started now.
     pub(crate) fn enter(&mut self) -> Result<bool, Error> {
+        if self.repo.is_some() {
+            return Ok(false);
+        }
         let rank = |(id, held): (&CommitId, &Held)| {
             held.sealed.snapshot.as_ref()?;
             Some((held.topic.0, held.content()?.1, *id))
         };
         while let Some((_, _, id)) = self.entries.iter().filter_map(rank).min() {
-            let Some(held) = self.entries.remove(&id) else { break };
-            let Some(repo) = self.join_at(&held) else { continue };
+            let Some(held) = self.entries.remove(&id) else {
+                break;
+            };
+            let Some(repo) = self.join_at(&held) else {
+                continue;
+            };
             self.start(repo)?;
             self.entries.clear();
-            self.transitions.extend(held.opened.transition().map(|t| (id, t.clone())));
+            self.transitions
+                .extend(held.opened.transition().map(|t| (id, t.clone())));
             self.keep(held, None)?;
             self.settle(id, true);
             return Ok(true);
@@ -460,14 +503,19 @@ impl<S: Store> Client<S> {
         let topic = self.topics.get(&held.topic)?;
         let object = held.sealed.snapshot.as_ref()?;
         let limits = self.settings.snapshot;
-        let snapshot = held.opened.open_snapshot(&topic.k_read, object, limits).ok()?;
+        let snapshot = held
+            .opened
+            .open_snapshot(&topic.k_read, object, limits)
+            .ok()?;
         let limits = self.settings.repo;
         Repo::join_transition(self.branch.trust, &held.opened, snapshot, limits).ok()
     }
 
     /// Take one commit into the history, and store what counts.
     pub(crate) fn admit(&mut self, held: Held, changes: &mut Changes) -> Result<(), Error> {
-        let Some(repo) = &mut self.repo else { return Ok(()) };
+        let Some(repo) = &mut self.repo else {
+            return Ok(());
+        };
         let id = held.opened.id();
         let report = repo.admit(held.opened.clone());
         if let (Some(kept), Some(content)) = (self.kept.get_mut(&id), held.content()) {
@@ -506,7 +554,10 @@ impl<S: Store> Client<S> {
             Status::Accepted | Status::Evicted | Status::Rejected(_) => {}
             _ if store => self.keep_with_parents(id)?,
             // The repo has it, in case a transition learnt later counts it.
-            _ if self.repo.as_ref().is_some_and(|r| r.payloads(&id).is_some()) => {}
+            _ if self
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.payloads(&id).is_some()) => {}
             _ => {
                 self.held.remove(&id);
             }
@@ -515,10 +566,14 @@ impl<S: Store> Client<S> {
     }
 
     fn want_parents(&mut self, id: &CommitId) {
-        let Some(held) = self.held.get(id) else { return };
+        let Some(held) = self.held.get(id) else {
+            return;
+        };
         let transition = held.opened.transition();
         let source = transition.map_or(held.topic, |t| (t.old_epoch, t.old_topic));
-        let Some(topic) = self.topics.get_mut(&source) else { return };
+        let Some(topic) = self.topics.get_mut(&source) else {
+            return;
+        };
         for parent in held.opened.commit().iter().flat_map(|c| &c.parents) {
             if !self.kept.contains_key(parent) && !self.held.contains_key(parent) {
                 topic.want(*parent);
@@ -533,7 +588,9 @@ impl<S: Store> Client<S> {
             self.transitions.insert(id, t.clone());
         }
         let kept = || self.kept.get(&id)?.content;
-        let Some((_, content)) = held.and_then(Held::content).or_else(kept) else { return };
+        let Some((_, content)) = held.and_then(Held::content).or_else(kept) else {
+            return;
+        };
         if counts {
             self.counted.insert(content);
         } else {
@@ -560,11 +617,23 @@ impl<S: Store> Client<S> {
             return Ok(());
         }
         let content = held.content();
-        let Held { topic: (epoch, topic), sealed, .. } = held;
-        let record = CommitRecord { epoch, topic, sealed, own };
+        let Held {
+            topic: (epoch, topic),
+            sealed,
+            ..
+        } = held;
+        let record = CommitRecord {
+            epoch,
+            topic,
+            sealed,
+            own,
+        };
         let own = record.own.is_some();
         self.save(&commit_name(&id, own), &record.encode(), own)?;
-        let kept = Kept { content, ..index(&record) };
+        let kept = Kept {
+            content,
+            ..index(&record)
+        };
         self.kept_blocks.extend(kept.blocks.iter().copied());
         self.kept.insert(id, kept);
         Ok(())
@@ -604,19 +673,27 @@ impl<S: Store> Client<S> {
 
     pub(crate) fn scope(&self, epoch: Epoch) -> CommitScope {
         let BranchTrust { repo, branch, .. } = self.branch.trust;
-        CommitScope { repo, branch, epoch }
+        CommitScope {
+            repo,
+            branch,
+            epoch,
+        }
     }
 
     /// Read a stored commit.
     pub(crate) fn record(&self, id: &CommitId) -> Result<CommitRecord, Error> {
         let own = self.kept.get(id).is_some_and(|k| k.own.is_some());
-        let bytes = self.store.read(&commit_name(id, own)).map_err(Error::StoreIo)?;
+        let bytes = self
+            .store
+            .read(&commit_name(id, own))
+            .map_err(Error::StoreIo)?;
         Ok(CommitRecord::decode(&bytes)?)
     }
 
     /// Whether a stored commit counts.
     pub(crate) fn counts(&self, kept: &Kept) -> bool {
-        kept.content.is_some_and(|(_, content)| self.counted.contains(&content))
+        kept.content
+            .is_some_and(|(_, content)| self.counted.contains(&content))
     }
 
     pub(crate) fn snapshot_limits(&self) -> ObjectLimits {
@@ -631,7 +708,11 @@ impl<S: Store> Client<S> {
         let at = self.frontier().ok_or(Error::NotReady)?.clone();
         let result =
             sparq_engine::query_with_budget(self.graph(), sparql, budget).map_err(Error::Query)?;
-        Ok(Answer { result, at, gaps: self.gaps() })
+        Ok(Answer {
+            result,
+            at,
+            gaps: self.gaps(),
+        })
     }
 
     /// The local dataset, for other entry points of the engine. Label what you derive
@@ -649,7 +730,10 @@ impl<S: Store> Client<S> {
     /// What is known to be missing here.
     pub fn gaps(&self) -> Gaps {
         let Some(repo) = &self.repo else {
-            return Gaps { epoch_closed: true, ..Gaps::default() };
+            return Gaps {
+                epoch_closed: true,
+                ..Gaps::default()
+            };
         };
         let authority = repo.authority();
         let current = self.topics.get(&(authority.epoch, authority.topic));
@@ -658,7 +742,11 @@ impl<S: Store> Client<S> {
             .filter(|(_, by)| by.iter().any(|key| authority.publishers.contains(key)))
             .map(|(id, _)| *id);
         Gaps {
-            missing: repo.missing().chain(by_member).chain(self.evicted.keys().copied()).collect(),
+            missing: repo
+                .missing()
+                .chain(by_member)
+                .chain(self.evicted.keys().copied())
+                .collect(),
             skipped: self.data.skipped().iter().map(|(id, _)| *id).collect(),
             epoch_closed: !self.is_latest_epoch(),
         }
@@ -672,7 +760,11 @@ impl<S: Store> Client<S> {
     /// Transitions that lost to a competing one. The members they were meant to
     /// remove may still be members, so the admin should start another epoch.
     pub fn conflicting_transitions(&self) -> BTreeSet<CommitId> {
-        self.repo.iter().flat_map(|r| r.conflicting_transitions()).copied().collect()
+        self.repo
+            .iter()
+            .flat_map(|r| r.conflicting_transitions())
+            .copied()
+            .collect()
     }
 
     /// Own commits that count and that no broker is known to have.
@@ -690,7 +782,9 @@ impl<S: Store> Client<S> {
 
     /// The current epoch and its topic.
     pub(crate) fn current_topic(&self) -> Option<TopicKey> {
-        self.repo.as_ref().map(|r| (r.authority().epoch, r.authority().topic))
+        self.repo
+            .as_ref()
+            .map(|r| (r.authority().epoch, r.authority().topic))
     }
 
     /// Whether no later epoch is known, and the topic is not said to be retired.

@@ -14,7 +14,10 @@ pub(crate) struct Dataset {
 
 impl Dataset {
     pub(crate) fn new(crdt: CrdtDataset) -> Self {
-        Dataset { crdt, view: OnceLock::new() }
+        Dataset {
+            crdt,
+            view: OnceLock::new(),
+        }
     }
 
     pub(crate) fn crdt(&self) -> &CrdtDataset {

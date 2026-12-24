@@ -21,7 +21,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 pub const NOW: u64 = 1_000;
-const VALIDITY: Validity = Validity { not_before: 0, not_after: 1_000_000 };
+const VALIDITY: Validity = Validity {
+    not_before: 0,
+    not_after: 1_000_000,
+};
 
 /// The keys of one epoch.
 struct Keys {
@@ -44,8 +47,11 @@ impl World {
     /// A branch whose `members` may all publish in epoch 0. Member 0 is the admin.
     pub fn new(members: usize) -> Self {
         let admin = SecretSigningKey::generate();
-        let trust =
-            BranchTrust { repo: RepoId::random(), branch: BranchId::random(), admin: admin.public() };
+        let trust = BranchTrust {
+            repo: RepoId::random(),
+            branch: BranchId::random(),
+            admin: admin.public(),
+        };
         let mut world = World {
             admin,
             trust,
@@ -69,7 +75,14 @@ impl World {
 
     fn grant(&self, keys: usize) -> PublicGrant {
         let keys = &self.epochs[keys];
-        base_grant(self.trust.repo, self.trust.branch, keys.epoch, keys.topic, VALIDITY, vec![])
+        base_grant(
+            self.trust.repo,
+            self.trust.branch,
+            keys.epoch,
+            keys.topic,
+            VALIDITY,
+            vec![],
+        )
     }
 
     pub fn reader(&self, keys: usize) -> Access {
@@ -87,20 +100,33 @@ impl World {
         Access::admin(&self.admin, self.grant(keys)).unwrap()
     }
 
+    pub fn k_read(&self, keys: usize) -> [u8; 32] {
+        *self.epochs[keys].k_read.expose()
+    }
+
     pub fn topic(&self, keys: usize) -> TopicId {
         self.epochs[keys].topic
     }
 
     pub fn branch(&self) -> Branch {
-        let grants: Vec<PublicGrant> =
-            self.first.iter().map(|m| self.publisher(0, *m).capability.grant.clone()).collect();
+        let grants: Vec<PublicGrant> = self
+            .first
+            .iter()
+            .map(|m| self.publisher(0, *m).capability.grant.clone())
+            .collect();
         let topic = self.epochs[0].topic;
         let first = EpochAuthority::from_grants(&self.trust, Epoch::ZERO, topic, &grants).unwrap();
-        Branch { trust: self.trust, first: Some(first) }
+        Branch {
+            trust: self.trust,
+            first: Some(first),
+        }
     }
 
     pub fn publisher_keys(&self, members: &[usize]) -> Vec<[u8; 32]> {
-        members.iter().map(|m| self.members[*m].public().to_bytes()).collect()
+        members
+            .iter()
+            .map(|m| self.members[*m].public().to_bytes())
+            .collect()
     }
 
     /// Open the replica of a member that may publish in epoch 0.
@@ -183,7 +209,13 @@ pub struct Unreliable<T> {
 
 impl<T> Unreliable<T> {
     pub fn new(link: T, seed: u64, break_percent: u64) -> Self {
-        Unreliable { link, rng: Rng::new(seed), waiting: Vec::new(), break_percent, broken: false }
+        Unreliable {
+            link,
+            rng: Rng::new(seed),
+            waiting: Vec::new(),
+            break_percent,
+            broken: false,
+        }
     }
 }
 
@@ -258,6 +290,14 @@ impl Disk {
         self.writes_left.set(writes);
     }
 
+    /// Another disk with the same content.
+    pub fn copy(&self) -> Disk {
+        Disk {
+            files: Rc::new(RefCell::new(self.files.borrow().clone())),
+            ..Disk::default()
+        }
+    }
+
     pub fn names(&self) -> Vec<String> {
         let mut names = Store::names(self).unwrap();
         names.sort();
@@ -298,7 +338,12 @@ pub fn unlimited() -> QueryBudget {
 pub fn quad(s: u64, o: u64) -> Quad {
     let node = |iri: String| NamedNode::new(iri).unwrap();
     let object = Literal::new_simple_literal(o.to_string());
-    Quad::new(node(format!("urn:s:{s}")), node("urn:p".into()), object, GraphName::DefaultGraph)
+    Quad::new(
+        node(format!("urn:s:{s}")),
+        node("urn:p".into()),
+        object,
+        GraphName::DefaultGraph,
+    )
 }
 
 pub fn insert<S: Store>(client: &mut Client<S>, s: u64, o: u64) -> CommitId {

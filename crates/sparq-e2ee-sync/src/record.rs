@@ -1,7 +1,9 @@
 //! The records a client keeps in its [`Store`](crate::Store).
 
 use sparq_crdt::ReplicaId;
-use sparq_e2ee_ng::cbor::{enc_array, enc_bytes, enc_map, enc_uint, read_struct_map, Limits, Reader};
+use sparq_e2ee_ng::cbor::{
+    enc_array, enc_bytes, enc_map, enc_uint, read_struct_map, Limits, Reader,
+};
 use sparq_e2ee_ng::envelope::BlockEnvelope;
 use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, TopicId};
 use sparq_e2ee_ng::object::SealedObject;
@@ -61,7 +63,11 @@ pub(crate) struct CommitRecord {
 }
 
 fn limits(bytes: &[u8]) -> Limits {
-    Limits { max_str_len: bytes.len(), max_array_len: bytes.len(), ..Limits::default() }
+    Limits {
+        max_str_len: bytes.len(),
+        max_array_len: bytes.len(),
+        ..Limits::default()
+    }
 }
 
 fn missing<T>(field: Option<T>) -> Result<T> {
@@ -119,7 +125,11 @@ impl ClientRecord {
 }
 
 fn enc_object(object: &SealedObject) -> Vec<u8> {
-    let blocks: Vec<Vec<u8>> = object.blocks.iter().map(|b| enc_bytes(&b.encode())).collect();
+    let blocks: Vec<Vec<u8>> = object
+        .blocks
+        .iter()
+        .map(|b| enc_bytes(&b.encode()))
+        .collect();
     enc_array(&blocks)
 }
 
@@ -129,8 +139,13 @@ fn read_object(r: &mut Reader<'_>) -> Result<SealedObject> {
         let bytes = r.bytes()?;
         blocks.push(BlockEnvelope::decode(bytes, limits(bytes))?);
     }
-    let first = blocks.first().ok_or(Error::Malformed("object without blocks"))?;
-    Ok(SealedObject { object_id: first.object_id, blocks })
+    let first = blocks
+        .first()
+        .ok_or(Error::Malformed("object without blocks"))?;
+    Ok(SealedObject {
+        object_id: first.object_id,
+        blocks,
+    })
 }
 
 impl CommitRecord {
@@ -195,14 +210,26 @@ impl CommitRecord {
         Ok(CommitRecord {
             epoch: missing(epoch)?,
             topic: missing(topic)?,
-            sealed: SealedCommit { commit: missing(commit)?, operations: missing(operations)?, snapshot },
+            sealed: SealedCommit {
+                commit: missing(commit)?,
+                operations: missing(operations)?,
+                snapshot,
+            },
             own,
         })
     }
 
     /// Every block, those of the commit object first.
     pub(crate) fn blocks(&self) -> impl Iterator<Item = &BlockEnvelope> {
-        let SealedCommit { commit, operations, snapshot } = &self.sealed;
-        [commit].into_iter().chain(operations).chain(snapshot).flat_map(|o| &o.blocks)
+        let SealedCommit {
+            commit,
+            operations,
+            snapshot,
+        } = &self.sealed;
+        [commit]
+            .into_iter()
+            .chain(operations)
+            .chain(snapshot)
+            .flat_map(|o| &o.blocks)
     }
 }

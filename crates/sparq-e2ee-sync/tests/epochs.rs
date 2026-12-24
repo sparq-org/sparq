@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use sparq_e2ee_ng::epoch::HistoryPolicy;
+use sparq_e2ee_ng::ids::Secret32;
 use sparq_e2ee_sync::{Access, Branch, Client, Error, MemoryStore, Settings};
 
 const FORWARD: HistoryPolicy = HistoryPolicy::ForwardOnly;
@@ -20,7 +21,9 @@ fn removal() -> (World, SharedBroker, [Client<MemoryStore>; 3]) {
         sync(client, &broker);
     }
     let keys = world.add_epoch(1);
-    world.begin(&mut clients[0], keys, &[0, 1], FORWARD).unwrap();
+    world
+        .begin(&mut clients[0], keys, &[0, 1], FORWARD)
+        .unwrap();
     insert(&mut clients[0], 7, 7);
     sync(&mut clients[0], &broker);
     (world, broker, clients)
@@ -33,10 +36,16 @@ fn a_removed_member_gets_nothing_of_the_next_epoch() {
     let report = sync(&mut removed, &broker);
     assert_eq!(rows(&removed), before);
     assert!(report.gaps.epoch_closed, "{report:?}");
-    assert!(matches!(removed.edit([quad(8, 8)], []), Err(Error::EpochClosed)));
+    assert!(matches!(
+        removed.edit([quad(8, 8)], []),
+        Err(Error::EpochClosed)
+    ));
 
     kept.import(&world.publisher(1, 1)).unwrap();
-    assert!(matches!(kept.edit([quad(8, 8)], []), Err(Error::EpochClosed)));
+    assert!(matches!(
+        kept.edit([quad(8, 8)], []),
+        Err(Error::EpochClosed)
+    ));
     assert!(sync(&mut kept, &broker).gaps.is_empty());
     assert_eq!(rows(&kept), rows(&admin));
     assert_eq!(rows(&kept).len(), before.len() + 1);
@@ -65,12 +74,21 @@ fn a_reader_cannot_publish() {
     insert(&mut a, 1, 1);
     sync(&mut a, &broker);
     let open = |access: &[Access]| {
-        Client::open(MemoryStore::default(), world.branch(), access, Settings::default()).unwrap()
+        Client::open(
+            MemoryStore::default(),
+            world.branch(),
+            access,
+            Settings::default(),
+        )
+        .unwrap()
     };
     let mut reader = open(&[world.reader(0)]);
     assert!(sync(&mut reader, &broker).complete);
     assert_eq!(rows(&reader), rows(&a));
-    assert!(matches!(reader.edit([quad(2, 2)], []), Err(Error::ReadOnly)));
+    assert!(matches!(
+        reader.edit([quad(2, 2)], []),
+        Err(Error::ReadOnly)
+    ));
     let epoch = reader.begin_epoch(&world.publisher(0, 1), vec![], FORWARD);
     assert!(matches!(epoch, Err(Error::ReadOnly)));
 }
@@ -90,7 +108,14 @@ fn a_commit_by_someone_who_is_not_a_publisher_is_rejected() {
     sync(&mut b, &broker);
     let mut a = world.client(0);
     let report = sync(&mut a, &broker);
-    assert_eq!(report.rejected.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [commit]);
+    assert_eq!(
+        report
+            .rejected
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        [commit]
+    );
     assert!(rows(&a).is_empty());
 }
 
@@ -123,6 +148,56 @@ fn a_late_edit_is_lost_until_its_author_makes_it_again() {
 }
 
 #[test]
+fn an_epoch_waits_for_the_edits_it_builds_on() {
+    let mut world = World::new(1);
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    let keys = world.add_epoch(1);
+    let early = world.begin(&mut a, keys, &[0], FORWARD);
+    assert!(matches!(early, Err(Error::Unpublished)));
+    sync(&mut a, &broker());
+    world.begin(&mut a, keys, &[0], FORWARD).unwrap();
+}
+
+#[test]
+fn a_secret_that_the_admin_did_not_sign_is_never_used() {
+    let mut world = World::new(2);
+    let broker = broker();
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    sync(&mut a, &broker);
+    let forged = |mut access: Access| {
+        access.capability.read_secret = Some(Secret32::random());
+        access
+    };
+    let open = |access: Access| {
+        let store = MemoryStore::default();
+        Client::open(store, world.branch(), &[access], Settings::default()).map(|_| ())
+    };
+    assert!(matches!(
+        open(forged(world.publisher(0, 1))),
+        Err(Error::Protocol(_))
+    ));
+    // Nor is one that somebody else signed.
+    let mut other = World::new(2);
+    other.trust.repo = world.trust.repo;
+    other.trust.branch = world.trust.branch;
+    assert!(matches!(
+        open(other.publisher(0, 1)),
+        Err(Error::Protocol(_))
+    ));
+    assert!(open(world.publisher(0, 1)).is_ok());
+
+    let mut b = world.client(1);
+    let keys = world.add_epoch(1);
+    assert!(b.import(&forged(world.publisher(keys, 1))).is_err());
+    assert!(!b.gaps().epoch_closed);
+    sync(&mut b, &broker);
+    assert!(b.gaps().is_empty());
+    assert_eq!(rows(&b), rows(&a));
+}
+
+#[test]
 fn a_member_without_the_first_epochs_starts_from_a_snapshot() {
     let mut world = World::new(3);
     let broker = broker();
@@ -138,11 +213,17 @@ fn a_member_without_the_first_epochs_starts_from_a_snapshot() {
 
     let disk = Disk::default();
     let access = [world.publisher(keys, 2)];
-    let branch = Branch { trust: world.trust, first: None };
+    let branch = Branch {
+        trust: world.trust,
+        first: None,
+    };
     let open = || Client::open(disk.clone(), branch.clone(), &access, Settings::default()).unwrap();
     let mut b = open();
     assert!(b.gaps().epoch_closed);
-    assert!(matches!(b.query("ASK {}", &unlimited()), Err(Error::NotReady)));
+    assert!(matches!(
+        b.query("ASK {}", &unlimited()),
+        Err(Error::NotReady)
+    ));
     let report = sync(&mut b, &broker);
     assert!(report.complete && report.gaps.is_empty(), "{report:?}");
     assert_eq!(rows(&b), rows(&a));
@@ -169,7 +250,8 @@ fn members_agree_on_one_of_two_competing_epochs() {
     for known_first in [0, 1] {
         let mut world = World::new(3);
         let broker = broker();
-        let (mut a, mut twin) = (world.client(0), world.client(0));
+        let disks = [Disk::default(), Disk::default(), Disk::default()];
+        let [mut a, mut twin] = [0, 1].map(|i: usize| world.open(disks[i].clone(), 0));
         insert(&mut a, 1, 1);
         sync(&mut a, &broker);
         sync(&mut twin, &broker);
@@ -183,16 +265,23 @@ fn members_agree_on_one_of_two_competing_epochs() {
         sync(&mut twin, &broker);
 
         // A member that knows only one of the epochs starts there.
-        let branch = Branch { trust: world.trust, first: None };
+        let branch = Branch {
+            trust: world.trust,
+            first: None,
+        };
         let access = [world.publisher(keys[known_first], 2)];
-        let store = MemoryStore::default();
-        let mut joiner = Client::open(store, branch, &access, Settings::default()).unwrap();
+        let open = |disk: &Disk, branch: &Branch, access: &[Access]| {
+            Client::open(disk.clone(), branch.clone(), access, Settings::default()).unwrap()
+        };
+        let mut joiner = open(&disks[2], &branch, &access);
         sync(&mut joiner, &broker);
         assert_eq!(rows(&joiner).len(), 2);
 
         a.import(&world.publisher(keys[1], 0)).unwrap();
         twin.import(&world.publisher(keys[0], 0)).unwrap();
-        joiner.import(&world.publisher(keys[1 - known_first], 2)).unwrap();
+        joiner
+            .import(&world.publisher(keys[1 - known_first], 2))
+            .unwrap();
         for client in [&mut a, &mut twin, &mut joiner] {
             sync(client, &broker);
         }
@@ -202,7 +291,27 @@ fn members_agree_on_one_of_two_competing_epochs() {
             assert_eq!(client.frontier(), joiner.frontier());
         }
         // One of the two edits is lost, and its author can tell.
-        let lost = a.lost_writes().unwrap().len() + twin.lost_writes().unwrap().len();
-        assert_eq!(lost, 1);
+        let lost = [a.lost_writes().unwrap(), twin.lost_writes().unwrap()];
+        assert_eq!(lost.concat().len(), 1);
+
+        // All of this is the same after a restart, with both read secrets at hand.
+        let (rows_before, label) = (rows(&joiner), joiner.frontier().cloned());
+        let mut all = vec![world.publisher(0, 0), world.administration(0)];
+        all.extend(keys.map(|keys| world.publisher(keys, 0)));
+        let both = keys.map(|keys| world.publisher(keys, 2));
+        drop((a, twin, joiner));
+        let a = open(&disks[0], &world.branch(), &all);
+        let twin = open(&disks[1], &world.branch(), &all);
+        let joiner = open(&disks[2], &branch, &both);
+        assert_eq!(
+            [a.lost_writes().unwrap(), twin.lost_writes().unwrap()],
+            lost
+        );
+        for client in [&a, &twin, &joiner] {
+            assert_eq!(rows(client), rows_before);
+            assert_eq!(client.frontier(), label.as_ref());
+            assert!(client.gaps().is_empty());
+        }
+        assert_eq!(a.conflicting_transitions().len(), 1);
     }
 }

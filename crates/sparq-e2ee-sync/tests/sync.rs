@@ -37,11 +37,20 @@ fn updates_run_once_and_blank_nodes_become_the_same_iris_everywhere() {
     let (mut a, mut b) = (world.client(0), world.client(1));
     let request = "INSERT DATA { _:x <urn:p> 1 . _:y <urn:p> 2 }";
     a.update(request, &unlimited()).unwrap().unwrap();
-    a.update("INSERT { ?s <urn:r> ?r } WHERE { ?s <urn:p> 1 . BIND(RAND() AS ?r) }", &unlimited())
+    a.update(
+        "INSERT { ?s <urn:r> ?r } WHERE { ?s <urn:p> 1 . BIND(RAND() AS ?r) }",
+        &unlimited(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(a
+        .update("DELETE WHERE { <urn:none> ?p ?o }", &unlimited())
         .unwrap()
-        .unwrap();
-    assert!(a.update("DELETE WHERE { <urn:none> ?p ?o }", &unlimited()).unwrap().is_none());
-    assert!(matches!(a.update("CLEAR ALL", &unlimited()), Err(Error::Update(_))));
+        .is_none());
+    assert!(matches!(
+        a.update("CLEAR ALL", &unlimited()),
+        Err(Error::Update(_))
+    ));
     sync(&mut a, &broker);
     sync(&mut b, &broker);
     assert_eq!(rows(&a), rows(&b));
@@ -50,11 +59,20 @@ fn updates_run_once_and_blank_nodes_become_the_same_iris_everywhere() {
 
     // An IRI that stood for a blank node can be named again after its deletion.
     let query = "SELECT ?s WHERE { ?s <urn:p> 2 }";
-    let node = b.query(query, &unlimited()).unwrap().result.rows[0][0].clone().unwrap();
-    b.update("DELETE WHERE { ?s <urn:p> 2 }", &unlimited()).unwrap().unwrap();
-    b.update(&format!("INSERT DATA {{ {node} <urn:p> 3 }}"), &unlimited()).unwrap().unwrap();
+    let node = b.query(query, &unlimited()).unwrap().result.rows[0][0]
+        .clone()
+        .unwrap();
+    b.update("DELETE WHERE { ?s <urn:p> 2 }", &unlimited())
+        .unwrap()
+        .unwrap();
+    b.update(&format!("INSERT DATA {{ {node} <urn:p> 3 }}"), &unlimited())
+        .unwrap()
+        .unwrap();
     let made_up = format!("INSERT DATA {{ <{SKOLEM_BASE}x> <urn:p> 3 }}");
-    assert!(matches!(b.update(&made_up, &unlimited()), Err(Error::Update(_))));
+    assert!(matches!(
+        b.update(&made_up, &unlimited()),
+        Err(Error::Update(_))
+    ));
 }
 
 #[test]
@@ -126,7 +144,10 @@ fn converge(seed: u64, journal: bool) {
     for client in &clients {
         assert_eq!(rows(client), rows(&clients[0]), "seed {seed}");
         assert_eq!(client.frontier(), clients[0].frontier(), "seed {seed}");
-        assert!(client.gaps().is_empty() && client.unpublished().is_empty(), "seed {seed}");
+        assert!(
+            client.gaps().is_empty() && client.unpublished().is_empty(),
+            "seed {seed}"
+        );
         assert_eq!(client.lost_writes().unwrap(), vec![], "seed {seed}");
     }
 }
@@ -154,7 +175,9 @@ fn a_new_member_replays_all_epochs() {
     for epoch in 1..=3 {
         sync(&mut a, &broker);
         let keys = world.add_epoch(epoch);
-        world.begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly).unwrap();
+        world
+            .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+            .unwrap();
         insert(&mut a, epoch, 0);
     }
     sync(&mut a, &broker);

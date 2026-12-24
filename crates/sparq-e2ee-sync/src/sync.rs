@@ -60,21 +60,34 @@ impl<S: Store> Client<S> {
     ) -> Result<SyncReport, Error> {
         self.check_usable()?;
         connection.begin();
-        let mut run = Run { now, ..Run::default() };
+        let mut run = Run {
+            now,
+            ..Run::default()
+        };
         let outcome = self.exchange(connection, &mut run);
         self.refresh()?;
         let finished = outcome.is_ok();
-        let mut refused: BTreeMap<Epoch, ErrorCode> =
-            run.refused.into_iter().map(|((epoch, _), code)| (epoch, code)).collect();
+        let mut refused: BTreeMap<Epoch, ErrorCode> = run
+            .refused
+            .into_iter()
+            .map(|((epoch, _), code)| (epoch, code))
+            .collect();
         match outcome {
             Ok(()) | Err(Error::Paused) => {}
             Err(Error::Refused(code)) => {
                 refused.insert(self.current_topic().map_or(Epoch::ZERO, |t| t.0), code);
-                connection.remotes.values_mut().for_each(|remote| remote.opened = false);
+                connection
+                    .remotes
+                    .values_mut()
+                    .for_each(|remote| remote.opened = false);
             }
             Err(e) => return Err(e),
         }
-        let Changes { accepted, superseded, rejected } = run.changes;
+        let Changes {
+            accepted,
+            superseded,
+            rejected,
+        } = run.changes;
         Ok(SyncReport {
             accepted,
             superseded,
@@ -115,7 +128,9 @@ impl<S: Store> Client<S> {
             }
             if self.enter()? || self.replace_start()? {
                 // What came before could not be placed.
-                conn.remotes.values_mut().for_each(|remote| remote.cursor = None);
+                conn.remotes
+                    .values_mut()
+                    .for_each(|remote| remote.cursor = None);
                 for topic in self.topics.values_mut() {
                     topic.seen.clear();
                     topic.settled.clear();
@@ -129,7 +144,7 @@ impl<S: Store> Client<S> {
         }
         self.drop_hearsay();
         self.push(conn, run)?;
-        self.advance(conn)?;
+        self.advance(conn, run)?;
         self.subscribe(conn)
     }
 
@@ -148,7 +163,9 @@ impl<S: Store> Client<S> {
         key: TopicKey,
         run: &mut Run,
     ) -> Result<bool, Error> {
-        let Some(topic) = self.topics.get(&key) else { return Ok(false) };
+        let Some(topic) = self.topics.get(&key) else {
+            return Ok(false);
+        };
         if conn.remotes.get(&key.1).is_some_and(|remote| remote.opened) {
             return Ok(true);
         }
@@ -160,14 +177,21 @@ impl<S: Store> Client<S> {
             run.refused.insert(key, ErrorCode::NotAdmitted);
             return Ok(false);
         }
-        let admitted = topic.writer.as_ref().and_then(|w| Some((&w.key, w.admission.as_ref()?)));
+        let admitted = topic
+            .writer
+            .as_ref()
+            .and_then(|w| Some((&w.key, w.admission.as_ref()?)));
         let mut may_retry = true;
         loop {
             let mut refusal = Some(ErrorCode::NotAdmitted);
             if let Some((author, admission)) = admitted {
                 refusal = refused(conn.ask(|c| c.open_with_grant(admission.clone(), author)))?;
             }
-            let read = Request::OpenRepo { topic: key.1, epoch: key.0, auth: None };
+            let read = Request::OpenRepo {
+                topic: key.1,
+                epoch: key.0,
+                auth: None,
+            };
             let failure = match refusal {
                 None => None,
                 Some(_) => refused(conn.request(&read))?,
@@ -200,9 +224,17 @@ impl<S: Store> Client<S> {
         }
         loop {
             let after = conn.remotes.get(&key.1).and_then(|remote| remote.cursor);
-            let request = Request::TopicSyncReq { topic: key.1, after };
-            let Response::SyncResp { events, block_ids, cursor, more, retired_by } =
-                conn.request(&request)?
+            let request = Request::TopicSyncReq {
+                topic: key.1,
+                after,
+            };
+            let Response::SyncResp {
+                events,
+                block_ids,
+                cursor,
+                more,
+                retired_by,
+            } = conn.request(&request)?
             else {
                 return Err(unexpected());
             };
@@ -227,7 +259,9 @@ impl<S: Store> Client<S> {
             }
             let new = |id: &BlockId| !self.kept_blocks.contains(id) && !topic.seen.contains(id);
             let fetch: Vec<BlockId> = block_ids.iter().copied().filter(new).collect();
-            block_ids.into_iter().for_each(|id| remember(&mut remote.blocks, id));
+            block_ids
+                .into_iter()
+                .for_each(|id| remember(&mut remote.blocks, id));
             self.fetch(conn, key, fetch, Vec::new())?;
             self.take_in(key, run)?;
             if let Some(remote) = conn.remotes.get_mut(&key.1) {
@@ -246,7 +280,9 @@ impl<S: Store> Client<S> {
         ids: Vec<BlockId>,
         digests: Vec<CommitId>,
     ) -> Result<(), Error> {
-        let Some(topic) = self.topics.get_mut(&key) else { return Ok(()) };
+        let Some(topic) = self.topics.get_mut(&key) else {
+            return Ok(());
+        };
         let mut take = |block: OpaqueBlock| {
             remember(&mut topic.seen, block.id());
             // The broker checks that it is a block, and so did the connection.
@@ -258,12 +294,18 @@ impl<S: Store> Client<S> {
 
     /// Admit the commits that are complete.
     fn take_in(&mut self, key: TopicKey, run: &mut Run) -> Result<(), Error> {
-        let Some(topic) = self.topics.get_mut(&key) else { return Ok(()) };
+        let Some(topic) = self.topics.get_mut(&key) else {
+            return Ok(());
+        };
         for (sealed, opened) in topic.inbox.take_ready() {
             run.asked.clear();
             let id = opened.id();
             self.evicted.remove(&id);
-            let held = Held { topic: key, sealed, opened };
+            let held = Held {
+                topic: key,
+                sealed,
+                opened,
+            };
             if let Some(topic) = self.topics.get_mut(&key) {
                 topic.wanted.remove(&id);
                 if self.repo.is_some() {
@@ -287,7 +329,9 @@ impl<S: Store> Client<S> {
         run: &mut Run,
     ) -> Result<bool, Error> {
         let limits = self.snapshot_limits();
-        let Some(topic) = self.topics.get(&key) else { return Ok(false) };
+        let Some(topic) = self.topics.get(&key) else {
+            return Ok(false);
+        };
         let mut missing = topic.inbox.missing();
         let mut progress = false;
         self.entries.retain(|_, entry| {
@@ -347,7 +391,9 @@ impl<S: Store> Client<S> {
         conn: &mut Connection<T>,
         run: &mut Run,
     ) -> Result<(), Error> {
-        let Some(key) = self.current_topic() else { return Ok(()) };
+        let Some(key) = self.current_topic() else {
+            return Ok(());
+        };
         if !self.open_topic(conn, key, run)? {
             return Ok(());
         }
@@ -360,17 +406,26 @@ impl<S: Store> Client<S> {
         // Parents first, as others can use nothing without them.
         commits.sort_unstable();
         let mut may_write = self.is_latest_epoch() && self.check_author().is_ok();
+        if may_write {
+            if let Some(code) = self.claim(conn, key)? {
+                run.refused.insert(key, code);
+                may_write = false;
+            }
+        }
         for (_, id) in commits {
-            let Some(remote) = conn.remotes.get(&key.1) else { return Ok(()) };
-            let Some(kept) = self.kept.get(&id) else { continue };
+            let Some(remote) = conn.remotes.get(&key.1) else {
+                return Ok(());
+            };
+            let Some(kept) = self.kept.get(&id) else {
+                continue;
+            };
             let mut stored = remote.announced.contains(&id)
-                && kept.blocks.iter().all(|block| remote.blocks.contains(block));
+                && kept
+                    .blocks
+                    .iter()
+                    .all(|block| remote.blocks.contains(block));
             if !stored && may_write {
-                let uploaded = match remote.no_uploads {
-                    None => self.publish(conn, key, &id),
-                    Some(code) => Err(Error::Refused(code)),
-                };
-                match uploaded {
+                match self.publish(conn, key, &id) {
                     Ok(()) => {
                         stored = true;
                         run.published.insert(id);
@@ -398,34 +453,75 @@ impl<S: Store> Client<S> {
         Ok(())
     }
 
+    /// Have the topic's blocks kept, and keep others from taking it over once they
+    /// expire. Returns why the broker takes no uploads, if so.
+    fn claim<T: BrokerTransport>(
+        &self,
+        conn: &mut Connection<T>,
+        (_, topic): TopicKey,
+    ) -> Result<Option<ErrorCode>, Error> {
+        let Some(remote) = conn.remotes.get(&topic) else {
+            return Ok(None);
+        };
+        if remote.pinned || remote.no_uploads.is_some() {
+            return Ok(remote.no_uploads);
+        }
+        let refusal = refused(conn.request(&Request::PinRepo {
+            topic,
+            pinned: true,
+        }))?;
+        if let Some(remote) = conn.remotes.get_mut(&topic) {
+            remote.pinned = refusal.is_none();
+        }
+        Ok(refusal)
+    }
+
     fn publish<T: BrokerTransport>(
         &self,
         conn: &mut Connection<T>,
         (epoch, topic): TopicKey,
         id: &CommitId,
     ) -> Result<(), Error> {
-        let author = self.topics.get(&(epoch, topic)).and_then(|t| t.writer.as_ref());
+        let author = self
+            .topics
+            .get(&(epoch, topic))
+            .and_then(|t| t.writer.as_ref());
         let author = &author.ok_or(Error::ReadOnly)?.key;
         let record = self.record(id)?;
         let SealedCommit { commit, .. } = &record.sealed;
         let event = PublishEvent::sign(author, topic, epoch, *id, commit.root()?.block_id);
         let remote = conn.remotes.entry(topic).or_default();
-        let lacks = record.blocks().filter(|b| !remote.blocks.contains(&b.block_id));
-        let blocks = lacks.map(OpaqueBlock::from_envelope).collect::<Result<Vec<_>, _>>()?;
+        let lacks = record
+            .blocks()
+            .filter(|b| !remote.blocks.contains(&b.block_id));
+        let blocks = lacks
+            .map(OpaqueBlock::from_envelope)
+            .collect::<Result<Vec<_>, _>>()?;
         conn.put(topic, blocks)?;
         conn.request(&Request::PublishEvent(event))?;
         let remote = conn.remotes.entry(topic).or_default();
-        record.blocks().for_each(|b| remember(&mut remote.blocks, b.block_id));
+        record
+            .blocks()
+            .for_each(|b| remember(&mut remote.blocks, b.block_id));
         remember(&mut remote.announced, *id);
         Ok(())
     }
 
     /// As the admin, tell the broker about the ends of epochs, once their successors
     /// are there.
-    fn advance<T: BrokerTransport>(&mut self, conn: &mut Connection<T>) -> Result<(), Error> {
-        let Some(admin) = &self.admin else { return Ok(()) };
+    fn advance<T: BrokerTransport>(
+        &mut self,
+        conn: &mut Connection<T>,
+        run: &mut Run,
+    ) -> Result<(), Error> {
+        let Some(admin) = &self.admin else {
+            return Ok(());
+        };
         for (id, t) in &self.transitions {
-            let known = conn.remotes.get(&t.new_topic).is_some_and(|r| r.announced.contains(id));
+            let known = conn
+                .remotes
+                .get(&t.new_topic)
+                .is_some_and(|r| r.announced.contains(id));
             let retired = conn.remotes.get(&t.old_topic).is_some_and(|r| r.retired);
             if !known || retired || !self.kept.get(id).is_some_and(|k| self.counts(k)) {
                 continue;
@@ -433,12 +529,14 @@ impl<S: Store> Client<S> {
             let (old, new) = ((t.old_topic, t.old_epoch), (t.new_topic, t.new_epoch));
             let release = t.history_policy == HistoryPolicy::HistoryRekeyed;
             let advance = EpochAdvance::sign(admin, old, new, *id, release)?;
-            match conn.request(&Request::EpochAdvance(advance)) {
-                // Refused if it is retired already, or was never there.
-                Ok(_) | Err(Error::Refused(_)) => {
+            match refused(conn.request(&Request::EpochAdvance(advance)))? {
+                // It is done, was done before, or there is nothing to retire.
+                None | Some(ErrorCode::Retired | ErrorCode::NotFound) => {
                     conn.remotes.entry(t.old_topic).or_default().retired = true;
                 }
-                Err(e) => return Err(e),
+                Some(code) => {
+                    run.refused.insert((t.old_epoch, t.old_topic), code);
+                }
             }
         }
         Ok(())
@@ -446,12 +544,19 @@ impl<S: Store> Client<S> {
 
     /// Be told about news on the current topic.
     fn subscribe<T: BrokerTransport>(&self, conn: &mut Connection<T>) -> Result<(), Error> {
-        let Some((_, topic)) = self.current_topic() else { return Ok(()) };
-        let Some(remote) = conn.remotes.get(&topic) else { return Ok(()) };
+        let Some((_, topic)) = self.current_topic() else {
+            return Ok(());
+        };
+        let Some(remote) = conn.remotes.get(&topic) else {
+            return Ok(());
+        };
         if !remote.opened || remote.subscribed {
             return Ok(());
         }
-        conn.request(&Request::TopicSub { topic, after: remote.cursor })?;
+        conn.request(&Request::TopicSub {
+            topic,
+            after: remote.cursor,
+        })?;
         if let Some(remote) = conn.remotes.get_mut(&topic) {
             remote.subscribed = true;
         }

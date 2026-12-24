@@ -48,8 +48,14 @@ impl<S: Store> Client<S> {
         delete: impl IntoIterator<Item = Quad>,
     ) -> Result<Option<CommitId>, Error> {
         let canonical = |quad: Quad| CanonicalQuad::from_quad(&quad, DELTA_LIMITS.max_quad_bytes);
-        let insert = insert.into_iter().map(canonical).collect::<Result<Vec<_>, _>>()?;
-        let delete = delete.into_iter().map(canonical).collect::<Result<Vec<_>, _>>()?;
+        let insert = insert
+            .into_iter()
+            .map(canonical)
+            .collect::<Result<Vec<_>, _>>()?;
+        let delete = delete
+            .into_iter()
+            .map(canonical)
+            .collect::<Result<Vec<_>, _>>()?;
         self.author(|client, _, _| Ok(client.data.state().crdt().state().prepare(insert, delete)))
     }
 
@@ -67,22 +73,33 @@ impl<S: Store> Client<S> {
     ) -> Result<Option<CommitId>, Error> {
         let skolem = SkolemBase::new(SKOLEM_BASE)?;
         self.author(|client, envelope, admission| {
-            let context =
-                EvaluationContext { envelope, admission, skolem: &skolem, limits: &DELTA_LIMITS };
+            let context = EvaluationContext {
+                envelope,
+                admission,
+                skolem: &skolem,
+                limits: &DELTA_LIMITS,
+            };
             let data = client.data.state();
             let look_up = |id: &EnvelopeId| Ok(client.payload_of(id));
-            Ok(data.view().evaluate(data.crdt().state(), request, context, budget, look_up)?)
+            Ok(data
+                .view()
+                .evaluate(data.crdt().state(), request, context, budget, look_up)?)
         })
     }
 
     /// The payload of the commit that counts and carries an envelope.
     fn payload_of(&self, envelope: &EnvelopeId) -> Option<Vec<u8>> {
         let (repo, crdt) = (self.repo.as_ref()?, self.data.state().crdt());
-        self.kept.iter().filter(|(_, kept)| self.counts(kept)).find_map(|(id, kept)| {
-            let [payload] = repo.payloads(id)? else { return None };
-            let found = crdt.decode(kept.topic.0, payload).ok()?;
-            (found.id() == *envelope).then(|| payload.clone())
-        })
+        self.kept
+            .iter()
+            .filter(|(_, kept)| self.counts(kept))
+            .find_map(|(id, kept)| {
+                let [payload] = repo.payloads(id)? else {
+                    return None;
+                };
+                let found = crdt.decode(kept.topic.0, payload).ok()?;
+                (found.id() == *envelope).then(|| payload.clone())
+            })
     }
 
     /// Commit a change under the next unused identities.
@@ -109,10 +126,27 @@ impl<S: Store> Client<S> {
     fn write(&mut self, envelope: &DeltaEnvelope) -> Result<CommitId, Error> {
         let key = self.current_topic().ok_or(Error::NotReady)?;
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
-        let draft = repo.draft(vec![envelope.encode()]).map_err(|_| Error::EpochClosed)?;
-        let counter = envelope.adds().iter().map(|add| add.dot.counter()).max().unwrap_or(0);
+        let draft = repo
+            .draft(vec![envelope.encode()])
+            .map_err(|_| Error::EpochClosed)?;
+        let counter = envelope
+            .adds()
+            .iter()
+            .map(|add| add.dot.counter())
+            .max()
+            .unwrap_or(0);
         let (replica, sequence) = (envelope.origin().clone(), envelope.sequence());
-        self.append(key, &draft, None, Used { replica, sequence, counter, discarded: false })
+        self.append(
+            key,
+            &draft,
+            None,
+            Used {
+                replica,
+                sequence,
+                counter,
+                discarded: false,
+            },
+        )
     }
 
     /// Seal a commit as `admin` or as a publisher, store it, and only then let it
@@ -129,7 +163,14 @@ impl<S: Store> Client<S> {
         let author = admin.or(writer).ok_or(Error::ReadOnly)?;
         let sealed = draft.seal(k_read, author)?;
         let opened = sealed.open(k_read, &draft.scope)?;
-        let (id, held) = (opened.id(), Held { topic: key, sealed, opened });
+        let (id, held) = (
+            opened.id(),
+            Held {
+                topic: key,
+                sealed,
+                opened,
+            },
+        );
         note_used(&mut self.used, &own);
         self.keep(held.clone(), Some(own))?;
         self.admit(held, &mut Changes::default())?;
@@ -142,7 +183,9 @@ impl<S: Store> Client<S> {
         self.check_usable()?;
         let authority = self.repo.as_ref().ok_or(Error::NotReady)?.authority();
         let topic = self.topics.get(&(authority.epoch, authority.topic));
-        let key = topic.and_then(|t| t.writer.as_ref()).map(|w| w.key.public().to_bytes());
+        let key = topic
+            .and_then(|t| t.writer.as_ref())
+            .map(|w| w.key.public().to_bytes());
         if key.is_none_or(|key| !authority.publishers.contains(&key)) {
             return Err(Error::ReadOnly);
         }
@@ -176,7 +219,10 @@ impl<S: Store> Client<S> {
     }
 
     fn renew_replica(&mut self) -> Result<(), Error> {
-        let record = ClientRecord { trust: self.branch.trust, replica: random_replica() };
+        let record = ClientRecord {
+            trust: self.branch.trust,
+            replica: random_replica(),
+        };
         self.save(CLIENT, &record.encode(), true)?;
         self.replica = record.replica;
         Ok(())
@@ -195,7 +241,11 @@ impl<S: Store> Client<S> {
             commit,
             epoch: Epoch(envelope.epoch()),
             inserted: envelope.adds().iter().map(|add| add.quad.clone()).collect(),
-            removed: envelope.removes().iter().map(|remove| remove.quad.clone()).collect(),
+            removed: envelope
+                .removes()
+                .iter()
+                .map(|remove| remove.quad.clone())
+                .collect(),
         };
         Ok(self.lost()?.into_iter().map(write).collect())
     }
@@ -218,11 +268,24 @@ impl<S: Store> Client<S> {
             return Ok(None);
         }
         let record = self.record(id)?;
-        let [operation] = &record.sealed.operations[..] else { return Ok(None) };
-        let CommitScope { repo, branch, epoch } = self.scope(kept.topic.0);
-        let ctx = BlockContext { repo, branch, epoch, kind: ObjectKind::Operation };
-        let limits =
-            ObjectLimits { max_plaintext_len: MAX_OPERATION_LEN, ..ObjectLimits::default() };
+        let [operation] = &record.sealed.operations[..] else {
+            return Ok(None);
+        };
+        let CommitScope {
+            repo,
+            branch,
+            epoch,
+        } = self.scope(kept.topic.0);
+        let ctx = BlockContext {
+            repo,
+            branch,
+            epoch,
+            kind: ObjectKind::Operation,
+        };
+        let limits = ObjectLimits {
+            max_plaintext_len: MAX_OPERATION_LEN,
+            ..ObjectLimits::default()
+        };
         let topic = self.topics.get(&kept.topic).ok_or(Error::ReadOnly)?;
         let payload = operation.open(&topic.k_read, &ctx, limits)?;
         Ok(Some(self.data.state().crdt().decode(epoch, &payload)?))
@@ -235,7 +298,10 @@ impl<S: Store> Client<S> {
         let live = |quad, dot| state.dots(quad).is_some_and(|dots| dots.contains(dot));
         envelope.adds().iter().any(|add| unseen(&add.dot))
             || envelope.removes().iter().any(|remove| {
-                remove.dots.iter().any(|dot| unseen(dot) || live(&remove.quad, dot))
+                remove
+                    .dots
+                    .iter()
+                    .any(|dot| unseen(dot) || live(&remove.quad, dot))
             })
     }
 
@@ -314,7 +380,10 @@ impl<S: Store> Client<S> {
             return Err(Error::Unpublished);
         }
         let grant = &next.capability.grant;
-        let uploader = next.capability.publisher_key().map(|key| key.public().to_bytes());
+        let uploader = next
+            .capability
+            .publisher_key()
+            .map(|key| key.public().to_bytes());
         if grant.epoch != epoch.next()
             || next.admission.is_none()
             || uploader.is_none_or(|key| !publishers.contains(&key))
@@ -325,7 +394,12 @@ impl<S: Store> Client<S> {
         let topic = scope.iter().find(|e| e.branch == self.branch.trust.branch);
         let k_read = next.capability.read_secret_for(&self.branch.trust.branch);
         let k_read = k_read.ok_or(schema("capability does not cover this branch"))?;
-        let key = (grant.epoch, topic.ok_or(schema("capability does not cover this branch"))?.topic);
+        let key = (
+            grant.epoch,
+            topic
+                .ok_or(schema("capability does not cover this branch"))?
+                .topic,
+        );
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
         let mut draft = repo.draft_transition(&admin, key.1, k_read, publishers, policy)?;
         if policy == HistoryPolicy::HistoryRekeyed {
@@ -333,7 +407,12 @@ impl<S: Store> Client<S> {
         }
         self.add_access(next)?;
         let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
-        let own = Used { replica: self.replica.clone(), sequence, counter, discarded: false };
+        let own = Used {
+            replica: self.replica.clone(),
+            sequence,
+            counter,
+            discarded: false,
+        };
         self.append(key, &draft, Some(&admin), own)
     }
 }

@@ -46,7 +46,9 @@ impl fmt::Display for Error {
         match self {
             Error::ReadOnly => f.write_str("no write access in the current epoch"),
             Error::NotReady => f.write_str("there is no snapshot to start from yet"),
-            Error::EpochClosed => f.write_str("the current epoch is closed; a newer capability is needed"),
+            Error::EpochClosed => {
+                f.write_str("the current epoch is closed; a newer capability is needed")
+            }
             Error::Unpublished => f.write_str("own commits are not published yet"),
             Error::Store(why) => write!(f, "local store: {why}"),
             Error::StoreIo(e) => write!(f, "local store: {e}"),
