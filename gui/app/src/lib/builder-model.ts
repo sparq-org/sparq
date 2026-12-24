@@ -231,17 +231,19 @@ export function sortableNames(model: BuilderModel): string[] {
 
 // ── Edits. Each returns a new model and leaves references consistent. ───────────────────────
 
-/** Drop what refers to a variable that no longer exists. */
-function dropDangling(model: BuilderModel): BuilderModel {
+/** Drop what refers to a variable that no longer exists, and groups with no statement left. */
+function tidy(model: BuilderModel): BuilderModel {
   const names = new Set(patternVariables(model));
   const has = (name: string) => names.has(name);
-  const next: BuilderModel = {
+  const used = new Set(model.statements.map((s) => s.group));
+  const empty = model.groups.filter((g) => !(g.kind === "union" ? g.branches : [g.id]).some((id) => used.has(id)));
+  const next = empty.reduce((m, g) => removeGroup(m, g.id), {
     ...model,
     filters: model.filters.filter((f) => has(f.variable)),
     columns: model.columns.filter(has),
     groupBy: model.groupBy.filter(has),
     aggregates: model.aggregates.filter((a) => a.variable === null || has(a.variable)),
-  };
+  });
   const sortable = new Set(sortableNames(next));
   return { ...next, orderBy: next.orderBy.filter((k) => sortable.has(k.variable)) };
 }
@@ -318,7 +320,7 @@ export function addLink(
 }
 
 export function removeNode(model: BuilderModel, id: string): BuilderModel {
-  return dropDangling({
+  return tidy({
     ...model,
     nodes: model.nodes.filter((n) => n.id !== id),
     statements: model.statements.filter((s) =>
@@ -328,7 +330,7 @@ export function removeNode(model: BuilderModel, id: string): BuilderModel {
 }
 
 export function removeStatement(model: BuilderModel, id: string): BuilderModel {
-  return dropDangling({ ...model, statements: model.statements.filter((s) => s.id !== id) });
+  return tidy({ ...model, statements: model.statements.filter((s) => s.id !== id) });
 }
 
 export function updateStatement(
@@ -343,7 +345,7 @@ export function updateStatement(
     const ends = change.reverse ? { from: s.to, to: s.from } : {};
     return { ...s, ...ends, group, predicate: change.predicate ?? s.predicate };
   });
-  const next = dropDangling({ ...model, statements });
+  const next = tidy({ ...model, statements });
   return change.predicate?.kind === "variable" ? withColumn(next, change.predicate.name) : next;
 }
 
@@ -379,7 +381,7 @@ export function setNodeTerm(model: BuilderModel, id: string, term: NodeTerm): Bu
     return renameVariable(model, old.name, term.name);
   }
   const nodes = model.nodes.map((n) => (n.id === id ? { ...n, term } : n));
-  const next = dropDangling({ ...model, nodes });
+  const next = tidy({ ...model, nodes });
   return term.kind === "variable" ? withColumn(next, term.name) : next;
 }
 
@@ -397,6 +399,35 @@ export function addFilter(
   return { ...model, filters: [...model.filters, { id: newId(model), variable, condition, group }] };
 }
 
+/** Move a statement to a new optional part, or to the first branch of a new either/or part. */
+export function moveToNewGroup(model: BuilderModel, statement: string, kind: BuilderGroup["kind"]): BuilderModel {
+  const added = addGroup(model, kind);
+  return updateStatement(added.model, statement, { group: added.id });
+}
+
+export function addBranch(model: BuilderModel, union: string): BuilderModel {
+  const branch = newId(model);
+  return {
+    ...model,
+    groups: model.groups.map((g) =>
+      g.id === union && g.kind === "union" ? { ...g, branches: [...g.branches, branch] } : g,
+    ),
+  };
+}
+
+export function updateFilter(
+  model: BuilderModel,
+  id: string,
+  change: Partial<Pick<BuilderFilter, "condition" | "group">>,
+): BuilderModel {
+  return { ...model, filters: model.filters.map((f) => (f.id === id ? { ...f, ...change } : f)) };
+}
+
+export function removeFilter(model: BuilderModel, id: string): BuilderModel {
+  return { ...model, filters: model.filters.filter((f) => f.id !== id) };
+}
+
+/** A new, empty group. A group only stays while a statement is in it. */
 export function addGroup(model: BuilderModel, kind: BuilderGroup["kind"]): { model: BuilderModel; id: string } {
   const id = newId(model);
   if (kind === "optional") {
@@ -429,7 +460,7 @@ export function setOptions(
     Pick<BuilderModel, "graph" | "distinct" | "columns" | "groupBy" | "aggregates" | "orderBy" | "limit">
   >,
 ): BuilderModel {
-  return dropDangling({ ...model, ...options });
+  return tidy({ ...model, ...options });
 }
 
 export function addAggregate(model: BuilderModel, fn: AggregateFunction, variable: string | null): BuilderModel {

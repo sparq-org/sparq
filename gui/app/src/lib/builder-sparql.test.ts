@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 
 import {
   addAggregate,
+  addBranch,
   addClass,
   addFilter,
   addGroup,
@@ -14,13 +15,16 @@ import {
   addNode,
   emptyModel,
   freeName,
+  groupChoices,
   isVariableName,
   moveNode,
+  moveToNewGroup,
   nameProblem,
   removeGroup,
   removeNode,
   renameAlias,
   renameVariable,
+  REQUIRED,
   setNodeTerm,
   setOptions,
   updateStatement,
@@ -242,6 +246,21 @@ test("removing a node or a group leaves nothing dangling", () => {
   const back = removeGroup(filled, optional.id);
   assert.deepEqual([back.groups, back.statements.map((s) => s.group)], [[], ["required", "required", "required"]]);
   assert.match(generateQuery(back).text, /\?person a ex:A \./);
+});
+
+test("a group lasts as long as a statement is in it, and its filters outlive it", () => {
+  const { model, link } = people();
+  let m = moveToNewGroup(model, link, "union");
+  const [group] = m.groups;
+  assert.ok(group.kind === "union");
+  m = addFilter(m, "name", { kind: "bound", present: true }, group.branches[0]);
+  m = addBranch(m, group.id);
+  assert.equal(groupChoices(m).length, 4);
+
+  // An unfinished either/or part stays while it is being filled.
+  assert.deepEqual(setOptions(m, { distinct: true }).groups, m.groups);
+  const emptied = updateStatement(m, link, { group: REQUIRED });
+  assert.deepEqual([emptied.groups, emptied.filters.map((f) => f.group)], [[], [REQUIRED]]);
 });
 
 test("isQueryIri accepts full IRIs only", () => {

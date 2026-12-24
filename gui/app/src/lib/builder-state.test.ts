@@ -178,7 +178,10 @@ function fullModel(): BuilderModel {
   m = addLink(m, a.id, null, null).model;
   m = addNode(m, { kind: "literal", value: "x", language: "en" }).model;
   const union = addGroup(m, "union");
-  m = addFilter(addGroup(union.model, "optional").model, "a", { kind: "compare", operator: "<", value: { kind: "literal", value: "1", datatype: `${EX}d` } }, union.id);
+  m = addClass(union.model, a.id, `${EX}D`, union.id);
+  const optional = addGroup(m, "optional");
+  m = addClass(optional.model, a.id, `${EX}E`, optional.id);
+  m = addFilter(m, "a", { kind: "compare", operator: "<", value: { kind: "literal", value: "1", datatype: `${EX}d` } }, union.id);
   for (const condition of [
     { kind: "text", match: "ends", text: "x", ignoreCase: true },
     { kind: "language", range: "en" },

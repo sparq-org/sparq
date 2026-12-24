@@ -299,6 +299,20 @@ test("createWorkspaceStore ignores a Tauri fs loader outside a Tauri runtime", a
   assert.equal(store.backend, "memory");
 });
 
+// --- #2700: the query builder's draft ---------------------------------------
+
+test("parseWorkspace keeps the builder draft as it was written, and does without one", () => {
+  const ws = newWorkspace("B", "SELECT 1");
+  assert.equal(parseWorkspace(JSON.parse(JSON.stringify(ws))).builderDraft, undefined);
+  // The record does not look inside the draft: a newer version of it must survive a save here.
+  ws.builderDraft = '{"version":99}';
+  assert.equal(parseWorkspace(JSON.parse(JSON.stringify(ws))).builderDraft, '{"version":99}');
+  // A draft that is not text is dropped, and the workspace still opens.
+  const odd = parseWorkspace({ ...ws, builderDraft: { version: 1 } });
+  assert.equal(odd.builderDraft, undefined);
+  assert.equal(odd.id, ws.id);
+});
+
 // --- sq-glo5r: N3 inference mode + rulesDocs --------------------------------
 
 test("parseInferenceMode recognises 'n3'", () => {

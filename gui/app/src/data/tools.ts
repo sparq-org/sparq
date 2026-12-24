@@ -28,6 +28,7 @@ import {
   Server,
   Scale,
   Gauge,
+  Workflow,
 } from "lucide-react";
 
 /**
@@ -102,6 +103,15 @@ export const TOOLS: ToolDef[] = [
     icon: Database,
     built: true,
     group: "working",
+  },
+  {
+    id: "builder",
+    label: "Builder",
+    blurb: "Draw a query pattern and get the SPARQL for it.",
+    tier: "soon",
+    icon: Workflow,
+    built: false,
+    group: "coming-soon",
   },
   {
     id: "plan",

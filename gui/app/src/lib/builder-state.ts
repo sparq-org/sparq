@@ -33,8 +33,7 @@ export type BuilderAction =
   /** Give up the typed text and show what the canvas says. */
   | { type: "use-canvas" }
   | { type: "undo" }
-  | { type: "redo" }
-  | { type: "load"; draft: string | undefined };
+  | { type: "redo" };
 
 const HISTORY = 100;
 
@@ -92,7 +91,5 @@ export function reduceBuilder(state: BuilderState, action: BuilderAction): Build
       if (!next) return state;
       return { ...state, ...show(next), past: [...state.past, contentOf(state)], future, tag: null, changed: true };
     }
-    case "load":
-      return initialState(action.draft);
   }
 }

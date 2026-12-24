@@ -21,6 +21,7 @@ import {
   AGGREGATE_FUNCTIONS,
   COMPARE_OPERATORS,
   emptyModel,
+  patternVariables,
   REQUIRED,
   setOptions,
   type BuilderModel,
@@ -97,12 +98,16 @@ const HOSTILE_NAMES = ["x y", "x) { ?a", "", "x.", "имя", "0", "x}#", "x-1", 
 
 function randomModel(seed: number): BuilderModel {
   const r = random(seed);
-  const string = () => (r.chance(0.5) ? r.pick(HOSTILE) : Array.from({ length: r.int(4) }, () => r.pick(HOSTILE)).join(""));
-  const anyIri = () => (r.chance(0.4) ? r.pick(HOSTILE_IRIS) : r.pick([`${EX}a`, `${EX}b`, `${FOAF}name`, `${EX}C`, `${XSD}integer`]));
+  // Half of the canvases hold parts that cannot be written. The other half are written almost
+  // whole, so that hostile text really reaches the query.
+  const wild = r.chance(0.5);
+  const strings = wild ? HOSTILE : HOSTILE.filter((text) => !/[\uD800-\uDFFF]/u.test(text));
+  const string = () => Array.from({ length: r.int(4) }, () => r.pick(strings)).join("");
+  const anyIri = () => (wild && r.chance(0.4) ? r.pick(HOSTILE_IRIS) : r.pick([`${EX}a`, `${EX}b`, `${FOAF}name`, `${EX}C`, `${XSD}integer`]));
   const literal = () => {
     const kind = r.int(5);
     if (kind === 0) return { value: string() };
-    if (kind === 1) return { value: string(), language: r.pick(["en", "en-GB", "e n", "", 'en" .']) };
+    if (kind === 1) return { value: string(), language: r.pick(wild ? ["en-GB", "e n", "", 'en" .'] : ["en", "en-GB"]) };
     if (kind === 2) return { value: r.pick(["1", "-7", "+1", "01", "x", ""]), datatype: `${XSD}integer` };
     if (kind === 3) return { value: r.pick(["1.5", "1.", ".5", "true", "1e3"]), datatype: XSD + r.pick(["decimal", "boolean", "double"]) };
     return { value: string(), datatype: anyIri() };
@@ -110,7 +115,7 @@ function randomModel(seed: number): BuilderModel {
   const term = (): NodeTerm => {
     const kind = r.int(6);
     if (kind < 3) return variable(r.pick(["a", "b", "c", "d", "e", "f"]));
-    if (kind === 3) return variable(r.pick(HOSTILE_NAMES));
+    if (kind === 3 && wild) return variable(r.pick(HOSTILE_NAMES));
     return kind === 4 ? iri(anyIri()) : { kind: "literal", ...literal() };
   };
   const value = (): FilterValue => (r.chance(0.3) ? iri(anyIri()) : { kind: "literal", ...literal() });
@@ -123,9 +128,12 @@ function randomModel(seed: number): BuilderModel {
       default: return { kind: "bound", present: r.chance(0.5) };
     }
   };
-  const name = () => (r.chance(0.15) ? r.pick(HOSTILE_NAMES) : r.pick(["a", "b", "c", "d", "e", "f", "p"]));
-
   let m = emptyModel();
+  const name = () => {
+    const used = wild ? [] : patternVariables(m);
+    if (used.length > 0) return r.pick(used);
+    return wild && r.chance(0.15) ? r.pick(HOSTILE_NAMES) : r.pick(["a", "b", "c", "d", "e", "f", "p"]);
+  };
   for (let i = r.int(3); i > 0; i--) m = addGroup(m, r.pick(["optional", "union"])).model;
   const groups = [REQUIRED, REQUIRED, ...m.groups.flatMap((g) => (g.kind === "union" ? g.branches : [g.id]))];
   for (let i = 1 + r.int(5); i > 0; i--) m = addNode(m, term()).model;
@@ -133,7 +141,8 @@ function randomModel(seed: number): BuilderModel {
   for (let i = r.int(3); i > 0; i--) m = addClass(m, node(), anyIri(), r.pick(groups));
   for (let i = r.int(7); i > 0; i--) {
     const predicate: PredicateTerm | null = r.chance(0.1) ? null : r.chance(0.2) ? variable(name()) : iri(anyIri());
-    m = addLink(m, node(), r.chance(0.8) ? node() : null, predicate, r.pick(groups)).model;
+    const from = m.nodes.filter((n) => wild || n.term.kind !== "literal");
+    if (from.length > 0) m = addLink(m, r.pick(from).id, r.chance(0.8) ? node() : null, predicate, r.pick(groups)).model;
   }
   for (let i = r.int(4); i > 0; i--) m = addFilter(m, name(), condition(), r.pick(groups));
   if (r.chance(0.3)) {
@@ -147,7 +156,7 @@ function randomModel(seed: number): BuilderModel {
     distinct: r.chance(0.3),
     columns: r.chance(0.5) ? m.columns : [name(), name(), name()],
     orderBy: Array.from({ length: r.int(3) }, () => ({ variable: name(), descending: r.chance(0.5) })),
-    limit: r.pick([null, 0, 10, 100, -1, 1.5, NaN, 1e300]),
+    limit: r.pick(wild ? [-1, 1.5, NaN, 1e300] : [null, 0, 10, 100]),
     graph: r.chance(0.2) ? anyIri() : null,
     prefixes: r.chance(0.3) ? [{ prefix: r.pick(["foaf", "p", "p:", "x y", "ex", ""]), iri: anyIri() }] : [],
   };
@@ -205,10 +214,10 @@ test("every canvas gives a query the engine accepts, and which reads back as the
     seen.union += text.includes("} UNION {") ? 1 : 0;
     seen.optional += text.includes("OPTIONAL {") ? 1 : 0;
     seen.summary += text.includes("GROUP BY") ? 1 : 0;
-    seen.hostile += text.includes("DROP ALL") ? 1 : 0;
+    seen.hostile += text.includes("\\") ? 1 : 0;
   }
   // The generator would prove little if it never reached these.
-  for (const [what, count] of Object.entries(seen)) assert.ok(count > 50, `${what}: ${count}`);
+  for (const [what, count] of Object.entries(seen)) assert.ok(count > 300, `${what}: ${count}`);
 });
 
 test("the query says what the canvas says, except for what is reported as left out", () => {
@@ -226,7 +235,7 @@ test("the query says what the canvas says, except for what is reported as left o
     compared += read.model.statements.length;
     whole += model.statements.length > 1 && skipped.size === 0 ? 1 : 0;
   }
-  assert.ok(compared > 5000 && whole > 20, `${compared} statements, ${whole} whole canvases`);
+  assert.ok(compared > 5000 && whole > 200, `${compared} statements, ${whole} whole canvases`);
 });
 
 test("a hostile value is matched exactly, as a node, in a filter and as text", () => {

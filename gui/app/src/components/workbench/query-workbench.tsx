@@ -121,7 +121,7 @@ const DEFAULT_PAGE_SIZE = 100;
 // changes — paging itself never re-extracts the table. NOTE this paginates over the rows the
 // engine ALREADY streamed into JS; demand-driven query EVALUATION up to the current page needs
 // a pull-iterator exec model the engine lacks today (gated — see results.ts / gui-design.md).
-function SelectTable({
+export function SelectTable({
   results,
   inferred,
 }: {
