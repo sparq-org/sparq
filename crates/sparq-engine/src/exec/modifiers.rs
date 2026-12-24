@@ -674,7 +674,7 @@ pub(super) fn try_string_scan(
     );
     budget::check(0)?;
     if trial {
-        order_general(
+        order_compiled(
             graph,
             local,
             &mut b,
@@ -720,7 +720,7 @@ fn string_rows<'a, K: Ord + Copy>(
     }))
 }
 
-fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
+pub(super) fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
     if let Some(scope) = b.bnode_scope.get_mut() {
         scope.remap(keyed.iter().map(|(_, i)| *i));
     }
@@ -785,10 +785,63 @@ pub(super) fn order_bindings(
         }
     }
 
-    order_general(graph, local, b, &compiled_order, row_budget)
+    order_compiled(graph, local, b, &compiled_order, row_budget)
 }
 
-fn order_general(
+fn order_compiled(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    compiled_order: &[(bool, CompiledExpr)],
+    row_budget: Option<usize>,
+) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if order_keys::try_order_ids(graph, local, b, compiled_order, row_budget)? {
+        return Ok(());
+    }
+    order_general(graph, local, b, compiled_order, row_budget)
+}
+
+/// The sort key of a plain variable's value.
+pub(super) fn id_sort_cell<'g>(graph: &'g Graph, local: &LocalVocab, id: Id) -> SortCell<'g> {
+    if id == NO_ID {
+        return sort_cell_val(Value::Unbound);
+    }
+    if is_local(id) {
+        return sort_cell_val(sort_cell_term(graph, local, id));
+    }
+    if let Some(n) = graph.numeric_value(id) {
+        // sq-rikm7: keep the id so an f64 TIE can be rechecked
+        // exactly (integers > 2^53 / high-precision decimals sharing one f64).
+        return SortCell::Num { f: n, id };
+    }
+    if let Some(key) = temporal_of_id(graph, id) {
+        return SortCell::Temp { id, key };
+    }
+    // sq-7d3dj.30.21 — LAZY STRING-LITERAL key: a plain `xsd:string`
+    // store-literal becomes a zero-allocation `SortCell::StrId(id)` (compared via
+    // the literal's ZERO-COPY `Dict::term_parts` `value` bytes) instead of eagerly
+    // reconstructing a `Literal` (`term_of`) AND allocating a `value_str` collation
+    // key (`sort_cell_val`) for every input row. `plain_string_value` is a single
+    // record probe that returns `Some` for EXACTLY the `LiteralKind::String` set
+    // (datatype `xsd:string`, no lang tag), so the SPARQL value-order is preserved.
+    // The eager `Val{..}` key remains the feature-OFF path (byte-identical order).
+    // This targets the SP2Bench q11 residual: N=17663 keyed, k=60 survive.
+    #[cfg(feature = "topk-lazy-strkey")]
+    if graph.dict().plain_string_value(id).is_some() {
+        return SortCell::StrId(id);
+    }
+    // Neither numeric nor temporal: materialise the term once. For IRI terms,
+    // store the IRI string in SortCell::Iri so comparisons are direct &str
+    // comparisons with no per-comparison allocation. sq-7d3dj.30.2
+    let term = term_of(graph, local, id).expect("bound id resolves");
+    if let Term::NamedNode(n) = &term {
+        return SortCell::Iri(n.as_str().into());
+    }
+    sort_cell_val(Value::Term(term))
+}
+
+pub(super) fn order_general(
     graph: &Graph,
     local: &LocalVocab,
     b: &mut Bindings,
@@ -810,35 +863,7 @@ fn order_general(
         if let CompiledExpr::Var(Some(c)) = e {
             let id = row[*c];
             if id != NO_ID && !is_local(id) {
-                if let Some(n) = graph.numeric_value(id) {
-                    // sq-rikm7: keep the id so an f64 TIE can be rechecked
-                    // exactly (integers > 2^53 / high-precision decimals sharing one f64).
-                    return Ok(SortCell::Num { f: n, id });
-                }
-                if let Some(key) = temporal_of_id(graph, id) {
-                    return Ok(SortCell::Temp { id, key });
-                }
-                // sq-7d3dj.30.21 — LAZY STRING-LITERAL key: a plain `xsd:string`
-                // store-literal becomes a zero-allocation `SortCell::StrId(id)` (compared via
-                // the literal's ZERO-COPY `Dict::term_parts` `value` bytes) instead of eagerly
-                // reconstructing a `Literal` (`term_of`) AND allocating a `value_str` collation
-                // key (`sort_cell_val`) for every input row. `plain_string_value` is a single
-                // record probe that returns `Some` for EXACTLY the `LiteralKind::String` set
-                // (datatype `xsd:string`, no lang tag), so the SPARQL value-order is preserved.
-                // The eager `Val{..}` key remains the feature-OFF path (byte-identical order).
-                // This targets the SP2Bench q11 residual: N=17663 keyed, k=60 survive.
-                #[cfg(feature = "topk-lazy-strkey")]
-                if graph.dict().plain_string_value(id).is_some() {
-                    return Ok(SortCell::StrId(id));
-                }
-                // Neither numeric nor temporal: materialise the term once. For IRI terms,
-                // store the IRI string in SortCell::Iri so comparisons are direct &str
-                // comparisons with no per-comparison allocation. sq-7d3dj.30.2
-                let term = term_of(graph, local, id).expect("bound id resolves");
-                if let Term::NamedNode(n) = &term {
-                    return Ok(SortCell::Iri(n.as_str().into()));
-                }
-                return Ok(sort_cell_val(Value::Term(term)));
+                return Ok(id_sort_cell(graph, local, id));
             }
         }
         // A computed key (arithmetic, a BIND-computed local value, any other expression)

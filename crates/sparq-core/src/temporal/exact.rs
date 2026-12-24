@@ -76,6 +76,14 @@ impl<'a> ExactTimeline<'a> {
         })
     }
 
+    /// The UTC timeline second containing the value, rounded towards the past.
+    ///
+    /// Never decreases along [`compare_total`](Self::compare_total), so it can abbreviate
+    /// a sort key. Values in the same second still need the full comparison.
+    pub fn whole_seconds(self) -> i128 {
+        self.seconds
+    }
+
     /// Compares values under the XPath partial temporal order.
     ///
     /// Mixed timezone presence is indeterminate within the inclusive fourteen-hour
