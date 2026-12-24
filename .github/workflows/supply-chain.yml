@@ -55,7 +55,9 @@ jobs:
       # regression in the check itself is caught. Unconditional: a doc/config PR can
       # touch the checked-in files without changing Rust.
       - name: Rust dependency graph coverage self-test
-        run: python3 scripts/tests/test_rust_dependency_graphs.py
+        run: |
+          python3 scripts/tests/test_rust_dependency_graphs.py
+          python3 scripts/tests/test_advisory_issue_body.py
 
       - name: VEX ↔ deny.toml drift self-test
         run: python3 scripts/tests/test_vex_deny_drift.py

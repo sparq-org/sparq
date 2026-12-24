@@ -3,6 +3,11 @@
 
 Every separately pinned guest, including the canonicalisation regression guest,
 has its own workspace and lock. A missing lock fails its gate.
+
+`watch-advisories` also reads the locks of the desktop app, the fuzz targets, the
+benchmarks and other small standalone workspaces. The scheduled monitoring run uses
+it. A lock that no longer matches its manifests fails there too, because the graph
+it describes cannot be checked: run `cargo metadata` on that manifest and commit it.
 """
 from __future__ import annotations
 
@@ -23,7 +28,32 @@ MANIFESTS = (
     Path("zk/sparql-evaluator/methods/guest-canon/Cargo.toml"),
     Path("proof-methods/Cargo.toml"),
 )
-ACTIONS = ("deny-integrity", "deny-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy")
+# Checked for advisories only: nothing here is a published crate or a proof guest.
+STANDALONE = (
+    Path("bench/ac/Cargo.toml"),
+    Path("bench/ac/live/Cargo.toml"),
+    Path("bench/ac/odre/exporter/Cargo.toml"),
+    Path("bench/ac/overhead/Cargo.toml"),
+    Path("bench/alloc-track/Cargo.toml"),
+    Path("bench/jsonld-context/Cargo.toml"),
+    Path("bench/memtier/Cargo.toml"),
+    Path("bench/overlay-count/Cargo.toml"),
+    Path("bench/parse/Cargo.toml"),
+    Path("bench/rsp-window-differential/Cargo.toml"),
+    Path("bench/serve-throughput/Cargo.toml"),
+    Path("bench/serve/Cargo.toml"),
+    Path("bench/service-fed-loopback/Cargo.toml"),
+    Path("bench/trust-graph/Cargo.toml"),
+    Path("bench/zk-compose/family_curve/Cargo.toml"),
+    Path("bench/zk-trace/Cargo.toml"),
+    Path("bench/zk/Cargo.toml"),
+    Path("examples/Cargo.toml"),
+    Path("fuzz/Cargo.toml"),
+    Path("gui/src-tauri/Cargo.toml"),
+    Path("research/hardware/wgpu-spike/Cargo.toml"),
+    Path("site/scripts/vcq-vectors-gen/Cargo.toml"),
+)
+ACTIONS = ("deny-integrity", "deny-advisories", "watch-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy")
 SDK_PATCHES = {
     "ark-crypto-primitives": "0.5.0", "ark-relations": "0.5.1",
     "risc0-build": "3.0.6", "risc0-zkos-v1compat": "2.2.3",
@@ -34,8 +64,8 @@ SDK_PATCHES = {
 def command(action: str, manifest: Path, root: Path = ROOT) -> list[str]:
     cargo = os.environ.get("CARGO", "cargo")
     path = str(manifest)
-    if action.startswith("deny-"):
-        checks = ["advisories"] if action == "deny-advisories" else ["bans", "sources", "licenses"]
+    if action in ("deny-integrity", "deny-advisories", "watch-advisories"):
+        checks = ["bans", "sources", "licenses"] if action == "deny-integrity" else ["advisories"]
         return [cargo, "deny", "--manifest-path", path, "--config", str(root / "deny.toml"), "--locked", "check", *checks]
     if action == "fetch":
         return [cargo, "fetch", "--manifest-path", path, "--locked"]
@@ -96,7 +126,7 @@ def sbom_paths(root: Path) -> list[Path]:
 
 def run_graphs(action: str, root: Path = ROOT) -> int:
     failed = False
-    for manifest in MANIFESTS:
+    for manifest in MANIFESTS + (STANDALONE if action == "watch-advisories" else ()):
         lock = root / manifest.with_name("Cargo.lock")
         try:
             (root / manifest).read_bytes()
