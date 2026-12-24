@@ -100,9 +100,13 @@ function plural(n: number, one: string): string {
   return `${n.toLocaleString("en")} ${one}${n === 1 ? "" : "s"}`;
 }
 
+const MAX_CELL_CHARS = 500;
+
 function cellText(t: SparqlTerm | undefined): string {
   if (!t) return "";
-  return t.type === "uri" ? abbreviateIri(t.value) : t.type === "literal" ? t.value : formatTerm(t);
+  const text =
+    t.type === "uri" ? abbreviateIri(t.value) : t.type === "literal" ? t.value : formatTerm(t);
+  return text.length > MAX_CELL_CHARS ? `${text.slice(0, MAX_CELL_CHARS)}…` : text;
 }
 
 /** What went wrong with an answer, or null when it has the wanted kind. */
@@ -204,7 +208,11 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
       if (fresh.length === 0) continue;
       taskCount.current += 1;
       const outcome = await ask(`style ${taskCount.current}`, from, slot, fresh);
-      if (!outcome) return;
+      if (!outcome) {
+        // Stopped: ask again when something is next opened.
+        for (const t of fresh) styled.current.delete(`${kind} ${keyOfRdfTerm(t)}`);
+        return;
+      }
       if (outcome.kind === "select") {
         set((styles) => mergeStyles(styles, outcome.results.results?.bindings ?? [], kind));
       } else {
@@ -617,8 +625,8 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
             onNodeActivate={activate}
           >
             <ul className="flex flex-wrap items-center gap-x-3" aria-label="Node types" data-lens-legend>
-              {typeLegend(open.graph.model.nodes.map((n) => n.term), nodeStyles).map((entry) => (
-                <li key={entry.label} className="flex items-center gap-1">
+              {typeLegend(open.graph.model.nodes.map((n) => n.term), nodeStyles).map((entry, i) => (
+                <li key={i} className="flex items-center gap-1">
                   <svg viewBox="-10 -10 20 20" className="size-3.5" aria-hidden="true">
                     <MarkGlyph {...entry.mark} r={7} />
                   </svg>
@@ -733,7 +741,7 @@ function Details({ outcome }: { outcome: QueryOutcome }) {
           {rows.map((row, i) => (
             <tr key={i} className="align-top">
               {vars.map((v) => (
-                <td key={v} className="break-words border-b py-1 pr-2" title={formatTerm(row[v])}>
+                <td key={v} className="break-words border-b py-1 pr-2" title={formatTerm(row[v]).slice(0, MAX_CELL_CHARS)}>
                   {cellText(row[v])}
                 </td>
               ))}

@@ -288,7 +288,12 @@ export function GraphCanvas({
     if (!content) return;
     const box = badge.getBoundingClientRect();
     const frame = content.getBoundingClientRect();
-    const left = Math.max(0, Math.min(box.left - frame.left, frame.width - 288));
+    // Keep it inside the part of the drawing that is scrolled into view.
+    const view = content.parentElement?.getBoundingClientRect() ?? frame;
+    const left = Math.max(
+      Math.max(view.left, frame.left),
+      Math.min(box.left, Math.min(view.right, frame.right) - 300),
+    ) - frame.left;
     // Open towards the middle of the drawing, touching the badge so the pointer can reach it.
     const style =
       box.top - frame.top < frame.height / 2

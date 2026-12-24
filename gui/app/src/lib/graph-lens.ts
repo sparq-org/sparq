@@ -94,34 +94,43 @@ export const DEFAULT_LENS: GraphLens = {
   name: "Links around a node",
   start: `${PREFIXES}CONSTRUCT { ?s ?p ?o . ?r ?rp ?ro }
 WHERE {
-  { SELECT ?s ?p ?o WHERE {
-      ?s ?p ?o FILTER(!isLiteral(?o) && ?p != rdf:reifies)
-    } LIMIT 40 }
-  UNION
-  { SELECT ?s ?p ?o WHERE {
-      GRAPH ?g { ?s ?p ?o } FILTER(!isLiteral(?o) && ?p != rdf:reifies)
-    } LIMIT 40 }
-  UNION
-  # Things that have only plain values.
-  { SELECT ?s ?p ?o WHERE {
-      ?s ?p ?o MINUS { ?s ?q ?link FILTER(!isLiteral(?link)) }
-    } LIMIT 10 }
-  OPTIONAL { ?r rdf:reifies <<( ?s ?p ?o )>> ; ?rp ?ro }
-}`,
-  expand: `${PREFIXES}CONSTRUCT { ?node ?p ?o . ?s ?q ?node . ?r ?rp ?ro . ?o ?bp ?bo }
-WHERE {
   {
-    { ?node ?p ?o } UNION { GRAPH ?g { ?node ?p ?o } }
-    # Plain values are in the side panel, unless they are annotated.
-    FILTER(!isLiteral(?o) || EXISTS { ?x rdf:reifies <<( ?node ?p ?o )>> })
-    OPTIONAL { ?r rdf:reifies <<( ?node ?p ?o )>> ; ?rp ?ro }
-    # A blank node cannot be opened on its own, so show what it holds.
-    OPTIONAL { ?o ?bp ?bo FILTER(isBlank(?o)) }
-  } UNION {
-    { ?s ?q ?node } UNION { GRAPH ?g { ?s ?q ?node } }
-    FILTER(?q != rdf:reifies)
-    OPTIONAL { ?r rdf:reifies <<( ?s ?q ?node )>> ; ?rp ?ro }
+    { SELECT ?s ?p ?o WHERE {
+        ?s ?p ?o FILTER(!isLiteral(?o) && ?p != rdf:reifies)
+      } LIMIT 40 }
+    UNION
+    { SELECT ?s ?p ?o WHERE {
+        GRAPH ?g { ?s ?p ?o } FILTER(!isLiteral(?o) && ?p != rdf:reifies)
+      } LIMIT 40 }
+    UNION
+    # Things that have only plain values.
+    { SELECT ?s ?p ?o WHERE {
+        ?s ?p ?o MINUS { ?s ?q ?link FILTER(!isLiteral(?link)) }
+      } LIMIT 10 }
   }
+  # What is said about each link.
+  BIND(TRIPLE(?s, ?p, ?o) AS ?t)
+  OPTIONAL {
+    { ?r rdf:reifies ?t ; ?rp ?ro } UNION { GRAPH ?rg { ?r rdf:reifies ?t ; ?rp ?ro } }
+  }
+}`,
+  expand: `${PREFIXES}CONSTRUCT { ?node ?p ?o . ?s ?q ?node . ?r ?rp ?ro . ?blank ?bp ?bo }
+WHERE {
+  { ?node ?p ?o } UNION { GRAPH ?g { ?node ?p ?o } }
+  UNION
+  { ?s ?q ?node } UNION { GRAPH ?g { ?s ?q ?node } }
+  # What is said about each link.
+  BIND(COALESCE(TRIPLE(?node, ?p, ?o), TRIPLE(?s, ?q, ?node)) AS ?t)
+  OPTIONAL {
+    { ?r rdf:reifies ?t ; ?rp ?ro } UNION { GRAPH ?rg { ?r rdf:reifies ?t ; ?rp ?ro } }
+  }
+  # A blank node cannot be opened on its own, so show what it holds.
+  BIND(COALESCE(IF(isBlank(?o), ?o, ""), "") AS ?blank)
+  OPTIONAL {
+    { ?blank ?bp ?bo } UNION { GRAPH ?bg { ?blank ?bp ?bo } }
+  }
+  # Plain values are in the side panel, unless they are annotated.
+  FILTER(COALESCE(!isLiteral(?o) || BOUND(?r), ?q != rdf:reifies))
 }
 LIMIT 200`,
   nodes: `${PREFIXES}PREFIX foaf: <http://xmlns.com/foaf/0.1/>

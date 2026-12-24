@@ -48,6 +48,27 @@ test("placed nodes keep their place when others are added or removed", () => {
   assert.deepEqual([...fewer], [["b", more.get("b")], ["e", more.get("e")]]);
 });
 
+test("a link does not pass through a node it does not belong to", () => {
+  const edges = "ab ac ad ce ef ag eg af".split(" ").map(([from, to]) => edge(from, to));
+  // Opened step by step, the way a person does it.
+  let at = new Map<string, Point>();
+  for (const count of [3, 5, 7]) {
+    const keys = new Set([..."abcdefg"].slice(0, count));
+    const drawn = edges.filter(({ from, to }) => keys.has(from) && keys.has(to));
+    at = placeNodes([...keys].map(node), drawn, at);
+  }
+  for (const { from, to } of edges) {
+    const [a, b] = [at.get(from)!, at.get(to)!];
+    for (const [key, p] of at) {
+      if (key === from || key === to) continue;
+      const length = Math.hypot(b.x - a.x, b.y - a.y);
+      const along = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / length;
+      const across = Math.abs((p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)) / length;
+      assert.ok(along < 0 || along > length || across > 15, `${from}-${to} passes through ${key}`);
+    }
+  }
+});
+
 test("bounds hold every point, and are empty for no points", () => {
   assert.deepEqual(layoutBounds([]), { minX: 0, minY: 0, width: 0, height: 0 });
   const { minX, minY, width, height } = layoutBounds([{ x: -50, y: 10 }, { x: 70, y: 20 }]);

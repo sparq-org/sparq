@@ -133,6 +133,14 @@ the parser's verbatim reason — and an `odrl:prohibition` visibly flips a previ
 graph to hidden in that requester's pane. The browser build labels the tool **native-only** (the ODRL stack is not
 in the wasm bundle) instead of pretending.
 
+For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
+answer. *Lens* starts from a **graph lens** and opens it node by node: up to five SPARQL queries for the
+start graph, expanding a node (`?node` is set), node style (`?type`, `?label`, `?rank`), link style and the
+side panel. Lenses are saved in the workspace record and shared as JSON files. A lens can come from
+someone else, so `lib/graph-lens.ts` accepts read-only forms only, writes terms into a `VALUES` block with the
+shared term writer, and a `SERVICE` clause takes the same allowlisted native path as any other query. An
+RDF 1.2 annotation (`rdf:reifies`) is a badge on the link it describes (`lib/graph-model.ts`), on both sides.
+
 For **problem reports**, the title bar's "Report a problem" (also in Cmd-K) shows the exact text
 that would be shared, for the user to edit, copy, or open as a prefilled GitHub issue form. The app
 sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory only, and keeps

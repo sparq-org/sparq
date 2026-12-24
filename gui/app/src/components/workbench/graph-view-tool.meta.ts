@@ -15,5 +15,5 @@ export const GRAPH_VIEW_TOOL_OVERRIDE: ToolOverride = {
   tier: "live",
   built: true,
   group: "working",
-  blurb: "Node-link visualisation of CONSTRUCT/DESCRIBE results over the live store.",
+  blurb: "Draw a CONSTRUCT/DESCRIBE result, or open the live store node by node with a lens.",
 };

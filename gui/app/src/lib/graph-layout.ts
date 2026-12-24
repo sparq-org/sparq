@@ -35,14 +35,28 @@ function segmentDistance2(p: Point, a: Point, b: Point): number {
   return (p.x - a.x - t * dx) ** 2 + (p.y - a.y - t * dy) ** 2;
 }
 
-/** The free spot nearest to `anchor` that keeps edges to `linked` short and clear of nodes. */
-function freeSpot(anchor: Point, linked: readonly Point[], taken: readonly Point[]): Point {
+/** A line that comes closer to an unrelated node than this seems to be linked to it. */
+const EDGE_CLEAR = 24;
+const CROSSED = 1e6;
+
+/**
+ * A free spot near `anchor` that keeps edges to `linked` short, and keeps those and the `drawn`
+ * edges clear of nodes they do not belong to.
+ */
+function freeSpot(
+  anchor: Point,
+  linked: readonly Point[],
+  taken: readonly Point[],
+  drawn: readonly (readonly [Point, Point])[],
+): Point {
+  const tooClose = (p: Point, a: Point, b: Point) => segmentDistance2(p, a, b) < EDGE_CLEAR ** 2;
   const isFree = (p: Point) =>
     taken.every((q) => Math.abs(p.x - q.x) >= CLEAR_X || Math.abs(p.y - q.y) >= CLEAR_Y);
   if (isFree(anchor)) return { ...anchor };
+  let best: Point | null = null;
+  let bestCost = Infinity;
+  let lastRing = Infinity;
   for (let ring = 1; ; ring += 1) {
-    let best: Point | null = null;
-    let bestCost = Infinity;
     const slots = 6 * ring;
     for (let i = 0; i < slots; i += 1) {
       // Start at the right and go clockwise. Rounded so equal inputs give equal coordinates.
@@ -55,16 +69,17 @@ function freeSpot(anchor: Point, linked: readonly Point[], taken: readonly Point
       let cost = 0;
       for (const q of linked) {
         cost += Math.hypot(p.x - q.x, p.y - q.y);
-        for (const other of taken) {
-          if (other !== q && segmentDistance2(other, p, q) < 18 ** 2) cost += 200;
-        }
+        for (const other of taken) if (other !== q && tooClose(other, p, q)) cost += CROSSED;
       }
+      for (const [a, b] of drawn) if (tooClose(p, a, b)) cost += CROSSED;
       if (cost < bestCost) {
         best = p;
         bestCost = cost;
       }
     }
-    if (best) return best;
+    // A spot further out is worth it when every near one has a line through a node.
+    if (best && (bestCost < CROSSED || ring >= lastRing)) return best;
+    if (best && lastRing === Infinity) lastRing = ring + 2;
   }
 }
 
@@ -89,6 +104,10 @@ export function placeNodes(
     const at = placed.get(key);
     if (at) positions.set(key, at);
   }
+  const drawn = edges.flatMap(({ from, to }): [Point, Point][] => {
+    const [a, b] = [positions.get(from), positions.get(to)];
+    return a && b && from !== to ? [[a, b]] : [];
+  });
   const queue = [...positions.keys()];
   // Array.prototype.sort is stable, so equal degrees keep the order of the answer.
   const byDegree = nodes
@@ -97,7 +116,9 @@ export function placeNodes(
 
   const place = (key: string, anchor: Point) => {
     const linked = [...new Set(neighbours.get(key))].flatMap((k) => positions.get(k) ?? []);
-    positions.set(key, freeSpot(anchor, linked, [...positions.values()]));
+    const at = freeSpot(anchor, linked, [...positions.values()], drawn);
+    positions.set(key, at);
+    for (const q of linked) drawn.push([at, q]);
     queue.push(key);
   };
   const spread = () => {
