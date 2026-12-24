@@ -814,12 +814,14 @@ GET/HEAD support. The SPARQL service and root GET/HEAD discovery link appear onl
 with `sparql-endpoint`, independent of the requester's readable resources.
 
 LWS serves its CID description at `/` with `Accept: application/lws+cid`, preserving
-its verification key and validators. It includes the storage-description service,
-protocol conformance URI, JSON Patch formats and recursive deletion; `MoveResource`
+its verification key and validators. It includes the protocol conformance URI, one
+`PatchSupport` per JSON media type and recursive deletion; `MoveResource`
 is absent; changing `up` through a linkset edit or a content replacement with
 `Prefer: set-linkset` gets `409 Conflict`.
-Notification subscription types come from the catalog (currently webhooks).
-Draft extension terms use an inline context.
+Notification subscription types come from the catalog (webhook, SSE and WebSocket).
+Draft extension terms use the `https://jeswr.org/ns/solid-sd/context/v1` context,
+listed after the CID and LWS contexts. Both modes follow the Solid Storage Service
+Description draft's shapes.
 See [catalog entries and embedding](references/service-description.md) for the
 RDF terms, media maps and the `describe::ServiceCatalog` registration API.
 
