@@ -262,11 +262,31 @@ pub(crate) fn parity(
     inputs: &Inputs<'_>,
     classic: &Relation,
 ) {
-    if std::env::var_os("SPARQ_PQ_PARITY").is_none()
+    if std::env::var_os("SPARQ_PQ_PARITY").is_none() || inputs.agreement.is_some() {
+        return;
+    }
+    // A fresh thread keeps the replay out of the caller's thread-local
+    // counters (native preparations, local template traces).
+    std::thread::scope(|s| {
+        if let Err(e) = s
+            .spawn(|| replay(req, selected, inputs.snapshots, classic))
+            .join()
+        {
+            std::panic::resume_unwind(e);
+        }
+    });
+}
+
+fn replay(
+    req: &Request,
+    selected: &[&Imported],
+    snapshots: &[crate::Snapshot],
+    classic: &Relation,
+) {
+    if req.link_key().is_some()
         || req.link_key().is_some()
         || req.checks.holder_binding.is_some()
         || req.input_commitment.is_some()
-        || inputs.agreement.is_some()
         || req.trust_list.is_some()
         || selected.iter().any(|c| c.source.is_none())
     {
@@ -317,7 +337,7 @@ pub(crate) fn parity(
         .admit(twin.verification_key)
         .unwrap_or_else(|e| panic!("post-quantum admission {e:?}: {}", req.query));
     let pq_inputs = Inputs {
-        snapshots: inputs.snapshots,
+        snapshots,
         ..Default::default()
     };
     let rel = Relation::select(&twin, &plan, &refs, &pq_inputs)
@@ -339,12 +359,19 @@ pub(crate) fn parity(
         "{}",
         req.query
     );
+    // Some callers select witnesses that the classic relation must reject
+    // (for example outside a validity window): satisfaction must agree.
+    let c = cached_template(&classic.statement.shape);
+    let expected = c
+        .check(&classic.clone().assign_with(c.variables, false).unwrap())
+        .is_ok();
     let t = cached_template(&rel.statement.shape);
     let answer = rel.statement.answer;
     let z = rel.assign_with(t.variables, false).unwrap();
-    assert!(
+    assert_eq!(
         t.check(&z).is_ok(),
-        "post-quantum relation unsatisfied: {}",
+        expected,
+        "post-quantum satisfaction differs: {}",
         req.query
     );
     PARITY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
