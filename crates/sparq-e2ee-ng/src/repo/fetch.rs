@@ -259,11 +259,14 @@ impl Inbox {
 
     /// The snapshot that `commit` names, or what is missing of it. `limits` are
     /// local: a snapshot has no fixed size limit.
+    ///
+    /// A replica that starts from the snapshot should keep the sealed object: the
+    /// commit names these exact blocks, so the snapshot cannot be sealed anew.
     pub fn snapshot(
         &self,
         commit: &OpenedCommit,
         limits: ObjectLimits,
-    ) -> Result<core::result::Result<Snapshot, Vec<Missing>>> {
+    ) -> Result<core::result::Result<(SealedObject, Snapshot), Vec<Missing>>> {
         let (ctx, root) = commit.snapshot_object()?;
         let Some(block) = self.blocks.get(root.as_bytes()) else {
             return Ok(Err(vec![Missing::Object(root)]));
@@ -271,7 +274,9 @@ impl Inbox {
         let k_read = self.secrets.get(&ctx.epoch).ok_or(Error::Schema("no read secret"))?;
         let find = |digest: &Digest| self.blocks.get(digest);
         match read_object(k_read, &ctx, block, &find, limits, &mut Opened::default()) {
-            Read::Plaintext(plaintext, _) => commit.check_snapshot(&plaintext).map(Ok),
+            Read::Plaintext(plaintext, sealed) => {
+                commit.check_snapshot(&plaintext).map(|snapshot| Ok((sealed, snapshot)))
+            }
             Read::Unusable(e, _) => Err(e),
             Read::Incomplete(blocks) => {
                 Ok(Err(blocks.into_iter().map(|(id, _)| Missing::Block(id)).collect()))

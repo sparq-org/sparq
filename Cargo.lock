@@ -5410,6 +5410,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-e2ee-sync"
+version = "0.1.9"
+dependencies = [
+ "fs4",
+ "oxrdf 0.3.3",
+ "rand_core 0.6.4",
+ "sparq-core",
+ "sparq-crdt",
+ "sparq-e2ee-ng",
+ "sparq-e2ee-ng-broker",
+ "sparq-engine",
+ "tempfile",
+]
+
+[[package]]
 name = "sparq-engine"
 version = "0.1.9"
 dependencies = [

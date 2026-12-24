@@ -1,0 +1,313 @@
+//! A branch, its members, a broker, and links and stores that fail.
+#![allow(dead_code)] // each test file uses a part of this
+
+use oxrdf::{GraphName, Literal, NamedNode, Quad};
+use sparq_e2ee_ng::broker_protocol::BrokerTransport;
+use sparq_e2ee_ng::capability::{base_grant, PublicGrant, Validity};
+use sparq_e2ee_ng::epoch::HistoryPolicy;
+use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, Secret32, TopicId};
+use sparq_e2ee_ng::repo::{BranchTrust, EpochAuthority};
+use sparq_e2ee_ng::sign::SecretSigningKey;
+use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
+use sparq_e2ee_sync::{
+    Access, Branch, Client, Connection, ConnectionLimits, Error, MemoryStore, Settings, Store,
+    SyncReport,
+};
+use sparq_engine::QueryBudget;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::io;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+pub const NOW: u64 = 1_000;
+const VALIDITY: Validity = Validity { not_before: 0, not_after: 1_000_000 };
+
+/// The keys of one epoch.
+struct Keys {
+    epoch: Epoch,
+    topic: TopicId,
+    k_read: Secret32,
+}
+
+/// What the admin of a branch knows.
+pub struct World {
+    pub admin: SecretSigningKey,
+    pub trust: BranchTrust,
+    epochs: Vec<Keys>,
+    /// One key per member. Who may use it is up to each epoch.
+    pub members: Vec<SecretSigningKey>,
+    pub first: BTreeSet<usize>,
+}
+
+impl World {
+    /// A branch whose `members` may all publish in epoch 0. Member 0 is the admin.
+    pub fn new(members: usize) -> Self {
+        let admin = SecretSigningKey::generate();
+        let trust =
+            BranchTrust { repo: RepoId::random(), branch: BranchId::random(), admin: admin.public() };
+        let mut world = World {
+            admin,
+            trust,
+            epochs: Vec::new(),
+            members: (0..members).map(|_| SecretSigningKey::generate()).collect(),
+            first: (0..members).collect(),
+        };
+        world.add_epoch(0);
+        world
+    }
+
+    /// Make up keys for an epoch, and return their index.
+    pub fn add_epoch(&mut self, epoch: u64) -> usize {
+        self.epochs.push(Keys {
+            epoch: Epoch(epoch),
+            topic: TopicId::random(),
+            k_read: Secret32::random(),
+        });
+        self.epochs.len() - 1
+    }
+
+    fn grant(&self, keys: usize) -> PublicGrant {
+        let keys = &self.epochs[keys];
+        base_grant(self.trust.repo, self.trust.branch, keys.epoch, keys.topic, VALIDITY, vec![])
+    }
+
+    pub fn reader(&self, keys: usize) -> Access {
+        let k_read = self.epochs[keys].k_read.clone();
+        Access::issue(&self.admin, self.grant(keys), k_read, None).unwrap()
+    }
+
+    pub fn publisher(&self, keys: usize, member: usize) -> Access {
+        let k_read = self.epochs[keys].k_read.clone();
+        let key = &self.members[member];
+        Access::issue(&self.admin, self.grant(keys), k_read, Some(key)).unwrap()
+    }
+
+    pub fn administration(&self, keys: usize) -> Access {
+        Access::admin(&self.admin, self.grant(keys)).unwrap()
+    }
+
+    pub fn topic(&self, keys: usize) -> TopicId {
+        self.epochs[keys].topic
+    }
+
+    pub fn branch(&self) -> Branch {
+        let grants: Vec<PublicGrant> =
+            self.first.iter().map(|m| self.publisher(0, *m).capability.grant.clone()).collect();
+        let topic = self.epochs[0].topic;
+        let first = EpochAuthority::from_grants(&self.trust, Epoch::ZERO, topic, &grants).unwrap();
+        Branch { trust: self.trust, first: Some(first) }
+    }
+
+    pub fn publisher_keys(&self, members: &[usize]) -> Vec<[u8; 32]> {
+        members.iter().map(|m| self.members[*m].public().to_bytes()).collect()
+    }
+
+    /// Open the replica of a member that may publish in epoch 0.
+    pub fn open<S: Store>(&self, store: S, member: usize) -> Client<S> {
+        let mut access = vec![self.publisher(0, member)];
+        if member == 0 {
+            access.push(self.administration(0));
+        }
+        Client::open(store, self.branch(), &access, Settings::default()).unwrap()
+    }
+
+    /// The admin's replica, with the first commit of the branch.
+    pub fn founder(&self) -> Client<MemoryStore> {
+        let mut client = self.open(MemoryStore::default(), 0);
+        client.found().unwrap();
+        client
+    }
+
+    /// Let the admin's client begin the epoch of `keys` with these publishers.
+    pub fn begin<S: Store>(
+        &self,
+        client: &mut Client<S>,
+        keys: usize,
+        publishers: &[usize],
+        policy: HistoryPolicy,
+    ) -> Result<CommitId, Error> {
+        let publishers = self.publisher_keys(publishers);
+        client.begin_epoch(&self.publisher(keys, 0), publishers, policy)
+    }
+}
+
+// ----- broker --------------------------------------------------------------
+
+pub type SharedBroker = Arc<Mutex<Broker>>;
+type Link = MemoryTransport<fn() -> u64>;
+
+pub fn broker() -> SharedBroker {
+    Arc::new(Mutex::new(Broker::new(BrokerConfig::default()).unwrap()))
+}
+
+pub fn link(broker: &SharedBroker) -> Link {
+    MemoryTransport::connect(broker.clone(), (|| NOW) as fn() -> u64).unwrap()
+}
+
+pub fn connect(broker: &SharedBroker) -> Connection<Link> {
+    Connection::open(link(broker), ConnectionLimits::default()).unwrap()
+}
+
+/// Sync over a new, reliable connection.
+pub fn sync<S: Store>(client: &mut Client<S>, broker: &SharedBroker) -> SyncReport {
+    client.sync(&mut connect(broker), NOW).unwrap()
+}
+
+/// A small generator, so that a failing seed can be run again.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+
+    pub fn percent(&mut self, p: u64) -> bool {
+        self.below(100) < p
+    }
+}
+
+/// Loses, repeats and reorders frames in both directions, and breaks at times.
+pub struct Unreliable<T> {
+    link: T,
+    rng: Rng,
+    waiting: Vec<Vec<u8>>,
+    break_percent: u64,
+    broken: bool,
+}
+
+impl<T> Unreliable<T> {
+    pub fn new(link: T, seed: u64, break_percent: u64) -> Self {
+        Unreliable { link, rng: Rng::new(seed), waiting: Vec::new(), break_percent, broken: false }
+    }
+}
+
+impl<T: BrokerTransport> BrokerTransport for Unreliable<T> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.broken |= self.rng.percent(self.break_percent);
+        if self.broken {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if !self.rng.percent(10) {
+            self.link.send(frame)?;
+        }
+        if self.rng.percent(10) {
+            self.link.send(frame)?;
+        }
+        Ok(())
+    }
+
+    fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        while let Some(frame) = self.link.recv()? {
+            if self.rng.percent(10) {
+                continue;
+            }
+            if self.rng.percent(10) {
+                self.waiting.push(frame.clone());
+            }
+            self.waiting.push(frame);
+        }
+        if self.waiting.is_empty() || self.rng.percent(10) {
+            return Ok(None);
+        }
+        let next = self.rng.below(self.waiting.len() as u64) as usize;
+        Ok(Some(self.waiting.swap_remove(next)))
+    }
+}
+
+/// Sync over unreliable connections until one gets through.
+pub fn sync_unreliably<S: Store>(
+    client: &mut Client<S>,
+    broker: &SharedBroker,
+    rng: &mut Rng,
+) -> SyncReport {
+    for _ in 0..200 {
+        let link = Unreliable::new(link(broker), rng.below(u64::MAX), 1);
+        let Ok(mut connection) = Connection::open(link, ConnectionLimits::default()) else {
+            continue;
+        };
+        match client.sync(&mut connection, NOW) {
+            Ok(report) if report.complete => return report,
+            Ok(report) => panic!("incomplete: {report:?}"),
+            Err(Error::Transport(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("no connection got through")
+}
+
+// ----- store ---------------------------------------------------------------
+
+/// A disk that survives the client using it, and fails after some writes.
+#[derive(Clone, Default)]
+pub struct Disk {
+    files: Rc<RefCell<MemoryStore>>,
+    writes_left: Rc<Cell<Option<usize>>>,
+    /// Whether the write that fails reaches the disk all the same.
+    pub writes_through: Rc<Cell<bool>>,
+}
+
+impl Disk {
+    /// Fail the write after `writes` good ones; `None` to work again.
+    pub fn fail_after(&self, writes: Option<usize>) {
+        self.writes_left.set(writes);
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut names = Store::names(self).unwrap();
+        names.sort();
+        names
+    }
+}
+
+impl Store for Disk {
+    fn names(&self) -> io::Result<Vec<String>> {
+        self.files.borrow().names()
+    }
+
+    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.files.borrow().read(name)
+    }
+
+    fn write(&mut self, name: &str, bytes: &[u8], durable: bool) -> io::Result<()> {
+        if let Some(left) = self.writes_left.get() {
+            if left == 0 {
+                if self.writes_through.get() {
+                    self.files.borrow_mut().write(name, bytes, durable)?;
+                }
+                return Err(io::Error::other("disk failure"));
+            }
+            self.writes_left.set(Some(left - 1));
+        }
+        self.files.borrow_mut().write(name, bytes, durable)
+    }
+}
+
+// ----- data ----------------------------------------------------------------
+
+/// `<urn:s:{s}> <urn:p> "{o}"`.
+pub fn quad(s: u64, o: u64) -> Quad {
+    let node = |iri: String| NamedNode::new(iri).unwrap();
+    let object = Literal::new_simple_literal(o.to_string());
+    Quad::new(node(format!("urn:s:{s}")), node("urn:p".into()), object, GraphName::DefaultGraph)
+}
+
+pub fn insert<S: Store>(client: &mut Client<S>, s: u64, o: u64) -> CommitId {
+    client.edit([quad(s, o)], []).unwrap().unwrap()
+}
+
+/// The result of a query over everything, in order.
+pub fn rows<S: Store>(client: &Client<S>) -> Vec<String> {
+    let query = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    let result = client.query(query, &QueryBudget::unlimited()).unwrap().result;
+    let mut rows: Vec<String> = result.rows.iter().map(|row| format!("{row:?}")).collect();
+    rows.sort();
+    rows
+}

@@ -1,0 +1,330 @@
+//! Edits, lost writes and epochs.
+
+use crate::access::Access;
+use crate::client::{note_used, random_replica, schema, Changes, Held, Kept, TopicKey};
+use crate::record::{commit_name, ClientRecord, Used, CLIENT};
+use crate::{Client, Error, Store};
+use oxrdf::Quad;
+use sparq_crdt::{CanonicalQuad, DeltaEnvelope, Dot, DottedAdd, ObservedRemove, ReplicaId};
+use sparq_e2ee_ng::crdt::DELTA_LIMITS;
+use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
+use sparq_e2ee_ng::epoch::HistoryPolicy;
+use sparq_e2ee_ng::ids::{CommitId, Epoch};
+use sparq_e2ee_ng::object::ObjectLimits;
+use sparq_e2ee_ng::repo::{CommitDraft, CommitScope, MAX_OPERATION_LEN};
+use sparq_e2ee_ng::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
+use std::collections::BTreeSet;
+
+/// An edit of this client that does not count: its epoch was closed without it, or
+/// by a transition that lost to a competing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostWrite {
+    /// The commit.
+    pub commit: CommitId,
+    /// The epoch it was written in.
+    pub epoch: Epoch,
+    /// Quads it added.
+    pub inserted: Vec<CanonicalQuad>,
+    /// Quads it removed.
+    pub removed: Vec<CanonicalQuad>,
+}
+
+impl<S: Store> Client<S> {
+    /// Write the first commit of a new branch, an empty one. Only for whoever created
+    /// the read secret of epoch 0: a member that received it has to see a commit
+    /// under it first, since its supplier could have made it up.
+    pub fn found(&mut self) -> Result<CommitId, Error> {
+        if self.repo.as_ref().is_some_and(|r| !r.label().frontier.is_empty()) {
+            return Err(schema("the branch has commits already"));
+        }
+        self.check_author()?;
+        self.commit(Vec::new(), self.replica.clone(), 0, 0)
+    }
+
+    /// Insert and delete quads as one change. It is stored when this returns, and
+    /// [`Self::sync`] publishes it. `None` if there is nothing to insert or delete.
+    ///
+    /// A quad in both lists ends up present. Blank nodes are refused, since their
+    /// labels mean nothing to other members.
+    pub fn edit(
+        &mut self,
+        insert: impl IntoIterator<Item = Quad>,
+        delete: impl IntoIterator<Item = Quad>,
+    ) -> Result<Option<CommitId>, Error> {
+        self.check_writable()?;
+        let canonical = |quad: Quad| CanonicalQuad::from_quad(&quad, DELTA_LIMITS.max_quad_bytes);
+        let insert = insert.into_iter().map(canonical).collect::<Result<BTreeSet<_>, _>>()?;
+        let delete = delete.into_iter().map(canonical).collect::<Result<BTreeSet<_>, _>>()?;
+        self.check_lineage()?;
+        let (sequence, mut counter) = self.used.get(&self.replica).copied().unwrap_or_default();
+        let state = self.data.state().crdt().state();
+        // As in `DatasetState::prepare`: an insertion gets a new dot in place of those
+        // it can see, so that it outlasts deletions that others make meanwhile.
+        let removes: Vec<ObservedRemove> = insert
+            .union(&delete)
+            .filter_map(|quad| {
+                let dots = state.dots(quad)?.iter().cloned().collect();
+                Some(ObservedRemove { quad: quad.clone(), dots })
+            })
+            .collect();
+        if insert.is_empty() && removes.is_empty() {
+            return Ok(None);
+        }
+        let mut adds = Vec::new();
+        for quad in insert {
+            counter = next(counter)?;
+            adds.push(DottedAdd { quad, dot: Dot::new(self.replica.clone(), counter)? });
+        }
+        let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
+        let envelope = DeltaEnvelope::new(
+            self.data.state().crdt().dataset().clone(),
+            epoch.0,
+            self.replica.clone(),
+            next(sequence)?,
+            state.context().clone(),
+            adds,
+            removes,
+        )?;
+        self.write(&envelope).map(Some)
+    }
+
+    fn write(&mut self, envelope: &DeltaEnvelope) -> Result<CommitId, Error> {
+        let bytes = envelope.encode();
+        // What fails here would be skipped by every replica.
+        self.data.state().crdt().decode(Epoch(envelope.epoch()), &bytes)?;
+        let counter = envelope.adds().iter().map(|add| add.dot.counter()).max().unwrap_or(0);
+        self.commit(vec![bytes], envelope.origin().clone(), envelope.sequence(), counter)
+    }
+
+    /// Commit payloads on top of the current heads, using up these identities.
+    fn commit(
+        &mut self,
+        payloads: Vec<Vec<u8>>,
+        replica: ReplicaId,
+        sequence: u64,
+        counter: u64,
+    ) -> Result<CommitId, Error> {
+        let key = self.current_topic().ok_or(Error::NotReady)?;
+        let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
+        let draft = repo.draft(payloads).map_err(|_| Error::EpochClosed)?;
+        let own = Used { replica, sequence, counter, discarded: false };
+        self.append(key, &draft, None, own)
+    }
+
+    /// Seal a commit as `admin` or as a publisher, store it, and only then let it
+    /// count.
+    fn append(
+        &mut self,
+        key: TopicKey,
+        draft: &CommitDraft,
+        admin: Option<&SecretSigningKey>,
+        own: Used,
+    ) -> Result<CommitId, Error> {
+        let topic = self.topics.get(&key).ok_or(Error::ReadOnly)?;
+        let (k_read, writer) = (&topic.k_read, topic.writer.as_ref().map(|w| &w.key));
+        let author = admin.or(writer).ok_or(Error::ReadOnly)?;
+        let sealed = draft.seal(k_read, author)?;
+        let opened = sealed.open(k_read, &draft.scope)?;
+        let (id, held) = (opened.id(), Held { topic: key, sealed, opened });
+        note_used(&mut self.used, &own);
+        self.keep(held.clone(), Some(own))?;
+        self.admit(held, &mut Changes::default())?;
+        self.refresh()?;
+        Ok(id)
+    }
+
+    /// Whether this client is a publisher of the current epoch.
+    pub(crate) fn check_author(&self) -> Result<(), Error> {
+        self.check_usable()?;
+        let authority = self.repo.as_ref().ok_or(Error::NotReady)?.authority();
+        let topic = self.topics.get(&(authority.epoch, authority.topic));
+        let key = topic.and_then(|t| t.writer.as_ref()).map(|w| w.key.public().to_bytes());
+        if key.is_none_or(|key| !authority.publishers.contains(&key)) {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
+    fn check_writable(&self) -> Result<(), Error> {
+        self.check_author()?;
+        if !self.is_latest_epoch() {
+            return Err(Error::EpochClosed);
+        }
+        self.frontier().map(|_| ()).ok_or(Error::NotReady)
+    }
+
+    /// Go on under a new replica id if the branch has seen changes under the present
+    /// one that this store does not know: it was copied, or replaced by an old copy.
+    fn check_lineage(&mut self) -> Result<(), Error> {
+        let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
+        let crdt = self.data.state().crdt();
+        if crdt.frontier().max_counter(&self.replica) > sequence
+            || crdt.state().context().max_counter(&self.replica) > counter
+        {
+            self.renew_replica()?;
+        }
+        Ok(())
+    }
+
+    fn renew_replica(&mut self) -> Result<(), Error> {
+        let record = ClientRecord { trust: self.branch.trust, replica: random_replica() };
+        self.save(CLIENT, &record.encode(), true)?;
+        self.replica = record.replica;
+        Ok(())
+    }
+
+    // ----- lost writes -----------------------------------------------------
+
+    /// The edits of this client that do not count and whose effect is not in the
+    /// dataset, in the order they were made. Show them to the user, who chooses
+    /// between [`Self::reissue_lost`] and [`Self::discard_lost`].
+    ///
+    /// If there are [`Self::conflicting_transitions`], ask before making them again:
+    /// somebody else may have the admin key, and the new epoch other members.
+    pub fn lost_writes(&self) -> Result<Vec<LostWrite>, Error> {
+        let write = |(commit, envelope): (CommitId, DeltaEnvelope)| LostWrite {
+            commit,
+            epoch: Epoch(envelope.epoch()),
+            inserted: envelope.adds().iter().map(|add| add.quad.clone()).collect(),
+            removed: envelope.removes().iter().map(|remove| remove.quad.clone()).collect(),
+        };
+        Ok(self.lost()?.into_iter().map(write).collect())
+    }
+
+    fn lost(&self) -> Result<Vec<(CommitId, DeltaEnvelope)>, Error> {
+        let mut lost = Vec::new();
+        for (id, kept) in &self.kept {
+            if kept.own.as_ref().is_some_and(|own| !own.discarded) && !self.counts(kept) {
+                let envelope = self.own_envelope(id, kept)?;
+                lost.extend(envelope.filter(|e| self.would_change(e)).map(|e| (*id, e)));
+            }
+        }
+        lost.sort_by(|(_, a), (_, b)| (a.origin(), a.sequence()).cmp(&(b.origin(), b.sequence())));
+        Ok(lost)
+    }
+
+    /// The change in an own commit; `None` for a transition or an empty commit.
+    fn own_envelope(&self, id: &CommitId, kept: &Kept) -> Result<Option<DeltaEnvelope>, Error> {
+        if self.transitions.contains_key(id) {
+            return Ok(None);
+        }
+        let record = self.record(id)?;
+        let [operation] = &record.sealed.operations[..] else { return Ok(None) };
+        let CommitScope { repo, branch, epoch } = self.scope(kept.topic.0);
+        let ctx = BlockContext { repo, branch, epoch, kind: ObjectKind::Operation };
+        let limits =
+            ObjectLimits { max_plaintext_len: MAX_OPERATION_LEN, ..ObjectLimits::default() };
+        let topic = self.topics.get(&kept.topic).ok_or(Error::ReadOnly)?;
+        let payload = operation.open(&topic.k_read, &ctx, limits)?;
+        Ok(Some(self.data.state().crdt().decode(epoch, &payload)?))
+    }
+
+    /// Whether the dataset lacks some effect of a change.
+    fn would_change(&self, envelope: &DeltaEnvelope) -> bool {
+        let state = self.data.state().crdt().state();
+        let unseen = |dot: &Dot| !state.context().contains(dot);
+        let live = |quad, dot| state.dots(quad).is_some_and(|dots| dots.contains(dot));
+        envelope.adds().iter().any(|add| unseen(&add.dot))
+            || envelope.removes().iter().any(|remove| {
+                remove.dots.iter().any(|dot| unseen(dot) || live(&remove.quad, dot))
+            })
+    }
+
+    /// Make the [lost writes](Self::lost_writes) again in the current epoch, as the
+    /// same changes: they still do not undo what others did meanwhile. Returns the
+    /// new commits.
+    pub fn reissue_lost(&mut self) -> Result<Vec<CommitId>, Error> {
+        self.check_writable()?;
+        let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
+        let mut commits = Vec::new();
+        for (_, lost) in self.lost()? {
+            // Competing epochs can both have closed without the same change.
+            if !self.would_change(&lost) {
+                continue;
+            }
+            let (sequence, _) = self.used.get(lost.origin()).copied().unwrap_or_default();
+            let envelope = DeltaEnvelope::new(
+                lost.dataset().clone(),
+                epoch.0,
+                lost.origin().clone(),
+                next(sequence)?,
+                lost.basis().clone(),
+                lost.adds().to_vec(),
+                lost.removes().to_vec(),
+            )?;
+            commits.push(self.write(&envelope)?);
+        }
+        Ok(commits)
+    }
+
+    /// Give up the [lost writes](Self::lost_writes). Later edits get a new replica
+    /// id, since they would otherwise refer to changes that nobody has.
+    pub fn discard_lost(&mut self) -> Result<(), Error> {
+        self.check_usable()?;
+        let lost = self.lost()?;
+        if lost.is_empty() {
+            return Ok(());
+        }
+        self.renew_replica()?;
+        for (id, _) in lost {
+            let mut record = self.record(&id)?;
+            if let Some(own) = &mut record.own {
+                own.discarded = true;
+            }
+            self.save(&commit_name(&id, true), &record.encode(), true)?;
+            if let Some(kept) = self.kept.get_mut(&id) {
+                kept.own = record.own;
+            }
+        }
+        Ok(())
+    }
+
+    // ----- epochs ----------------------------------------------------------
+
+    /// As the admin, close the current epoch and begin the next one. This is how
+    /// members are removed and publishers admitted. `next` is the admin's own access
+    /// to publish in it, with a fresh topic and read secret. **Keep it safely before
+    /// this call**: the store has no keys, and does not open without it.
+    ///
+    /// Then sync, and give the remaining members their access to the new epoch.
+    /// Sync before this call, too: edits that have not arrived here will not count,
+    /// and their authors have to make them again.
+    pub fn begin_epoch(
+        &mut self,
+        next: &Access,
+        publishers: Vec<[u8; PUBLIC_KEY_LEN]>,
+        policy: HistoryPolicy,
+    ) -> Result<CommitId, Error> {
+        self.check_usable()?;
+        let admin = self.admin.as_ref().ok_or(Error::ReadOnly)?;
+        let admin = SecretSigningKey::from_seed(admin.to_seed());
+        let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
+        if !self.unpublished().is_empty() {
+            return Err(Error::Unpublished);
+        }
+        let grant = &next.capability.grant;
+        let uploader = next.capability.publisher_key().map(|key| key.public().to_bytes());
+        if grant.epoch != epoch.next()
+            || next.admission.is_none()
+            || uploader.is_none_or(|key| !publishers.contains(&key))
+        {
+            return Err(schema("not access for a publisher of the next epoch"));
+        }
+        let scope = grant.branch_scope();
+        let topic = scope.iter().find(|e| e.branch == self.branch.trust.branch);
+        let key = (grant.epoch, topic.ok_or(schema("capability does not cover this branch"))?.topic);
+        let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
+        let mut draft = repo.draft_transition(&admin, key.1, publishers, policy)?;
+        if policy == HistoryPolicy::HistoryRekeyed {
+            draft.snapshot = Some(self.data.transition_snapshot()??);
+        }
+        self.add_access(next)?;
+        let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
+        let own = Used { replica: self.replica.clone(), sequence, counter, discarded: false };
+        self.append(key, &draft, Some(&admin), own)
+    }
+}
+
+fn next(counter: u64) -> Result<u64, Error> {
+    counter.checked_add(1).ok_or(schema("counters are used up"))
+}

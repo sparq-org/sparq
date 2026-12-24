@@ -1,0 +1,35 @@
+[package]
+name = "sparq-e2ee-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Opt-in client of the sparq E2EE-NG profile: syncs one encrypted RDF branch through an untrusted broker and answers SPARQL locally. RESEARCH-GRADE, NOT externally audited — production use gated by sq-qhy4."
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+publish = false
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
+# Opt-in by construction: nothing in the workspace depends on this crate. It is the one
+# place where the encryption crate and the query engine meet; neither knows the other.
+[dependencies]
+sparq-e2ee-ng = { path = "../sparq-e2ee-ng", features = ["crdt"] }
+sparq-crdt = { path = "../sparq-crdt", features = ["origin-update"] }
+sparq-core = { path = "../sparq-core" }
+sparq-engine = { path = "../sparq-engine" }
+oxrdf.workspace = true
+# Replica identifiers are random; the same version as in `sparq-e2ee-ng`.
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# The exclusive lock on a store directory; `FileStore` does not exist on wasm.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+fs4.workspace = true
+
+[dev-dependencies]
+sparq-e2ee-ng-broker = { path = "../sparq-e2ee-ng-broker" }
+tempfile = "3"
