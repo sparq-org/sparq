@@ -323,8 +323,9 @@ An index host #strong[MUST] accept a `PUT` that meets its condition and passes e
 below, with status 201 if it created the entry set and 204 if it replaced one.
 #rid("SV-ENT-6") If a check fails, the host #strong[MUST] respond with the status shown and
 #strong[MUST] leave the stored entry set unchanged. #rid("SV-ENT-7") When several checks fail,
-any of their statuses is allowed, except that the 404 of #rref("SV-ENT-3") takes precedence over
-409 and 422.
+any of their statuses is allowed. The refusals of #rref("SV-ENT-2") take precedence over every
+check, and the 404 of #rref("SV-ENT-3") over 409 and 422, so that a malformed request reveals no
+more than a well-formed one.
 
 #table(
   columns: 2,
@@ -489,8 +490,8 @@ request, in the place where that request would carry `default-graph-uri`.
 
 - Without this parameter, a vector query service #strong[MUST] evaluate every `vec:` pattern
   exactly, as #rref("SV-QRY-3") requires. If a request whose query contains a `vec:` pattern
-  repeats the parameter or gives it another value, the service #strong[MUST] respond with status
-  400. #rid("SV-APX-1")
+  repeats the parameter or gives it another value, the service #strong[MUST] respond with
+  status 400. #rid("SV-APX-1")
 - With the parameter, a service that supports approximate search #strong[MAY]
   return fewer candidate terms than #rref("SV-QRY-3") requires, or omit a term in favour of one
   with a lower score. Every other requirement still applies: returned terms are candidate terms,
@@ -691,8 +692,8 @@ exchange.
     https://solidproject.org/TR/2024/protocol-20240512.]),
   ("WAC", [Capadisli, S. (ed.) #emph[Web Access Control], Version 1.0.0. Draft Community Group
     Report, 12 May 2024. https://solidproject.org/TR/2024/wac-20240512.]),
-  ("ACP", [W3C Solid Community Group. #emph[Access Control Policy (ACP)], Version 0.9.0. 18 May
-    2022. https://solidproject.org/TR/2022/acp-20220518.]),
+  ("ACP", [W3C Solid Community Group. #emph[Access Control Policy (ACP)], Version 0.9.0. 18
+    May 2022. https://solidproject.org/TR/2022/acp-20220518.]),
   ("SPARQL11-PROTOCOL", [Feigenbaum, L.; Williams, G. T.; Clark, K. G.; Torres, E. (eds.)
     #emph[SPARQL 1.1 Protocol]. W3C Recommendation, 21 March 2013.
     https://www.w3.org/TR/2013/REC-sparql11-protocol-20130321/.]),

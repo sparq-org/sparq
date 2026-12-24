@@ -115,6 +115,9 @@ test("solid-vector-api: requirement ids are unique, resolvable and covered by a 
   const src = read("solid-vector-api");
   const ids = (text, fn) => [...text.matchAll(new RegExp(`#${fn}\\("([^"]+)"\\)`, "g"))].map((m) => m[1]);
 
+  // Typst reads a line that starts with "400." or "2022." as a numbered-list item.
+  assert.deepEqual(src.match(/^\s*\d{3,}\. .*$/gm), null, "a wrapped number became a list item");
+
   const defined = ids(src, "rid");
   assert.ok(defined.length > 0);
   assert.deepEqual(defined, [...new Set(defined)], "a requirement id is defined twice");
