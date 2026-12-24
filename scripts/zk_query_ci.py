@@ -275,7 +275,7 @@ NOIR_PARTS = 12
 # A worst-case corpus case takes about ten minutes on a hosted runner, so these
 # sizes keep one unit within about an hour.
 CASES_PER_PART = 6
-PROGRAMS_PER_PART = 8
+PROGRAMS_PER_PART = 5
 AGREEMENT = "tests/coverage.rs::compiler_agreement_for_every_passing_plan"
 CORPUS = "tests/coverage.rs::"
 # Case counts, when last recorded, of the coverage.rs tests that select their cases
@@ -376,7 +376,7 @@ def full_units(root: Path) -> list[Unit]:
     units += split("noir-core", "noir", NOIR_PARTS, 8)
     for ident in sorted(live):
         if ident in sizes or ident == AGREEMENT:
-            total, size, weight = ((PROGRAMS, PROGRAMS_PER_PART, 5) if ident == AGREEMENT
+            total, size, weight = ((PROGRAMS, PROGRAMS_PER_PART, 6) if ident == AGREEMENT
                                    else (sizes[ident], CASES_PER_PART, 6))
             units += split("live:" + ident, "cases", -(-total // size), weight, ident, total)
             continue
@@ -384,7 +384,7 @@ def full_units(root: Path) -> list[Unit]:
         units.append(Unit("live:" + ident, "live", weight, ident))
         if default_run(root, ident):
             units.append(Unit("live-ordered:" + ident, "live", weight, ident, features="ordered-json"))
-    units += split("js-agreement", "js", -(-PROGRAMS // PROGRAMS_PER_PART), 5, total=PROGRAMS)
+    units += split("js-agreement", "js", -(-PROGRAMS // PROGRAMS_PER_PART), 6, total=PROGRAMS)
     if len({u.id for u in units}) != len(units) or len({u.slug for u in units}) != len(units):
         raise ValueError("full work unit identities must be distinct")
     return units
@@ -620,14 +620,20 @@ def test_binaries(root: Path, features: str) -> dict[str, Path]:
     return result
 
 
+def available_memory() -> int:
+    """Available memory in KiB."""
+    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
+
+
 class Runner:
     """Runs the units of one shard, a few at a time, each on its own processor.
 
     A failed or timed out unit does not stop the others. When memory runs low the
-    newest unit is stopped and repeated alone, so one runner can overlap small
-    units without a fixed memory estimate for each of them.
+    newest unit is stopped and repeated alone, and no further unit starts beside a
+    large one, so units can overlap without a memory estimate for each of them.
     """
     LOW_MEMORY_KIB = 1_500_000
+    START_MEMORY_KIB = 5_000_000
 
     def __init__(self, root: Path, evidence: Path, commit: str, shard: str, timeout: int, deadline: float):
         self.root, self.evidence, self.commit, self.shard = root, evidence, commit, shard
@@ -636,6 +642,7 @@ class Runner:
         self.package_error = ""
         self.lock = threading.Lock()
         self.running: dict[str, dict] = {}
+        self.active = 0
         # Outside the published records: a killed job leaves its workspaces behind.
         self.work = Path(tempfile.mkdtemp(prefix="sparq-query-units-"))
         env = os.environ.copy()
@@ -847,8 +854,7 @@ class Runner:
                     self.stop(job, "the shard ran out of time; re-run the failed jobs to continue")
                 elif now - job["start"] > self.timeout * 60:
                     self.stop(job, f"timed out after {self.timeout} minutes")
-            available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
-            if available < self.LOW_MEMORY_KIB and len(jobs) > 1 and not any(j["stop"] for j in jobs):
+            if available_memory() < self.LOW_MEMORY_KIB and len(jobs) > 1 and not any(j["stop"] for j in jobs):
                 self.stop(jobs[-1], "memory ran low", retry=True)
 
     def run(self, units: list[Unit], workers: int) -> None:
@@ -861,9 +867,16 @@ class Runner:
                 with self.lock:
                     if not pending or time.monotonic() > self.deadline:
                         return
-                    unit = pending.pop(0)
-                if not self.attempt(unit, {cpu}, repeated):
-                    with self.lock:
+                    crowded = self.active and available_memory() < self.START_MEMORY_KIB
+                    unit = None if crowded else pending.pop(0)
+                    self.active += not crowded
+                if unit is None:
+                    time.sleep(5)
+                    continue
+                finished_unit = self.attempt(unit, {cpu}, repeated)
+                with self.lock:
+                    self.active -= 1
+                    if not finished_unit:
                         alone.append(unit)
 
         finished = threading.Event()

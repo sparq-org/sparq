@@ -378,7 +378,7 @@ class FullEvidence(unittest.TestCase):
 
     def test_every_omission_is_reported(self):
         part = next(u.id for u in profile.full_units(ROOT) if u.kind == "cases" and u.part == (2, 24))
-        agreement = f"live:{profile.AGREEMENT}#01/47"
+        agreement = next(u.id for u in profile.full_units(ROOT) if u.ident == profile.AGREEMENT)
         largest = part.split("#")[0]
 
         def drop_case(records):
@@ -552,6 +552,12 @@ class ShardExecution(unittest.TestCase):
             runs = sorted(len((Path(tmp) / n).read_text().split()) for n in "ab")
         self.assertEqual(runs, [1, 2])
         self.assertIn("REPEAT ALONE", output)
+
+    def test_no_unit_starts_beside_one_that_fills_the_memory(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(profile.Runner, "START_MEMORY_KIB", 10**12):
+            script = f"[ ! -e {tmp}/busy ] || exit 9; touch {tmp}/busy; sleep 1; rm {tmp}/busy"
+            records, _ = self.run_units({n: script for n in "abc"}, timeout=2)
+        self.assertEqual({r["status"] for r in records.values()}, {"passed"})
 
     def test_a_later_attempt_repeats_only_units_without_a_valid_record(self):
         recorded = {k: v for k, v in complete_records("revision").items() if k.startswith("noir-core")}
