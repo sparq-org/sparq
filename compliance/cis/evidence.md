@@ -32,11 +32,11 @@ not that it is CVE-free or CIS-Benchmark-linted. → GX-12 (bead **sq-toze.31**)
 ```sh
 grep -nE '^FROM ' Dockerfile
 #  Dockerfile:51:  FROM rust:1.88-slim-bookworm@sha256:38bc5a86...d89 AS builder
-#  Dockerfile:76:  FROM gcr.io/distroless/cc-debian12:nonroot@sha256:b0ae8e98...985
+#  Dockerfile:88:  FROM gcr.io/distroless/cc-debian13:nonroot@sha256:14722696...bdd
 ```
 
 Both `FROM`s pin a **digest** (`@sha256:…`), not a floating tag → D-4.2/D-4.7. The runtime base is
-`distroless/cc-debian12:nonroot`; the `:nonroot` distroless variant's default user is UID **65532**
+`distroless/cc-debian13:nonroot`; the `:nonroot` distroless variant's default user is UID **65532**
 (documented by the distroless project), and there is no `USER root` in the runtime stage:
 
 ```sh
@@ -53,7 +53,7 @@ grep -nE '^(RUN|COPY|ADD) ' Dockerfile
 #  Dockerfile:57:  COPY . .                                   (builder context)
 #  Dockerfile:64:  RUN cargo install --locked cargo-auditable (builder only)
 #  Dockerfile:70:  RUN cargo auditable build --release ...    (builder only)
-#  Dockerfile:84:  COPY --from=builder .../sparq-server /usr/local/bin/sparq-server
+#  Dockerfile:96:  COPY --from=builder .../sparq-server /usr/local/bin/sparq-server
 ```
 
 All `RUN`/install steps are in the **builder** stage (discarded); the runtime stage only `COPY`s

@@ -166,7 +166,7 @@ utility programs), A.8.19 (installation of software on operational systems).
 **Built-in (sparq) — the *image* is hardened; the *runtime flags* are the operator's:**
 
 - The published image is **distroless, non-root, digest-pinned**: runtime stage
-  `gcr.io/distroless/cc-debian12:nonroot` runs as **UID 65532**, with **no shell, no package
+  `gcr.io/distroless/cc-debian13:nonroot` runs as **UID 65532**, with **no shell, no package
   manager, no setuid utilities**, only the single server binary (`Dockerfile`; verified in
   [`../cis/controls.md`](../cis/controls.md) D-4.1/4.2/4.3/4.8).
 

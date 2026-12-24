@@ -2,9 +2,9 @@
 # sparq-server container image (T20).
 #
 # Multi-stage: a rust:slim builder compiles the release binary; the runtime stage is
-# distroless (cc-debian12 — glibc + libgcc only, no shell, no package manager), so the
-# final image is small (~25 MB + binary) and has a minimal attack surface. Both stages
-# are Debian 12 (bookworm), so the glibc the binary links against matches at runtime.
+# distroless (cc-debian13 — glibc + libgcc only, no shell, no package manager), so the
+# final image is small (~25 MB + binary) and has a minimal attack surface. The builder
+# is Debian 12 (bookworm): its older glibc links binaries that load on the newer runtime glibc.
 #
 # Build:    docker build -t sparq-server .
 #           (pass --build-arg CARGO_FLAGS="-j 2" to cap build parallelism)
@@ -82,8 +82,10 @@ RUN cargo auditable build --release --locked -p sparq-server ${CARGO_FLAGS}
 # against gcr.io. Do NOT "fix" it by repinning. If you replace it, replace it with another
 # INDEX digest (`docker buildx imagetools inspect` must list both release platforms), never
 # with a per-architecture child manifest digest — that is what would actually break amd64.
-# Tag: gcr.io/distroless/cc-debian12:nonroot
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:adcd20c7b4c988b73cbfbddb26d2eee574571e6d7c9ffea29b3821e0690efb77
+# The runtime may be a newer Debian than the builder (glibc is backward compatible), never an
+# older one. It moved to Debian 13 because the Debian 12 base stopped picking up fixed packages.
+# Tag: gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 LABEL org.opencontainers.image.title="sparq-server" \
       org.opencontainers.image.description="W3C SPARQL 1.1 Protocol server for the sparq RDF triplestore (dictionary-encoded, six permutation indexes, parallel execution)" \
