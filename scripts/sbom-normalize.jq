@@ -124,6 +124,9 @@ def canon_purl:
 #       -> a GIT dependency pinned to the maintainer's own repository (today only
 #          solid-oidc-verifier, sq-gg0qq.2). Supplier = the repository owner (the same
 #          identity as the VEX top-level supplier), url = the repository.
+#   * git+https://github.com/risc0/zkcrypto-bls12_381?rev=<sha>#<name>@<version>
+#       -> the authenticated guest's pairing-precompile fork of a crates.io crate.
+#          Supplier = the organization that owns the pinned repository, url = the repository.
 #   * anything else (none today)
 #       -> supplier NOT determinable -> OMITTED (no supplier emitted). Honest per NTIA.
 #
@@ -168,7 +171,7 @@ def derive_supplier($author):
           and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif (($ref | test("^path\\+file://.*/proof-methods/answers#"))
-          and (.name | test("^sparq[-_]vcq[-_]tee[-_]cs$"))) then
+          and (.name | test("^sparq[-_](zk[-_]answers|vcq[-_]tee[-_]cs)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif ($ref | test("^path\\+file://.*/vendor/")) then
       # vendored [patch.crates-io] upstream crate -> crates.io is the supplier-of-record
@@ -181,8 +184,13 @@ def derive_supplier($author):
       # repository (today only solid-oidc-verifier; deny.toml's sources allow-list keeps
       # this set closed). Supplier-of-record = the repository owner — the same identity as
       # the VEX top-level supplier, honestly determinable from the pinned source URL.
-      # A git dep from any OTHER host/owner still falls through to null (omitted honestly).
+      # A git dep from any host/owner not named here falls through to null (omitted honestly).
       {name: "Jesse Wright", url: [($ref | sub("^git\\+"; "") | sub("\\?.*$"; ""))]}
+    elif ($ref | test("^git\\+https://github\\.com/risc0/zkcrypto-bls12_381\\?")) then
+      # The authenticated guest's pairing-precompile fork, pinned to a revision of the
+      # RISC Zero organization's repository, the only non-maintainer source that
+      # deny.toml's allow-git lists. That repository supplied the bytes, not crates.io.
+      {name: "RISC Zero", url: ["https://github.com/risc0/zkcrypto-bls12_381"]}
     else
       null    # not determinable -> omitted honestly
     end;

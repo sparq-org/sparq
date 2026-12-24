@@ -227,6 +227,15 @@ jobs:
           python3 vendor/zk-sdk/verify.py --smoke
           python3 vendor/zk-sdk/verify.py --feature-matrix
           python3 vendor/zk-sdk/tests/test_provenance.py
+          # The recursion build script downloads this archive from a bucket that now refuses
+          # access. The SDK's own v3.0.6 commit holds the same bytes in Git LFS. The digest
+          # is the one the build script checks, and it checks it again.
+          export RECURSION_SRC_PATH="$RUNNER_TEMP/recursion_zkr.zip"
+          curl --fail --silent --show-error --location --proto '=https' --retry 5 \
+            --output "$RECURSION_SRC_PATH" \
+            https://media.githubusercontent.com/media/risc0/risc0/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/src/recursion_zkr.zip
+          echo "744b999f0a35b3c86753311c7efb2a0054be21727095cf105af6ee7d3f4d8849  $RECURSION_SRC_PATH" \
+            | sha256sum --check --strict
           python3 vendor/zk-sdk/edge_matrix.py
       - name: cargo-vet check — GATING
         run: python3 scripts/rust-dependency-graphs.py vet
