@@ -2993,6 +2993,60 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
+      "dataset": "<urn:a> <urn:p> \"-12.300\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:a> <urn:q> \" 42\\t\" .\n<urn:b> <urn:p> \" 7 \" .\n<urn:b> <urn:q> \"x\" .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>",
+                "\"-12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"-12.300\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"-12.3\"",
+                "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"42\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "<urn:b>",
+                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"7.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\" 7 \"",
+                null,
+                null
+              ]
+            ],
+            "variables": [
+              "s",
+              "i",
+              "d",
+              "again",
+              "text",
+              "other",
+              "wide"
+            ]
+          }
+        }
+      },
+      "features": [
+        "casts"
+      ],
+      "id": "expr-signed-cast-columns",
+      "probes": [
+        "xsd:integer",
+        "xsd:decimal",
+        "xsd:double",
+        "xsd:string"
+      ],
+      "query": "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT ?s (xsd:integer(?x) AS ?i) (xsd:decimal(?x) AS ?d) (xsd:integer(?x) AS ?again) (xsd:string(?x) AS ?text) (xsd:integer(?y) AS ?other) (xsd:double(?y) AS ?wide) { ?s <urn:p> ?x ; <urn:q> ?y }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
       "dataset": "<urn:a> <urn:p> \"5.0\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:c> <urn:p> \"0.0000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
       "expected": {
         "kind": "result",

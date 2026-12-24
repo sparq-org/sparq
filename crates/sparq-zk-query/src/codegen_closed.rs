@@ -305,6 +305,20 @@ fn captured_column(plan: &Plan, mut input: NodeId, column: Var) -> bool {
     }
 }
 
+// The distinct casts of one source column, in their first projected order.
+// Repeated targets and different conversions share a single gadget call.
+fn casts(bindings: &[(Var, Expr)], columns: &BTreeMap<Var, usize>, column: usize) -> Vec<TermOp> {
+    let mut found = Vec::new();
+    for (_, e) in bindings {
+        if let Some((op, v)) = e.lexical() {
+            if op.cast() && columns[&v] == column && !found.contains(&op) {
+                found.push(op);
+            }
+        }
+    }
+    found
+}
+
 fn lexical_columns(
     op: &C,
     input: NodeId,
@@ -337,8 +351,9 @@ fn lexical_columns(
         let open = format!("core::ops_lexical::{reader}(t{source}, {col}, {name})");
         let mut numeric = matches!(op, C::Group { aggregates, .. }
             if aggregates.iter().any(|a| a.total() && a.operand == Some(variable)));
+        let casts = casts(bindings, &columns, *column);
         for (_, e) in bindings {
-            if e.lexical().is_some_and(|(op, _)| op.number())
+            if e.lexical().is_some_and(|(op, _)| op.number() && !op.cast())
                 && text_order(plan, input, e).is_none()
             {
                 e.visit_variables(&mut |v| numeric |= columns[&v] == *column);
@@ -354,6 +369,8 @@ fn lexical_columns(
                 if numeric {
                     writeln!(out, "    let number_{i}_{column} = core::ops_number::joined(opened_{i}_{column}, {gather}).1;").unwrap();
                 }
+            } else if !casts.is_empty() {
+                writeln!(out, "    let (opened_{i}_{column}, cast_{i}_{column}) = core::ops_cast::joined({open}, {gather});").unwrap();
             } else if numeric {
                 writeln!(out, "    let (opened_{i}_{column}, number_{i}_{column}) = core::ops_number::joined({open}, {gather});").unwrap();
             } else {
@@ -373,7 +390,10 @@ fn lexical_columns(
                 .unwrap();
             }
         }
-        if numeric && side.is_none() {
+        // A cast reads its string operands without XML whitespace. The
+        // same checked digits also serve arithmetic on the column.
+        let reader = if casts.is_empty() { "number" } else { "cast" };
+        if (numeric || !casts.is_empty()) && side.is_none() {
             let parsed = if captured_column(plan, input, variable) {
                 // The gather checks the entire captured cell at each
                 // occurrence and supplies empty values for padding.
@@ -385,9 +405,30 @@ fn lexical_columns(
             };
             writeln!(
                 out,
-                "    let number_{i}_{column} = core::ops_number::{parsed};"
+                "    let {reader}_{i}_{column} = core::ops_{reader}::{parsed};"
             )
             .unwrap();
+        }
+        if !casts.is_empty() {
+            if numeric {
+                writeln!(
+                    out,
+                    "    let number_{i}_{column} = core::ops_cast::numbers(cast_{i}_{column});"
+                )
+                .unwrap();
+            }
+            // Text width: a negative subnormal double has 327 bytes and an
+            // exact number adds its sign, point and mantissa to the scale.
+            // Digit width: a double prints at most 20 mantissa digits.
+            let [rows, width, text, digits] = [
+                plan.nodes[input as usize].output.capacity,
+                limits.object,
+                (limits.object + 64).max(328),
+                limits.object.max(20),
+            ];
+            let count = casts.len();
+            let ops = casts.iter().map(|&op| op as u8).collect::<Vec<_>>();
+            writeln!(out, "    let casts_{i}_{column} = core::ops_cast::project::<{rows}, {width}, {count}, {text}, {digits}>(cast_{i}_{column}, {ops:?}, scales);").unwrap();
         }
         if bindings.iter().any(|(_, e)| {
             e.lexical()
@@ -627,6 +668,15 @@ pub(super) fn generate(
                         .unwrap();
                         writeln!(out, "    for r in 0..{rows} {{ {name}[r] = core::ops_number::predicate({tree}); }}").unwrap();
                         values.push(name);
+                        continue;
+                    }
+                    if op.cast() {
+                        let column = columns[&variable];
+                        let slot = casts(bindings, &columns, column)
+                            .iter()
+                            .position(|&x| x == op)
+                            .expect("shared cast");
+                        values.push(format!("casts_{i}_{column}[{slot}]"));
                         continue;
                     }
                     if op.number() {

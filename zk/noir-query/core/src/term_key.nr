@@ -109,6 +109,33 @@ pub(crate) fn computed_key(negative: bool, magnitude: u128, scale: u32) -> Field
     }
 }
 
+// The key of mantissa * 10^exponent. A nonzero mantissa has no trailing
+// zero, so a scale above 18 always leaves digits beyond the key. A value
+// with more than 54 whole digits exceeds the key offset. Test both bounds
+// before scaling, which then stays below 10^72 and cannot wrap.
+pub(crate) fn shortest_key(negative: bool, mantissa: u128, exponent: i32) -> Field {
+    let mut count: i32 = 0;
+    let mut power: u128 = 1;
+    for _ in 0..20 {
+        count = count + (mantissa >= power) as i32;
+        power = power * 10;
+    }
+    assert(mantissa < power, "shortest mantissa");
+    let fits = (exponent >= -18) & (exponent + count <= 54);
+    let shift = if fits { exponent + 18 } else { 0 };
+    let bits = (shift as u32 as Field).to_le_bits::<7>();
+    let mut scale: Field = 1;
+    let mut factor: Field = 10;
+    for i in 0..7 {
+        scale = scale * if bits[i] { factor } else { 1 };
+        factor = factor * factor;
+    }
+    let magnitude = if fits { mantissa as Field * scale } else { 0 };
+    let offset = crate::ops_closed_numeric::OFFSET;
+    if !fits | !magnitude.lt(offset) { class_key(CLASS_UNREPRESENTABLE, 0).1 }
+    else { class_key(CLASS_DECIMAL, if negative { offset - magnitude } else { offset + magnitude }).1 }
+}
+
 pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
     decimal_order(text, dt, integer).0
 }
@@ -213,6 +240,29 @@ fn decimal_key_checks_the_suffix_after_the_retained_digits() {
     );
     assert(decimal(padded, DT_BYTE, true).0 == CLASS_DECIMAL);
     assert(decimal(padded, DT_POSITIVEINTEGER, true).0 == CLASS_DECIMAL);
+}
+
+// The two circuits must agree wherever both can state the value.
+fn assert_same_key(negative: bool, mantissa: u128, exponent: i32, class: u8) {
+    let text = crate::ops_number_format::render::<80>(negative, mantissa, exponent, false, false);
+    let (wanted, key) = decimal(text, DT_DECIMAL, false);
+    assert(wanted == class);
+    assert(shortest_key(negative, mantissa, exponent) == key);
+}
+
+#[test]
+fn shortest_key_agrees_with_the_printed_decimal() {
+    assert_same_key(true, 0, 0, CLASS_DECIMAL);
+    assert_same_key(false, 1, -18, CLASS_DECIMAL);
+    assert_same_key(false, 1, -19, CLASS_UNREPRESENTABLE);
+    assert_same_key(true, 12345678901234567, -16, CLASS_DECIMAL);
+    assert_same_key(true, 12345678901234567, -19, CLASS_UNREPRESENTABLE);
+    // The key offset has 54 whole digits.
+    assert_same_key(true, 88342353238919216, 37, CLASS_DECIMAL);
+    assert_same_key(true, 88342353238919217, 37, CLASS_UNREPRESENTABLE);
+    assert_same_key(false, 8, 53, CLASS_DECIMAL);
+    assert_same_key(false, 9, 53, CLASS_UNREPRESENTABLE);
+    assert_same_key(false, 1, 54, CLASS_UNREPRESENTABLE);
 }
 
 fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {
