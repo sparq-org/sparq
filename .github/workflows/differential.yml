@@ -153,7 +153,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # EVERY shard builds the identical sparq-bench release-fast binary — share
           # ONE cache key across the matrix instead of a near-duplicate cache per shard.
