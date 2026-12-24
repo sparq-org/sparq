@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
-use ark_ff::{BigInteger, PrimeField};
+use ark_ff::{BigInteger, Field, PrimeField};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::Result as Synth;
 use oxrdf::{BlankNode, Literal, NamedNode, Term};
@@ -16,6 +16,8 @@ use sparq_merkle_suite::columns::table::*;
 use std::collections::BTreeMap;
 
 const LABELS: usize = 5;
+// The run word keeps its count or step below this bit position.
+const KIND_SHIFT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Select {
@@ -260,6 +262,11 @@ impl Program {
     fn aligned(&self) -> bool {
         self.resolver.is_none() && self.product.is_none()
     }
+    // Whether the first word of each run also carries one bit per column,
+    // set when the released term is an IRI. Text images have one family.
+    fn kinds(&self) -> bool {
+        self.aligned() && self.text.is_none()
+    }
     fn tie(&self) -> Tie {
         if let Some(index) = self.object_tie {
             Tie::Object(index)
@@ -330,7 +337,15 @@ impl Program {
                 } else {
                     words.push(Fr::from(run.len() as u64));
                 }
+                let head = words.len() - 1;
+                let mut iris = 0u64;
                 for (column, cell) in run[0].iter().enumerate() {
+                    if self.kinds()
+                        && self.projection.is_none()
+                        && matches!(cell, Some(Term::NamedNode(_)))
+                    {
+                        iris |= 1 << column;
+                    }
                     if let Some(resolver) = &self.resolver {
                         words.extend(resolver.candidates(cell.as_ref()).ok_or(Error::Encoding)?);
                         continue;
@@ -345,6 +360,9 @@ impl Program {
                     }
                     if let Some(projection) = &self.projection {
                         let source = projection.recover(cell.as_ref().ok_or(Error::Encoding)?)?;
+                        if matches!(source, Term::NamedNode(_)) {
+                            iris |= 1 << column;
+                        }
                         words.push(encode(&source).map_err(|_| Error::Encoding)?[0]);
                         continue;
                     }
@@ -382,6 +400,7 @@ impl Program {
                         }
                     });
                 }
+                words[head] += Fr::from(iris << KIND_SHIFT);
             }
             words.resize(end, Fr::from(0));
         } else if self.construct() {
@@ -645,27 +664,34 @@ impl Program {
                 .product
                 .map(|op| db.products(op, &rows, self.output[0]))
                 .transpose()?;
-            // The released identity and the blank flag of each output cell.
+            // The released identities of a row and one word for the kinds of
+            // its cells, a base-four digit per column: one for a blank node,
+            // two for an IRI and zero otherwise. A signed word of one sort may
+            // equal the encoding of a term of another, so the identity alone
+            // does not fix the released term. The verifier writes the kind
+            // of every released term, and each digit is at most three, so
+            // equal words have equal digits.
             let mut own = vec![];
             if self.aligned() {
                 for (j, row) in rows.iter().enumerate() {
-                    let mut cells = vec![];
+                    let mut ids = vec![];
+                    let mut kinds = constant(0);
                     if self.text.is_some() {
-                        cells.push((db.images[j].clone(), constant(0)));
+                        ids.push(db.images[j].clone());
                     } else {
-                        for &v in &self.output {
+                        for (column, &v) in self.output.iter().enumerate() {
                             let cell = row.get(v);
                             // Without blank nodes in a column, no released
                             // word equals a scoped identity.
-                            let blank = if self.blanks[cells.len()] {
-                                Wire::from(cell.is(BLANK)?)
-                            } else {
-                                constant(0)
-                            };
-                            cells.push((db.encoded(&cell)?, blank));
+                            if self.blanks[column] {
+                                kinds += Wire::from(cell.is(BLANK)?) * digit(column);
+                            }
+                            let iri = Wire::from(cell.is(IRI)?);
+                            ids.push(&cell.id - &iri * db.iri_scope());
+                            kinds += iri * (digit(column) + digit(column));
                         }
                     }
-                    own.push(cells);
+                    own.push((ids, kinds));
                 }
             }
             for (i, run) in public[1..].chunks_exact(self.run_width()).enumerate() {
@@ -685,10 +711,14 @@ impl Program {
                     count.enforce_equal(&run[0])?;
                     continue;
                 }
+                let (head, step, iris) =
+                    unfold(cs, &run[0], self.kinds(), self.ordered, run.len() - 1)?;
                 let mut target = vec![];
+                let mut kinds = constant(0);
                 for (column, id) in run[1..].iter().enumerate() {
+                    kinds += &iris[column] * (digit(column) + digit(column));
                     if self.text.is_some() || !self.blanks[column] {
-                        target.push((id.clone(), constant(0)));
+                        target.push(id.clone());
                         continue;
                     }
                     seen += 1;
@@ -702,10 +732,11 @@ impl Program {
                         used[i] += &pick;
                         blank += pick;
                     }
-                    target.push((expected, blank));
+                    kinds += blank * digit(column);
+                    target.push(expected);
                 }
                 if !self.ordered {
-                    targets.push((run[0].clone(), target));
+                    targets.push((head, kinds, target));
                     continue;
                 }
                 let mut count = constant(0);
@@ -713,20 +744,24 @@ impl Program {
                 for (j, row) in rows.iter().enumerate() {
                     let mut hit = row.live.clone();
                     hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
-                    for ((id, own_blank), (expected, blank)) in own[j].iter().zip(&target) {
-                        hit &= id.is_eq(expected)? & own_blank.is_eq(blank)?;
+                    let (ids, own_kinds) = &own[j];
+                    for (id, expected) in ids.iter().zip(&target) {
+                        hit &= id.is_eq(expected)?;
+                    }
+                    if !own_kinds.is_constant() || !kinds.is_constant() {
+                        hit &= own_kinds.is_eq(&kinds)?;
                     }
                     rank += hit.select(&row.order, &constant(0))?;
                     count += Wire::from(hit);
                 }
-                let active = run[0].is_neq(&constant(0))?;
+                let active = head.is_neq(&constant(0))?;
                 for id in &run[1..] {
                     id.require_zero_when(&!&active)?;
                 }
                 // Each position has exactly one preimage. A row has one
                 // position and total cardinality covers the entire input.
                 count.enforce_equal(&Wire::from(active.clone()))?;
-                let step = Wire::from(run[0].is_eq(&constant(2))?);
+                let step = Wire::from(step);
                 let delta = active.select(&(&rank - previous - step), &constant(0))?;
                 let _ = delta.to_bits_le_with_top_bits_zero(14)?;
                 previous = rank;
@@ -735,11 +770,9 @@ impl Program {
                 let cells = rows
                     .iter()
                     .zip(own)
-                    .map(|(row, cells)| {
+                    .map(|(row, (ids, kinds))| {
                         let live = Wire::from(row.live.clone());
-                        std::iter::once(live)
-                            .chain(cells.into_iter().flat_map(|(id, blank)| [id, blank]))
-                            .collect()
+                        [live, kinds].into_iter().chain(ids).collect()
                     })
                     .collect();
                 align(cs, cells, &targets)?;
@@ -753,12 +786,66 @@ impl Program {
     }
 }
 
+// The weight of a column's kind digit.
+fn digit(column: usize) -> Fr {
+    Fr::from(4u64).pow([column as u64])
+}
+
+// Split the first word of a released run into its count or ordered step
+// below `KIND_SHIFT` and one IRI bit per column above it. The verifier writes
+// a step of 0, 1 or 2, or a count that the alignment equates with a liveness
+// bit. Either way the low part and the bits are small integers, so in the
+// field the split of the public word is unique.
+fn unfold(
+    cs: &Cs,
+    word: &Wire,
+    kinds: bool,
+    ordered: bool,
+    columns: usize,
+) -> Synth<(Wire, Bit, Vec<Wire>)> {
+    let small = |at: u32| {
+        move || -> Synth<bool> {
+            let v = word.value()?.into_bigint().as_ref()[0];
+            Ok(v >> at & 1 == 1)
+        }
+    };
+    let bit = |at: u32| -> Synth<Bit> {
+        if cs.is_none() {
+            Ok(Bit::constant(small(at)()?))
+        } else {
+            Bit::new_witness(cs.clone(), small(at))
+        }
+    };
+    if !kinds {
+        let step = if ordered {
+            word.is_eq(&constant(2))?
+        } else {
+            Bit::FALSE
+        };
+        return Ok((word.clone(), step, vec![constant(0); columns]));
+    }
+    let mut rest = word.clone();
+    let mut iris = vec![];
+    for column in 0..columns as u32 {
+        let iri = Wire::from(bit(KIND_SHIFT + column)?);
+        rest -= &iri * Fr::from(1u64 << (KIND_SHIFT + column));
+        iris.push(iri);
+    }
+    if !ordered {
+        return Ok((rest, Bit::FALSE, iris));
+    }
+    let (one, two) = (bit(0)?, bit(1)?);
+    let head = Wire::from(one) + Wire::from(two.clone()).double()?;
+    head.enforce_equal(&rest)?;
+    Ok((head, two, iris))
+}
+
 // Equality of two bags. A network of private conditional swaps permutes the
 // evaluated rows. Whatever the switches do, the outcome is a permutation, so
 // comparing it with the released list position by position proves that the
 // live rows and the released rows agree with their multiplicities. The
 // verifier writes one for each released row and zero for padding.
-fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)]) -> Synth<()> {
+fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Wire, Vec<Wire>)]) -> Synth<()> {
     let mut order = if cs.is_in_setup_mode() {
         vec![0; rows.len()]
     } else {
@@ -787,11 +874,11 @@ fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)
         let target = targets.get(i);
         let live = row.map_or(&unused, |r| &r[0]);
         live.enforce_equal(target.map_or(&unused, |t| &t.0))?;
-        for (k, (id, blank)) in target.iter().flat_map(|t| t.1.iter().enumerate()) {
-            let own = |at: usize| row.map_or(&unused, |r| &r[1 + 2 * k + at]);
+        if let Some((_, kinds, ids)) = target {
             // A live row equals its released row, and padding is zero.
-            live.mul_equals(own(0), id)?;
-            live.mul_equals(own(1), blank)?;
+            for (k, word) in std::iter::once(kinds).chain(ids).enumerate() {
+                live.mul_equals(row.map_or(&unused, |r| &r[1 + k]), word)?;
+            }
         }
     }
     Ok(())
@@ -799,13 +886,13 @@ fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[(Wire, Vec<(Wire, Wire)>)
 
 // Give each live row the first free released position with equal cells, and
 // every other row the remaining positions in order.
-fn route(rows: &[Vec<Wire>], targets: &[(Wire, Vec<(Wire, Wire)>)]) -> Synth<Vec<usize>> {
+fn route(rows: &[Vec<Wire>], targets: &[(Wire, Wire, Vec<Wire>)]) -> Synth<Vec<usize>> {
     let mut free = std::collections::HashMap::<Vec<Fr>, Vec<usize>>::new();
     let mut taken = vec![false; rows.len()];
-    for (i, (live, cells)) in targets.iter().enumerate().rev() {
-        let mut key = vec![live.value()?];
-        for (id, blank) in cells {
-            key.extend([id.value()?, blank.value()?]);
+    for (i, (live, kinds, ids)) in targets.iter().enumerate().rev() {
+        let mut key = vec![live.value()?, kinds.value()?];
+        for id in ids {
+            key.push(id.value()?);
         }
         if key[0] != Fr::from(0) && i < rows.len() {
             free.entry(key).or_default().push(i);

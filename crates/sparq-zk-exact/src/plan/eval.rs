@@ -319,6 +319,8 @@ fn open_keys<const N: usize>(
 // Multiples of the scope factor. A blank node takes its credential number,
 // from one to four, and the k-th unused row takes minus k in a group key.
 const IRI_SCOPE: u64 = 64;
+// The multiple of a blank node minted by a CONSTRUCT template.
+const FRESH_SCOPE: u64 = 65;
 
 fn iri(s: &str) -> Cell {
     Cell::iri(Wire::Constant(
@@ -472,10 +474,20 @@ impl Database {
     }
     /// What an IRI adds to its encoded identity. The analysis of public
     /// operands has no factor and compares plain encodings.
-    fn iri_scope(&self) -> Wire {
+    pub(super) fn iri_scope(&self) -> Wire {
         self.factor
             .as_ref()
             .map_or_else(|| constant(0), |r| r * Fr::from(IRI_SCOPE))
+    }
+    /// A blank node that a CONSTRUCT template mints. Its multiple of the
+    /// scope factor differs from those of every signed sort, see
+    /// [`Self::scope`], so no signed word, not even a literal, equals it.
+    fn fresh(&self, label: usize) -> Cell {
+        let mut cell = Cell::graph(label);
+        if let Some(r) = &self.factor {
+            cell.id += r * Fr::from(FRESH_SCOPE);
+        }
+        cell
     }
     fn iri(&self, s: &str) -> Cell {
         let mut cell = iri(s);
@@ -881,7 +893,7 @@ impl Database {
                         for (j, part) in triple.iter().enumerate() {
                             let x = match part {
                                 Template::Value(a) => self.atom(a, r),
-                                Template::Fresh(b) => Cell::graph(32 + i * 128 + b),
+                                Template::Fresh(b) => self.fresh(32 + i * 128 + b),
                             };
                             row.live &= match j {
                                 0 => x.is(IRI)? | x.is(BLANK)?,

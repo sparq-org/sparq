@@ -129,6 +129,18 @@ fn fixture_rows_and_domains() {
         }
         r
     };
+    // Status checks, a trust list and holder binding over four slots.
+    let checks = |query: Option<&str>| {
+        let mut r = checks::policy(&snapshot);
+        r.max_credentials = 4;
+        if let Some(q) = query {
+            let bag = req(q, 4);
+            r.query = bag.query;
+            r.max_results = bag.max_results;
+            r.max_bytes = bag.max_bytes;
+        }
+        r
+    };
     let linked = |r: Request| Shape {
         linkable: true,
         ..r.shape().unwrap()
@@ -138,6 +150,8 @@ fn fixture_rows_and_domains() {
         ("age-4", age(|r| r.max_credentials = 4).shape().unwrap()),
         ("checked age", checked.shape().unwrap()),
         ("checked scan", checks::policy(&snapshot).shape().unwrap()),
+        ("checked-4", checks(None).shape().unwrap()),
+        ("multi-4", checks(Some(C)).shape().unwrap()),
         ("linkable age", linked(age(|_| ()))),
         ("ask", req(B, 1).shape().unwrap()),
         ("ask-4", req(B, 4).shape().unwrap()),

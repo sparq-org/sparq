@@ -110,3 +110,50 @@ fn a_blank_node_stays_inside_its_credential() {
         &[&regular, &c]
     ));
 }
+
+#[test]
+fn a_released_iri_keeps_its_kind() {
+    let regular = Imported::import(&credential(
+        1,
+        "<urn:x> <urn:payments:amount> \"5\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+    ))
+    .unwrap();
+    // A subject IRI whose signed word encodes the literal 5. The holder
+    // decodes it as that literal, which no regular dataset holds there.
+    let five = encode(&Literal::from(5).into()).unwrap()[0];
+    let c = forge(2, "<urn:s> <urn:payments:category> <urn:n> .\n", |t| {
+        t.pages[CATEGORY][0][0] = five;
+    });
+    let r = req("SELECT ?s { ?s :category ?c }", 2);
+    let p = evaluate(&r, &[&regular, &c]);
+    let rows = &p.statement.release.select.as_ref().unwrap().rows;
+    assert_eq!(rows, &[vec![Some(Literal::from(5).into())]]);
+    assert!(!valid(&local(r.shape().unwrap()), p));
+    // The unchanged table still proves.
+    let r = req("SELECT ?s { ?s :category ?c }", 1);
+    let c = forge(2, "<urn:s> <urn:payments:category> <urn:n> .\n", |_| ());
+    assert!(valid(&local(r.shape().unwrap()), evaluate(&r, &[&c])));
+}
+
+#[test]
+fn a_signed_literal_is_never_a_fresh_blank_node() {
+    let q = "CONSTRUCT { <urn:out> :copy _:r . <urn:out> :copy ?v } WHERE { ?s :category ?v }";
+    let r = req(q, 1);
+    let t = local(r.shape().unwrap());
+    let regular = forge(1, "<urn:s> <urn:payments:category> \"x\" .\n", |_| ());
+    let p = evaluate(&r, &[&regular]);
+    assert_eq!(p.statement.release.graph.as_ref().unwrap().len(), 2);
+    assert!(valid(&t, p));
+    // The word of the first minted label in the template, before scoping.
+    for word in [33u64, 34] {
+        let c = forge(1, "<urn:s> <urn:payments:category> \"x\" .\n", |t| {
+            t.pages[CATEGORY][0][3] = Fr::from(word);
+            t.pages[CATEGORY][0][4] = STRING.into();
+        });
+        let p = evaluate(&r, &[&c]);
+        // The literal never merges with the blank node. Its word encodes no
+        // term, so no released graph satisfies the relation.
+        assert_eq!(p.statement.release.graph.as_ref().unwrap().len(), 2);
+        assert!(!valid(&t, p));
+    }
+}
