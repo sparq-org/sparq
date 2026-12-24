@@ -530,9 +530,28 @@ impl RandomShapes {
         let n = if self.chance(30) { 2 } else { 1 };
         (0..n)
             .map(|_| {
+                // terms the shape productions also state, in shapes they cannot
+                let predicate = if self.chance(40) {
+                    self.pick(&[
+                        "sh:property",
+                        "sh:path",
+                        "sh:or",
+                        "sh:not",
+                        "sh:node",
+                        "sh:minCount",
+                        "sh:maxCount",
+                        "sh:targetClass",
+                        "sh:in",
+                        "rdf:first",
+                        "rdf:rest",
+                        "owl:imports",
+                    ])
+                    .to_string()
+                } else {
+                    self.doc_iri(true)
+                };
                 format!(
-                    "{} {} , {}",
-                    self.doc_iri(true),
+                    "{predicate} {} , {}",
                     self.doc_object(depth),
                     self.doc_object(depth)
                 )
@@ -595,7 +614,8 @@ impl RandomShapes {
             doc += &format!("{head} {annotation} {}\n", self.doc_body(ext, 2));
         }
         if ext && self.chance(40) {
-            doc += &format!("ex:other {} .\n", self.doc_predicates(2));
+            let subject = self.pick(&["ex:other", "ex:S", "<>", "rdf:nil"]);
+            doc += &format!("{subject} {} .\n", self.doc_predicates(2));
         }
         doc
     }
@@ -636,6 +656,24 @@ fn nesting_beyond_the_bound_is_an_error_never_a_crash() {
         }
         let err = parse_extended(&build(kind, 100_000), DEFAULT_BASE).expect_err(kind);
         assert_eq!(err.code, Some("MAXDEPTH"), "{kind}: {err}");
+    }
+
+    // the deepest graph the writer has to write, and the next one
+    for (kind, deepest) in [
+        ("path", MAX_NESTING - 1),
+        ("triple term", MAX_NESTING),
+        ("section", MAX_NESTING - 1),
+        ("list", MAX_NESTING - 1),
+    ] {
+        for (n, written) in [(deepest, true), (deepest + 1, false)] {
+            let (graph, _) = parse_extended(&build(kind, n), DEFAULT_BASE).expect(kind);
+            let text = write(&graph, None, &[], Profile::Extended);
+            assert_eq!(text.is_ok(), written, "{kind}, {n}: {:?}", text.err());
+            if let Ok(text) = text {
+                let (again, _) = parse_extended(&text, DEFAULT_BASE).expect(kind);
+                assert_eq!(descriptions(&again), descriptions(&graph), "{kind}");
+            }
+        }
     }
 
     // a chain of blank nodes and one of nested lists, as deep as another syntax can state them

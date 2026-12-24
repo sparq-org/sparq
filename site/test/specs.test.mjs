@@ -63,6 +63,32 @@ test("trust-graph-authz: registered, and its honesty caveats are present in the 
   );
 });
 
+// The examples and the grammar of this specification run in crates/sparq-shaclc
+// (tests/spec_examples.rs), which finds them by the tag of their code block.
+test("shacl-compact-extended: registered as a proposal, with every tagged example kind", () => {
+  const spec = specBySlug("shacl-compact-extended");
+  assert.ok(spec, "specBySlug('shacl-compact-extended') must resolve");
+  assert.equal(spec.status, "unofficial");
+  const src = readFileSync(join(SITE, "specs", spec.source), "utf8");
+  for (const tag of [
+    "shaclc",
+    "shaclc-extended",
+    "shaclc-invalid",
+    "turtle",
+    "turtle-extended",
+    "turtle-refused",
+    "residual",
+    "ebnf",
+    "datatypes",
+  ]) {
+    assert.ok(src.includes("\n```" + tag + "\n"), `a ${tag} block must remain`);
+  }
+  const ids = [...src.matchAll(/#req\("(SCE-[A-Z0-9-]+)"\)/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, "requirement identifiers must be unique");
+  assert.match(src, /A strict parser MUST reject a document that uses any extension/);
+  assert.match(src, /MUST NOT return part of a\s+document/);
+});
+
 // [GPT-5.6] sq-tag1q.4 — pin the acceptance-critical SPARQL-CRDT design boundaries. These
 // assertions are deliberately exact enough that weakening the convergence claim, omitting
 // skolemisation, or moving WHERE evaluation to receivers makes the test fail.

@@ -294,6 +294,18 @@ export const SPECS: Spec[] = [
     blurb:
       "A greenfield, implementation-ready proposal for named-graph-aware replicated RDF datasets: dotted add-wins observed-remove state, mandatory origin skolemisation, evaluate-at-origin SPARQL Update compilation, a canonical out-of-band delta journal, precisely scoped dataset convergence, and separate replica, delta-relay, and origin-evaluator conformance classes.",
   },
+  // Issue #2722. Its examples and grammar are run by crates/sparq-shaclc/tests/spec_examples.rs.
+  {
+    slug: "shacl-compact-extended",
+    source: "shacl-compact-extended.typ",
+    title: "SHACL Compact Syntax 1.2, Extended",
+    shortName: "shacl-compact-extended",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "A complete grammar for the SHACL Compact Syntax, the triples each production states, and what a writer guarantees. It adds triple terms, directional language strings and reifier constraints to the W3C Editor's Draft, and four extensions that a strict parser rejects.",
+  },
   {
     slug: "trust-expression",
     source: "trust-expression.typ",

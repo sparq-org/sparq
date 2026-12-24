@@ -9,7 +9,7 @@ pub const RDF_SHUTTLE_COMMIT: &str = "89bbe6d2ee38b4ec3379f39f0c8bd25894f8efac";
 /// SHA-256 of `grammar/shaclc12ext.shuttle` at generation time.
 /// `tests/provenance_drift.rs` recomputes this from the file, so a
 /// grammar edit without regeneration turns the suite red.
-pub const GRAMMAR_SHA256: &str = "ed290c2e2d4a895a5f8b7724239d568fbc71f594e7cbb2ccb4a9d046913887e0";
+pub const GRAMMAR_SHA256: &str = "57c9bfca2e4cd2f9103085de668d783c031ef3767d21b84c6c510102dcc7a7a8";
 
 /// The gen-rs CLI invocations that produced the two artifacts.
 pub const REGEN_COMMANDS: &[&str] = &[
