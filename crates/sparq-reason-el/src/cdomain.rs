@@ -101,6 +101,19 @@ pub(crate) enum NormRange {
     },
 }
 
+impl NormRange {
+    /// Whether the range is ONE value `{v}`, so that membership in it fixes the value.
+    #[cfg(feature = "abox")]
+    pub(crate) fn is_point(&self) -> bool {
+        match self {
+            NormRange::Empty => false,
+            NormRange::Int { lo, hi } => lo.is_some() && lo == hi,
+            // Equal bounds are inclusive on both sides: `finalize_dec` makes `(v, v]` empty.
+            NormRange::Dec { lo, hi } => lo.is_some() && lo == hi,
+        }
+    }
+}
+
 /// Everything `resolve` hands back to the extractor: the node → concept maps `decode`
 /// consults, plus the CR7/CR8 axioms over the minted range concepts.
 pub(crate) struct Resolved {

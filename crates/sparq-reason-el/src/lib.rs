@@ -28,6 +28,8 @@ mod abox;
 #[cfg(feature = "cdomain")]
 mod cdomain;
 mod classify;
+#[cfg(all(feature = "abox", feature = "cdomain"))]
+mod data_value;
 mod extract;
 #[cfg(feature = "hasse")]
 mod hasse;
@@ -44,8 +46,8 @@ pub use abox::{realize, realize_graph, AboxReport, Realization};
 #[cfg(feature = "hasse")]
 pub use hasse::{classify_hasse_graph, DirectHierarchy};
 // sq-clsv6 (Phase E5): the stateful edit-tracking classifier. Read
-// `IncrementalClassifier`'s docs for what "incremental" does and does NOT cover here (additions
-// are folded in; a retraction takes an honest full-re-classification fallback).
+// `IncrementalClassifier`'s docs for what "incremental" does and does NOT cover here (class
+// axioms are; role axioms and concrete domains take a full re-classification).
 #[cfg(feature = "incremental")]
 pub use incremental::{EditDisposition, FullReason, IncrementalClassifier, IncrementalReport};
 // sq-q0o82 (E4 follow-up): the compute/apply attribution the parallel-apply
@@ -121,7 +123,9 @@ pub struct Report {
     /// object-valued `owl:hasValue`) are APPLIED since sq-pbz04.2.1 (CR6), no longer
     /// skipped. A non-zero count is the honest signal that the input used a construct this
     /// classifier does not reason over, so the emitted lattice may be incomplete for those
-    /// axioms.
+    /// axioms. An axiom over a malformed RDF list (not exactly one `rdf:first` and `rdf:rest` per
+    /// cell up to `rdf:nil`) is ignored and counted too, including, under `rbox`, an
+    /// `owl:propertyChainAxiom`.
     pub skipped_axioms: usize,
     /// New `rdfs:subClassOf` triples emitted by [`classify_graph`].
     pub emitted_subsumptions: usize,

@@ -77,7 +77,7 @@ For a typed view (super-classes, subsumption test, unsatisfiable classes) use
 - **Keys, negative assertions & differentFrom** *(also `abox`)* — `owl:hasKey` merges two DISTINCT
   named individuals in the key class that share a value on EVERY key property (`owl:sameAs`);
   a PARTIAL key match cannot fire (object keys match a shared nominal successor, data keys a
-  shared literal term — sound). An `owl:NegativePropertyAssertion` is a clash iff the positive is
+  shared literal term or, with `cdomain`, one data value: `5` meets `5.0`, never `5.0e0`). An `owl:NegativePropertyAssertion` is a clash iff the positive is
   asserted/derived; `owl:differentFrom` is read off only from a derived nominal clash
   (`{a} ⊓ {b} ⊑ ⊥`) or asserted-inequality symmetry, and a `sameAs`/`differentFrom` coincidence is
   inconsistent. Unsupported key/NPA shapes stay counted skips (fail-closed).
@@ -86,14 +86,13 @@ For a typed view (super-classes, subsumption test, unsatisfiable classes) use
   `std::thread::scope` pool; the closure is **identical to single-threaded at every thread count**
   (differential + determinism-stress + W3C-EL-corpus CI oracles). Only the COMPUTE phase is parallel; `classify_graph_par_stats` returns the compute/apply attribution (`ParPhaseStats`). Default build stays wasm-safe.
 - **Incremental classification under TBox edits** *(opt-in `incremental` feature, Phase E5)* —
-  `IncrementalClassifier` keeps the saturation ALIVE across edits and folds a monotone extension
-  (added class axioms + brand-new class-expression nodes) into it via a delta-seeded resume. Scoped
-  honestly: **any retraction** — and any RBox / concrete-domain / live-node change — takes a full
-  re-classification, reported in `IncrementalReport::disposition` (EL saturation keeps no
-  derivation provenance, so DRed / ELK affected-context repair is NOT implemented). The post-edit
+  `IncrementalClassifier` keeps the saturation ALIVE across edits: added class axioms are folded
+  in, and after a **retraction** (or a change to an existing class expression) only the concepts a
+  dropped axiom may have contributed to are recomputed. Role-axiom and concrete-domain edits take a
+  full re-classification; `IncrementalReport::disposition` says which path ran. The post-edit
   hierarchy equals a full re-classification on BOTH paths.
-- **Honest fragment reporting** — class axioms outside the active fragment are counted in
-  `Report::skipped_axioms`, never silently misapplied. Without `cdomain` that includes ALL
+- **Honest fragment reporting** — class axioms outside the active fragment, and axioms over a
+  malformed RDF list, are counted in `Report::skipped_axioms`, never silently misapplied. Without `cdomain` that includes ALL
   concrete-domain shapes; with it, only the unsupported remainder above.
 
 **Scope:** EL+⊥ + safe nominals/CR6 + self-restrictions/CR-Self (E1, default), EL+ role reasoning (E2, `rbox`), transitive

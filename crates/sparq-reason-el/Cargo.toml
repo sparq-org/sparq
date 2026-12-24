@@ -86,7 +86,8 @@ cdomain = ["dep:sparq-substrate", "sparq-substrate/numeric"]
 # `DataPropertyAssertion` whose literal lies in the exact numeric tier — `a q 5` becomes
 # `{a} ⊑ ∃q.{5}` over the very point range CR9 mints for `DataHasValue 5`, so CR8 threads an
 # asserted VALUE into the TBox's data-range obligations (tests/abox_cdomain.rs; the feature
-# CONJUNCTION has its own feature-matrix leg). With only ONE of the two features on, every
+# CONJUNCTION has its own feature-matrix leg), and `owl:hasKey` data keys match on data VALUES
+# rather than literal terms (tests/key_values.rs). With only ONE of the two features on, every
 # data-property assertion keeps the fail-closed counted skip described above.
 abox = []
 
@@ -104,15 +105,14 @@ par = []
 
 # sq-clsv6 (Phase E5): INCREMENTAL classification under TBox edits —
 # `IncrementalClassifier`, a stateful classifier that keeps its CR1–CR6 saturation alive across
-# edits and folds a MONOTONE extension (added class axioms + brand-new class-expression nodes) into
-# it instead of re-running the fixpoint. Deliberately scoped: a RETRACTION — and any RBox /
-# concrete-domain / live-node change — falls back to a full re-classification, reported via
-# `IncrementalReport::disposition`, because EL saturation keeps no derivation provenance and the
-# DRed / affected-context repair (ELK, Kazakov & Klinov ISWC 2013) is NOT implemented. The
-# post-edit hierarchy equals a full re-classification on BOTH paths (tests/incremental.rs). OFF by
-# default so the stateless E1–E4 build (and the lean wasm port) carries zero edit-tracking state or
-# code; the `Classifier` / `classify_graph` entries are byte-identical in either feature state. No
-# new dependency — reuses oxrdf + rustc-hash. Spike: research/owl2-el-ql-reasoning-spike.md §5 (E5).
+# edits: added class axioms are folded in, and after a retraction (or a change to an existing class
+# expression) only the concepts a dropped axiom may have contributed to are recomputed. RBox and
+# concrete-domain changes fall back to a full re-classification, reported via
+# `IncrementalReport::disposition`. The post-edit hierarchy equals a full re-classification on BOTH
+# paths (tests/incremental.rs). OFF by default so the stateless E1–E4 build (and the lean wasm port)
+# carries zero edit-tracking state or code; the `Classifier` / `classify_graph` entries are
+# byte-identical in either feature state. No new dependency — reuses oxrdf + rustc-hash. Spike:
+# research/owl2-el-ql-reasoning-spike.md §5 (E5).
 incremental = []
 
 [dependencies]
