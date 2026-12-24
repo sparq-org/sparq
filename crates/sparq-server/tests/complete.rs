@@ -121,7 +121,7 @@ async fn optional_parameters_change_the_answer() {
             "key": "gift",
             "kind": "label",
             "label": "Gift",
-            "lang": "en-GB",
+            "lang": "en-gb",
             "score": 0.0,
             "edits": 0
         }])

@@ -249,7 +249,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             terms.complete("ali", 10, vec!["en".into()], 0),
-            r#"[{"iri":"http://e/alice","kind":"label","label":"Ali \"A\" Smith","lang":"en-GB","edits":0},{"iri":"http://e/alibi","kind":"localName","label":"Bobby","edits":0},{"iri":"http://e/alina","kind":"localName","edits":0}]"#
+            r#"[{"iri":"http://e/alice","kind":"label","label":"Ali \"A\" Smith","lang":"en-gb","edits":0},{"iri":"http://e/alibi","kind":"localName","label":"Bobby","edits":0},{"iri":"http://e/alina","kind":"localName","edits":0}]"#
         );
         assert_eq!(
             terms.complete("bobb", 10, vec![], 0),

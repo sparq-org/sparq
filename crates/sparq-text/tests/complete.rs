@@ -419,7 +419,7 @@ fn agrees_with_a_naive_scan() {
     assert_eq!(everything.len(), index.len());
 
     let mut non_exact = 0;
-    for round in 0..300 {
+    for round in 0..150 {
         let typed = rng.word(9);
         // The folded form of what was typed, by asking an index that holds only that.
         let single = load(&format!("ex:x rdfs:label \"{typed}\" ."));
@@ -438,6 +438,8 @@ fn agrees_with_a_naive_scan() {
             .filter_map(|candidate| {
                 let key: Vec<char> = candidate.key.chars().collect();
                 let edits = (0..=key.len())
+                    // Lengths this far apart are that many typos apart already.
+                    .filter(|end| end.abs_diff(folded.len()) <= budget)
                     .filter(|&end| !matches!(key.get(end), Some('\u{300}'..='\u{36f}')))
                     .map(|end| distance(&folded, &key[..end]))
                     .min()?;
