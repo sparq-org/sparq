@@ -107,6 +107,30 @@ test("sparql-crdt: registered with the required convergence and origin-evaluatio
   );
 });
 
+// The requirement ids of solid-vector-api are its conformance surface: each is defined once,
+// every reference resolves (in this document and in the vector extension it builds on), and each
+// group of ids has a row in the implementation-status table.
+test("solid-vector-api: requirement ids are unique, resolvable and covered by the status table", () => {
+  const read = (slug) => readFileSync(join(SITE, "specs", specBySlug(slug).source), "utf8");
+  const src = read("solid-vector-api");
+  const ids = (text, fn) => [...text.matchAll(new RegExp(`#${fn}\\("([^"]+)"\\)`, "g"))].map((m) => m[1]);
+
+  // Typst reads a line that starts with "400." or "2022." as a numbered-list item.
+  assert.deepEqual(src.match(/^\s*\d{3,}\. .*$/gm), null, "a wrapped number became a list item");
+
+  const defined = ids(src, "rid");
+  assert.ok(defined.length > 0);
+  assert.deepEqual(defined, [...new Set(defined)], "a requirement id is defined twice");
+  for (const id of ids(src, "rref")) assert.ok(defined.includes(id), `dangling reference: ${id}`);
+
+  const inherited = ids(read("sparql-vector-genai"), "rid");
+  for (const id of ids(src, "vg")) assert.ok(inherited.includes(id), `no such requirement: ${id}`);
+
+  const status = src.slice(src.indexOf("= Implementation status"), src.indexOf("= Open questions"));
+  const groups = new Set([...status.matchAll(/`(SV-[A-Z]+)`/g)].map((m) => m[1]));
+  assert.deepEqual([...groups].sort(), [...new Set(defined.map((id) => id.replace(/-\d+$/, "")))].sort());
+});
+
 test("injectTocAndIds slugs numbered headings and builds a linked ToC", () => {
   const body =
     '<section class="introductory" id="abstract"><h2>Abstract</h2><p>a</p></section>' +
