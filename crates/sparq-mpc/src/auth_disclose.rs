@@ -673,7 +673,7 @@ fn auth_bit_decompose_rabbit(
 /// decomposition returns EXACTLY [`RABBIT_VALUE_BITS`] bits, a faithful recomposition
 /// already lies in `[0, 2^RABBIT_VALUE_BITS)` — so this one zero-test IS the range
 /// check (no separate high-part clause is needed, unlike the wider masked-open
-/// decomposition's [`auth_verify_sum_in_range`]).
+/// decomposition's `auth_verify_sum_in_range`).
 ///
 /// On violation it returns a fail-closed [`MpcError::Protocol`] (abort) rather than
 /// feeding a truncated decomposition to the comparator; on a TAMPERED zero-test open it

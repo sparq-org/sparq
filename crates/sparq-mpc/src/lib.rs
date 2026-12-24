@@ -348,7 +348,8 @@ pub use backend::{
 pub use batched::{per_row_sum, BatchedAuthShares, BatchedShares, RowBinding};
 // sq-sxm: the benchmark-matrix harness surface (in-process counting tier).
 pub use bench::{
-    cell, run_matrix, CellSecurity, MatrixCell, MatrixResults, QueryClass, DEFAULT_PARTIES,
+    cell, run_matrix, tamper_evident_cell, CellSecurity, Integrity, MatrixCell, MatrixResults,
+    QueryClass, DEFAULT_PARTIES,
 };
 // sq-py8h.1: the disclosed-key bounded property-path surface.
 pub use bounded_path::{
@@ -413,7 +414,7 @@ pub use holder::{Holder, HolderResult};
 pub use join::{
     BatchedHiddenInput, BatchedJoinOutput, DisclosedKeyJoin, GlobalJoin, HiddenValueJoin, JoinPlan,
 };
-pub use metrics::{CommCounter, FIELD_BYTES};
+pub use metrics::{CommCounter, COIN_BYTES_PER_PARTY, FIELD_BYTES};
 pub use oblivious::{
     rerandomise_sharings, sample_random_permutation, shuffle, sort_by, sort_with_keys,
     AccessPattern, Comparator, SecretColumn, ShuffleCost, SortByResult, SortCost,

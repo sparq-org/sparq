@@ -485,12 +485,12 @@ struct WaksmanLevel {
 ///
 /// - **Input switch `k`** (`k < half`) carries inputs `2k` (low) and `2k+1`
 ///   (high). Its two outputs are TOP slot `k` and BOTTOM slot `k`. When it PASSES,
-///   low→TOP[k], high→BOTTOM[k]; when it SWAPS, low→BOTTOM[k], high→TOP[k].
+///   low→`TOP[k]`, high→`BOTTOM[k]`; when it SWAPS, low→`BOTTOM[k]`, high→`TOP[k]`.
 /// - **Odd trailing input** `m-1` (only when `odd`) has no switch: it is TOP slot
 ///   `half` (= TOP slot `top_len-1`).
 /// - **Output switch `k`** (`0 <= k < half`) serves outputs `2k` (low) and `2k+1`
-///   (high), fed by TOP slot `k` and BOTTOM slot `k`. When it PASSES, TOP[k]→low,
-///   BOTTOM[k]→high; when it SWAPS, the reverse.
+///   (high), fed by TOP slot `k` and BOTTOM slot `k`. When it PASSES, `TOP[k]`→low,
+///   `BOTTOM[k]`→high; when it SWAPS, the reverse.
 /// - **Odd trailing output** `m-1` (only when `odd`) is fed by TOP slot `half`.
 ///
 /// ## Algorithm (alternating-path / "looping")

@@ -319,7 +319,9 @@ caveat of §2.1 cons 2 applies unchanged, and `sq-qhy4` external sign-off is pen
 - **In-process simulation.** All `n` shares are computed in one process, which holds every seed.
   What is demonstrated is protocol *structure* — which seed may enter which share, and that the
   output is a correct degree-`t` sharing — never process or network isolation.
-- **Coin-toss (§5 item 2) and caller wiring (§5 item 5) are untouched.**
+- **Coin-toss (§5 item 2) and caller wiring (§5 item 5) are untouched.** `crate::coin` is not
+  that item: it tosses the public challenge of the batched IT-MAC check, not a secret-shared
+  mask.
 
 **Deployment status: unchanged.** `RandomnessModel::Prss.deployable()` is still `false`, so
 `require_deployable()` refuses this source exactly as it refuses the single-dealer simulation.

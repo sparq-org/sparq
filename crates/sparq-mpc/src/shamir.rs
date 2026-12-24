@@ -335,6 +335,8 @@ impl ShamirBackend {
             n: self.n,
             t: self.t,
             rng,
+            #[cfg(test)]
+            dealt: 0,
         }
     }
 
@@ -396,6 +398,9 @@ pub struct ShamirDealer {
     n: usize,
     t: usize,
     rng: Box<dyn MpcRng>,
+    /// **Test-only.** Sharings made by [`Self::share`], re-sharings included.
+    #[cfg(test)]
+    pub(crate) dealt: usize,
 }
 
 impl std::fmt::Debug for ShamirDealer {
@@ -448,6 +453,10 @@ impl ShamirDealer {
     /// polynomial `f` with `f(0) = secret`. Free coefficients are uniform random
     /// from the masking RNG (a CSPRNG in production — sq-1vt).
     pub fn share(&mut self, secret: Fp) -> Vec<Share> {
+        #[cfg(test)]
+        {
+            self.dealt += 1;
+        }
         // f(z) = secret + c_1 z + ... + c_t z^t.
         let mut coeffs = Vec::with_capacity(self.t + 1);
         coeffs.push(secret);

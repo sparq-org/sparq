@@ -587,7 +587,12 @@ composition is the contribution AND the principal research risk.**
   `research/mpc-distributed-randomness-design.md` (PRSS-vs-coin-toss decision, dealer-less
   VSS, the `r=0` defense) + the `randomness` module (`DistributedRandomness` /
   `RandomnessModel`; the current dealer reports `TrustedDealerSim`, `deployable() == false`);
-  the PRSS/coin-toss/VSS impl is follow-on beads behind the seam (sq-yyro). (b) The MPC core needs NO trusted setup
+  the PRSS generator and a dealer-less shuffle on its seeds have landed behind the seam
+  (`prss::PrssRandomness`), semi-honest only, with a simulated seed setup and
+  `deployable() == false`. Mask generation by coin toss, dealer-less VSS and the distributed
+  `r ≠ 0` test remain open (sq-yyro; §4a of that record is the authoritative list). The coin in
+  `coin.rs` is a different one: it is the public challenge of the batched IT-MAC check.
+  (b) The MPC core needs NO trusted setup
   (information-theoretic — a genuine trust-minimality advantage), but the collaborative-ZK
   layer does (a Groth16-style coSNARK needs a per-circuit CRS; a transparent system —
   UltraHonk/STARK, sparq's verifier target — avoids it). "Trusted-setup-free" is true for

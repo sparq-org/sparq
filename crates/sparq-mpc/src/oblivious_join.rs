@@ -2196,7 +2196,7 @@ fn limbs_to_bytes(limbs: &[Fp]) -> Result<Vec<u8>, MpcError> {
 /// the public max payload length), with `PAD_LIMB` padding. Each limb is
 /// secret-shared, **selected against the dummy encoding** (below) and packed into
 /// the shuffle entry AFTER the tag shares:
-/// `[tag shares | limb₁ shares | … | limb_C shares]`. The substrate [`shuffle`]
+/// `[tag shares | limb₁ shares | … | limb_C shares]`. The substrate [`shuffle`](crate::oblivious::shuffle)
 /// permutes whole entries by a secret permutation; the limbs ride along locked to
 /// their tag. At reveal, the caller opens the tag AND the payload limbs IN
 /// SHUFFLED ORDER (never the permutation), then decodes the limbs back to the

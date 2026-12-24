@@ -1283,7 +1283,7 @@ fn eval_form_relation(
 /// non-empty alternation, the per-chain [`MAX_UNROLL_HOPS`] cap, and then the
 /// [`MAX_UNROLL_CHAINS`] cap on the projected chain count. Returns that count.
 ///
-/// Extracted so [`check_form_shape`] applies them in exactly this order, part by
+/// Extracted so `check_form_shape` applies them in exactly this order, part by
 /// part, BEFORE it charges anything against [`MAX_PATH_FORM_WORK`] — the hop cap in
 /// particular has to precede the projection, whose own per-length loop grows with
 /// `max`. `eval_repetition` calls it too, so the checks hold on the one code path

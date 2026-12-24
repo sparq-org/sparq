@@ -167,8 +167,9 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   `dealer()` is a stand-in. **Design + code seam landed** (bead **sq-yyro**:
   `research/mpc-distributed-randomness-design.md` + the `randomness` module —
   `DistributedRandomness` / `RandomnessModel`, current dealer reports
-  `TrustedDealerSim`, `deployable() == false`); the PRSS/coin-toss/VSS **impl** is
-  follow-on beads behind the seam (still OPEN).
+  `TrustedDealerSim`, `deployable() == false`). The PRSS generator has landed behind the seam
+  (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`); mask generation
+  by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are still OPEN.
 
 ### 1.3 The two-regime split (load-bearing; from architecture convention #4)
 
@@ -459,13 +460,15 @@ The directive asks the cost of hardening each operator. Per primitive:
 | P4 mult / P5 comparison | Goyal–Song "malicious comes free in honest majority" (eprint 2020/134) — **~no online overhead at HM** | Beaver triples + MAC-check — preprocessing dominates |
 | P6 sort | inherits comparator + checked opens | inherits |
 
-**Headline:** at **honest majority**, malicious security is **close to free** (Goyal–Song /
-Goyal–Song–Liu) for the arithmetic operators *once the primitives exist* — and
+**Headline:** at **honest majority**, malicious security is **close to free** in the literature
+(Goyal–Song / Goyal–Song–Liu) for the arithmetic operators *once the primitives exist* — and
 **[RECONCILED 2026-06-16] those primitives (P4 `degree_reduce`/P5 comparator) now exist**, so
 this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]** The IT-MAC
 machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
 (`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`), and for the equality join
-(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The cost is in the
+(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The IT-MAC route built here is close
+to free in rounds, not in bytes: see `mpc-malicious-security-design.md` §5 and the
+`experimental-tamper-evident` cells of `bench::run_matrix`. The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell
 pays the SPDZ preprocessing tax (Beaver triples + MACs), and — critically — **no published
@@ -671,14 +674,15 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    into **`sq-km34.2–.9`**. **[RECONCILED 2026-12-24]** The MAC-carrying multiplication, the
    batched MAC check that verifies every gate, the checked comparison, threshold disclosure and
    equality join, and their tamper tests are built, in the trusted-dealer model. The registry
-   wiring and the bench AXIS-1 lift remain.
+   wiring remains.
 6. **Distributed randomness (PRSS / dealer-less VSS).** Replace the single-dealer simulation so
    masks/correlated randomness are jointly generated — prerequisite for any real federation and
    for P4/P5 correlated randomness. **Design + seam DONE** (bead **sq-yyro**:
    `research/mpc-distributed-randomness-design.md` + the `randomness` module seam —
    PRSS-vs-coin-toss decision, dealer-less VSS, the `r = 0` threat; current dealer labelled
-   `RandomnessModel::TrustedDealerSim`). The PRSS/coin-toss/VSS **implementation** is follow-on
-   beads behind the `DistributedRandomness` trait (OPEN).
+   `RandomnessModel::TrustedDealerSim`). The PRSS generator is built behind the
+   `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup). Mask generation
+   by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are OPEN.
 7. **Network transport + round/byte instrumentation (tier-1 modelled, tier-2/3 real).** Make
    the round-count/comm cost — the dominant real-world cost — observable; prerequisite for ANY
    per-config performance verdict. **DONE (CLOSED):** tier-1 modelled counters

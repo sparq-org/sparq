@@ -307,7 +307,9 @@ runnable `examples/mpc_bench_matrix.rs`. Because the crate is an in-process
 simulation, the load-bearing metric is the **deterministic modelled
 communication** (bytes/party, rounds, multiplications) — NOT a single-process
 wall-clock, which is not an MPC latency. Each cost cell co-runs the real
-primitive so correctness gates cost. The harness emits the numbers (a structured
+primitive so correctness gates cost. The SUM aggregate and the hidden equi-join
+also have cells for their form with IT-MACs (`bench::Integrity`, sq-km34.9). The
+harness emits the numbers (a structured
 JSON schema + a table); per the no-hard-coded-perf rule they are not baked into
 any doc.
 

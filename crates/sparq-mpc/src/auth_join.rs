@@ -223,8 +223,19 @@ fn share_keys(session: &mut MacSession, input: &BatchedHiddenInput) -> Vec<Authe
         .collect()
 }
 
-/// Which of `differences` are zero, opened behind one check. Each gets its own mask.
-fn open_equalities(
+/// How many batched checks [`open_equalities`] runs for `k` differences. Each multiplication
+/// leaves two operands waiting, so a check comes after every `MAX_PENDING_OPERANDS / 2 + 1`
+/// of them, and one more before the opens.
+pub(crate) fn checks_to_open_equalities(k: u64) -> u64 {
+    if k == 0 {
+        return 0;
+    }
+    k / (MAX_PENDING_OPERANDS as u64 / 2 + 1) + 1
+}
+
+/// Which of `differences` are zero. All are opened behind one check, and each gets its own
+/// mask.
+pub(crate) fn open_equalities(
     session: &mut MacSession,
     differences: &[AuthenticatedShare],
 ) -> Result<Vec<bool>, MpcError> {
@@ -377,6 +388,25 @@ mod tests {
             binding,
         )
         .unwrap()
+    }
+
+    /// Around the first batch size at which a check runs midway.
+    #[test]
+    fn the_number_of_checks_is_what_the_protocol_runs() {
+        let batch = MAX_PENDING_OPERANDS / 2 + 1;
+        for (k, expected) in [(0, 0), (1, 1), (batch - 1, 1), (batch, 2)] {
+            let backend = backend(3);
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            let d = session.authenticated_share(Fp::new(5));
+            let verdicts = open_equalities(&mut session, &vec![d; k]).unwrap();
+            assert_eq!(verdicts, vec![false; k]);
+            let checks = session.values_checked_and_opened_for_test().len();
+            assert_eq!(
+                (checks, checks_to_open_equalities(k as u64)),
+                (expected, expected as u64)
+            );
+        }
     }
 
     fn keyed(keys: &[&str]) -> RowBinding {

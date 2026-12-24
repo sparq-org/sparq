@@ -482,7 +482,8 @@ impl HiddenValueJoin {
     /// more than the output multiset alone. [`Self::batched_join`]'s oblivious
     /// output bounds the result-set leaks (L1/L2 of the *output*), and
     /// [`Self::fully_oblivious_batched_join`] closes L2 at the DECISION by keeping
-    /// the per-pair bit secret-shared via [`secure_equal_to_bit`] — never opened.
+    /// the per-pair bit secret-shared via
+    /// [`secure_equal_to_bit`](crate::compare::secure_equal_to_bit) — never opened.
     /// The leak is PINNED by `secure_equal_leaks_full_bipartite_match_graph` so this
     /// boundary is a regression-guarded property, not just prose.
     ///
