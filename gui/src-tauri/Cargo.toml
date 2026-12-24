@@ -135,7 +135,7 @@ sparq-forms = { path = "../../crates/sparq-forms", optional = true }
 # decoded by the native engine (no ~2 GiB wasm-tab ceiling) before it is parsed.
 flate2 = "1"
 bzip2 = "0.6"
-zstd = "0.13"
+zstd = "0.14"
 
 # Inherit the workspace memory-safety posture (the unsafe-rust-attestation skill): this
 # crate writes no `unsafe`.

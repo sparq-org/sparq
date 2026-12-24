@@ -110,6 +110,28 @@
       ]
     },
     {
+      "id": "RUSTSEC-2026-0543",
+      "source": {
+        "name": "RustSec",
+        "url": "https://rustsec.org/advisories/RUSTSEC-2026-0543"
+      },
+      "ratings": [
+        {
+          "source": {
+            "name": "RustSec"
+          },
+          "severity": "none"
+        }
+      ],
+      "description": "chrono is unmaintained; all versions are affected. This is an informational maintenance-status advisory with no reported vulnerability, CVE, or known exploit.",
+      "detail": "arrow, parquet and object_store require chrono in the root graph. sparq-vc (its opt-in vc-api feature), sparq-zk-query and the proof-methods answers crate also use it directly for date-time handling, so this is not a code-unreachability claim and no exploitability verdict is established here. Remove this statement and the matching deny.toml ignore when the upstream crates and the direct uses move to another time library.",
+      "affects": [
+        {
+          "ref": "pkg:cargo/sparq"
+        }
+      ]
+    },
+    {
       "id": "RUSTSEC-2026-0194",
       "source": {
         "name": "RustSec",

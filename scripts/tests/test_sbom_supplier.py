@@ -248,6 +248,9 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("sparq-vcq-tee-holder", "proof-methods/tee", "Jesse Wright"),
             ("sparq-vcq-tee-cs", "proof-methods/tee", "Jesse Wright"),
             ("sparq-vcq-tee-cs", "proof-methods/answers", "Jesse Wright"),
+            ("sparq-zk-answers", "proof-methods/answers", "Jesse Wright"),
+            ("sparq_zk_answers", "proof-methods/answers", "Jesse Wright"),
+            ("sparq-zk-answers", "proof-methods/tee", None),
             ("sparq-vcq-tee-holder", "proof-methods/answers", None),
             ("sparq-vcq-tee", "proof-methods/other", None),
             ("sparq-vcq-other", "proof-methods/tee", None),
@@ -265,6 +268,27 @@ class TestDetachedSuppliers(unittest.TestCase):
             ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")], input=output,
         )
         self.assertEqual(output, twice)
+
+    def test_git_sources_are_attributed_to_the_pinned_repository_owner(self):
+        if not shutil.which("jq"):
+            self.skipTest("jq not available")
+        fork = "https://github.com/risc0/zkcrypto-bls12_381"
+        verifier = "https://github.com/jeswr/solid-oidc-verifier"
+        pairs = [
+            (fork, {"name": "RISC Zero", "url": [fork]}),
+            (verifier, {"name": "Jesse Wright", "url": [verifier]}),
+            (f"{fork}-other", None),
+            ("https://github.com/risc0/other", None),
+            ("https://github.com/example/zkcrypto-bls12_381", None),
+        ]
+        raw = {"components": [{"name": "bls12_381", "bom-ref": f"git+{url}?rev=0a#bls12_381@0.8.0"}
+                               for url, _ in pairs]}
+        normalized = json.loads(subprocess.check_output(
+            ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")],
+            input=json.dumps(raw).encode(),
+        ))
+        for component, (url, supplier) in zip(normalized["components"], pairs):
+            self.assertEqual(component.get("supplier"), supplier, url)
 
 
 if __name__ == "__main__":
