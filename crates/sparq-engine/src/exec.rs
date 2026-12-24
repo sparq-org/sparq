@@ -660,6 +660,10 @@ pub(crate) use self::aggregation::*;
 mod id_groups;
 #[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
 mod id_groups_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod order_keys;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod order_keys_tests;
 
 mod modifiers;
 use self::modifiers::*;
