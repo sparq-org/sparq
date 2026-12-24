@@ -433,10 +433,9 @@ pub(super) fn eval_bgp_dp(
     };
     // Plain SELECT has no optional or seeded inputs. A zero range count
     // from the store rules out every solution before tree enumeration.
-    if let Some(vars) = plain_select {
-        if budget::active() && prepared.iter().any(|p| p.est == 0) {
-            return Some(Ok(Bindings::unsorted(vars.to_vec(), Vec::new())));
-        }
+    // The caller projects the result. Leave it no input columns to search.
+    if plain_select.is_some() && budget::active() && prepared.iter().any(|p| p.est == 0) {
+        return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
     }
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
     let result = if let DpAccess::Indexed(cost) = access {

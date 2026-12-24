@@ -128,6 +128,57 @@ fn select_bindings(
     eval_query_root(graph, local, pattern)
 }
 
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+fn select_deadline() -> crate::QueryBudget {
+    crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn empty_range_leaves_wide_projection_to_select() {
+    // All terms exist, but the last predicate never has :s as its object.
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :s :p :t . :t :q :u . :u :r :v .",
+        "turtle",
+    )
+    .unwrap();
+    let extra = (0..256).map(|i| format!(" ?v{i}")).collect::<String>();
+    let q = crate::PreparedQuery::parse(&format!(
+        "PREFIX : <urn:> SELECT ?s{extra} WHERE {{ ?s :p ?t . ?t :q ?u . ?u :r :s }}"
+    ))
+    .unwrap();
+    let spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = q.query()
+    else {
+        panic!()
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        panic!()
+    };
+    let deadline = select_deadline();
+    let input = budget::with_budget(&deadline, || {
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+    })
+    .unwrap();
+    assert!(input.rows.is_empty());
+    assert!(
+        input.vars.is_empty(),
+        "projection would search these columns"
+    );
+    let result = crate::query_prepared_with_budget(&g, &q, &deadline).unwrap();
+    assert_eq!(&result.vars, variables);
+    assert!(result.is_empty());
+    assert_eq!(
+        crate::count_prepared_with_budget(&g, &q, &deadline).unwrap(),
+        0
+    );
+}
+
 #[cfg(all(test, feature = "dp-planner"))]
 #[test]
 fn cancelled_merge_stops_before_projection() {
@@ -1404,6 +1455,19 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.len(), n);
             assert_eq!(actual.rows, expected.rows, "{q}");
+
+            // The server supplies the original predicate FILTER and a live deadline.
+            #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+            {
+                IRI_FILTER_USED.set(false);
+                wcoj_tests::KEYED_STAR_STEPS.take();
+                let live =
+                    crate::query_prepared_with_budget(&g, &prepared, &select_deadline()).unwrap();
+                assert!(IRI_FILTER_USED.take(), "{q}");
+                assert!(wcoj_tests::KEYED_STAR_STEPS.take().is_none(), "{q}");
+                assert_eq!(live.vars, expected.vars);
+                assert_eq!(live.rows, expected.rows, "{q}");
+            }
         }
     }
 }
