@@ -544,8 +544,8 @@ impl StorageConfig {
         } else {
             CryptScheme::Solid
         };
-        // Opening validates the KEK and current keys, or proves a remote key usable when
-        // there are none yet; other keys unwrap on first read. The format marker, which
+        // Opening checks which KEK every record names and unwraps the newest, or proves a
+        // remote key usable when there are none yet. The format marker, which
         // provider `none` cannot reopen, is only upgraded after that succeeds.
         let encrypted = EncryptingBlobStore::new(blob, provider, index, scheme, options)
             .await
@@ -1046,10 +1046,30 @@ fn index_bytes(index: &std::path::Path, logs_only: bool, limit: u64) -> io::Resu
 /// The directory above the index, where a compaction stages its copy.
 #[cfg(feature = "embedded-sparq")]
 struct Staging {
-    /// Whether it is on another device than the index: no rename can put the copy in place.
-    other_device: bool,
+    /// Whether the index is on another device or is a mount point itself: no rename can put
+    /// the copy in place.
+    unreachable: bool,
     /// Bytes this process may still write there, or `None` when the platform cannot say.
     free: Option<u64>,
+}
+
+/// Whether `mountinfo` (the format of `/proc/self/mountinfo`) lists `path`, which must be
+/// canonical, as a mount point. A bind mount from the same filesystem has the device number
+/// of its parent directory, so only this list tells.
+#[cfg(all(feature = "embedded-sparq", target_os = "linux"))]
+fn is_mount_point(mountinfo: &[u8], path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // The kernel writes these four bytes of a path as an octal escape, and no others.
+    let mut escaped = Vec::new();
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => escaped.extend(format!("\\{byte:03o}").bytes()),
+            _ => escaped.push(byte),
+        }
+    }
+    mountinfo
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.split(|byte| *byte == b' ').nth(4) == Some(&escaped))
 }
 
 #[cfg(feature = "embedded-sparq")]
@@ -1058,19 +1078,23 @@ impl Staging {
         let index = index.canonicalize().unwrap_or_else(|_| index.to_owned());
         let parent = index.parent().unwrap_or(&index);
         #[cfg(unix)]
-        let other_device = {
+        let unreachable = {
             let device = |path: &std::path::Path| {
                 std::fs::metadata(path).map(|meta| std::os::unix::fs::MetadataExt::dev(&meta))
             };
             matches!((device(&index), device(parent)), (Ok(a), Ok(b)) if a != b)
         };
         #[cfg(not(unix))]
-        let other_device = false;
+        let unreachable = false;
+        #[cfg(target_os = "linux")]
+        let unreachable = unreachable
+            || std::fs::read("/proc/self/mountinfo")
+                .is_ok_and(|info| is_mount_point(&info, &index));
         #[cfg(any(unix, windows))]
         let free = fs4::available_space(parent).ok();
         #[cfg(not(any(unix, windows)))]
         let free = None;
-        Self { other_device, free }
+        Self { unreachable, free }
     }
 }
 
@@ -1102,10 +1126,10 @@ async fn compact_if_due(
         Ok(None) => return Ok(()),
         Ok(Some(due)) => due,
     };
-    if staging.other_device {
+    if staging.unreachable {
         return Err(
-            "skipped: the index directory is on another device than its parent; mount the \
-             volume above the index"
+            "skipped: the index directory is a mount point or on another device than its \
+             parent; mount the volume above the index"
                 .into(),
         );
     }

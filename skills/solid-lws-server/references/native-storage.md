@@ -113,8 +113,9 @@ finishes it without that second line.
 Compaction writes a complete second copy of the index beside the live one, then
 renames it into place. Mount the data volume above the index directory. A directory
 that is itself a mount point cannot be replaced, so compaction fails there, at
-shutdown too. When the index and its parent are on different devices, a triggered
-compaction logs a warning and is skipped.
+shutdown too. A triggered compaction logs a warning and is skipped when the index and
+its parent are on different devices or, on Linux, when the index is a mount point. That
+includes a bind mount from the same filesystem.
 
 Keep more free space on the index volume than the index takes, plus a quarter of its
 size and 64 MiB. A triggered compaction that finds less is skipped in the same way.

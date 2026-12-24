@@ -720,11 +720,11 @@ mod embedded {
         let size = index_bytes(&index, false, u64::MAX).unwrap();
         assert!(size > before && before > 0);
         let room = |free| Staging {
-            other_device: false,
+            unreachable: false,
             free,
         };
         let real = Staging::of(&index);
-        assert!(!real.other_device && real.free.is_some_and(|free| free > 0));
+        assert!(!real.unreachable && real.free.is_some_and(|free| free > 0));
         // Under the threshold no space is needed.
         compact_if_due(&client, &index, before + 1, move |_| room(Some(0)))
             .await
@@ -736,7 +736,7 @@ mod embedded {
         }
         // The index directory is itself a mount point: the copy could never replace it.
         let mounted = |_: &Path| Staging {
-            other_device: true,
+            unreachable: true,
             free: None,
         };
         let refused = compact_if_due(&client, &index, before, mounted).await;
@@ -750,9 +750,26 @@ mod embedded {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_mount_point_is_on_another_device_than_its_parent() {
-        assert!(Staging::of(Path::new("/proc")).other_device);
-        assert!(!Staging::of(Path::new("/proc/self")).other_device);
+    fn an_index_that_is_a_mount_point_cannot_be_replaced() {
+        assert!(Staging::of(Path::new("/proc")).unreachable);
+        assert!(!Staging::of(Path::new("/proc/self")).unreachable);
+        // A bind mount from the same filesystem shares its parent's device number (8:1 here),
+        // so only the kernel's list can tell. Paths in it are escaped.
+        let info = b"29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+            61 29 8:1 /volume/index /data/index rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+            62 29 8:1 /other /data\\040b\\134c/index rw,relatime - ext4 /dev/sda1 rw\n";
+        for (path, expected) in [
+            ("/data/index", true),
+            ("/data b\\c/index", true),
+            ("/data", false),
+            ("/data/index/graph", false),
+            ("/volume/index", false),
+        ] {
+            assert_eq!(is_mount_point(info, Path::new(path)), expected, "{path}");
+        }
+        let live = fs::read("/proc/self/mountinfo").unwrap();
+        assert!(is_mount_point(&live, Path::new("/proc")));
+        assert!(!is_mount_point(&live, Path::new("/proc/self")));
     }
 
     #[test]
