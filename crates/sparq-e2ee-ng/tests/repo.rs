@@ -324,8 +324,17 @@ fn first_publishers_come_from_checked_grants() {
     blind.read_secret_digests.clear();
     blind.sign(&admin());
     assert!(from(&[blind.clone()], 0).is_err());
-    assert_eq!(from(&[blind, publish_grant(1)], 0), Ok(authority));
+    assert_eq!(from(&[blind, publish_grant(1)], 0), Ok(authority.clone()));
     assert!(from(&[], 0).is_err());
+    // An earlier grant can still name a publisher, but not the read secret.
+    let mut later = publish_grant(1);
+    (later.epoch, later.topic) = (Epoch(1), topic(1));
+    later.read_secret_digests = vec![digest(1)];
+    later.sign(&admin());
+    let second = from(&[publish_grant(0), later], 1).unwrap();
+    assert_eq!(second.publishers, authority.publishers);
+    assert_eq!(second.read_secret_digest, digest(1));
+    assert!(from(&grants, 1).is_err());
     let mut forged = publish_grant(0);
     forged.sign(&publisher(0));
     assert_eq!(from(&[forged], 0), Err(Error::BadSignature));
