@@ -3046,24 +3046,7 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
     projection: Option<&[Variable]>,
 ) -> Result<Bindings, String> {
-    eval_flat_conjunctive_from(graph, local, patterns, filters, projection, None)
-}
-
-/// As above, optionally joined to an input table that shares variables with
-/// a group the binary planner accepts.
-pub(super) fn eval_flat_conjunctive_from(
-    graph: &Graph,
-    local: &mut LocalVocab,
-    patterns: &[TriplePattern],
-    filters: Vec<Expression>,
-    projection: Option<&[Variable]>,
-    input: Option<Bindings>,
-) -> Result<Bindings, String> {
-    let (mut b, residual) = if input.is_some() {
-        let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
-        let bound = eval_bgp_binary_from::<true>(graph, patterns, &pat_filters, &[], None, input)?;
-        (bound, residual)
-    } else if bgp_uses_binary(patterns) {
+    let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.

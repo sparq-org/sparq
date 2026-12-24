@@ -13,6 +13,8 @@ use crate::algebra_walk::{all_expr, Visitor};
 thread_local! {
     pub(super) static DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Candidate pairs whose conditions this thread evaluated.
+    pub(super) static PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Strip negations from a conjunct that is only an EXISTS test.
@@ -46,6 +48,9 @@ pub(super) fn try_filter(
         || !local.correlation.is_empty()
         || local.substitute_exists_domains
         || local.substitute_nested_exists
+        // One evaluation charges its rows at once, and stops at other limits
+        // than an evaluation per solution would.
+        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
         || !all_expr(expr, &mut Repeatable)
     {
@@ -225,7 +230,7 @@ fn matches(
         graph,
         &mut inner_local,
         &plan.core,
-        &[outer],
+        outer,
         (!needed.is_empty()).then_some(&needed),
     )?;
     budget::check(inner.rows.len())?;
@@ -305,6 +310,50 @@ fn probe(
     test(&outer.rows).map(Some)
 }
 
+/// Can `=` between this term and another only hold if both are the same term?
+/// Literals and triple terms also compare by value.
+fn is_name(graph: &Graph, local: &LocalVocab, id: Id) -> bool {
+    use sparq_core::dict::{is_inline, TermParts};
+    if id == NO_ID || is_inline(id) {
+        return false;
+    }
+    if is_local(id) {
+        return matches!(local.term(id), Term::NamedNode(_) | Term::BlankNode(_));
+    }
+    matches!(graph.dict().term_parts(id), TermParts::Iri { .. } | TermParts::Blank(_))
+}
+
+/// The outer and inner columns that a condition requires to hold the same
+/// term, or `Err` if it compares an outer variable by value.
+fn equality(
+    graph: &Graph,
+    local: &LocalVocab,
+    outer: &Bindings,
+    inner: &Bindings,
+    condition: &Expression,
+) -> Result<Option<(usize, usize)>, ()> {
+    let (Expression::Equal(a, b) | Expression::SameTerm(a, b)) = condition else {
+        return Ok(None);
+    };
+    let (Expression::Variable(a), Expression::Variable(b)) = (a.as_ref(), b.as_ref()) else {
+        return Ok(None);
+    };
+    // A variable of both sides takes its value from the inner solution.
+    let columns = |a, b| match inner.col(a) {
+        None => Some((outer.col(a)?, inner.col(b)?)),
+        Some(_) => None,
+    };
+    let Some((left, right)) = columns(a, b).or_else(|| columns(b, a)) else {
+        return Ok(None);
+    };
+    let names = |rows: &[Row], col: usize| rows.iter().all(|row| is_name(graph, local, row[col]));
+    if matches!(condition, Expression::SameTerm(..)) || names(&inner.rows, right) || names(&outer.rows, left) {
+        Ok(Some((left, right)))
+    } else {
+        Err(())
+    }
+}
+
 /// Does some inner solution agree with each outer one and pass the conditions?
 fn pair(
     graph: &Graph,
@@ -314,7 +363,25 @@ fn pair(
     conditions: &[&Expression],
 ) -> Result<Option<Vec<bool>>, String> {
     let (vars, shared, extra) = join_layout(outer, inner);
-    let (outer_cols, inner_cols): (Vec<usize>, Vec<usize>) = shared.iter().copied().unzip();
+    let (mut outer_cols, mut inner_cols): (Vec<usize>, Vec<usize>) = shared.iter().copied().unzip();
+    // An equality narrows the candidates like a shared column, except that
+    // it fails if the outer cell is unbound.
+    let mut by_value = false;
+    for condition in conditions {
+        match equality(graph, local, outer, inner, condition) {
+            Ok(Some((left, right))) => {
+                outer_cols.push(left);
+                inner_cols.push(right);
+            }
+            Ok(None) => {}
+            Err(()) => by_value = true,
+        }
+    }
+    // Substitution turns an equality into a constant of the inner pattern,
+    // which is faster than testing every pair.
+    if by_value && outer_cols.is_empty() {
+        return Ok(None);
+    }
     // Each evaluation has its own vocabulary for computed terms, and an
     // unbound inner cell is compatible with every key.
     if inner.rows.iter().any(|row| row.iter().any(|&id| is_local(id)))
@@ -341,59 +408,106 @@ fn pair(
         }
     }
 
-    let pairs = std::cell::Cell::new(0usize);
-    let passes = |left: &Row, right: &Row| -> Result<bool, String> {
-        pairs.set(pairs.get() + 1);
-        if pairs.get().is_multiple_of(1024) {
-            budget::check(0)?;
-        }
-        if conditions.is_empty() {
-            return Ok(true);
-        }
-        let row = merge_rows(left, right, &shared, &extra);
-        for e in &conditions {
-            let value = eval_compiled(graph, local, &layout, &row, e)?;
-            if !effective_boolean(&value, local.ebv_semantics) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let mut found = Vec::with_capacity(outer.rows.len());
-    for (i, row) in outer.rows.iter().enumerate() {
-        if i.is_multiple_of(1024) {
-            budget::check(0)?;
-        }
-        let key: Option<Key> = outer_cols.iter().map(|&c| stored(graph, local, row[c])).collect();
-        let hit = match key {
-            None => false,
-            Some(key) if key.contains(&NO_ID) => {
-                // An unbound outer cell was never substituted.
-                let mut hit = false;
-                for candidate in &inner.rows {
-                    let compatible = key
-                        .iter()
-                        .zip(&inner_cols)
-                        .all(|(&id, &c)| id == NO_ID || id == candidate[c]);
-                    if compatible && passes(row, candidate)? {
-                        hit = true;
-                        break;
-                    }
-                }
-                hit
-            }
-            Some(key) => {
-                let mut hit = false;
-                for &i in groups.get(&key).into_iter().flatten() {
-                    if passes(row, &inner.rows[i as usize])? {
-                        hit = true;
-                        break;
-                    }
-                }
-                hit
+    // The cause goes back to the thread that owns the limits.
+    type Stop = (Option<crate::BudgetExceeded>, String);
+    let limits = budget::snapshot();
+    let test = |rows: &[Row]| -> Result<Vec<bool>, Stop> {
+        let mut pairs = 0usize;
+        let mut poll = || match pairs.is_multiple_of(1024).then(|| limits.why(0)).flatten() {
+            Some(why) => Err((Some(why), format!("query budget exceeded ({why})"))),
+            None => {
+                pairs += 1;
+                Ok(())
             }
         };
-        found.push(hit);
-    }
-    Ok(Some(found))
+        let mut merged = Row::new();
+        let mut passes = |left: &Row, right: &Row| -> Result<bool, Stop> {
+            if conditions.is_empty() {
+                return Ok(true);
+            }
+            poll()?;
+            #[cfg(test)]
+            PAIRS.set(PAIRS.get() + 1);
+            merged.clear();
+            merged.extend_from_slice(left);
+            for &(l, r) in &shared {
+                if merged[l] == NO_ID {
+                    merged[l] = right[r];
+                }
+            }
+            merged.extend(extra.iter().map(|&c| right[c]));
+            for e in &conditions {
+                let value = eval_compiled(graph, local, &layout, &merged, e).map_err(|e| (None, e))?;
+                if !effective_boolean(&value, local.ebv_semantics) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let mut found = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                if let Some(why) = limits.why(0) {
+                    return Err((Some(why), format!("query budget exceeded ({why})")));
+                }
+            }
+            let key: Option<Key> = outer_cols.iter().map(|&c| stored(graph, local, row[c])).collect();
+            let mut hit = false;
+            match key {
+                None => {}
+                Some(key) if key[shared.len()..].contains(&NO_ID) => {}
+                Some(key) if key.contains(&NO_ID) => {
+                    // An unbound outer cell was never substituted.
+                    for candidate in &inner.rows {
+                        let compatible = key
+                            .iter()
+                            .zip(&inner_cols)
+                            .all(|(&id, &c)| id == NO_ID || id == candidate[c]);
+                        if compatible && passes(row, candidate)? {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                Some(key) => {
+                    for &i in groups.get(&key).into_iter().flatten() {
+                        if passes(row, &inner.rows[i as usize])? {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            found.push(hit);
+        }
+        Ok(found)
+    };
+    #[cfg(feature = "parallel")]
+    let found = if outer.rows.len() >= PAR_THRESHOLD {
+        use rayon::prelude::*;
+        // The conditions are builtins, of which only IRI() reads the thread.
+        let base = query_base_snapshot();
+        outer
+            .rows
+            .par_chunks(1024)
+            .map(|rows| {
+                let _base = query_base_worker_install(&base);
+                test(rows)
+            })
+            .collect::<Result<Vec<_>, Stop>>()
+            .map(|chunks| chunks.concat())
+    } else {
+        test(&outer.rows)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let found = test(&outer.rows);
+    found.map(Some).map_err(|(_cause, message)| {
+        #[cfg(feature = "parallel")]
+        if let Some(cause) = _cause {
+            budget::record_worker_failure(cause);
+        }
+        #[cfg(not(feature = "parallel"))]
+        budget::exhausted(0);
+        message
+    })
 }
