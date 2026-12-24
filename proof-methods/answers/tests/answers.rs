@@ -31,7 +31,7 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
                 assert_eq!(res, Err(reason));
                 continue;
             }
-            _ if method.declaration().iri == "urn:sparq:vcq:method:risc0-authenticated-rdf:v5" => {
+            _ if method.declaration().iri == "urn:sparq:vcq:method:risc0-authenticated-rdf:v6" => {
                 assert_eq!(res, Err(Rejection::BackendUnavailable));
                 continue;
             }
