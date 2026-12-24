@@ -190,20 +190,35 @@ python3 crates/sparq-lws-core/conformance/flip-drill.py
 [`deploy/lws-handover.md`](../../../deploy/lws-handover.md) with local processes in LWS open
 mode. A seed boot writes fixtures to a fresh data directory and shuts down. A serves it under
 reader and writer load. B starts with `SOLID_SERVER_WAIT_FOR_LOCK_SECS` and must report waiting
-for the index lock. With one admitted write held open on A, the drill drains A through
-`POST /admin/drain`, sends a new write that must get `503` with `Retry-After: 2`, routes
-clients to B, then lets the held write finish. The rollback flip starts A again, waiting, and
-drains B with `SIGTERM` under `SOLID_SERVER_DRAIN_ON_SIGTERM=1`.
+for the index lock. With one admitted write and one partly read response held open on A, the
+drill drains A through `POST /admin/drain`. A new write sent straight to A must get `503` with
+`Retry-After: 2`, and so must a write from each load writer. The drill then routes clients to B
+and lets the held write finish. The rollback flip starts A again, waiting, and drains B with
+`SIGTERM` under `SOLID_SERVER_DRAIN_ON_SIGTERM=1`.
 
-Each flip requires no failed read, every write `2xx` or `503` then retry then `2xx` (a sent write
-with no response fails the drill), a zero exit status from the drained process, `/readyz` 200
-on the new process within `--ready-bound` seconds of that exit (the issue's bound by default),
-and every acknowledged write readable on the new process with the same bytes and ETag, listed in
-its container. Clients retry refused connections across the gap between listeners, as a front
-proxy must. A protocol subset (read, HEAD, create, conditional PUT and DELETE, `304`, container
-listing, delete) runs on A and on each new process. Process logs land in `--out` (default
-`target/lws-flip-drill`). The [`lws-flip-drill`](../../../.github/workflows/lws-flip-drill.yml)
-workflow runs it on changes to this crate, including draft PR heads.
+Each flip requires:
+
+- **Load:** every reader and writer is served by the old process before the drain and by the new
+  one after it, including creates.
+- **Reads:** none fails. As a front proxy must, clients retry a refused connection while the new
+  process is not up yet or once the old one has compacted and closed its listener. A connection
+  reset without a response as that listener closes is also retried, and counted separately. A
+  truncated response, or a reset or refusal at any other time, fails the drill. So does a read
+  slower than `--ready-bound` plus a small allowance; the drill prints the longest one.
+- **Writes:** every one is `2xx`, or `503` then retry then `2xx`. A sent write with no response
+  fails the drill.
+- **Old process:** it compacts before it closes its listener, finishes the held response after
+  that, and exits with status zero.
+- **New process:** `/readyz` is 200 within `--ready-bound` seconds of that exit (the issue's bound
+  by default), and every acknowledged write is readable with the same bytes and ETag and listed in
+  its container.
+
+A protocol subset (read, HEAD, create, conditional PUT and DELETE, `304`, container listing,
+delete) runs on A and on each new process. Process logs land in `--out` (default
+`target/lws-flip-drill`). `python3 crates/sparq-lws-core/conformance/test-flip-drill.py` checks
+with misbehaving fake servers that these requirements can fail. The
+[`lws-flip-drill`](../../../.github/workflows/lws-flip-drill.yml) workflow runs both when the
+server or its storage changes, except on draft PR heads.
 
 ## LWS.net builtin ratchet
 

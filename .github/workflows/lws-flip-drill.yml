@@ -1,18 +1,30 @@
 # Single-writer handover drill for sparq-lws-core (issue #7190): drain a serving process,
 # hand its data directory to a process waiting on the index lock, then flip back.
-# crates/sparq-lws-core/conformance/flip-drill.py holds the invariants. It needs one debug
-# build and no external services, so it also runs on draft PR heads.
+# crates/sparq-lws-core/conformance/flip-drill.py holds the invariants; test-flip-drill.py
+# shows that they can fail. The path filters cover the server, both byte-plane crates and the
+# index storage: its durability modules on PRs, every sparq-core source on main.
 name: lws-flip-drill
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/sparq-lws-core/**"
+      - "crates/sparq-lws-blob-fs/**"
+      - "crates/sparq-lws-blob-key/**"
+      - "crates/sparq-core/src/checkpoint.rs"
+      - "crates/sparq-core/src/child_base.rs"
+      - "crates/sparq-core/src/dir_lock.rs"
+      - "crates/sparq-core/src/group.rs"
+      - "crates/sparq-core/src/named_append.rs"
       - ".github/workflows/lws-flip-drill.yml"
   push:
     branches: [main]
     paths:
       - "crates/sparq-lws-core/**"
+      - "crates/sparq-lws-blob-fs/**"
+      - "crates/sparq-lws-blob-key/**"
+      - "crates/sparq-core/src/**"
       - ".github/workflows/lws-flip-drill.yml"
   workflow_dispatch:
 
@@ -25,6 +37,8 @@ permissions:
 
 jobs:
   lws-flip-drill:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: lws-flip-drill
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -34,6 +48,8 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - name: self-test of the drill's assertions (fake servers)
+        run: python3 -B crates/sparq-lws-core/conformance/test-flip-drill.py
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: lws-flip-drill
