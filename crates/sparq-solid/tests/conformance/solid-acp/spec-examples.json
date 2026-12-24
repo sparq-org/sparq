@@ -168,18 +168,18 @@
   },
   {
     "id": "4.5.1 Example Matcher extension",
-    "says": "Policy 1 allows Read and is satisfied by instances of resource access initiated over a resource that was tagged",
-    "inapplicable": "attribute extension"
+    "says": "illustrates the draft's extension mechanism",
+    "inapplicable": "no request to decide"
   },
   {
     "id": "5.1.1 Example Access Grant",
     "says": "Access Modes acl:Read and acl:Write have been granted to Alice",
-    "inapplicable": "grant graph only"
+    "inapplicable": "no request to decide"
   },
   {
     "id": "5.2.1 Example Access Mode",
     "says": "acl:Read and ex:Delete are Access Modes",
-    "inapplicable": "custom mode"
+    "inapplicable": "no request to decide"
   },
   {
     "id": "6.2.1 Effective Policies example",
