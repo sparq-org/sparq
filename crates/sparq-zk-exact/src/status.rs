@@ -11,10 +11,17 @@ use crate::{Digest, Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField, Zero};
 use sparq_merkle_suite::columns::{url_id, Entry, Purpose};
-use sparq_zk::poseidon2::hash;
+use sparq_zk::poseidon2::{hash, permutation};
 use std::sync::LazyLock;
 
-const HEADER: u64 = u64::from_be_bytes(*b"EXACTSH2");
+const HEADER: u64 = u64::from_be_bytes(*b"EXACTSH3");
+
+/// The capacity word of the one permutation that names a snapshot. Its low 64
+/// bits are not zero, so it is never the length word of a sponge, and the
+/// purpose mask sits below the tag.
+fn capacity(purposes: u64) -> Fr {
+    Fr::from(HEADER) * Fr::from(256u64) + Fr::from(purposes)
+}
 const ARITY: usize = 3;
 const DIGITS: usize = 4;
 const LEVELS: usize = 9;
@@ -98,7 +105,7 @@ impl Snapshot {
         let [root] = layer[..] else {
             unreachable!("bounded list")
         };
-        let digest = hash(&[HEADER.into(), url[0], url[1], mask.into(), root])
+        let digest = permutation(&[root, url[0], url[1], capacity(mask.into())])[0]
             .into_bigint()
             .to_bytes_be()
             .try_into()
@@ -243,7 +250,11 @@ pub(crate) fn check(
             node = Some(sponge(&children)?);
         }
         let root = node.expect("fixed depth");
-        let digest = sponge(&[constant(HEADER), a, b, mask, root])?;
+        // One permutation of the root and the list URL, keyed by the tag and
+        // the purposes in the capacity word.
+        let mut state = start(Wire::Constant(capacity(0)) + mask);
+        absorb(&mut state, &[root, a, b]);
+        let digest = state[0].clone();
         // Zero is padding in the accepted list and never a snapshot.
         digest.enforce_not_equal(&zero)?;
         let mut product = Wire::from(active);
