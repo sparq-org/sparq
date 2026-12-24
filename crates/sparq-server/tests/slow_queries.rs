@@ -16,20 +16,21 @@ const DATA: &str = "@prefix ex: <http://ex/> .
     ex:alice ex:knows ex:bob . ex:bob ex:knows ex:carol . ex:carol ex:knows ex:alice .";
 const ROUTE: &str = "/admin/slow-queries";
 
+/// With a log that records everything: any measured time is over the threshold.
 fn app_with(graph: Graph, config: ServerConfig) -> Router {
-    router(AppState::with_config(graph, config))
+    logging(graph, config, Duration::from_nanos(1), 32)
 }
 
-/// Records everything: any measured time is over the threshold.
-fn everything() -> ServerConfig {
-    ServerConfig {
-        slow_query_threshold: Some(Duration::from_nanos(1)),
-        ..ServerConfig::default()
-    }
+fn logging(graph: Graph, config: ServerConfig, threshold: Duration, capacity: usize) -> Router {
+    router(AppState::with_config(graph, config).with_slow_query_log(threshold, capacity))
+}
+
+fn data() -> Graph {
+    Graph::load_str(DATA, "turtle").unwrap()
 }
 
 fn app(config: ServerConfig) -> Router {
-    app_with(Graph::load_str(DATA, "turtle").unwrap(), config)
+    app_with(data(), config)
 }
 
 fn encode(text: &str) -> String {
@@ -99,7 +100,7 @@ const JOIN: &str =
 
 #[tokio::test]
 async fn off_by_default() {
-    let app = app(ServerConfig::default());
+    let app = router(AppState::new(data()));
     assert_eq!(send(&app, get(JOIN, JSON)).await.0, 200);
     for method in ["GET", "DELETE"] {
         assert_eq!(send(&app, admin(method)).await.0, 404);
@@ -109,10 +110,12 @@ async fn off_by_default() {
 
 #[tokio::test]
 async fn a_fast_query_is_not_recorded() {
-    let app = app(ServerConfig {
-        slow_query_threshold: Some(Duration::from_secs(3600)),
-        ..ServerConfig::default()
-    });
+    let app = logging(
+        data(),
+        ServerConfig::default(),
+        Duration::from_secs(3600),
+        32,
+    );
     assert_eq!(send(&app, get(JOIN, JSON)).await.0, 200);
     let log = log(&app).await;
     assert_eq!(log["queries"], serde_json::json!([]));
@@ -160,7 +163,7 @@ async fn every_form_is_recorded_once() {
     ];
     let app = app(ServerConfig {
         redact_logs: false,
-        ..everything()
+        ..ServerConfig::default()
     });
     for (request, what) in requests {
         let (status, body) = send(&app, request).await;
@@ -168,7 +171,7 @@ async fn every_form_is_recorded_once() {
         let new = entries(&app, 1).await.remove(0);
         assert!(new["durationMs"].as_f64().unwrap() > 0.0, "{what}: {new}");
         assert!(
-            new["finishedUnixMs"].as_u64().unwrap() > 1_700_000_000_000,
+            new["recordedUnixMs"].as_u64().unwrap() > 1_700_000_000_000,
             "{what}: {new}"
         );
         // The estimate-only plan: nothing was executed to make it.
@@ -193,7 +196,7 @@ async fn text_and_constants_need_redaction_off() {
         "SELECT ?secret WHERE { ?a <http://ex/knows> ?b BIND(\"hunter2\" AS ?secret) } ORDER BY ?b";
     let update = "INSERT DATA { <http://ex/hunter2> <http://ex/p> 1 }";
 
-    let redacted = app(everything());
+    let redacted = app(ServerConfig::default());
     send(&redacted, get(&format!(" {query}\n"), JSON)).await;
     send(&redacted, post("update", update)).await;
     let seen = entries(&redacted, 2).await;
@@ -212,7 +215,7 @@ async fn text_and_constants_need_redaction_off() {
 
     let full = app(ServerConfig {
         redact_logs: false,
-        ..everything()
+        ..ServerConfig::default()
     });
     send(&full, get(query, JSON)).await;
     let entry = entries(&full, 1).await.remove(0);
@@ -227,7 +230,7 @@ async fn text_and_constants_need_redaction_off() {
 async fn long_text_is_cut() {
     let app = app(ServerConfig {
         redact_logs: false,
-        ..everything()
+        ..ServerConfig::default()
     });
     let query = format!("ASK {{ ?s ?p \"{}\" }}", "x".repeat(100_000));
     assert_eq!(send(&app, post("query", &query)).await.0, 200);
@@ -245,7 +248,7 @@ async fn long_text_is_cut() {
 async fn needs_the_write_token() {
     let app = app(ServerConfig {
         auth_token: Some("t0ken".into()),
-        ..everything()
+        ..ServerConfig::default()
     });
     for method in ["GET", "DELETE"] {
         assert_eq!(send(&app, admin(method)).await.0, 401, "{method}");
@@ -265,10 +268,7 @@ async fn needs_the_write_token() {
 
 #[tokio::test]
 async fn keeps_the_slowest_in_order() {
-    let app = app(ServerConfig {
-        slow_query_ring: 2,
-        ..everything()
-    });
+    let app = logging(data(), ServerConfig::default(), Duration::from_nanos(1), 2);
     let slow = "SELECT (COUNT(*) AS ?n) WHERE { VALUES ?a { 1 2 3 4 5 6 7 8 9 10 } \
         VALUES ?b { 1 2 3 4 5 6 7 8 9 10 } VALUES ?c { 1 2 3 4 5 6 7 8 9 10 } \
         VALUES ?d { 1 2 3 4 5 6 7 8 9 10 } FILTER(?a + ?b + ?c < ?d) }";
@@ -299,7 +299,7 @@ async fn the_plan_sees_the_protocol_dataset() {
         "INSERT DATA { GRAPH <http://ex/g> { <http://ex/a> <http://ex/p> 1, 2, 3 } }",
     )
     .unwrap();
-    let app = app_with(graph, everything());
+    let app = app_with(graph, ServerConfig::default());
     let mut request = get("SELECT * WHERE { ?s <http://ex/p> ?o }", JSON);
     *request.uri_mut() = format!(
         "{}&default-graph-uri={}",
@@ -320,11 +320,11 @@ async fn the_plan_sees_the_protocol_dataset() {
 /// A query stopped at its deadline is the one an operator most needs to see.
 #[tokio::test]
 async fn a_timed_out_query_is_recorded() {
-    let app = app(ServerConfig {
+    let config = ServerConfig {
         query_timeout: Some(Duration::from_millis(50)),
-        slow_query_threshold: Some(Duration::from_millis(40)),
         ..ServerConfig::default()
-    });
+    };
+    let app = logging(data(), config, Duration::from_millis(40), 32);
     let hundred: String = (0..100).map(|i| format!("{i} ")).collect();
     let blowup = format!(
         "SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?a {{ {hundred} }} VALUES ?b {{ {hundred} }} \
@@ -344,7 +344,10 @@ async fn time_blocked_on_the_client_is_left_out() {
             format!("<http://ex/subject/{i}> <http://ex/predicate> <http://ex/object/{i}> .\n")
         })
         .collect();
-    let app = app_with(Graph::load_str(&data, "nt").unwrap(), everything());
+    let app = app_with(
+        Graph::load_str(&data, "nt").unwrap(),
+        ServerConfig::default(),
+    );
     let requests = [
         get("SELECT * WHERE { ?s ?p ?o }", JSON),
         get("SELECT * WHERE { ?s ?p ?o }", "text/csv"),
@@ -373,7 +376,7 @@ async fn time_blocked_on_the_client_is_left_out() {
 #[cfg(feature = "backup")]
 #[tokio::test]
 async fn updates_are_recorded_after_a_restore() {
-    let state = AppState::with_config(Graph::load_str(DATA, "turtle").unwrap(), everything());
+    let state = AppState::new(data()).with_slow_query_log(Duration::from_nanos(1), 32);
     let mut artifact = Vec::new();
     state.export_backup(&mut artifact).unwrap();
     state.restore_from(artifact.as_slice(), false).unwrap();
@@ -381,4 +384,37 @@ async fn updates_are_recorded_after_a_restore() {
     let update = "INSERT DATA { <http://ex/a> <http://ex/p> 1 }";
     assert_eq!(send(&app, post("update", update)).await.0, 204);
     assert_eq!(entries(&app, 1).await[0]["plan"]["operator"], "Update");
+}
+
+/// The binary's options: the environment sets both, a flag wins, and 0 is off.
+#[test]
+fn the_binary_reads_flags_and_environment() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    // The start-up lines up to one that is always printed after the log's.
+    let startup = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sparq-server"))
+            .args(["--addr", "127.0.0.1:0"])
+            .args(args)
+            .env("SPARQ_SLOW_QUERY_MS", "250")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines: Vec<String> = BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .take_while(|l| !l.starts_with("CORS "))
+            .collect();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        lines.join("\n")
+    };
+    assert!(startup(&[]).contains("threshold=250ms"));
+    assert!(startup(&["--slow-query-ms", "7"]).contains("threshold=7ms"));
+    let off = startup(&["--slow-query-ms", "0"]);
+    assert!(
+        off.contains("write path:") && !off.contains("slow-query log"),
+        "{off}"
+    );
 }

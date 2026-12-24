@@ -1,4 +1,4 @@
-//! Opt-in slow-query log (`--slow-query-ms` / `SPARQ_SLOW_QUERY_MS`): the slowest queries and
+//! Opt-in slow-query log ([`AppState::with_slow_query_log`](crate::AppState), `--slow-query-ms`): the slowest queries and
 //! updates this server ran, with the plan of each, at the write-gated `GET /admin/slow-queries`.
 //!
 //! A [`Timer`] starts in `run_query_pinned` and records when it is dropped. An answer produced
@@ -22,7 +22,7 @@ mod log {
     use std::fmt::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
     use axum::extract::State;
     use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -31,7 +31,7 @@ mod log {
     use sparq_engine::{PlanNode, SlowQuery, SlowQueryRing};
 
     use crate::http::{auth_gate, json_error, text_response, with_extensions, Operation};
-    use crate::{AppState, PinnedGen, ServerConfig};
+    use crate::{AppState, PinnedGen};
 
     /// Upper bound on the configured ring size.
     pub(crate) const MAX_RING: usize = 1024;
@@ -43,6 +43,7 @@ mod log {
     const MAX_NODES: usize = 128;
 
     pub(crate) struct SlowQueryLog {
+        /// Stamps an entry when it is pushed, once its plan is made.
         ring: Mutex<SlowQueryRing>,
         capacity: usize,
         threshold: Duration,
@@ -52,17 +53,14 @@ mod log {
     }
 
     impl SlowQueryLog {
-        /// `None` unless a threshold is configured.
-        pub(crate) fn from_config(config: &ServerConfig) -> Option<Arc<Self>> {
-            let capacity = config.slow_query_ring.clamp(1, MAX_RING);
-            config.slow_query_threshold.map(|threshold| {
-                Arc::new(Self {
-                    ring: Mutex::new(SlowQueryRing::new(capacity)),
-                    capacity,
-                    threshold,
-                    redact: config.redact_logs,
-                    total: AtomicU64::new(0),
-                })
+        pub(crate) fn new(threshold: Duration, capacity: usize, redact: bool) -> Arc<Self> {
+            let capacity = capacity.clamp(1, MAX_RING);
+            Arc::new(Self {
+                ring: Mutex::new(SlowQueryRing::new(capacity)),
+                capacity,
+                threshold,
+                redact,
+                total: AtomicU64::new(0),
             })
         }
 
@@ -109,14 +107,13 @@ mod log {
                 self.threshold.as_millis(),
                 self.capacity
             );
-            for (i, q) in self.ring().slowest().into_iter().enumerate() {
+            for (i, (q, at)) in self.ring().slowest_with_time().into_iter().enumerate() {
                 out.push_str(if i > 0 { ",{\"query\":" } else { "{\"query\":" });
                 push_string(&mut out, &q.sparql);
                 let _ = write!(
                     out,
-                    ",\"durationMs\":{:.3},\"finishedUnixMs\":{},\"plan\":{}}}",
+                    ",\"durationMs\":{:.3},\"recordedUnixMs\":{at},\"plan\":{}}}",
                     q.total_nanos as f64 / 1e6,
-                    q.finished_unix_ms,
                     q.plan.to_json()
                 );
             }
@@ -157,7 +154,7 @@ mod log {
         }
 
         /// Builds the entry and offers it to the ring.
-        fn record(self, total_nanos: u64, finished_unix_ms: u64) {
+        fn record(self, total_nanos: u64) {
             let plan = match &self.planned {
                 None => leaf("Update"),
                 Some((rewritten, gen)) => {
@@ -183,7 +180,6 @@ mod log {
                 plan,
                 total_nanos,
                 total_rows: 0,
-                finished_unix_ms,
             });
         }
     }
@@ -233,11 +229,8 @@ mod log {
             if !job.log.admits(nanos) {
                 return;
             }
-            let finished = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |t| t.as_millis() as u64);
             if job.planned.is_none() {
-                return job.record(nanos, finished);
+                return job.record(nanos);
             }
             // The caller may still have to return the response, so plan elsewhere.
             let job = Job {
@@ -246,8 +239,8 @@ mod log {
                 planned: job.planned,
             };
             match tokio::runtime::Handle::try_current() {
-                Ok(rt) => drop(rt.spawn_blocking(move || job.record(nanos, finished))),
-                Err(_) => job.record(nanos, finished),
+                Ok(rt) => drop(rt.spawn_blocking(move || job.record(nanos))),
+                Err(_) => job.record(nanos),
             }
         }
     }
@@ -397,9 +390,6 @@ mod log {
     pub(crate) enum Timer {}
 
     impl SlowQueryLog {
-        pub(crate) fn from_config(_: &crate::ServerConfig) -> Option<Arc<Self>> {
-            None
-        }
         pub(crate) fn time_query(&self, _: &str, _: Option<String>, _: &crate::PinnedGen) -> Timer {
             match *self {}
         }
@@ -426,3 +416,6 @@ mod log {
 }
 
 pub(crate) use log::*;
+
+/// Shared by the handlers and the writer thread. Empty while the log is off.
+pub(crate) type SlowQueries = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<SlowQueryLog>>>;

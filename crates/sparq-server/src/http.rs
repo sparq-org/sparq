@@ -63,7 +63,7 @@ use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
-use crate::slow_query::{Queued, SlowQueryLog, Timer};
+use crate::slow_query::{Queued, SlowQueries, Timer};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -414,21 +414,6 @@ pub struct ServerConfig {
     /// withholds from its client when that detail is drawn from the request or the data, wherever
     /// warnings are logged. See [`crate::redact`].
     pub redact_logs: bool,
-    /// Record every query and update that takes at least this long, for the write-gated
-    /// `GET /admin/slow-queries` and the `sparq_slow_queries_total` metric. The time is
-    /// evaluation and serialisation: it leaves out the wait for a worker or for the write queue,
-    /// and the time a streamed response waits for its client. `None` (the default): off, and the
-    /// route is a 404. Set by `--slow-query-ms` / `SPARQ_SLOW_QUERY_MS` (0 = off).
-    ///
-    /// An entry holds the query text and full plan labels only with
-    /// [`redact_logs`](Self::redact_logs) off; otherwise a length and fingerprint, and operator
-    /// names.
-    #[cfg(feature = "explain-json")]
-    pub slow_query_threshold: Option<Duration>,
-    /// How many operations the slow-query log retains: the slowest since it was last cleared
-    /// (clamped to 1 ..= 1024). Set by `--slow-query-ring` / `SPARQ_SLOW_QUERY_RING`.
-    #[cfg(feature = "explain-json")]
-    pub slow_query_ring: usize,
     /// (sq-0bxp) **Per-query access audit log** runtime switch (CDMC CD-2 / ISO
     /// 27001 A.8.15 / EU CRA logging). When `true`, every query / update / Graph-Store request
     /// emits a structured `tracing` record under the dedicated `target: "sparq_server::audit"`
@@ -958,10 +943,6 @@ impl Default for ServerConfig {
             // start writing query text (possibly PII) into operator logs. Opt out with
             // --log-full-requests / SPARQ_LOG_FULL_REQUESTS=1. Inert unless `verbose` is also set.
             redact_logs: true,
-            #[cfg(feature = "explain-json")]
-            slow_query_threshold: None,
-            #[cfg(feature = "explain-json")]
-            slow_query_ring: 32,
             // sq-0bxp: audit log OFF by default even when the feature is compiled in
             // (the operator opts in deliberately via --audit-log / SPARQ_AUDIT_LOG=1).
             #[cfg(feature = "audit-log")]
@@ -1261,15 +1242,6 @@ impl ServerConfig {
         // redaction ON — the privacy-respecting posture. Only meaningful together with --verbose.
         if let Ok(v) = std::env::var("SPARQ_LOG_FULL_REQUESTS") {
             cfg.redact_logs = !env_truthy(&v);
-        }
-        #[cfg(feature = "explain-json")]
-        {
-            if let Some(ms) = env_parse::<u64>("SPARQ_SLOW_QUERY_MS") {
-                cfg.slow_query_threshold = (ms > 0).then(|| Duration::from_millis(ms));
-            }
-            if let Some(n) = env_parse::<usize>("SPARQ_SLOW_QUERY_RING") {
-                cfg.slow_query_ring = n;
-            }
         }
         // sq-gos8: SPARQ_ACCESS_AUDIT=<file|stderr> installs the structured
         // access-audit sink (only when the `access-audit` feature is compiled in). An empty /
@@ -2155,8 +2127,8 @@ struct ServerApplier {
     /// applier has no extra field and the write path is byte-identical to before.
     #[cfg(feature = "query-registry")]
     running_queries: Arc<QueryRegistry>,
-    /// The [`AppState`]'s slow-query log, if it is on.
-    slow_queries: Option<Arc<SlowQueryLog>>,
+    /// The [`AppState`]'s slow-query log.
+    slow_queries: SlowQueries,
 }
 
 /// (sq-7cxr, gh-44) The writer-thread-owned durable store: the on-disk [`Graph`]
@@ -2255,7 +2227,7 @@ impl ServerApplier {
             durable: None,
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
-            slow_queries: None,
+            slow_queries: SlowQueries::default(),
         }
     }
 
@@ -2269,7 +2241,7 @@ impl ServerApplier {
         self
     }
 
-    fn with_slow_queries(mut self, log: Option<Arc<SlowQueryLog>>) -> Self {
+    fn with_slow_queries(mut self, log: SlowQueries) -> Self {
         self.slow_queries = log;
         self
     }
@@ -2284,7 +2256,7 @@ impl ServerApplier {
             durable: Some(DurableStore::new(graph)),
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
-            slow_queries: None,
+            slow_queries: SlowQueries::default(),
         }
     }
 }
@@ -2333,7 +2305,7 @@ impl ApplyUpdates for ServerApplier {
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
         // Dropped on every exit path. A batch replayed after a failure is timed again.
-        let _slow = self.slow_queries.as_ref().map(|log| log.time_update(update));
+        let _slow = self.slow_queries.get().map(|log| log.time_update(update));
         // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
         // the in-memory application so the durable graph can replay the EXACT committed delta —
         // never re-executing the (possibly non-deterministic / side-effecting) update text. With
@@ -2691,8 +2663,8 @@ pub struct AppState {
     pub(crate) subs: Arc<crate::subscriptions::SubscriptionCounters>,
     /// Prometheus metrics (T22), exposed at `GET /metrics`.
     metrics: Arc<crate::metrics::Metrics>,
-    /// `Some` only with [`ServerConfig::slow_query_threshold`] set.
-    slow_queries: Option<Arc<SlowQueryLog>>,
+    /// Set by `with_slow_query_log`.
+    slow_queries: SlowQueries,
     /// (sq-lsp7k.9.3) Lazily-built prefix-completion index, paired with the immutable
     /// graph generation it represents. A matching generation reuses the index; a newer pinned
     /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
@@ -3109,7 +3081,7 @@ impl AppState {
         // (sq-m9prn) Share the one registry with the writer thread.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&running_queries));
-        let slow_queries = SlowQueryLog::from_config(&config);
+        let slow_queries = SlowQueries::default();
         let applier = applier.with_slow_queries(slow_queries.clone());
         // (sq-kqofk) Open the CDC state before spawning the writer so the append log can
         // be consumed into its commit hook. A corrupt log remains a clean startup failure.
@@ -3213,8 +3185,25 @@ impl AppState {
     }
 
     #[cfg(feature = "explain-json")]
-    pub(crate) fn slow_queries(&self) -> Option<&SlowQueryLog> {
-        self.slow_queries.as_deref()
+    pub(crate) fn slow_queries(&self) -> Option<&crate::slow_query::SlowQueryLog> {
+        self.slow_queries.get().map(Arc::as_ref)
+    }
+
+    /// Turns on the slow-query log: every query and update that takes at least `threshold` is
+    /// counted in `sparq_slow_queries_total`, and the slowest `capacity` of them (clamped to
+    /// 1 ..= 1024) are listed at the write-gated `GET /admin/slow-queries`, which is a 404
+    /// without this. The time is evaluation and serialisation: it leaves out the wait for a
+    /// worker or for the write queue, and the time a streamed response waits for its client.
+    /// Applies to every clone of this state; a second call changes nothing.
+    ///
+    /// An entry holds the query text and full plan labels only with
+    /// [`ServerConfig::redact_logs`] off; otherwise a length and fingerprint, and operator names.
+    #[cfg(feature = "explain-json")]
+    pub fn with_slow_query_log(self, threshold: Duration, capacity: usize) -> Self {
+        self.slow_queries.get_or_init(|| {
+            crate::slow_query::SlowQueryLog::new(threshold, capacity, self.config.redact_logs)
+        });
+        self
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -3980,7 +3969,7 @@ async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> 
     let triples = state.current().snapshot().len();
     let subs = state.subs.active_count();
     let mut body = state.metrics().render(subs, triples);
-    if let Some(log) = &state.slow_queries {
+    if let Some(log) = state.slow_queries.get() {
         log.render_metrics(&mut body);
     }
     text_response(
@@ -6993,7 +6982,7 @@ async fn run_query_pinned(
     // Records on drop, so it also covers an answer returned below without a worker.
     let mut slow = state
         .slow_queries
-        .as_ref()
+        .get()
         .map(|log| log.time_query(sparql, prepared.rewritten(), &gen));
 
     match prepared.form {
@@ -14142,22 +14131,6 @@ mod from_env_tests {
         let cfg = result.expect("SPARQ_LOG_FULL_REQUESTS must succeed");
         // SPARQ_LOG_FULL_REQUESTS=1 opts out of redaction → redact_logs becomes false.
         assert!(!cfg.redact_logs, "SPARQ_LOG_FULL_REQUESTS=1 must disable redact_logs");
-    }
-
-    #[cfg(feature = "explain-json")]
-    #[test]
-    fn from_env_reads_the_slow_query_options() {
-        let _env = env_guard();
-        std::env::set_var("SPARQ_SLOW_QUERY_MS", "250");
-        std::env::set_var("SPARQ_SLOW_QUERY_RING", "7");
-        let on = ServerConfig::from_env().unwrap();
-        std::env::set_var("SPARQ_SLOW_QUERY_MS", "0");
-        let off = ServerConfig::from_env().unwrap();
-        std::env::remove_var("SPARQ_SLOW_QUERY_MS");
-        std::env::remove_var("SPARQ_SLOW_QUERY_RING");
-        assert_eq!(on.slow_query_threshold, Some(std::time::Duration::from_millis(250)));
-        assert_eq!(on.slow_query_ring, 7);
-        assert_eq!(off.slow_query_threshold, None);
     }
 
     // sq-lsp7k.5.2: direct config tests for the public facets runtime flag.

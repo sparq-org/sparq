@@ -405,8 +405,6 @@ pub struct SlowQuery {
     pub total_nanos: u64,
     /// The result row count.
     pub total_rows: usize,
-    /// When the query finished, in milliseconds since the Unix epoch (0 on `wasm32`).
-    pub finished_unix_ms: u64,
 }
 
 /// A bounded ring buffer of the N slowest-by-wall-time recently analyzed queries.
@@ -422,7 +420,8 @@ pub struct SlowQuery {
 #[derive(Debug, Clone)]
 pub struct SlowQueryRing {
     capacity: usize,
-    entries: VecDeque<SlowQuery>,
+    /// Each query with the Unix time in milliseconds at which it was pushed.
+    entries: VecDeque<(SlowQuery, u64)>,
 }
 
 impl SlowQueryRing {
@@ -445,19 +444,14 @@ impl SlowQueryRing {
         let plan = explain_plan_analyze(graph, sparql)?;
         #[cfg(not(target_arch = "wasm32"))]
         let total_nanos = start.elapsed().as_nanos() as u64;
-        #[cfg(not(target_arch = "wasm32"))]
-        let finished_unix_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_millis() as u64);
         #[cfg(target_arch = "wasm32")]
-        let (total_nanos, finished_unix_ms) = (0u64, 0u64);
+        let total_nanos = 0u64;
         let total_rows = plan.actual.unwrap_or(0);
         let q = SlowQuery {
             sparql: sparql.to_string(),
             plan,
             total_nanos,
             total_rows,
-            finished_unix_ms,
         };
         self.push(q.clone());
         Ok(q)
@@ -467,6 +461,7 @@ impl SlowQueryRing {
     /// this when the timing was measured elsewhere (e.g. the server already timed
     /// the request) rather than re-running via [`record`](Self::record).
     pub fn push(&mut self, q: SlowQuery) {
+        let q = (q, unix_ms());
         if self.entries.len() < self.capacity {
             self.entries.push_back(q);
             return;
@@ -476,18 +471,24 @@ impl SlowQueryRing {
             .entries
             .iter()
             .enumerate()
-            .map(|(i, e)| (i, e.total_nanos))
+            .map(|(i, (e, _))| (i, e.total_nanos))
             .min_by_key(|&(_, n)| n)
             .expect("non-empty when full");
-        if q.total_nanos > min_nanos {
+        if q.0.total_nanos > min_nanos {
             self.entries[min_i] = q;
         }
     }
 
     /// The retained queries, slowest first.
     pub fn slowest(&self) -> Vec<&SlowQuery> {
-        let mut v: Vec<&SlowQuery> = self.entries.iter().collect();
-        v.sort_by_key(|e| std::cmp::Reverse(e.total_nanos));
+        self.slowest_with_time().into_iter().map(|(q, _)| q).collect()
+    }
+
+    /// [`slowest`](Self::slowest), each with the time it was pushed, in milliseconds since the
+    /// Unix epoch (0 on `wasm32`).
+    pub fn slowest_with_time(&self) -> Vec<(&SlowQuery, u64)> {
+        let mut v: Vec<_> = self.entries.iter().map(|(q, at)| (q, *at)).collect();
+        v.sort_by_key(|(q, _)| std::cmp::Reverse(q.total_nanos));
         v
     }
 
@@ -502,23 +503,33 @@ impl SlowQueryRing {
     }
 
     /// A hand-written JSON array of the retained queries, slowest first, each as
-    /// `{"sparql":…,"totalNanos":…,"totalRows":…,"finishedUnixMs":…,"plan":{…}}`
+    /// `{"sparql":…,"totalNanos":…,"totalRows":…,"recordedUnixMs":…,"plan":{…}}`
     /// (NO serde dependency).
     pub fn to_json(&self) -> String {
         let mut s = String::from("[");
-        for (i, q) in self.slowest().into_iter().enumerate() {
+        for (i, (q, at)) in self.slowest_with_time().into_iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
             s.push_str("{\"sparql\":");
             write_json_string(&mut s, &q.sparql);
-            let _ = write!(s, ",\"totalNanos\":{},\"totalRows\":{},\"finishedUnixMs\":{},\"plan\":", q.total_nanos, q.total_rows, q.finished_unix_ms);
+            let _ = write!(s, ",\"totalNanos\":{},\"totalRows\":{},\"recordedUnixMs\":{at},\"plan\":", q.total_nanos, q.total_rows);
             q.plan.write_json(&mut s);
             s.push('}');
         }
         s.push(']');
         s
     }
+}
+
+/// Now, in milliseconds since the Unix epoch.
+fn unix_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u64)
 }
 
 #[cfg(test)]
@@ -896,7 +907,6 @@ mod tests {
             },
             total_nanos: nanos,
             total_rows: 1,
-            finished_unix_ms: 0,
         };
         ring.push(mk("fast", 10));
         ring.push(mk("slow", 100));
@@ -918,7 +928,6 @@ mod tests {
             .record(&g(), "PREFIX ex: <http://ex/> SELECT ?a ?b WHERE { ?a ex:knows ?b }")
             .unwrap();
         assert_eq!(q.total_rows, 2);
-        assert!(q.finished_unix_ms > 0);
         assert_eq!(ring.len(), 1);
         // The recorded plan has real per-operator actuals (it executed the query).
         let bgp = find(&q.plan, |n| n.operator.contains("BGP")).unwrap();
@@ -926,6 +935,8 @@ mod tests {
         // The ring's JSON is valid JSON.
         let v: serde_json::Value = serde_json::from_str(&ring.to_json()).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["recordedUnixMs"], ring.slowest_with_time()[0].1);
+        assert!(ring.slowest_with_time()[0].1 > 1_700_000_000_000);
         // CONSTRUCT is not analyzable → an honest Err, ring unchanged.
         assert!(ring.record(&g(), "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }").is_err());
         assert_eq!(ring.len(), 1);

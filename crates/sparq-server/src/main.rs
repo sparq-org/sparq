@@ -240,6 +240,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // surfaces here as a clean config error (the `?` turns the String into the boxed
     // error main returns -> a one-line message to stderr + non-zero exit), not a panic.
     let mut config = ServerConfig::from_env()?;
+    #[cfg(feature = "explain-json")]
+    let (mut slow_query_ms, mut slow_query_ring) = (
+        env_number("SPARQ_SLOW_QUERY_MS").unwrap_or(0),
+        env_number("SPARQ_SLOW_QUERY_RING").unwrap_or(32),
+    );
     #[cfg(feature = "shacl")]
     let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES").map(std::path::PathBuf::from);
     // sq-4w18: collect SERVICE egress allowlist entries from the CLI; they
@@ -369,14 +374,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--log-full-requests" => config.redact_logs = false,
             // The slow-query log behind GET /admin/slow-queries (0 = off).
             #[cfg(feature = "explain-json")]
-            "--slow-query-ms" => {
-                let ms: u64 = parse_flag(&mut args, "--slow-query-ms")?;
-                config.slow_query_threshold = (ms > 0).then(|| Duration::from_millis(ms));
-            }
+            "--slow-query-ms" => slow_query_ms = parse_flag(&mut args, "--slow-query-ms")?,
             #[cfg(feature = "explain-json")]
-            "--slow-query-ring" => {
-                config.slow_query_ring = parse_flag(&mut args, "--slow-query-ring")?;
-            }
+            "--slow-query-ring" => slow_query_ring = parse_flag(&mut args, "--slow-query-ring")?,
             // sq-0bxp: opt in to the per-query access audit log (CDMC CD-2). Emits a
             // structured `tracing` record per request under target `sparq_server::audit` (route
             // it with RUST_LOG). Only present with the `audit-log` cargo feature.
@@ -1015,10 +1015,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => eprintln!("persistence: OFF — in-memory only (updates are LOST on restart; pass --persist DIR to enable)"),
     }
     #[cfg(feature = "explain-json")]
-    if let Some(threshold) = config.slow_query_threshold {
+    if slow_query_ms > 0 {
         eprintln!(
-            "slow-query log: ON (GET /admin/slow-queries, write-gated): threshold={}ms text={}",
-            threshold.as_millis(),
+            "slow-query log: ON (GET /admin/slow-queries, write-gated): threshold={slow_query_ms}ms text={}",
             if config.redact_logs { "redacted" } else { "full" },
         );
     }
@@ -1135,6 +1134,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // sq-7cxr: `try_with_config` surfaces a durable-open error (corrupt persist dir,
     // unwritable path) as a clean startup error + non-zero exit, rather than panicking.
     let state = AppState::try_with_config(graph, config)?;
+    #[cfg(feature = "explain-json")]
+    let state = if slow_query_ms > 0 {
+        state.with_slow_query_log(Duration::from_millis(slow_query_ms), slow_query_ring)
+    } else {
+        state
+    };
     let app = router(state);
 
     // sq-oprna.6: a complete PEM pair opts the HTTP/2-capable TCP listener into TLS;
@@ -1404,6 +1409,13 @@ fn parse_health_probe(args: impl Iterator<Item = String>) -> Result<Option<Strin
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_PROBE_ADDR.to_string());
     Ok(Some(addr))
+}
+
+/// The number in the environment variable `name`; an unset or malformed one is ignored, as in
+/// `ServerConfig::from_env`.
+#[cfg(feature = "explain-json")]
+fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 fn parse_flag<T: std::str::FromStr>(

@@ -1007,7 +1007,7 @@ WRITE token, like `/admin/compact`. `DELETE` empties the log (`204`).
 sparq-server --slow-query-ms 500 data.ttl
 curl -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/slow-queries
 # {"thresholdMs":500,"capacity":32,"queries":[{"query":"<redacted len=… fp=…>",
-#   "durationMs":…,"finishedUnixMs":…,"plan":{"operator":"Project","estimated":null,…}}]}
+#   "durationMs":…,"recordedUnixMs":…,"plan":{"operator":"Project","estimated":null,…}}]}
 curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/slow-queries
 ```
 
@@ -1018,6 +1018,7 @@ curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/sl
 - **`durationMs`** is evaluation plus serialisation. It leaves out the wait for a worker thread
   or for the write queue, and the time a streamed response waits for its client, so it can be
   much shorter than the request.
+- **`recordedUnixMs`** is when the entry was made, just after the query ended and was planned.
 - **`plan`** is the planning-only tree of `explain=plan`, made after the query from the snapshot it
   read. Nothing is run again, so `actual`, `nanos` and `qError` are `null`. It can differ from what
   ran where a query limit (timeout, row or byte cap) changes the plan. An update's plan is the single
@@ -1026,6 +1027,7 @@ curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/sl
   `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
   gives the query text and the full labels. The choice is made when the entry is recorded: redacted
   text is not kept in memory.
+- **Library:** `AppState::with_slow_query_log(threshold, capacity)`.
 - **Bounds:** the ring size, 4 KiB of text, and 128 operators of 256 bytes per plan.
 
 GSP **writes** translate into a server-minted SPARQL Update (`DROP`/`CLEAR` + `INSERT
