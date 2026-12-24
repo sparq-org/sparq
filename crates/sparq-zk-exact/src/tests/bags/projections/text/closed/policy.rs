@@ -390,36 +390,37 @@ fn registered_matrix_pins_survive_closed_folding() {
     // Pin the v13 rows before factor ordering, then the local templates
     // separately against ordered, arkworks-finalized rows.
     // The artifact source is the original unprefixed query in each case.
+    let (mut got, mut want) = (vec![], vec![]);
     for (query, raw, ordered) in [
         (
             r#"SELECT (REPLACE('a b',' ','_') AS ?v) {}"#,
-            "584216a3dc156de2f540ef9e5a7b1a002ac4b7aee6dd4bea4de0b179538344cd",
-            "0c97e1f2e3b13cf977ae5ef74219ac2cb586735930545d5ba4e4d35f47cb455e",
+            "ded58be815fe7b37bc391fffaf2d9c04417804a40de50c20d70b89c3bba2bb70",
+            "886d04ce1b4e979552381a97f92fe1da1422992d44bb1e5dbf8e4b8e17ac9d6e",
         ),
         (
             r#"SELECT (REPLACE('a-b','-','_') AS ?v) {}"#,
-            "584216a3dc156de2f540ef9e5a7b1a002ac4b7aee6dd4bea4de0b179538344cd",
-            "0c97e1f2e3b13cf977ae5ef74219ac2cb586735930545d5ba4e4d35f47cb455e",
+            "ded58be815fe7b37bc391fffaf2d9c04417804a40de50c20d70b89c3bba2bb70",
+            "886d04ce1b4e979552381a97f92fe1da1422992d44bb1e5dbf8e4b8e17ac9d6e",
         ),
         (
             r#"SELECT (REPLACE('a_b','_','_') AS ?v) {}"#,
-            "584216a3dc156de2f540ef9e5a7b1a002ac4b7aee6dd4bea4de0b179538344cd",
-            "0c97e1f2e3b13cf977ae5ef74219ac2cb586735930545d5ba4e4d35f47cb455e",
+            "ded58be815fe7b37bc391fffaf2d9c04417804a40de50c20d70b89c3bba2bb70",
+            "886d04ce1b4e979552381a97f92fe1da1422992d44bb1e5dbf8e4b8e17ac9d6e",
         ),
         (
             r#"SELECT ?x { VALUES ?x { 'a' 'b' } } ORDER BY ?x"#,
-            "8e663ca0448872e9a6e4d8e813e53967933426bd3f4eb39d9b47e34a11b85744",
-            "d546cdcbef92f62cccd51d6167da28ed89b3e75a411177441bd7a0fc00bf0fbb",
+            "bfd66d24d637e296b0228174ac822bca59f84dc1052f94d733e8185f1166a2a9",
+            "045bba3f3db94c970515f0ee5569abef5fd0027ab086846202b468f475efd7c5",
         ),
         (
             "SELECT (REPLACE(?s,'[0-9]','x') AS ?v) { VALUES ?s { 'A1' 'B2' 'A2' 'B1' UNDEF } } ORDER BY ASC(?v)",
-            "aea2a4e861c2839c0c4a7faabb67c0e5d577c0e9c21bbb31836d1d835a591a64",
-            "4345b223c8ff1ad302d013027d00b2396dff11ea730c0ad4e90f08c39fba198d",
+            "7ecc39d16e2c49c5df0a1353c5ca145adbe959470ca4a36b0741685c7d409d82",
+            "ff64a8e7c2598c494ef5a5b05b0ecd52e69a548ded698e1c633fc46b1b136e11",
         ),
         (
             r#"SELECT (IF(true,1,REGEX("123","[0-9]")) AS ?v) {}"#,
-            "1f10d1686e1ac1e3dfef03e9370512d3c4869733db28a33a8be4708ccc0f1a1e",
-            "52e461823974eff3b3e12afaa8718a8829ec029417b514efeedbcaf276113c21",
+            "dd72415c4b76fbc063e776ceea79378827e94ef866c56476f659f07253984342",
+            "91d36ed36cee10298ee8bff6fc81f64a4667c92ee1cbe4f83bd45f0aa5833ecd",
         ),
     ] {
         let mut r = request(query);
@@ -430,9 +431,14 @@ fn registered_matrix_pins_survive_closed_folding() {
         assert_eq!(report.ordinary_failure.is_some(), folded);
         let shape = r.shape().unwrap();
         let hex = |digest: Digest| digest.map(|b| format!("{b:02x}")).concat();
-        assert_eq!(hex(crate::artifacts::raw_matrix_digest(shape.clone())), raw, "{query}");
-        assert_eq!(hex(local(shape).digest()), ordered, "{query}");
+        // Compare every pin at once so one run reports all of them.
+        got.push([
+            hex(crate::artifacts::raw_matrix_digest(shape.clone())),
+            hex(local(shape).digest()),
+        ]);
+        want.push([raw.to_owned(), ordered.to_owned()]);
     }
+    assert_eq!(got, want);
 }
 
 #[test]

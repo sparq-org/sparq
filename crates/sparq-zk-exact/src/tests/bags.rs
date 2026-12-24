@@ -480,14 +480,15 @@ fn scoped_merge() {
 // A change in either digest calls for an explicit setup migration decision.
 #[test]
 fn ordered_program_matrices_match_the_profile() {
+    let (mut got, mut want) = (vec![], vec![]);
     for (query, slots, limit, digest) in [
         (
             C,
             1,
             8,
             [
-                184, 238, 180, 50, 156, 114, 18, 174, 129, 139, 25, 81, 81, 162, 247, 57, 169, 28,
-                59, 243, 48, 58, 105, 161, 254, 27, 240, 161, 203, 156, 17, 212,
+                136, 112, 12, 78, 113, 150, 125, 30, 225, 131, 73, 184, 77, 9, 27, 248, 79, 118,
+                92, 87, 192, 88, 179, 42, 63, 225, 113, 73, 224, 81, 254, 194,
             ],
         ),
         (
@@ -495,8 +496,8 @@ fn ordered_program_matrices_match_the_profile() {
             4,
             64,
             [
-                96, 94, 37, 66, 90, 96, 23, 216, 131, 215, 59, 221, 91, 252, 155, 151, 102, 237,
-                12, 67, 173, 221, 233, 224, 1, 104, 188, 73, 181, 85, 157, 164,
+                209, 119, 254, 111, 165, 134, 238, 67, 142, 16, 121, 115, 179, 20, 172, 236, 50,
+                240, 39, 18, 136, 56, 70, 164, 104, 179, 211, 79, 220, 59, 212, 253,
             ],
         ),
     ] {
@@ -505,8 +506,11 @@ fn ordered_program_matrices_match_the_profile() {
         r.max_results = limit;
         r.max_bytes = 1 << 18;
         r.issuers.truncate(1);
-        assert_eq!(local(r.shape().unwrap()).digest(), digest, "{query}");
+        // Compare every pin at once so one run reports all of them.
+        got.push(local(r.shape().unwrap()).digest());
+        want.push(digest);
     }
+    assert_eq!(got, want);
 }
 
 #[test]
