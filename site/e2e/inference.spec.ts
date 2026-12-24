@@ -71,6 +71,8 @@ ex:Tom a ex:Cat .`);
 
   await editor.fill("ex:Tom a ex:Cat .");
   await page.getByRole("button", { name: "Reason", exact: true }).click();
-  await expect(page.getByText(/^Parser error at line 1 .*prefix/)).toBeVisible();
+  await expect(
+    page.getByRole("main").getByText(/^Parser error at line 1 .*prefix/),
+  ).toBeVisible();
   await expect(derived(page)).toHaveCount(0);
 });
