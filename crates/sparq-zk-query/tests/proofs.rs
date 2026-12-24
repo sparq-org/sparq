@@ -2787,8 +2787,10 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
         let digest = stored.digest();
         let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
         let trace = evaluate_dataset(plan, &dataset, &FixtureEncoder).unwrap();
-        let revealed = (issuers == IssuerPolicy::Open)
-            .then(|| RevealedInputs::verify(&holder.disclosed_signatures(&data).unwrap()).unwrap());
+        let revealed = (issuers == IssuerPolicy::Open).then(|| {
+            let records = holder.disclosed_signatures(&data).unwrap();
+            RevealedInputs::verify(&records, &issuers, &policy.trust_members).unwrap()
+        });
         let render = |trace: &sparq_zk_query::interp::Trace, digest| {
             prover_toml_enveloped(
                 plan,

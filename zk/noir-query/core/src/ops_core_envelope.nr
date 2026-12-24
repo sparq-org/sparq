@@ -90,29 +90,29 @@ pub fn open_slot_selected<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
     let H:u32,let S:u32,let V:u32,let F:u32>(
     raw:[QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
-    digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
+    digest:[u8;32],mode:u8,revealed:crate::ops_core_suite::RevealedWords,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
-    open_slot_inner::<N,R,L,M,C,H,S,V,F,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
+    open_slot_inner::<N,R,L,M,C,H,S,V,F,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
 }
 
 fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
     let H:u32,let S:u32,let V:u32,let F:u32,let SELECTED:u32>(
     raw:[QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
-    digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
+    digest:[u8;32],mode:u8,revealed:crate::ops_core_suite::RevealedWords,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
     let policy=if SELECTED==1 {select_policy::<H,S,V,F>(policy)} else {policy};
     assert(mode<=1,"suite signature mode");
-    let mut view=crate::ops_core_suite::inactive_bounded(raw,proof,count,quad_bound,credential_index,active,
-        revealed_message,revealed_key);
+    let mut view=crate::ops_core_suite::inactive_bounded(raw,proof,count,quad_bound,credential_index,active,revealed);
     let mut issuer=crate::term::padding();let mut used=[false;C];
     if active {
         let c=crate::ops_core_suite::authenticate_profile_bounded_mode::<N,R,L,M>(
-            raw,proof,count,quad_bound,credential_index,mode,revealed_message,revealed_key);
+            raw,proof,count,quad_bound,credential_index,mode,revealed);
         issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
+        crate::ops_core_suite::check_revealed_issuer(mode,active,issuer.enc(),revealed[3]);
         if (H==1)&crate::envelope::holder_applies(issuer,policy) {
             assert(evidence.holder_slot<C,"holder evidence slot");
             crate::envelope::check_holder_key(c,holders[evidence.holder_slot].pk);
@@ -142,10 +142,10 @@ pub fn merge_coverage<let C:u32>(a:[bool;C],b:[bool;C]) -> [bool;C] {
 pub fn open_slot<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32>(
     raw:[QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
-    digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
+    digest:[u8;32],mode:u8,revealed:crate::ops_core_suite::RevealedWords,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
-    open_slot_inner::<N,R,L,M,C,1,1,1,1,0>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
+    open_slot_inner::<N,R,L,M,C,1,1,1,1,0>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
 }
 
 fn feature_test_policy() -> PublicPolicy {

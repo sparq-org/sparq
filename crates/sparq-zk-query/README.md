@@ -71,15 +71,18 @@ Generate supplied-cell programs from a lowered plan with `codegen::generate_oper
 
 The request digest is SHA-256 over RDFC canonical N-Quads of this method's request.
 The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request digest, salted input commitment, signature
-mode, request bounds, constant cells, index parameters, canonical result, envelope
-policy group, ordered credential quad bounds, revealed count/messages/keys and
-statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
+mode, request bounds, constant cells, index parameters, canonical result, 32 bytes of
+the result digest, envelope policy group, ordered credential quad bounds, revealed count,
+revealed message/key/verification-method/issuer blocks and statement binding.
+The result digest covers the complete released answer, including computed columns, presented
+order and variable names. `Statement::for_answer` derives it with the plan's commitment hash from
+`Answer::canonical_result`, on both sides. The circuit range-checks its bytes and uses them only in the binding. The envelope group carries issuer root/depth, holder flags and issuer list,
 status flags and snapshot root/depth, validity flag/time, and freshness flag/earliest creation.
 `statement::Layout` generates declarations, reconstructs canonical big-endian field words and audits the locally compiled ABI. Cells flatten as bound, kind, encoding, key class, key, datatype, language and credential scope. SELECT and CONSTRUCT tables flatten padded rows before length.
 `Request::with_signature_mode(SignatureMode::Revealed)` adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
 Omission selects hidden mode. Both modes share a plan and key, and the verifier uses its stored mode.
 
-Hidden mode verifies signatures privately. Revealed mode discloses the issuer key, signature and signed message per slot for native verification. The circuit binds the key and message to each opening and checks issuer membership in both modes. The dataset commitment binds the ordered messages and presentation salt. Reusing disclosures links presentations.
+Hidden mode verifies signatures privately. Revealed mode discloses the issuer key, signature, signed message and verification method per slot for native verification. The verifier takes the issuer from the policy entry with that method, or from the record under open issuers, and refuses a record that disagrees with its source. The circuit binds the message, key, method and issuer to the opening in the same slot and checks issuer membership in both modes. A request with only an issuer root names no issuers and refuses revealed mode. The dataset commitment binds the ordered messages and presentation salt. Reusing disclosures links presentations.
 
 ### W3C ecdsa-rdfc-2019
 

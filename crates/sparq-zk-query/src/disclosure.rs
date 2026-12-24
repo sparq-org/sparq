@@ -226,9 +226,7 @@ impl Plan {
     pub(crate) fn project_result(&self, rows: &[Row]) -> ResultValue {
         let base = &self.result_schema().variables;
         let mut rows: Vec<Row> = rows.iter().map(|r| self.base_row(r)).collect();
-        if !self.disclosure.bindings.is_empty() || !self.disclosure.order.is_empty() {
-            rows.sort_by_key(|r| row_key(r));
-        }
+        rows.sort_by_key(|r| row_key(r));
         ResultValue::Select {
             variables: base
                 .iter()

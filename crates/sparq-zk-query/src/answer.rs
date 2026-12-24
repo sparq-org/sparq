@@ -1,19 +1,16 @@
 //! RDF answers reconstructed into the stored plan's public statement.
 
 use crate::{
+    canonical_result::row_keys,
     credential::SuiteEncoder,
-    interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row},
+    interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue},
     interp_closed_group::AggregateKind,
-    interp_closed_order::OrderKey,
     plan::{Operator, Plan},
     plan_closed::ClosedOperator,
     statement::number,
     Error,
 };
 use oxrdf::{BlankNode, Term};
-use sparq_merkle_suite::key_class;
-use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
-use std::cmp::Ordering;
 
 /// Released RDF terms, preserving row order, duplicates and unbound columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,14 +49,16 @@ impl Answer {
             crate::construct::check_rows(plan, rows)?;
             return Ok(value);
         }
-        if !plan.released_set()
-            && plan.disclosure.bindings.is_empty()
-            && plan.disclosure.order.is_empty()
-        {
-            return self.encode(&SuiteEncoder);
+        if plan.form() == crate::plan::ResultForm::Ask {
+            return match self {
+                Self::Ask(value) => Ok(ResultValue::Ask(*value)),
+                _ => Err(Error::Invalid("result form".into())),
+            };
         }
         let mut value = self.keyed(&SuiteEncoder)?;
-        let ResultValue::Select { variables, rows } = &mut value else {
+        let (ResultValue::Select { variables, rows }, Self::Select { rows: terms, .. }) =
+            (&mut value, self)
+        else {
             return Err(Error::Invalid("result form".into()));
         };
         plan.check_release(variables, rows)?;
@@ -78,21 +77,17 @@ impl Answer {
                 return Err(Error::Invalid("duplicate released binding".into()));
             }
         }
-        let ordered = if plan.disclosure.order.is_empty() {
-            rows.windows(2).all(|r| row_key(&r[0]) <= row_key(&r[1]))
-        } else {
-            let order = self.release_order(rows, &plan.disclosure.order)?;
-            order.into_iter().eq(0..rows.len())
-        };
-        if !ordered {
+        if row_keys(terms, rows, &plan.disclosure.order)?
+            .windows(2)
+            .any(|k| k[0].compare(&k[1]).is_gt())
+        {
             return Err(Error::Invalid("result order".into()));
         }
         for cell in rows.iter_mut().flatten() {
             *cell = released_cell(*cell);
         }
-        if plan.disclosure.bindings.is_empty() && plan.disclosure.order.is_empty() {
-            return Ok(value);
-        }
+        // Presented rows follow the canonical result. The statement sorts the
+        // proved columns by identity.
         Ok(plan.project_result(rows))
     }
 
@@ -113,7 +108,7 @@ impl Answer {
                                         .as_str()
                                         .strip_prefix('b')
                                         .and_then(|s| s.parse::<u32>().ok())
-                                        .filter(|n| *n > 0)
+                                        .filter(|n| *n < u32::MAX)
                                         .ok_or_else(|| {
                                             Error::Invalid("result blank-node label".into())
                                         })?;
@@ -125,7 +120,8 @@ impl Answer {
                                     Ok(Cell {
                                         bound: true,
                                         kind: 2,
-                                        enc: number(u64::from(label)),
+                                        // CIRC-13 numbers label b<j> as j + 1.
+                                        enc: number(u64::from(label) + 1),
                                         ..Cell::default()
                                     })
                                 }
@@ -200,7 +196,7 @@ impl Answer {
                     return Err(Error::Invalid("result blank-node label".into()));
                 }
                 return Ok(Some(Term::BlankNode(
-                    BlankNode::new(format!("b{label}"))
+                    BlankNode::new(format!("b{}", label - 1))
                         .map_err(|e| Error::Invalid(e.to_string()))?,
                 )));
             }
@@ -224,141 +220,18 @@ impl Answer {
                     .collect::<Result<_, Error>>()?,
             },
         };
-        if !plan.disclosure.order.is_empty() {
-            let ResultValue::Select { rows, .. } = answer.keyed(encoder)? else {
-                return Err(Error::Invalid("ORDER BY result form".into()));
-            };
-            let order = answer.release_order(&rows, &plan.disclosure.order)?;
+        if let ResultValue::Select { rows, .. } = answer.keyed(encoder)? {
             let Self::Select { rows: terms, .. } = &mut answer else {
                 unreachable!()
             };
-            let mut original = std::mem::take(terms);
-            *terms = order
+            let mut keyed: Vec<_> = row_keys(terms, &rows, &plan.disclosure.order)?
                 .into_iter()
-                .map(|i| std::mem::take(&mut original[i]))
+                .zip(std::mem::take(terms))
                 .collect();
+            keyed.sort_by(|a, b| a.0.compare(&b.0));
+            *terms = keyed.into_iter().map(|(_, row)| row).collect();
         }
         Ok(answer)
-    }
-
-    // The statement is canonical by identity. Sort it stably from the last
-    // key to the first so only genuine ties retain that canonical order.
-    fn release_order(&self, rows: &[Row], keys: &[OrderKey]) -> Result<Vec<usize>, Error> {
-        let Self::Select { rows: terms, .. } = self else {
-            return Err(Error::Invalid("ORDER BY result form".into()));
-        };
-        let mut order: Vec<_> = (0..rows.len()).collect();
-        order.sort_by_cached_key(|&i| row_key(&rows[i]));
-        for key in keys.iter().rev() {
-            let mut column = Vec::with_capacity(rows.len());
-            let mut timezone = None;
-            for (row, terms) in rows.iter().zip(terms) {
-                let i = key.column;
-                let cell = row
-                    .get(i)
-                    .ok_or_else(|| Error::Invalid("ORDER BY column".into()))?;
-                let term = ReleasedKey::new(*cell, terms[i].as_ref())?;
-                if term.kind == LiteralKind::DateTime {
-                    let class = cell.key_class;
-                    if timezone.replace(class).is_some_and(|old| old != class) {
-                        return Err(Error::Unsupported(
-                            "ORDER BY mixed timezone comparison pending".into(),
-                        ));
-                    }
-                }
-                column.push(term);
-            }
-            order.sort_by(|&a, &b| {
-                let cmp = compare_terms(&column[a], &column[b]).expect("validated scalar keys");
-                if key.descending {
-                    cmp.reverse()
-                } else {
-                    cmp
-                }
-            });
-        }
-        Ok(order)
-    }
-}
-
-/// Adapter for the engine's total order. Value keys come from re-encoding
-/// the released term. Lexical comparisons use the entire RDF spelling.
-struct ReleasedKey<'a> {
-    cell: Cell,
-    kind: LiteralKind,
-    lexical: &'a str,
-}
-
-impl<'a> ReleasedKey<'a> {
-    fn new(cell: Cell, term: Option<&'a Term>) -> Result<Self, Error> {
-        use key_class::*;
-        let (kind, lexical) = match term {
-            None => (LiteralKind::Other, ""),
-            Some(Term::BlankNode(b)) => (LiteralKind::Other, b.as_str()),
-            Some(Term::NamedNode(n)) => (LiteralKind::Other, n.as_str()),
-            Some(Term::Literal(l)) => {
-                let kind = match cell.key_class {
-                    DECIMAL => LiteralKind::Numeric,
-                    BOOLEAN => LiteralKind::Boolean,
-                    DATE_TIME | LOCAL_DATE_TIME => LiteralKind::DateTime,
-                    DATE => LiteralKind::Date,
-                    STRING | STRING_PREFIX => LiteralKind::String,
-                    NONE if l.language().is_some() => LiteralKind::Lang,
-                    UNREPRESENTABLE => {
-                        return Err(Error::Capacity("ORDER BY comparison capacity".into()))
-                    }
-                    DOUBLE => {
-                        return Err(Error::Unsupported(
-                            "ORDER BY double arithmetic pending".into(),
-                        ))
-                    }
-                    _ => {
-                        return Err(Error::Unsupported(
-                            "ORDER BY literal datatype or lexical form".into(),
-                        ))
-                    }
-                };
-                (kind, l.value())
-            }
-            _ => return Err(Error::Unsupported("ORDER BY term".into())),
-        };
-        Ok(Self {
-            cell,
-            kind,
-            lexical,
-        })
-    }
-}
-
-impl CompareTerm for ReleasedKey<'_> {
-    fn term_class(&self) -> TermClass {
-        match self.cell.kind {
-            0 => TermClass::ErrorOrUnbound,
-            1 => TermClass::Iri,
-            2 => TermClass::Blank,
-            _ => TermClass::Literal,
-        }
-    }
-    fn literal_kind(&self) -> LiteralKind {
-        self.kind
-    }
-    fn value_str(&self) -> Option<String> {
-        Some(self.lexical.to_owned())
-    }
-    fn as_f64(&self) -> Option<f64> {
-        self.lexical.parse().ok()
-    }
-    fn exact_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cell.key.cmp(&other.cell.key))
-    }
-    fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
-        match self.kind {
-            LiteralKind::String | LiteralKind::Lang => Some(self.lexical.cmp(other.lexical)),
-            _ => self.exact_cmp(other),
-        }
-    }
-    fn triple_parts(&self) -> Option<[Self; 3]> {
-        None
     }
 }
 

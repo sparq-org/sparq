@@ -116,10 +116,10 @@ fn same_key(cell: TermCell, expected: TermCell) -> bool {
 pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32>(
     credentials: [QuadOpening<R, L>; N], proof: HbsCredentialProof<N>,
     count: u32, quad_bound: u32, credential_index: u32, mode: u8,
-    revealed_message: Field, revealed_key: Field,
+    revealed: crate::ops_core_suite::RevealedWords,
 ) -> OpenedCredential<N> {
     assert(mode == 1, "hash-based suite signature mode");
-    assert((revealed_message == 0) & (revealed_key == 0), "revealed input padding");
+    crate::ops_core_suite::assert_unrevealed(revealed);
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let raw = crate::ops_core_profile::normalize(credentials, count);
     let opened = crate::suite_metadata::open_digest_credential_keyed(raw, proof.salts, proof.salt, count,
@@ -129,12 +129,12 @@ pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32>(
     opened
 }
 
-/// Complete opening that releases the signed message and key encoding; the
+/// Complete opening that releases the signed message, key and method encodings; the
 /// verifier checks the ML-DSA-44 signature on that message outside the proof.
 pub fn authenticate_released<let N: u32, let R: u32, let L: u32, let M: u32>(
     credentials: [QuadOpening<R, L>; N], proof: MlDsaCredentialProof<N>,
     count: u32, quad_bound: u32, credential_index: u32, mode: u8,
-    revealed_message: Field, revealed_key: Field,
+    revealed: crate::ops_core_suite::RevealedWords,
 ) -> OpenedCredential<N> {
     assert(mode == 0, "ML-DSA suite signature mode");
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
@@ -142,8 +142,7 @@ pub fn authenticate_released<let N: u32, let R: u32, let L: u32, let M: u32>(
     let opened = crate::suite_metadata::open_digest_credential_keyed(raw, proof.salts, proof.salt, count,
         proof.config, proof.created, crate::ops_core_profile::method::<M>(proof.method),
         mldsa_key_cell(proof.key), MLDSA_SUITE_ID, credential_index);
-    assert(opened.message() == revealed_message, "revealed credential message");
-    assert(opened.verification_key().enc() == revealed_key, "revealed credential key");
+    crate::ops_core_suite::assert_revealed(opened, revealed);
     opened
 }
 
@@ -230,21 +229,20 @@ pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C:
     let H: u32, let S: u32, let V: u32, let F: u32>(
     raw: [QuadOpening<R, L>; N], proof: HbsCredentialProof<N>,
     count: u32, active: bool, quad_bound: u32, credential_index: u32,
-    digest: [u8; 32], mode: u8, revealed_message: Field, revealed_key: Field,
+    digest: [u8; 32], mode: u8, revealed: crate::ops_core_suite::RevealedWords,
     policy: PublicPolicy, evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
 ) -> (crate::ops_core_suite::OpenedCredential<N>, TermCell, [bool; C]) {
     let policy = select_policy::<H, S, V, F>(policy);
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let mut result = (crate::ops_core_suite::empty_view::<N>(), crate::term::padding(), [false; C]);
     if active {
-        let c = authenticate::<N, R, L, M>(raw, proof, count, quad_bound, credential_index, mode,
-            revealed_message, revealed_key);
+        let c = authenticate::<N, R, L, M>(raw, proof, count, quad_bound, credential_index, mode, revealed);
         result = consume::<N, R, L, C, H, S, V, F>(c, raw, credential_index, digest, policy,
             issuer_key_cell(proof.pk), key_word(proof.pk),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
     } else {
         assert(mode == 1, "hash-based suite signature mode");
-        assert((revealed_message == 0) & (revealed_key == 0), "revealed input padding");
+        crate::ops_core_suite::assert_unrevealed(revealed);
         check_inactive_quads(raw, proof.created, proof.method, count, credential_index);
         assert((proof.salt == 0) & (proof.salts == [0; N]) & (proof.config == [0; 2]), "credential proof padding");
         assert((proof.pk.id == 0) & (proof.pk.root == 0) & (proof.sig.q == 0) & (proof.sig.c == 0)
@@ -254,26 +252,26 @@ pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C:
     result
 }
 
-/// Out-of-circuit member: the same envelope with a released message and key.
+/// Out-of-circuit member: the same envelope with released message, key, method and issuer words.
 pub fn open_released_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C: u32,
     let H: u32, let S: u32, let V: u32, let F: u32>(
     raw: [QuadOpening<R, L>; N], proof: MlDsaCredentialProof<N>,
     count: u32, active: bool, quad_bound: u32, credential_index: u32,
-    digest: [u8; 32], mode: u8, revealed_message: Field, revealed_key: Field,
+    digest: [u8; 32], mode: u8, revealed: crate::ops_core_suite::RevealedWords,
     policy: PublicPolicy, evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
 ) -> (crate::ops_core_suite::OpenedCredential<N>, TermCell, [bool; C]) {
     let policy = select_policy::<H, S, V, F>(policy);
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let mut result = (crate::ops_core_suite::empty_view::<N>(), crate::term::padding(), [false; C]);
     if active {
-        let c = authenticate_released::<N, R, L, M>(raw, proof, count, quad_bound, credential_index, mode,
-            revealed_message, revealed_key);
+        let c = authenticate_released::<N, R, L, M>(raw, proof, count, quad_bound, credential_index, mode, revealed);
         result = consume::<N, R, L, C, H, S, V, F>(c, raw, credential_index, digest, policy,
             mldsa_key_cell(proof.key), mldsa_key_word(proof.key),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
+        crate::ops_core_suite::check_revealed_issuer(mode, active, result.1.enc(), revealed[3]);
     } else {
         assert(mode == 0, "ML-DSA suite signature mode");
-        assert((revealed_message == 0) & (revealed_key == 0), "revealed input padding");
+        crate::ops_core_suite::assert_unrevealed(revealed);
         check_inactive_quads(raw, proof.created, proof.method, count, credential_index);
         assert((proof.salt == 0) & (proof.salts == [0; N]) & (proof.config == [0; 2])
             & (proof.key == 0) & (proof.issuer_index == 0) & (proof.issuer_siblings == [0; 4]), "credential proof padding");
@@ -291,12 +289,12 @@ fn multikeys_have_the_member_lengths() {
 #[test(should_fail_with = "hash-based suite signature mode")]
 fn revealed_mode_is_refused() {
     let raw: [QuadOpening<4, 32>; 1] = std::mem::zeroed();
-    let _c = authenticate::<1, 4, 32, 128>(raw, std::mem::zeroed(), 1, 1, 0, 0, 0, 0);
+    let _c = authenticate::<1, 4, 32, 128>(raw, std::mem::zeroed(), 1, 1, 0, 0, [0; 4]);
 }
 #[test(should_fail_with = "ML-DSA suite signature mode")]
 fn hidden_mode_is_refused_for_the_released_member() {
     let raw: [QuadOpening<4, 32>; 1] = std::mem::zeroed();
-    let _c = authenticate_released::<1, 4, 32, 128>(raw, std::mem::zeroed(), 1, 1, 0, 1, 0, 0);
+    let _c = authenticate_released::<1, 4, 32, 128>(raw, std::mem::zeroed(), 1, 1, 0, 1, [0; 4]);
 }
 #[test]
 fn member_key_cells_differ() {

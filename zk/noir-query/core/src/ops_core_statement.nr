@@ -263,20 +263,24 @@ fn explicit_empty_holder_scope_is_refused() {
 
 pub fn bind_select_authenticated_modes<let C:u32,let P:u32,let I:u32,let R:u32,let V:u32>(
     envelope:[Field;17],credential_quad_bounds:[u32;C],request_digest:[u8;32],input_commitment:[u8;32],signature_mode:u8,
-    bounds:[u32;3],parameters:[TermCell;P],indices:[u32;I],result:Table<R,V>,
-    revealed_count:u32,revealed_messages:[Field;C],revealed_keys:[Field;C],statement_binding:Field) {
+    bounds:[u32;3],parameters:[TermCell;P],indices:[u32;I],result:Table<R,V>,result_digest:[u8;32],
+    revealed_count:u32,revealed_messages:[Field;C],revealed_keys:[Field;C],
+    revealed_methods:[Field;C],revealed_issuers:[Field;C],statement_binding:Field) {
     let state=select_state(request_digest,input_commitment,signature_mode,bounds,parameters,indices,result);
+    let state=digest_suffix(state,result_digest);
     let state=authenticated_suffix(state,envelope,credential_quad_bounds);
-    let state=revealed_suffix(state,revealed_count,revealed_messages,revealed_keys);
+    let state=revealed_suffix(state,revealed_count,[revealed_messages,revealed_keys,revealed_methods,revealed_issuers]);
     assert(state==statement_binding,"authenticated statement binding");
 }
 pub fn bind_ask_authenticated_modes<let C:u32,let P:u32,let I:u32>(
     envelope:[Field;17],credential_quad_bounds:[u32;C],request_digest:[u8;32],input_commitment:[u8;32],signature_mode:u8,
-    bounds:[u32;3],parameters:[TermCell;P],indices:[u32;I],result:bool,
-    revealed_count:u32,revealed_messages:[Field;C],revealed_keys:[Field;C],statement_binding:Field) {
+    bounds:[u32;3],parameters:[TermCell;P],indices:[u32;I],result:bool,result_digest:[u8;32],
+    revealed_count:u32,revealed_messages:[Field;C],revealed_keys:[Field;C],
+    revealed_methods:[Field;C],revealed_issuers:[Field;C],statement_binding:Field) {
     let state=h2(prefix(request_digest,input_commitment,signature_mode,bounds,parameters,indices),result as Field);
+    let state=digest_suffix(state,result_digest);
     let state=authenticated_suffix(state,envelope,credential_quad_bounds);
-    let state=revealed_suffix(state,revealed_count,revealed_messages,revealed_keys);
+    let state=revealed_suffix(state,revealed_count,[revealed_messages,revealed_keys,revealed_methods,revealed_issuers]);
     assert(state==statement_binding,"authenticated statement binding");
 }
 
@@ -291,9 +295,75 @@ fn authenticated_suffix<let C:u32>(mut state:Field,envelope:[Field;17],credentia
     for bound in credential_quad_bounds {state=h2(state,bound as Field);}
     state
 }
-fn revealed_suffix<let C:u32>(state:Field,count:u32,messages:[Field;C],keys:[Field;C]) -> Field {
-    let mut state=h2(state,count as Field);
-    for message in messages {state=h2(state,message);}
-    for key in keys {state=h2(state,key);}
+/// CIRC-25 item 7 ends with the digest bytes of the canonical result. They are
+/// bytes by type and enter nothing except the statement binding.
+fn digest_suffix(mut state:Field,digest:[u8;32]) -> Field {
+    for byte in digest {state=h2(state,byte as Field);}
     state
+}
+/// CIRC-25 item 10: the count, then the message, key, method and issuer blocks.
+fn revealed_suffix<let C:u32>(state:Field,count:u32,blocks:[[Field;C];4]) -> Field {
+    let mut state=h2(state,count as Field);
+    for block in blocks {for word in block {state=h2(state,word);}}
+    state
+}
+
+// The words of the host test `revealed_statement_vector_matches_the_circuit_library`:
+// two records under one key for two issuers.
+global VECTOR_DIGEST: [u8; 32] = [
+    0x22, 0x6d, 0xe3, 0xcc, 0xa9, 0x5a, 0xbf, 0x16, 0xa8, 0xab, 0x7e, 0xef, 0x21, 0xe5, 0x99, 0x02,
+    0xa3, 0xac, 0xd9, 0xb1, 0x48, 0x6f, 0xae, 0x43, 0xbe, 0x64, 0x8b, 0x54, 0x07, 0x41, 0xe4, 0x9d,
+];
+global VECTOR_KEY: Field = 0x04c7c69ab89257002a1e343b3c466c7416ca11e9edef3714567f27bad5494b29;
+global VECTOR_METHODS: [Field; 2] = [
+    0x089f97908cf0529d47c8744eb1981cf69bfb9cf4d6eef95b1257f858dacb6782,
+    0x19e15e7764afca202f3a4851ff61364043d189eac2c035b6749b34a045c2ac2f,
+];
+global VECTOR_ISSUERS: [Field; 2] = [
+    0x276caddc10fc2048b6bb173790bce27498f1a8c5022c28c654e7e8b16bd83d5b,
+    0x1009ab01be69c243fe916163e63aa2fa94dbaf299dc9b9f313d205190dcf73fb,
+];
+fn bind_vector(digest: [u8; 32], methods: [Field; 2], issuers: [Field; 2]) {
+    bind_ask_authenticated_modes(
+        issuer_only_envelope(9), [4, 4], [0; 32], [0; 32], 0, [2, 4, 2], [crate::table::unbound()], [0], true,
+        digest, 2, [7, 8], [VECTOR_KEY; 2], methods, issuers,
+        0x095903ef2fbf1d7496409fb1da3b6492b702ce1bd502163fd9193544016ddb7e,
+    );
+}
+#[test]
+fn revealed_ask_vector_matches_the_host() {
+    bind_vector(VECTOR_DIGEST, VECTOR_METHODS, VECTOR_ISSUERS);
+}
+#[test(should_fail_with = "authenticated statement binding")]
+fn revealed_ask_binds_the_first_digest_byte() {
+    let mut digest = VECTOR_DIGEST;
+    digest[0] ^= 1;
+    bind_vector(digest, VECTOR_METHODS, VECTOR_ISSUERS);
+}
+#[test(should_fail_with = "authenticated statement binding")]
+fn revealed_ask_binds_the_last_digest_byte() {
+    let mut digest = VECTOR_DIGEST;
+    digest[31] ^= 1;
+    bind_vector(digest, VECTOR_METHODS, VECTOR_ISSUERS);
+}
+#[test(should_fail_with = "authenticated statement binding")]
+fn revealed_ask_binds_the_method_order() {
+    bind_vector(VECTOR_DIGEST, [VECTOR_METHODS[1], VECTOR_METHODS[0]], VECTOR_ISSUERS);
+}
+#[test(should_fail_with = "authenticated statement binding")]
+fn revealed_ask_binds_the_issuer_order() {
+    bind_vector(VECTOR_DIGEST, VECTOR_METHODS, [VECTOR_ISSUERS[1], VECTOR_ISSUERS[0]]);
+}
+#[test(should_fail_with = "authenticated statement binding")]
+fn authenticated_select_binds_the_result_digest() {
+    let bind = |digest: [u8; 32], binding: Field| bind_select_authenticated_modes(
+        issuer_only_envelope(9), [4], [0; 32], [0; 32], 1, [1, 4, 2], [crate::table::unbound()], [0],
+        crate::table::empty::<2, 1>(), digest, 0, [0], [0], [0], [0], binding,
+    );
+    let state = select_state([0; 32], [0; 32], 1, [1, 4, 2], [crate::table::unbound()], [0],
+        crate::table::empty::<2, 1>());
+    let state = authenticated_suffix(digest_suffix(state, VECTOR_DIGEST), issuer_only_envelope(9), [4]);
+    let honest = revealed_suffix(state, 0, [[0]; 4]);
+    bind(VECTOR_DIGEST, honest);
+    bind([0; 32], honest);
 }

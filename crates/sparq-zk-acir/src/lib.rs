@@ -37,16 +37,19 @@ impl Public {
     fn new(c: &Circuit, plan: &Plan, input: Option<&BackendWitness<'_>>) -> Result<Self, Error> {
         let l = Layout::new(plan);
         let result = 68 + 8 * l.parameters + l.indices;
-        let policy = result
+        // CIRC-25 item 7 ends with the digest bytes of the canonical result.
+        let digest = result
             + 1
             + if l.form == ResultForm::Ask {
                 0
             } else {
                 8 * l.rows * l.variables
             };
+        let policy = digest + 32;
         let limits = policy + 17;
         let revealed = limits + l.credentials;
-        let n = revealed + 2 + 2 * l.credentials;
+        // The record count, four blocks and the binding word.
+        let n = revealed + 2 + 4 * l.credentials;
         let mut words = Vec::with_capacity(n);
         if let Some(w) = input {
             if w.public.len() != 32 * n {
@@ -61,7 +64,8 @@ impl Public {
             words.extend((0..n).map(|_| c.public(circuit::ZERO)));
         }
         c.section.set("statement");
-        for &b in &words[..64] {
+        // Only C1 reads the result digest: its bytes enter the binding alone.
+        for &b in words[..64].iter().chain(&words[digest..policy]) {
             c.range(b, 8);
         }
         for &w in &words[65..68] {
@@ -80,7 +84,7 @@ impl Public {
         }
         c.constrain(binding, words[n - 1]);
         Ok(Self {
-            result: words[result..policy].to_vec(),
+            result: words[result..digest].to_vec(),
             policy: words[policy..limits].to_vec(),
             limits: words[limits..revealed].to_vec(),
             revealed: words[revealed..n - 1].to_vec(),

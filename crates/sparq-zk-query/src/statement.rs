@@ -1,10 +1,12 @@
 //! Shared public layout for generated programs and independent reconstruction.
 //! The authenticated profile binds its verifier-stored issuer root and slot limits.
 
+pub use crate::revealed::{RecordIdentifiers, RevealedInputs};
 use crate::{
-    capacity::MAX_CREDENTIALS,
     interp::{row_key, Cell, CredentialCells, EncodeTerm, ResultValue, Word},
-    plan::{Parameter, Plan, ResultForm},
+    issuer_policy::IssuerPolicy,
+    plan::{IssuerSuite, Parameter, Plan, ResultForm},
+    revealed::{check_count, resolve_issuers, Source, MERKLE_ROOT},
     Error,
 };
 use sha2::{Digest, Sha256};
@@ -13,6 +15,13 @@ use sparq_zk::{
     poseidon2,
 };
 
+/// The four blocks of CIRC-25 item 10 after the record count, in order.
+pub(crate) const REVEALED_BLOCKS: [&str; 4] = [
+    "revealed_messages",
+    "revealed_keys",
+    "revealed_methods",
+    "revealed_issuers",
+];
 const STATEMENT_DOMAIN: u64 = 0x4e5153544d5431;
 const CREDENTIAL_DOMAIN: u64 = 0x4e5143454c4c31;
 const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUPPLIED/V1\0\0";
@@ -26,23 +35,59 @@ pub struct Statement {
     /// Selector interpreted by the authenticated or supplied-cell layout.
     pub signature_mode: u8,
     pub result: ResultValue,
+    /// Digest of the canonical result bytes under the plan's commitment hash.
+    /// The supplied-cell layout has no such words and requires zero.
+    pub result_digest: Word,
+}
+
+impl Statement {
+    /// Build the statement of a released answer. The prover and verifier each
+    /// derive the rows and the result digest from the answer they hold.
+    pub fn for_answer(
+        plan: &Plan,
+        request_digest: Word,
+        input_commitment: Word,
+        signature_mode: u8,
+        answer: &crate::answer::Answer,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            request_digest,
+            input_commitment,
+            signature_mode,
+            result: answer.encode_for_plan(plan)?,
+            result_digest: plan.commitment_hash().digest(&answer.canonical_result()?),
+        })
+    }
 }
 
 /// Revealed suite signature over an ordered credential message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevealedSignature {
+    pub identifiers: RecordIdentifiers,
     pub key: sparq_zk::sig::PublicKey,
     pub message: Word,
     pub signature: sparq_zk::sig::Signature,
 }
 impl RevealedSignature {
-    pub(crate) fn collect(
+    /// Records of verified credentials in slot order. Open issuers also name
+    /// each credential's issuer.
+    pub fn collect(
         credentials: &[crate::credential::Credential],
+        issuers: &IssuerPolicy,
     ) -> Result<Vec<Self>, Error> {
         credentials
             .iter()
             .map(|c| {
+                let member = c.trust_member()?;
+                let mut identifiers = RecordIdentifiers::merkle(
+                    IssuerSuite::Schnorr.name(),
+                    member.verification_method,
+                );
+                if issuers == &IssuerPolicy::Open {
+                    identifiers = identifiers.with_issuer(member.issuer);
+                }
                 Ok(Self {
+                    identifiers,
                     key: c.issuer,
                     message: field_to_be_bytes_32(&c.signed_message()?),
                     signature: c.credential.signature,
@@ -52,20 +97,31 @@ impl RevealedSignature {
     }
 }
 
-/// Public message/key values admitted only after external signature verification.
-#[derive(Clone, Debug)]
-pub struct RevealedInputs {
-    pub(crate) messages: Vec<Word>,
-    pub(crate) keys: Vec<Word>,
-}
 impl RevealedInputs {
-    pub fn verify(signatures: &[RevealedSignature]) -> Result<Self, Error> {
-        if signatures.len() > MAX_CREDENTIALS as usize {
-            return Err(Error::Capacity("revealed credential count".into()));
-        }
-        let mut messages = Vec::with_capacity(signatures.len());
-        let mut keys = Vec::with_capacity(signatures.len());
-        for signature in signatures {
+    /// Verify the signatures and take each issuer from the policy entry with
+    /// the record's verification method or, under open issuers, from the
+    /// record, which must agree with the issuer evidence in slot order.
+    pub fn verify(
+        signatures: &[RevealedSignature],
+        issuers: &IssuerPolicy,
+        members: &[crate::envelope_policy::TrustMember],
+    ) -> Result<Self, Error> {
+        check_count(signatures.len())?;
+        let records: Vec<_> = signatures.iter().map(|s| (&s.identifiers, s.key)).collect();
+        let resolved = resolve_issuers(
+            &records,
+            (MERKLE_ROOT, IssuerSuite::Schnorr.name()),
+            if issuers == &IssuerPolicy::Open {
+                Source::Record
+            } else {
+                Source::Policy
+            },
+            members
+                .iter()
+                .map(|m| (&m.issuer, &m.verification_method, m.key)),
+        )?;
+        let mut inputs = Self::default();
+        for (signature, issuer) in signatures.iter().zip(resolved) {
             let message = field(signature.message)?;
             if !sparq_zk::sig::verify(&signature.key, &message, &signature.signature) {
                 return Err(Error::Invalid("revealed credential signature".into()));
@@ -75,28 +131,17 @@ impl RevealedInputs {
             // An exact repeat already suffices to refuse. Different messages
             // can open the same content, so both circuits also check C5 on
             // the private openings bound to these ordered public inputs.
-            if messages.contains(&signature.message) {
+            if inputs.messages.contains(&signature.message) {
                 return Err(Error::DuplicateCredential);
             }
-            messages.push(signature.message);
-            keys.push(field_to_be_bytes_32(&key.enc));
+            inputs.push(
+                signature.message,
+                field_to_be_bytes_32(&key.enc),
+                &signature.identifiers.verification_method,
+                &issuer,
+            )?;
         }
-        Ok(Self { messages, keys })
-    }
-    /// Messages and key encodings already checked by a member-specific verifier.
-    pub(crate) fn from_parts(messages: Vec<Word>, keys: Vec<Word>) -> Self {
-        Self { messages, keys }
-    }
-    pub(crate) fn words(&self, plan: &Plan) -> Result<(u32, Vec<Word>, Vec<Word>), Error> {
-        if self.messages.len() > plan.bounds().credentials as usize {
-            return Err(Error::Capacity("revealed credential count".into()));
-        }
-        let mut messages = self.messages.clone();
-        let mut keys = self.keys.clone();
-        let count = messages.len() as u32;
-        messages.resize(plan.capacity().credentials as usize, [0; 32]);
-        keys.resize(plan.capacity().credentials as usize, [0; 32]);
-        Ok((count, messages, keys))
+        Ok(inputs)
     }
 }
 
@@ -276,26 +321,16 @@ impl Layout {
     }
     fn groups_authenticated(&self) -> Vec<(&'static str, Abi)> {
         let mut groups = self.groups();
-        for group in Self::envelope_groups() {
-            groups.insert(groups.len() - 1, group);
-        }
-        groups.insert(
-            groups.len() - 1,
-            (
-                "credential_quad_bounds",
-                Abi::array(Abi::UInt(32), self.credentials),
-            ),
-        );
-        for group in [
-            ("revealed_count", Abi::UInt(32)),
-            (
-                "revealed_messages",
-                Abi::array(Abi::Field, self.credentials),
-            ),
-            ("revealed_keys", Abi::array(Abi::Field, self.credentials)),
-        ] {
-            groups.insert(groups.len() - 1, group);
-        }
+        let binding = groups.pop().expect("statement binding");
+        groups.push(("result_digest", Abi::array(Abi::UInt(8), 32)));
+        groups.extend(Self::envelope_groups());
+        groups.push((
+            "credential_quad_bounds",
+            Abi::array(Abi::UInt(32), self.credentials),
+        ));
+        groups.push(("revealed_count", Abi::UInt(32)));
+        groups.extend(REVEALED_BLOCKS.map(|name| (name, Abi::array(Abi::Field, self.credentials))));
+        groups.push(binding);
         groups
     }
     fn envelope_groups() -> Vec<(&'static str, Abi)> {
@@ -322,6 +357,10 @@ impl Layout {
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(", ")
+    }
+    /// The record count and the four revealed blocks, as call arguments.
+    pub(crate) fn revealed_arguments() -> String {
+        format!("revealed_count, {}", REVEALED_BLOCKS.join(", "))
     }
     pub fn declarations_authenticated(&self) -> String {
         self.groups_authenticated()
@@ -375,22 +414,17 @@ impl Layout {
             &crate::credential::SuiteEncoder,
             u8::from(revealed.is_none()),
         )?;
+        words.extend(statement.result_digest.map(|b| number(u64::from(b))));
         words.extend(envelope.words()?);
         let mut bounds = plan.credential_quad_bounds();
         bounds.resize(self.credentials, 0);
         words.extend(bounds.into_iter().map(|n| number(u64::from(n))));
-        let (count, messages, keys) = if let Some(revealed) = revealed {
-            revealed.words(plan)?
-        } else {
-            (
-                0,
-                vec![[0; 32]; self.credentials],
-                vec![[0; 32]; self.credentials],
-            )
+        let (count, blocks) = match revealed {
+            Some(revealed) => revealed.words(plan)?,
+            None => RevealedInputs::hidden(self.credentials),
         };
         words.push(number(u64::from(count)));
-        words.extend(messages);
-        words.extend(keys);
+        words.extend(blocks.into_iter().flatten());
         words.push(binding(&words)?);
         Ok(words)
     }
@@ -411,6 +445,9 @@ impl Layout {
         statement: &Statement,
         encoder: &impl EncodeTerm,
     ) -> Result<Vec<Word>, Error> {
+        if statement.result_digest != [0; 32] {
+            return Err(Error::Invalid("supplied-cell result digest".into()));
+        }
         let mut words = self.reconstruct_words(plan, statement, encoder, 0)?;
         words.push(binding(&words)?);
         Ok(words)

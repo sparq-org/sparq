@@ -36,12 +36,15 @@ pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> R
     let plan = request.plan().map_err(err)?;
     request::checked_key(&plan, request.key())?;
     let revealed = request.revealed_inputs(&p).map_err(err)?;
-    let statement = Statement {
-        request_digest: request.digest(),
-        input_commitment: p.input_commitment,
-        signature_mode: request.signature_mode().word(),
-        result: p.result.encode_for_plan(&plan).map_err(err)?,
-    };
+    // The rows and the result digest come from the presented RDF result.
+    let statement = Statement::for_answer(
+        &plan,
+        request.digest(),
+        p.input_commitment,
+        request.signature_mode().word(),
+        &p.result,
+    )
+    .map_err(err)?;
     let public = Layout::new(&plan)
         .reconstruct_authenticated_mode(
             &plan,

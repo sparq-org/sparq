@@ -177,6 +177,7 @@ fn suite_credentials_feed_the_same_exact_interpreter_and_public_layout() {
                 .unwrap(),
             signature_mode: 1,
             result: trace.result,
+            result_digest: [0; 32],
         };
         let words = Layout::new(&plan)
             .reconstruct_authenticated(&plan, &statement, authenticated::issuer_root())
@@ -285,6 +286,7 @@ fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() 
         input_commitment: [0; 32],
         signature_mode: 1,
         result: ResultValue::Ask(true),
+        result_digest: [0; 32],
     };
     let other = plan
         .clone()
@@ -728,6 +730,7 @@ fn suite_identity_is_shared_by_sources_parameters_and_released_terms() {
             input_commitment: [3; 32],
             signature_mode: 0,
             result: trace.result,
+            result_digest: [0; 32],
         };
         assert!(Layout::new(&plan)
             .reconstruct(&plan, &statement, &SuiteEncoder)

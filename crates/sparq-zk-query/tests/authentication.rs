@@ -197,6 +197,7 @@ fn suite_program_checks_authentication_membership_keys_and_credential_limits() {
         input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
         signature_mode: 1,
         result: trace.result.clone(),
+        result_digest: [0; 32],
     };
     let words = Layout::new(&narrow)
         .reconstruct_authenticated(&narrow, &statement, authenticated::issuer_root())
@@ -589,6 +590,7 @@ fn signed_key_witness(
         input_commitment: commitment,
         signature_mode: 1,
         result: trace.result,
+        result_digest: [0; 32],
     };
     let words = Layout::new(plan)
         .reconstruct_authenticated(plan, &statement, authenticated::issuer_root())
@@ -779,7 +781,10 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     // final statement check. Default graph queries reach the latter.
     use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
     let reason = if plan.nodes().iter().any(|node| {
-        matches!(node.operator, Operator::Closed(ClosedOperator::GraphSeed { .. }))
+        matches!(
+            node.operator,
+            Operator::Closed(ClosedOperator::GraphSeed { .. })
+        )
     }) {
         "operator rows"
     } else {
@@ -1312,8 +1317,35 @@ fn authenticated_temporal_ranges_use_the_checked_scalar_payload() {
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
-    use sparq_zk::{field::field_to_be_bytes_32, sig};
-    use sparq_zk_query::statement::{EnvelopeInputs, RevealedInputs, RevealedSignature};
+    use authenticated::record;
+    use sparq_zk::sig;
+    use sparq_zk_query::{
+        envelope_policy::{issuer_encoding, TrustMember},
+        issuer_policy::IssuerPolicy,
+        statement::{EnvelopeInputs, RevealedInputs, RevealedSignature},
+    };
+    // One key signs for two issuers under two verification methods. The
+    // single-credential envelope of this fixture lists only that key.
+    const IDS: [(&str, &str); 2] = [
+        ("urn:issuer:a", "urn:method:a"),
+        ("urn:issuer:b", "urn:method:b"),
+    ];
+    let issue = |source: &str, slot: usize| {
+        let key = sig::SecretKey::from_seed(19);
+        let (issuer, method) = IDS[slot];
+        let mut c =
+            authenticated::canonical_sign_with_key(source, slot as u64, issuer, method, &key);
+        c.issuer_siblings = authenticated::sign(source, 0).issuer_siblings;
+        c
+    };
+    let member = |(issuer, method): (&str, &str), key: &sig::SecretKey| TrustMember {
+        issuer: oxrdf::NamedNode::new(issuer).unwrap(),
+        verification_method: oxrdf::NamedNode::new(method).unwrap(),
+        key: key.public_key(),
+    };
+    let admit = |records: &[RevealedSignature], members: &[TrustMember]| {
+        RevealedInputs::verify(records, &IssuerPolicy::Listed, members).unwrap()
+    };
     let Some(gate) = support::gate(
         "revealed_messages_keys_and_count_are_public_and_bound_to_the_opening",
         &["nargo", "bb"],
@@ -1324,12 +1356,12 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         "ASK {?s <urn:p> ?o}",
         Bounds {
             credentials: 2,
-            quads_per_credential: 4,
+            quads_per_credential: 8,
             rows_per_table: 2,
         },
     )
     .unwrap();
-    let data = vec![authenticated::sign("<urn:a> <urn:p> <urn:o> .", 0)];
+    let data = vec![issue("<urn:a> <urn:p> <urn:o> .", 0)];
     let cells = vec![data[0]
         .cells_with_profile(0, plan.opening_profile())
         .unwrap()];
@@ -1346,7 +1378,14 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     let artifact: Value = serde_json::from_slice(&std::fs::read(artifact).unwrap()).unwrap();
     let layout = Layout::new(&plan);
     layout.audit_authenticated_artifact(&artifact).unwrap();
-    for name in ["revealed_messages", "revealed_keys", "revealed_count"] {
+    for name in [
+        "result_digest",
+        "revealed_messages",
+        "revealed_keys",
+        "revealed_methods",
+        "revealed_issuers",
+        "revealed_count",
+    ] {
         let mut changed = artifact.clone();
         changed["abi"]["parameters"]
             .as_array_mut()
@@ -1376,6 +1415,7 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
         signature_mode: 0,
         result: trace.result,
+        result_digest: [0; 32],
     };
     for (label, key, message) in [
         (
@@ -1385,12 +1425,7 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         ),
         ("key", sig::SecretKey::from_seed(20), message),
     ] {
-        let evidence = RevealedInputs::verify(&[RevealedSignature {
-            key: key.public_key(),
-            message: field_to_be_bytes_32(&message),
-            signature: sig::sign_deterministic(&key, &message),
-        }])
-        .unwrap();
+        let evidence = admit(&[record(&key, &message, IDS[0].1)], &[member(IDS[0], &key)]);
         let words = layout
             .reconstruct_revealed(&plan, &statement, &envelope, &evidence)
             .unwrap();
@@ -1415,16 +1450,11 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     }
     // Keep the valid public message/key while changing only the evidence count.
     let key = sig::SecretKey::from_seed(19);
-    let admitted = RevealedInputs::verify(&[RevealedSignature {
-        key: key.public_key(),
-        message: field_to_be_bytes_32(&message),
-        signature: sig::sign_deterministic(&key, &message),
-    }])
-    .unwrap();
+    let admitted = admit(&[record(&key, &message, IDS[0].1)], &[member(IDS[0], &key)]);
     let mut words = layout
         .reconstruct_revealed(&plan, &statement, &envelope, &admitted)
         .unwrap();
-    let count_word = words.len() - 6;
+    let count_word = words.len() - 10;
     words[count_word] = [0; 32];
     let rebound = sparq_zk_query::statement::binding(&words[..words.len() - 1]).unwrap();
     let mut changed = parse(&input);
@@ -1451,10 +1481,7 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
             "altered revealed signature padding accepted: {field}"
         );
     }
-    let two = vec![
-        data[0].clone(),
-        authenticated::sign("<urn:b> <urn:p> <urn:o> .", 1),
-    ];
+    let two = vec![data[0].clone(), issue("<urn:b> <urn:p> <urn:o> .", 1)];
     let cells = two
         .iter()
         .enumerate()
@@ -1469,60 +1496,84 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     )
     .unwrap();
     driver.execute(&input, "revealed_two_honest").unwrap();
-    let evidence = two
-        .iter()
-        .map(|c| RevealedSignature {
-            key: c.issuer,
-            message: field_to_be_bytes_32(&c.signed_message().unwrap()),
-            signature: c.credential.signature,
-        })
-        .collect::<Vec<_>>();
+    let evidence = RevealedSignature::collect(&two, &IssuerPolicy::Listed).unwrap();
     let statement = Statement {
         request_digest: [7; 32],
         input_commitment: sparq_zk_query::credential::dataset_commitment(&two, [3; 32]).unwrap(),
         signature_mode: 0,
         result: trace.result,
+        result_digest: [0; 32],
     };
-    for label in ["message", "key", "order"] {
+    let trusted = sig::SecretKey::from_seed(19);
+    for (label, diagnostic) in [
+        ("message", None),
+        ("key", None),
+        ("order", None),
+        // Both records hold the same key, so only the identifiers differ.
+        ("identifiers", Some("revealed credential method")),
+        ("issuers", Some("revealed credential issuer")),
+    ] {
         let mut signatures = evidence.clone();
+        let mut members = IDS.map(|ids| member(ids, &trusted));
         match label {
             "message" => {
-                let key = sig::SecretKey::from_seed(19);
                 let message = two[1].signed_message().unwrap() + sparq_merkle_suite::Fr::from(1u64);
-                signatures[1].message = field_to_be_bytes_32(&message);
-                signatures[1].signature = sig::sign_deterministic(&key, &message);
+                signatures[1] = record(&trusted, &message, IDS[1].1);
             }
             "key" => {
                 let key = sig::SecretKey::from_seed(20);
-                signatures[1].key = key.public_key();
-                signatures[1].signature =
-                    sig::sign_deterministic(&key, &two[1].signed_message().unwrap());
+                members[1] = member(IDS[1], &key);
+                signatures[1] = record(&key, &two[1].signed_message().unwrap(), IDS[1].1);
             }
-            _ => signatures.swap(0, 1),
+            "order" => signatures.swap(0, 1),
+            "identifiers" => {
+                let [first, second] = &mut signatures[..] else {
+                    unreachable!()
+                };
+                std::mem::swap(&mut first.identifiers, &mut second.identifiers);
+            }
+            _ => {
+                let [first, second] = &mut members;
+                std::mem::swap(&mut first.issuer, &mut second.issuer);
+            }
         }
-        let admitted = RevealedInputs::verify(&signatures).unwrap();
+        let admitted = admit(&signatures, &members);
         let words = layout
             .reconstruct_revealed(&plan, &statement, &envelope, &admitted)
             .unwrap();
         let mut changed = parse(&input);
-        changed["revealed_messages"] = json!(signatures
-            .iter()
-            .map(|s| sparq_zk_query::statement::hex(s.message))
-            .collect::<Vec<_>>());
-        changed["revealed_keys"] = json!(signatures
-            .iter()
-            .map(|s| sparq_zk::field::field_to_hex(
-                &sparq_merkle_suite::metadata::key_cell(&s.key).unwrap().enc
-            ))
-            .collect::<Vec<_>>());
+        // The four blocks precede the binding, two slots each.
+        let blocks = &words[words.len() - 9..words.len() - 1];
+        for (name, block) in [
+            "revealed_messages",
+            "revealed_keys",
+            "revealed_methods",
+            "revealed_issuers",
+        ]
+        .into_iter()
+        .zip(blocks.chunks(2))
+        {
+            let block: Vec<_> = block
+                .iter()
+                .map(|w| sparq_zk_query::statement::hex(*w))
+                .collect();
+            changed[name] = json!(block);
+        }
+        for (slot, (issuer, _)) in IDS.iter().enumerate() {
+            if label == "issuers" {
+                let own = issuer_encoding(&oxrdf::NamedNode::new(*issuer).unwrap()).unwrap();
+                assert_ne!(blocks[6 + slot], own);
+            }
+        }
         changed["statement_binding"] =
             json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
-        assert!(
-            driver
-                .execute(&render(&changed), "revealed_later_slot")
-                .is_err(),
-            "altered later revealed {label} accepted"
-        );
+        let error = driver
+            .execute(&render(&changed), "revealed_later_slot")
+            .expect_err(label)
+            .to_string();
+        if let Some(diagnostic) = diagnostic {
+            assert!(error.contains(diagnostic), "{label}: {error}");
+        }
     }
     support::complete(gate);
 }
@@ -1544,7 +1595,8 @@ fn canonical_envelope_program_keeps_raw_evidence_outside_sealed_views() {
             rows_per_table: 2,
         },
     )
-    .unwrap().with_opening_profile(sparq_zk_query::capacity::OpeningProfile::LongObjects);
+    .unwrap()
+    .with_opening_profile(sparq_zk_query::capacity::OpeningProfile::LongObjects);
     let package = sparq_zk_query::codegen::generate_enveloped(&plan).unwrap();
     assert_eq!(
         package.files,
@@ -1574,17 +1626,38 @@ fn canonical_envelope_program_keeps_raw_evidence_outside_sealed_views() {
     assert!(Layout::new(&plan)
         .audit_authenticated_artifact(&missing)
         .is_err());
-    let policy=authenticated::canonical_policy();
+    let policy = authenticated::canonical_policy();
     for property in [
-        "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> <urn:not-a-time> .".to_string(),
-        format!("<urn:credential> <https://www.w3.org/2018/credentials#validUntil> \"{}\" .", "x".repeat(80)),
+        "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> <urn:not-a-time> ."
+            .to_string(),
+        format!(
+            "<urn:credential> <https://www.w3.org/2018/credentials#validUntil> \"{}\" .",
+            "x".repeat(80)
+        ),
     ] {
-        let data=[authenticated::canonical_sign(&property,0)];
-        let dataset=sparq_zk_query::credential::assemble_issuer_dataset(&data,&policy.trust_members,[7;32]).unwrap();
-        let trace=sparq_zk_query::interp::evaluate_dataset(&plan,&dataset,&SuiteEncoder).unwrap();
-        let input=sparq_zk_query::witness::prover_toml_enveloped(&plan,&data,&trace,[7;32],[3;32],
-            sparq_zk_query::witness::EnvelopeInput{policy:&policy,evidence:&Default::default(),revealed:None}).unwrap();
-        driver.execute(&input,"unrequested_validity").unwrap();
+        let data = [authenticated::canonical_sign(&property, 0)];
+        let dataset = sparq_zk_query::credential::assemble_issuer_dataset(
+            &data,
+            &policy.trust_members,
+            [7; 32],
+        )
+        .unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let input = sparq_zk_query::witness::prover_toml_enveloped(
+            &plan,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            sparq_zk_query::witness::EnvelopeInput {
+                policy: &policy,
+                evidence: &Default::default(),
+                revealed: None,
+            },
+        )
+        .unwrap();
+        driver.execute(&input, "unrequested_validity").unwrap();
     }
     support::complete(gate);
 }
@@ -1611,7 +1684,11 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
             rows_per_table: 2,
         },
     )
-    .unwrap().with_envelope_features(sparq_zk_query::plan::EnvelopeFeatures {status:true,..Default::default()});
+    .unwrap()
+    .with_envelope_features(sparq_zk_query::plan::EnvelopeFeatures {
+        status: true,
+        ..Default::default()
+    });
     let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -1883,14 +1960,14 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
     ) else {
         return;
     };
-    use sparq_zk::field::field_to_be_bytes_32;
     use sparq_zk_query::{
         answer::Answer,
-        credential::{assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        credential::{
+            assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS,
+        },
         interp::{evaluate_dataset, ResultValue},
         plan::{Operator, Parameter, Slot},
         plan_closed::ClosedOperator,
-        statement::{RevealedInputs, RevealedSignature},
         witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
     let policy = authenticated::canonical_policy();
@@ -1898,12 +1975,7 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         "<urn:a> <urn:p> <urn:o> .",
         0,
     )];
-    let revealed = RevealedInputs::verify(&[RevealedSignature {
-        key: data[0].issuer,
-        message: field_to_be_bytes_32(&data[0].signed_message().unwrap()),
-        signature: data[0].credential.signature,
-    }])
-    .unwrap();
+    let revealed = authenticated::admit(&data);
     let digest = [7; 32];
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
     let document = &data[0].credential.document;
@@ -1959,7 +2031,11 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
         let answer = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).unwrap();
-        assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result, "{query}");
+        assert_eq!(
+            answer.encode_for_plan(&plan).unwrap(),
+            trace.witness_result(&plan).unwrap(),
+            "{query}"
+        );
         match answer {
             Answer::Construct { .. } => panic!("expected SELECT or ASK"),
             Answer::Ask(value) => assert_eq!(Some(value), ask, "{query}"),
@@ -2198,14 +2274,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     driver.execute(&input, "canonical_honest").unwrap();
-    let revealed = sparq_zk_query::statement::RevealedInputs::verify(&[
-        sparq_zk_query::statement::RevealedSignature {
-            key: data[0].issuer,
-            message: field_to_be_bytes_32(&data[0].signed_message().unwrap()),
-            signature: data[0].credential.signature,
-        },
-    ])
-    .unwrap();
+    let revealed = authenticated::admit(&data);
     let revealed_input = prover_toml_enveloped(
         &plan,
         &data,
@@ -2228,6 +2297,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
         signature_mode: 0,
         result: trace.result.clone(),
+        result_digest: [0; 32],
     };
     let envelope = envelope_policy::derive(&policy).unwrap().into();
     let reject = |tag,
@@ -2361,8 +2431,8 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         ("status purpose row", "purpose_row", unrelated_purpose),
         ("status property capacity", "list_row", 16),
     ] {
-        let mut changed=parsed.clone();
-        changed["envelope_0"]["status"][0][field]=json!(row);
+        let mut changed = parsed.clone();
+        changed["envelope_0"]["status"][0][field] = json!(row);
         controls.push((name, changed));
     }
     let other_holder = sig::SecretKey::from_seed(29);

@@ -164,9 +164,12 @@ public-policy consumer. It accumulates holder coverage before checking holder
 signatures and passes the returned issuer to `append_verified_issuer`.
 `authenticate_profile_bounded_mode` returns the same opaque suite opening for
 later envelope checks. It calls the shared Schnorr verifier in hidden mode;
-revealed mode binds the opening's message and suite signer encoding to public
-inputs and requires the unused signature witness to be zero. Global mode flags
-bind the revealed count and inactive-slot padding. Legacy hidden-only wrappers
+revealed mode binds the opening's message, suite signer encoding and covered
+verification method to the slot's public `RevealedWords` and requires the unused
+signature witness to be zero. The envelope consumer binds the fourth word to the
+issuer that it checked. Global mode flags bind the revealed count and the padding
+of all four blocks. The statement binder also folds the 32 result-digest bytes,
+which no other constraint reads. Legacy hidden-only wrappers
 retain their existing signatures. The native `Compiler` and Node API support both
 modes. The query crate rebuilds the public layout from the stored request and checks
 revealed signatures on the host. `ops_core_expr::temporal_payload` is the shared

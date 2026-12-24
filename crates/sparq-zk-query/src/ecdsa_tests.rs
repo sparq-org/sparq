@@ -113,7 +113,7 @@ fn equivalent_signatures_still_identify_one_document() {
     let second = other.open(BYTES, &leaves).unwrap();
     assert_ne!(first.disclosure.signature, second.disclosure.signature);
     assert_eq!(
-        verify_disclosures(&[first.disclosure, second.disclosure]).unwrap_err(),
+        verify_disclosures(&[first.disclosure, second.disclosure], &[member]).unwrap_err(),
         Error::DuplicateCredential
     );
     let plan = lower(
@@ -422,7 +422,7 @@ fn rdfc_identity_uses_the_document_even_when_created_changes() {
         <Word>::from(Sha256::digest(first.document.as_bytes()))
     );
     assert_eq!(
-        verify_disclosures(&[a, b]).unwrap_err(),
+        verify_disclosures(&[a, b], std::slice::from_ref(&member)).unwrap_err(),
         Error::DuplicateCredential
     );
     assert!(matches!(
@@ -439,7 +439,7 @@ fn rdfc_identity_uses_the_document_even_when_created_changes() {
     let pair = [first.clone(), other];
     let good = open(&pair_plan(), &leaves, &pair, [3; 32]).unwrap();
     let signatures: Vec<_> = good.openings.iter().map(|o| o.disclosure.clone()).collect();
-    verify_disclosures(&signatures).unwrap();
+    verify_disclosures(&signatures, std::slice::from_ref(&member)).unwrap();
 
     let (other, other_member) = issue("urn:j", 1, "urn:vc", "urn:claim");
     open(
@@ -519,14 +519,18 @@ fn rdfc_admission_in_generated_program() {
         second.disclosure.hash_data = hash_data(&c.document, &c.proof_config);
         let sig = Signature::from_slice(&c.signature).unwrap();
         second.normalized = sig.normalize_s().unwrap_or(sig).to_bytes().into();
-        let mut inputs = RevealedInputs {
-            messages: vec![],
-            keys: vec![],
-        };
+        let mut inputs = RevealedInputs::default();
         for o in &data.openings {
             let key = o.disclosure.verify().unwrap();
-            inputs.messages.push(o.disclosure.message());
-            inputs.keys.push(suite::field_bytes(key_word(&key)));
+            let method = &o.disclosure.identifiers.verification_method;
+            inputs
+                .push(
+                    o.disclosure.message(),
+                    suite::field_bytes(key_word(&key)),
+                    method,
+                    &o.issuer,
+                )
+                .unwrap();
         }
         data.commitment = commit_messages(&inputs.messages, [3; 32]);
         for revealed in [false, true] {
@@ -551,6 +555,54 @@ fn rdfc_admission_in_generated_program() {
                 result.unwrap();
             }
         }
+    }
+
+    // One key signs for two issuers under two verification methods. Each
+    // record's method and issuer must be those of its own slot.
+    let (first, a) = issue("urn:i", 1, "urn:vc", "urn:claim");
+    let (second, b) = issue("urn:j", 1, "urn:vc", "urn:claim");
+    assert_eq!(a.key, b.key);
+    let members = [a, b];
+    let set =
+        canonical_set_root(&[members[0].digest().unwrap(), members[1].digest().unwrap()]).unwrap();
+    envelope.issuer_root = set.root;
+    envelope.issuer_depth = set.depth;
+    let pair = [first, second];
+    let data = open(&plan, &set.members, &pair, [3; 32]).unwrap();
+    let records: Vec<_> = data.openings.iter().map(|o| o.disclosure.clone()).collect();
+    let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
+    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+    let execute = |inputs: &RevealedInputs, name: &str| {
+        let revealed = Some(inputs);
+        let input =
+            witness::render_ecdsa(&plan, &data, &trace, [7; 32], [3; 32], &envelope, revealed)
+                .unwrap();
+        driver.execute(&input, name)
+    };
+    let honest = verify_disclosures(&records, &members).unwrap();
+    execute(&honest, "two_issuers").unwrap();
+    let mut exchanged = records.clone();
+    let [x, y] = &mut exchanged[..] else {
+        unreachable!()
+    };
+    std::mem::swap(&mut x.identifiers, &mut y.identifiers);
+    // The key resolves both ways, so only the opening tells the slots apart.
+    let exchanged = verify_disclosures(&exchanged, &members).unwrap();
+    assert_eq!(exchanged.keys, honest.keys);
+    let mut methods = honest.clone();
+    methods.methods.reverse();
+    let mut issuers = honest.clone();
+    issuers.issuers.reverse();
+    for (name, inputs) in [
+        ("exchanged", exchanged),
+        ("methods", methods),
+        ("issuers", issuers),
+    ] {
+        let err = execute(&inputs, name).unwrap_err();
+        assert!(
+            matches!(&err, DriverError::Tool{tool,stderr} if tool=="nargo execute" && stderr.contains("RDFC disclosure")),
+            "{name}: {err}"
+        );
     }
     crate::support::complete(gate);
 }
