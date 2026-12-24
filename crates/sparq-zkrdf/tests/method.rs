@@ -1647,6 +1647,31 @@ fn overlapping_issuers_can_both_be_required_for_different_rows() {
 }
 
 #[test]
+fn a_blank_node_label_stays_within_one_basic_graph_pattern() {
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        for split in ["BIND(1 AS ?k)", "VALUES ?k { 1 }"] {
+            let body = format!("{{ _:p <urn:role> ?r . {split} _:p <urn:clearance> ?c }}");
+            for head in ["SELECT ?r ?c", "CONSTRUCT { ?r <urn:has> ?c }"] {
+                let query = format!("{head} {body}");
+                assert_eq!(
+                    profile.declaration().admit(&query),
+                    Err(Error::UnsupportedQuery),
+                    "{query}"
+                );
+            }
+        }
+        for query in [
+            "SELECT ?r ?c { _:p <urn:role> ?r . FILTER(?r >= 1) _:p <urn:clearance> ?c }",
+            "SELECT ?r ?c { _:p <urn:role> ?r . BIND(1 AS ?k) _:q <urn:clearance> ?c }",
+            "SELECT ?r ?c { [] <urn:role> ?r . BIND(1 AS ?k) [] <urn:clearance> ?c }",
+            "CONSTRUCT { _:p <urn:has> ?c } { _:p <urn:role> ?r ; <urn:clearance> ?c }",
+        ] {
+            assert_eq!(profile.declaration().admit(query), Ok(()), "{query}");
+        }
+    }
+}
+
+#[test]
 fn filters_require_a_local_binding_in_every_active_branch() {
     let key = SecretKey::generate();
     let docs = [(&key, record(20))];
