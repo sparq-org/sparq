@@ -783,3 +783,30 @@ fn refused_root_swap_twice_preserves_all_data_on_reopen() {
     assert!(has(&Graph::open(&dir).unwrap(), "after-refusals"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A swap puts the new base in place with the group and permissions of the directory it
+/// replaces.
+#[cfg(unix)]
+#[test]
+fn a_swap_keeps_the_directorys_permissions() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    let root = scratch("mode");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    let mode = || dir.metadata().unwrap().mode() & 0o7777;
+    // Another group where the test may give one (as root); its own otherwise.
+    let _ = chown(&dir, None, Some(12345));
+    let group = dir.metadata().unwrap().gid();
+    for expected in [0o700, 0o770] {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(expected)).unwrap();
+        g.compact().unwrap();
+        assert_eq!(mode(), expected, "compact: {:o}", mode());
+        let fresh = g.fork();
+        g.restore_in_place(fresh).unwrap();
+        assert_eq!(mode(), expected, "restore: {:o}", mode());
+        assert_eq!(dir.metadata().unwrap().gid(), group);
+    }
+    drop(g);
+    assert_intact(&dir);
+    std::fs::remove_dir_all(&root).ok();
+}

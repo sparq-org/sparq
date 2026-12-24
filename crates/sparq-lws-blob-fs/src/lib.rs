@@ -287,7 +287,12 @@ fn sync_file(file: &File, _path: &Path) -> io::Result<()> {
 }
 
 fn ensure_dir(path: &Path) -> io::Result<()> {
-    match fs::create_dir(path) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    // Owner-only when created here; an existing directory keeps its mode.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             ensure_dir(path.parent().ok_or(e)?)?;

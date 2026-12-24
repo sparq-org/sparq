@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::{append_dir, sha_hex, sparql, Lifecycle};
 use super::{
-    engine_err, graph_blob_keys, graph_children, graph_meta, graph_reclaiming, refuse_frozen,
-    EmbeddedSparqClient, Graph, SparqError,
+    engine_err, graph_blob_keys, graph_children, graph_meta, graph_reclaiming, owner_only_dirs,
+    refuse_frozen, EmbeddedSparqClient, Graph, SparqError,
 };
 
 #[derive(Debug)]
@@ -24,7 +24,7 @@ impl EmbeddedSparqClient {
     /// Open the native `index/` and load all retained snapshot pins under its
     /// writer lock. Call after validating the data directory's format marker.
     pub fn open_data_dir(data: &Path) -> io::Result<Self> {
-        let graph = Graph::open_or_create(&data.join("index"), &Graph::new())?;
+        let graph = open_index(data)?;
         let snapshots = Snapshots::load(data)?;
         Self::with_lifecycle(
             graph,
@@ -100,6 +100,40 @@ impl EmbeddedSparqClient {
         }
         Ok((graph, keys))
     }
+}
+
+/// Open or create `<data>/index`, owner-only when this call creates it.
+fn open_index(data: &Path) -> io::Result<Graph> {
+    let index = data.join("index");
+    #[cfg(unix)]
+    let fresh = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The index, and where a swap stages its replacement. The core creates each one's
+        // lock file beside it with the default mode, unless it is there already.
+        let mut fresh = true;
+        for name in ["index", "index.compact-new", "index.compact-old"] {
+            fresh &= fs::symlink_metadata(data.join(name)).is_err();
+            // Best effort: the core reports a lock it needs and cannot create.
+            let _ = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(data.join(format!("{name}.lock")));
+        }
+        fresh
+    };
+    let graph = Graph::open_or_create(&index, &Graph::new())?;
+    // Narrowed under the lock rather than created ahead of it: an empty directory at this
+    // path could hide the staging of a swap another process is part way through.
+    #[cfg(unix)]
+    if fresh {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&index)?.permissions().mode() & !0o077;
+        if let Err(error) = fs::set_permissions(&index, PermissionsExt::from_mode(mode)) {
+            eprintln!("  WARNING: cannot make the index directory owner-only: {error}");
+        }
+    }
+    Ok(graph)
 }
 
 /// The keys whose bytes an image of `graph` needs. Cleaning up a reclaimed document
@@ -194,7 +228,7 @@ impl Snapshots {
 
     fn publish(&self, keys: HashSet<String>) -> io::Result<String> {
         let root = self.data.join("snapshots");
-        match fs::create_dir(&root) {
+        match owner_only_dirs().create(&root) {
             Ok(()) => File::open(&self.data)?.sync_all()?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_dir(&root)?,
             Err(e) => return Err(e),
@@ -212,7 +246,7 @@ impl Snapshots {
             ));
         }
         let stage = root.join(format!("{PENDING}{id}"));
-        fs::create_dir(&stage)?;
+        owner_only_dirs().create(&stage)?;
         let result = (|| {
             // The compacted tree includes mutable journals. A hard link would
             // allow later commits to change the retained image.
@@ -258,7 +292,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn copy_index(source: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir(dest)?;
+    owner_only_dirs().create(dest)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let kind = entry.file_type()?;

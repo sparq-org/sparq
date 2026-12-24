@@ -315,6 +315,16 @@ impl Drop for GraphActor {
     }
 }
 
+/// A builder of owner-only storage directories: mode `0700` on Unix, the platform's default
+/// elsewhere. A directory that already exists keeps the mode its operator gave it.
+pub fn owner_only_dirs() -> std::fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+}
+
 /// Directories this save created, removed when empty unless the snapshot uses them.
 #[derive(Default)]
 struct SaveDirectories(Vec<std::path::PathBuf>);
@@ -327,7 +337,7 @@ impl SaveDirectories {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.create(parent)?;
         }
-        match std::fs::create_dir(path) {
+        match owner_only_dirs().create(path) {
             Ok(()) => self.0.push(path.to_path_buf()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
             Err(e) => return Err(e),

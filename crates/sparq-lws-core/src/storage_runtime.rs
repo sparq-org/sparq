@@ -405,6 +405,8 @@ impl StorageConfig {
             use sparq_lws_core::store::EmbeddedSparqClient;
             if let Some(data) = data_dir {
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
+                #[cfg(unix)]
+                warn_if_open_to_others(&data)?;
                 let client = open_with_retry(&data.join("index"), wait, || {
                     EmbeddedSparqClient::open_data_dir(&data)
                 })?;
@@ -590,6 +592,22 @@ fn open_with_retry<T>(
     }
 }
 
+/// Report a data directory its operator left open to every user, without changing it. Group
+/// access is expected: Kubernetes grants it on a volume root through `fsGroup`.
+#[cfg(all(unix, feature = "embedded-sparq"))]
+fn warn_if_open_to_others(data: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(data)?.permissions().mode() & 0o7777;
+    if mode & 0o007 != 0 {
+        eprintln!(
+            "  WARNING: the data directory {} is accessible by other users (mode {mode:04o}); \
+             remove their access with chmod o-rwx",
+            data.display()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "embedded-sparq")]
 fn prepare_format(
     data: &std::path::Path,
@@ -599,7 +617,9 @@ fn prepare_format(
     use std::fs;
 
     const FORMAT: &[u8] = b"{\"schema\":1,\"index\":{\"major\":1},\"blobs\":{\"major\":1}}\n";
-    fs::create_dir_all(data)?;
+    sparq_lws_core::store::embedded::owner_only_dirs()
+        .recursive(true)
+        .create(data)?;
     let marker = data.join("format.json");
     match fs::read(&marker) {
         Ok(bytes) => return validate_format(&bytes, encrypted, blob_url).map(|_| ()),
