@@ -291,7 +291,7 @@ export const SPECS: Spec[] = [
     date: "2026-12-24",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "How a Model Context Protocol server gives an AI application access to a Solid storage: discovery of the endpoint from the storage description, tool names and JSON Schemas, access decisions that take both the user's WebID and the client identifier, audience-bound tokens that are never passed on, etag preconditions on writes, and errors that do not reveal unreadable resources. Reading is mandatory; writing, SPARQL query, SPARQL Update and notifications are optional classes. A proposal: sparq-mcp implements parts of it and claims no conformance.",
+      "How a Model Context Protocol server gives an AI application access to a Solid storage: discovery of the endpoint from the storage description, tool names and JSON Schemas, access decisions that take both the user's WebID and the client identifier, audience-bound tokens that are never passed on, optional etag preconditions on writes, and errors that do not reveal unreadable resources. Reading is mandatory; writing, concurrency control, SPARQL query, SPARQL Update and notifications are optional classes. A proposal: sparq-mcp implements parts of it and claims no conformance.",
   },
   // [GPT-5.6] sq-tag1q.4 — publish the greenfield SPARQL-CRDT proposal through /specs.
   {

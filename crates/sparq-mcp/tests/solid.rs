@@ -5,11 +5,11 @@
 //! Load-bearing invariants (each would flip red under the matching mutation):
 //! - **Existence non-disclosure (ERR-3)**: the error for an EXISTING document the
 //!   session may not read is byte-identical to the error for a NONEXISTENT one.
-//! - **Data-derived containment (READ-4)**: `container_list` returns exactly the
+//! - **Data-derived containment (READ-3)**: `container_list` returns exactly the
 //!   stored `ldp:contains` members — including one whose IRI lives OUTSIDE the
 //!   container's path — and omits a stored document that has no containment triple
 //!   (an IRI-path-guessing implementation would get both wrong).
-//! - **Shared dataset (READ-5)**: a `resource_put` is immediately visible to the
+//! - **Shared dataset (READ-4)**: a `resource_put` is immediately visible to the
 //!   SPARQL `query` tool, and vice-versa surfaces cannot disagree.
 //! - **Write gating (WRITE-1)**: with `allow_update = false` the mutating tools are
 //!   neither advertised nor callable.
@@ -714,7 +714,7 @@ fn resource_put_create_links_containment_and_is_visible_to_query() {
         "created doc must be contained: {text}"
     );
 
-    // Shared dataset (READ-5): the SPARQL tool sees the new document immediately.
+    // Shared dataset (READ-4): the SPARQL tool sees the new document immediately.
     let (text, is_err) = tool(
         &mut s,
         "query",

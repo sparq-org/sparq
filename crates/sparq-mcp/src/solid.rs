@@ -15,10 +15,10 @@
 //!   opts into the authorized union with the reserved `FROM` IRI (the
 //!   `solid-sparql-query` semantics `sparq-solid` implements).
 //! - `resource_get` (`Read` class) — one pod document, served from the SAME dataset the
-//!   `query` tool evaluates over (READ-5: the two read surfaces cannot disagree).
+//!   `query` tool evaluates over (READ-4: the two read surfaces cannot disagree).
 //! - `container_list` (`Read` class) — the direct `ldp:contains` members of one container,
 //!   derived ONLY from stored containment triples in the container's own graph — never
-//!   from IRI-path guessing (READ-4) — and filtered to the members the session may
+//!   from IRI-path guessing (READ-3) — and filtered to the members the session may
 //!   read, so an unreadable member is not disclosed (gh #5287).
 //! - `introspect`, `shapes`, `stats` (further tools, EXTRA-1) — the schema/statistics tools, mined from
 //!   the session's authorized projection rather than the whole pod. sq-8n6iv
@@ -1020,7 +1020,7 @@ impl SolidMcpServer {
         self.store.graph().named_graph_index(term)
     }
 
-    /// `resource_get`: serve one document from the shared dataset (READ-5), with
+    /// `resource_get`: serve one document from the shared dataset (READ-4), with
     /// existence non-disclosure (ERR-3).
     fn tool_resource_get(&self, args: &Value) -> Result<String, String> {
         let url = arg_str(args, "url")?;
@@ -1050,7 +1050,7 @@ impl SolidMcpServer {
     /// The N-Triples representation of one pod document — what the `resources/read`
     /// RESOURCE surface serves (MCP has no per-request `accept`, so it is not negotiable
     /// there). It is the SAME rendering of the SAME triples the `resource_get` TOOL
-    /// serves by default, so the two surfaces cannot disagree (READ-5, NOTIFY-1).
+    /// serves by default, so the two surfaces cannot disagree (READ-4, NOTIFY-1).
     fn document_ntriples(&self, url: &str) -> Result<String, String> {
         self.document_as(url, Representation::NTriples)
     }
@@ -1075,9 +1075,9 @@ impl SolidMcpServer {
     }
 
     /// `container_list`: direct `ldp:contains` members from the container's OWN stored
-    /// graph — data-derived, never IRI-path guessing (READ-4).
+    /// graph — data-derived, never IRI-path guessing (READ-3).
     ///
-    /// A member is listed only when `resource_get` would serve it (READ-4, gh #5287): the
+    /// A member is listed only when `resource_get` would serve it (READ-3, gh #5287): the
     /// session may read it AND it is a stored document. The second half matters because
     /// the authorization view also grants inherited modes to STRUCTURAL container
     /// prefixes that have no document of their own; listing such a prefix would reveal

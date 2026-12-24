@@ -113,7 +113,7 @@ prompt is refused, never rendered around unvalidated text.
 `SolidMcpServer` serves a **`sparq_solid::PodStore`** (one named graph per pod document
 + a materialized WAC/ACP authorization view), bound to ONE authenticated session fixed
 at construction — the MCP-Solid proposal draft's local-trusted-agent deployment mode
-(`site/specs/mcp-solid.typ`; its status section lists what is not implemented). Tools:
+(`site/specs/mcp-solid.typ`; its status section lists the main missing features). Tools:
 Directory-backed input keeps its durable store: the `update` tool journals writes that
 survive reopening. Resource-slot tools (`resource_put`, `resource_delete`, and
 `container_create`, including ACL slot edits) return a clear error on such stores;

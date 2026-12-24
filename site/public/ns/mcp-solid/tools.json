@@ -40,7 +40,7 @@
             },
             "etag": {
               "type": "string",
-              "description": "Validator of the resource state that was read."
+              "description": "Validator of the resource state that was read. Present if the server has the Concurrency class."
             },
             "content": {
               "type": "string",
@@ -54,8 +54,7 @@
           },
           "required": [
             "url",
-            "content_type",
-            "etag"
+            "content_type"
           ],
           "oneOf": [
             {
@@ -110,7 +109,7 @@
             },
             "etag": {
               "type": "string",
-              "description": "Validator of the container state that was listed."
+              "description": "Validator of the container state that was listed. Present if the server has the Concurrency class."
             },
             "members": {
               "type": "array",
@@ -141,7 +140,6 @@
           },
           "required": [
             "url",
-            "etag",
             "members"
           ]
         },
@@ -156,7 +154,7 @@
       "definition": {
         "name": "resource_put",
         "title": "Create or replace a resource",
-        "description": "Create one resource, or replace one resource whose etag is known. Without if_match, the call only creates.",
+        "description": "Create one resource, or replace one. Without if_match, the call only creates.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -180,7 +178,7 @@
             },
             "if_match": {
               "type": "string",
-              "description": "The etag of the state to replace. Omit it to create."
+              "description": "The etag of the state to replace, or * if the server does not have the Concurrency class. Omit it to create."
             }
           },
           "required": [
@@ -203,13 +201,17 @@
             },
             "etag": {
               "type": "string",
-              "description": "Validator of the resource state after this call."
+              "description": "Validator of the state that this call produced. Only a server with the Concurrency class returns it."
+            },
+            "concurrency_checked": {
+              "type": "boolean",
+              "description": "Whether the server compared and changed the state in one atomic step. If false, a concurrent change may have been lost."
             }
           },
           "required": [
             "url",
             "created",
-            "etag"
+            "concurrency_checked"
           ]
         },
         "annotations": {
@@ -225,7 +227,7 @@
       "definition": {
         "name": "resource_delete",
         "title": "Delete a resource",
-        "description": "Delete one resource or one empty container whose etag is known.",
+        "description": "Delete one resource or one empty container.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -236,7 +238,7 @@
             },
             "if_match": {
               "type": "string",
-              "description": "The etag of the state to delete."
+              "description": "The etag of the state to delete, or * if the server does not have the Concurrency class."
             }
           },
           "required": [
@@ -252,10 +254,15 @@
               "type": "string",
               "format": "uri",
               "description": "The resource that was deleted."
+            },
+            "concurrency_checked": {
+              "type": "boolean",
+              "description": "Whether the server compared and changed the state in one atomic step. If false, a concurrent change may have been lost."
             }
           },
           "required": [
-            "url"
+            "url",
+            "concurrency_checked"
           ]
         },
         "annotations": {
@@ -296,12 +303,16 @@
             },
             "etag": {
               "type": "string",
-              "description": "Validator of the resource state after this call."
+              "description": "Validator of the state that this call produced. Only a server with the Concurrency class returns it."
+            },
+            "concurrency_checked": {
+              "type": "boolean",
+              "description": "Whether the server compared and changed the state in one atomic step. If false, a concurrent change may have been lost."
             }
           },
           "required": [
             "url",
-            "etag"
+            "concurrency_checked"
           ]
         },
         "annotations": {
@@ -317,7 +328,7 @@
       "definition": {
         "name": "query",
         "title": "Query the storage",
-        "description": "Evaluate one read-only SPARQL query over the resources the caller may read. Each RDF resource is a named graph and the default graph is empty.",
+        "description": "Evaluate one read-only SPARQL query over the resources the caller may read. Each RDF resource is a named graph. Without a FROM clause the default graph is empty.",
         "inputSchema": {
           "type": "object",
           "properties": {
