@@ -31,6 +31,8 @@ mod checkpoint;
 #[cfg(feature = "mmap")]
 mod child_base;
 #[cfg(feature = "mmap")]
+mod staged_sync;
+#[cfg(feature = "mmap")]
 mod named_append;
 #[cfg(feature = "mmap")]
 mod group;
@@ -5391,7 +5393,8 @@ impl FreshFile {
     /// Makes the written bytes durable and puts them at the target path: sync the file
     /// (`fsync`, or `FlushFileBuffers` on Windows), [`publish_rename`] it over the target, then
     /// [`fsync_dir`] the directory. Every publication error is returned; removing the temporary
-    /// file after a failure is best effort.
+    /// file after a failure is best effort. In a staged base the syncs wait for its barrier
+    /// ([`staged_sync`]).
     pub(crate) fn commit(self) -> std::io::Result<()> {
         self.commit_with(publish_rename)
     }
@@ -5415,14 +5418,16 @@ impl FreshFile {
             },
             _ => file,
         };
-        if let Err(e) = file.sync_all() {
-            drop(file);
-            std::fs::remove_file(&self.tmp).ok();
-            return Err(e);
+        if !staged_sync::covers_file(&self.path) {
+            if let Err(e) = file.sync_all() {
+                drop(file);
+                std::fs::remove_file(&self.tmp).ok();
+                return Err(e);
+            }
+            #[cfg(test)]
+            crash::synced(&self.tmp);
+            fault_point("file-synced", &self.path)?;
         }
-        #[cfg(test)]
-        crash::synced(&self.tmp);
-        fault_point("file-synced", &self.path)?;
         drop(file);
         if let Err(e) = publish(&self.tmp, &self.path) {
             std::fs::remove_file(&self.tmp).ok();
@@ -5513,7 +5518,8 @@ fn fsync_file(path: &std::path::Path) -> std::io::Result<()> {
 
 /// (review 1593) fsync a DIRECTORY so a rename of (or into) it is durable. An absent
 /// directory is accepted; all other open errors and every sync error are returned,
-/// including `InvalidInput` from a filesystem that cannot sync a directory.
+/// including `InvalidInput` from a filesystem that cannot sync a directory. In a staged base
+/// the sync waits for its barrier ([`staged_sync`]).
 ///
 /// On Windows there is nothing to do: a directory cannot be synced through a plain handle
 /// (opening one needs `FILE_FLAG_BACKUP_SEMANTICS`), and the renames that need it are made
@@ -5526,6 +5532,9 @@ fn fsync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
 /// See the Windows variant above.
 #[cfg(all(feature = "mmap", not(windows)))]
 fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if staged_sync::covers_dir(dir) {
+        return Ok(());
+    }
     match std::fs::File::open(dir) {
         Ok(f) => {
             f.sync_all()?;
@@ -6251,9 +6260,13 @@ fn publish_named_manifest(
     write_named_manifest(dir, entries, next_slot)
 }
 
-/// Syncs child trees, the named container, and regular root files in order.
+/// Syncs child trees, the named container, and regular root files in order. In a staged base
+/// all of them wait for its barrier ([`staged_sync`]).
 #[cfg(feature = "mmap")]
 fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std::io::Result<()> {
+    if staged_sync::covers_dir(root) {
+        return Ok(());
+    }
     for tree in trees {
         fsync_tree(tree)?;
     }
@@ -6265,9 +6278,13 @@ fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std
     fsync_files_in(root)
 }
 
-/// Syncs every regular file directly inside the directory, then the directory.
+/// Syncs every regular file directly inside the directory, then the directory, unless the
+/// barrier of a staged base covers them ([`staged_sync`]).
 #[cfg(feature = "mmap")]
 fn fsync_files_in(dir: &std::path::Path) -> std::io::Result<()> {
+    if staged_sync::covers_dir(dir) {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -7050,6 +7067,8 @@ where
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
     create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
+    // From here to `finish`, every sync below `new_dir` is left to one barrier (`staged_sync`).
+    let sync = staged_sync::StagedSync::begin(&new_dir).map_err(unchanged)?;
     write_marker(&new_dir, role, &id).map_err(unchanged)?;
     write_new_base(&new_dir, role).map_err(unchanged)?;
     // A root store's new base gets its inside lock file now; on Unix it is locked now too, so
@@ -7059,6 +7078,9 @@ where
     } else {
         None
     };
+    sync.finish().map_err(unchanged)?;
+    // Also where an aborted ext4 journal or a shut-down xfs answers with an error that older
+    // kernels drop from `syncfs`.
     fsync_dir(&new_dir).map_err(unchanged)?;
     Ok(StagedBase {
         dir: dir.to_path_buf(),

@@ -1157,6 +1157,7 @@ dependencies = [
  "oxttl",
  "rayon",
  "rustc-hash",
+ "rustix",
  "same-file",
  "winapi-util",
  "windows-sys",

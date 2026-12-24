@@ -5359,6 +5359,7 @@ dependencies = [
  "proptest",
  "rayon",
  "rustc-hash 2.1.4",
+ "rustix",
  "same-file",
  "winapi-util",
  "windows-sys 0.61.2",
