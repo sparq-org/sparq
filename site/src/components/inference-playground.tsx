@@ -121,7 +121,7 @@ export function InferencePlayground() {
       let stats: MaterializeStats | null = null;
       let entailed: Triple[];
       if (mode === "n3") {
-        entailed = parseNTriples(Reasoner.reasonN3(data));
+        entailed = parseNTriples(Reasoner.reasonN3New(data));
       } else {
         stats = parseStats(Reasoner.materializeStats(data, "turtle", profile));
         entailed = parseNTriples(Reasoner.entailed(data, "turtle", profile));

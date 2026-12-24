@@ -275,6 +275,7 @@ export function SolidPairsDemo() {
       {/* Side-by-side results. */}
       <div className="grid gap-4 lg:grid-cols-2">
         <SessionResult
+          pair="A"
           session={session}
           state={state}
           accent="primary"
@@ -285,6 +286,7 @@ export function SolidPairsDemo() {
           }
         />
         <SessionResult
+          pair="B"
           session={compare}
           state={compareState}
           accent="muted"
@@ -403,11 +405,13 @@ function PodMap() {
 // ---------------------------------------------------------------------------
 
 function SessionResult({
+  pair,
   session,
   state,
   accent,
   otherRows,
 }: {
+  pair: "A" | "B";
   session: PodSession;
   state: RunState;
   accent: "primary" | "muted";
@@ -429,6 +433,7 @@ function SessionResult({
 
   return (
     <Card
+      data-solid-pair={pair}
       className={cn(
         accent === "primary" ? "ring-1 ring-primary/30" : "ring-1 ring-foreground/10",
       )}

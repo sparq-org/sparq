@@ -144,6 +144,8 @@ function FixtureMap({
           return (
             <polygon
               key={f.id}
+              data-geo-feature={f.id}
+              data-highlighted={on}
               points={pts}
               className={cn(
                 on ? "fill-primary/15 stroke-primary/70" : "fill-foreground/5 stroke-foreground/25",
@@ -159,7 +161,7 @@ function FixtureMap({
           const [x, y] = project(f.coords[0][0], f.coords[0][1]);
           const on = highlight.has(f.id);
           return (
-            <g key={f.id}>
+            <g key={f.id} data-geo-feature={f.id} data-highlighted={on}>
               <circle
                 cx={x}
                 cy={y}
@@ -188,7 +190,7 @@ function FixtureMap({
 
 function ResultTable({ q }: { q: GeoQuery }) {
   return (
-    <div className="overflow-x-auto rounded-lg border">
+    <div className="overflow-x-auto rounded-lg border" data-geo-result>
       <table className="w-full border-collapse font-mono text-[12px]">
         <thead>
           <tr className="border-b bg-muted/60">
@@ -215,13 +217,16 @@ function ResultTable({ q }: { q: GeoQuery }) {
   );
 }
 
+/** The fixture a query runs over. */
+const featuresFor = (q: GeoQuery) => (q.rewrite ? FEATURES : CITIES);
+
 /** Which fixture features a given query "lights up" on the map. */
 function highlightForQuery(q: GeoQuery): Set<string> {
   const ids = new Set<string>();
   for (const row of q.rows) {
     for (const cell of row) {
       const id = shortIri(cell);
-      if (CITIES.some((f) => f.id === id)) ids.add(id);
+      if (featuresFor(q).some((f) => f.id === id)) ids.add(id);
     }
   }
   // Always show London as the anchor for the city-fixture queries.
@@ -246,8 +251,7 @@ export function GeosparqlWalkthrough() {
     setRan(false);
   }
 
-  // The rewrite query uses the FEATURES fixture; the rest use CITIES.
-  const queryFeatures = q.rewrite ? FEATURES : CITIES;
+  const queryFeatures = featuresFor(q);
   const queryHighlight = ran ? highlightForQuery(q) : new Set<string>();
 
   return (
@@ -425,7 +429,7 @@ export function GeosparqlWalkthrough() {
               <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12px]">
                 {run.call}
               </pre>
-              <div className="overflow-x-auto rounded-lg border">
+              <div className="overflow-x-auto rounded-lg border" data-geo-index>
                 <table className="w-full border-collapse font-mono text-[12px]">
                   <thead>
                     <tr className="border-b bg-muted/60">

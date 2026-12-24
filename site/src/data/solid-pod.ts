@@ -261,7 +261,7 @@ export const SESSIONS: PodSession[] = [
     app: "App with no grant",
     appId: RANDOM_APP,
     scenario:
-      "No authenticated WebID, and no applicable grant for this app. The fail-closed default applies: the authorized graph set is EMPTY, so the query returns nothing — indistinguishable from an empty Pod. No grant = no data.",
+      "No authenticated WebID, and no grant of its own. Only the profile, granted to everyone, is readable. The rest of the Pod is indistinguishable from absent.",
     // Anonymous still gets the foaf:Agent public grant on the profile.
     authorizedGraphs: [DOC_PROFILE.iri],
   },

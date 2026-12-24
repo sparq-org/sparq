@@ -25,8 +25,8 @@ export interface WasmReasoner {
   entailed(data: string, format: string, profile: string): string;
   /** `{"profile","baseTriples","closureTriples","entailed"}` JSON — counts only. */
   materializeStats(data: string, format: string, profile: string): string;
-  /** N3 rule reasoning (`{ … } => { … }` + facts) -> entailed ground triples as N-Triples. */
-  reasonN3(n3: string): string;
+  /** N3 rule reasoning (`{ … } => { … }` + facts) -> only the NEWLY-entailed ground triples. */
+  reasonN3New(n3: string): string;
   /**
    * One derivation of the triple `(s, p, o)` under `profile` as a proof-tree JSON document,
    * or the JSON literal `null` if the triple is not entailed. `s`/`p`/`o` are N-Triples term

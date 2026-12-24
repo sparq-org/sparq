@@ -50,7 +50,7 @@ function langBadge(lang: Recipe["lang"]): { label: string; variant: "muted" | "o
 function RecipeCard({ recipe }: { recipe: Recipe }) {
   const badge = langBadge(recipe.lang);
   return (
-    <Card>
+    <Card data-recipe={recipe.id}>
       <CardHeader className="space-y-1">
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="text-base">{recipe.title}</CardTitle>
@@ -178,6 +178,7 @@ export function HttpServerWalkthrough() {
           {SUBSCRIPTION_TRANSCRIPT.map((frame, i) => (
             <div
               key={i}
+              data-sse-frame={frame.side}
               className={cn(
                 "transition-opacity duration-300",
                 i < step ? "opacity-100" : "opacity-0",

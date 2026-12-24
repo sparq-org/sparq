@@ -91,9 +91,9 @@ export const RSP_EXAMPLES: RspExample[] = [
     r2s: "istream",
     readings: [
       { s: "<http://ex/a>", p: ACTIVE, o: "true", ts: 0 },
-      { s: "<http://ex/b>", p: ACTIVE, o: "true", ts: 25 }, // close [0,20): a appears
-      { s: "<http://ex/c>", p: ACTIVE, o: "true", ts: 45 }, // close [0,40): b appears (a already seen)
-      { s: "<http://ex/d>", p: ACTIVE, o: "true", ts: 70 }, // close [20,60): c, d appear
+      { s: "<http://ex/b>", p: ACTIVE, o: "true", ts: 25 },
+      { s: "<http://ex/c>", p: ACTIVE, o: "true", ts: 45 }, // closes [0,40): a, b
+      { s: "<http://ex/d>", p: ACTIVE, o: "true", ts: 70 }, // closes [20,60): c (b already seen)
     ],
   },
 ];
