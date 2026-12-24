@@ -436,11 +436,11 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&exact.verification_key)),
-        "b69c7b11e3accdb2488c810281ae29fe3132b3fe93d40dd7f582cc7708a60d4a"
+        "2f4f1092b0b9eeffef31841fc0f27a741d74a358e1d4d04c9f9c85e334c5acaa"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&rounded.verification_key)),
-        "473d8f434289daee5e8e27687a574e3f20a2cf6264e9e4aa81e8d3b87b9c0857"
+        "1984e448c881d707ba0e236a9a7356337de4a7da807155ebeab365587d82158b"
     );
     support::complete(gate);
 }
@@ -469,7 +469,7 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
     let query = "SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:q> ?y}";
     let bounds = Bounds {
         credentials: 2,
-        quads_per_credential: 4,
+        quads_per_credential: 5,
         rows_per_table: 4,
     };
     let prepared = compiler.prepare(query, bounds).unwrap();
@@ -638,6 +638,7 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
         verify(&request, &bad),
         Err(Error::Invalid("revealed issuer key is untrusted".into()))
     );
+    // An issuer root alone cannot confirm the released method and issuer words.
     let root_only = Request::new_authenticated_with_policy(
         request.stored().clone(),
         bounds,
@@ -646,15 +647,13 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
         None,
     )
     .unwrap()
-    .with_signature_mode(SignatureMode::Revealed)
-    .unwrap();
-    assert_eq!(root_only.digest(), request.digest());
+    .with_signature_mode(SignatureMode::Revealed);
     assert_eq!(
-        verify(&root_only, &bad),
-        Err(Error::Invalid("query proof".into()))
+        root_only.unwrap_err(),
+        Error::Invalid("revealed signatures require the listed issuers".into())
     );
     assert!(store.0.lock().unwrap().is_empty());
-    assert_eq!(verify(&root_only, &presentation).unwrap(), expected);
+    assert_eq!(verify(&request, &presentation).unwrap(), expected);
     assert_eq!(store.0.lock().unwrap().len(), 1);
 
     let policy = sparq_zk_query::envelope_policy::PolicyInput {

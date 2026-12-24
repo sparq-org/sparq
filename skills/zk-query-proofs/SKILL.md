@@ -193,7 +193,8 @@ for witness generation and `Compiler::verify` for acceptance. The Rust and
 Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
 order specified by the disclosure plan, and checks uniqueness when
 `Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
-released columns uses the engine's term order with canonical row ties.
+released columns compares values within the canonical result's groups and breaks
+ties by canonical term order.
 Rebuild requests when folding public arithmetic changes the plan. See the
 [disclosure rules](../../research/zk-minimal-disclosure.md).
 
