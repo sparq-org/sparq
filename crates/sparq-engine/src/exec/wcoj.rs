@@ -893,6 +893,9 @@ pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
         let mut seeks = wcoj_tests::BIND_SEEKS.get();
         seeks[col] += 1;
         wcoj_tests::BIND_SEEKS.set(seeks);
+        if col != 2 {
+            wcoj_tests::PAYLOAD_SEEK.set(true);
+        }
     }
     let mut start = 0;
     let mut step = 1;
@@ -4061,11 +4064,7 @@ pub(super) fn try_keyed_star(
 /// Advance an ordered merge after comparing its two heads. The first
 /// row is already below the target, so start at its neighbour and gallop
 /// only if that key also falls short.
-#[cfg(all(
-    feature = "dp-planner",
-    feature = "parallel",
-    not(target_arch = "wasm32")
-))]
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[inline]
 fn skip_below(rows: &[[Id; 3]], col: usize, key: Id) -> &[[Id; 3]] {
     #[cfg(test)]
@@ -4418,6 +4417,10 @@ pub(super) fn try_project_scans(
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
+    // Keep the neighbour-first search for merges with a unique key list.
+    // Two payload ranges can both repeat keys. Use the ordinary exponential
+    // seek across gaps between their runs.
+    let key_list = lk == 2 || rk == 2;
     // A key-only scan cannot multiply its partner. Keep ordinary checks
     // for intersections and for payloads bounded by a single batch.
     const BATCH: usize = 4096;
@@ -4450,6 +4453,8 @@ pub(super) fn try_project_scans(
             break;
         }
         match a[lk].cmp(&b[rk]) {
+            Ordering::Less if key_list => l = skip_below(l, lk, b[rk]),
+            Ordering::Greater if key_list => r = skip_below(r, rk, a[lk]),
             Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
             Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
             Ordering::Equal => {

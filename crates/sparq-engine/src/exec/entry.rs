@@ -982,6 +982,24 @@ fn ask_simplify(p: &GraphPattern) -> Option<GraphPattern> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIRST_COUNT_PATTERN: std::cell::Cell<*const GraphPattern> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+#[test]
+fn ground_ask_passes_the_prepared_pattern_to_try_count() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1 .", "turtle").unwrap();
+    let ask = crate::PreparedQuery::parse("ASK { <urn:a> <urn:p> 1 }").unwrap();
+    let spargebra::Query::Ask { pattern, .. } = ask.query() else {
+        unreachable!()
+    };
+    FIRST_COUNT_PATTERN.take();
+    assert!(crate::ask_prepared(&g, &ask).unwrap());
+    assert!(std::ptr::eq(FIRST_COUNT_PATTERN.take(), pattern));
+}
+
 #[test]
 fn ask_borrows_unchanged_plans_and_preserves_modifier_scope() {
     let g = Graph::load_str("<urn:a> <urn:p> 1, 2 .", "turtle").unwrap();
@@ -1043,6 +1061,11 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
 /// The solution count without materialising, for shapes whose count is exact from
 /// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
 pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
+    // Recursive calls under a projection must not replace the caller's pattern.
+    #[cfg(test)]
+    if FIRST_COUNT_PATTERN.get().is_null() {
+        FIRST_COUNT_PATTERN.set(p);
+    }
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording

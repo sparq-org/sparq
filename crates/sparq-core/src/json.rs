@@ -6,11 +6,18 @@ const fn needs_escape(b: u8) -> bool {
     (b < 0x20) | (b == b'"') | (b == b'\\')
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static SAFE_BLOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Combine byte tests without early exits so the compiler can vectorize
 // the scan. A block containing any escape goes back to the scalar search.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn safe_block(block: &[u8; 16]) -> bool {
+    #[cfg(test)]
+    SAFE_BLOCK_CALLS.set(SAFE_BLOCK_CALLS.get() + 1);
     let mut special = 0;
     for &b in block {
         special |= u8::from(needs_escape(b));
@@ -99,6 +106,15 @@ mod tests {
         let mut out = String::new();
         escape_into(&mut out, s);
         out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn escape_into_scans_long_safe_strings_in_blocks() {
+        let input = "https://example.org/resource/".repeat(3);
+        super::SAFE_BLOCK_CALLS.set(0);
+        assert_eq!(esc(&input), input);
+        assert_eq!(super::SAFE_BLOCK_CALLS.take(), input.len() / 16);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
