@@ -700,6 +700,16 @@ impl Client {
 
 #[tokio::test]
 async fn drain_retires_an_already_upgraded_writer() {
+    retire_writer(true).await;
+}
+
+/// Ordinary shutdown drops the router, and the LWS state with it, before the checkpoint.
+#[tokio::test]
+async fn shutdown_stores_accepted_edits_after_the_listeners_stop() {
+    retire_writer(false).await;
+}
+
+async fn retire_writer(handover: bool) {
     use hyper_util::rt::TokioIo;
     use sparq_lws_core::drain::Drain;
 
@@ -730,7 +740,6 @@ async fn drain_retires_an_already_upgraded_writer() {
 
     // Supply a real HTTP upgrade to the router without opening a network listener.
     let (client, server) = tokio::io::duplex(8192);
-    // Keep the router's strong LWS state alive after Hyper hands off the connection.
     let service = app.clone();
     let http = hyper::service::service_fn(move |req| service.clone().oneshot(req));
     tokio::spawn(async move {
@@ -772,8 +781,11 @@ async fn drain_retires_an_already_upgraded_writer() {
                 }
             }
         }
-        let serving = async {
-            drain.clone().stopped().await;
+        // As a listener does, own the router and drop it once stopped.
+        let stopped = drain.clone().stopped();
+        let serving = async move {
+            stopped.await;
+            drop(app);
             Ok::<_, ()>(())
         };
         let closed = async {
@@ -784,13 +796,16 @@ async fn drain_retires_an_already_upgraded_writer() {
                 }
             }
         };
-        let (run, ()) = tokio::join!(drain.run(serving, async { true }, async { Ok(()) }), closed);
+        let (run, ()) = tokio::join!(
+            drain.run(serving, async move { handover }, async { Ok(()) }),
+            closed
+        );
         run.unwrap();
     })
     .await
     .expect("the upgraded writer must disconnect during drain");
 
-    // Handover saves what the relay accepted before the checkpoint.
+    // The drain saves what the relay accepted before the checkpoint.
     let mut files = Vec::new();
     for name in store.list_children(ROOM).await.unwrap() {
         if !name.as_str().ends_with(".meta") {

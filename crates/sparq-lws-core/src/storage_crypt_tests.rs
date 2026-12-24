@@ -175,10 +175,12 @@ mod durable {
             replay,
         )?;
         let auth = sparq_lws_core::auth::AuthContext::new(verifier, BASE);
-        let (app, task) = crate::build_app_for_backend(
+        let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs,
             reconcile.then_some(Duration::from_secs(3600)),
+            &drain,
             cfg,
             BASE,
             auth_fixture::ISSUER,
@@ -188,7 +190,8 @@ mod durable {
             None,
         )
         .await?;
-        Ok((index, app, task))
+        drain.ready(|| None);
+        Ok((index, native.behind(&drain), start()))
     }
 
     fn request(
@@ -241,6 +244,66 @@ mod durable {
         }
         assert_eq!(to_bytes(response.into_body(), 1 << 20).await.unwrap(), BODY);
         etag
+    }
+
+    #[tokio::test]
+    async fn encrypted_snapshot_checks_the_saved_keys_before_restore() {
+        let dir = Directory::new();
+        let cfg = local(&dir, &kek(&dir, "kek", 19), &[]);
+        let iri = "https://pod.example/alice/document";
+        let (index, store) = encrypted_store(&cfg).await;
+        let old = store
+            .write(iri, Bytes::from_static(BODY), "application/octet-stream")
+            .await
+            .unwrap();
+        let other = "https://pod.example/bob/document";
+        let bob = store
+            .write(other, Bytes::from_static(b"bob"), "text/plain")
+            .await
+            .unwrap();
+        let id = index.snapshot().await.unwrap();
+        let ciphertext = raw(&dir, &old.blob_key);
+        let key_id = |key: &str| {
+            sparq_lws_crypt::parse_header(&raw(&dir, key))
+                .unwrap()
+                .dek_id
+        };
+        let mut ids =
+            std::collections::HashSet::from([key_id(&old.blob_key), key_id(&bob.blob_key)]);
+        assert_eq!(ids.len(), 2);
+        drop((store, index));
+        let (index, store) = encrypted_store(&cfg).await;
+        store
+            .write(iri, Bytes::from_static(b"new"), "text/plain")
+            .await
+            .unwrap();
+        drop((store, index));
+        let wrong = local(&dir, &kek(&dir, "wrong", 2), &[]);
+        assert!(wrong.restore_snapshot(&id).await.is_err());
+        {
+            let (_, store) = encrypted_store(&cfg).await;
+            assert_eq!(store.read(iri).await.unwrap().body, b"new"[..]);
+        }
+        for _ in 0..2 {
+            cfg.restore_snapshot(&id).await.unwrap();
+            let (index, store) = encrypted_store(&cfg).await;
+            assert_eq!(raw(&dir, &old.blob_key), ciphertext);
+            assert_eq!(store.read(iri).await.unwrap().body, BODY);
+            let restored = records(&index).await;
+            assert_eq!(restored.len(), 2);
+            assert!(restored.iter().all(|key| key["current"] == false));
+            assert_eq!(store.read(other).await.unwrap().body, "bob");
+            let next = store
+                .write(
+                    "https://pod.example/alice/next",
+                    Bytes::from_static(b"next"),
+                    "text/plain",
+                )
+                .await
+                .unwrap();
+            assert!(ids.insert(key_id(&next.blob_key)));
+            assert_eq!(store.read(iri).await.unwrap().body, BODY);
+        }
     }
 
     #[tokio::test]
@@ -412,10 +475,12 @@ mod durable {
             replay,
         )
         .unwrap();
-        let (app, task) = crate::build_app_for_backend(
+        let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs.clone(),
             None,
+            &drain,
             &cfg,
             BASE,
             auth_fixture::ISSUER,
@@ -426,7 +491,9 @@ mod durable {
         )
         .await
         .unwrap();
-        assert!(task.is_none());
+        assert!(start().is_none());
+        drain.ready(|| None);
+        let app = native.behind(&drain);
         put_get(&app, "/item", &issuer, &key).await;
         let meta = index.get_meta(&format!("{BASE}/item")).await.unwrap();
         let bytes = blobs.get(&meta.blob_key).await.unwrap();

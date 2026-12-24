@@ -646,7 +646,7 @@ async fn deactivate<S: Store + 'static>(state: &LwsState<S>, id: &str) {
     Arc::make_mut(&mut state.notify.withdrawn.write().expect("lock")).insert(id.into());
     state.notify.streams.remove(id);
     // The drain waits for a removal begun before it. Once it has begun, the stored record
-    // stays until it expires or the next process removes it.
+    // stays until it expires.
     let Some(_hold) = crate::drain::background(state.cfg.drain.as_ref()) else {
         return;
     };

@@ -1483,12 +1483,10 @@ async fn listing<S: Store + 'static>(
 
 /// Register the services enabled together by the LWS dispatcher.
 pub(crate) fn service_catalog(cfg: &super::LwsConfig) -> crate::describe::ServiceCatalog {
-    use crate::describe::{capability, entry, ServiceCatalog, SSD};
-    let storage = cfg.storage();
+    use crate::describe::{capability, entry, patch_support, ServiceCatalog, SSD};
     let mut catalog = ServiceCatalog::default();
     for (fragment, ty, endpoint) in [
-        ("storage-root", "StorageRoot", storage.clone()),
-        ("storage-description", "StorageDescription", storage),
+        ("storage-root", "StorageRoot", cfg.storage()),
         (
             "authorization-server",
             "AuthorizationServer",
@@ -1540,19 +1538,22 @@ pub(crate) fn service_catalog(cfg: &super::LwsConfig) -> crate::describe::Servic
         catalog.service(service);
     }
     #[cfg(feature = "sparql-endpoint")]
-    catalog.service(entry(
-        "sparql",
-        &format!("{SSD}SparqlQueryService"),
-        cfg.absolute(super::sparql::PATH),
-    ));
+    {
+        let mut query = entry(
+            "sparql",
+            &format!("{SSD}SparqlQueryService"),
+            cfg.absolute(super::sparql::PATH),
+        );
+        query
+            .extras
+            .insert("conformsTo".into(), json!([crate::describe::ACQ_PROFILE]));
+        catalog.service(query);
+    }
     // Advertise concrete JSON types served here. The PATCH parser also accepts
     // other structured JSON suffix types on data documents.
-    catalog.capability(capability(
-        &format!("{SSD}PatchSupport"),
-        json!({"mediaType": {
-            JSON: [ACCEPT_PATCH], LD_JSON: [ACCEPT_PATCH], LINKSET_JSON: [ACCEPT_PATCH]
-        }}),
-    ));
+    for source in [JSON, LD_JSON, LINKSET_JSON] {
+        catalog.capability(patch_support(source, [ACCEPT_PATCH]));
+    }
     catalog.capability(capability(&format!("{SSD}RecursiveDelete"), json!({})));
     catalog
 }
@@ -1563,7 +1564,7 @@ pub fn storage_description<S: Store>(state: &LwsState<S>) -> Value {
     let storage = cfg.storage();
     let key_id = format!("{storage}#{}", cfg.notify_key.kid());
     json!({
-        "@context": [CID_CONTEXT, LWS_CONTEXT, crate::describe::extension_context()],
+        "@context": [CID_CONTEXT, LWS_CONTEXT, crate::describe::EXTENSION_CONTEXT],
         "id": storage,
         "type": "Storage",
         "conformsTo": [crate::describe::LWS_CORE_SPEC],
@@ -9767,7 +9768,10 @@ mod tests {
     /// request timed out its slot was free again while the write still waited on the store, so
     /// stalled writes could pile up past the concurrency ceiling. The write now holds the slot
     /// until it ends.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// The clock is paused, so the request timeout fires only once every task waits: the PUT has
+    /// reached its held write, however slow the machine is.
+    #[tokio::test(start_paused = true)]
     async fn detached_writes_keep_their_admission_slot() {
         use super::super::test_store::FlakyStore;
         use crate::app::{with_overload_layers, OverloadConfig};
@@ -9810,7 +9814,7 @@ mod tests {
         // Notification selection can still hold the setup POST's only slot after its 201.
         tokio::time::timeout(Duration::from_secs(2), async {
             while admission.try_admit_for_test().is_none() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await

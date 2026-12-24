@@ -393,6 +393,54 @@ async fn automatic_cancellations_use_the_subscriber_s_settlement_places() {
     store.fail_list.store(false, Ordering::SeqCst);
 }
 
+/// A delivery that ends during a drain leaves the stored subscription for a later process. One
+/// that ends before it removes the subscription, as above.
+#[tokio::test(start_paused = true)]
+async fn a_failed_delivery_removes_no_subscription_once_a_drain_has_begun() {
+    for draining in [false, true] {
+        let store = test_store::FlakyStore::new();
+        let mut cfg = crate::lws::LwsConfig::new("http://localhost:3000");
+        cfg.owner = Some(test_store::OWNER.into());
+        cfg.allow_insecure_fetch = true;
+        let drain = crate::drain::Drain::new(None).unwrap();
+        drain.ready(|| None);
+        cfg.drain = Some(drain.clone());
+        let state = crate::lws::LwsState::new(store.clone(), cfg).await.unwrap();
+        let topic = test_store::data(&state, "r").await;
+        let owner = Some(test_store::OWNER);
+        let body = subscription_body(&state, &topic);
+        let created = call(&state, "POST", SUBSCRIPTIONS_PATH, owner, &body).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        run_ready().await;
+        *state.notify.delivery_status.lock().unwrap() = Some(StatusCode::GONE);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *state.notify.selection_gate.lock().unwrap() = Some(gate.clone());
+        let written = call(&state, "PUT", "/r", owner, "changed").await;
+        assert_eq!(written.status(), StatusCode::NO_CONTENT);
+        if draining {
+            drain.begin(true);
+        }
+        gate.add_permits(16);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let container = state.cfg.absolute(SUBSCRIPTIONS_PATH);
+        let kept = store.list_children(&container).await.unwrap().len();
+        assert_eq!(kept, usize::from(draining));
+        let failures = state
+            .notify
+            .subs
+            .read()
+            .unwrap()
+            .values()
+            .map(|s| s.failures)
+            .sum::<u32>();
+        assert_eq!(
+            failures,
+            u32::from(draining),
+            "the delivery must have ended"
+        );
+    }
+}
+
 #[tokio::test]
 async fn quarantined_deletions_use_the_requesting_principal_s_places() {
     let (state, store) = test_store::closed_state(100).await;

@@ -474,8 +474,8 @@ pub(crate) fn register(catalog: &mut crate::describe::ServiceCatalog, base: &str
         format!("{}{path}", base.trim_end_matches('/')),
     );
     entry.extras.insert(
-        "profile".into(),
-        json!(format!("{}y-protocol-v1", crate::describe::SSD)),
+        "conformsTo".into(),
+        json!([format!("{}y-protocol-v1", crate::describe::SSD)]),
     );
     entry.extras.insert(
         "roomTemplate".into(),
@@ -602,7 +602,8 @@ pub(crate) async fn solid_socket<S: Store + 'static>(
     drain: Option<Extension<Drain>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(state, query, headers, ws, drain.map(|Extension(d)| d)).await
+    let drain = drain.map(|Extension(d)| (d, None));
+    upgrade(state, query, headers, ws, drain).await
 }
 
 async fn upgrade<S: Store + 'static>(
@@ -610,7 +611,7 @@ async fn upgrade<S: Store + 'static>(
     query: Join,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
-    drain: Option<Drain>,
+    drain: Option<(Drain, Option<LwsState<S>>)>,
 ) -> Response {
     if let Some(origin) = headers.get(header::ORIGIN) {
         let Ok(origin) = origin.to_str() else {
@@ -655,7 +656,11 @@ pub(crate) async fn lws_socket<S: Store + 'static>(state: &LwsState<S>, req: Req
         query,
         parts.headers,
         ws,
-        parts.extensions.remove(),
+        // The relay holds the LWS state weakly; the settle step must keep it alive.
+        parts
+            .extensions
+            .remove()
+            .map(|drain| (drain, Some(state.detached()))),
     )
     .await
 }
@@ -700,32 +705,42 @@ fn receive_fault(error: axum::Error) -> Option<Fault> {
     }
 }
 
+/// How long the drain waits for rooms to store accepted edits: the relay's longest retry delay.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn serve<S: Store + 'static>(
     state: Arc<CrdtState<S>>,
     query: Join,
     mut socket: WebSocket,
-    drain: Option<Drain>,
+    drain: Option<(Drain, Option<LwsState<S>>)>,
 ) {
     // An upgraded connection can still submit mutations after its HTTP handler returns.
     // Finish the current frame, then leave the room before the checkpoint.
     let _hold = match &drain {
-        Some(drain) => match drain.admit() {
+        Some((drain, _)) => match drain.admit() {
             Some(guard) => Some(guard),
             None => return,
         },
         None => None,
     };
-    if let Some(drain) = &drain {
+    let stopping = crate::drain::begun(drain.map(|(drain, owner)| {
         // Edits the relay accepted are stored before the checkpoint, unless the store keeps
-        // failing past the relay's longest retry delay.
+        // failing. Listeners may drop the router before then, so the step owns the state.
         state.settle.get_or_init(|| {
             let relay = state.relay.clone();
             drain.before_checkpoint(Box::pin(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(30), relay.settle()).await;
+                let _owner = owner;
+                let unstored = relay.settle(SETTLE_TIMEOUT).await;
+                if !unstored.is_empty() {
+                    eprintln!(
+                        "  DRAIN: collaboration edits not stored before the checkpoint, in rooms: {}",
+                        unstored.join(", ")
+                    );
+                }
             }));
         });
-    }
-    let stopping = crate::drain::begun(drain);
+        drain
+    }));
     tokio::pin!(stopping);
     let Ok(_permit) = state.connections.clone().try_acquire_owned() else {
         close(&mut socket, Fault::Capacity).await;

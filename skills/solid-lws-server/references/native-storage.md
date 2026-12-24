@@ -90,8 +90,11 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-By default SIGTERM or Ctrl-C stops accepting and drains requests. The periodic reconciler is
-stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
+By default SIGTERM or Ctrl-C stops accepting and gives open requests ten seconds to finish. A
+connection still busy then, such as a client that has stopped reading its response, is
+abandoned so that it cannot hold up the steps below. The [time limits](#time-limits) also bound
+writes in progress. Allow for them, plus time for compaction, in an orchestrator's stop
+timeout. The periodic reconciler is stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
@@ -118,18 +121,38 @@ mutations before dispatch with `503`, `Content-Type: application/problem+json`,
 the enabled query-only SPARQL POST continue through normal authorization.
 New WebSocket upgrades get the same 503 as writes. Active collaboration
 sockets finish the current frame and disconnect. Edits the relay accepted are
-stored before the checkpoint; a store that keeps failing for 30 seconds ends
-that wait. Keep unacknowledged edits locally for
+stored before the checkpoint, within the limits below. Keep unacknowledged edits locally for
 [resynchronization](collaboration.md) after reconnecting. History sweeps and
 LWS subscription expiry stop at drain start; a notification stream that ends
-during the drain keeps its stored subscription until it expires or the next
-process removes it.
+during the drain keeps its stored subscription until it expires, and a webhook
+that fails then keeps its own. A snapshot in progress completes before the
+checkpoint, and `POST /admin/snapshot` gets the same 503 as other mutations.
 Once admitted requests and their held work finish, collaboration rooms have
 stored their accepted edits and GC has joined, the actor compacts and syncs the
 durable index. Ordinary graceful shutdown waits for the same work after the
 listeners stop. The listeners then shut down
 gracefully. Event streams end so clients can reconnect. The graph keeps its
 locks until the last handle drops. Compaction errors propagate to process exit.
+
+### Time limits
+
+No client can hold the index lock indefinitely. In a drain and in an ordinary
+shutdown, these limits apply in order:
+
+1. Admitted requests get ten seconds. A request whose body is still arriving
+   then is refused with the drain's 503 and writes nothing.
+2. Work that no longer needs a client, such as a write waiting for the blob
+   store, gets ten more seconds. Then the checkpoint goes ahead of it.
+3. Collaboration rooms get 30 seconds to store accepted edits, which matters only
+   when the store keeps failing. A room whose log has no space for its edits
+   does not wait. The server logs each room that still had unstored edits.
+4. Listeners get ten seconds to close their connections: after the checkpoint
+   in a drain, and from the start in an ordinary shutdown.
+
+If admitted work is still running at the end, the process exits at once and logs
+it. It keeps the index locked until it is gone, so that work cannot write after a
+replacement takes over. An index update that reached the journal is recovered by
+the next start. One that did not is lost, as in a crash, and was not acknowledged.
 
 A replacement validates the marker before it waits and again after it acquires
 the lock. It starts the optional reconciler at listener readiness after opening
@@ -145,8 +168,96 @@ Pass the exact read-only SPARQL POST path, including any mount prefix, or
 listener stop and await `drain.run(serving, signal, compact)`. The signal
 future yields `true` for handover and `false` for ordinary shutdown. The serving
 and checkpoint futures return the same result type. A host may also call
-`begin(true)` directly. Drop all router and client clones at shutdown so the
+`begin(true)` directly. If `unfinished()` is true after `run` returns, end the
+process while still holding a client clone. Otherwise drop all router and client clones at shutdown so the
 next owner can take the lock.
+
+## Online snapshots
+
+Use this procedure to roll back a native `SOLID_SERVER_DATA_DIR` on its existing
+volume and blob backend. It works in Solid and LWS mode. A snapshot shares
+immutable bytes with the live store, so keep an independent backup for loss
+of the volume, bucket or external key material.
+
+1. Configure a dedicated random `SOLID_SERVER_SNAPSHOT_TOKEN` through your secret
+   manager at startup. The default is unset, which leaves the route unregistered.
+   A configured token must be nonempty visible ASCII without spaces and requires
+   a data directory. Restrict the route to operators and use HTTPS.
+2. At the native origin, send an empty POST with one bearer credential. This
+   route is outside the storage mount. Only POST to that exact path is
+   intercepted. Other methods still reach the storage router unchanged, so a
+   resource allocated there stays readable and writable. Save the returned decimal timestamp
+   string exactly, without converting it to a floating point number.
+
+   ```sh
+   curl --fail --request POST \
+     --header "Authorization: Bearer $SOLID_SERVER_SNAPSHOT_TOKEN" \
+     https://solid.example/admin/snapshot
+   ```
+
+   A successful request returns `201 Created` and `{"timestamp":"<timestamp>"}`.
+   A missing or incorrect credential returns `401`, and a failed snapshot
+   returns `500`. Wait for completion. The actor finishes earlier writes, compacts,
+   copies the index and publishes the manifest before processing later index
+   jobs. Requests can queue during this work. Reserve space for compaction and
+   an independent index copy. A disconnected request may still complete.
+3. The server publishes `snapshots/<timestamp>/` by rename after syncing the
+   copied `index/`, `format.json`, sorted `blob-keys.txt` and its
+   `blob-keys.sha256` checksum. Each line is one logical key, including any
+   pool prefix. Leave all four together. The checksum detects a truncated
+   manifest at boot. Directories named `.pending-*` are unpublished.
+   The next start removes one left by a stop during the copy.
+4. To roll back, stop the server. Retain the same base URL, protocol, blob
+   configuration and any encryption keys. With the original storage settings
+   in the environment and `timestamp` set to the saved string, run
+
+   ```sh
+   sparq-lws-core restore-snapshot "$timestamp"
+   ```
+
+   The command exits without serving. It immediately refuses a busy writer
+   lock. It checks the data format, exact marker match, manifest checksum,
+   agreement with the snapshot index and existence of each key before using
+   the core's recoverable index swap. Each filesystem key must open as a
+   readable regular file. Restart after success. Later resources
+   disappear from the live index. A reconciler pass after the usual grace
+   period removes later blobs unless another retained snapshot needs them.
+   Set `SOLID_SERVER_RECONCILE_INTERVAL_SECS` to a positive integer to enable
+   periodic sweeps.
+
+Every retained manifest contributes pins on startup, even with the route
+disabled. Inline reclaims, interrupted cleanup and orphan sweeps respect the
+pins. The composite store reserves each new key on the shared index lifecycle
+before publishing its bytes. A sweep skips reserved keys and holds its own
+reservations through the final check of live references and pins and the
+delete. These reservations apply within the single writer process.
+Retaining a base does not retain later inserts outside the saved manifest.
+To expire a snapshot, stop the server, move its complete timestamp
+directory out of `snapshots/` and restart. Keys still used by the live index
+or another snapshot stay pinned. A moved snapshot loses retention protection.
+Use a snapshot-aware binary while retaining snapshots.
+
+For object storage, enable bucket versioning and configure lifecycle rules to
+retain the required versions through the recovery period. Keep current objects
+in the dedicated prefix available for the lifetime of their references.
+Restore externally removed objects to their original keys before running the
+command. The server uses the current objects and never selects older versions.
+For encrypted storage, retain the matching KEK separately along with the
+protocol and pod scope. Restore applies the startup key checks to wrapped
+key records in the snapshot index before replacing the live index.
+
+Rust integrations validate the marker and open the data root with
+`EmbeddedSparqClient::open_data_dir(data)` to load pins under lock. Use
+`client.snapshot().await?` to create a snapshot. `EmbeddedSparqClient::open_snapshot(data, id)`
+returns a read-only graph and its checked key set for offline use under the
+live index lock. Use `EmbeddedSparqClient::over(image.fork())` for an isolated
+actor over a fork of that graph. For encrypted restores, validate the keys
+on one such actor. Then call `into_restore_image().await?` on another, while
+it has no other handle, and pass the returned graph to `live.restore_in_place`.
+The saved wrapped keys remain available for reads. The next write in each pod
+generates a fresh key, also after restoring the same snapshot again.
+Bare `open`, `open_or_create` and `save` operate only on graph
+directories and do not manage retained blob references.
 
 ## Backup and restore
 
@@ -246,9 +357,9 @@ the public origin when checking it through that listener.
 
 ### Consistency limits and volume snapshots
 
-Online or hot backup is unsupported. Copying or snapshotting a running data
-directory is unsafe: the index and blob planes can come from different writes.
-A backup is only as consistent as the stop that preceded it. A SIGKILL, forced
+Use the snapshot endpoint for an online recovery point. Copying a running
+data directory directly can mix the index and bytes from different writes.
+A whole-volume backup is only as consistent as the stop that preceded it. A SIGKILL, forced
 container termination, failed compaction or non-zero exit is not a clean stop;
 retain the original files for recovery rather than labelling their copy clean.
 

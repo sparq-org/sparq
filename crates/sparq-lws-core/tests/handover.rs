@@ -8,7 +8,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
 use axum::Router;
 use sparq_lws_core::app::{with_overload_layers, OverloadConfig};
-use sparq_lws_core::drain::Drain;
+use sparq_lws_core::drain::{Drain, DRAIN_TIMEOUT};
 use sparq_lws_core::ldp::cors::CorsPolicy;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -196,6 +196,108 @@ async fn detached_work_delays_checkpoint(handover: bool) {
         Err("checkpoint")
     );
     checkpoint.await.unwrap();
+}
+
+/// One client goes silent in the middle of its body, another keeps sending without end. Neither
+/// may hold the checkpoint, and neither may write once cut off.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_finishes_its_body_cannot_hold_the_drain() {
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    for (handover, endless) in [(true, false), (true, true), (false, false), (false, true)] {
+        let drain = Drain::new(None).unwrap();
+        let written = Arc::new(AtomicBool::new(false));
+        let write = written.clone();
+        let app = Router::new().fallback(move |body: Bytes| {
+            let _ = body;
+            write.store(true, Ordering::SeqCst);
+            async { StatusCode::CREATED }
+        });
+        let app = drain.wrap(
+            with_overload_layers(app, OverloadConfig::new(2, None)),
+            CorsPolicy::from_origins("https://app.example").unwrap(),
+            None,
+        );
+        drain.ready(|| None);
+        let body = futures_util::stream::iter(0..).then(move |n| async move {
+            if n > 0 && !endless {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<_, std::io::Error>(Bytes::from_static(b"x"))
+        });
+        let request = Request::put("/item")
+            .header(header::ORIGIN, "https://app.example")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let stuck = tokio::spawn(app.clone().oneshot(request));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!stuck.is_finished());
+
+        let started = tokio::time::Instant::now();
+        let serving = async {
+            drain.clone().stopped().await;
+            Ok::<_, ()>(())
+        };
+        let checkpoint = async {
+            assert!(!written.load(Ordering::SeqCst));
+            Ok(())
+        };
+        drain
+            .run(serving, async move { handover }, checkpoint)
+            .await
+            .unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= DRAIN_TIMEOUT && waited < DRAIN_TIMEOUT * 3 / 2);
+        assert!(!drain.unfinished());
+        let response = stuck.await.unwrap().unwrap();
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://app.example"
+        );
+        assert_retry(response).await;
+        assert!(!written.load(Ordering::SeqCst));
+    }
+}
+
+/// Work that needs no client gets a second period. Then the checkpoint goes ahead, and the host
+/// learns that it must end the process with the lock held.
+#[tokio::test(start_paused = true)]
+async fn work_that_never_ends_cannot_hold_the_checkpoint() {
+    for handover in [true, false] {
+        let drain = Drain::new(None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().fallback(
+            move |slot: axum::Extension<sparq_lws_core::overload::AdmissionSlot>| async move {
+                tx.send(slot).await.unwrap();
+                StatusCode::ACCEPTED
+            },
+        );
+        let app = drain.wrap(
+            with_overload_layers(app, OverloadConfig::new(2, None)),
+            CorsPolicy::default(),
+            None,
+        );
+        drain.ready(|| None);
+        send(&app, Request::put("/item").body(Body::empty()).unwrap()).await;
+        let slot = rx.recv().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let serving = async {
+            drain.clone().stopped().await;
+            Ok(())
+        };
+        let run = drain.run(serving, async move { handover }, async {
+            Err("checkpointed")
+        });
+        assert_eq!(run.await, Err("checkpointed"));
+        assert_eq!(started.elapsed().as_secs(), 2 * DRAIN_TIMEOUT.as_secs());
+        assert!(drain.unfinished());
+        drop(slot);
+        assert!(!drain.unfinished());
+    }
 }
 
 #[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
