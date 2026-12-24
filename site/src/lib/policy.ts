@@ -1,64 +1,47 @@
-// [OPUS-4.8] sq-vw3ax.14 — pure, framework-free data for the ODRL usage-control
-// capability row on /capabilities. `sparq-policy` is the declarative usage-control
-// layer above access control: it parses a W3C ODRL 2.2 policy (permission /
-// prohibition / duty, with purpose / recipient / dateTime / count constraints) into a
-// typed model and evaluates an access request to a fail-closed ALLOW / DENY Decision
-// { allow, matched_rules, unmet_constraints }. It is an OPT-IN native crate
-// (`publish = false`, dependency-of-nothing in the workspace); `evaluate` is pure Rust
-// with no I/O.
+// Data and plain helpers for the ODRL usage-control playground on /capabilities: the preset
+// policies and requests, and how the request form becomes a request. The evaluator itself is
+// `sparq-policy`, run in the tab by src/lib/sparq-policy-wasm.ts.
 //
-// =====================================================================================
-// HONESTY CONTRACT — read before editing (same discipline as src/lib/federation.ts).
+// Every preset carries its CAPTURED decision, which the playground shows, labelled as such, until
+// the engine is ready or when it cannot load. Do not edit one by hand: site/test/policy.test.mjs
+// sends each exact (policy, request) pair through the native `sparq_policy::evaluate` and compares
+// the whole decision. The presets name their rules with IRIs so that the ids are stable; the cited
+// crate test covers the same ODRL behaviour.
 //
-//   * TIER — captured-output WALKTHROUGH, NOT a live run. The static GitHub-Pages site
-//     has no backend and the lean wasm bundles carry zero policy code, so this page does
-//     NOT execute the evaluator in your tab. A live in-tab evaluator would need a
-//     dedicated sparq-policy wasm bundle (a separate portability spike); until that
-//     ships, this is the honest walkthrough tier.
-//
-//   * WHAT THE CITED TEST PINS vs WHAT THE SITE GATE PINS — every verdict below is the
-//     `sparq_policy::evaluate` Decision for that exact (policy, request) pair. The named
-//     test cited per variant (`crates/sparq-policy/tests/odrl_eval.rs`) remains a readable
-//     provenance handle for the ODRL behaviour. In addition, `site/test/policy.test.mjs`
-//     sends this module's exact Turtle and request values through the real native Rust
-//     evaluator and compares allow, rule ids, and explanations verbatim. The evaluator
-//     is pure and deterministic (policy in, decision out — no network, no randomness),
-//     and the suite is ratcheted against the MIT-licensed SolidLab ODRL Test Suite
-//     (67/68 through the real `evaluate` path).
-//
-//   * The rule-IRI ids and the `matched`/`unmet` strings are captured from the
-//     evaluator's deterministic output (`crates/sparq-policy/src/eval.rs`): a granting
-//     permission's bare rule IRI on ALLOW; the
-//     overriding prohibition id (+ "prohibition <id> matches the request") or the
-//     `rule <id> constraint (<left> <Op> <right>) unsatisfied` / "permission <id>
-//     requires undischarged duty <iri>" caveat on DENY. The crate tests use BLANK-NODE
-//     rules (which get generated ids); the site scenarios intentionally use named IRIs
-//     so the displayed identifiers are also the evaluator's exact identifiers. Do NOT
-//     hand-edit a verdict: the native fixture comparison will reject drift.
-//     `site/test/policy.test.mjs` passes every exact Turtle/request pair through a native
-//     test harness backed by `sparq_policy::evaluate` and compares the returned Decision
-//     verbatim. It also pins the internal consistency (allow ⇔ a matched rule
-//     and no unmet caveat) AND that every caveat matches one of eval.rs's documented
-//     output shapes AND that every constraint caveat's (rule, left, operator, right)
-//     anchors to the scenario's OWN Turtle constraint — eval.rs prints the POLICY's
-//     operands verbatim, never the request's supplied value — so a fabricated string or
-//     an operand substitution fails the unit gate.
-//
-//   * SCOPE — single-node only. The federated-disclosure / ODRL→MPC composition (per-node
-//     ODRL driving the disclosed-vs-hidden split; a Duty → ZK proof obligation) is
-//     DEFERRED and would inherit the MPC honest-majority envelope + the open ZK-soundness
-//     remediation. No ZK/MPC guarantee is claimed here. <!-- privacy-claims-allow: NEGATIVE — names the deferred ODRL→MPC/ZK composition as not-yet-built; sq-qhy4 -->
-// =====================================================================================
+// Single node only: no ZK or MPC guarantee is claimed here. <!-- privacy-claims-allow: NEGATIVE; sq-qhy4 -->
 
 /** The ODRL 2.2 namespace — every action / leftOperand IRI on this page expands from it. */
 export const ODRL_NS = "http://www.w3.org/ns/odrl/2/";
 
+/** What a piece of evidence is, as `sparq_policy::Value` tells them apart. */
+export type ValueKind = "iri" | "string" | "number" | "dateTime";
+
+/** The common left operands, with the kind of value a policy compares each one to. */
+export const LEFT_OPERANDS: Record<string, ValueKind> = {
+  dateTime: "dateTime",
+  purpose: "iri",
+  recipient: "string",
+  spatial: "iri",
+  count: "number",
+};
+
 /** A single `leftOperand` value the request supplies as evidence for one dimension. */
 export interface RequestContext {
-  /** Short display label for the dimension (e.g. "dateTime", "purpose", "recipient"). */
+  /** The dimension: an `odrl:` local name (e.g. "dateTime") or a full IRI. */
   left: string;
+  kind: ValueKind;
   /** The value the request states for it (display form). */
   value: string;
+}
+
+/** An access request. IRIs may be in display form; see {@link expandIri}. */
+export interface AccessRequest {
+  action: string;
+  target?: string;
+  party?: string;
+  context?: RequestContext[];
+  /** Discharged duty action IRIs, if any. */
+  discharged?: string[];
 }
 
 /** The evaluator's Decision for one (policy, request) pair — verbatim shapes from
@@ -73,21 +56,14 @@ export interface Decision {
   unmet: string[];
 }
 
-/** One request the visitor can send at a scenario's policy — with its real decision. */
-export interface RequestVariant {
+/** One request the visitor can send at a scenario's policy — with its captured decision. */
+export interface RequestVariant extends AccessRequest {
   id: string;
   /** Short chip label (e.g. "In the window", "As Mallory", "No purpose stated"). */
   label: string;
   /** One line on what changes vs the other variants. */
   note: string;
-  /** The request as ODRL evaluates it. */
-  action: string;
-  target?: string;
-  party?: string;
-  context?: RequestContext[];
-  /** Discharged duty action IRIs (display form), if any. */
-  discharged?: string[];
-  /** The REAL `evaluate` decision (see the honesty contract above). */
+  /** The real `evaluate` decision, captured (see the top of this file). */
   decision: Decision;
   /** The crate test function that asserts this verdict (provenance). */
   test: string;
@@ -99,7 +75,7 @@ export interface PolicyScenario {
   title: string;
   /** The usage-control question this policy answers, in one plain line. */
   summary: string;
-  /** The ODRL 2.2 policy, in Turtle (the exact text the walkthrough shows + parses-in-spirit). */
+  /** The ODRL 2.2 policy, in Turtle (the exact text the playground starts from). */
   turtle: string;
   /** Which ODRL feature this scenario exercises (a small badge). */
   feature: string;
@@ -136,7 +112,7 @@ export const SCENARIOS: PolicyScenario[] = [
         note: "Reads at 2026-06-16 — before the upper bound.",
         action: "read",
         target: "urn:asset/x",
-        context: [{ left: "dateTime", value: "2026-06-16T09:00:00Z" }],
+        context: [{ left: "dateTime", kind: "dateTime", value: "2026-06-16T09:00:00Z" }],
         decision: { allow: true, matched: ["urn:rule/read-until-2026"], unmet: [] },
         test: T("datetime_window_gates"),
       },
@@ -146,7 +122,7 @@ export const SCENARIOS: PolicyScenario[] = [
         note: "Reads at 2027-03-01 — the grant has lapsed.",
         action: "read",
         target: "urn:asset/x",
-        context: [{ left: "dateTime", value: "2027-03-01T00:00:00Z" }],
+        context: [{ left: "dateTime", kind: "dateTime", value: "2027-03-01T00:00:00Z" }],
         decision: {
           allow: false,
           matched: [],
@@ -241,7 +217,7 @@ export const SCENARIOS: PolicyScenario[] = [
         action: "use",
         target: "urn:asset/x",
         party: alice,
-        context: [{ left: "purpose", value: "urn:purpose/research" }],
+        context: [{ left: "purpose", kind: "iri", value: "urn:purpose/research" }],
         decision: { allow: true, matched: ["urn:rule/use-research"], unmet: [] },
         test: T("purpose_match_grants"),
       },
@@ -252,7 +228,7 @@ export const SCENARIOS: PolicyScenario[] = [
         action: "use",
         target: "urn:asset/x",
         party: alice,
-        context: [{ left: "purpose", value: "urn:purpose/marketing" }],
+        context: [{ left: "purpose", kind: "iri", value: "urn:purpose/marketing" }],
         decision: {
           allow: false,
           matched: [],
@@ -305,7 +281,7 @@ export const SCENARIOS: PolicyScenario[] = [
         note: "A permitted recipient.",
         action: "distribute",
         target: "urn:asset/x",
-        context: [{ left: "recipient", value: "nodeB" }],
+        context: [{ left: "recipient", kind: "string", value: "nodeB" }],
         decision: { allow: true, matched: ["urn:rule/distribute-nodes"], unmet: [] },
         test: T("recipient_is_part_of_set"),
       },
@@ -315,7 +291,7 @@ export const SCENARIOS: PolicyScenario[] = [
         note: "Outside the permitted set — denied.",
         action: "distribute",
         target: "urn:asset/x",
-        context: [{ left: "recipient", value: "nodeD" }],
+        context: [{ left: "recipient", kind: "string", value: "nodeD" }],
         decision: {
           allow: false,
           matched: [],
@@ -370,40 +346,60 @@ export const SCENARIOS: PolicyScenario[] = [
   },
 ];
 
-/** Expand a display action / leftOperand / duty token to the full IRI the Rust API
- *  uses: the `odrl:` prefix and bare local names both resolve against {@link ODRL_NS};
- *  an already-absolute IRI (e.g. `urn:…`, `https:…`) is returned unchanged. */
-function expandIri(a: string): string {
+/** Expand a display action / leftOperand / duty token to the full IRI the evaluator uses: the
+ *  `odrl:` prefix and bare local names both resolve against {@link ODRL_NS}; an already-absolute
+ *  IRI (e.g. `urn:…`, `https:…`) is returned unchanged. */
+export function expandIri(a: string): string {
   if (a.startsWith("odrl:")) return `${ODRL_NS}${a.slice("odrl:".length)}`;
   return a.includes(":") ? a : `${ODRL_NS}${a}`;
 }
 
-/** The `sparq_policy::Value` constructor the Rust API wraps a context value in, keyed by
- *  its leftOperand — faithful to the crate tests (dateTime → `Value::DateTime`, purpose →
- *  `Value::Iri`, recipient → `Value::Str`, count → `Value::Num`). */
-function valueExpr(left: string, value: string): string {
-  switch (left) {
-    case "dateTime":
-      return `Value::DateTime(${JSON.stringify(value)}.into())`;
-    case "purpose":
-      return `Value::Iri(${JSON.stringify(value)}.into())`;
-    case "count":
-      return `Value::Num(${value})`;
-    default:
-      return `Value::Str(${JSON.stringify(value)}.into())`;
-  }
+/** The editable form of a request: every field is text, and an empty one is not stated. */
+export interface RequestForm {
+  action: string;
+  target: string;
+  party: string;
+  context: RequestContext[];
+  /** Duty actions, separated by spaces or commas. */
+  discharged: string;
 }
 
-/** Render a request variant as the API line `sparq-policy` builds it — a FAITHFUL,
- *  compilable-shape `Request::new(action).on(target).by(party).with(leftIri, Value::…)…`
- *  where every operand is a quoted full IRI and every context value is wrapped in its
- *  `Value` constructor (matching `crates/sparq-policy/tests/odrl_eval.rs`). Display only. */
-export function requestLine(v: RequestVariant): string {
+export function formOf(request: AccessRequest): RequestForm {
+  return {
+    action: request.action,
+    target: request.target ?? "",
+    party: request.party ?? "",
+    context: request.context ?? [],
+    discharged: (request.discharged ?? []).join(" "),
+  };
+}
+
+export function requestOf(form: RequestForm): AccessRequest {
+  return {
+    action: form.action.trim(),
+    target: form.target.trim() || undefined,
+    party: form.party.trim() || undefined,
+    context: form.context
+      .map(({ left, kind, value }) => ({ left: left.trim(), kind, value: value.trim() }))
+      .filter(({ left, value }) => left && value),
+    discharged: form.discharged.split(/[\s,]+/).filter(Boolean),
+  };
+}
+
+const VALUE_VARIANT = { iri: "Iri", string: "Str", dateTime: "DateTime" } as const;
+
+/** Render a request as the Rust that builds it: `Request::new(action).on(target).by(party)…`,
+ *  with full IRIs and each value in its `sparq_policy::Value` variant. Display only. */
+export function requestLine(v: AccessRequest): string {
   let line = `Request::new("${expandIri(v.action)}")`;
   if (v.target) line += `.on("${v.target}")`;
   if (v.party) line += `.by("${v.party}")`;
-  for (const c of v.context ?? []) {
-    line += `.with("${expandIri(c.left)}", ${valueExpr(c.left, c.value)})`;
+  for (const { left, kind, value } of v.context ?? []) {
+    const rust =
+      kind === "number"
+        ? `Value::Num(${value})`
+        : `Value::${VALUE_VARIANT[kind]}(${JSON.stringify(value)}.into())`;
+    line += `.with("${expandIri(left)}", ${rust})`;
   }
   for (const d of v.discharged ?? []) line += `.discharge("${expandIri(d)}")`;
   return line;

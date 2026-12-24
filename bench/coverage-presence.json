@@ -95,6 +95,10 @@
       "had_integration_dir": true,
       "min_tests": 130
     },
+    "sparq-policy-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 2
+    },
     "sparq-prov": {
       "had_integration_dir": true,
       "min_tests": 30

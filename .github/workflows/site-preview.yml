@@ -91,6 +91,10 @@ jobs:
         working-directory: js
         run: npm run build:text-wasm
 
+      - name: Build policy wasm bundle
+        working-directory: js
+        run: npm run build:policy-wasm
+
       - name: Install Typst CLI
         run: |
           set -euo pipefail

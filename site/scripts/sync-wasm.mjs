@@ -197,6 +197,31 @@ try {
   );
 }
 
+// The ODRL evaluator behind the usage-control demo on /capabilities (crates/sparq-policy-wasm,
+// built by `js/`'s `build:policy-wasm`) → public/wasm/policy/. Optional like the two above: without
+// it the demo shows its captured decisions.
+const policySrc = join(here, "..", "..", "crates", "sparq-policy-wasm", "pkg");
+const policyDest = join(dest, "policy");
+const policyRuntime = ["sparq_policy_wasm.js", "sparq_policy_wasm_bg.wasm"];
+
+try {
+  await access(join(policySrc, "sparq_policy_wasm_bg.wasm"));
+  await mkdir(policyDest, { recursive: true });
+  for (const f of policyRuntime) {
+    const destPath = join(policyDest, f);
+    await copyFile(join(policySrc, f), destPath);
+    const hashed = hashedName(f, await hashFile(destPath));
+    await copyFile(destPath, join(policyDest, hashed));
+    manifest[`policy/${f}`] = hashed;
+  }
+  console.log(`[sync-wasm] copied ${policyRuntime.length} files → public/wasm/policy/ (policy)`);
+} catch {
+  console.warn(
+    `[sync-wasm] policy bundle not found at ${policySrc}; the usage-control demo will not\n` +
+      `            run live. Build it:  (cd ../js && npm run build:policy-wasm)`,
+  );
+}
+
 // [SONNET-4.6] sq-b66fc — write the manifest. The manifest maps each logical runtime
 // filename (relative to public/wasm/, e.g. "sparq_wasm.js") to its content-hashed copy
 // (just the filename, not the full path). The @sparq/client resolveWasmAsset() loader

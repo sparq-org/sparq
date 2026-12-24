@@ -1,0 +1,28 @@
+# The browser bundle for sparq-policy: the ODRL usage-control evaluator behind the site's
+# /capabilities policy playground. It is separate from the lean `sparq-wasm` bundle, which carries
+# no policy code, and loads only when a visitor opens that demo. Same shape as `sparq-text-wasm`.
+[package]
+name = "sparq-policy-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# cdylib for the wasm artifact; rlib for the native tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# sparq-policy already takes sparq-core and sparq-engine without default features, so there is no
+# rayon in the graph, and none of its own opt-in features are on.
+sparq-policy = { path = "../sparq-policy" }
+wasm-bindgen = "0.2"
+
+# oxrdf's blank-node ids need randomness. wasm has no OS source, so use the browser's
+# (`--cfg getrandom_backend="wasm_js"` is in .cargo/config.toml).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"

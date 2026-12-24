@@ -38,33 +38,36 @@ export function CapabilityLane({
       // scroll-mt clears the sticky h-16 shell header when an in-page #anchor is targeted.
       className="scroll-mt-24 grid gap-7 border-t py-8 lg:grid-cols-[232px_1fr]"
     >
-      {/* Sticky numbered spine — the lane's identity. */}
-      <div className="lg:sticky lg:top-24 lg:self-start">
-        <div className="font-mono text-[12px] tracking-wide text-primary">
-          {idx} / {count}
+      {/* Sticky numbered spine — the lane's identity. The outer div is as tall as the tile grid
+          beside it, so the spine stops there and does not slide over an open demo below. */}
+      <div>
+        <div className="lg:sticky lg:top-24">
+          <div className="font-mono text-[12px] tracking-wide text-primary">
+            {idx} / {count}
+          </div>
+          <h3 className="mt-2.5 text-[22px] font-semibold tracking-tight">
+            {group.label}
+          </h3>
+          <p className="mt-2.5 max-w-[30ch] text-[13.5px] text-muted-foreground">
+            {group.description}
+          </p>
+          <span
+            aria-hidden
+            className="mt-3.5 block h-[3px] w-9 rounded-full"
+            style={{ background: accent }}
+          />
+          {group.id === "query-data" && (
+            // [OPUS-4.8] sq-4hiqe — /app is the single workbench (the /try REPL was removed). /app is
+            // a separate overlaid Next app, so this is a HARD anchor, not a next/link soft nav.
+            <a
+              href={withBasePath("/app/")}
+              className="mt-4 inline-flex items-center gap-1.5 text-[13px] font-semibold text-primary underline-offset-4 hover:underline"
+            >
+              <PlayCircle className="size-4" aria-hidden />
+              Open the SPARQL workbench
+            </a>
+          )}
         </div>
-        <h3 className="mt-2.5 text-[22px] font-semibold tracking-tight">
-          {group.label}
-        </h3>
-        <p className="mt-2.5 max-w-[30ch] text-[13.5px] text-muted-foreground">
-          {group.description}
-        </p>
-        <span
-          aria-hidden
-          className="mt-3.5 block h-[3px] w-9 rounded-full"
-          style={{ background: accent }}
-        />
-        {group.id === "query-data" && (
-          // [OPUS-4.8] sq-4hiqe — /app is the single workbench (the /try REPL was removed). /app is
-          // a separate overlaid Next app, so this is a HARD anchor, not a next/link soft nav.
-          <a
-            href={withBasePath("/app/")}
-            className="mt-4 inline-flex items-center gap-1.5 text-[13px] font-semibold text-primary underline-offset-4 hover:underline"
-          >
-            <PlayCircle className="size-4" aria-hidden />
-            Open the SPARQL workbench
-          </a>
-        )}
       </div>
 
       {/* The interactive tile grid + full-width demo bodies (client). A Surface's lucide `icon`

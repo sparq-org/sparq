@@ -496,6 +496,7 @@ cases as failures and measure the documented decision projection.
 ## Learn more
 
 - Crate README: [`crates/sparq-policy/README.md`](../../crates/sparq-policy/README.md)
+- In the browser: `crates/sparq-policy-wasm` ([README](../../crates/sparq-policy-wasm/README.md)) is a separate, lazily loaded wasm bundle with `parse_policy_str` + `evaluate` as `new Policy(rdf, format)`, `new Request(action)` (`on`, `by`, `with(leftOperand, kind, value)`, `discharge`) and `policy.evaluate(request)` → `{ allow, matchedRules, unmetConstraints }`. Build it with `cd js && npm run build:policy-wasm`. The site's `/capabilities` page runs it on an editable policy and request.
 - Design record: `research/feature-research-odrl-policy.md` (epic sq-3183)
 - Enforcement consumers: `sparq-server`'s opt-in `/authz/*` ODRL lane and `sparq-lws-core`'s opt-in read/query gate seam (`authz::odrl`, `LdpState::set_odrl_gate` — deny-overrides / permit-extends over WAC), both behind an `odrl-authz` feature (sq-elg47)
 - Sibling access-control skill: [`skills/http-server`](../http-server/SKILL.md) (Solid WAC/ACP via `sparq-solid`)

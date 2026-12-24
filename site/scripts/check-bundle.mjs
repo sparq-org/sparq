@@ -40,7 +40,7 @@ import { fileURLToPath } from "node:url";
  * hero-runner-lazy.tsx, and the two ~MB ZK prover deps dynamic-imported by lib/zk-prover.ts.
  */
 export const HEAVY_MODULE_SUFFIXES = [
-  // The 8 /capabilities gallery demos (lazy-demo.tsx).
+  // The /capabilities gallery demos (lazy-demo.tsx).
   "-> @/components/geosparql-walkthrough",
   "-> @/components/text-playground",
   "-> @/components/vector-walkthrough",
@@ -49,6 +49,7 @@ export const HEAVY_MODULE_SUFFIXES = [
   "-> @/components/rsp-playground",
   "-> @/components/zk-car-hire",
   "-> @/components/mpc-demo",
+  "-> @/components/policy-playground",
   // The Home hero's in-browser SPARQL runner — pulls the editors + @sparq/client engine wasm glue.
   "-> @/components/home/hero-runner",
   // [GPT-5] #3606 — the hero's optional Graph view must remain a nested split point so its SVG

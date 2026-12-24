@@ -284,13 +284,7 @@ export const GROUPS: SurfaceGroup[] = [
         title: "ODRL usage control",
         blurb:
           "W3C ODRL 2.2 permission / prohibition / duty → fail-closed Permit / Deny, with purpose / recipient / dateTime / count constraints and deny-overrides.",
-        // [OPUS-4.8] sq-vw3ax.14: walkthrough tier. sparq-policy is an OPT-IN native crate
-        // (publish = false, dependency-of-nothing; `evaluate` is pure Rust, no I/O) that the
-        // lean wasm bundles never carry, and the static Pages site has no backend — so the
-        // honest surface REPLAYS the real evaluate() decision for each (policy, request) pair
-        // (each verdict pinned by a named crate test; src/lib/policy.ts), not a live in-tab run.
-        // A live evaluator would need a dedicated sparq-policy wasm bundle (a separate spike).
-        tier: "walkthrough",
+        tier: "live-new-wasm",
         icon: FileLock2,
         built: true,
       },

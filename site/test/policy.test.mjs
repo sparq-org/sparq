@@ -1,10 +1,8 @@
-// [OPUS-4.8] sq-vw3ax.14 — unit tests for the ODRL usage-control walkthrough data.
+// Unit tests for the ODRL usage-control playground's presets and request helpers.
 //
-// The policy surface is captured-output tier: sparq-policy is an opt-in native crate
-// (evaluate() is pure Rust, no I/O) the wasm bundles never carry, and the static site
-// has no backend, so src/lib/policy.ts REPLAYS evaluate() for each (policy, request)
-// pair. This suite sends those exact pairs through the real native evaluator and
-// compares its complete Decision with the captured object verbatim.
+// The playground evaluates in the tab, and shows a preset's captured decision only while it has no
+// engine. This suite sends the exact preset pairs through the real native evaluator and compares
+// its complete Decision with the captured object verbatim.
 //
 // The native comparison proves evaluator equivalence. The remaining tests also pin the
 // pasted decisions' INTERNAL CONSISTENCY and make failures more diagnostic:
@@ -27,16 +25,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { SCENARIOS, ODRL_NS, requestLine } from "../src/lib/policy.ts";
-
-const valueKind = (left) =>
-  left === "dateTime"
-    ? "datetime"
-    : left === "purpose"
-      ? "iri"
-      : left === "count"
-        ? "number"
-        : "string";
+import {
+  LEFT_OPERANDS,
+  ODRL_NS,
+  SCENARIOS,
+  expandIri,
+  formOf,
+  requestLine,
+  requestOf,
+} from "../src/lib/policy.ts";
 
 test("captured decisions equal the real Rust evaluator output verbatim", () => {
   // [GPT-5] #3557 — pass the imported objects themselves to the native harness: no
@@ -59,7 +56,7 @@ test("captured decisions equal the real Rust evaluator output verbatim", () => {
           variant.party ?? "-",
         ];
         for (const context of variant.context ?? []) {
-          args.push("context", valueKind(context.left), expandIri(context.left), context.value);
+          args.push("context", context.kind.toLowerCase(), expandIri(context.left), context.value);
         }
         for (const duty of variant.discharged ?? []) args.push("discharge", expandIri(duty));
 
@@ -228,10 +225,53 @@ test("every constraint caveat's operands anchor to the policy's own constraint",
   assert.ok(anchored >= 4, `the anchor gate actually ran (${anchored} constraint caveats)`);
 });
 
-// Expand a display token to the full IRI the Rust API uses (mirrors expandIri in
-// src/lib/policy.ts): `odrl:` prefix and bare local names resolve against ODRL_NS.
-const expandIri = (a) =>
-  a.startsWith("odrl:") ? `${ODRL_NS}${a.slice(5)}` : a.includes(":") ? a : `${ODRL_NS}${a}`;
+test("expandIri resolves odrl: and bare names, and leaves IRIs alone", () => {
+  assert.equal(expandIri("read"), `${ODRL_NS}read`);
+  assert.equal(expandIri("odrl:read"), `${ODRL_NS}read`);
+  assert.equal(expandIri("urn:x:read"), "urn:x:read");
+});
+
+test("a preset survives the request form", () => {
+  for (const { id, variants } of SCENARIOS) {
+    for (const v of variants) {
+      assert.deepEqual(
+        requestOf(formOf(v)),
+        {
+          action: v.action,
+          target: v.target,
+          party: v.party,
+          context: v.context ?? [],
+          discharged: v.discharged ?? [],
+        },
+        `${id}/${v.id}`,
+      );
+      for (const c of v.context ?? []) {
+        assert.equal(c.kind, LEFT_OPERANDS[c.left], `${id}/${v.id}: usual kind of ${c.left}`);
+      }
+    }
+  }
+});
+
+test("an empty form field states nothing", () => {
+  const form = {
+    action: " read ",
+    target: " ",
+    party: "",
+    context: [
+      { left: "purpose", kind: "iri", value: "" },
+      { left: "", kind: "string", value: "x" },
+      { left: "count", kind: "number", value: " 3 " },
+    ],
+    discharged: " anonymize, urn:duty ",
+  };
+  assert.deepEqual(requestOf(form), {
+    action: "read",
+    target: undefined,
+    party: undefined,
+    context: [{ left: "count", kind: "number", value: "3" }],
+    discharged: ["anonymize", "urn:duty"],
+  });
+});
 
 test("requestLine renders a faithful, compilable-shape Request builder line", () => {
   for (const s of SCENARIOS) {

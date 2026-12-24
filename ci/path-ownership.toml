@@ -89,6 +89,7 @@ wasm = [
   "sparq-text-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
+  "sparq-policy-wasm",
   "sparq-introspect",
   "sparq-solid",
   # [FABLE-5] sq-98c: rlib-only wasm smoke — memmap2 target-gated out on wasm32.

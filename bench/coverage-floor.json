@@ -88,6 +88,10 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-bif.7: OPT-IN ODRL usage-control policy. The stateless evaluator (parse/eval/compare/hierarchy) is default-on; measured WITH --features count-enforcement (the stateful odrl:count counter-store modules count/count_file/count_backend + their #![cfg(feature)] integration tests — see scripts/coverage.sh measure() case; a default build compiles that surface out). Measured line% 92.79 (1429/1540); floor = floor(measured) - 2 margin. Conservative work-box seed; CI's --check-robust is the ratchet of record."
     },
+    "sparq-policy-wasm": {
+      "floor": 0,
+      "note": "wasm bundle (cdylib+rlib). Its #[wasm_bindgen] API is tested by `wasm-pack test --node`, which native llvm-cov does not see. Floor 0, presence-gated; not measured by scripts/coverage.sh."
+    },
     "sparq-prov": {
       "floor": 98,
       "note": "[OPUS-4.8] sq-qcnn.20: OPT-IN W3C PROV-O lineage. CONSTRUCT/UPDATE lineage core is default-on; measured WITH --features reason. sq-qcnn.20 raised line% from 96.70 to 100.00 (all lines hit in both feature states); floor = floor(100) - 2 = 98. Mutations killed: fnv1a XOR-fold (^= -> |= in lib.rs) killed by minted_iri_has_exact_known_value; civil_from_days century-correction (+ doe/36524 -> - doe/36524) killed by year_2100_first_century_correction_date; reason.rs hash mix killed by exact_content_addressed_iris_for_dog_setup_proof. Provably-equivalent survivors (~53): all is_multi_op/has_top_level_semicolon guard mutations (two-pass design — any is_multi_op mis-track causes early has_top_level_semicolon call which independently re-scans to the correct answer); strip_prologue loop-bound guard (i <= rest.len() is always true, unreachable branch); pre-epoch civil_from_days branches (era < 0 paths only reachable for dates before 0000-01-01, no SPARQL xsd:dateTime uses those); year-2400+ civil_from_days branch (doe/146096 term only changes for Gregorian era >= 2, i.e. after ~2800-03-01). Conservative work-box seed; CI is the ratchet of record."
