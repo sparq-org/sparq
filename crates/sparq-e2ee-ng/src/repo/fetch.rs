@@ -3,9 +3,11 @@
 use super::commit::{CommitHeader, CommitScope, OpenedCommit, SealedCommit};
 use super::Snapshot;
 use crate::cbor::Limits;
-use crate::envelope::{open_block, BlockContext, BlockEnvelope, PAD_CLASSES};
+use crate::envelope::{open_block, BlockContext, BlockEnvelope, ObjectKind, PAD_CLASSES};
 use crate::error::{Error, Result};
-use crate::ids::{BlockId, BranchId, CommitId, Epoch, ObjectRoot, RepoId, Secret32};
+use crate::ids::{
+    BlockId, BranchId, CommitId, Epoch, ObjectRoot, ReadSecretDigest, RepoId, Secret32,
+};
 use crate::object::{node_links, open_object, NodeLinks, ObjectLimits, SealedObject};
 use std::collections::hash_map::Entry;
 use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -52,7 +54,10 @@ pub(super) fn read_object<'a>(
         return Read::Incomplete(missing.to_vec());
     }
     let blocks = blocks.into_iter().cloned().collect();
-    let object = SealedObject { object_id: root.object_id, blocks };
+    let object = SealedObject {
+        object_id: root.object_id,
+        blocks,
+    };
     match missing.and_then(|_| open_object(k_read, ctx, root, &object.blocks, limits)) {
         Ok(plaintext) => Read::Plaintext(plaintext, object),
         Err(e) => Read::Unusable(e, object),
@@ -134,7 +139,8 @@ pub enum Missing {
 struct Pending {
     header: Option<(CommitHeader, SealedObject)>,
     missing: BTreeMap<Digest, Missing>,
-    opened: Opened,
+    /// By the read secret that was tried.
+    opened: HashMap<(Epoch, ReadSecretDigest), Opened>,
 }
 
 /// Turns blocks, received in any order, into commits for [`super::Repo::admit`].
@@ -150,7 +156,8 @@ struct Pending {
 pub struct Inbox {
     repo: RepoId,
     branch: BranchId,
-    secrets: BTreeMap<Epoch, Secret32>,
+    /// Competing transitions start the same epoch with different secrets.
+    secrets: BTreeMap<(Epoch, ReadSecretDigest), Secret32>,
     max_bytes: usize,
     bytes: usize,
     blocks: HashMap<Digest, BlockEnvelope>,
@@ -182,12 +189,21 @@ impl Inbox {
         }
     }
 
-    /// Use `secret` for commits of `epoch`, also for ones already waiting. Check
-    /// it first: see [`SealedCommit::open`].
+    /// Use `secret` for commits of `epoch`, also for ones already waiting. An
+    /// epoch can have several, one for each competing transition.
     pub fn add_read_secret(&mut self, epoch: Epoch, secret: Secret32) {
-        self.secrets.insert(epoch, secret);
+        let digest = self.scope(epoch).digest_of(&secret);
+        self.secrets.insert((epoch, digest), secret);
         for id in std::mem::take(&mut self.locked) {
             self.advance(id);
+        }
+    }
+
+    fn scope(&self, epoch: Epoch) -> CommitScope {
+        CommitScope {
+            repo: self.repo,
+            branch: self.branch,
+            epoch,
         }
     }
 
@@ -202,7 +218,9 @@ impl Inbox {
     /// Stop looking for a commit.
     pub fn forget(&mut self, id: &CommitId) {
         self.locked.remove(id);
-        let Some(pending) = self.pending.remove(id) else { return };
+        let Some(pending) = self.pending.remove(id) else {
+            return;
+        };
         for digest in pending.missing.keys() {
             if let Some(ids) = self.waiting.get_mut(digest) {
                 ids.remove(id);
@@ -218,7 +236,10 @@ impl Inbox {
         // Whatever an author can seal has to be readable: the largest padding
         // class and an authentication tag.
         let largest = PAD_CLASSES.iter().max().copied().unwrap_or(0) + 16;
-        let limits = Limits { max_str_len: largest, ..Limits::default() };
+        let limits = Limits {
+            max_str_len: largest,
+            ..Limits::default()
+        };
         let block = BlockEnvelope::decode(bytes, limits)?;
         let digest = block.digest();
         if self.blocks.contains_key(&digest) {
@@ -233,7 +254,9 @@ impl Inbox {
             self.advance(id);
         }
         while self.bytes > self.max_bytes {
-            let Some(oldest) = self.age.pop_front() else { break };
+            let Some(oldest) = self.age.pop_front() else {
+                break;
+            };
             if let Some(block) = self.blocks.remove(&oldest) {
                 self.bytes -= block.ciphertext.len() + BLOCK_OVERHEAD;
             }
@@ -243,7 +266,10 @@ impl Inbox {
 
     /// Everything to fetch, each once.
     pub fn missing(&self) -> Vec<Missing> {
-        let blocks = self.pending.values().flat_map(|p| p.missing.values().copied());
+        let blocks = self
+            .pending
+            .values()
+            .flat_map(|p| p.missing.values().copied());
         let secrets = self.locked.iter().map(|id| Missing::ReadSecret(*id));
         let all: BTreeSet<Missing> = blocks.chain(secrets).collect();
         all.into_iter().collect()
@@ -268,26 +294,33 @@ impl Inbox {
         commit: &OpenedCommit,
         limits: ObjectLimits,
     ) -> Result<core::result::Result<(SealedObject, Snapshot), Vec<Missing>>> {
-        let (ctx, root) = commit.snapshot_object()?;
+        let (scope, read_secret, root) = commit.snapshot_object()?;
+        let ctx = scope.context(ObjectKind::Snapshot);
         let Some(block) = self.blocks.get(root.as_bytes()) else {
             return Ok(Err(vec![Missing::Object(root)]));
         };
-        let k_read = self.secrets.get(&ctx.epoch).ok_or(Error::Schema("no read secret"))?;
+        let k_read = self
+            .secrets
+            .get(&(scope.epoch, read_secret))
+            .ok_or(Error::Schema("no read secret"))?;
         let find = |digest: &Digest| self.blocks.get(digest);
         match read_object(k_read, &ctx, block, &find, limits, &mut Opened::default()) {
-            Read::Plaintext(plaintext, sealed) => {
-                commit.check_snapshot(&plaintext).map(|snapshot| Ok((sealed, snapshot)))
-            }
+            Read::Plaintext(plaintext, sealed) => commit
+                .check_snapshot(&plaintext)
+                .map(|snapshot| Ok((sealed, snapshot))),
             Read::Unusable(e, _) => Err(e),
-            Read::Incomplete(blocks) => {
-                Ok(Err(blocks.into_iter().map(|(id, _)| Missing::Block(id)).collect()))
-            }
+            Read::Incomplete(blocks) => Ok(Err(blocks
+                .into_iter()
+                .map(|(id, _)| Missing::Block(id))
+                .collect())),
         }
     }
 
     /// Get as far as possible with a commit, and note what it waits for.
     fn advance(&mut self, id: CommitId) {
-        let Some(mut pending) = self.pending.remove(&id) else { return };
+        let Some(mut pending) = self.pending.remove(&id) else {
+            return;
+        };
         for digest in std::mem::take(&mut pending.missing).into_keys() {
             if let Some(ids) = self.waiting.get_mut(&digest) {
                 ids.remove(&id);
@@ -325,22 +358,51 @@ impl Inbox {
         if header.is_none() {
             let root = find(id.as_bytes()).ok_or(vec![(*id.as_bytes(), Missing::Commit(id))])?;
             // The block does not say its epoch. Most are in the latest.
-            let read = self.secrets.iter().rev().find_map(|(epoch, k_read)| {
-                let scope = CommitScope { repo: self.repo, branch: self.branch, epoch: *epoch };
-                CommitHeader::read(k_read, &scope, root, &find, opened).ok()
-            });
+            // Prefer a secret that gives a valid commit.
+            let mut read = None;
+            for (key, k_read) in self.secrets.iter().rev() {
+                let (scope, opened) = (self.scope(key.0), opened.entry(*key).or_default());
+                let Ok(this) = CommitHeader::read(k_read, &scope, root, &find, opened) else {
+                    continue;
+                };
+                let invalid = matches!(&this, Ok((header, _)) if header.commit().is_err());
+                if read.is_none() || !invalid {
+                    read = Some(this);
+                }
+                if !invalid {
+                    break;
+                }
+            }
             let Some(read) = read else { return Ok(None) };
             *header = Some(read?);
-            *opened = Opened::default();
+            opened.clear();
         }
-        let Some((header, commit)) = header else { return Ok(None) };
-        let Some(k_read) = self.secrets.get(&header.scope().epoch) else { return Ok(None) };
-        let (opened, operations) = header.read_operations(k_read, &find, opened)?;
-        Ok(Some((SealedCommit { commit: commit.clone(), operations, snapshot: None }, opened)))
+        let Some((header, commit)) = header else {
+            return Ok(None);
+        };
+        let Some(k_read) = self.secrets.get(&header.read_secret()) else {
+            return Ok(None);
+        };
+        let (opened, operations) = header.read_operations(
+            k_read,
+            &find,
+            opened.entry(header.read_secret()).or_default(),
+        )?;
+        Ok(Some((
+            SealedCommit {
+                commit: commit.clone(),
+                operations,
+                snapshot: None,
+            },
+            opened,
+        )))
     }
 }
 
 /// Inner blocks as something to ask for.
 pub(super) fn name_blocks(blocks: Vec<(BlockId, Digest)>) -> Vec<(Digest, Missing)> {
-    blocks.into_iter().map(|(id, digest)| (digest, Missing::Block(id))).collect()
+    blocks
+        .into_iter()
+        .map(|(id, digest)| (digest, Missing::Block(id)))
+        .collect()
 }

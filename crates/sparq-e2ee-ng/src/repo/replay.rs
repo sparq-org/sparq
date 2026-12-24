@@ -1,6 +1,6 @@
 //! Deterministic replay of a branch history into an application state.
 
-use super::{FrontierLabel, Repo, ReplayCommit, Snapshot};
+use super::{FrontierLabel, ReplayCommit, Repo, Snapshot};
 use crate::error::{Error, Result};
 use crate::ids::{CommitId, ContentId, Epoch};
 use std::collections::BTreeSet;
@@ -77,7 +77,9 @@ impl<S: Apply> Materialized<S> {
         let has_base = self.label.as_ref().is_some_and(|old| {
             (old.repo, old.branch) == (label.repo, label.branch)
                 && (*frontier == self.base
-                    || frontier.iter().all(|c| self.applied.iter().any(|(a, _)| a == c)))
+                    || frontier
+                        .iter()
+                        .all(|c| self.applied.iter().any(|(a, _)| a == c)))
         });
         // What is applied beyond the base has to be how the replay starts.
         let mut rest = repo.replay();
@@ -94,7 +96,8 @@ impl<S: Apply> Materialized<S> {
             self.state.restore(snapshot)?;
             rest = repo.replay();
         }
-        self.applied.retain(|(c, epoch)| !repo.is_below_base(c, *epoch));
+        self.applied
+            .retain(|(c, epoch)| !repo.is_below_base(c, *epoch));
         for next in rest {
             let applied = match &next.commit {
                 Ok(commit) => self.state.apply(commit).map_err(Skipped::Refused),
@@ -130,7 +133,10 @@ impl<S: Apply> Materialized<S> {
     /// frontier (empty, or not one that counts in `repo`), the inner one about
     /// saving the state.
     pub fn snapshot(&self, repo: &Repo) -> Result<core::result::Result<Snapshot, S::Error>> {
-        let label = self.label.as_ref().ok_or(Error::Schema("state has no frontier"))?;
+        let label = self
+            .label
+            .as_ref()
+            .ok_or(Error::Schema("state has no frontier"))?;
         match self.state.save(label) {
             Ok(state) => repo.snapshot_at(label, state).map(Ok),
             Err(e) => Ok(Err(e)),
@@ -141,8 +147,14 @@ impl<S: Apply> Materialized<S> {
     /// there gets this state as the start of the next epoch, and none of the
     /// commits behind it.
     pub fn transition_snapshot(&self) -> Result<core::result::Result<Snapshot, S::Error>> {
-        let label = self.label.as_ref().ok_or(Error::Schema("state has no frontier"))?;
-        let label = FrontierLabel { epoch: label.epoch.next(), ..label.clone() };
+        let label = self
+            .label
+            .as_ref()
+            .ok_or(Error::Schema("state has no frontier"))?;
+        let label = FrontierLabel {
+            epoch: label.epoch.next(),
+            ..label.clone()
+        };
         Ok(self.state.save(&label).map(|state| Snapshot {
             label,
             covered: Default::default(),

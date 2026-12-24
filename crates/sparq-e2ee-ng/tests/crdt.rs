@@ -34,14 +34,23 @@ fn k_read(epoch: Epoch) -> Secret32 {
 }
 
 fn trust() -> BranchTrust {
-    BranchTrust { repo: REPO, branch: BRANCH, admin: admin().public() }
+    BranchTrust {
+        repo: REPO,
+        branch: BRANCH,
+        admin: admin().public(),
+    }
 }
 
 fn new_repo() -> Repo {
     let publishers = [publisher().public().to_bytes()].into();
     let read_secret_digest = read_secret_digest(&k_read(Epoch(0)), &REPO, &BRANCH, Epoch(0));
     let topic = TopicId([0; 32]);
-    let first = EpochAuthority { epoch: Epoch(0), topic, publishers, read_secret_digest };
+    let first = EpochAuthority {
+        epoch: Epoch(0),
+        topic,
+        publishers,
+        read_secret_digest,
+    };
     Repo::new(trust(), first, RepoLimits::default()).unwrap()
 }
 
@@ -78,7 +87,8 @@ fn rotation(repo: &Repo, policy: HistoryPolicy) -> CommitDraft {
     let publishers = vec![publisher().public().to_bytes()];
     let next = repo.authority().epoch.next();
     let topic = TopicId([next.0 as u8; 32]);
-    repo.draft_transition(&admin(), topic, &k_read(next), publishers, policy).unwrap()
+    repo.draft_transition(&admin(), topic, &k_read(next), publishers, policy)
+        .unwrap()
 }
 
 fn rotate(repo: &mut Repo) -> Commit {
@@ -119,7 +129,10 @@ fn envelope(
         let dots = state.dots(&quad)?.iter().cloned().collect();
         Some(ObservedRemove { quad, dots })
     });
-    let adds = add.map(|quad| DottedAdd { quad, dot: Dot::new(replica(name), next).unwrap() });
+    let adds = add.map(|quad| DottedAdd {
+        quad,
+        dot: Dot::new(replica(name), next).unwrap(),
+    });
     DeltaEnvelope::new(
         dataset_id(&REPO, &BRANCH),
         epoch.0,
@@ -173,23 +186,44 @@ fn envelope_bytes_pass_through_unchanged() {
 #[test]
 fn a_foreign_or_malformed_payload_is_skipped() {
     let make = |repo: &RepoId, epoch| {
-        let adds = vec![DottedAdd { quad: quad(7), dot: Dot::new(replica(2), 1).unwrap() }];
+        let adds = vec![DottedAdd {
+            quad: quad(7),
+            dot: Dot::new(replica(2), 1).unwrap(),
+        }];
         let dataset = dataset_id(repo, &BRANCH);
-        DeltaEnvelope::new(dataset, epoch, replica(2), 1, CausalSummary::new(), adds, vec![])
-            .unwrap()
-            .encode()
+        DeltaEnvelope::new(
+            dataset,
+            epoch,
+            replica(2),
+            1,
+            CausalSummary::new(),
+            adds,
+            vec![],
+        )
+        .unwrap()
+        .encode()
     };
     let good = make(&REPO, 0);
     let mut spaced = good.clone();
     spaced.insert(1, b' ');
     type Expect = fn(&CrdtError) -> bool;
     let cases: [(Vec<Vec<u8>>, Expect); 6] = [
-        (vec![make(&RepoId([7; 32]), 0)], |e| matches!(e, CrdtError::WrongDataset { .. })),
-        (vec![make(&REPO, 1)], |e| matches!(e, CrdtError::WrongEpoch { .. })),
-        (vec![spaced], |e| matches!(e, CrdtError::NonCanonical { .. })),
-        (vec![b"{}".to_vec()], |e| matches!(e, CrdtError::Invalid { .. })),
+        (vec![make(&RepoId([7; 32]), 0)], |e| {
+            matches!(e, CrdtError::WrongDataset { .. })
+        }),
+        (vec![make(&REPO, 1)], |e| {
+            matches!(e, CrdtError::WrongEpoch { .. })
+        }),
+        (vec![spaced], |e| {
+            matches!(e, CrdtError::NonCanonical { .. })
+        }),
+        (vec![b"{}".to_vec()], |e| {
+            matches!(e, CrdtError::Invalid { .. })
+        }),
         (vec![vec![]], |e| matches!(e, CrdtError::Invalid { .. })),
-        (vec![good.clone(), good], |e| matches!(e, CrdtError::Invalid { what: "commit", .. })),
+        (vec![good.clone(), good], |e| {
+            matches!(e, CrdtError::Invalid { what: "commit", .. })
+        }),
     ];
     for (payloads, expect) in cases {
         let mut repo = new_repo();
@@ -199,7 +233,9 @@ fn a_foreign_or_malformed_payload_is_skipped() {
         let next = add(&repo, 1, 1, 1).encode();
         write(&mut repo, vec![next]);
         let m = materialize(&repo);
-        let [(id, Skipped::Refused(why))] = m.skipped() else { panic!("{:?}", m.skipped()) };
+        let [(id, Skipped::Refused(why))] = m.skipped() else {
+            panic!("{:?}", m.skipped())
+        };
         assert!(*id == bad.id() && expect(why), "{why}");
         assert_eq!(quads(&repo), [quad(1)]);
     }
@@ -215,7 +251,10 @@ fn one_envelope_in_two_commits_is_one_envelope() {
     write(&mut repo, vec![first.encode()]);
     let m = materialize(&repo);
     assert!(m.skipped().is_empty());
-    assert!(m.state().state().is_empty(), "a repeat does not bring the quad back");
+    assert!(
+        m.state().state().is_empty(),
+        "a repeat does not bring the quad back"
+    );
 
     // The same identity for something else.
     let other = envelope(&DatasetState::new(), (Epoch(0), 1, 1), Some(quad(2)), None);
@@ -256,8 +295,7 @@ fn every_epoch_is_replayed_under_its_own_number() {
 fn a_superseded_delta_is_reissued_with_the_same_dots() {
     let dir = tempfile::tempdir().unwrap();
     let admission = Admission::new(dataset_id(&REPO, &BRANCH), 0);
-    let mut author =
-        Replica::open(dir.path(), replica(1), admission, Limits::default()).unwrap();
+    let mut author = Replica::open(dir.path(), replica(1), admission, Limits::default()).unwrap();
     let mut mine = new_repo();
     let edit = |repo: &Repo, author: &mut Replica, n| {
         let delta = materialize(repo).state().state().prepare([quad(n)], []);
@@ -307,9 +345,16 @@ fn snapshots_carry_the_complete_crdt_state() {
     let snapshot = pruned.snapshot(&repo).unwrap().unwrap();
     assert!(quads(&repo).is_empty());
     repo.prune(&snapshot).unwrap();
-    assert_eq!(state(&repo).context().max_counter(&replica(1)), 1, "tombstones are kept");
+    assert_eq!(
+        state(&repo).context().max_counter(&replica(1)),
+        1,
+        "tombstones are kept"
+    );
     write(&mut repo, vec![first.encode()]);
-    assert!(quads(&repo).is_empty(), "nor does an old envelope revive a quad");
+    assert!(
+        quads(&repo).is_empty(),
+        "nor does an old envelope revive a quad"
+    );
     admit(&mut repo, &again);
     pruned.update(&repo).unwrap();
     assert_eq!(quads(&repo), [quad(1)], "the concurrent addition survives");
@@ -336,7 +381,10 @@ fn a_newcomer_continues_from_a_transition_snapshot() {
 
     let object = t.sealed.snapshot.as_ref().unwrap();
     let k = k_read(Epoch(1));
-    let snapshot = t.opened.open_snapshot(&k, object, ObjectLimits::default()).unwrap();
+    let snapshot = t
+        .opened
+        .open_snapshot(&k, object, ObjectLimits::default())
+        .unwrap();
     let limits = RepoLimits::default();
     let mut new = Repo::join_transition(trust(), &t.opened, snapshot, limits).unwrap();
     assert_eq!(state(&new), state(&old));
@@ -390,7 +438,13 @@ fn a_saved_snapshot_always_loads() {
         let id = CommitId([0; 32]);
         let clock = sequence;
         dataset
-            .apply(&ReplayCommit { id, epoch: Epoch(0), author, clock, payloads: &payloads })
+            .apply(&ReplayCommit {
+                id,
+                epoch: Epoch(0),
+                author,
+                clock,
+                payloads: &payloads,
+            })
             .unwrap();
     }
     let label = new_repo().label();
@@ -452,7 +506,10 @@ fn the_state_can_be_wrapped() {
     }
     let mut repo = new_repo();
     let inner = CrdtDataset::new(&REPO, &BRANCH);
-    let mut m = Materialized::new(View { inner, quads: BTreeSet::new() });
+    let mut m = Materialized::new(View {
+        inner,
+        quads: BTreeSet::new(),
+    });
     for n in 1..4 {
         let bytes = add(&repo, 1, n, n as usize).encode();
         write(&mut repo, vec![bytes]);
@@ -484,7 +541,9 @@ fn op() -> impl Strategy<Value = Op> {
 
 fn fetch(repo: &mut Repo, all: &[Commit]) {
     loop {
-        let Some(id) = repo.missing().next() else { return };
+        let Some(id) = repo.missing().next() else {
+            return;
+        };
         let c = all.iter().find(|c| c.id() == id).unwrap();
         admit(repo, c);
     }

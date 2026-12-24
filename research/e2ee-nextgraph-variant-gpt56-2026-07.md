@@ -466,8 +466,10 @@ As built (`sparq_e2ee_ng::repo`, #2685):
   transition record does invalidate its commit.
 - A transition is a commit of the new epoch, signed by the admin, whose parents close
   the old epoch. Of competing transitions the smallest digest of the signed fields wins.
-- Anyone who can read a commit can seal its commit object again, which gives a new
-  `CommitId`. If a copy cannot be read, that is remembered for its own id only.
+- A commit and the objects it names are read under the secret whose digest is in the
+  transition record its epoch starts with or, for epoch 0, in the grants. Anyone who can
+  read a commit can seal its commit object again, which gives a new `CommitId`. A copy
+  that opens under another secret is rejected, for its own id only.
 
 ### 8.4 Client/broker messages
 

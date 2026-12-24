@@ -35,7 +35,9 @@ fn publisher(n: u8) -> SecretSigningKey {
 }
 
 fn keys(ns: &[u8]) -> Vec<[u8; 32]> {
-    ns.iter().map(|n| publisher(*n).public().to_bytes()).collect()
+    ns.iter()
+        .map(|n| publisher(*n).public().to_bytes())
+        .collect()
 }
 
 fn topic(epoch: u64) -> TopicId {
@@ -51,13 +53,22 @@ fn digest(epoch: u64) -> ReadSecretDigest {
 }
 
 fn trust() -> BranchTrust {
-    BranchTrust { repo: REPO, branch: BRANCH, admin: admin().public() }
+    BranchTrust {
+        repo: REPO,
+        branch: BRANCH,
+        admin: admin().public(),
+    }
 }
 
 fn first_epoch() -> EpochAuthority {
     let publishers = keys(&[0, 1, 2]).into_iter().collect();
     let read_secret_digest = digest(0);
-    EpochAuthority { epoch: Epoch(0), topic: topic(0), publishers, read_secret_digest }
+    EpochAuthority {
+        epoch: Epoch(0),
+        topic: topic(0),
+        publishers,
+        read_secret_digest,
+    }
 }
 
 fn new_repo() -> Repo {
@@ -69,7 +80,11 @@ fn new_repo_with(limits: RepoLimits) -> Repo {
 }
 
 fn scope(epoch: Epoch) -> CommitScope {
-    CommitScope { repo: REPO, branch: BRANCH, epoch }
+    CommitScope {
+        repo: REPO,
+        branch: BRANCH,
+        epoch,
+    }
 }
 
 /// A sealed commit with the scope that opens it.
@@ -84,7 +99,11 @@ struct Sealed {
 impl Sealed {
     fn new(draft: &CommitDraft, author: &SecretSigningKey) -> Self {
         let sealed = draft.seal(&k_read(draft.scope.epoch), author).unwrap();
-        Sealed { sealed, scope: draft.scope, opened: OnceCell::new() }
+        Sealed {
+            sealed,
+            scope: draft.scope,
+            opened: OnceCell::new(),
+        }
     }
 
     fn id(&self) -> CommitId {
@@ -98,7 +117,12 @@ impl Sealed {
     }
 
     fn context(&self, kind: ObjectKind) -> BlockContext {
-        BlockContext { repo: REPO, branch: BRANCH, epoch: self.scope.epoch, kind }
+        BlockContext {
+            repo: REPO,
+            branch: BRANCH,
+            epoch: self.scope.epoch,
+            kind,
+        }
     }
 
     /// The same signed commit in a new envelope, so under another id. Any
@@ -117,7 +141,10 @@ impl Sealed {
     fn with_plaintext(&self, plaintext: &[u8]) -> Self {
         let ctx = self.context(ObjectKind::Commit);
         let k = k_read(self.scope.epoch);
-        let mut out = Sealed { opened: OnceCell::new(), ..self.clone() };
+        let mut out = Sealed {
+            opened: OnceCell::new(),
+            ..self.clone()
+        };
         out.sealed.commit = seal_object(&k, &ctx, &ObjectId::random(), plaintext).unwrap();
         out
     }
@@ -125,7 +152,10 @@ impl Sealed {
 
 /// Draft on `repo`'s heads, admit, and return the commit.
 fn write(repo: &mut Repo, author: u8, payload: &[u8]) -> Sealed {
-    let c = Sealed::new(&repo.draft(vec![payload.to_vec()]).unwrap(), &publisher(author));
+    let c = Sealed::new(
+        &repo.draft(vec![payload.to_vec()]).unwrap(),
+        &publisher(author),
+    );
     assert_eq!(repo.admit(c.open()).status, Status::Accepted);
     c
 }
@@ -134,7 +164,8 @@ fn rotation(repo: &Repo, publishers: &[u8]) -> CommitDraft {
     let next = repo.authority().epoch.0 + 1;
     let k = k_read(Epoch(next));
     let policy = HistoryPolicy::ForwardOnly;
-    repo.draft_transition(&admin(), topic(next), &k, keys(publishers), policy).unwrap()
+    repo.draft_transition(&admin(), topic(next), &k, keys(publishers), policy)
+        .unwrap()
 }
 
 fn rotate(repo: &mut Repo, publishers: &[u8]) -> Sealed {
@@ -234,7 +265,10 @@ fn sorted(mut ids: Vec<CommitId>) -> Vec<CommitId> {
 // ----- trust ---------------------------------------------------------------
 
 fn publish_grant(n: u8) -> PublicGrant {
-    let validity = Validity { not_before: 0, not_after: 0 };
+    let validity = Validity {
+        not_before: 0,
+        not_after: 0,
+    };
     let mut g = base_grant(REPO, BRANCH, Epoch(0), topic(0), validity, vec![]);
     g.authority = vec![Authority::Read, Authority::Publish];
     g.publisher_pub = Some(publisher(n).public().to_bytes());
@@ -260,10 +294,19 @@ fn first_publishers_come_from_checked_grants() {
         g.sign(&admin());
         from(&[publish_grant(1), g], 0).unwrap_err()
     };
-    assert!(matches!(refuse(&|g| g.repo = RepoId([7; 32])), Error::Schema(_)));
-    assert!(matches!(refuse(&|g| g.branch = BranchId([7; 32])), Error::Schema(_)));
+    assert!(matches!(
+        refuse(&|g| g.repo = RepoId([7; 32])),
+        Error::Schema(_)
+    ));
+    assert!(matches!(
+        refuse(&|g| g.branch = BranchId([7; 32])),
+        Error::Schema(_)
+    ));
     assert!(matches!(refuse(&|g| g.topic = topic(3)), Error::Schema(_)));
-    assert!(matches!(refuse(&|g| g.epoch = Epoch(1)), Error::EpochOutOfRange(_)));
+    assert!(matches!(
+        refuse(&|g| g.epoch = Epoch(1)),
+        Error::EpochOutOfRange(_)
+    ));
     assert!(matches!(
         refuse(&|g| {
             g.authority = vec![Authority::Read];
@@ -300,7 +343,10 @@ fn first_publishers_come_from_checked_grants() {
 
 #[test]
 fn a_branch_starts_in_epoch_zero() {
-    let later = EpochAuthority { epoch: Epoch(1), ..first_epoch() };
+    let later = EpochAuthority {
+        epoch: Epoch(1),
+        ..first_epoch()
+    };
     assert!(Repo::new(trust(), later, RepoLimits::default()).is_err());
 }
 
@@ -311,7 +357,9 @@ fn a_branch_starts_in_epoch_zero() {
 fn assert_rejected(repo: &mut Repo, bad: &Sealed, why: impl Fn(&Rejection) -> bool) {
     let (label, before) = (repo.label(), log(repo));
     let report = repo.admit(bad.open());
-    let Status::Rejected(got) = &report.status else { panic!("{:?}", report.status) };
+    let Status::Rejected(got) = &report.status else {
+        panic!("{:?}", report.status)
+    };
     assert!(why(got), "rejected for {got:?}");
     assert!(!got.to_string().is_empty());
     assert_eq!(report.rejected, vec![(bad.id(), got.clone())]);
@@ -336,7 +384,11 @@ fn malformed_commits_are_rejected() {
     let good = write(&mut repo, 0, b"a");
     let mut bytes = good.open().commit().unwrap().encode();
     bytes.push(0);
-    assert_rejects!(&mut repo, &good.with_plaintext(&bytes), Rejection::Malformed(_));
+    assert_rejects!(
+        &mut repo,
+        &good.with_plaintext(&bytes),
+        Rejection::Malformed(_)
+    );
 }
 
 /// A commit that names `object` as its only operation, correctly signed.
@@ -352,24 +404,34 @@ fn with_object(draft: &CommitDraft, object: SealedObject, author: &SecretSigning
 /// Objects the author signed that nobody can read.
 fn unreadable_objects() -> Vec<SealedObject> {
     let scope = scope(Epoch(0));
-    let ctx = |kind| BlockContext { repo: REPO, branch: BRANCH, epoch: scope.epoch, kind };
-    let k = k_read(Epoch(0));
-    let seal = |k, kind, payload: &[u8]| {
-        seal_object(k, &ctx(kind), &ObjectId::random(), payload).unwrap()
+    let ctx = |kind| BlockContext {
+        repo: REPO,
+        branch: BRANCH,
+        epoch: scope.epoch,
+        kind,
     };
+    let k = k_read(Epoch(0));
+    let seal =
+        |k, kind, payload: &[u8]| seal_object(k, &ctx(kind), &ObjectId::random(), payload).unwrap();
     let id = ObjectId::random();
     // A root block whose plaintext is no Merkle node.
     let garbage = seal_block_random(&k, &ctx(ObjectKind::Operation), &id, 0, 2, b"?").unwrap();
     // A root that claims more blocks than there are.
     let mut short = seal(&k, ObjectKind::Operation, b"x");
     let leaf = short.blocks.pop().unwrap();
-    let mut wrong_count = SealedObject { object_id: id, blocks: vec![garbage.clone(), leaf] };
+    let mut wrong_count = SealedObject {
+        object_id: id,
+        blocks: vec![garbage.clone(), leaf],
+    };
     wrong_count.blocks[0].chunk_count = 1;
     vec![
         seal(&k, ObjectKind::Snapshot, b"x"),
         seal(&k_read(Epoch(5)), ObjectKind::Operation, b"x"),
         seal(&k, ObjectKind::Operation, &vec![0; MAX_OPERATION_LEN + 1]),
-        SealedObject { object_id: id, blocks: vec![garbage] },
+        SealedObject {
+            object_id: id,
+            blocks: vec![garbage],
+        },
         wrong_count,
     ]
 }
@@ -409,7 +471,10 @@ fn an_unreadable_transition_record_invalidates_its_commit() {
 #[test]
 fn one_unreadable_operation_skips_the_whole_commit() {
     let repo = new_repo();
-    let c = Sealed::new(&repo.draft(vec![b"a".to_vec(), b"b".to_vec()]).unwrap(), &publisher(0));
+    let c = Sealed::new(
+        &repo.draft(vec![b"a".to_vec(), b"b".to_vec()]).unwrap(),
+        &publisher(0),
+    );
     let bad = unreadable_objects().remove(0);
     let mut c = c.edit(|commit| {
         commit.operations[1] = ObjectRoot(bad.merkle_root().unwrap());
@@ -427,7 +492,10 @@ fn an_empty_commit_counts() {
     write(&mut repo, 0, b"a");
     let c = Sealed::new(&repo.draft(vec![]).unwrap(), &publisher(0));
     assert_eq!(repo.admit(c.open()).status, Status::Accepted);
-    assert_eq!((log(&repo), repo.heads()), (vec![b"a".to_vec()], vec![c.id()]));
+    assert_eq!(
+        (log(&repo), repo.heads()),
+        (vec![b"a".to_vec()], vec![c.id()])
+    );
 }
 
 #[test]
@@ -458,8 +526,15 @@ fn commits_signed_for_elsewhere_are_rejected() {
 fn unknown_kinds_are_rejected() {
     let mut repo = new_repo();
     write(&mut repo, 0, b"a");
-    let draft = CommitDraft { kind: "or-set-quads-v0".into(), ..repo.draft(vec![]).unwrap() };
-    assert_rejects!(&mut repo, &Sealed::new(&draft, &publisher(0)), Rejection::UnknownKind);
+    let draft = CommitDraft {
+        kind: "or-set-quads-v0".into(),
+        ..repo.draft(vec![]).unwrap()
+    };
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&draft, &publisher(0)),
+        Rejection::UnknownKind
+    );
 }
 
 #[test]
@@ -467,10 +542,18 @@ fn unsigned_and_forged_commits_are_rejected() {
     let mut repo = new_repo();
     write(&mut repo, 0, b"a");
     let c = Sealed::new(&repo.draft(vec![]).unwrap(), &publisher(0));
-    assert_rejects!(&mut repo, &c.edit(|c| c.author_sig = None), Rejection::BadSignature);
+    assert_rejects!(
+        &mut repo,
+        &c.edit(|c| c.author_sig = None),
+        Rejection::BadSignature
+    );
     // Changing any signed field breaks it: here, the claimed author.
     let other = AuthorKeyId(publisher(1).public().to_bytes());
-    assert_rejects!(&mut repo, &c.edit(|c| c.author = other), Rejection::BadSignature);
+    assert_rejects!(
+        &mut repo,
+        &c.edit(|c| c.author = other),
+        Rejection::BadSignature
+    );
     // The untouched original is unaffected by the verdicts on its forgeries.
     assert_eq!(repo.admit(c.open()).status, Status::Accepted);
 }
@@ -480,9 +563,18 @@ fn too_many_parents_are_rejected() {
     let mut repo = new_repo();
     write(&mut repo, 0, b"a");
     let ids = |n| (0..n).map(|i: usize| wide(i)).collect::<Vec<_>>();
-    let most = CommitDraft { parents: ids(MAX_PARENTS), ..repo.draft(vec![]).unwrap() };
-    let more = CommitDraft { parents: ids(MAX_PARENTS + 1), ..most.clone() };
-    assert!(more.seal(&k_read(Epoch(0)), &publisher(0)).is_err(), "caught when sealing, too");
+    let most = CommitDraft {
+        parents: ids(MAX_PARENTS),
+        ..repo.draft(vec![]).unwrap()
+    };
+    let more = CommitDraft {
+        parents: ids(MAX_PARENTS + 1),
+        ..most.clone()
+    };
+    assert!(
+        more.seal(&k_read(Epoch(0)), &publisher(0)).is_err(),
+        "caught when sealing, too"
+    );
     let most = Sealed::new(&most, &publisher(0));
     let more = most.edit(|c| {
         c.parents = ids(MAX_PARENTS + 1);
@@ -507,17 +599,26 @@ fn records_beyond_the_fixed_limits_are_rejected() {
     let header = CommitHeader::open(&k_read(Epoch(0)), &most.scope, &most.sealed.commit);
     assert!(header.unwrap().commit().is_ok());
     let more = with_operations(MAX_OPERATIONS + 1);
-    assert_rejects!(&mut repo, &more, Rejection::Malformed(Error::LimitExceeded(_)));
+    assert_rejects!(
+        &mut repo,
+        &more,
+        Rejection::Malformed(Error::LimitExceeded(_))
+    );
 
     let huge = c.with_plaintext(&vec![0; MAX_RECORD_LEN + 1]);
-    assert_rejects!(&mut repo, &huge, Rejection::Malformed(Error::LimitExceeded(_)));
+    assert_rejects!(
+        &mut repo,
+        &huge,
+        Rejection::Malformed(Error::LimitExceeded(_))
+    );
 
     // The transition record, bounded in the same way.
     let publishers = |n: usize| (0..n).map(|i| wide(i).0).collect::<Vec<_>>();
     let k = k_read(Epoch(1));
     let transition = |n| {
         let policy = HistoryPolicy::ForwardOnly;
-        repo.draft_transition(&admin(), topic(1), &k, publishers(n), policy).unwrap()
+        repo.draft_transition(&admin(), topic(1), &k, publishers(n), policy)
+            .unwrap()
     };
     let (most_draft, more) = (transition(MAX_PUBLISHERS), transition(MAX_PUBLISHERS + 1));
     assert!(more.seal(&k, &admin()).is_err());
@@ -525,7 +626,11 @@ fn records_beyond_the_fixed_limits_are_rejected() {
     let ctx = most.context(ObjectKind::Operation);
     let record = seal_object(&k, &ctx, &ObjectId::random(), &more.payloads[0]).unwrap();
     let bad = with_object(&most_draft, record, &admin());
-    assert_rejects!(&mut repo, &bad, Rejection::Malformed(Error::LimitExceeded(_)));
+    assert_rejects!(
+        &mut repo,
+        &bad,
+        Rejection::Malformed(Error::LimitExceeded(_))
+    );
     assert_eq!(repo.admit(most.open()).status, Status::Accepted);
 }
 
@@ -540,13 +645,25 @@ fn only_publishers_of_the_epoch_can_commit() {
     let mut repo = new_repo();
     write(&mut repo, 0, b"a");
     let draft = repo.draft(vec![b"x".to_vec()]).unwrap();
-    assert_rejects!(&mut repo, &Sealed::new(&draft, &publisher(3)), Rejection::NotAPublisher);
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&draft, &publisher(3)),
+        Rejection::NotAPublisher
+    );
     // Admin authority is not publish authority.
-    assert_rejects!(&mut repo, &Sealed::new(&draft, &admin()), Rejection::NotAPublisher);
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&draft, &admin()),
+        Rejection::NotAPublisher
+    );
 
     rotate(&mut repo, &[1, 3]);
     let draft = repo.draft(vec![b"y".to_vec()]).unwrap();
-    assert_rejects!(&mut repo, &Sealed::new(&draft, &publisher(0)), Rejection::NotAPublisher);
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&draft, &publisher(0)),
+        Rejection::NotAPublisher
+    );
     write(&mut repo, 3, b"y");
 }
 
@@ -556,11 +673,26 @@ fn clocks_must_follow_the_parents() {
     write(&mut repo, 0, b"a");
     write(&mut repo, 0, b"b");
     for clock in [0, 1, 2, 4, u64::MAX] {
-        let draft = CommitDraft { clock, ..repo.draft(vec![]).unwrap() };
-        assert_rejects!(&mut repo, &Sealed::new(&draft, &publisher(0)), Rejection::BadClock);
+        let draft = CommitDraft {
+            clock,
+            ..repo.draft(vec![]).unwrap()
+        };
+        assert_rejects!(
+            &mut repo,
+            &Sealed::new(&draft, &publisher(0)),
+            Rejection::BadClock
+        );
     }
-    let root = CommitDraft { clock: 2, parents: vec![], ..repo.draft(vec![]).unwrap() };
-    assert_rejects!(&mut repo, &Sealed::new(&root, &publisher(0)), Rejection::BadClock);
+    let root = CommitDraft {
+        clock: 2,
+        parents: vec![],
+        ..repo.draft(vec![]).unwrap()
+    };
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&root, &publisher(0)),
+        Rejection::BadClock
+    );
 }
 
 #[test]
@@ -568,18 +700,47 @@ fn parents_must_be_in_the_same_epoch() {
     let mut repo = new_repo();
     let a = write(&mut repo, 0, b"a");
     // Old-epoch commit that claims the new epoch without a transition.
-    let skip = CommitDraft { scope: scope(Epoch(1)), ..repo.draft(vec![]).unwrap() };
-    assert_rejects!(&mut repo, &Sealed::new(&skip, &publisher(0)), Rejection::ParentEpoch);
+    let skip = CommitDraft {
+        scope: scope(Epoch(1)),
+        ..repo.draft(vec![]).unwrap()
+    };
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&skip, &publisher(0)),
+        Rejection::ParentEpoch
+    );
 
     let t = rotate(&mut repo, &[0]);
     // A new-epoch commit cannot pull an old-epoch commit in by itself.
-    let both = CommitDraft { parents: vec![a.id(), t.id()], ..repo.draft(vec![]).unwrap() };
-    assert_rejects!(&mut repo, &Sealed::new(&both, &publisher(0)), Rejection::ParentEpoch);
+    let both = CommitDraft {
+        parents: vec![a.id(), t.id()],
+        ..repo.draft(vec![]).unwrap()
+    };
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&both, &publisher(0)),
+        Rejection::ParentEpoch
+    );
     // Nor may an old-epoch commit sit on top of the transition.
-    let back = CommitDraft { scope: scope(Epoch(0)), ..repo.draft(vec![]).unwrap() };
-    assert_rejects!(&mut repo, &Sealed::new(&back, &publisher(0)), Rejection::ParentEpoch);
-    let orphan = CommitDraft { parents: vec![], clock: 1, ..repo.draft(vec![]).unwrap() };
-    assert_rejects!(&mut repo, &Sealed::new(&orphan, &publisher(0)), Rejection::MissingParents);
+    let back = CommitDraft {
+        scope: scope(Epoch(0)),
+        ..repo.draft(vec![]).unwrap()
+    };
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&back, &publisher(0)),
+        Rejection::ParentEpoch
+    );
+    let orphan = CommitDraft {
+        parents: vec![],
+        clock: 1,
+        ..repo.draft(vec![]).unwrap()
+    };
+    assert_rejects!(
+        &mut repo,
+        &Sealed::new(&orphan, &publisher(0)),
+        Rejection::MissingParents
+    );
 }
 
 #[test]
@@ -595,7 +756,11 @@ fn transitions_are_checked() {
         t.new_read_secret_digest =
             read_secret_digest(&k_read(epoch), &t.repo, &t.branch, t.new_epoch);
         t.sign(signer).unwrap();
-        CommitDraft { payloads: vec![t.encode()], scope: scope(epoch), ..good.clone() }
+        CommitDraft {
+            payloads: vec![t.encode()],
+            scope: scope(epoch),
+            ..good.clone()
+        }
     };
     let admin_seal = |d: CommitDraft| Sealed::new(&d, &admin());
 
@@ -610,9 +775,15 @@ fn transitions_are_checked() {
     let bad = admin_seal(with(Epoch(1), &rekeyed, &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
     let twice = vec![good.payloads[0].clone(); 2];
-    let bad = admin_seal(CommitDraft { payloads: twice, ..good.clone() });
+    let bad = admin_seal(CommitDraft {
+        payloads: twice,
+        ..good.clone()
+    });
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
-    let garbage = CommitDraft { payloads: vec![vec![0]], ..good.clone() };
+    let garbage = CommitDraft {
+        payloads: vec![vec![0]],
+        ..good.clone()
+    };
     assert!(garbage.seal(&k_read(Epoch(1)), &admin()).is_err());
     let bad = admin_seal(with(Epoch(1), &|t| t.new_epoch = Epoch(2), &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::WrongScope);
@@ -629,25 +800,47 @@ fn transitions_are_checked() {
 
     assert_eq!(repo.admit(admin_seal(good).open()).status, Status::Accepted);
     let next = |by: &SecretSigningKey, topic, k: u64| {
-        repo.draft_transition(by, topic, &k_read(Epoch(k)), vec![], HistoryPolicy::ForwardOnly)
+        repo.draft_transition(
+            by,
+            topic,
+            &k_read(Epoch(k)),
+            vec![],
+            HistoryPolicy::ForwardOnly,
+        )
     };
     assert!(next(&publisher(0), topic(2), 2).is_err());
-    assert!(next(&admin(), topic(1), 2).is_err(), "topic of the epoch that ends");
-    assert!(next(&admin(), topic(2), 1).is_err(), "read secret of the epoch that ends");
+    assert!(
+        next(&admin(), topic(1), 2).is_err(),
+        "topic of the epoch that ends"
+    );
+    assert!(
+        next(&admin(), topic(2), 1).is_err(),
+        "read secret of the epoch that ends"
+    );
     let draft = next(&admin(), topic(2), 2).unwrap();
-    assert!(draft.seal(&k_read(Epoch(3)), &admin()).is_err(), "not the secret it names");
+    assert!(
+        draft.seal(&k_read(Epoch(3)), &admin()).is_err(),
+        "not the secret it names"
+    );
 }
 
 #[test]
 fn a_rejection_takes_the_descendants_along() {
     let mut writer = new_repo();
     write(&mut writer, 0, b"a");
-    let bad = CommitDraft { clock: 9, ..writer.draft(vec![]).unwrap() };
+    let bad = CommitDraft {
+        clock: 9,
+        ..writer.draft(vec![]).unwrap()
+    };
     let bad = Sealed::new(&bad, &publisher(0));
     let mut chain = vec![bad.clone()];
     for clock in 10..13 {
         let parents = vec![chain.last().unwrap().id()];
-        let draft = CommitDraft { clock, parents, ..writer.draft(vec![]).unwrap() };
+        let draft = CommitDraft {
+            clock,
+            parents,
+            ..writer.draft(vec![]).unwrap()
+        };
         chain.push(Sealed::new(&draft, &publisher(0)));
     }
     let mut repo = new_repo();
@@ -656,7 +849,11 @@ fn a_rejection_takes_the_descendants_along() {
     }
     // Its own parent is unknown here, so the verdict waits for that.
     assert_eq!(repo.admit(bad.open()).status, Status::Quarantined);
-    let root = CommitDraft { clock: 5, parents: vec![], ..writer.draft(vec![]).unwrap() };
+    let root = CommitDraft {
+        clock: 5,
+        parents: vec![],
+        ..writer.draft(vec![]).unwrap()
+    };
     let root = Sealed::new(&root, &publisher(0));
     assert_eq!(repo.quarantined(), 4);
     assert_rejects!(&mut repo, &root, Rejection::BadClock);
@@ -673,7 +870,11 @@ fn a_rejection_takes_the_descendants_along() {
     assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
 
     // Later descendants need no refetch of the bad commit to be turned away.
-    let late = CommitDraft { clock: 10, parents: vec![bad.id()], ..repo.draft(vec![b"z".to_vec()]).unwrap() };
+    let late = CommitDraft {
+        clock: 10,
+        parents: vec![bad.id()],
+        ..repo.draft(vec![b"z".to_vec()]).unwrap()
+    };
     let late = Sealed::new(&late, &publisher(0));
     assert_rejects!(&mut repo, &late, Rejection::RejectedParent(_));
 }
@@ -683,7 +884,10 @@ fn a_rejection_takes_the_descendants_along() {
 #[test]
 fn commit_contents_are_bound_by_digest() {
     let mut repo = new_repo();
-    let c = Sealed::new(&repo.draft(vec![b"a".to_vec(), b"b".to_vec()]).unwrap(), &publisher(0));
+    let c = Sealed::new(
+        &repo.draft(vec![b"a".to_vec(), b"b".to_vec()]).unwrap(),
+        &publisher(0),
+    );
     let k = k_read(Epoch(0));
     let open = |s: &SealedCommit| s.open(&k, &c.scope);
 
@@ -697,8 +901,14 @@ fn commit_contents_are_bound_by_digest() {
     // Their order is the commit's, not the transport's.
     let mut reordered = c.sealed.clone();
     reordered.operations.swap(0, 1);
-    assert_eq!(repo.admit(open(&reordered).unwrap()).status, Status::Accepted);
-    assert_eq!(repo.payloads(&c.id()).unwrap(), [b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(
+        repo.admit(open(&reordered).unwrap()).status,
+        Status::Accepted
+    );
+    assert_eq!(
+        repo.payloads(&c.id()).unwrap(),
+        [b"a".to_vec(), b"b".to_vec()]
+    );
     let mut short = c.sealed.clone();
     short.operations.pop();
     assert!(open(&short).is_err());
@@ -706,13 +916,19 @@ fn commit_contents_are_bound_by_digest() {
     // A block lost or damaged on the way is no verdict on the commit.
     for object in [0, 1] {
         let mut damaged = c.sealed.clone();
-        let blocks =
-            if object == 0 { &mut damaged.commit.blocks } else { &mut damaged.operations[0].blocks };
+        let blocks = if object == 0 {
+            &mut damaged.commit.blocks
+        } else {
+            &mut damaged.operations[0].blocks
+        };
         blocks[1].ciphertext[0] ^= 1;
         assert!(matches!(open(&damaged), Err(Error::Integrity(_))));
     }
     assert!(c.sealed.open(&k_read(Epoch(1)), &c.scope).is_err());
-    let elsewhere = CommitScope { epoch: Epoch(1), ..c.scope };
+    let elsewhere = CommitScope {
+        epoch: Epoch(1),
+        ..c.scope
+    };
     assert!(c.sealed.open(&k, &elsewhere).is_err());
 }
 
@@ -740,15 +956,26 @@ fn a_header_names_the_objects_to_fetch() {
 // ----- blocks in any order -----------------------------------------------------
 
 fn blocks(c: &Sealed) -> Vec<Vec<u8>> {
-    let SealedCommit { commit, operations, snapshot } = &c.sealed;
+    let SealedCommit {
+        commit,
+        operations,
+        snapshot,
+    } = &c.sealed;
     let objects = [commit].into_iter().chain(operations).chain(snapshot);
-    objects.flat_map(|o| &o.blocks).map(|b| b.encode()).collect()
+    objects
+        .flat_map(|o| &o.blocks)
+        .map(|b| b.encode())
+        .collect()
 }
 
 fn assert_same_blocks(a: &SealedCommit, b: &SealedCommit) {
     assert_eq!(a.id(), b.id());
     assert_eq!(a.operations.len(), b.operations.len());
-    let pairs = a.operations.iter().zip(&b.operations).chain([(&a.commit, &b.commit)]);
+    let pairs = a
+        .operations
+        .iter()
+        .zip(&b.operations)
+        .chain([(&a.commit, &b.commit)]);
     for (a, b) in pairs {
         assert_eq!((a.object_id, a.root()), (b.object_id, b.root()));
         let digests = |o: &SealedObject| -> BTreeSet<[u8; 32]> {
@@ -801,7 +1028,10 @@ fn blocks_arrive_in_any_order() {
 #[test]
 fn an_inbox_names_what_is_missing() {
     let repo = new_repo();
-    let c = Sealed::new(&repo.draft(vec![vec![b'x'; 200_000]]).unwrap(), &publisher(0));
+    let c = Sealed::new(
+        &repo.draft(vec![vec![b'x'; 200_000]]).unwrap(),
+        &publisher(0),
+    );
     let mut inbox = Inbox::new(REPO, BRANCH, 1 << 30);
     let (commit, operation) = (&c.sealed.commit, &c.sealed.operations[0]);
     inbox.want(c.id());
@@ -844,13 +1074,23 @@ fn an_unusable_object_is_settled_without_its_other_blocks() {
     let k = k_read(Epoch(0));
     let draft = repo.draft(vec![]).unwrap();
     let large = Sealed::new(&draft, &publisher(0)).context(ObjectKind::Operation);
-    let large = seal_object(&k, &large, &ObjectId::random(), &vec![0; MAX_OPERATION_LEN + 1]);
+    let large = seal_object(
+        &k,
+        &large,
+        &ObjectId::random(),
+        &vec![0; MAX_OPERATION_LEN + 1],
+    );
     let large = large.unwrap();
     // One signed leaf that was sealed under another secret.
-    let mut leaf = SealedObject { object_id: ObjectId::random(), blocks: vec![] };
+    let mut leaf = SealedObject {
+        object_id: ObjectId::random(),
+        blocks: vec![],
+    };
     let ctx = Sealed::new(&draft, &publisher(0)).context(ObjectKind::Operation);
     let payload = vec![0; 200_000];
-    leaf.blocks = seal_object(&k, &ctx, &leaf.object_id, &payload).unwrap().blocks;
+    leaf.blocks = seal_object(&k, &ctx, &leaf.object_id, &payload)
+        .unwrap()
+        .blocks;
     let bad = relink_leaf(&k, &ctx, &mut leaf);
 
     for (object, enough) in [(large, 0), (leaf, bad)] {
@@ -858,10 +1098,18 @@ fn an_unusable_object_is_settled_without_its_other_blocks() {
         let mut inbox = Inbox::new(REPO, BRANCH, 1 << 30);
         inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
         inbox.want(c.id());
-        for block in c.sealed.commit.blocks.iter().chain([&c.sealed.operations[0].blocks[0]]) {
+        for block in c
+            .sealed
+            .commit
+            .blocks
+            .iter()
+            .chain([&c.sealed.operations[0].blocks[0]])
+        {
             inbox.add_block(&block.encode()).unwrap();
         }
-        inbox.add_block(&c.sealed.operations[0].blocks[enough].encode()).unwrap();
+        inbox
+            .add_block(&c.sealed.operations[0].blocks[enough].encode())
+            .unwrap();
         let (sealed, opened) = inbox.take_ready().remove(0);
         assert!(opened.unreadable().is_some());
         // What was kept is enough to come to the same result later.
@@ -879,7 +1127,17 @@ fn relink_leaf(k: &Secret32, ctx: &BlockContext, object: &mut SealedObject) -> u
     let (id, n) = (object.object_id, old.chunk_count);
     let wrong = k_read(Epoch(9));
     let nonce = [7; 24];
-    let new = seal_block(&wrong, ctx, &id, &old.block_id, old.chunk_index, n, nonce, b"x").unwrap();
+    let new = seal_block(
+        &wrong,
+        ctx,
+        &id,
+        &old.block_id,
+        old.chunk_index,
+        n,
+        nonce,
+        b"x",
+    )
+    .unwrap();
     let root = &object.blocks[0];
     let mut node = open_block(k, ctx, root).unwrap();
     let digest = node.windows(32).position(|w| w == old.digest()).unwrap();
@@ -919,19 +1177,27 @@ fn an_inbox_is_bounded_and_asks_again() {
 #[test]
 fn a_deep_chain_repairs_from_the_tip_down() {
     let mut writer = new_repo();
-    let chain: Vec<Sealed> = (0..400u32).map(|i| write(&mut writer, 0, &i.to_be_bytes())).collect();
+    let chain: Vec<Sealed> = (0..400u32)
+        .map(|i| write(&mut writer, 0, &i.to_be_bytes()))
+        .collect();
     let opened: Vec<OpenedCommit> = chain.iter().rev().map(Sealed::open).collect();
     // A small stack, because nothing may recurse along the chain.
     let admit = move || {
         let mut repo = new_repo();
         let mut report = None;
         for (held, c) in opened.into_iter().enumerate() {
-            assert_eq!((repo.quarantined(), repo.missing().count()), (held, held.min(1)));
+            assert_eq!(
+                (repo.quarantined(), repo.missing().count()),
+                (held, held.min(1))
+            );
             report = Some(repo.admit(c));
         }
         (repo, report.unwrap())
     };
-    let thread = std::thread::Builder::new().stack_size(160 << 10).spawn(admit).unwrap();
+    let thread = std::thread::Builder::new()
+        .stack_size(160 << 10)
+        .spawn(admit)
+        .unwrap();
     let (repo, report) = thread.join().unwrap();
     assert_eq!(report.accepted.len(), chain.len());
     assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
@@ -943,7 +1209,10 @@ fn a_full_quarantine_still_makes_progress() {
     let mut writer = new_repo();
     let chain: Vec<Sealed> = (0..40u8).map(|i| write(&mut writer, 0, &[i])).collect();
     let by_id: HashMap<CommitId, &Sealed> = chain.iter().map(|c| (c.id(), c)).collect();
-    let limits = RepoLimits { max_quarantined: 8, ..RepoLimits::default() };
+    let limits = RepoLimits {
+        max_quarantined: 8,
+        ..RepoLimits::default()
+    };
     let mut repo = new_repo_with(limits);
     let head = chain.last().unwrap();
     let mut rounds = 0;
@@ -960,10 +1229,16 @@ fn a_full_quarantine_still_makes_progress() {
 
 #[test]
 fn quarantine_is_bounded_in_bytes_and_against_missing_parents() {
-    let limits = RepoLimits { max_quarantined_bytes: 40_000, ..RepoLimits::default() };
+    let limits = RepoLimits {
+        max_quarantined_bytes: 40_000,
+        ..RepoLimits::default()
+    };
     let mut repo = new_repo_with(limits);
     let base = repo.draft(vec![vec![b'x'; 10_000]]).unwrap();
-    let bogus = |i| CommitDraft { parents: vec![wide(i)], ..base.clone() };
+    let bogus = |i| CommitDraft {
+        parents: vec![wide(i)],
+        ..base.clone()
+    };
     let ids: Vec<CommitId> = (0..10)
         .map(|i| {
             let c = Sealed::new(&bogus(i), &publisher(0));
@@ -975,7 +1250,10 @@ fn quarantine_is_bounded_in_bytes_and_against_missing_parents() {
         .collect();
     assert_eq!(repo.quarantined(), 3);
     // A commit that never fits is not held, and does not stay on the books.
-    let huge = CommitDraft { payloads: vec![vec![b'x'; 50_000]], ..bogus(99) };
+    let huge = CommitDraft {
+        payloads: vec![vec![b'x'; 50_000]],
+        ..bogus(99)
+    };
     let huge = Sealed::new(&huge, &publisher(0));
     let report = repo.admit(huge.open());
     assert_eq!(report.status, Status::Evicted);
@@ -987,14 +1265,20 @@ fn quarantine_is_bounded_in_bytes_and_against_missing_parents() {
 
 #[test]
 fn the_memory_of_rejections_is_bounded_and_only_a_cache() {
-    let limits = RepoLimits { max_remembered: 2, ..RepoLimits::default() };
+    let limits = RepoLimits {
+        max_remembered: 2,
+        ..RepoLimits::default()
+    };
     let mut repo = new_repo_with(limits);
     let c = Sealed::new(&repo.draft(vec![]).unwrap(), &publisher(0));
     let bad: Vec<Sealed> = (0..4).map(|_| c.edit(|c| c.author_sig = None)).collect();
     for b in &bad {
         repo.admit(b.open());
     }
-    let news: Vec<usize> = bad.iter().map(|b| repo.admit(b.open()).rejected.len()).collect();
+    let news: Vec<usize> = bad
+        .iter()
+        .map(|b| repo.admit(b.open()).rejected.len())
+        .collect();
     assert_eq!(news[0], 1, "forgotten, so judged again");
     let last = repo.admit(bad[3].open());
     assert!(matches!(last.status, Status::Rejected(_)) && last.rejected.is_empty());
@@ -1012,7 +1296,10 @@ fn resealed_commits_are_one_commit() {
     assert_eq!(repo.admit(copy.open()).status, Status::Accepted);
     assert_eq!(repo.admit(b.open()).status, Status::Quarantined);
     let report = repo.admit(a.open());
-    assert_eq!((report.status, report.accepted), (Status::Duplicate, vec![b.id()]));
+    assert_eq!(
+        (report.status, report.accepted),
+        (Status::Duplicate, vec![b.id()])
+    );
     for _ in 0..3 {
         assert_eq!(repo.admit(a.reseal().open()).status, Status::Duplicate);
     }
@@ -1038,7 +1325,10 @@ fn a_late_commit_does_not_count_whenever_it_arrives() {
     assert_eq!(log(&first).len(), 3);
     let report = first.admit(t.open());
     assert_eq!(report.accepted, vec![t.id()]);
-    assert_eq!(sorted(report.superseded), sorted(vec![late.id(), later.id()]));
+    assert_eq!(
+        sorted(report.superseded),
+        sorted(vec![late.id(), later.id()])
+    );
     assert_eq!(first.admit(late.open()).status, Status::Duplicate);
     // Still readable, so that an honest author can issue it again.
     assert_eq!(first.payloads(&late.id()).unwrap(), [b"late".to_vec()]);
@@ -1093,7 +1383,10 @@ fn nothing_is_written_once_a_later_epoch_is_known() {
     write(&mut late, 0, b"b");
 
     // Being evicted from quarantine does not make it unknown.
-    let mut tiny = new_repo_with(RepoLimits { max_quarantined: 0, ..RepoLimits::default() });
+    let mut tiny = new_repo_with(RepoLimits {
+        max_quarantined: 0,
+        ..RepoLimits::default()
+    });
     assert_eq!(tiny.admit(t.open()).status, Status::Evicted);
     assert!(tiny.draft(vec![]).is_err());
     admit_all(&mut tiny, &[&a, &t]);
@@ -1101,7 +1394,10 @@ fn nothing_is_written_once_a_later_epoch_is_known() {
 
     // One that turns out to be invalid is no reason to stop.
     let mut repo = new_repo();
-    let bad = CommitDraft { clock: 9, ..new_repo().draft(vec![]).unwrap() };
+    let bad = CommitDraft {
+        clock: 9,
+        ..new_repo().draft(vec![]).unwrap()
+    };
     let bad = Sealed::new(&bad, &publisher(0));
     let mut on_bad = rotation(&repo, &[0]);
     on_bad.parents = vec![bad.id()];
@@ -1175,7 +1471,10 @@ fn a_copy_under_another_secret_does_not_condemn_the_commit() {
     let ctx = t.context(ObjectKind::Commit);
     let plaintext = t.open().commit().unwrap().encode();
     let commit = seal_object(&made_up, &ctx, &ObjectId::random(), &plaintext).unwrap();
-    let copy = SealedCommit { commit, ..t.sealed.clone() };
+    let copy = SealedCommit {
+        commit,
+        ..t.sealed.clone()
+    };
     assert_ne!(copy.id().unwrap(), t.id());
 
     let mut repo = new_repo();
@@ -1183,6 +1482,123 @@ fn a_copy_under_another_secret_does_not_condemn_the_commit() {
     assert!(matches!(status, Status::Rejected(Rejection::Malformed(_))));
     admit_all(&mut repo, &[&t, &after]);
     assert_eq!(repo.label(), writer.label());
+}
+
+/// `CommitDraft::seal` refuses to make such a transition; admission has to refuse
+/// one all the same.
+#[test]
+fn a_transition_under_another_secret_than_it_names_is_rejected() {
+    let mut repo = new_repo();
+    let t = Sealed::new(&rotation(&repo, &[0]), &admin());
+    let (named, used) = (k_read(Epoch(1)), k_read(Epoch(7)));
+    let seal = |kind, plaintext: &[u8]| {
+        seal_object(&used, &t.context(kind), &ObjectId::random(), plaintext).unwrap()
+    };
+    let ctx = t.context(ObjectKind::Operation);
+    let record = t.sealed.operations[0]
+        .open(&named, &ctx, ObjectLimits::default())
+        .unwrap();
+    let operation = seal(ObjectKind::Operation, &record);
+    let mut commit = t.open().commit().unwrap().clone();
+    commit.operations = vec![ObjectRoot(operation.merkle_root().unwrap())];
+    commit.sign(&admin());
+    let commit = seal(ObjectKind::Commit, &commit.encode());
+    let bad = SealedCommit {
+        commit,
+        operations: vec![operation],
+        snapshot: None,
+    };
+    let status = repo.admit(bad.open(&used, &t.scope).unwrap()).status;
+    assert_eq!(status, Status::Rejected(Rejection::WrongReadSecret));
+    assert_eq!(repo.authority().epoch, Epoch(0));
+    assert_eq!(repo.admit(t.open()).status, Status::Accepted);
+}
+
+/// Two transitions compete for epoch 1, each with its own read secret, and a
+/// member holds both. A copy of a commit under the wrong one of the two is not
+/// that commit, whenever it arrives.
+#[test]
+fn a_commit_is_read_under_the_secret_of_its_own_transition() {
+    let mut base = new_repo();
+    let a = write(&mut base, 0, b"a");
+    let secrets = [k_read(Epoch(1)), k_read(Epoch(7))];
+    let mut sides = [0u8, 1].map(|n| {
+        let k = &secrets[n as usize];
+        let mut repo = new_repo();
+        admit_all(&mut repo, &[&a]);
+        let policy = HistoryPolicy::ForwardOnly;
+        let publishers = keys(&[n]);
+        let t = repo.draft_transition(&admin(), topic(n as u64 + 1), k, publishers, policy);
+        let t = t.unwrap().seal(k, &admin()).unwrap();
+        let opened = t.open(k, &scope(Epoch(1))).unwrap();
+        let content = opened.commit().unwrap().content_id();
+        assert_eq!(repo.admit(opened).status, Status::Accepted);
+        let x = repo.draft(vec![vec![n]]).unwrap();
+        (content, k, t, x.seal(k, &publisher(n)).unwrap(), n)
+    });
+    sides.sort_by_key(|side| side.0);
+    let [(_, k, t1, x1, n), (_, other, t2, x2, _)] = sides;
+
+    let ctx = BlockContext {
+        repo: REPO,
+        branch: BRANCH,
+        epoch: Epoch(1),
+        kind: ObjectKind::Commit,
+    };
+    let limits = ObjectLimits::default();
+    let plaintext = x1.commit.open(k, &ctx, limits).unwrap();
+    let commit = seal_object(other, &ctx, &ObjectId::random(), &plaintext).unwrap();
+    let copy = SealedCommit {
+        commit,
+        ..x1.clone()
+    };
+    let rejected = vec![(copy.id().unwrap(), Rejection::WrongReadSecret)];
+
+    let all = [&copy, &x1, &x2, &t1, &t2, &a.sealed];
+    let orders = [
+        [0, 1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [3, 5, 0, 4, 2, 1],
+        [5, 3, 1, 0, 2, 4],
+    ];
+    for order in orders {
+        for keys_first in [[k, other], [other, k]] {
+            let mut inbox = Inbox::new(REPO, BRANCH, 1 << 30);
+            inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
+            for k in keys_first {
+                inbox.add_read_secret(Epoch(1), k.clone());
+            }
+            let mut repo = new_repo();
+            let mut got = Vec::new();
+            for commit in order.map(|i| all[i]) {
+                inbox.want(commit.id().unwrap());
+                for block in commit
+                    .commit
+                    .blocks
+                    .iter()
+                    .chain(&commit.operations[0].blocks)
+                {
+                    inbox.add_block(&block.encode()).unwrap();
+                }
+                for (_, opened) in inbox.take_ready() {
+                    got.extend(repo.admit(opened).rejected);
+                }
+            }
+            assert!(inbox.missing().is_empty());
+            assert_eq!(got, rejected);
+            let m = materialize::<Log>(&repo);
+            assert_eq!(m.state().0, [b"a".to_vec(), vec![n]]);
+            assert!(m.skipped().is_empty());
+        }
+    }
+
+    // Everything a commit names is read under the commit's own secret.
+    let header = CommitHeader::open(other, &scope(Epoch(1)), &copy.commit).unwrap();
+    assert!(matches!(
+        header.attach(k, &copy.operations),
+        Err(Error::Integrity(_))
+    ));
+    header.attach(other, &copy.operations).unwrap();
 }
 
 /// Two transitions out of epoch 0, each naming a commit the other does not.
@@ -1215,7 +1631,10 @@ fn writes_below_a_losing_transition_are_reported() {
     let report = repo.admit(win[0].open());
     let lost = sorted(lose.iter().map(Sealed::id).collect());
     assert_eq!(sorted(report.superseded), lost);
-    assert_eq!(sorted(report.accepted), sorted(vec![win[0].id(), win[1].id()]));
+    assert_eq!(
+        sorted(report.accepted),
+        sorted(vec![win[0].id(), win[1].id()])
+    );
     assert_eq!(repo.payloads(&lose[2].id()).unwrap().len(), 1);
 }
 
@@ -1244,7 +1663,10 @@ fn transitions_compete_only_below_the_same_transition() {
     let Some(smaller) = smaller else { return };
     losing.admit(smaller.open());
     for repo in [&mut winning, &mut losing] {
-        admit_all(repo, &[&a, &lose[0], &lose[1], &smaller, &win[0], &win[1], &next]);
+        admit_all(
+            repo,
+            &[&a, &lose[0], &lose[1], &smaller, &win[0], &win[1], &next],
+        );
         repo.admit(win[0].open());
         assert_eq!(repo.heads(), [next.id()]);
         assert_eq!(repo.label().epoch, Epoch(2));
@@ -1272,7 +1694,10 @@ fn competing_transitions_settle_the_same_way_in_any_order() {
             }
             assert_eq!(repo.label(), expected.label());
             assert_eq!(log(&repo), log(&expected));
-            assert_eq!(repo.conflicting_transitions(), &BTreeSet::from([lose[1].id()]));
+            assert_eq!(
+                repo.conflicting_transitions(),
+                &BTreeSet::from([lose[1].id()])
+            );
             assert_eq!(repo.rebuild_required(), None);
         }
     }
@@ -1379,7 +1804,10 @@ fn snapshot_encoding_round_trips_and_rejects_everything_else() {
     let at = bytes.windows(2).position(|w| w == [0x58, 144]).unwrap() + 2;
     let mut swapped = bytes.clone();
     swapped[at..at + 144].rotate_left(72);
-    assert!(matches!(Snapshot::decode(&swapped), Err(Error::NonCanonical(_))));
+    assert!(matches!(
+        Snapshot::decode(&swapped),
+        Err(Error::NonCanonical(_))
+    ));
     let mut zero = bytes.clone();
     zero[at + 64..at + 72].fill(0);
     assert!(Snapshot::decode(&zero).is_err());
@@ -1439,13 +1867,23 @@ fn only_a_covering_snapshot_prunes() {
     let mut behind = new_repo();
     admit_all(&mut behind, &[&a]);
     assert!(behind.prune(&new).is_err(), "frontier is unknown here");
-    assert!(materialize::<Set>(&new_repo()).snapshot(&new_repo()).is_err(), "nothing to cover");
-    assert!(Materialized::new(Set::default()).snapshot(&repo).is_err(), "no state yet");
+    assert!(
+        materialize::<Set>(&new_repo())
+            .snapshot(&new_repo())
+            .is_err(),
+        "nothing to cover"
+    );
+    assert!(
+        Materialized::new(Set::default()).snapshot(&repo).is_err(),
+        "no state yet"
+    );
 
     // A snapshot that misstates what it covers.
     let mut bytes = new.encode();
     let at = bytes.windows(2).position(|w| w == [0x58, 144]).unwrap() + 2;
-    let a_entry = (0..2).find(|e| bytes[at + 72 * e..][..32] == a.id().0).unwrap();
+    let a_entry = (0..2)
+        .find(|e| bytes[at + 72 * e..][..32] == a.id().0)
+        .unwrap();
     bytes[at + 72 * a_entry + 71] = 7;
     let lying = Snapshot::decode(&bytes).unwrap();
     assert!(matches!(repo.prune(&lying), Err(Error::Integrity(_))));
@@ -1489,7 +1927,9 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     let m = materialize::<Set>(&old);
     let k = k_read(Epoch(1));
     let policy = HistoryPolicy::HistoryRekeyed;
-    let mut draft = old.draft_transition(&admin(), topic(1), &k, keys(&[1]), policy).unwrap();
+    let mut draft = old
+        .draft_transition(&admin(), topic(1), &k, keys(&[1]), policy)
+        .unwrap();
     draft.snapshot = Some(m.transition_snapshot().unwrap().unwrap());
     let t = Sealed::new(&draft, &admin());
     old.admit(t.open());
@@ -1497,7 +1937,8 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
 
     let limits = ObjectLimits::default();
     let snapshot_of = |c: &Sealed| {
-        c.open().open_snapshot(&k, c.sealed.snapshot.as_ref().unwrap(), limits)
+        c.open()
+            .open_snapshot(&k, c.sealed.snapshot.as_ref().unwrap(), limits)
     };
     let s = snapshot_of(&t).unwrap();
     let mut inbox = Inbox::new(REPO, BRANCH, 1 << 30);
@@ -1508,23 +1949,40 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
         Missing::Block(object.blocks[1].block_id),
     ];
     for (block, missing) in object.blocks.iter().zip(missing) {
-        assert_eq!(inbox.snapshot(&t.open(), limits).unwrap(), Err(vec![missing]));
+        assert_eq!(
+            inbox.snapshot(&t.open(), limits).unwrap(),
+            Err(vec![missing])
+        );
         inbox.add_block(&block.encode()).unwrap();
     }
+    let wrong = t.open().open_snapshot(&k_read(Epoch(7)), object, limits);
+    assert!(matches!(wrong, Err(Error::Integrity(_))));
     let (sealed_snapshot, read) = inbox.snapshot(&t.open(), limits).unwrap().unwrap();
     assert_eq!(read, s);
     // What is handed out can be stored and opened again: the exact signed blocks.
     let digests = |o: &SealedObject| -> Vec<_> { o.blocks.iter().map(|b| b.digest()).collect() };
     assert_eq!(digests(&sealed_snapshot), digests(object));
-    assert_eq!(t.open().open_snapshot(&k, &sealed_snapshot, limits).unwrap(), s);
+    assert_eq!(
+        t.open()
+            .open_snapshot(&k, &sealed_snapshot, limits)
+            .unwrap(),
+        s
+    );
     let join = |t: &Sealed, s| Repo::join_transition(trust(), &t.open(), s, RepoLimits::default());
     assert!(join(&b, s.clone()).is_err(), "not a transition");
-    let other = BranchTrust { admin: publisher(0).public(), ..trust() };
+    let other = BranchTrust {
+        admin: publisher(0).public(),
+        ..trust()
+    };
     assert!(Repo::join_transition(other, &t.open(), s.clone(), RepoLimits::default()).is_err());
     let mut new = join(&t, s).unwrap();
     assert_eq!(new.authority(), old.authority());
     assert_eq!(new.admit(t.open()).status, Status::Duplicate);
-    assert_eq!(new.admit(a.open()).status, Status::Superseded, "its epoch is closed");
+    assert_eq!(
+        new.admit(a.open()).status,
+        Status::Superseded,
+        "its epoch is closed"
+    );
     assert_eq!(new.admit(b.open()).status, Status::Accepted);
     assert_eq!((new.label(), set(&new)), (old.label(), set(&old)));
 
@@ -1550,14 +2008,20 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     let s2 = snapshot(&joined);
     assert_eq!(s2.label(), &other.label());
 
-    let nobody = EpochAuthority { publishers: BTreeSet::new(), ..old.authority().clone() };
+    let nobody = EpochAuthority {
+        publishers: BTreeSet::new(),
+        ..old.authority().clone()
+    };
     assert!(join(nobody, &c).is_err());
 
     // A snapshot of something else than the commit's parents.
     draft.snapshot = Some(snapshot(&old));
     assert!(snapshot_of(&Sealed::new(&draft, &publisher(1))).is_err());
     // An object the commit does not name.
-    assert!(c.open().open_snapshot(&k, t.sealed.snapshot.as_ref().unwrap(), limits).is_err());
+    assert!(c
+        .open()
+        .open_snapshot(&k, t.sealed.snapshot.as_ref().unwrap(), limits)
+        .is_err());
 }
 
 #[test]
@@ -1586,7 +2050,10 @@ fn a_transition_below_the_base_is_reported() {
     admit_all(&mut repo, &[&a, &win[0], &win[1], &win[2]]);
     repo.prune(&snapshot(&repo)).unwrap();
     assert_eq!(repo.admit(lose[1].open()).status, Status::Superseded);
-    assert_eq!(repo.conflicting_transitions(), &BTreeSet::from([lose[1].id()]));
+    assert_eq!(
+        repo.conflicting_transitions(),
+        &BTreeSet::from([lose[1].id()])
+    );
     assert_eq!(repo.rebuild_required(), None);
     // The other way round this replica is on the wrong side.
     let mut repo = new_repo();
@@ -1620,7 +2087,11 @@ fn a_failing_snapshot_leaves_no_label() {
     let mut m = Materialized::new(Log::default());
     assert_eq!(m.update(&repo), Err("bad snapshot"));
     assert_eq!(m.label(), None);
-    assert_eq!(m.update(&repo), Err("bad snapshot"), "and it is not trusted later");
+    assert_eq!(
+        m.update(&repo),
+        Err("bad snapshot"),
+        "and it is not trusted later"
+    );
 }
 
 // ----- generated histories ----------------------------------------------------------------------
@@ -1657,16 +2128,28 @@ struct World {
 impl World {
     fn run(ops: &[Op]) -> Self {
         let replicas = (0..3).map(|_| new_repo()).collect();
-        let mut w = World { all: vec![], by_id: HashMap::new(), replicas };
+        let mut w = World {
+            all: vec![],
+            by_id: HashMap::new(),
+            replicas,
+        };
         for op in ops {
             match op {
                 Op::Write(actor) => {
                     let repo = &mut w.replicas[*actor];
                     let key = publisher(*actor as u8);
-                    if repo.authority().publishers.contains(&key.public().to_bytes()) {
+                    if repo
+                        .authority()
+                        .publishers
+                        .contains(&key.public().to_bytes())
+                    {
                         let n = w.all.len() as u8;
                         // Some payloads are refused by the state.
-                        let payload = if n % 7 == 3 { vec![b'!', n] } else { vec![b'p', n] };
+                        let payload = if n % 7 == 3 {
+                            vec![b'!', n]
+                        } else {
+                            vec![b'p', n]
+                        };
                         let c = write(repo, *actor as u8, &payload);
                         w.publish(c);
                     }
@@ -1714,8 +2197,10 @@ impl World {
             payload: Option<Vec<u8>>,
         }
         let opened: Vec<OpenedCommit> = self.all.iter().map(Sealed::open).collect();
-        let content: HashMap<CommitId, ContentId> =
-            opened.iter().map(|o| (o.id(), o.commit().unwrap().content_id())).collect();
+        let content: HashMap<CommitId, ContentId> = opened
+            .iter()
+            .map(|o| (o.id(), o.commit().unwrap().content_id()))
+            .collect();
         let mut commits: BTreeMap<ContentId, C> = BTreeMap::new();
         for (sealed, o) in self.all.iter().zip(&opened) {
             let commit = o.commit().unwrap();
@@ -1738,8 +2223,10 @@ impl World {
         let past = |from: ContentId| {
             let mut seen = BTreeSet::from([from]);
             loop {
-                let more: BTreeSet<ContentId> =
-                    seen.iter().flat_map(|c| commits[c].parents.clone()).collect();
+                let more: BTreeSet<ContentId> = seen
+                    .iter()
+                    .flat_map(|c| commits[c].parents.clone())
+                    .collect();
                 let before = seen.len();
                 seen.extend(more);
                 if seen.len() == before {
@@ -1754,7 +2241,9 @@ impl World {
                 // The latest transition strictly before `t`.
                 let mut p = past(*t);
                 p.remove(t);
-                p.into_iter().filter(|c| commits[c].closes.is_some()).max_by_key(|c| commits[c].key)
+                p.into_iter()
+                    .filter(|c| commits[c].closes.is_some())
+                    .max_by_key(|c| commits[c].key)
             };
             let next = commits
                 .iter()
@@ -1774,8 +2263,10 @@ impl World {
             })
             .copied()
             .collect();
-        let inner: BTreeSet<ContentId> =
-            counts.iter().flat_map(|c| commits[c].parents.clone()).collect();
+        let inner: BTreeSet<ContentId> = counts
+            .iter()
+            .flat_map(|c| commits[c].parents.clone())
+            .collect();
         let mut order: Vec<&C> = counts.iter().map(|c| &commits[c]).collect();
         order.sort_by_key(|c| c.key);
         let log = order.iter().filter_map(|c| c.payload.clone());
@@ -1787,7 +2278,9 @@ impl World {
 /// Fisher-Yates with a small deterministic generator.
 fn shuffle<T>(items: &mut [T], mut seed: u64) {
     for i in (1..items.len()).rev() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         items.swap(i, (seed >> 33) as usize % (i + 1));
     }
 }

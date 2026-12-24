@@ -272,9 +272,9 @@ let sealed = draft.seal(&k_read, &publisher)?;
 - **Epoch 0 needs the same publisher set everywhere.** `EpochAuthority::from_grants`
   must get the grants of *all* publishers, over a channel no relay controls; it
   cannot detect a missing one.
-- **Check a read secret before opening anything with it**, with `Capability::verify` or
-  `EpochTransition::verify_read_secret`. Otherwise its supplier can make this replica
-  skip payloads that others apply.
+- **An epoch number can have several read secrets**, one for each competing transition.
+  Give `Inbox` all of them. A commit that opened under the wrong one is rejected as
+  `Rejection::WrongReadSecret`, for that id only.
 - **A transition closes its epoch.** An old-epoch commit counts only if the
   transition descends from it. The others are in `Report::superseded`, and nothing
   re-issues them for you. Ask the user before re-issuing if there are

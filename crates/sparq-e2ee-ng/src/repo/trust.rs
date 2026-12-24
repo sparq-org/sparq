@@ -69,8 +69,8 @@ pub struct EpochAuthority {
     pub topic: TopicId,
     /// The publishers' Ed25519 public keys.
     pub publishers: BTreeSet<[u8; PUBLIC_KEY_LEN]>,
-    /// The digest of the branch's read secret. It decides what may be written, not
-    /// which commits count.
+    /// The digest of the branch's read secret. Copies of commits that open under
+    /// another secret are rejected.
     pub read_secret_digest: ReadSecretDigest,
 }
 
@@ -109,7 +109,12 @@ impl EpochAuthority {
         let (Some(read_secret_digest), None) = (digests.next(), digests.next()) else {
             return Err(Error::Schema("grants do not name one read secret"));
         };
-        Ok(EpochAuthority { epoch, topic, publishers, read_secret_digest })
+        Ok(EpochAuthority {
+            epoch,
+            topic,
+            publishers,
+            read_secret_digest,
+        })
     }
 }
 
