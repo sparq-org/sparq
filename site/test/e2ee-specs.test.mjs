@@ -48,10 +48,18 @@ test("the encryption spec states its limits", () => {
   assert.match(e2ee, /are one counter/);
 });
 
+test("the encryption spec fixes what decides which commits count", () => {
+  assert.match(e2ee, /a transition commit is its own epoch root, any other commit has the epoch root of its parents/);
+  assert.match(e2ee, /compete exactly if their parents have the same epoch root/);
+  assert.match(e2ee, /The publisher set of an epoch #mustnot change/);
+  assert.match(e2ee, /matches the root digest in the commit but does not decrypt or decode/);
+});
+
 test("replication is an optional feature of a SPARQL service", () => {
   const section = crdt.slice(crdt.indexOf("<sec-service>"));
   assert.match(section, /CRDT-SVC-1/);
   assert.match(section, /remains fully conformant to the SPARQL 1\.1 Protocol/);
-  assert.match(section, /every dot in `removes` is live at the service under exactly that quad/);
+  assert.match(section, /no dot in `removes` is live at the service under another quad/);
+  assert.match(section, /`removes` that is not in the service's causal context/);
   assert.match(section, /E2EE-SPARQL/);
 });

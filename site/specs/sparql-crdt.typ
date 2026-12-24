@@ -746,7 +746,8 @@ implementation beads must supply before any sparq build claims conformance.
 
 This section lets an existing SPARQL query or update service offer its dataset for replication.
 It is also the text proposed as an amendment to #cite("SOLID-SPARQL-QUERY"); @sec-service-solid lists
-what is specific to that document. No sparq server implements this feature yet.
+what is specific to that document. No sparq server implements this feature yet. A replicating service
+sees the dataset; if the server is not allowed to, replicas can use Profile BR of #cite("E2EE-SPARQL").
 
 == The feature
 
@@ -783,7 +784,7 @@ The `crdt:` namespace is a placeholder. `crdt:dataset` is the dataset identifier
 
 == Delta exchange endpoint
 
-The endpoint uses four media types. A #dfn[hello] is the canonical JSON object with exactly the members
+A #dfn[hello] is the canonical JSON object with exactly the members
 `dataset`, `epoch`, `format` with value `sparq-crdt-hello/1`, and `summary`, which holds a journal
 frontier in `clock`-plus-`cloud` form.
 
@@ -808,8 +809,9 @@ frontier in `clock`-plus-`cloud` form.
     pruned, the service #strong[MUST] answer 303 with the location of a snapshot that covers it.
   - `POST` of one envelope submits it. The service #strong[MUST] answer 204 after it has committed the
     envelope to its journal, and also when it already holds the same bytes. It #strong[MUST] answer 409
-    when the epoch is not current or when it holds other bytes for the same envelope identity, 403
-    when the client is not authorised, and 400 for any other validation failure.
+    when the epoch is not current, when it holds other bytes for the same envelope identity, or when
+    `removes` names a dot that is not in its causal context yet, 403 when the client is not authorised
+    (`CRDT-SVC-4`, `CRDT-SVC-5`), and 400 for any other validation failure.
 
   Envelopes and snapshots #strong[MUST] be transferred as their exact canonical bytes.
 ]
@@ -818,8 +820,9 @@ frontier in `clock`-plus-`cloud` form.
   Envelopes, frontiers and snapshots describe the whole dataset, including graphs that a query by the
   same client would not show. A service with access control #strong[MUST] answer a request only if the
   client has a permission to replicate the dataset. That permission #strong[MUST] be granted explicitly
-  and #strong[MUST NOT] be derived from the graphs the client can read when it makes the request. Any
-  other client #strong[MUST] receive 403.
+  and #strong[MUST NOT] be derived from the graphs the client can read when it makes the request. It
+  lets its holder read every graph, including those that access control otherwise hides, and whoever
+  grants it #strong[MUST] be told so. Any other client #strong[MUST] receive 403.
 ]
 
 #proposal("CRDT-SVC-5")[
@@ -828,12 +831,15 @@ frontier in `clock`-plus-`cloud` form.
   - the client is allowed to change every graph named in `adds` and `removes`;
   - the service has assigned the envelope's origin to that client;
   - the replica of every dot in `adds` is that origin; and
-  - every dot in `removes` is live at the service under exactly that quad, or was live before and has
-    already been removed.
+  - no dot in `removes` is live at the service under another quad.
+
+  A dot in `removes` that is not in the service's causal context is a matter of order, not of permission.
+  The service #strong[MUST NOT] accept the envelope either, but answers 409, so that the client can retry
+  after the earlier envelope.
 ]
 
-The effect of a removal comes from its dots, not from the graph it names. The last condition therefore
-stops a client from removing data in a graph it may not change, or data that does not exist yet.
+The effect of a removal comes from its dots, not from the graph it names. The last two rules therefore
+stop a client from removing data in a graph it may not change, or data that does not exist yet.
 
 Whoever holds the permission also sees quads that were removed, until the envelopes that contain them are
 pruned. A client cannot submit another replica's envelope, so writes that a lost device had not submitted
@@ -861,11 +867,6 @@ RDF resource that the requester may read, and an empty default graph.
 
 Blank nodes of the resources appear in query results as Skolem IRIs (`CRDT-BNODE-2`), which a service
 without the feature would return as blank nodes. The IRIs contain the replica identifier of their origin.
-
-== Encrypted replication
-
-A replicating service sees the dataset. When the server is not allowed to, replicas exchange the same
-envelopes, byte for byte, inside the encrypted commits of Profile BR in #cite("E2EE-SPARQL").
 
 = References
 

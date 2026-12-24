@@ -66,16 +66,6 @@
 
 = Introduction <sec-introduction>
 
-A SPARQL engine needs plaintext, so both profiles evaluate queries where the keys are.
-
-#table(
-  columns: 3,
-  align: (left, left, left),
-  table.header[Profile][Server role][Use it for],
-  [CS, mandatory], [stores opaque files], [private data with few writers],
-  [BR, optional], [stores and forwards opaque blocks], [several writers, live updates],
-)
-
 == Running example <sec-example>
 
 Alice records blood pressure readings. One reading is this quad:
@@ -90,11 +80,9 @@ his successor, Carol. Each profile below shows what this means for the reading.
 
 == Out of scope
 
-This document does not define server-side decryption, including inside trusted hardware; encryption at
-rest with server-held keys; searchable, deterministic, order-revealing or homomorphic encryption, or
-sealed literals in readable graphs (see @sec-rationale); group key agreement; zero-knowledge proofs or
-secure multi-party computation, which start from plaintext at its owner; or where a WebID profile lists
-recipient keys. Access control still applies and is not changed.
+This document does not define server-side decryption, including inside trusted hardware; searchable,
+deterministic, order-revealing or homomorphic encryption, or sealed literals in readable graphs (see
+@sec-rationale); or group key agreement.
 
 = Conformance <sec-conformance>
 
@@ -133,6 +121,10 @@ requirements beyond #cite("RFC9110"); a server that implements the Solid Protoco
 - A #dfn[commit] is a signed record that names its parent commits and the objects it adds. The
   #dfn[frontier] of a set of commits is the set of its members that are not the parent of
   another member.
+- A #dfn[transition commit] is a commit by which the administrator starts a new epoch
+  (@sec-admission). The #dfn[epoch root] of a commit is the transition commit with which the commit's
+  epoch began: a transition commit is its own epoch root, any other commit has the epoch root of its
+  parents, and a commit without parents has none.
 - A #dfn[topic] is the random identifier under which a relay routes one branch in one epoch.
 
 = Cryptographic core <sec-core>
@@ -365,8 +357,10 @@ fetch. A person removed from access control alone can still decrypt any copy the
 #req("CS-REVOKE-1", "proposal")[
   To remove a recipient or writer, the owner #must start a new epoch with a fresh read secret,
   wrap it to the remaining recipients only, seal a new manifest under it, and revoke access to the
-  container. The owner #must repeat these writes until all of them succeed. A client that finds a
-  manifest and a key document of different epochs #must treat the collection as unavailable.
+  container. The owner #must repeat these writes until all of them succeed. An owner's client #must
+  complete only an epoch that it started itself, and #must report any other unfinished epoch, because it
+  can mean that the owner key was stolen. A client that finds a manifest and a key document of different
+  epochs #must treat the collection as unavailable.
 ]
 
 #req("CS-REVOKE-2", "proposal")[
@@ -419,14 +413,12 @@ branch.
   snapshot object by its root digest.
 ]
 
-The transition record of an epoch lists its publishers. A client gets the publishers of epoch 0 and the
-administrator key with its first capability, through a channel that the relay does not control.
-
 #req("BR-6", "proposal")[
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
-  parents. A rejected or incomplete commit #mustnot change the dataset. The amount of data held back
-  #must be bounded. The client #should show rejected commits to the user, since a silent rejection looks
-  like missing data.
+  parents and all blocks of its operation objects. A rejected or incomplete commit #mustnot change the
+  dataset. The amount of data that is fetched for one object or held back #must be bounded, since anyone
+  who can publish can send large objects and incomplete commits. The client #should show rejected
+  commits to the user, since a silent rejection looks like missing data.
 ]
 
 #req("BR-7", "proposal")[
@@ -455,6 +447,13 @@ administrator key with its first capability, through a channel that the relay do
   #strong[Freshness label.] A client #must return with every query result the repository identifier,
   branch identifier, epoch and frontier it was computed at, and #must express the frontier as content
   digests (@sec-annex-a). It #mustnot describe the result as current in any wider sense.
+]
+
+#req("BR-11", "proposal")[
+  #strong[Publishers.] The publisher set of an epoch #mustnot change. To admit a publisher, an
+  administrator #must start a new epoch, whose transition record lists the publishers. The administrator
+  #must give every member the same publisher set for epoch 0, together with the administrator key, through
+  a channel that the relay does not control.
 ]
 
 == Relay <sec-relay>
@@ -517,7 +516,8 @@ SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks ins
 
 #req("ED-2", "proposal")[
   Field 8 of a commit that is not a transition commit #must be `sparq-crdt-delta/1`. The commit #must name
-  one operation object, or none if it only merges its parents or publishes a snapshot. The `dataset` of
+  one operation object, or none if it only merges its parents, publishes a snapshot or is the first commit
+  of the branch. The `dataset` of
   every envelope and snapshot #must be the IRI formed from
   `urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:`, the unpadded base64url form of the repository
   identifier, a colon, and the unpadded base64url form of the branch identifier. This IRI #mustnot appear
@@ -560,33 +560,38 @@ This table shows what protects each part of Alice's delta:
 
 #req("ED-5", "proposal")[
   A client #must skip an envelope that SPARQL-CRDT refuses, that breaks `ED-2` or `ED-3`, or that exceeds
-  a limit of @sec-annex-a. It skips it at its place in the replay order, keeps the commit and
-  its descendants, and #must report it. If a commit names several envelopes, all of them are skipped.
+  a limit of @sec-annex-a. It #must also skip an operation object that matches the root digest in the
+  commit but does not decrypt or decode. If a commit breaks `ED-2` by naming several operation objects,
+  the client #must skip all of them. Skipping happens at the commit's place in the replay order. The
+  commit and its descendants still count, and the client #must report it.
 ]
 
-A new epoch begins with a #dfn[transition commit]. The administrator signs it. It carries the
+A snapshot object that matches its root digest but does not decrypt or decode does not affect whether its
+commit counts, but no client can start from it. An object of which a block is missing or does not match
+its digest has not been received yet (`BR-6`). The exception is the transition record: if it cannot be
+read, its commit is invalid (@sec-annex-a).
+
+A new epoch begins with a transition commit. The administrator signs it. It carries the
 transition record, belongs to the new epoch and is sealed under the new read secret. Its parents belong
 to the old epoch and mark the point at which that epoch is closed.
 
 #req("ED-6", "proposal")[
-  Every parent of a commit that is not a transition commit #must belong to the same epoch and descend
-  from the same transition commit. Only commits of epoch 0, and a transition out of an empty epoch 0, #may
-  have no parents. Once a client holds the transition commit that closes an epoch, a commit of that
-  epoch counts if and only if it is an ancestor of the transition commit.
+  All parents of a commit #must have the same epoch root, or all have none, and a commit that is not a
+  transition commit #must belong to the epoch of its parents. Only commits of epoch 0, and a transition out
+  of an empty epoch 0, #may have no parents. Once a client holds a transition commit that counts,
+  every commit with the same epoch root as the parents of that transition commit counts if and only if it
+  is an ancestor of it.
 ]
 
 #req("ED-7", "proposal")[
-  Two valid transition commits compete if the parents of both descend from the same transition commit, or
-  the parents of neither descend from one. Of competing transition commits, the one with the smallest
-  content digest counts; the others and all their descendants do not. A client #must decide this for the
-  oldest epoch first, and then only among transition commits that still count. It #must report the
-  competition.
+  Two valid transition commits compete exactly if their parents have the same epoch root, or the parents
+  of both have none. Of competing transition commits, the one with the smallest content digest counts;
+  the others and all their descendants do not. A client #must decide this for the oldest epoch first, and
+  then only among transition commits that still count. It #must report the competition.
 ]
 
 After a competition the administrator should start another epoch, because members may hold the read
-secret of only one of the two. The rule applies even to a transition on which later epochs are built,
-since an exception would make the dataset depend on what arrived first. @sec-compromise states what this
-means for a stolen administrator key.
+secret of only one of the two.
 
 #req("ED-8", "proposal")[
   When commits that a client has counted no longer count, the client #must compute the dataset again from
@@ -594,28 +599,29 @@ means for a stolen administrator key.
   snapshot or the full history, and report that.
 ]
 
-This replaces the replica's state. It is not the epoch change of SPARQL-CRDT, which leaves the state as
-it is.
+This replaces the replica's state, unlike the epoch change of SPARQL-CRDT.
 
 #req("ED-9", "proposal")[
-  When a writer's own envelope no longer counts because of `ED-6` or `ED-7`, the writer #must publish its
-  effects again in the current epoch: a new envelope with that epoch, the next unused sequence number,
-  and the same `basis`, `adds` and `removes`, including the #emph[same dots]. A new epoch #mustnot change
-  the dot of an existing quad or reuse a dot for another quad.
+  A writer #must publish its effects again in the current epoch if its own envelope no longer counts
+  because of `ED-6` or `ED-7`, or was not published before its epoch ended. It uses a new envelope with
+  the current epoch, the next unused sequence number, and the same `basis`, `adds` and `removes`, including
+  the #emph[same dots]. If the cause is `ED-7`, the client #must first ask the user to confirm, because a
+  competition can mean that the administrator key was stolen. A writer that is not a publisher of the
+  current epoch cannot do this, and its client #must say so. A new epoch #mustnot change the dot of an
+  existing quad or reuse a dot for another quad.
 ]
 
-Suppose Alice moves from epoch 3 to epoch 4 to remove Bob while Bob is adding a reading. If the
-transition commit does not descend from Bob's commit, no member of epoch 4 counts the reading, even
-one that had already shown it. If the unfinished reading was Alice's own, her client publishes it
-again in epoch 4 with the same dot, so a replica that knew it does not see a second addition.
+If Bob adds a reading while Alice removes him, the reading does not count unless the transition commit
+descends from it, even for members who had already shown it. A reading of Alice's own that missed the
+transition is published again with the same dot, so no replica sees a second addition.
 
 == Snapshots
 
 #req("ED-10", "proposal")[
   The plaintext of a snapshot object (kind 3) #must be the snapshot record of @sec-annex-a. Its field 7
-  #must be the exact octets of a SPARQL-CRDT snapshot of the join of all envelopes that count at the
-  parents of the commit naming it, with all dots and the complete causal context. The object #must be
-  sealed under that commit's epoch. A client that has the history #should compare the snapshot with its
+  #must be the exact octets of a SPARQL-CRDT snapshot of the join of all envelopes, except those skipped
+  by `ED-5`, of the commits that count at the parents of the commit naming it, with all dots and the
+  complete causal context. The object #must be sealed under that commit's epoch. A client that has the history #should compare the snapshot with its
   own state and #must report a difference.
 ]
 
@@ -648,9 +654,6 @@ This holds for Carol even under `history-rekeyed`, because the snapshot must kee
 context. A Skolem IRI also contains the dataset IRI, and so the repository and branch identifiers, and the
 sequence number of the envelope. Looking one up on the web sends all of them to a server.
 
-Replacing replica identifiers at each epoch is not required, because it hides little: the old identifiers
-stay in every causal context, and commits still name their authors.
-
 #req("ED-13", "proposal")[
   Replica identifiers and dots #mustnot be derived from a read secret, a publisher key or an
   administrator key. A client that replaces its replica identifier #must first publish its remaining
@@ -664,9 +667,7 @@ stay in every causal context, and commits still name their authors.
 == Assumptions
 
 The design relies on the suite's primitives, on correct random numbers, on uncompromised client
-devices, and on authentic owner, administrator and recipient keys. Nobody outside the project has
-reviewed how the primitives are combined. Tests and golden vectors show that implementations agree, not
-that the design is secure.
+devices, and on authentic owner, administrator and recipient keys.
 
 == What each party learns <sec-leakage>
 
@@ -742,28 +743,18 @@ SPARQL-CRDT assumes honest replicas, and encryption does not remove that assumpt
   [Writer or publisher key], [An attacker who also has a read secret can write as that writer; without
     one, a publisher key only allows junk announcements], [new epoch without that key],
   [Owner key (CS)], [With write access to the container, the attacker can admit recipients and writers and
-    start new epochs with a read secret of its choice. Existing content stays sealed],
+    start new epochs with a read secret of its choice, and it reads what is sealed after that. If an
+    owner's client completed such an epoch, the manifest would give the attacker all former read secrets;
+    `CS-REVOKE-1` forbids this],
     [new collection with a new key, distributed as in `CS-KEY-2`],
   [Administrator key (BR)], [Total for the branch from an epoch of the attacker's choice on. By `ED-7` the
     attacker can replace the transition out of that epoch, trying variants until its digest is the
-    smallest, discard all later history, and choose the next read secret and publishers. Existing
-    ciphertext stays sealed],
+    smallest, discard all later history, and choose the next read secret and publishers. It then reads
+    everything written after that, including discarded content that writers publish again under
+    `ED-9`. Other existing ciphertext stays sealed],
     [new repository with a new key, started from a state that members agree on],
   [Client device], [All of the above for the keys and plaintext on it], [all of the above],
 )
-
-== Removal is not forward secrecy
-
-A new epoch protects only content written by members who know of it. Until a writer learns of the change,
-a removed member can read what that writer publishes, if the server lets them have it. A read secret that
-leaks later still opens all recorded ciphertext of its epoch. This follows from the requirement that new
-members can read existing data. No policy withdraws plaintext, ciphertext or keys that a person already
-holds.
-
-== Denial of service
-
-Anyone who can publish can make clients fetch and decrypt large objects or hold incomplete commits.
-`CORE-4` and `BR-6` require limits for this reason.
 
 = Privacy considerations and disclosure statement <sec-privacy>
 
@@ -785,8 +776,9 @@ member's topics through the connection, account, administrator key and publisher
   - the profile, suite, and fetching mode or batching delay used by default;
   - the content of the matching column of the table in @sec-leakage, for every observer, in language
     a user can follow;
-  - the available history policies, and the fact that removal does not withdraw what a member
-    already holds;
+  - the available history policies, and these facts: a removed member keeps the plaintext, ciphertext and
+    keys it holds; a new epoch protects only content from members who know of it; and a read secret that
+    leaks later opens all recorded ciphertext of its epoch;
   - for Profile BR, the text of `ED-12`, and that a relay learns more than a storage host does under
     Profile CS; and
   - the fact that no external cryptographic review exists, for as long as that is so.
@@ -806,12 +798,12 @@ member's topics through the connection, account, administrator key and publisher
   structure. This is left out because the part that is ready to specify does not survive updates or a
   change of epoch, and readers could not check that results are complete and current. Sealed literals are
   also random terms, so two replicas that add the same value would add two different quads.
-- #strong[Random identifiers and keys.] Content-derived keys would allow deduplication and would show
-  the server which blocks are equal. This draft gives up deduplication.
-
-Profile BR follows the architecture of NextGraph #cite("NEXTGRAPH"): repositories, branches, encrypted
-commits and relays that cannot decrypt. It is not wire compatible with it, and it differs in using random
-identifiers and keys.
+- #strong[No new replica identifier for each epoch.] It would hide little, because the old identifiers stay in
+  every causal context and commits still name their authors.
+- #strong[Random identifiers and keys.] Content-derived keys would allow deduplication but show the
+  server which blocks are equal.
+- #strong[Relation to NextGraph.] Profile BR follows the architecture of NextGraph #cite("NEXTGRAPH") but
+  is not wire compatible with it.
 
 #counter(heading).update(0)
 #set heading(numbering: "A.", supplement: [Annex])
@@ -835,11 +827,13 @@ keys, and digests and signatures do not cover them.
 
 A commit or transition record is invalid if it is longer than 262144 octets, names more than 1024
 parents, 4096 operation objects or 4096 publishers, has more than 64 entries in one map, including
-ignored ones, or nests ignored values more than 16 deep.
+ignored ones, more than 4096 elements in one array, including ignored ones, or nests ignored values
+more than 16 deep.
 
 An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more than 65536 entries in
 `adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
-or a `basis` with more than 4096 entries in `clock` or 65536 dots in `cloud`.
+a replica identifier that is empty or longer than 64 octets, or a `basis` with more than 4096 entries in
+`clock` or 65536 dots in `cloud`.
 
 == Suite and key schedule
 
