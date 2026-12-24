@@ -40,8 +40,8 @@ export default function ExamplesPage() {
       <header className="space-y-3">
         <h1 className="text-3xl font-semibold tracking-tight">Examples</h1>
         <p className="measure text-muted-foreground">
-          See sparq working — four runnable demos. Three end-to-end privacy flagships
-          and the live SPARQL REPL, each opening into a hands-on page.
+          See sparq working: three end-to-end privacy flagships, the live SPARQL workbench
+          and a credential import. Each opens into a hands-on page.
         </p>
       </header>
 

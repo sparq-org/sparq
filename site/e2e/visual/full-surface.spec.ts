@@ -154,7 +154,7 @@ for (const slug of ["sparql", "data-formats", "javascript-wasm", "shacl", "infer
     // The playgrounds load their engine when the page opens. Until then the state badge, the
     // width of its mask and the buttons differ, so a capture has to wait for the ready state.
     if (slug !== "sparql") {
-      await expect(page.getByText(/^(Engine|Reasoner) ready$/)).toBeVisible();
+      await expect(page.getByText(/(Engine|Reasoner) ready$/)).toBeVisible();
     }
     await fontsReady(page);
     await expect(page).toHaveScreenshot(`surface-${slug}.png`, { mask: vrMasks(page) });
