@@ -118,7 +118,8 @@ solid = ["dep:sparq-solid", "dep:oxttl"]
 # `update` tool — the template layer never widens write access. OFF by default; pulls no
 # new crate (it just lights sparq-engine's `templates` module).
 templates = ["sparq-engine/templates"]
-# sq-lsp7k.10: the opt-in FULL-TEXT-SEARCH tool (`text_search`) over
+# sq-lsp7k.10: the opt-in FULL-TEXT-SEARCH tool (`text_search`) and the IRI / label
+# prefix-completion tool (`complete`) over
 # `sparq-text`'s BM25 literal index (built lazily on first use, reconciled incrementally
 # after updates). `default-features = false` on the dep: only the pure index (tokenizer +
 # TextIndex + BM25) compiles — no engine seam, no rayon. OFF by default; in-workspace
@@ -153,7 +154,7 @@ spargebra = { workspace = true, optional = true }
 # default build never compiles it (in-workspace path dep; no supply-chain delta).
 sparq-solid = { path = "../sparq-solid", version = "0.1.9", optional = true }
 # sq-lsp7k.10: the BM25 literal index behind the opt-in `text` feature's
-# `text_search` tool. OPTIONAL + lean (`default-features = false`: pure index only — no
+# `text_search` tool and the prefix index behind `complete`. OPTIONAL + lean (`default-features = false`: pure index only — no
 # engine rewrite seam, no rayon), so the default build never compiles it.
 sparq-text = { path = "../sparq-text", version = "0.1.9", optional = true, default-features = false }
 # sq-lsp7k.22: optional validator behind the `shacl` tool feature.

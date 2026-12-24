@@ -148,6 +148,9 @@ fn read_only_server_lists_read_tools_only() {
     assert!(names.contains(&"classes"));
     assert!(names.contains(&"prefixes"));
     assert!(names.contains(&"void"));
+    assert!(names.contains(&"facets"));
+    #[cfg(not(feature = "text"))]
+    assert!(!names.contains(&"complete"));
     // sq-lsp7k.22: the validator dependency and tool stay opt-in.
     #[cfg(not(feature = "shacl"))]
     assert!(!names.contains(&"validate"));

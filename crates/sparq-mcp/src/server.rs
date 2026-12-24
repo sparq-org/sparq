@@ -153,6 +153,10 @@ pub struct McpServer {
     /// `update` / `template_invoke` mutations without a per-call rebuild.
     #[cfg(feature = "text")]
     text_index: Option<sparq_text::TextIndex>,
+    /// The index behind the `complete` tool, built on first use and dropped by every update:
+    /// a label added between known terms leaves no trace that it could be reconciled from.
+    #[cfg(feature = "text")]
+    completion_index: Option<sparq_text::CompletionIndex>,
 }
 
 impl McpServer {
@@ -169,6 +173,8 @@ impl McpServer {
             config,
             #[cfg(feature = "text")]
             text_index: None,
+            #[cfg(feature = "text")]
+            completion_index: None,
         }
     }
 
@@ -365,6 +371,7 @@ impl McpServer {
             "classes" => self.tool_classes(),
             "prefixes" => self.tool_prefixes(),
             "void" => self.tool_void(&args),
+            "facets" => self.tool_facets(&args),
             #[cfg(feature = "nlq")]
             "ask" => self.tool_ask(&args),
             #[cfg(feature = "nlq")]
@@ -375,6 +382,8 @@ impl McpServer {
             "template_invoke" => self.tool_template_invoke(&args),
             #[cfg(feature = "text")]
             "text_search" => self.tool_text_search(&args),
+            #[cfg(feature = "text")]
+            "complete" => self.tool_complete(&args),
             #[cfg(feature = "shacl")]
             "validate" => self.tool_validate(&args),
             #[cfg(feature = "shacl")]
@@ -541,6 +550,58 @@ impl McpServer {
         })
     }
 
+    /// `facets`: type, predicate and value counts over the subjects that match the filters.
+    /// A malformed filter is an error here, because the library would report it as no match.
+    fn tool_facets(&self, args: &Value) -> Result<String, String> {
+        let class = match args.get("class") {
+            None => None,
+            Some(value) => Some(iri_arg(value, "class")?),
+        };
+        let mut constraints = Vec::new();
+        for item in arg_array(args, "constraints")?.unwrap_or(&[]) {
+            let object: oxrdf::Term = arg_str(item, "object")?.parse().map_err(|error| {
+                format!("constraint `object` must be an N-Triples term such as <http://ex/a> or \"red\": {error}")
+            })?;
+            let predicate = iri_arg(&item["predicate"], "predicate")?;
+            constraints.push((predicate, object.to_string()));
+        }
+        let facet_predicates = arg_array(args, "predicates")?
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| iri_arg(item, "predicates"))
+                    .collect()
+            })
+            .transpose()?;
+        if facet_predicates
+            .as_ref()
+            .is_some_and(|p: &Vec<_>| p.len() > tools::FACETS_MAX)
+        {
+            return Err(format!(
+                "`predicates` takes at most {} IRIs",
+                tools::FACETS_MAX
+            ));
+        }
+        let default_predicates = facet_predicates.is_none();
+        let top_k = arg_limit(args, "top_k", 10, tools::FACETS_MAX)?;
+        let mut response = sparq_introspect::facets(
+            &self.graph,
+            &sparq_introspect::FacetRequest {
+                class,
+                constraints,
+                facet_predicates,
+                top_k,
+            },
+        );
+        if default_predicates {
+            let shown = &response.predicates;
+            response
+                .values
+                .retain(|v| shown.iter().any(|p| p.iri == v.predicate));
+        }
+        Ok(response.to_json())
+    }
+
     /// `template_list` (feature `templates`): the registered named-template definitions
     /// as JSON — name / kind / text / declared typed parameters / description — so an
     /// agent can ground a `template_invoke` call. sq-lsp7k.10
@@ -580,9 +641,7 @@ impl McpServer {
         // through the SAME budgeted engine entry points as the raw query/update tools.
         let rendered = bound.render();
         if bound.is_update() {
-            let budget = self.budget();
-            sparq_engine::update_in_place_atomic_with_budget(&mut self.graph, &rendered, &budget)?;
-            Ok(format!("ok; graph now has {} triples", self.graph.len()))
+            self.apply_update(&rendered)
         } else if bound.is_graph_form() {
             sparq_engine::construct_ntriples_with_budget(&self.graph, &rendered, &self.budget())
         } else {
@@ -638,6 +697,34 @@ impl McpServer {
             })
             .collect();
         let out = json!({ "total_matches": total, "returned": rows.len(), "hits": rows });
+        Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
+    }
+
+    /// `complete` (feature `text`): IRIs by the start of their IRI, local name or label.
+    #[cfg(feature = "text")]
+    fn tool_complete(&mut self, args: &Value) -> Result<String, String> {
+        let prefix = arg_str(args, "prefix")?;
+        if prefix.is_empty() {
+            return Err("argument `prefix` must not be empty".to_string());
+        }
+        let limit = arg_limit(args, "limit", 20, tools::COMPLETE_MAX)?;
+        let index = self
+            .completion_index
+            .get_or_insert_with(|| sparq_text::CompletionIndex::build(&self.graph));
+        let mut found = index.complete(prefix, limit + 1, None);
+        let truncated = found.len() > limit;
+        found.truncate(limit);
+        let candidates: Vec<Value> = found
+            .iter()
+            .map(|c| {
+                let iri = match self.graph.dict().term(c.id) {
+                    oxrdf::Term::NamedNode(node) => node.into_string(),
+                    other => other.to_string(),
+                };
+                json!({ "iri": iri, "key": c.key, "kind": c.kind.name() })
+            })
+            .collect();
+        let out = json!({ "candidates": candidates, "truncated": truncated });
         Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
     }
 
@@ -731,7 +818,14 @@ impl McpServer {
 
     /// `update`: apply a SPARQL 1.1 Update atomically (only reachable when enabled).
     fn tool_update(&mut self, args: &Value) -> Result<String, String> {
-        let sparql = arg_str(args, "sparql")?;
+        self.apply_update(arg_str(args, "sparql")?)
+    }
+
+    fn apply_update(&mut self, sparql: &str) -> Result<String, String> {
+        #[cfg(feature = "text")]
+        {
+            self.completion_index = None;
+        }
         let budget = self.budget();
         sparq_engine::update_in_place_atomic_with_budget(&mut self.graph, sparql, &budget)?;
         Ok(format!("ok; graph now has {} triples", self.graph.len()))
@@ -759,6 +853,37 @@ pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String>
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing required string argument `{}`", key))
+}
+
+/// An optional array argument.
+fn arg_array<'a>(args: &'a Value, key: &str) -> Result<Option<&'a [Value]>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => Ok(Some(items)),
+        Some(_) => Err(format!("argument `{key}` must be an array")),
+    }
+}
+
+/// An optional count argument from 1 to `max`.
+fn arg_limit(args: &Value, key: &str, default: usize, max: usize) -> Result<usize, String> {
+    let Some(value) = args.get(key) else {
+        return Ok(default);
+    };
+    value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=max).contains(n))
+        .ok_or_else(|| format!("argument `{key}` must be an integer from 1 to {max}"))
+}
+
+/// `value` as an absolute IRI, written without angle brackets.
+fn iri_arg(value: &Value, key: &str) -> Result<String, String> {
+    let iri = value
+        .as_str()
+        .ok_or_else(|| format!("argument `{key}` must be an IRI string"))?;
+    oxrdf::NamedNode::new(iri)
+        .map(oxrdf::NamedNode::into_string)
+        .map_err(|error| format!("argument `{key}` is not an IRI ({error}): {iri}"))
 }
 
 /// Wrap a tool's textual output in the MCP `CallToolResult` shape.

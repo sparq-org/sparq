@@ -15,6 +15,9 @@
 //! - `classes` → per-class instance and predicate counts.
 //! - `prefixes` → namespace declarations + per-namespace distinct-IRI term counts.
 //! - `void` → `sparq_introspect::Introspection::to_void` (W3C VoID N-Triples).
+//! - `facets` → `sparq_introspect::facets` (counts over the subjects that match a filter).
+//! - `complete` (feature `text`, OFF by default) → `sparq_text::CompletionIndex` (IRIs by
+//!   the start of their IRI, local name or label).
 //! - `validate` (feature `shacl`, OFF by default) → `sparq_shacl::validate` over
 //!   caller-supplied shapes; read-only and absent from the default tool surface.
 //! - `describe_form` (feature `shacl`, OFF by default) → `sparq_forms::derive_form`
@@ -237,6 +240,66 @@ pub const VOID: ToolSpec = ToolSpec {
     },
 };
 
+/// The largest `top_k`, and the most `predicates`, one `facets` call may ask for.
+pub(crate) const FACETS_MAX: usize = 50;
+
+/// The `facets` tool: type, predicate and value counts over a filtered set of subjects.
+pub const FACETS: ToolSpec = ToolSpec {
+    name: "facets",
+    description: "Count what a set of subjects has in common, in one call: how many \
+                  subjects match, and their most frequent classes, predicates and values \
+                  per predicate. Narrow the set with `class` and `constraints` (all must \
+                  hold); without them every subject counts. Use it to explore a dataset \
+                  step by step: pick a returned value, add it as a constraint, call again. \
+                  Values in the answer are N-Triples terms and can be passed back as an \
+                  `object`. `elided` is the number of occurrences beyond `top_k`.",
+    input_schema: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "class": {
+                    "type": "string",
+                    "description": "Only subjects with this rdf:type (a full class IRI)."
+                },
+                "constraints": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "predicate": {
+                                "type": "string",
+                                "description": "A full predicate IRI."
+                            },
+                            "object": {
+                                "type": "string",
+                                "description": "The required value as an N-Triples term: \
+                                                <http://ex/a>, \"red\" or \"chat\"@fr."
+                            }
+                        },
+                        "required": ["predicate", "object"],
+                        "additionalProperties": false
+                    },
+                    "description": "Only subjects that have every one of these values."
+                },
+                "predicates": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": FACETS_MAX,
+                    "description": "The predicate IRIs to list values for (default: the \
+                                    `top_k` most frequent predicates)."
+                },
+                "top_k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": FACETS_MAX,
+                    "description": "Entries kept in each list (default 10)."
+                }
+            },
+            "additionalProperties": false
+        })
+    },
+};
+
 /// The `update` tool: apply a SPARQL 1.1 Update. ONLY advertised / callable when the
 /// server is started with update enabled (see [`crate::ServerConfig::allow_update`]).
 pub const UPDATE: ToolSpec = ToolSpec {
@@ -429,6 +492,43 @@ pub const TEXT_SEARCH: ToolSpec = ToolSpec {
     },
 };
 
+/// The largest `limit` of the `complete` tool.
+#[cfg(feature = "text")]
+pub(crate) const COMPLETE_MAX: usize = 100;
+
+/// The `complete` tool (feature `text`): find IRIs by the start of their IRI, local name or
+/// label.
+#[cfg(feature = "text")]
+pub const COMPLETE: ToolSpec = ToolSpec {
+    name: "complete",
+    description: "Find the IRIs whose full IRI, local name (the part after the last # or /) \
+                  or label (rdfs:label, skos:prefLabel) starts with the given text, ignoring \
+                  case. Use it to turn a name into the exact IRI to put in a query. Each \
+                  candidate gives the `iri`, the lower-cased `key` that matched and its `kind` \
+                  (iri, localName or label), in key order; `truncated` says that `limit` cut \
+                  the list, so give a longer prefix.",
+    input_schema: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "prefix": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The first letters, e.g. \"ali\" or \"http://ex/al\"."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": COMPLETE_MAX,
+                    "description": "Maximum candidates returned (default 20)."
+                }
+            },
+            "required": ["prefix"],
+            "additionalProperties": false
+        })
+    },
+};
+
 /// The `validate` tool (feature `shacl`): validate the served graph against a
 /// caller-supplied SHACL shapes graph without mutating either graph.
 #[cfg(feature = "shacl")]
@@ -518,6 +618,7 @@ pub const READ_ONLY: &[&ToolSpec] = &[
     &CLASSES,
     &PREFIXES,
     &VOID,
+    &FACETS,
 ];
 
 /// The full list of tools this server advertises, given its config — `UPDATE` is
@@ -549,7 +650,7 @@ pub fn advertised(server: &McpServer) -> Vec<&'static ToolSpec> {
     // sq-lsp7k.10: full-text search is self-contained (the index builds lazily
     // from the loaded graph), so the feature alone advertises it.
     #[cfg(feature = "text")]
-    tools.push(&TEXT_SEARCH);
+    tools.extend([&TEXT_SEARCH, &COMPLETE]);
     // sq-lsp7k.22: validation is self-contained and read-only, so the
     // opt-in feature alone is the complete advertisement gate.
     #[cfg(feature = "shacl")]
