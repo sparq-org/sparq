@@ -1,6 +1,7 @@
 use super::*;
 use crate::artifacts::pq_template;
 use columns::registry::{self, Registry, SigningKey};
+use sha2::Digest as _;
 
 pub(crate) struct Authority {
     pub secret: SigningKey,
@@ -158,16 +159,116 @@ fn registry_admission() {
     let mut mixed = r.clone();
     mixed.issuers.push(issuer(2));
     assert!(mixed.admit(r.verification_key).is_err());
-    // Reusable agreements are not offered; holder binding is.
     let mut holder = r.clone();
     holder.checks.holder_binding = Some(vec![]);
     holder.admit(r.verification_key).unwrap();
+    // An agreement commitment is a canonical field element.
     let mut agreement = r.clone();
     agreement.input_commitment = Some([1; 32]);
-    assert!(matches!(
-        agreement.admit(r.verification_key),
-        Err(Error::UnsupportedChecks)
-    ));
+    agreement.admit(r.verification_key).unwrap();
+    agreement.input_commitment = Some([0xff; 32]);
+    assert!(agreement.admit(r.verification_key).is_err());
+}
+
+#[test]
+fn registry_agreements_fix_the_dataset() {
+    use crate::pq::{prove, verify};
+    let (issuers, wallet) = wallet(
+        columns::SCHEMA,
+        &[(1, age(1, &["2009-05-23"])), (1, age(1, &["2010-01-01"]))],
+    );
+    let a = Agreement::create_pq(&[&wallet[0]]).unwrap();
+    assert_ne!(
+        a.commitment,
+        Agreement::create_pq(&[&wallet[0]]).unwrap().commitment
+    );
+    let a = Agreement::restore_pq(a.commitment, *a.opening()).unwrap();
+    let mut r = pq_request(issuers, QUERY);
+    r.input_commitment = Some(a.commitment);
+    let r = keyed(r);
+    let agreed = Inputs {
+        agreement: Some(&a),
+        ..Default::default()
+    };
+    let run = |r: &Request, i: usize, inputs: &Inputs<'_>| {
+        prove(
+            r,
+            &r.domain,
+            &wallet,
+            inputs,
+            |_| Some(vec![i]),
+            |_, _| true,
+        )
+    };
+    let e = run(&r, 0, &agreed).unwrap();
+    assert_eq!(e.commitment, a.commitment);
+    verify(&r, &e).unwrap();
+    // The agreed credential cannot be swapped, and the opening is required.
+    assert!(run(&r, 1, &agreed).is_err());
+    assert!(run(&r, 0, &Inputs::default()).is_err());
+    let other = Agreement::create_pq(&[&wallet[0]]).unwrap();
+    let other = Inputs {
+        agreement: Some(&other),
+        ..Default::default()
+    };
+    assert!(run(&r, 0, &other).is_err());
+    // A fresh commitment does not answer a request that fixes one.
+    let mut free = r.clone();
+    free.input_commitment = None;
+    let free = keyed(free);
+    let fresh = run(&free, 0, &Inputs::default()).unwrap();
+    assert!(matches!(verify(&r, &fresh), Err(Error::Commitment)));
+    let mut moved = fresh.clone();
+    moved.commitment = a.commitment;
+    assert!(verify(&r, &moved).is_err());
+    // The two agreement kinds do not mix.
+    assert!(Agreement::create(&[&wallet[0]]).is_err());
+    let classic = Imported::import(&licence(1, &["2009-05-23"], true)).unwrap();
+    assert!(Agreement::create_pq(&[&classic]).is_err());
+}
+
+#[test]
+fn registry_trust_lists_are_pinned_and_readable() {
+    use crate::service::StoredRequest;
+    let (issuers, wallet) = wallet(
+        columns::SCHEMA,
+        &[(1, age(1, &["2009-05-23"])), (2, age(2, &["2010-01-01"]))],
+    );
+    let list = TrustList::pin("https://registry.example/issuers".into(), &issuers).unwrap();
+    assert_eq!(list.resolve().unwrap(), issuers);
+    let mut r = pq_request(issuers.clone(), QUERY);
+    r.trust_list = Some(list.clone());
+    let stored = StoredRequest::create_pq(r, [3; 32]).unwrap();
+    let local = StoredRequest::read_pinned_pq(stored.bytes(), list.content.clone()).unwrap();
+    assert_eq!(local.request(), stored.request());
+    assert!(StoredRequest::read_pq(stored.bytes(), issuers).is_err());
+    let bytes = local
+        .present_pq(
+            &local.request().domain.clone(),
+            &wallet,
+            &Inputs::default(),
+            Clock::new(5).slot(),
+            |_| Some(vec![1]),
+        )
+        .unwrap();
+    let accepted = stored
+        .verify_pq(&bytes, &stored.request().domain, &Once::default())
+        .unwrap();
+    assert!(!accepted.answer);
+    // Any change to a row is caught by the pin or by the root signature.
+    let rows: Vec<Vec<String>> = serde_json::from_slice(&list.content).unwrap();
+    for (column, value) in [(4, "2"), (4, "01"), (5, "5"), (5, "-4"), (2, "urn:key:9")] {
+        let mut rows = rows.clone();
+        rows[0][column] = value.into();
+        let content = serde_json::to_vec(&rows).unwrap();
+        assert!(StoredRequest::read_pinned_pq(stored.bytes(), content.clone()).is_err());
+        let repinned = TrustList {
+            url: list.url.clone(),
+            digest: sha2::Sha256::digest(&content).into(),
+            content,
+        };
+        assert!(repinned.resolve().is_err(), "{column} {value}");
+    }
 }
 
 fn pq_binding(seed: u8) -> String {
@@ -249,7 +350,6 @@ fn cached_template(shape: &crate::admission::Shape) -> std::sync::Arc<crate::art
 }
 
 fn authority_for(method: &str) -> SigningKey {
-    use sha2::Digest as _;
     SigningKey::from_seed(sha2::Sha256::digest(method.as_bytes()).into())
 }
 

@@ -424,7 +424,11 @@ exact method, with the same disclosures, and needs no setup.
    pass the secret in `Inputs::holder_secrets`.
 4. The verifier calls `verify_pq` on the stored request.
 
-Agreements (`input_commitment`) and linkable suites are refused under this method.
+For an agreement on a fixed dataset, create it with `Agreement::create_pq`, set
+`input_commitment` to its commitment and pass it in `Inputs::agreement`. Pin a
+trust list with `TrustList::pin` as usual; the holder then reads with
+`StoredRequest::read_pinned_pq`. A registry root is part of its row, so pin a new
+list for each epoch. Linkable suites are refused under this method.
 
 ### General exact queries
 

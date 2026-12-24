@@ -154,14 +154,15 @@ pub(crate) fn decode<T: CanonicalDeserialize + CanonicalSerialize>(bytes: &[u8])
 }
 
 /// Private agreement opening. Persist it only for explicit reuse of the same
-/// ordered dataset. The scalar is canonical big-endian.
+/// ordered dataset. The blinder is canonical big-endian: a Baby Jubjub scalar,
+/// or a field element for the post-quantum method.
 #[derive(Clone)]
 pub struct Agreement {
     pub commitment: Digest,
     blinder: zeroize::Zeroizing<Digest>,
 }
 impl Agreement {
-    pub fn create(selection: &[&Imported]) -> Result<Self> {
+    fn distinct(selection: &[&Imported]) -> Result<()> {
         if selection.len() > crate::admission::MAX_SLOTS {
             return Err(Error::Capacity);
         }
@@ -172,6 +173,40 @@ impl Agreement {
             }) {
                 return Err(Error::Credential);
             }
+        }
+        Ok(())
+    }
+    /// Post-quantum agreement: a hash commitment to the ordered registry
+    /// messages, reusable only by the post-quantum method.
+    pub fn create_pq(selection: &[&Imported]) -> Result<Self> {
+        Self::distinct(selection)?;
+        if selection.iter().any(|c| c.membership.is_none()) {
+            return Err(Error::Credential);
+        }
+        let r = Fr::rand(&mut OsRng);
+        let messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
+        let k = crate::pq::commit(&messages, r, columns::registry::MESSAGE);
+        Ok(Self {
+            commitment: crate::pq::encode_field(k),
+            blinder: zeroize::Zeroizing::new(crate::pq::encode_field(r)),
+        })
+    }
+    pub fn restore_pq(commitment: Digest, blinder: Digest) -> Result<Self> {
+        crate::pq::decode_field(&commitment).map_err(|_| Error::Commitment)?;
+        let value = Self {
+            commitment,
+            blinder: zeroize::Zeroizing::new(blinder),
+        };
+        value.field()?;
+        Ok(value)
+    }
+    fn field(&self) -> Result<Fr> {
+        crate::pq::decode_field(&self.blinder).map_err(|_| Error::Commitment)
+    }
+    pub fn create(selection: &[&Imported]) -> Result<Self> {
+        Self::distinct(selection)?;
+        if selection.iter().any(|c| c.membership.is_some()) {
+            return Err(Error::Credential);
         }
         let r = Scalar::rand(&mut OsRng);
         let mut messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
@@ -352,21 +387,30 @@ impl Relation {
                 slot.status_digest = columns::entries_digest(&o.entries);
             }
         }
-        let blinder = match (req.input_commitment, inputs.agreement) {
-            (None, None) => Scalar::rand(&mut OsRng),
-            (Some(k), Some(a)) if k == a.commitment && !pq => a.scalar()?,
-            _ => return Err(Error::Commitment),
-        };
+        if req.input_commitment != inputs.agreement.map(|a| a.commitment) {
+            return Err(Error::Commitment);
+        }
         let domain = req.shape_for(plan).message_domain();
-        let commitment = if pq {
-            Default::default()
+        let mut blinder = Scalar::default();
+        let mut pq_blinder = Fr::default();
+        let mut commitment = Default::default();
+        let mut pq_commitment = Fr::default();
+        let bytes: Vec<u8> = if pq {
+            pq_blinder = match inputs.agreement {
+                None => Fr::rand(&mut OsRng),
+                Some(a) => a.field()?,
+            };
+            pq_commitment = crate::pq::commit(&messages, pq_blinder, domain);
+            crate::pq::encode_field(pq_commitment).to_vec()
         } else {
-            commit(&messages, blinder, domain)
+            blinder = match inputs.agreement {
+                None => Scalar::rand(&mut OsRng),
+                Some(a) => a.scalar()?,
+            };
+            commitment = commit(&messages, blinder, domain);
+            encode(&commitment)
         };
-        if req
-            .input_commitment
-            .is_some_and(|k| encode(&commitment) != k)
-        {
+        if req.input_commitment.is_some_and(|k| bytes != k) {
             return Err(Error::Commitment);
         }
         let release = if let Some(p) = &plan.program {
@@ -377,13 +421,7 @@ impl Relation {
             Default::default()
         };
         let mut statement = Statement::new(req, plan, answer, commitment, release);
-        let pq_blinder = if pq {
-            let r = Fr::rand(&mut OsRng);
-            statement.pq_commitment = crate::pq::commit(&messages, r, domain);
-            r
-        } else {
-            Fr::from(0)
-        };
+        statement.pq_commitment = pq_commitment;
         if statement.shape.linkable {
             statement.bind_revealed(messages, &revealed_pairs(selected));
         }

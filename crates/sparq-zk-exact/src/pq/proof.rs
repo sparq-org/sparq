@@ -125,6 +125,9 @@ fn prove_selected(
 pub fn verify(req: &Request, e: &Evidence) -> Result<()> {
     let digest = verification_key(req)?;
     let plan = req.admit(digest)?;
+    if req.input_commitment.is_some_and(|k| e.commitment != k) {
+        return Err(Error::Commitment);
+    }
     let k = decode_field(&e.commitment)?;
     let release = if let Some(p) = &plan.program {
         p.checked(e.select.clone(), e.graph.clone())?

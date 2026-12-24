@@ -23,15 +23,18 @@ const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 pub(crate) const MAX_PRESENTATION: usize = 1 << 20;
 const MAX_REQUEST: usize = 65536;
 
-fn mb(b: &[u8]) -> String {
+pub(crate) fn mb(b: &[u8]) -> String {
     format!("u{}", URL_SAFE_NO_PAD.encode(b))
 }
 fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or(Error::Encoding)
 }
 fn raw(v: &Value) -> Result<Vec<u8>> {
+    multibase(text(v)?)
+}
+pub(crate) fn multibase(s: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
-        .decode(text(v)?.strip_prefix('u').ok_or(Error::Encoding)?)
+        .decode(s.strip_prefix('u').ok_or(Error::Encoding)?)
         .map_err(|_| Error::Encoding)
 }
 fn digest(v: &Value) -> Result<Digest> {
@@ -735,11 +738,23 @@ impl StoredRequest {
     /// Holder side of [`Self::read`] for the post-quantum method: the
     /// carried verification key must equal the locally compiled digest.
     pub fn read_pq(bytes: &[u8], issuers: Vec<Issuer>) -> Result<Self> {
-        let s = Self::parse(bytes, issuers, None, [0; 32]).map_err(|_| Error::Refused)?;
-        if !s.request.is_pq() {
+        Self::parse(bytes, issuers, None, [0; 32])
+            .and_then(Self::only_pq)
+            .map_err(|_| Error::Refused)
+    }
+
+    /// Post-quantum counterpart of [`Self::read_pinned`].
+    pub fn read_pinned_pq(bytes: &[u8], content: Vec<u8>) -> Result<Self> {
+        Self::parse(bytes, vec![], Some(content), [0; 32])
+            .and_then(Self::only_pq)
+            .map_err(|_| Error::Refused)
+    }
+
+    fn only_pq(self) -> Result<Self> {
+        if !self.request.is_pq() {
             return Err(Error::Refused);
         }
-        Ok(s)
+        Ok(self)
     }
 
     /// Post-quantum counterpart of [`Self::present_many`].
