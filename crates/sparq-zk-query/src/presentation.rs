@@ -37,6 +37,14 @@ impl From<&RevealedSignature> for serde_json::Value {
     }
 }
 
+impl From<&crate::credential_pq::ReleasedSignature> for serde_json::Value {
+    fn from(s: &crate::credential_pq::ReleasedSignature) -> Self {
+        serde_json::json!({"message": URL_SAFE_NO_PAD.encode(s.message),
+            "publicKey": URL_SAFE_NO_PAD.encode(s.key.as_slice()),
+            "signature": URL_SAFE_NO_PAD.encode(&s.signature)})
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl From<&crate::ecdsa::RevealedSignature> for serde_json::Value {
     fn from(s: &crate::ecdsa::RevealedSignature) -> Self {

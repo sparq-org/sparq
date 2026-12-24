@@ -232,6 +232,9 @@ fn profile_ids(policy: &Policy) -> (&'static str, &'static str) {
         Cryptosuite::EddsaRdfc2022 => SUITE,
         Cryptosuite::Mldsa44Rdfc2024 => MLDSA_SUITE,
         Cryptosuite::EcdsaRdfc2019 => "urn:sparq:vcq:suite:di-ecdsa-rdfc-2019:unsupported",
+        Cryptosuite::VcJwtEs256 => "urn:sparq:vcq:suite:vc-jwt-es256:unsupported",
+        Cryptosuite::EcdsaSd2023 => "urn:sparq:vcq:suite:di-ecdsa-sd-2023:unsupported",
+        Cryptosuite::Bbs2023 => "urn:sparq:vcq:suite:di-bbs-2023:unsupported",
         // Never offered: `policy_digest_at` rejects it first.
         Cryptosuite::EddsaSha256Merkle2026 => "urn:sparq:vcq:suite:di-eddsa-sha256-merkle-2026:unsupported",
     };
@@ -304,7 +307,7 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
         auth::MAX_DOCUMENT_QUADS,
         auth::MAX_PROOF_CONFIG_QUADS,
         auth::MAX_TOTAL_QUADS,
-        auth::MAX_WITNESS_BYTES,
+        policy.cryptosuite.max_witness_bytes(),
     ] {
         hash.update((bound as u64).to_be_bytes());
     }
@@ -323,7 +326,7 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
 /// `MAX_CREDENTIALS`, `MAX_AUTHORIZED_KEYS`, the suite IRI limit,
 /// `MAX_DOCUMENT_BYTES`, the suite proof configuration limit, `MAX_TOTAL_BYTES`,
 /// `MAX_DOCUMENT_QUADS`, `MAX_PROOF_CONFIG_QUADS`, `MAX_TOTAL_QUADS` and
-/// `MAX_WITNESS_BYTES`; and last, as big-endian `u32`, the released-row and
+/// the suite's encoded witness ceiling, then as big-endian `u32` the released-row and
 /// presentation-byte ceilings.
 ///
 /// # Errors

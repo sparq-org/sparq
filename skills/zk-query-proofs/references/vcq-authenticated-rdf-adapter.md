@@ -164,7 +164,8 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
 - The model policy has no `created` or controller field. `created` is a signed proof option
   inside each credential. The signature and the commitment's proof-configuration hash cover it.
 - This adapter accepts hidden `EddsaRdfc2022` or `Mldsa44Rdfc2024` with listed keys. The [V5 model](authenticated-rdf-model.md#relation)
-  also supports P-256 and the Ed25519 Merkle suite through its separate API.
+  also supports P-256 RDFC, the Ed25519 Merkle suite, compact ES256 credentials,
+  ECDSA SD and baseline BBS through its separate API.
 - Invalid policies reject as `invalid` `vcq-authrdf-policy-invalid` at `request`:
   - an empty table, or more than 16 keys;
   - a relative or oversized IRI;
@@ -184,9 +185,9 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
      298,880.
   5. as big-endian `u32`: the released-row (4,096) and presentation-byte (16 MiB) ceilings.
 
-The model bound includes the key length and space for ML-DSA-44 keys and signatures
-even for Ed25519 policies. Regenerate descriptors with `parameter_digest(policy)`
-and the approved guest pin.
+Both VCQ suites keep the original ML-DSA-44 wire ceiling. The larger
+selective disclosure allowance leaves their parameter digests unchanged.
+The rebuilt V5 guest still requires an independently approved image pin.
 
 `Risc0AuthenticatedRdfV5::new` stores the policy with its table sorted by verification method,
 and the policy cannot be changed afterwards. Build one adapter per verifier policy. A different

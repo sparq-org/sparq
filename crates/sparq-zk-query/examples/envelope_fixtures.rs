@@ -76,11 +76,31 @@ fn document(
     if name == "missing_issuer" {
         rows.remove(1);
     }
+    let root = if name == "misplaced_subject" {
+        "urn:other"
+    } else {
+        "urn:credential"
+    };
+    rows.push(format!(
+        "<{root}> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject>"
+    ));
     if let Some(h) = holder {
-        rows.extend(["<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject>".into(),
-            "<urn:subject> <https://www.w3.org/2018/credentials#confidenceMethod> <urn:holder>".into(),
-            format!("<urn:holder> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{}>",if name=="bad_holder_type" {"urn:other"} else {"https://w3id.org/security#Multikey"}),
-            format!("<urn:holder> <https://w3id.org/security#publicKeyMultibase> \"{}\"",metadata::multikey(&key(h).public_key()).unwrap())]);
+        rows.extend([
+            "<urn:subject> <https://www.w3.org/2018/credentials#confidenceMethod> <urn:holder>"
+                .into(),
+            format!(
+                "<urn:holder> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{}>",
+                if name == "bad_holder_type" {
+                    "urn:other"
+                } else {
+                    "https://w3id.org/security#Multikey"
+                }
+            ),
+            format!(
+                "<urn:holder> <https://w3id.org/security#publicKeyMultibase> \"{}\"",
+                metadata::multikey(&key(h).public_key()).unwrap()
+            ),
+        ]);
         if name == "ambiguous_holder" {
             rows.push(format!(
                 "<urn:holder> <https://w3id.org/security#publicKeyMultibase> \"{}\"",
@@ -352,6 +372,7 @@ fn main() {
             None,
             Some("1970-01-01T00:00:00Z"),
         ),
+        ("misplaced_subject", 1, None, None, None, None),
         ("named", 1, None, None, None, None),
         ("reserved", 1, None, None, None, None),
         ("status", 1, None, Some("revocation"), None, None),

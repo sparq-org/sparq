@@ -20,6 +20,7 @@
 
 use std::time::Instant;
 
+use rand_core::{OsRng, RngCore};
 use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_vcq_disclosed::fixtures::{self, QUERIES};
 use sparq_vcq_disclosed::{present, verify};
@@ -63,7 +64,8 @@ fn reps() -> usize {
 fn main() {
     let reps = reps();
     let label = std::env::var("SPARQ_BENCH_LABEL").ok();
-    let salt = [0xa5; 32];
+    let mut salt = [0; 32];
+    OsRng.fill_bytes(&mut salt);
     for n in [1, 4] {
         let documents: Vec<String> = (0..n).map(fixtures::document).collect();
         let key = fixtures::signing_key();

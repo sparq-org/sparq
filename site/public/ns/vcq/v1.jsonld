@@ -9,7 +9,25 @@
     "xsd": "http://www.w3.org/2001/XMLSchema#",
     "QueryRequest": "vcq:QueryRequest",
     "QueryAnswerPresentation": "vcq:QueryAnswerPresentation",
-    "QueryAnswerProof": "vcq:QueryAnswerProof",
+    "QueryAnswerProof": {
+      "@id": "vcq:QueryAnswerProof",
+      "@context": {
+        "proofPurpose": {
+          "@id": "sec:proofPurpose",
+          "@type": "@vocab"
+        },
+        "proofMethod": {
+          "@id": "vcq:proofMethod",
+          "@type": "@id"
+        },
+        "challenge": "sec:challenge",
+        "domain": "sec:domain",
+        "proofValue": {
+          "@id": "sec:proofValue",
+          "@type": "sec:multibase"
+        }
+      }
+    },
     "IssuerKeys": "vcq:IssuerKeys",
     "TrustListReference": "vcq:TrustListReference",
     "OpenIssuers": "vcq:OpenIssuers",
@@ -121,8 +139,7 @@
       "@type": "@json"
     },
     "resultGraph": {
-      "@id": "vcq:resultGraph",
-      "@container": "@graph"
+      "@id": "vcq:resultGraph"
     },
     "proofValue": {
       "@id": "sec:proofValue",
@@ -134,18 +151,83 @@
       "@type": "@id"
     },
     "holderBinding": {
-      "@id": "vcq:holderBinding",
-      "@context": {
-        "issuer": {
-          "@id": "vcq:issuer",
-          "@type": "@id",
-          "@container": "@list"
-        }
-      }
+      "@id": "vcq:holderBinding"
     },
     "earliestCreated": {
       "@id": "vcq:earliestCreated",
       "@type": "xsd:dateTime"
-    }
+    },
+    "TrustRequirement": "vcq:TrustRequirement",
+    "SignatureMode": "vcq:SignatureMode",
+    "ReuseMode": "vcq:ReuseMode",
+    "IssuanceProfile": "vcq:IssuanceProfile",
+    "ProcessingError": "vcq:ProcessingError",
+    "freshProof": "vcq:freshProof",
+    "linkedReuse": "vcq:linkedReuse",
+    "unlinkedReuse": "vcq:unlinkedReuse",
+    "queryAnswer": "vcq:queryAnswer",
+    "DataIntegrityRdfc": "vcq:DataIntegrityRdfc",
+    "DataIntegrityJcs": "vcq:DataIntegrityJcs",
+    "DataIntegritySd": "vcq:DataIntegritySd",
+    "JoseCose": "vcq:JoseCose",
+    "MerkleRoot": "vcq:MerkleRoot",
+    "Columns": "vcq:Columns",
+    "VcSdJwt": "vcq:VcSdJwt",
+    "SdJwtVc": "vcq:SdJwtVc",
+    "securingMechanism": {
+      "@id": "vcq:securingMechanism",
+      "@type": "@vocab"
+    },
+    "reuseMode": {
+      "@id": "vcq:reuseMode",
+      "@type": "@vocab"
+    },
+    "statusPolicy": {
+      "@id": "vcq:statusPolicy"
+    },
+    "acceptedSnapshot": {
+      "@id": "vcq:acceptedSnapshot",
+      "@type": "sec:multibase"
+    },
+    "allowMissingStatus": {
+      "@id": "vcq:allowMissingStatus",
+      "@type": "xsd:boolean"
+    },
+    "validityTime": {
+      "@id": "vcq:validityTime",
+      "@type": "xsd:dateTime"
+    },
+    "RESOURCE_LIMIT_ERROR": "vcq:RESOURCE_LIMIT_ERROR",
+    "MALFORMED_REQUEST_ERROR": "vcq:MALFORMED_REQUEST_ERROR",
+    "INVALID_QUERY_ERROR": "vcq:INVALID_QUERY_ERROR",
+    "UNSUPPORTED_ISSUER_POLICY_ERROR": "vcq:UNSUPPORTED_ISSUER_POLICY_ERROR",
+    "PROOF_METHOD_NOT_ADMITTED_ERROR": "vcq:PROOF_METHOD_NOT_ADMITTED_ERROR",
+    "UNSUPPORTED_CREDENTIAL_CHECK_ERROR": "vcq:UNSUPPORTED_CREDENTIAL_CHECK_ERROR",
+    "VERIFICATION_KEY_MISMATCH_ERROR": "vcq:VERIFICATION_KEY_MISMATCH_ERROR",
+    "REQUEST_EXPIRED_ERROR": "vcq:REQUEST_EXPIRED_ERROR",
+    "NO_ACCEPTABLE_PROOF_METHOD_ERROR": "vcq:NO_ACCEPTABLE_PROOF_METHOD_ERROR",
+    "ISSUER_POLICY_ERROR": "vcq:ISSUER_POLICY_ERROR",
+    "CREDENTIAL_NOT_ADMITTED_ERROR": "vcq:CREDENTIAL_NOT_ADMITTED_ERROR",
+    "CREDENTIAL_CHECK_FAILED_ERROR": "vcq:CREDENTIAL_CHECK_FAILED_ERROR",
+    "BOUND_EXCEEDED_ERROR": "vcq:BOUND_EXCEEDED_ERROR",
+    "RESULT_NOT_PROVABLE_ERROR": "vcq:RESULT_NOT_PROVABLE_ERROR",
+    "INPUT_COMMITMENT_MISMATCH_ERROR": "vcq:INPUT_COMMITMENT_MISMATCH_ERROR",
+    "CONSENT_REFUSED_ERROR": "vcq:CONSENT_REFUSED_ERROR",
+    "PROOF_CREATION_ERROR": "vcq:PROOF_CREATION_ERROR",
+    "BACKEND_UNAVAILABLE_ERROR": "vcq:BACKEND_UNAVAILABLE_ERROR",
+    "MALFORMED_PRESENTATION_ERROR": "vcq:MALFORMED_PRESENTATION_ERROR",
+    "PRESENTATION_SIZE_ERROR": "vcq:PRESENTATION_SIZE_ERROR",
+    "REQUEST_DIGEST_MISMATCH_ERROR": "vcq:REQUEST_DIGEST_MISMATCH_ERROR",
+    "VALIDITY_WINDOW_ERROR": "vcq:VALIDITY_WINDOW_ERROR",
+    "PROOF_METHOD_NOT_ACCEPTED_ERROR": "vcq:PROOF_METHOD_NOT_ACCEPTED_ERROR",
+    "SIGNATURE_MODE_ERROR": "vcq:SIGNATURE_MODE_ERROR",
+    "REVEALED_SIGNATURE_ERROR": "vcq:REVEALED_SIGNATURE_ERROR",
+    "RESULT_FORM_ERROR": "vcq:RESULT_FORM_ERROR",
+    "RESULT_SIZE_ERROR": "vcq:RESULT_SIZE_ERROR",
+    "RESULT_KIND_ERROR": "vcq:RESULT_KIND_ERROR",
+    "METHOD_PROOF_ERROR": "vcq:METHOD_PROOF_ERROR",
+    "ISSUER_DECISION_ERROR": "vcq:ISSUER_DECISION_ERROR",
+    "CHALLENGE_REPLAY_ERROR": "vcq:CHALLENGE_REPLAY_ERROR",
+    "CHALLENGE_STORE_ERROR": "vcq:CHALLENGE_STORE_ERROR"
   }
 }

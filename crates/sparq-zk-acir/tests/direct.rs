@@ -742,7 +742,7 @@ fn direct_admission_names_excluded_policies_with_matching_evidence() {
 fn validity_case(from: Option<u32>, until: Option<u32>, created: Option<u32>) -> Fixture {
     let mut case = catalogue("authenticated-smoke");
     case["envelope"] = serde_json::json!({"validity": true});
-    case["bounds"]["quadsPerCredential"] = 4.into();
+    case["bounds"]["quadsPerCredential"] = 5.into();
     let date = |year| format!("{year}-01-01T00:00:00Z");
     case["created"] = created.map(date).into();
     let mut source = String::new();
@@ -1021,38 +1021,172 @@ fn status_profile_distinguishes_explicit_size_from_invalid_size() {
 const GRAPH_PAIR: &str =
     "ASK { GRAPH ?g1 { ?s <urn:p> ?x } GRAPH ?g2 { ?t <urn:p> ?y } FILTER(?g1 != ?g2) }";
 
-fn graph_claims(slots: usize) -> Fixture {
+const CLAIM: &str = "<urn:s> <urn:p> <urn:o> .";
+const OTHER: &str = "<urn:s> <urn:p> <urn:other> .";
+
+// Fixture assembles the raw trace and commitment without host admission.
+// Each slot has its own signed tree salt, even with identical source quads.
+fn graph_claims(sources: &[&str], issuers: &[&str]) -> Fixture {
+    Fixture::new(&graph_pair_case(sources, issuers)).unwrap()
+}
+
+fn graph_pair_case(sources: &[&str], issuers: &[&str]) -> serde_json::Value {
     let mut x = catalogue("bgp");
     x["bounds"]["credentials"] = 2.into();
     x["query"] = GRAPH_PAIR.into();
-    x["sources"] = serde_json::json!(vec!["<urn:s> <urn:p> <urn:o> ."; slots]);
-    Fixture::new(&x).unwrap()
+    x["sources"] = serde_json::json!(sources);
+    x["issuers"] = serde_json::json!(issuers);
+    x
 }
 
-// Both slots already have identical ground claims and issuer. Change only
-// the second issuance and rebind the commitment, keeping the same tables.
-fn repeat_first_message(f: &mut Fixture) {
-    f.credentials[1] = f.credentials[0].clone();
-    f.reconstruct().unwrap();
+fn reissued_pair() -> Fixture {
+    let pair = graph_claims(&[CLAIM, CLAIM], &[]);
+    let [a, b] = pair.credentials.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(a.credential.document, b.credential.document);
+    assert_ne!(a.credential.salt, b.credential.salt);
+    assert_ne!(a.signed_message().unwrap(), b.signed_message().unwrap());
+    assert_eq!(pair.trace.result, ResultValue::Ask(true));
+    pair
+}
+
+// Reconstruct the verifier's public inputs from independently
+// verified signatures. The proof must still enforce C5 on their openings.
+fn reveal_signatures(f: &mut Fixture) -> sparq_zk_query::statement::RevealedInputs {
+    use sparq_zk_query::{
+        credential::dataset_commitment,
+        envelope_policy,
+        statement::{public_input_bytes, Layout, RevealedInputs, RevealedSignature, Statement},
+    };
+    let signatures = f
+        .credentials
+        .iter()
+        .map(|c| RevealedSignature {
+            key: c.issuer,
+            message: sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()),
+            signature: c.credential.signature,
+        })
+        .collect::<Vec<_>>();
+    let revealed = RevealedInputs::verify(&signatures).unwrap();
+    let statement = Statement {
+        request_digest: fixture::DIGEST,
+        input_commitment: dataset_commitment(&f.credentials, SALT).unwrap(),
+        signature_mode: 0,
+        result: f.trace.witness_result(&f.plan).unwrap(),
+    };
+    let envelope = envelope_policy::derive(&f.policy).unwrap().into();
+    f.public = public_input_bytes(
+        &Layout::new(&f.plan)
+            .reconstruct_revealed(&f.plan, &statement, &envelope, &revealed)
+            .unwrap(),
+    );
+    revealed
 }
 
 #[test]
-fn graph_pair_requires_distinct_signed_messages() {
-    let single = graph_claims(1);
-    assert_eq!(single.trace.result, ResultValue::Ask(false));
-    emit(&single.plan, Some(single.input())).unwrap();
+fn direct_emission_refuses_rdfc_plans() {
+    use sparq_zk_query::capacity::{EcdsaBounds, OpeningProfile};
+    let plan = fixture::plan(&catalogue("authenticated-smoke"))
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(EcdsaBounds {
+            document_bytes: 512,
+            config_bytes: 512,
+        }));
+    assert_eq!(
+        emit(&plan, None).err(),
+        Some(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()))
+    );
+}
 
-    let mut pair = graph_claims(2);
-    assert_eq!(pair.trace.result, ResultValue::Ask(true));
-    let compiled = emit(&pair.plan, None).unwrap();
+#[test]
+fn signed_credential_subject_must_belong_to_the_root_even_without_a_scan() {
+    let mut case = catalogue("authenticated-smoke");
+    case["bounds"]["quadsPerCredential"] = 4.into();
+    let mut f = Fixture::new(&case).unwrap();
+    let original = f.credentials[0].credential.clone();
+    let subject = "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject>";
+    assert!(original.document.contains(subject));
+    let other = "<urn:other> <https://www.w3.org/2018/credentials#credentialSubject>";
+    for (document, section) in [
+        (
+            format!("{}{subject} <urn:second> .\n", original.document),
+            None,
+        ),
+        (
+            original
+                .document
+                .replace(subject, "<urn:vc> <urn:unrelated>"),
+            Some("issuer"),
+        ),
+        (original.document.replace(subject, other), Some("issuer")),
+        (
+            format!(
+                "{}<urn:other> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> .\n",
+                original.document
+            ),
+            Some("term"),
+        ),
+    ] {
+        // Issue each complete document and rebind the commitment. No scan
+        // or holder policy can reject a row on the circuit's behalf.
+        f.credentials[0].credential = sparq_merkle_suite::poseidon::issue(
+            &document,
+            &original.proof_config,
+            &sparq_zk::sig::SecretKey::from_seed(19),
+            original.salt,
+        )
+        .unwrap();
+        assert!(sparq_merkle_suite::poseidon::verify(
+            &f.credentials[0].credential,
+            &f.credentials[0].issuer
+        ));
+        assert_eq!(f.credentials[0].trust_member().is_err(), section.is_some());
+        f.reconstruct().unwrap();
+        let expected = section.map(|name| Error::Invalid(format!("ACIR constraint in {name}")));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), expected);
+        reveal_signatures(&mut f);
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), expected);
+    }
+}
+
+#[test]
+fn graph_pair_requires_distinct_issuer_or_content() {
+    let single = graph_claims(&[CLAIM], &[]);
+    assert_eq!(single.trace.result, ResultValue::Ask(false));
+    let compiled = emit(&single.plan, None).unwrap();
     assert_eq!(
         compiled.artifact,
-        emit(&pair.plan, Some(pair.input())).unwrap().artifact
+        emit(&single.plan, Some(single.input())).unwrap().artifact
     );
-    pair.credentials.reverse();
-    pair.reconstruct().unwrap();
-    emit(&pair.plan, Some(pair.input())).unwrap();
-    repeat_first_message(&mut pair);
+
+    for mut valid in [
+        graph_claims(&[CLAIM, OTHER], &[]),
+        graph_claims(&[OTHER, CLAIM], &[]),
+        graph_claims(&[CLAIM, CLAIM], &["urn:issuer", "urn:other"]),
+    ] {
+        assert_eq!(valid.trace.result, ResultValue::Ask(true));
+        sparq_zk_query::credential::assemble_issuer_dataset(
+            &valid.credentials,
+            &valid.policy.trust_members,
+            fixture::DIGEST,
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.artifact,
+            emit(&valid.plan, Some(valid.input())).unwrap().artifact
+        );
+        reveal_signatures(&mut valid);
+        assert_eq!(
+            compiled.artifact,
+            emit(&valid.plan, Some(valid.input())).unwrap().artifact
+        );
+    }
+}
+
+#[test]
+fn different_salts_do_not_distinguish_credentials() {
+    let mut pair = reissued_pair();
     assert_eq!(
         sparq_zk_query::credential::assemble_issuer_dataset(
             &pair.credentials,
@@ -1062,8 +1196,54 @@ fn graph_pair_requires_distinct_signed_messages() {
         .unwrap_err(),
         Error::DuplicateCredential
     );
+    let rejected = Some(Error::Invalid(
+        "ACIR constraint in credential distinctness".into(),
+    ));
+    assert_eq!(emit(&pair.plan, Some(pair.input())).err(), rejected);
+    reveal_signatures(&mut pair);
+    assert_eq!(emit(&pair.plan, Some(pair.input())).err(), rejected);
+    pair.credentials[1] = pair.credentials[0].clone();
+    pair.reconstruct().unwrap();
+    assert_eq!(emit(&pair.plan, Some(pair.input())).err(), rejected);
+}
+
+#[test]
+fn poseidon2_commitment_keeps_credential_distinctness() {
+    use sparq_zk_query::plan::CommitmentHash;
+    let case = |sources: &[&str]| {
+        let mut x = graph_pair_case(sources, &[]);
+        x["commitmentHash"] = "poseidon2".into();
+        let f = Fixture::new(&x).unwrap();
+        assert_eq!(f.plan.commitment_hash(), CommitmentHash::Poseidon2);
+        f
+    };
+    let valid = case(&[CLAIM, OTHER]);
+    let compiled = emit(&valid.plan, None).unwrap();
     assert_eq!(
-        emit(&pair.plan, Some(pair.input())).err(),
+        compiled.artifact,
+        emit(&valid.plan, Some(valid.input())).unwrap().artifact
+    );
+    let reissued = case(&[CLAIM, CLAIM]);
+    assert_eq!(
+        emit(&reissued.plan, Some(reissued.input())).err(),
+        Some(Error::Invalid(
+            "ACIR constraint in credential distinctness".into()
+        ))
+    );
+}
+
+#[test]
+fn credential_content_is_independent_of_slot_capacity() {
+    let mut x = catalogue("bgp");
+    x["bounds"]["credentials"] = 2.into();
+    x["bounds"]["quadsPerCredential"] = 8.into();
+    x["credentialQuadBounds"] = serde_json::json!([4, 8]);
+    x["query"] = GRAPH_PAIR.into();
+    x["sources"] = serde_json::json!([CLAIM, CLAIM]);
+    let f = Fixture::new(&x).unwrap();
+    assert_eq!(f.plan.credential_quad_capacities(), [4, 8]);
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
         Some(Error::Invalid(
             "ACIR constraint in credential distinctness".into()
         ))
@@ -1072,21 +1252,46 @@ fn graph_pair_requires_distinct_signed_messages() {
 
 #[test]
 #[ignore = "requires pinned nargo and bb"]
-fn noir_graph_pair_requires_distinct_signed_messages() {
+fn noir_graph_pair_requires_distinct_issuer_or_content() {
+    use sparq_zk_query::witness::{prover_toml_enveloped, EnvelopeInput};
     let root = tempfile::tempdir().unwrap();
-    let mut pair = graph_claims(2);
+    let pair = reissued_pair();
     let prover = noir_prover(&pair, root.path());
-    prover
-        .execute(&pair.noir_toml().unwrap(), "distinct")
-        .unwrap();
-    repeat_first_message(&mut pair);
-    let error = prover
-        .execute(&pair.noir_toml().unwrap(), "repeated")
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("duplicate credential message"),
-        "{error}"
-    );
+    for (label, mut f) in [
+        ("content", graph_claims(&[CLAIM, OTHER], &[])),
+        (
+            "issuer",
+            graph_claims(&[CLAIM, CLAIM], &["urn:issuer", "urn:other"]),
+        ),
+        ("reissued", pair),
+    ] {
+        for revealed in [false, true] {
+            let inputs = revealed.then(|| reveal_signatures(&mut f));
+            let witness = prover_toml_enveloped(
+                &f.plan,
+                &f.credentials,
+                &f.trace,
+                fixture::DIGEST,
+                SALT,
+                EnvelopeInput {
+                    policy: &f.policy,
+                    evidence: &f.evidence,
+                    revealed: inputs.as_ref(),
+                },
+            )
+            .unwrap();
+            let result = prover.execute(&witness, &format!("{label}_{revealed}"));
+            if label == "reissued" {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("duplicate credential content"),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }
 
 fn noir_prover(f: &Fixture, root: &Path) -> sparq_zk_compose::driver::ProgramProver {
@@ -1247,8 +1452,8 @@ fn both_backends_verify_the_expanded_release_before_consuming_the_challenge() {
 #[test]
 #[ignore = "requires pinned nargo, bb and local CRS"]
 fn both_compilers_refuse_duplicate_credentials_before_proving() {
-    let f = graph_claims(2);
-    let data = vec![f.credentials[0].clone(); 2];
+    let f = reissued_pair();
+    let data = &f.credentials;
     let root = tempfile::tempdir().unwrap();
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
     let crs = "/tmp/sparq_noir_query_crs";
@@ -1264,7 +1469,7 @@ fn both_compilers_refuse_duplicate_credentials_before_proving() {
         let request = live_request(&f, prepared, GRAPH_PAIR, IssuerPolicy::Listed, now);
         assert_eq!(
             backend
-                .prove(&request, &data, &[], &SuiteEncoder, SALT, || now)
+                .prove(&request, data, &[], &SuiteEncoder, SALT, || now)
                 .err(),
             Some(Error::DuplicateCredential)
         );
@@ -1273,7 +1478,7 @@ fn both_compilers_refuse_duplicate_credentials_before_proving() {
             .unwrap();
         assert_eq!(
             backend
-                .prove_with_envelope(&revealed, &data, &[], SALT, &f.evidence, || now)
+                .prove_with_envelope(&revealed, data, &[], SALT, &f.evidence, || now)
                 .err(),
             Some(Error::DuplicateCredential)
         );
@@ -1563,4 +1768,108 @@ fn negated_sets_deduplicate_per_direction_and_preserve_union_bags() {
         assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
         assert_eq!(f.controls(), vec!["negated"; endpoints]);
     }
+}
+
+fn poseidon2_case(name: &str) -> (Fixture, Fixture) {
+    let mut x = catalogue(name);
+    let sha = Fixture::new(&x).unwrap();
+    x["commitmentHash"] = "poseidon2".into();
+    (sha, Fixture::new(&x).unwrap())
+}
+
+#[test]
+fn poseidon2_commitment_is_a_separate_configuration() {
+    use sparq_zk_query::plan::CommitmentHash;
+    for name in ["authenticated-smoke", "join-two-credentials"] {
+        let (sha, p2) = poseidon2_case(name);
+        assert_eq!(p2.plan.commitment_hash(), CommitmentHash::Poseidon2);
+        assert_ne!(sha.plan.hash(), p2.plan.hash());
+        // Only the commitment words and the binding word differ.
+        let words = |f: &Fixture| f.public.chunks(32).map(<[u8]>::to_vec).collect::<Vec<_>>();
+        let (a, b) = (words(&sha), words(&p2));
+        let differ: Vec<_> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert!(differ
+            .iter()
+            .all(|&i| (32..64).contains(&i) || i == a.len() - 1));
+        assert!(differ.len() > 1);
+        let program = emit(&p2.plan, Some(p2.input())).unwrap();
+        assert_eq!(program.artifact, emit(&p2.plan, None).unwrap().artifact);
+        assert!(!program.opcodes.contains_key("Sha256Compression"));
+        p2.controls();
+        // Each circuit rejects the other configuration's statement.
+        for (f, other) in [(&p2, &sha), (&sha, &p2)] {
+            let input = BackendWitness {
+                public: &other.public,
+                ..f.input()
+            };
+            assert_eq!(
+                emit(&f.plan, Some(input)).err(),
+                Some(Error::Invalid("ACIR constraint in commitment".into()))
+            );
+        }
+        // A changed salt breaks the Poseidon2 commitment too.
+        let input = BackendWitness {
+            salt: [4; 32],
+            ..p2.input()
+        };
+        assert_eq!(
+            emit(&p2.plan, Some(input)).err(),
+            Some(Error::Invalid("ACIR constraint in commitment".into()))
+        );
+    }
+}
+
+#[test]
+fn noir_compiler_refuses_the_poseidon2_commitment() {
+    use sparq_zk_query::plan::CommitmentHash;
+    let root = tempfile::tempdir().unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let x = catalogue("authenticated-smoke");
+    let noir = Compiler::new(root.path(), tree)
+        .unwrap()
+        .with_commitment_hash(CommitmentHash::Poseidon2);
+    assert_eq!(
+        noir.prepare(
+            x["query"].as_str().unwrap(),
+            fixture::plan(&x).unwrap().bounds()
+        )
+        .err(),
+        Some(Error::Unsupported(
+            "Poseidon2 commitment requires direct ACIR".into()
+        ))
+    );
+}
+
+#[test]
+#[ignore = "requires pinned bb and local CRS"]
+fn poseidon2_commitment_round_trip_through_the_request() {
+    use sparq_zk_query::{capacity::BucketPolicy, plan::CommitmentHash};
+    let root = tempfile::tempdir().unwrap();
+    let x = catalogue("authenticated-smoke");
+    let (_, f) = poseidon2_case("authenticated-smoke");
+    let query = x["query"].as_str().unwrap();
+    let now = 1_794_576_000;
+    let mut policy = BucketPolicy::default();
+    policy.allow_plan(&f.plan);
+    let backend = compiler(root.path(), "/tmp/sparq_noir_query_crs")
+        .unwrap()
+        .with_commitment_hash(CommitmentHash::Poseidon2)
+        .with_bucket_policy(policy);
+    let prepared = backend.prepare(query, f.plan.bounds()).unwrap();
+    assert_eq!(prepared.plan.hash(), f.plan.hash());
+    let request = live_request(&f, prepared, query, IssuerPolicy::Listed, now);
+    assert_eq!(request.commitment_hash(), CommitmentHash::Poseidon2);
+    assert!(request.canonical_rdf().contains("commitmentHash"));
+    let evidence = sparq_zk_query::witness::EnvelopeWitness::default();
+    let presentation = backend
+        .prove_with_envelope(&request, &f.credentials, &[], SALT, &evidence, || now)
+        .unwrap();
+    assert_eq!(presentation.input_commitment, f.commitment().unwrap());
+    let store = Store::default();
+    let audience = Identifier::new("urn:verifier").unwrap();
+    let verify = |p: &_| backend.verify(&request, p, &SuiteEncoder, &audience, &store, || now);
+    let mut bad = presentation.clone();
+    bad.input_commitment = fixture::Fixture::new(&x).unwrap().commitment().unwrap();
+    assert!(verify(&bad).is_err());
+    assert_eq!(verify(&presentation).unwrap(), Answer::Ask(true));
 }

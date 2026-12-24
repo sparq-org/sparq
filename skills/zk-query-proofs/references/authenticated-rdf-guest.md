@@ -55,8 +55,9 @@ Direct execution observed each image rejecting the other's input.
 `methods/build.rs` reruns when any image source input changes. For both images
 that is the root manifest, `sparq-canon`, `sparq-core`, `sparq-engine`,
 `sparq-substrate`, `vendor/spargebra`, the four patched SDK crates, the model
-and the exact guest workspace. With the feature it also watches
-`methods/guest-authrdf` and the shared [P-256](../../../crates/sparq-vc/src/ecdsa.rs)
+and the exact guest workspace. The model includes the pinned VC v2 context.
+With the feature it also watches `methods/guest-authrdf`, `sparq-zkrdf`
+and the shared [P-256](../../../crates/sparq-vc/src/ecdsa.rs)
 and [ML-DSA-44](../../../crates/sparq-vc/src/mldsa.rs) verifiers. Rebuild and
 review the V5 pin when any of these inputs change.
 
@@ -69,11 +70,12 @@ belongs to `6bf6314a`. Use the lock and image pin for the revision being tested.
 
 ## Guest
 
-The guest reads at most `authenticated_rdf::MAX_WITNESS_BYTES` raw bytes, a
-bound derived from the model's V5 constants, before any typed deserialization.
+Before typed deserialization the guest bounds the raw input by the larger of
+`MAX_WITNESS_BYTES` and `MAX_SD_WITNESS_BYTES`.
 It requires word-aligned input whose first word is `authenticated_rdf::VERSION`
 (5), so V1–V3 inputs abort. It then deserializes one
-`authenticated_rdf::Witness` and requires the SDK re-encoding to equal the input
+`authenticated_rdf::Witness`, checks `Cryptosuite::max_witness_bytes()` for
+the decoded policy and requires the SDK re-encoding to equal the input
 exactly. Trailing words, nonzero string padding and narrowing aliases therefore
 abort. It runs `authenticated_rdf::evaluate` and commits its `Journal`. Any
 rejection aborts with `bounded authenticated-RDF relation rejected`, and no
@@ -81,13 +83,13 @@ journal is produced.
 
 The guest parses credentials, canonicalizes RDF, checks the key table, compares
 the agreed commitment and runs the V3 evaluator. In hidden mode it verifies
-strict Ed25519, pure ML-DSA-44 or P-256 signatures. The host supplies no precomputed dataset,
+Ed25519, ML-DSA-44, P-256 or BBS signatures. The host supplies no precomputed dataset,
 journal or verdict.
 
-Proving uses the exact APIs' prover-local limits (`1 << 25` session cycles,
-`2^20` segments). The valid synthetic V5 witnesses of the direct execution
-tests fit that ceiling. That does not show every valid witness fits; exceeding
-it produces no presentation.
+Proving and direct guest tests use the host's `authenticated_rdf::session_limit(suite)`.
+The two selective suites have separate bounded budgets for signature checks
+and pairings. All other suites use the original ceiling. Exceeding the limit
+produces no presentation.
 
 ## Host API (`sparq_proved_evaluator::authenticated_rdf`)
 
@@ -149,7 +151,10 @@ retains the original commitment and query mapping.
   the guest checks the entire 2420-byte signature on the configuration and
   document digest pair. The journal names the expected suite and must match
   the verifier policy. Approve a fresh guest pin before use.
-- `EcdsaRdfc2019` accepts P-256 in hidden mode with a compressed SEC1 key
+- `VcJwtEs256` authenticates a compact JWS before offline VC v2 expansion.
+  `EcdsaSd2023` and `Bbs2023` verify base proofs with the issuer mandatory.
+  These suites require hidden mode. See the [input formats](authenticated-rdf-model.md).
+- `EcdsaRdfc2019` accepts P-256 in hidden or revealed mode with a compressed SEC1 key
   (33 bytes, prefix `02` or `03`). ECDSA with SHA-256 covers the concatenated
   SHA-256 hashes of the canonical proof configuration and document.
 - `EddsaSha256Merkle2026`: the `eddsa-sha256-merkle-2026` suite specified in
@@ -174,10 +179,9 @@ spec (`site/specs/zksparql-answers.typ`) uses `signatureMode` in both documents.
 Its value is a list of one or more accepted mode IRIs in the request and a
 single IRI from that list in the presentation.
 
-- In `Hidden` mode (the default), the guest verifies the Ed25519, ML-DSA-44
-  or P-256 signature in each witness credential. The journal's
+- In `Hidden` mode (the default), the guest verifies the issuer proof in each witness credential. The journal's
   `signed_messages` is empty.
-- In `Revealed` mode (Ed25519 or ML-DSA-44), witness credentials carry an empty
+- In `Revealed` mode (Ed25519, P-256 RDFC or ML-DSA-44), witness credentials carry an empty
   signature and the guest verifies none. For each credential the guest still canonicalizes, hashes and
   checks the table. It commits a `SignedMessage { verification_method, message }`
   in credential order (by document hash, or by the salted message for the
@@ -308,7 +312,7 @@ other issuer and method appear nowhere in the signed inputs.
   - wrong or differently salted anchors, zero salt, no credentials and a
     duplicate credential;
   - a V3 version word, trailing, truncated, padded, narrowed, unframed input,
-    input one word above `MAX_WITNESS_BYTES`, and a complete V3 witness.
+    input one word above the raw input ceiling, and a complete V3 witness.
 
   The corruptions first assert the SDK layout they rely on: version word, query
   length and zero-padded packing, and the salt as the final 32 words. The exact

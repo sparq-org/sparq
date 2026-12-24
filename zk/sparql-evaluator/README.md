@@ -384,19 +384,43 @@ verifier-owned policy table authorizes each issuer, verification method and publ
 key. Set `Policy.cryptosuite` for the entire dataset. `AuthorizedKey.public_key`
 now takes a byte vector. Supply exactly 32 Ed25519 bytes for `eddsa-rdfc-2022`
 or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
-`ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
-signature. For the [draft](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/)
+`ecdsa-rdfc-2019` (prefix `02` or `03`). Supply the raw 64-byte signature in
+hidden mode or pass it separately to `check_revealed_signatures` in revealed mode. For the [draft](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/)
 `mldsa44-rdfc-2024`, set `Cryptosuite::Mldsa44Rdfc2024`, pin the 1312 public key
 bytes without the Multikey prefix and supply the 2420 signature bytes in
 hidden mode. The guest verifies pure ML-DSA-44 over the SHA-256 digest pair.
 The journal carries the suite name and `bind_journal` compares it with the
 expected policy. Rebuild and independently approve the image for this journal
-format. The proof is a succinct STARK with no wrapper. All RDFC suites use Appendix A for blank-node hashing and signature
+format. The receipt helper requests a succinct STARK with no wrapper.
+All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
 must share one blank node as subject. Credential graphs may not use the reserved
 predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
+
+The following V5 suites use hidden mode only. In each case the guest derives
+the graph itself. Rebuild the [guest](#toolchain-and-use) when the bundled
+context or shared signature code changes.
+
+- `VcJwtEs256` uses a compressed P-256 key. Import with
+  `authenticated_rdf::verify_vc_jwt(compact, &policy)`. The guest repeats
+  ES256 verification over the original encoded segments and expands the
+  JSON-LD payload offline with the [pinned VC v2 context](model/contexts/credentials-v2.jsonld).
+  The protected `typ` must be `vc+jwt`. The profile rejects `application/vc+jwt`,
+  `aud` and `nbf`. It type-checks `iat` without mapping it. Integer `exp`
+  values in Unix seconds map to the credential's `validUntil` as a UTC
+  `xsd:dateTime`. Any existing `validUntil` must denote that instant. Queries
+  can filter on expiry explicitly. The guest does not consult a clock.
+- `EcdsaSd2023` uses compressed P-256 and `Bbs2023` uses a compressed
+  96-byte G2 key. Put the decoded, tagged base proof in `signature`. Private
+  verification requires `mandatoryPointers == ["/issuer"]`. Derived proofs
+  carry the signed mandatory statement indices. The guest build pins accelerated
+  BLS12-381 pairing arithmetic. The host's `authenticated_rdf::session_limit`
+  selects separate budgets for ECDSA SD signatures and BBS pairings.
+  BBS needs the larger limit. ECDSA SD admits only positive ASK witnesses.
+  For public evidence use `evaluate_disclosed` with all-statement derived proofs
+  from the [answer adapter](../../proof-methods/answers/README.md).
 
 The mapping (`Mapping::VerifiedIssuerGraphs`, the only one) assigns each
 sorted credential its own named graph with scoped blank nodes. After checking

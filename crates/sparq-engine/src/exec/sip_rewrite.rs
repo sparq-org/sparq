@@ -473,6 +473,10 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 
 pub(super) enum SipJoin<'a> {
     Inner,
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    FilteredRoot {
+        ask: bool,
+    },
     CappedOptional {
         expression: Option<&'a Expression>,
         cap: usize,
@@ -605,6 +609,8 @@ pub(super) fn try_sip_join(
             return Ok(None);
         };
         let remaining = match join {
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            SipJoin::FilteredRoot { .. } => usize::MAX,
             SipJoin::Inner => usize::MAX,
             SipJoin::CappedOptional { cap, .. } => {
                 cap - result.as_ref().map_or(0, |b| b.rows.len())
@@ -614,6 +620,10 @@ pub(super) fn try_sip_join(
         // solution matches every member. Otherwise, a late match could
         // invalidate an apparent unmatched row.
         let capped = match (&join, &subst) {
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            (SipJoin::FilteredRoot { ask }, _) if left.rows.len() == 1 => {
+                filter_probe::try_union(graph, local, &subst, left.rows[0][0], *ask)?
+            }
             (
                 SipJoin::CappedOptional {
                     expression: None, ..
@@ -643,6 +653,8 @@ pub(super) fn try_sip_join(
         // outside this partition could match a member. The original left
         // rows supply the substituted columns to the OPTIONAL condition.
         let joined = match join {
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            SipJoin::FilteredRoot { .. } => join_bindings(a_c, b_prime),
             SipJoin::Inner => join_bindings(a_c, b_prime),
             SipJoin::CappedOptional { expression, .. } => {
                 left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?

@@ -17,6 +17,8 @@ sparq-canon = { path = "../../crates/sparq-canon" }
 sparq-core = { path = "../../crates/sparq-core", default-features = false }
 sparq-engine = { path = "../../crates/sparq-engine", default-features = false }
 sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
+sparq-vcq-disclosed = { path = "../disclosed" }
+sparq-vcq-tee = { path = "../tee" }
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
 spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006"] }
@@ -24,15 +26,33 @@ base64 = "0.22"
 bs58 = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ciborium = "0.2"
-hmac = "0.12"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Confidential Space workload: HTTPS fetch of the issuer's signing keys.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
+
+[features]
+default = []
+# The Confidential Space workload (`sparq-vcq-tee-cs`): answers Q1-Q5 through
+# the TeeAttestation method, fetching launcher tokens, and measures them.
+confidential-space = ["dep:rustls", "sparq-vcq-disclosed/fixtures"]
+
+[[bin]]
+name = "sparq-vcq-tee-cs"
+path = "src/bin/confidential_space.rs"
+required-features = ["confidential-space"]
 
 [dev-dependencies]
 # The Q1-Q5 credentials and queries shared with the other drivers (measure example).
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
+# The test certificate authority and launcher shared with proof-methods/tee/tests/support.
+der = "0.7"
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+ring = "0.17.14"
+sha2 = { version = "0.10", features = ["oid"] }
+x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["rand_core"] }
 tempfile = "3"
