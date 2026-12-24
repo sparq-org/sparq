@@ -535,6 +535,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     ) -> Result<Option<ResourceMeta>, SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.replace_meta");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.replace_meta", iri)
+            .await;
         let _g = self.counters.op_guard();
         // Model the prior-record read, guarded upsert, marker confirmation and cleanup.
         // Forward to `inner` so a wrapped atomic override still answers.
@@ -670,6 +674,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     ) -> Result<Option<String>, SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.delete_resource");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.delete_resource", iri)
+            .await;
         let _g = self.counters.op_guard();
         // The HTTP client confirms the atomic delete, reads its receipt, then cleans up.
         self.counters.count_queries(2);
@@ -709,6 +717,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     ) -> Result<(), SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.create_child");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.create_child", child)
+            .await;
         let _g = self.counters.op_guard();
         self.counters.count_update();
         self.counters.count_queries(1);
@@ -828,6 +840,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     async fn referenced_blob_keys(&self) -> Result<HashSet<String>, SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.referenced_blob_keys");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.referenced_blob_keys", "")
+            .await;
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.referenced_blob_keys().await
@@ -974,6 +990,10 @@ impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
         &self,
     ) -> Result<futures_util::stream::BoxStream<'_, Result<BlobEntry, BlobError>>, BlobError> {
         use futures_util::StreamExt;
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("blob.list_stream", "")
+            .await;
         let guard = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         let stream = self.inner.list_stream().await?;

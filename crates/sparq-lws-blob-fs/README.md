@@ -30,6 +30,8 @@ store.delete(key)?;
   `std::io::ErrorKind::InvalidInput`. `POOLED_BLOB_KEY_MARK` aliases its `POOL_MARK`.
   Only `($pool$)?(b1|e1)-[0-9a-f]{32}` keys are accepted.
   The `e1-` marker identifies bodies written with encryption enabled.
+  `exists` opens the regular file for reading without loading its contents.
+  A missing key returns `false`. A non-file or an open failure returns an error.
 - Ordinary layout: `objects/<first hex pair>/<second hex pair>/<key>`; pooled
   layout: `pool/<first hex pair>/<key>`. Hex pairs come from the random key part.
 - An exclusive temporary file is written and synced before hard-link publication

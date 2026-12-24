@@ -230,6 +230,18 @@ impl KeyRecords {
     }
 }
 
+#[cfg(feature = "embedded-sparq")]
+pub(super) async fn retire_write_keys(index: Arc<dyn SparqClient>) -> Result<(), BlobError> {
+    let records = KeyRecords { index };
+    for mut record in records.all().await? {
+        if record.current {
+            record.current = false;
+            records.update(&record).await?;
+        }
+    }
+    Ok(())
+}
+
 struct CachedDek {
     dek: Dek,
     record: KeyRecord,
