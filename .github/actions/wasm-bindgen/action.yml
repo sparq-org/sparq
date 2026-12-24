@@ -1,0 +1,23 @@
+name: Pinned wasm-bindgen
+description: Install the prebuilt wasm-bindgen CLI of the version locked for the wasm-bindgen crate.
+inputs:
+  lockfile:
+    description: Cargo.lock that pins wasm-bindgen.
+    default: Cargo.lock
+runs:
+  using: composite
+  steps:
+    # The CLI refuses a module built with any other wasm-bindgen version.
+    - id: lock
+      shell: bash
+      env:
+        LOCKFILE: ${{ inputs.lockfile }}
+      run: |
+        version="$(python3 -c 'import sys, tomllib; print(next(p["version"] for p in tomllib.load(open(sys.argv[1], "rb"))["package"] if p["name"] == "wasm-bindgen"))' "$LOCKFILE")"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    # Checks a sha256 per platform. A version newer than the action's manifest is compiled from
+    # crates.io, so a Cargo.lock bump does not have to wait for an install-action bump.
+    - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      with:
+        tool: wasm-bindgen@${{ steps.lock.outputs.version }}
+        fallback: cargo-install

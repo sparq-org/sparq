@@ -134,5 +134,69 @@ class TestGuiStaging(unittest.TestCase):
         self.assertNotIn("continue-on-error", checks[0])
 
 
+class TestGuiReleaseNotes(unittest.TestCase):
+    """#3772: a failed `soft` bundle row looks successful to `release`, so the notes must be
+    derived from the installers that arrived."""
+
+    STEPS = WORKFLOW["jobs"]["release"]["steps"]
+    INSTALLERS = {
+        "sparq-gui_v0.1.2_aarch64.dmg": "sparq-gui-arm64-darwin.dmg",
+        "sparq-gui_v0.1.2_x86_64.dmg": "sparq-gui-x64-darwin.dmg",
+        "sparq-gui_v0.1.2_x64.msi": "sparq-gui-win-x64.msi",
+        "sparq-gui_v0.1.2_amd64.AppImage": "sparq-gui-x64-linux.AppImage",
+        "sparq-gui_v0.1.2_amd64.deb": "sparq-gui-x64-linux.deb",
+        "sparq-gui_v0.1.2_arm64.AppImage": "sparq-gui-arm64-linux.AppImage",
+        "sparq-gui_v0.1.2_arm64.deb": "sparq-gui-arm64-linux.deb",
+    }
+
+    def notes(self, assets):
+        step = next(s for s in self.STEPS if s.get("id") == "aliases")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "release-assets").mkdir()
+            for name in assets:
+                (root / "release-assets" / name).write_bytes(b"x")
+            subprocess.run(
+                [BASH, "--noprofile", "--norc", "-e", "-c", step["run"]], cwd=root, check=True,
+                env={"PATH": os.defpath, "VERSION": "v0.1.2", "GITHUB_OUTPUT": str(root / "out")},
+                capture_output=True, timeout=10,
+            )
+            return (root / "out").read_text()
+
+    def test_notes_name_exactly_what_was_published(self):
+        names = list(self.INSTALLERS)
+        for shipped in (names, names[1:], names[:1], []):
+            with self.subTest(shipped=shipped):
+                notes = self.notes(shipped)
+                self.assertTrue(notes.startswith("gui-notes=") and notes.count("\n") == 1, notes)
+                present, _, missing = notes.partition("Not in this release")
+                for name, alias in self.INSTALLERS.items():
+                    self.assertEqual(f"`{alias}`" in present, name in shipped)
+                    self.assertEqual(f"`{alias}`" in missing, name not in shipped)
+        self.assertIn("Installers in this release: none.", self.notes([]))
+
+    def test_release_body_uses_the_notes_and_hardcodes_no_installer(self):
+        body = next(s for s in self.STEPS if s.get("name") == "Create release")["with"]["body"]
+        self.assertIn("${{ steps.aliases.outputs.gui-notes }}", body)
+        self.assertNotRegex(body, r"\.(dmg|msi|deb|AppImage)\b")
+
+
+class TestTauriCliPins(unittest.TestCase):
+    def test_every_row_pins_the_binary_for_its_own_platform(self):
+        triples = {
+            "arm64-darwin": "aarch64-apple-darwin.zip",
+            "x64-darwin": "x86_64-apple-darwin.zip",
+            "x64-linux": "x86_64-unknown-linux-gnu.tgz",
+            "arm64-linux": "aarch64-unknown-linux-gnu.tgz",
+            "win-x64": "x86_64-pc-windows-msvc.zip",
+        }
+        rows = WORKFLOW["jobs"]["gui-bundle"]["strategy"]["matrix"]["include"]
+        self.assertEqual({r["label"]: r["tauri_cli"] for r in rows}, triples)
+        digests = {r["tauri_cli_sha256"] for r in rows}
+        self.assertEqual(len(digests), len(rows))
+        for digest in digests:
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+
 if __name__ == "__main__":
     unittest.main()

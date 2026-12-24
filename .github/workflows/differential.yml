@@ -160,6 +160,7 @@ jobs:
           # (Stated without a count: the matrix grows whenever the generator gains a
           # category, and the previous "All 12" had already gone stale.)
           shared-key: differential-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build once, distinctly, so a compile error is reported separately from a
       # differential mismatch.
       - name: Build the differential fuzzer

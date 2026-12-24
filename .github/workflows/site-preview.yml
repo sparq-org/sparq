@@ -76,8 +76,9 @@ jobs:
       - name: Build sparq wasm bundle
         working-directory: js
         run: |
-          npm ci
+          # Neither needs js/'s npm dependencies, whose install would build both first.
           npm run build:wasm
+          npm run build:wasm:dl
 
       - name: Build W-reason wasm bundle
         working-directory: js

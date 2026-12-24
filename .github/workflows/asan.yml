@@ -140,6 +140,7 @@ jobs:
           # key the cache so it is not confused with the stable workspace build in ci.yml or
           # the miri sysroot.
           key: asan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The sparq-core half of the corruption corpus: the deterministic
       # mmap_corruption_oracle (truncate + bit-flip sweep over every on-disk section) under
       # --features mmap,dict-spill — the exact B5 mmap surface Miri structurally cannot run.

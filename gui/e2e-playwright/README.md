@@ -28,7 +28,7 @@ Determinism gate (no `waitForTimeout`): `bash support/no-timeout-gate.sh` (hard 
 
 ## CI, gating & flake-quarantine
 
-Wired as the `gui-mock-ipc` job in [`.github/workflows/gui.yml`](../../.github/workflows/gui.yml).
+Wired as the last steps of the `gui-app` job in [`.github/workflows/gui.yml`](../../.github/workflows/gui.yml).
 
 Promotion of the deterministic site + GUI lanes to a **required** check is governed by the
 checked-in policy **[`.github/E2E-GATING-POLICY.md`](../../.github/E2E-GATING-POLICY.md)**
@@ -37,7 +37,7 @@ checked-in policy **[`.github/E2E-GATING-POLICY.md`](../../.github/E2E-GATING-PO
 - **Probation bar:** a lane earns gating only after **50 consecutive green runs on `main`
   spanning ≥ 10 distinct PRs, OR two weeks — whichever is LONGER**, zero quarantine events in the
   window; promotion is a one-line flip (drop the `advisory` token from the job name).
-- **Current status of this lane:** `gui-mock-ipc` **gates today** — it was promoted at creation on
+- **Current status of this lane:** it **gates today** — it was promoted at creation on
   the deterministic-lane rationale (`retries: 0`, mocked IPC), which pre-dates this governance and
   is flagged for maintainer ratification (policy §6). It is not being unilaterally demoted here.
 - **Flake-quarantine:** this lane runs `retries: 0` with `trace: retain-on-failure` — **stricter**

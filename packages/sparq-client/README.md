@@ -153,7 +153,7 @@ re-exported from the tracked `src/generated/sparq_wasm.d.ts`.
 The generated d.ts lives in the **git-ignored** build tree `js/wasm/` (`js/.gitignore`), so it
 does not exist until `cd js && npm run build:wasm` runs — which is why a **tracked verbatim
 copy** is checked in: it is the only type source the artifact-free bare `tsc` (the `gui.yml`
-`shared-client` job, no wasm build) can resolve. To stop that tracked copy from silently
+typecheck, which runs before any wasm build) can resolve. To stop that tracked copy from silently
 drifting from the actual binding, `npm run check:wasm-types` asserts it is **byte-identical** to
 a freshly built `js/wasm/sparq_wasm.d.ts`:
 
@@ -163,8 +163,8 @@ npm run check:wasm-types              # FAILS if src/generated/sparq_wasm.d.ts h
 ```
 
 `check:wasm-types` is wired into the `gui.yml` `site-with-shared-client` job (which builds the
-bundle); where no fresh bundle is present it SKIPs cleanly (exit 0), so the artifact-free
-`shared-client` job is unaffected. After a binding change, re-sync the tracked copy and commit
+bundle); where no fresh bundle is present it SKIPs cleanly (exit 0), so a checkout
+without one is unaffected. After a binding change, re-sync the tracked copy and commit
 it:
 
 ```bash

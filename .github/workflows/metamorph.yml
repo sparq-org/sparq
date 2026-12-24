@@ -121,6 +121,7 @@ jobs:
           # Both shards build the identical driver binary — share ONE cache key
           # across the matrix instead of two near-duplicate caches.
           shared-key: metamorph-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build once, distinctly, so a compile error is reported separately from an
       # oracle failure.
       - name: Build the metamorph driver

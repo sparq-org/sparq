@@ -634,13 +634,11 @@ jobs:
       - name: Build the WASM bundle (shacl,jsonld; the in-tab engine)
         if: needs.config.outputs.mode == 'full'
         working-directory: js
-        run: |
-          npm install
-          npm run build:wasm
+        run: npm run build:wasm
       - name: Build the GUI frontend static export (root-relative; embedded by the shell)
         if: needs.config.outputs.mode == 'full'
         run: |
-          npm install
+          npm install --ignore-scripts # as in gui.yml `gui-app`
           (cd gui/app && npm run build:tauri)
       # --features custom-protocol (bead sq-t6492): a plain `cargo build` sets Tauri's cfg(dev),
       # which makes the webview load `devUrl` (http://localhost:3001) — "Connection refused" under

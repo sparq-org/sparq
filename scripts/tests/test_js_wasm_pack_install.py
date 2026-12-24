@@ -23,14 +23,15 @@
 #      wasm-pack on PATH to compile the wasm engine.
 #
 # SCOPE — properties 1–4 are deliberately js.yml ONLY, because ordering (4) is a
-# js.yml-specific obligation. The no-source-compile half of (1) is now repo-wide: see
+# js.yml-specific obligation. The no-source-compile half of (1) is repo-wide: see
 # property 6.
 #
 # TWO CROSS-WORKFLOW properties are asserted, by WasmPackVersionUnified and
-# NoSourceCompileOutsideAllowlist below:
+# NoSourceCompile below:
 #
 #   5. ONE VERSION REPO-WIDE. Every workflow that installs wasm-pack through
-#      jetli/wasm-pack-action must pass the action exactly one `with: version:` input
+#      jetli/wasm-pack-action (or, off x86_64, taiki-e/install-action's
+#      `tool: wasm-pack@X.Y.Z`) must pass the action exactly one `with: version:` input
 #      (read indentation-aware, so a `version:` under a sibling mapping does not count
 #      as a pin), and they must all request the SAME one (a step with none takes the
 #      action's default, i.e. it is an unpinned lane, which is the same regression in
@@ -42,26 +43,13 @@
 #      two drift apart again, hence this assertion. It says nothing about WHICH version
 #      is right; bumping is fine, bumping one lane only is not.
 #
-#   6. NO SOURCE COMPILE REPO-WIDE, except a DECLARED allowlist. #5776 converted the
-#      remaining `cargo install wasm-pack` sites (gui.yml ×5, publish.yml ×3,
-#      pages.yml, site-e2e-hero.yml, site-visual.yml) to the same
-#      prebuilt action — they are all `ubuntu-latest` x86_64, the runner the action is
-#      already proven green on in `js`/`ci`. release.yml's `gui-bundle` is NOT converted
-#      (its matrix spans ubuntu-24.04-arm / macos-14 / macos-15-intel / windows-latest,
-#      where the prebuilt-download path is unverified) and is the sole CARGO_INSTALL_
-#      ALLOWLIST entry. The exemption is keyed at SITE granularity — (workflow, job id)
-#      plus the exact number of source-install steps that job may contain — not by
-#      filename: a file-keyed allowlist hands the whole of release.yml a free pass, so
-#      a NEW `cargo install wasm-pack` in a sibling job (or a second one inside
-#      `gui-bundle`) would be exempt too, which is the opposite of "exactly this one
-#      site". Two directions are pinned, because they fail differently:
-#      putting a lane BACK on `cargo install` reds test_no_source_compile_outside_
-#      allowlist, while DELETING an install step outright leaves no `cargo install`
-#      line to count and is caught only by test_converted_lanes_still_use_the_action.
-#      (A partial revert — one of gui.yml's five steps — reds the first only, since
-#      the file still reaches the action via its other four.) The allowlist is also
-#      asserted LIVE and EXACTLY (test_allowlist_is_not_stale), so once
-#      `gui-bundle` is converted the stale free pass must be deleted rather than rot.
+#   6. NO SOURCE COMPILE REPO-WIDE. #5776 converted every x86_64 lane to the prebuilt
+#      action and #6199 converted release.yml's `gui-bundle`, whose matrix also has arm64,
+#      macOS and Windows rows, to install-action. Two directions are pinned, because they
+#      fail differently: putting a lane BACK on `cargo install` reds
+#      test_no_source_compile, while DELETING an install step outright leaves no
+#      `cargo install` line and is caught only by
+#      test_converted_lanes_still_use_the_action.
 #
 # One DOC-SIDE property is asserted, by ContributorHintsMatchThePin below:
 #
@@ -91,36 +79,16 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 JS_YML = WORKFLOWS / "js.yml"
 
 WASM_PACK_ACTION = "jetli/wasm-pack-action"
+INSTALL_ACTION = "taiki-e/install-action"
 # The repo's action-pin policy: a 40-char lowercase hex commit SHA, never a tag.
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 # An exact release pin, e.g. `v0.15.0`. `latest` (and any floating ref) must fail.
 VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 
-# The source-compile command #5776 removed from every lane but one.
+# The source-compile command #5776 and #6199 removed from every lane.
 CARGO_INSTALL = "cargo install wasm-pack"
 
-# {(workflow filename, job id): (how many source-install steps that job may run, why)}.
-# Deliberately tiny: an entry is a standing exemption from the flake hardening, so it
-# must name a REASON a reader can check, and it is asserted live and EXACTLY
-# (test_allowlist_is_not_stale) so a converted lane's entry cannot linger as a silent
-# free pass for a future regression.
-#
-# Keyed by SITE — (workflow, job) plus a step COUNT — rather than by filename. A
-# filename key exempts every job in release.yml and any number of steps within them, so
-# a new `cargo install wasm-pack` added to `docker`, or a second one added to
-# `gui-bundle`, would inherit this pass silently; the count and the job id are what make
-# "exactly this one site" mean what it says.
-CARGO_INSTALL_ALLOWLIST = {
-    ("release.yml", "gui-bundle"): (
-        1,
-        "the `gui-bundle` matrix also runs on ubuntu-24.04-arm, macos-14, "
-        "macos-15-intel and windows-latest; jetli/wasm-pack-action's behaviour on "
-        "those targets is unverified here, and a wrong-arch download would break a "
-        "RELEASE bundle. Converting it needs a real matrix run (#5776 follow-up).",
-    ),
-}
-
-# The lanes #5776 converted. Listed explicitly rather than derived, so that deleting a
+# The lanes #5776 and #6199 converted. Listed explicitly rather than derived, so that deleting a
 # lane's install step (or reverting it to `cargo install`) is caught by name instead of
 # silently shrinking the sample the version-unification assertion compares.
 CONVERTED_LANES = (
@@ -128,6 +96,7 @@ CONVERTED_LANES = (
     "nightly-full-sweep.yml",
     "pages.yml",
     "publish.yml",
+    "release.yml",
     "site-e2e-hero.yml",
     "site-visual.yml",
 )
@@ -161,56 +130,8 @@ def _code_lines(text: str) -> list[str]:
     return out
 
 
-# A mapping key at the head of a stripped line, e.g. `gui-bundle:`.
-_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):")
-# Where a `cargo install` line sits that no `jobs:` mapping accounts for. Never
-# allowlistable, so an install hidden outside the job tree still reds the guard.
-NO_JOB = "<outside jobs:>"
-
-
-def _install_sites(text: str) -> dict[str, int]:
-    """{job id: number of live `cargo install wasm-pack` lines in that job}.
-
-    Job granularity, not file granularity: the allowlist has to name the ONE job that
-    may still source-compile, otherwise exempting release.yml exempts every job in it.
-    The walk is indentation-based (stdlib only, no PyYAML): the first key
-    under top-level `jobs:` fixes the job-id indent, and every later key at that same
-    indent starts a new job. Comment lines are dropped first (`_code_lines`), so prose
-    about the removed command never counts as a live step.
-    """
-    sites: dict[str, int] = {}
-    in_jobs = False
-    job_indent: int | None = None
-    job: str | None = None
-    for raw in _code_lines(text):
-        ind = gate._indent(raw)
-        key = raw.lstrip(" ")
-        if not in_jobs:
-            if ind == 0 and key.startswith("jobs:"):
-                in_jobs = True
-            elif CARGO_INSTALL in raw:
-                sites[NO_JOB] = sites.get(NO_JOB, 0) + 1
-            continue
-        if ind == 0:
-            # Dedented back out to a sibling top-level key (`permissions:`, …).
-            in_jobs = False
-            job_indent = None
-            job = None
-            if CARGO_INSTALL in raw:
-                sites[NO_JOB] = sites.get(NO_JOB, 0) + 1
-            continue
-        m = _KEY_RE.match(key) if job_indent is None or ind == job_indent else None
-        if m:
-            job_indent = ind
-            job = m.group(1)
-        if CARGO_INSTALL in raw:
-            name = job or NO_JOB
-            sites[name] = sites.get(name, 0) + 1
-    return sites
-
-
-def _with_versions(block: list[str]) -> list[str]:
-    """Every value of a `version:` key that is a DIRECT child of the step's `with:`
+def _with_versions(block: list[str], name: str = "version") -> list[str]:
+    """Every value of a `version:` (or `name`) key that is a DIRECT child of the step's `with:`
     mapping, in order (so duplicates are visible to the caller).
 
     Scoping matters: `with.version` is the ONLY key that reaches the action as an
@@ -247,7 +168,7 @@ def _with_versions(block: list[str]) -> list[str]:
         if ind != child_indent:
             # Nested deeper than the mapping's own keys — not a `with:` input.
             continue
-        if key.startswith("version:"):
+        if key.startswith(f"{name}:"):
             versions.append(key.split(":", 1)[1].strip())
     return versions
 
@@ -430,7 +351,15 @@ def _step_version(block: list[str]) -> str:
     it reds `test_single_version_across_workflows` (and, being no `vX.Y.Z`,
     `test_every_step_pins_an_exact_version` too).
     """
-    versions = _with_versions(block)
+    if gate._step_uses(block)[0] == INSTALL_ACTION:
+        versions = [
+            re.sub("^wasm-pack@", "v", tool.strip())
+            for value in _with_versions(block, "tool")
+            for tool in value.split(",")
+            if tool.strip().split("@")[0] == "wasm-pack"
+        ]
+    else:
+        versions = _with_versions(block)
     exact = [v for v in versions if v]
     if len(exact) != 1 or len(versions) != 1:
         return f"<not exactly one `with: version:` input: {versions!r}>"
@@ -438,7 +367,7 @@ def _step_version(block: list[str]) -> str:
 
 
 class WasmPackVersionUnified(unittest.TestCase):
-    """(5) Every jetli/wasm-pack-action step in the repo asks for the SAME version,
+    """(5) Every wasm-pack install step in the repo asks for the SAME version,
     and every such step actually asks for one.
 
     ci.yml's `wasm` job RUNS the headless suites; js.yml BUILDS + packs the npm
@@ -460,10 +389,12 @@ class WasmPackVersionUnified(unittest.TestCase):
         """
         found: dict[str, list[str]] = {}
         for name, text in sorted(sources.items()):
-            if WASM_PACK_ACTION not in text:
-                continue
             for block in gate.split_steps(text):
-                if (gate._step_uses(block) or (None,))[0] != WASM_PACK_ACTION:
+                action = (gate._step_uses(block) or (None,))[0]
+                if action != WASM_PACK_ACTION and not (
+                    action == INSTALL_ACTION
+                    and any("wasm-pack" in v for v in _with_versions(block, "tool"))
+                ):
                     continue
                 found.setdefault(name, []).append(_step_version(block))
         return found
@@ -497,7 +428,7 @@ class WasmPackVersionUnified(unittest.TestCase):
                 self.assertRegex(
                     version,
                     VERSION_RE,
-                    f"{name}: {WASM_PACK_ACTION} step #{i} must carry exactly one "
+                    f"{name}: wasm-pack step #{i} must carry exactly one "
                     f"exact `version:` (e.g. v0.15.0), got {version!r}. A step "
                     "without one installs whatever the action defaults to, so the "
                     "lane is unpinned and the repo-wide version agreement below "
@@ -624,9 +555,30 @@ jobs:
                 )
 
 
-class NoSourceCompileOutsideAllowlist(unittest.TestCase):
-    """(6) `cargo install wasm-pack` survives ONLY in a declared, reasoned allowlist,
-    and every lane #5776 converted still reaches the prebuilt action.
+class InstallActionPin(unittest.TestCase):
+    """install-action's `tool:` list is read as the same kind of pin."""
+
+    def test_tool_forms(self):
+        for tool, pins in (
+            ("wasm-pack@0.15.0", ["v0.15.0"]),
+            ("nextest@0.9.1,wasm-pack@0.13.1", ["v0.13.1"]),
+            ("nextest@0.9.1", []),
+        ):
+            step = f"steps:\n  - uses: {INSTALL_ACTION}@{'0' * 40}\n    with:\n      tool: {tool}\n"
+            with self.subTest(tool=tool):
+                self.assertEqual(
+                    WasmPackVersionUnified._pins_from({"a.yml": step}).get("a.yml", []), pins
+                )
+
+    def test_unversioned_tool_is_not_a_pin(self):
+        step = f"steps:\n  - uses: {INSTALL_ACTION}@{'0' * 40}\n    with:\n      tool: wasm-pack\n"
+        (pin,) = WasmPackVersionUnified._pins_from({"a.yml": step})["a.yml"]
+        self.assertNotRegex(pin, VERSION_RE)
+
+
+class NoSourceCompile(unittest.TestCase):
+    """(6) No workflow runs `cargo install wasm-pack`, and every converted lane still
+    reaches a prebuilt action.
 
     The regression is invisible in both directions — a lane that goes back to the
     source compile is green on a good day and reds an unrelated PR on a bad one — so
@@ -634,73 +586,27 @@ class NoSourceCompileOutsideAllowlist(unittest.TestCase):
     """
 
     @staticmethod
-    def _offenders_from(sources: dict[str, str]) -> dict[tuple[str, str], int]:
-        """{(workflow filename, job id): number of live `cargo install wasm-pack`
-        lines in that job}.
+    def _offenders_from(sources: dict[str, str]) -> list[str]:
+        """Workflows with a live `cargo install wasm-pack` line. Comments are dropped:
+        several workflows DISCUSS the removed command in prose."""
+        return [
+            name
+            for name, text in sorted(sources.items())
+            if any(CARGO_INSTALL in line for line in _code_lines(text))
+        ]
 
-        Per (file, job) rather than per file, because that is the granularity the
-        allowlist claims to exempt: a file-keyed count cannot distinguish `gui-bundle`'s
-        one declared step from a second install added to another release.yml job.
-        Comment lines are dropped first (`_code_lines`): this repo comments its
-        workflows heavily and several of them DISCUSS the removed command in prose —
-        counting those would make the assertion permanently red for the wrong reason.
-        """
-        found: dict[tuple[str, str], int] = {}
-        for name, text in sorted(sources.items()):
-            for job, hits in sorted(_install_sites(text).items()):
-                found[(name, job)] = hits
-        return found
-
-    @classmethod
-    def _offenders(cls) -> dict[tuple[str, str], int]:
-        return cls._offenders_from(
-            {
-                path.name: path.read_text(encoding="utf-8")
-                for path in sorted(WORKFLOWS.glob("*.y*ml"))
-            }
-        )
-
-    def test_no_source_compile_outside_allowlist(self):
-        unexpected = sorted(set(self._offenders()) - set(CARGO_INSTALL_ALLOWLIST))
+    def test_no_source_compile(self):
         self.assertEqual(
-            unexpected,
+            self._offenders_from(
+                {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.y*ml")}
+            ),
             [],
-            f"{unexpected} run `{CARGO_INSTALL}`, which rebuilds wasm-pack and its "
-            "whole chrono/wasm-bindgen source tree from crates.io on every run — a "
-            "transient registry blip then fails the lane (sq-khm3f; it red-gated PR "
-            f"#1131). Install the prebuilt binary via {WASM_PACK_ACTION} instead "
-            "(#5776), or, if the lane genuinely cannot, add that (workflow, job) to "
-            "CARGO_INSTALL_ALLOWLIST with its step count and the reason.",
+            f"these run `{CARGO_INSTALL}`, which rebuilds wasm-pack and its whole "
+            "chrono/wasm-bindgen source tree from crates.io on every run — a transient "
+            "registry blip then fails the lane (sq-khm3f; it red-gated PR #1131). "
+            f"Install the prebuilt binary via {WASM_PACK_ACTION} instead (#5776), or "
+            f"{INSTALL_ACTION} on a runner that is not x86_64 (#6199).",
         )
-
-    def test_allowlist_is_not_stale(self):
-        """Every exemption must still describe a REAL, current source compile — and
-        exactly as many of them as it declares.
-
-        Without the presence half, converting release.yml later would leave a dead entry
-        behind that silently re-permits the regression it was written to bound. Without
-        the COUNT half, `gui-bundle` could grow a second `cargo install wasm-pack` and
-        stay green, because the site itself is allowlisted — the free pass would then be
-        wider than the reason written beside it.
-        """
-        offenders = self._offenders()
-        for site in sorted(CARGO_INSTALL_ALLOWLIST):
-            expected = CARGO_INSTALL_ALLOWLIST[site][0]
-            self.assertIn(
-                site,
-                offenders,
-                f"CARGO_INSTALL_ALLOWLIST names {site}, but it no longer runs "
-                f"`{CARGO_INSTALL}`. Delete the entry — a stale exemption is a "
-                "standing free pass for the next regression (#5776).",
-            )
-            self.assertEqual(
-                offenders[site],
-                expected,
-                f"CARGO_INSTALL_ALLOWLIST exempts {expected} `{CARGO_INSTALL}` "
-                f"step(s) at {site}, found {offenders[site]}. The exemption covers "
-                "exactly the site its reason describes; convert the extra one to "
-                f"{WASM_PACK_ACTION}, or widen the entry and say why (#5776).",
-            )
 
     def test_converted_lanes_still_use_the_action(self):
         """Anti-vacuity for (5) and the other half of (6): a lane that dropped its
@@ -711,7 +617,7 @@ class NoSourceCompileOutsideAllowlist(unittest.TestCase):
             self.assertIn(
                 name,
                 pins,
-                f"{name} must install wasm-pack via {WASM_PACK_ACTION} (#5776). If "
+                f"{name} must install a prebuilt wasm-pack (#5776, #6199). If "
                 "the lane legitimately no longer needs wasm-pack, drop it from "
                 "CONVERTED_LANES in the same change.",
             )
@@ -752,99 +658,11 @@ jobs:
           version: v0.15.0
 """
 
-    # release.yml as the allowlist describes it: ONE source compile, in `gui-bundle`.
-    _MUT_RELEASE_OK = """\
-jobs:
-  gui-bundle:
-    steps:
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
-  docker:
-    steps:
-      - name: Build
-        run: docker build .
-"""
-    # The same file with a SECOND source compile in a sibling job. A filename-keyed
-    # allowlist exempts release.yml wholesale and never sees this.
-    _MUT_RELEASE_SECOND_JOB = """\
-jobs:
-  gui-bundle:
-    steps:
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
-  docker:
-    steps:
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
-      - name: Build
-        run: docker build .
-"""
-    # …and with the extra compile DUPLICATED inside the allowlisted job itself, which a
-    # site key alone still admits — only the declared step count rejects it.
-    _MUT_RELEASE_DUPLICATE_IN_JOB = """\
-jobs:
-  gui-bundle:
-    steps:
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
-      - name: Install wasm-pack (again)
-        run: cargo install wasm-pack --locked
-  docker:
-    steps:
-      - name: Build
-        run: docker build .
-"""
-
     def test_mutation_reverting_a_lane_is_caught(self):
         """A converted lane put back on `cargo install` must be seen as an offender."""
-        clean = self._offenders_from({"gui.yml": self._MUT_CONVERTED})
-        self.assertEqual(clean, {}, "the converted shape must not read as an offender")
-
-        reverted = self._offenders_from({"gui.yml": self._MUT_REVERTED})
-        self.assertEqual(reverted, {("gui.yml", "build"): 1})
+        self.assertEqual(self._offenders_from({"gui.yml": self._MUT_CONVERTED}), [])
         self.assertEqual(
-            sorted(set(reverted) - set(CARGO_INSTALL_ALLOWLIST)),
-            [("gui.yml", "build")],
-            "a revert in a non-allowlisted lane must survive the allowlist "
-            "subtraction, i.e. red test_no_source_compile_outside_allowlist",
-        )
-
-    def test_mutation_second_release_site_is_caught(self):
-        """The exemption is ONE site, not the whole workflow: a second source install
-        elsewhere in release.yml — or a duplicate inside `gui-bundle` — must go red.
-
-        This is the hole a filename-keyed allowlist leaves open, so it is executed
-        rather than argued: the baseline shape passes both assertions, each mutation
-        fails one.
-        """
-        site = ("release.yml", "gui-bundle")
-        self.assertIn(site, CARGO_INSTALL_ALLOWLIST, "baseline for this mutation")
-
-        ok = self._offenders_from({"release.yml": self._MUT_RELEASE_OK})
-        self.assertEqual(ok, {site: 1}, "the declared shape must read as one site")
-        self.assertEqual(sorted(set(ok) - set(CARGO_INSTALL_ALLOWLIST)), [])
-        self.assertEqual(ok[site], CARGO_INSTALL_ALLOWLIST[site][0])
-
-        # Mutation A: a second job in the SAME allowlisted workflow.
-        second = self._offenders_from({"release.yml": self._MUT_RELEASE_SECOND_JOB})
-        self.assertEqual(second, {site: 1, ("release.yml", "docker"): 1})
-        self.assertEqual(
-            sorted(set(second) - set(CARGO_INSTALL_ALLOWLIST)),
-            [("release.yml", "docker")],
-            "a source install in a non-allowlisted job of an allowlisted workflow "
-            "must survive the allowlist subtraction, i.e. red "
-            "test_no_source_compile_outside_allowlist",
-        )
-
-        # Mutation B: a duplicate inside the allowlisted job — the site key still
-        # matches, so only the declared count can reject it.
-        dup = self._offenders_from({"release.yml": self._MUT_RELEASE_DUPLICATE_IN_JOB})
-        self.assertEqual(sorted(set(dup) - set(CARGO_INSTALL_ALLOWLIST)), [])
-        self.assertNotEqual(
-            dup[site],
-            CARGO_INSTALL_ALLOWLIST[site][0],
-            "a duplicated source install inside the allowlisted job must not match "
-            "the declared step count, i.e. red test_allowlist_is_not_stale",
+            self._offenders_from({"gui.yml": self._MUT_REVERTED}), ["gui.yml"]
         )
 
     def test_mutation_commented_out_command_is_not_a_live_step(self):
@@ -852,7 +670,7 @@ jobs:
         the removed command in comments."""
         self.assertEqual(
             self._offenders_from({"gui.yml": self._MUT_COMMENT_ONLY}),
-            {},
+            [],
             "a `#`-commented mention of the command must not count as a live step",
         )
 

@@ -108,8 +108,8 @@ jobs:
       # package, the recorded version, and the thing that pins it. A RED here is normally
       # the GOOD news (the graph moved, most likely because a patch became reachable);
       # the response is to update/close the record, never to relax the check. It cannot
-      # detect advisories — it has no feed and no network — so Dependabot remains the npm
-      # surveillance surface; this only keeps the DISPOSITION from going quietly stale.
+      # detect advisories — it has no feed and no network; the `npm audit` step below does
+      # that for runtime packages. This only keeps the DISPOSITION from going quietly stale.
       # Pure-stdlib Python (json/re/pathlib on the runner's 3.12), consistent with this
       # job's other checks; unconditional because its inputs are checked-in files, not
       # the Rust dependency graph. Self-test first, so a regression in the check itself
@@ -129,6 +129,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      # #3769: the npm counterpart of `cargo deny check advisories`. Dev-only packages are
+      # left to the Dependabot alerts and supply-chain/npm-advisories.md.
+      - name: npm runtime advisories (high and critical) — GATING
+        run: |
+          for lock in . js/zk-query js/zk-result; do
+            npm --prefix "$lock" audit --package-lock-only --omit=dev --audit-level=high
+          done
       - name: Generate JS SBOM (runtime + full tree)
         run: scripts/gen-js-sbom.sh
       - name: Upload JS SBOM artifact

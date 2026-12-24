@@ -38,7 +38,7 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test, expect, BasePage } from "./support";
-import { assertA11y, writeSeedBaseline, WCAG_TAGS } from "./support/a11y";
+import { assertA11y, SEED, writeSeedBaseline, WCAG_TAGS } from "./support/a11y";
 
 // The lean wasm bundle the home runner + /try REPL load at runtime (gitignored build artifact,
 // synced into public/wasm/ by `sync-wasm`). Its presence gates the two engine-dependent states.
@@ -148,5 +148,13 @@ test.describe("a11y · harness non-vacuity", () => {
     expect(buttonName && (buttonName.impact === "serious" || buttonName.impact === "critical")).toBe(
       true,
     );
+
+    // ...and that the GATE the tests above call rejects it, so a no-op assertA11y goes red here
+    // (#3778). Not while seeding: this scan would replace the measured home:idle counts.
+    if (!SEED) {
+      await expect(
+        assertA11y(page, "home:idle", { include: "#a11y-nonvacuity-probe" }),
+      ).rejects.toThrow(/must be ZERO/);
+    }
   });
 });

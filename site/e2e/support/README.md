@@ -74,9 +74,9 @@ Importing this `test` gives you, with no boilerplate:
 
 ## CI, gating & flake-quarantine
 
-`.github/workflows/site-e2e-foundation.yml` runs this foundation smoke (+ the axe a11y scan) as an
-**advisory** (`continue-on-error`) lane — it never gates the merge queue. The site journey/visual
-lanes (`site-e2e-hero.yml`, `site-visual.yml`) are likewise advisory.
+`.github/workflows/site-e2e.yml` runs the determinism grep gate, then the whole chromium project,
+including this foundation smoke and the axe a11y ratchet, as one **hard** job. The journey and
+visual lanes that need the wasm engine (`site-e2e-hero.yml`, `site-visual.yml`) are advisory.
 
 Promotion of any of these deterministic lanes to a **required** check is governed by the
 checked-in policy **[`.github/E2E-GATING-POLICY.md`](../../../.github/E2E-GATING-POLICY.md)**

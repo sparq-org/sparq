@@ -14,7 +14,7 @@ not exist until someone runs the wasm build. `@sparq/client` re-exports the gene
 class as the **single source of truth** for the WASM `Store` surface — replacing the
 hand-redeclared `WasmStore` mirror that `research/gui-design.md` §0/§4 flagged as the drift
 hazard ("kill the hand-redeclared `WasmStore` drift"). For the bare-package `tsc` (the
-`gui.yml` `shared-client` job, which has **no** wasm build) to resolve those types, a copy of
+`gui.yml` typecheck, which runs before any wasm build) to resolve those types, a copy of
 the generated d.ts has to be checked in — hence this tracked file.
 
 ## Keeping it honest (no silent drift)

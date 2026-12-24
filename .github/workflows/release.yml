@@ -356,7 +356,6 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
       - name: Emit served-surface conformance report (JSON, fail-closed)
         env:
           VERSION: ${{ needs.setup.outputs.version }}
@@ -463,15 +462,12 @@ jobs:
     # sq-gl3cf: the resolved version is the asset-name token for every bundle.
     needs: setup
     runs-on: ${{ matrix.os }}
-    # sq-gl3cf — a documented-untested platform's bundler MUST NOT fail the whole
-    # release. `continue-on-error` is per-row (matrix.soft): Linux rows are BLOCKING (the full
-    # frontend chain is reproduced locally + the GUI crate is proven green in gui.yml), while
-    # macOS/Windows rows are SOFT this pass (their native .dmg/.msi/NSIS bundler steps are
-    # documented-untested — see the job header). A soft row that fails reports `success` to the
-    # `release` job's `needs`, and its `pkg-gui-<label>` upload is simply skipped — so the release
-    # still ships every working bundle + its SLSA attestation, and `release`'s `pattern: pkg-*`
-    # download tolerates the missing artifact. Any deferred platform is tracked HONESTLY in
-    # sq-gl3cf (documented-WIP, NOT hidden). Flip a row's `soft` to `false` once it is proven green.
+    # sq-gl3cf — one platform's bundler MUST NOT fail the whole release. `continue-on-error` is
+    # per row (matrix.soft), and every row is soft today. A soft row that fails reports `success`
+    # to the `release` job's `needs`, and its `pkg-gui-<label>` upload is skipped, so the release
+    # still ships every working bundle + its SLSA attestation. `release` names the installers that
+    # are present and the ones that are missing in the release notes (#3772). Flip a row's `soft`
+    # to `false` to make it block.
     continue-on-error: ${{ matrix.soft }}
     # SLSA build-provenance attestation over the produced bundles needs the OIDC token +
     # attestation write; read-only on the repo otherwise (uploads a workflow artifact, the
@@ -492,12 +488,12 @@ jobs:
           # v0.1.4 release path: GUI installers are OPTIONAL release artefacts, so
           # every row is soft — a GUI bundler failure can no longer block the CLI/server
           # Release. Linux stays proven green in gui.yml; its absence is reported, not fatal.
-          - { os: ubuntu-latest, label: x64-linux, soft: true }
-          - { os: ubuntu-24.04-arm, label: arm64-linux, soft: true }
+          - { os: ubuntu-latest, label: x64-linux, soft: true, tauri_cli: x86_64-unknown-linux-gnu.tgz, tauri_cli_sha256: a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245 }
+          - { os: ubuntu-24.04-arm, label: arm64-linux, soft: true, tauri_cli: aarch64-unknown-linux-gnu.tgz, tauri_cli_sha256: 2b90893a29fee1ea98a45220aac18fea5cd3ad3e01250269292942cf86a4e115 }
           # macOS/Windows: native bundlers documented-untested this pass -> SOFT (non-fatal).
-          - { os: macos-14, label: arm64-darwin, soft: true }
-          - { os: macos-15-intel, label: x64-darwin, soft: true }
-          - { os: windows-latest, label: win-x64, soft: true }
+          - { os: macos-14, label: arm64-darwin, soft: true, tauri_cli: aarch64-apple-darwin.zip, tauri_cli_sha256: 226c0e0983c7f94df459997f673a8a118c63771b0175f6acf5a21b9307f2f468 }
+          - { os: macos-15-intel, label: x64-darwin, soft: true, tauri_cli: x86_64-apple-darwin.zip, tauri_cli_sha256: e6e9fbb485e76150007e0977da7739195d1ff001b1eb9d0c59449871db4f9bc7 }
+          - { os: windows-latest, label: win-x64, soft: true, tauri_cli: x86_64-pc-windows-msvc.zip, tauri_cli_sha256: b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c }
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -532,12 +528,15 @@ jobs:
       # (repointed off the marketing site by PR #1003 / sq-ixc3.8). Its `prebuild` hook
       # (gui/app/scripts/sync-wasm.mjs) needs the lean shacl,jsonld wasm bundle present in js/wasm/.
       # Mirror gui.yml's proven-green `gui-app`/`tauri-e2e` jobs: build the wasm bundle FIRST.
-      # The one lane deliberately left on the source compile (#5776): this matrix spans
-      # arm64/macOS/Windows runners where jetli/wasm-pack-action is unverified, and a
-      # wrong-arch download would break a release bundle. Allowlisted by exactly this
-      # (workflow, job) in scripts/tests/test_js_wasm_pack_install.py.
+      # taiki-e/install-action, not the jetli/wasm-pack-action the x64 Linux lanes use: that one
+      # always downloads the x86_64 build, and this matrix has two arm64 rows (#5772). It checks
+      # a sha256 per platform. Held to the other lanes' version by
+      # scripts/tests/test_js_wasm_pack_install.py.
       - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: wasm-pack@0.15.0
+          fallback: none
 
       - name: Build wasm bundle (shacl,jsonld)
         working-directory: js
@@ -550,13 +549,15 @@ jobs:
       # resolves `next`/`cross-env` from root .bin. This is EXACTLY the install the proven-green
       # gui.yml `gui-app` ("Install workspace dependencies") + `tauri-e2e` jobs use.
       # (`npm install`, not `npm ci`, matches gui.yml — tolerant of a not-yet-regenerated lock.)
+      # `--ignore-scripts`: no dependency needs an install script here, and the workspace
+      # `prepare` hooks would build the js and eyereasoner-compat packages, which nothing here reads.
       # The Windows `npm install` ENOENT/EPERM (run 27890097353) was the @sparq-org/sparq workspace
       # member's `prepare` hook (js/guardrails/prepare-build.mjs) calling `execFileSync('npm',…)`
       # WITHOUT `shell:true`, so `npm.cmd` did not resolve on Windows (`spawnSync npm ENOENT`),
       # whose crash then triggered npm's rollback `EPERM rmdir node_modules/next` cleanup warnings.
       # That root cause is fixed in prepare-build.mjs (shell:true) in the same change as this.
       - name: Install workspace dependencies (incl. gui/app)
-        run: npm install
+        run: npm install --ignore-scripts
 
       # sq-gl3cf — BUILD THE FRONTEND EXPLICITLY here, instead of relying on Tauri's
       # `beforeBuildCommand` (`cd ../app && npm run build:tauri` in gui/src-tauri/tauri.conf.json).
@@ -573,12 +574,32 @@ jobs:
         working-directory: gui/app
         run: npm run build:tauri
 
-      # tauri-cli (the `cargo tauri build` driver). Installed via `cargo install … --locked`,
-      # the SAME pattern gui.yml uses for wasm-pack / tauri-driver (a cargo install is not a
-      # pinned GitHub Action, so no SHA pin applies); `^2` tracks the Tauri 2 line the crate
-      # depends on (gui/src-tauri/Cargo.toml `tauri = { version = "2" }`).
-      - name: Install tauri-cli (v2)
-        run: cargo install tauri-cli --version "^2.0.0" --locked
+      # tauri-cli (the `cargo tauri build` driver): upstream's release binary, checked against
+      # the matrix row's sha256 (#6199). To bump, change TAURI_CLI_VERSION and the five digests.
+      - name: Install tauri-cli (pinned prebuilt)
+        shell: bash
+        env:
+          TAURI_CLI_VERSION: "2.13.1"
+          ASSET: cargo-tauri-${{ matrix.tauri_cli }}
+          SHA256: ${{ matrix.tauri_cli_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 5 -o "$ASSET" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/$ASSET"
+          # macOS has no GNU sha256sum.
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "$SHA256  $ASSET" | sha256sum -c -
+          else
+            echo "$SHA256  $ASSET" | shasum -a 256 -c -
+          fi
+          mkdir -p tauri-cli
+          case "$ASSET" in
+            *.zip) unzip -q "$ASSET" -d tauri-cli ;;
+            *)     tar -xzf "$ASSET" -C tauri-cli ;;
+          esac
+          cp tauri-cli/cargo-tauri* "${CARGO_HOME:-$HOME/.cargo}/bin/"
+          cargo tauri --version
 
       # sq-gl3cf — write a CI-ONLY config overlay that EMPTIES `beforeBuildCommand`.
       # tauri-cli's run_hook treats an empty `beforeBuildCommand` as "skip" (HookCommand::Script(s)
@@ -827,8 +848,7 @@ jobs:
       # blob that silently lost a lane would still produce a valid signature over a smaller set,
       # and the release notes would go on claiming the lane is covered — the vacuous-artifact
       # class the compliance register exists to prevent. So each lane is required by name.
-      # The `soft` macOS/Windows GUI rows may legitimately be absent (they are allowed to fail),
-      # but the Linux rows are BLOCKING, so at least one GUI list must always be present.
+      # The GUI rows are all `soft` (they are allowed to fail), so their lists may be absent.
       - name: Combine + base64-encode the subjects
         id: combine
         shell: bash
@@ -996,17 +1016,21 @@ jobs:
       # fail-closed whether the gap blocks the release (site-referenced alias missing => FAIL;
       # extras like the arm64-linux pair are published but not site-required).
       - name: Stage version-stable alias assets
+        id: aliases
         env:
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
           cd release-assets
+          gui_shipped="" gui_missing=""
           stage() { # stage <canonical-versioned-source> <version-stable-alias>
             if [ -f "$1" ]; then
               cp -- "$1" "$2"
               echo "alias staged: $2 <- $1"
+              case "$2" in sparq-gui-*) gui_shipped+=", \`$2\`" ;; esac
             else
               echo "WARN: source asset '$1' absent; alias '$2' not staged" >&2
+              case "$2" in sparq-gui-*) gui_missing+=", \`$2\`" ;; esac
             fi
           }
           # GUI installers (alias <- sparq-gui_<version>_<arch>.<ext>)
@@ -1024,6 +1048,14 @@ jobs:
           stage "sparq-cli-${VERSION}-x64-baseline.tar.gz"  sparq-cli-x64-linux.tar.gz
           stage "sparq-cli-${VERSION}-arm64-linux.tar.gz"   sparq-cli-arm64-linux.tar.gz
           stage "sparq-cli-${VERSION}-win-x64-baseline.zip" sparq-cli-win-x64.zip
+          # The release notes must name only the installers that exist (#3772): a failed `soft`
+          # row looks successful to this job.
+          gui_shipped="${gui_shipped#, }"
+          notes="Installers in this release: ${gui_shipped:-none}."
+          if [ -n "$gui_missing" ]; then
+            notes+=" **Not in this release, because their build failed:** ${gui_missing#, }."
+          fi
+          echo "gui-notes=$notes" >> "$GITHUB_OUTPUT"
       # sq-vw3ax.11.3: FAIL-CLOSED alias contract — the site's usage is the source of
       # truth. The script extracts every alias download-client.tsx references (its `file:`
       # literals + the sparq-cli-<token>.<ext> names cliTarget composes) and fails the release
@@ -1065,7 +1097,7 @@ jobs:
 
             **Served-surface SPARQL 1.1 Protocol conformance.** This release attaches a machine-readable conformance report (`served-conformance-${{ needs.setup.outputs.version }}.json`) recording what the *served HTTP surface* (`sparq-server`'s `/sparql`) passes at this exact commit — the SPARQL 1.1 Protocol lane (GET/POST query+update, the QUERY method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, status codes) and the Service-Description + Graph-Store-Protocol lane, with per-assertion pass/divergence/fail outcomes, per-suite counts + ratchet floors, and provenance (commit, date, CI run). Counts are conformance facts; documented divergences are reported separately and are never summed into the pass count. It is generated fail-closed (a vacuous, failing, or below-floor run blocks the release). See the [served-surface conformance page](https://github.com/${{ github.repository }}/blob/${{ needs.setup.outputs.version }}/site/src/app/assurance/served-conformance/page.tsx) for the rendered view.
 
-            **Desktop GUI bundles (UNSIGNED).** This release also includes cross-platform [sparq GUI](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) desktop installers (`sparq-gui_${{ needs.setup.outputs.version }}_*`): macOS `.dmg`, Windows `.msi` + NSIS `.exe`, and Linux `.deb` + `.AppImage`. **These bundles are NOT code-signed or notarized.** On macOS, Gatekeeper will quarantine them; on Windows, SmartScreen will warn — see [/download](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) for the install bypass instructions (Gatekeeper/SmartScreen). OS-level code-signing (Apple Developer ID notarization + Windows Authenticode) requires maintainer-held credentials and is tracked separately — until then, treat the GUI bundles as developer/test installs. The SLSA attestation below proves *who built* each bundle (build provenance); it is not a substitute for OS code-signing. (No `win-arm64` GUI installer yet — the Tauri bundler cannot cross-bundle it from the x64 Windows runner; no mobile app bundles yet.)
+            **Desktop GUI bundles (UNSIGNED).** The [sparq GUI](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) desktop installers are published as `sparq-gui_${{ needs.setup.outputs.version }}_*`, with version-independent copies. ${{ steps.aliases.outputs.gui-notes }} **These bundles are NOT code-signed or notarized.** On macOS, Gatekeeper will quarantine them; on Windows, SmartScreen will warn — see [/download](https://github.com/${{ github.repository }}/tree/${{ needs.setup.outputs.version }}/gui) for the install bypass instructions (Gatekeeper/SmartScreen). OS-level code-signing (Apple Developer ID notarization + Windows Authenticode) requires maintainer-held credentials and is tracked separately — until then, treat the GUI bundles as developer/test installs. The SLSA attestation below proves *who built* each bundle (build provenance); it is not a substitute for OS code-signing. (No `win-arm64` GUI installer yet — the Tauri bundler cannot cross-bundle it from the x64 Windows runner; no mobile app bundles yet.)
 
             **Experimental — read before you rely on this.** sparq is a pre-1.0 research engine and the API is unstable. The zero-knowledge (`sparq-zk`) and multi-party-computation (`sparq-mpc`) surfaces are **research scaffolds shipped for experimentation only**: no external accredited cryptographer has reviewed them, the MPC protocols are honest-majority semi-honest only, and this release makes **no** soundness, security or privacy claim for either. Do not present their output as a production-grade guarantee. See [SECURITY.md](https://github.com/${{ github.repository }}/blob/${{ needs.setup.outputs.version }}/SECURITY.md) for the full scope and caveats. <!-- privacy-claims-allow: NEGATIVE caveat — states the ABSENCE of any soundness/privacy claim and that external audit is pending; issue #2552 -->
 

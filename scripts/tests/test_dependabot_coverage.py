@@ -244,7 +244,7 @@ class TestDependabotCoverage(unittest.TestCase):
             "/" + str(Path(p).parent)
             for p in _git_tracked("**/package.json")
             if str(Path(p).parent) != "."
-        }
+        } - {_as_dir(p) for p in _git_tracked("**/package-lock.json")}
         for d in sorted(npm_dirs):
             if d in EXCLUDED_NPM_ROOTS or d == NPM_WORKSPACES_ROOT:
                 continue

@@ -132,6 +132,7 @@ jobs:
           # cache key (and the same key as the query-differential lane, which
           # builds the same binary).
           shared-key: differential-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build once, distinctly, so a compile error is reported separately from a
       # differential mismatch.
       - name: Build the differential fuzzer

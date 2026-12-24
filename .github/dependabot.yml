@@ -176,6 +176,19 @@ updates:
           - version-update:semver-minor
           - version-update:semver-patch
 
+  # The CycloneDX generator behind the published JS SBOMs (scripts/gen-js-sbom.sh).
+  - package-ecosystem: npm
+    directory: "/scripts/js-sbom"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "javascript"
+
   # ---- pip (the `sparq` Python bindings build/test deps) ----
   - package-ecosystem: pip
     directory: "/crates/sparq-py"

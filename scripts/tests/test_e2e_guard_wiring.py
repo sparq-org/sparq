@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""The E2E guards still run in hard jobs, and the advisory checker reads every job (#3778).
+
+Run: python3 scripts/tests/test_e2e_guard_wiring.py
+"""
+
+from __future__ import annotations
+
+import collections
+import importlib.util
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+
+# (workflow, job id, working directory, command)
+GUARDS = (
+    ("site-e2e.yml", "site-e2e", "site", "bash e2e/support/no-timeout-gate.sh"),
+    # The whole Playwright project, so also the axe ratchet and the harness smoke.
+    ("site-e2e.yml", "site-e2e", "site", "npm run test:e2e"),
+    ("gui.yml", "gui-app", ".", "bash scripts/ci/tauri-driver-drift-tripwire.sh"),
+    ("gui.yml", "gui-app", ".", "bash gui/e2e/support/no-sleep-gate.sh"),
+    ("gui.yml", "gui-app", ".", "bash gui/e2e-playwright/support/no-timeout-gate.sh"),
+    ("gui.yml", "gui-app", "gui/e2e-playwright", "npm test"),
+)
+
+_spec = importlib.util.spec_from_file_location(
+    "check_advisory_registry", REPO_ROOT / "scripts" / "check-advisory-registry.py"
+)
+checker = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(checker)
+
+
+def live_jobs() -> dict[tuple[str, str], dict]:
+    return {
+        (path.name, job_id): job
+        for path in sorted(WORKFLOWS.glob("*.y*ml"))
+        for job_id, job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].items()
+    }
+
+
+class TestGuardWiring(unittest.TestCase):
+    def test_every_guard_runs_in_a_hard_job(self) -> None:
+        jobs = live_jobs()
+        registry = checker.load_registry(REPO_ROOT)
+        for workflow, job_id, cwd, command in GUARDS:
+            with self.subTest(command=command, job=job_id):
+                job = jobs[(workflow, job_id)]
+                self.assertNotIn(job["name"], registry)
+                self.assertNotIn("continue-on-error", job)
+                default = job.get("defaults", {}).get("run", {}).get("working-directory", ".")
+                steps = [
+                    step
+                    for step in job["steps"]
+                    if str(step.get("run")).strip() == command
+                    and step.get("working-directory", default) == cwd
+                ]
+                self.assertEqual(len(steps), 1, f"{workflow} {job_id} must run `{command}` in {cwd}")
+                self.assertFalse({"if", "continue-on-error"} & steps[0].keys())
+
+
+    def test_grep_gates_fail_from_any_directory(self) -> None:
+        """A gate that greps relative to the caller's directory finds no files and passes."""
+        for gate, planted in (
+            ("site/e2e/support/no-timeout-gate.sh", "a.spec.ts"),
+            ("gui/e2e/support/no-sleep-gate.sh", "a.mjs"),
+            ("gui/e2e-playwright/support/no-timeout-gate.sh", "specs/a.spec.ts"),
+        ):
+            with self.subTest(gate=gate), tempfile.TemporaryDirectory() as tmp:
+                harness = Path(tmp) / "harness"
+                script = harness / "support" / Path(gate).name
+                (harness / planted).parent.mkdir(parents=True)
+                script.parent.mkdir()
+                script.write_bytes((REPO_ROOT / gate).read_bytes())
+                run = lambda: subprocess.run(["bash", script], cwd=tmp, capture_output=True)
+                (harness / planted).write_text("await done;\n")
+                self.assertEqual(run().returncode, 0)
+                (harness / planted).write_text("await page.waitForTimeout(5);\n")
+                self.assertEqual(run().returncode, 1)
+
+
+class TestCheckerSeesEveryJob(unittest.TestCase):
+    def test_parse_jobs_agrees_with_a_yaml_parser(self) -> None:
+        """`parse_jobs` is regex-based; a spelling it cannot read would hide the job."""
+        parsed = {
+            (path.name, job["id"]): job["name"]
+            for path in sorted(WORKFLOWS.glob("*.y*ml"))
+            for job in checker.parse_jobs(path.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(
+            parsed, {key: job.get("name", key[1]) for key, job in live_jobs().items()}
+        )
+
+    def test_a_declared_name_belongs_to_one_job(self) -> None:
+        """A declaration applies by display name, so a second job of that name would share it."""
+        names = collections.Counter(job.get("name", key[1]) for key, job in live_jobs().items())
+        shared = [name for name in checker.load_registry(REPO_ROOT) if names[name] != 1]
+        self.assertEqual(shared, [])
+
+    def test_check_workflows_applies_every_direction(self) -> None:
+        """The production entry point, not only the helpers the self-test calls."""
+        entry = dict.fromkeys(checker.REQUIRED_FIELDS, "x") | {"workflow": "a.yml"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "a.yml").write_text(
+                "jobs:\n"
+                "  undeclared:\n    name: one (advisory)\n"
+                "  alias:\n    name: two (advisory)\n    steps:\n      - run: npm run check\n"
+            )
+            (root / "package.json").write_text('{"scripts": {"check": "bash no-sleep-gate.sh"}}')
+            (root / ".github" / "advisory-registry.json").write_text(
+                json.dumps(
+                    {"jobs": {
+                        "two (advisory)": entry | {"job_id": "alias"},
+                        "gone (advisory)": entry | {"job_id": "gone"},
+                    }}
+                )
+            )
+            directions = [offence[:2] for offence in checker.check_workflows(root)]
+        self.assertEqual(directions, ["C2", "C3", "C4"])
+
+
+if __name__ == "__main__":
+    unittest.main()

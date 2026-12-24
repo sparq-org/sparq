@@ -239,6 +239,9 @@ The program's job is to make C1–C4 **checked by machinery, not by reviewer vig
   advisory-named job without an explicit waiver. Generalises the E2E gating-policy ledger
   (#1657) repo-wide. Makes the #1679 + #1656 classes visible-by-diff instead of
   visible-by-catch.
+  *Superseded 2026-07 (#3773): the name regex no longer decides anything. The registry does,
+  entries also carry `workflow` and `job_id`, and the gate-script rule covers scripts in any
+  language.*
 - **C4 (vacuous tests)** is covered by the mutation machinery — the missing piece is the
   **per-PR subset** (M2 below): nightly-only mutation signal arrives days after the
   vacuous test merges; `--in-diff` gives the signal at PR time on exactly the changed code.
