@@ -123,7 +123,7 @@ test("withText replaces the search and drops it when blank", () => {
 
 test("blank nodes are found through what names them", () => {
   const rows = pageBlankNodesQuery(select([PERSON]), 25, 50, 100);
-  assert.match(rows, /ORDER BY \?s LIMIT 25 OFFSET 50 \}\n {2}FILTER\(isBlank\(\?s\)\)/);
+  assert.match(rows, /ORDER BY isBlank\(\?s\) \?s LIMIT 25 OFFSET 50 \}\n {2}FILTER\(isBlank\(\?s\)\)/);
   const nested = entityBlankNodesQuery({ kind: "default" }, "http://e/a", 2, 10);
   assert.ok(nested.includes("<http://e/a> ?q1 ?b1 . FILTER(isBlank(?b1))"));
   assert.ok(nested.includes("?b1 ?q2 ?s . FILTER(isBlank(?s))"));

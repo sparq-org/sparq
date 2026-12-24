@@ -83,7 +83,7 @@ export function BrowseMap({
         </div>
         <svg
           viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-          className="mt-1 h-auto w-full max-w-2xl rounded-md border bg-background"
+          className="mt-1 h-auto w-full max-w-lg rounded-md border bg-background"
           role="group"
           aria-label="Places of the current results on a longitude and latitude grid. Use the arrow keys to move between them."
         >

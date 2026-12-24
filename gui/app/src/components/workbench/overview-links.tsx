@@ -42,7 +42,7 @@ const links = (n: number) => `${n.toLocaleString()} ${n === 1 ? "link" : "links"
 
 /** One hue, more is stronger. Text stays in the text colour, which holds AA on every step. */
 const tint = (step: number) =>
-  step === 0 ? undefined : `color-mix(in oklch, var(--primary) ${step * 10}%, var(--card))`;
+  step === 0 ? undefined : `color-mix(in oklab, var(--primary) ${step * 10}%, var(--card))`;
 
 interface Pair {
   from: string;

@@ -32,6 +32,9 @@ test("facets narrow the results, and every count follows the filters", async ({ 
   const panel = await openBrowse(page);
   // 8 typed resources, 3 schema subjects (Dog, Cat, owns) and 2 blank nodes.
   await expect(total(panel)).toHaveText("13 resources");
+  // Named resources come first; the blank nodes, which have no name to sort by, come last.
+  await expect(panel.locator("[data-browse-result]").first()).toContainText("ex:Cat");
+  await expect(panel.locator("[data-browse-result]").last().locator("[data-blank-node]")).toBeVisible();
   await expect(facet(panel, "class", `${EX}Person`)).toContainText("2");
   await expect(facet(panel, "predicate", LABEL)).toContainText("7");
 
@@ -52,6 +55,7 @@ test("facets narrow the results, and every count follows the filters", async ({ 
   // Removing the first filter keeps the second.
   await panel.getByRole("button", { name: "Remove filter: class ex:Person" }).click();
   await expect(panel.locator("[data-browse-filter]")).toHaveText(["ex:owns = ex:rex"]);
+  await expect(panel.getByRole("region", { name: "Results" })).toBeFocused();
   await expect(total(panel)).toHaveText("1 resource");
 });
 

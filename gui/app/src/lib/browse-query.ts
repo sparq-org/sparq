@@ -171,7 +171,7 @@ export function resourceCountQuery({ scope, filters, matches }: Selection): stri
 }`;
 }
 
-/** One page of the result list. `ORDER BY` makes paging stable. */
+/** One page of the result list, named resources first. `ORDER BY` makes paging stable. */
 export function resourcePageQuery(
   { scope, filters, matches }: Selection,
   limit: number,
@@ -179,7 +179,7 @@ export function resourcePageQuery(
 ): string {
   return `SELECT DISTINCT ?s WHERE {
   ${resourcePattern(triplePattern(scope), filters, matches)}
-} ORDER BY ?s LIMIT ${limit}${offset > 0 ? ` OFFSET ${offset}` : ""}`;
+} ORDER BY isBlank(?s) ?s LIMIT ${limit}${offset > 0 ? ` OFFSET ${offset}` : ""}`;
 }
 
 /** Statements of the blank nodes on a page. They have no name, so they are found again by page. */

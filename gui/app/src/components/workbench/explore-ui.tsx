@@ -236,7 +236,7 @@ export function CountBar({ count, max }: { count: number; max: number }) {
     <span className="block h-1 w-full rounded-r-sm bg-muted" aria-hidden>
       <span
         className="block h-1 rounded-r-sm bg-primary"
-        style={{ width: `${max > 0 ? Math.max(1, (count / max) * 100) : 0}%` }}
+        style={{ width: `${count > 0 ? Math.max(1, (count / max) * 100) : 0}%` }}
       />
     </span>
   );

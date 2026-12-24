@@ -195,7 +195,7 @@ function BubbleChart({
       </p>
       <svg
         viewBox={`-2 -2 ${SIZE} ${SIZE}`}
-        className="mt-1 h-auto max-h-[calc(100vh-15rem)] w-full"
+        className="mt-1 h-auto max-h-[calc(100vh-18rem)] w-full"
         role="group"
         aria-label="Classes as bubbles sized by instance count. Use the arrow keys to move between them."
         data-bubble-chart
@@ -243,7 +243,7 @@ function BubbleChart({
                 cx={bubble.x}
                 cy={bubble.y}
                 r={Math.max(bubble.r, MIN_RADIUS)}
-                fill="color-mix(in oklch, var(--primary) 30%, var(--card))"
+                fill="color-mix(in oklab, var(--primary) 30%, var(--card))"
                 stroke={isSelected ? "var(--foreground)" : "var(--primary)"}
                 strokeWidth={isSelected ? 3 : 1}
                 className="group-hover:stroke-[2.5] group-focus-visible:stroke-foreground group-focus-visible:stroke-[2.5] group-focus-visible:[stroke-dasharray:4_2]"
