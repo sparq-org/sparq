@@ -2010,14 +2010,17 @@ impl TouchedPods {
 /// "Existing store" is keyed on the dictionary file the engine's [`Graph::open`] requires
 /// (`dict-meta.bin`, or the legacy `dict.bin`). A directory that exists but is empty (or holds
 /// only an unrelated file) is treated as fresh — we create the store from `seed`. A directory
-/// that holds a store but fails to open (corruption) surfaces the open error rather than
-/// silently clobbering it.
+/// that holds a store but fails to open (corruption), or one of whose named graphs does,
+/// surfaces the open error rather than silently clobbering it.
 ///
 /// The check, the seed's save and the open happen under one hold of the directory's lock
 /// ([`Graph::open_or_create`]), kept while the returned graph lives: a second server (or any
 /// other writer) over the same directory is refused.
 fn open_or_create_durable(dir: &std::path::Path, seed: Graph) -> Result<Graph, String> {
+    // The server serves a snapshot of the whole store, so every named graph is opened here,
+    // where a damaged one is still an error to report.
     Graph::open_or_create(dir, &seed)
+        .and_then(|graph| graph.open_all_named().map(|()| graph))
         .map_err(|e| format!("opening persist dir {}: {e}", dir.display()))
 }
 

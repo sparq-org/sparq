@@ -47,6 +47,14 @@ fn store(path: &Path, count: usize) -> Graph {
     Graph::open(path).unwrap()
 }
 
+/// [`store`], compacted, so that another compaction has nothing to fold or repack and only
+/// cleans undeclared residue.
+fn compacted_store(path: &Path, count: usize) -> Graph {
+    let mut root = store(path, count);
+    root.compact().unwrap();
+    root
+}
+
 type SyncEvents = Vec<(String, std::path::PathBuf)>;
 
 struct SyncTrace(std::rc::Rc<std::cell::RefCell<SyncEvents>>);
@@ -863,26 +871,27 @@ fn linked_named_container_is_refused_before_open_or_drop_all() {
 }
 
 #[test]
-fn unremovable_undeclared_slot_does_not_fail_open() {
+fn unremovable_undeclared_slot_does_not_fail_a_compaction() {
     const CHILD_STORE: &str = "SPARQ_TEST_UNREMOVABLE_SLOT_STORE";
     if let Some(path) = std::env::var_os(CHILD_STORE) {
         let path = std::path::PathBuf::from(path);
         let failed = path.join("named/9");
         fault::fail_when(move |step, p| step == "remove-tree" && p == failed);
-        let opened = Graph::open_with_slots(&path);
+        let mut root = Graph::open(&path).unwrap();
+        root.compact().unwrap();
         assert_eq!(fault::disarm(), 1);
-        assert_eq!(opened.unwrap().named().len(), 1);
+        assert_eq!(root.named().len(), 1);
         assert!(path.join("named/9").is_dir());
         return;
     }
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("store");
-    drop(store(&path, 1));
+    drop(compacted_store(&path, 1));
     std::fs::create_dir(path.join("named/9")).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "layout_tests::unremovable_undeclared_slot_does_not_fail_open",
+            "layout_tests::unremovable_undeclared_slot_does_not_fail_a_compaction",
             "--nocapture",
         ])
         .env(CHILD_STORE, &path)
@@ -902,7 +911,7 @@ fn unremovable_undeclared_slot_does_not_fail_open() {
 fn second_open_cannot_sweep_an_inflight_slot() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("store");
-    let mut root = store(&path, 1);
+    let mut root = compacted_store(&path, 1);
     let slot = root.claim_named_slot(&path.join("named")).unwrap();
     let inflight = path.join("named").join(slot.to_string());
     std::fs::write(inflight.join("pending"), b"pending").unwrap();
@@ -921,7 +930,9 @@ fn second_open_cannot_sweep_an_inflight_slot() {
     let reader = Graph::open_read_only(&path).unwrap();
     assert!(inflight.is_dir());
     drop(reader);
-    drop(Graph::open_with_slots(&path).unwrap());
+    let mut root = Graph::open_with_slots(&path).unwrap();
+    assert!(inflight.is_dir());
+    root.compact().unwrap();
     assert!(!inflight.exists());
 }
 
@@ -1274,7 +1285,11 @@ fn invalid_layout_preserves_recorded_child_staging_before_recovery() {
     // Opening the store reads no slot, so neither slot is recovered or checked yet.
     let root = Graph::open(&path).unwrap();
     assert!(!child.exists());
-    let err = root.named()[1].1.try_graph().err().expect("invalid declared slot");
+    let err = root.named()[1]
+        .1
+        .try_graph()
+        .err()
+        .expect("invalid declared slot");
     let missing = path.join("named").join("3").display().to_string();
     assert!(err.to_string().contains(missing.as_str()), "{err}");
     // A slot's own check precedes its own recovery; the other slot is still untouched.
@@ -1604,16 +1619,16 @@ fn declared_nested_swaps_remain_recoverable_during_container_recovery() {
 fn undeclared_slot_with_a_held_lock_is_preserved_until_released() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("store");
-    drop(store(&path, 1));
+    drop(compacted_store(&path, 1));
     let orphan = path.join("named/9");
     std::fs::create_dir(&orphan).unwrap();
     write_store_marker(&orphan, Role::Child).unwrap();
     let lock = std::fs::File::create(orphan.join("descendant.lock")).unwrap();
     fs4::FileExt::try_lock(&lock).unwrap();
-    drop(Graph::open_with_slots(&path).unwrap());
+    Graph::open(&path).unwrap().compact().unwrap();
     assert!(orphan.join("descendant.lock").exists());
     drop(lock);
-    drop(Graph::open_with_slots(&path).unwrap());
+    Graph::open(&path).unwrap().compact().unwrap();
     assert!(!orphan.exists());
 }
 

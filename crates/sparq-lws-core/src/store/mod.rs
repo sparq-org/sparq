@@ -61,6 +61,8 @@ use oxrdf::NamedNode;
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     held: std::sync::atomic::AtomicBool,
+    /// The backend has stopped for good: every later operation fails until the process restarts.
+    stopped: std::sync::atomic::AtomicBool,
     /// Last reclaim attempted by the history worker, shared by all handles
     /// to this backend. Only the pending markers need to survive a restart.
     #[cfg(not(target_arch = "wasm32"))]
@@ -80,6 +82,19 @@ impl Lifecycle {
             .map(|_| LifecycleGuard {
                 lease: self.clone(),
             })
+    }
+
+    /// Records that the backend has stopped and will serve nothing more in this process.
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    pub(crate) fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the backend has stopped for good: readiness then reports 503, so an operator or
+    /// load balancer replaces the instance.
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait until the stopped service has released its lease.

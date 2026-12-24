@@ -3,22 +3,38 @@
 //! Opening a directory-backed store reads its manifest and builds the name index, but leaves
 //! each named-graph slot closed. A slot is opened the first time anything reads or writes that
 //! graph: its declared layout is checked, interrupted swaps are recovered, its logs are
-//! replayed, and it joins the store's shared durable state. Open cost therefore does not grow
-//! with the number of named graphs.
+//! replayed, and it joins the store's shared durable state. Opening the store therefore does no
+//! per-slot file work (the manifest and the name index are still read whole).
+//!
+//! A slot that cannot be opened stays closed: a read or write of it fails, a later access tries
+//! again, and the rest of the store goes on serving reads and writes.
+//!
+//! A slot opens under its own lock, so opening one must never wait for the Rayon pool, whose
+//! workers may be waiting for that lock.
 
 use super::*;
 
 /// One named graph of a dataset ([`Graph::named`]), read as a [`Graph`] through `Deref`.
 ///
 /// A store's named graph is opened from its slot directory on first access. Dereferencing a
-/// slot that cannot be opened (a damaged or unreadable slot) panics, and the store refuses
-/// later durable writes until it is reopened. Use [`try_graph`](Self::try_graph) to receive
-/// that failure as an error instead.
-pub struct NamedGraph {
-    graph: std::sync::OnceLock<Graph>,
-    /// How to open this slot, while it has not been opened through `&mut`.
+/// slot that cannot be opened (damaged, or unreadable for now) panics. Use
+/// [`try_graph`](Self::try_graph) or [`Graph::try_named_graph`] to receive that failure as an
+/// error instead, and [`Graph::open_all_named`] to find it out for every slot at once.
+pub struct NamedGraph(Slot);
+
+// The open graph stays inline: it is the common case, and boxing it would add a pointer hop.
+#[allow(clippy::large_enum_variant)]
+enum Slot {
+    Open(Graph),
     #[cfg(feature = "mmap")]
-    pending: Option<Box<PendingSlot>>,
+    Deferred(DeferredSlot),
+}
+
+/// A store slot not yet opened through `&mut`.
+#[cfg(feature = "mmap")]
+struct DeferredSlot {
+    graph: std::sync::OnceLock<Graph>,
+    pending: Box<PendingSlot>,
 }
 
 /// Everything a deferred slot open needs from its store.
@@ -52,12 +68,9 @@ pub(crate) mod slot_visits {
 
 impl NamedGraph {
     /// A named graph that is already open.
+    #[inline]
     pub(crate) fn new(graph: Graph) -> Self {
-        Self {
-            graph: std::sync::OnceLock::from(graph),
-            #[cfg(feature = "mmap")]
-            pending: None,
-        }
+        Self(Slot::Open(graph))
     }
 
     /// A store slot that opens on first access.
@@ -67,94 +80,91 @@ impl NamedGraph {
         lock: Option<std::sync::Arc<dir_lock::DirLock>>,
         writable: bool,
     ) -> Self {
-        Self {
+        Self(Slot::Deferred(DeferredSlot {
             graph: std::sync::OnceLock::new(),
-            pending: Some(Box::new(PendingSlot {
+            pending: Box::new(PendingSlot {
                 dir,
                 lock,
                 writable,
                 tree: None,
                 frozen: None,
                 opening: std::sync::Mutex::new(()),
-            })),
-        }
+            }),
+        }))
     }
 
     /// The graph, opening its slot first when needed.
     ///
     /// # Errors
-    /// The slot's open error. The store then refuses durable writes until it is reopened.
+    /// The slot could not be opened. It stays closed and a later call tries again; the store's
+    /// other graphs are unaffected.
+    #[inline]
     pub fn try_graph(&self) -> std::io::Result<&Graph> {
-        if let Some(graph) = self.graph.get() {
-            return Ok(graph);
+        match &self.0 {
+            Slot::Open(graph) => Ok(graph),
+            #[cfg(feature = "mmap")]
+            Slot::Deferred(slot) => match slot.graph.get() {
+                Some(graph) => Ok(graph),
+                None => slot.open(),
+            },
         }
-        #[cfg(feature = "mmap")]
-        if let Some(pending) = &self.pending {
-            let _opening = pending.opening.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(graph) = self.graph.get() {
-                return Ok(graph);
-            }
-            let graph = pending.open()?;
-            return Ok(self.graph.get_or_init(|| graph));
-        }
-        unreachable!("a named graph is either open or has a slot to open")
     }
 
-    /// [`try_graph`](Self::try_graph) for writing.
-    ///
-    /// # Errors
-    /// As [`try_graph`](Self::try_graph).
     pub(crate) fn try_graph_mut(&mut self) -> std::io::Result<&mut Graph> {
         #[cfg(feature = "mmap")]
-        if self.graph.get().is_none() {
-            let pending = self
-                .pending
-                .as_ref()
-                .expect("a named graph is either open or has a slot to open");
-            let graph = pending.open()?;
-            let _ = self.graph.set(graph);
+        if let Slot::Deferred(slot) = &mut self.0 {
+            let graph = match slot.graph.take() {
+                Some(graph) => graph,
+                None => slot.pending.open()?,
+            };
+            self.0 = Slot::Open(graph);
         }
-        #[cfg(feature = "mmap")]
-        {
-            self.pending = None;
+        match &mut self.0 {
+            Slot::Open(graph) => Ok(graph),
+            #[cfg(feature = "mmap")]
+            Slot::Deferred(_) => unreachable!("opened above"),
         }
-        Ok(self
-            .graph
-            .get_mut()
-            .expect("a named graph is either open or has a slot to open"))
     }
 
     /// The graph, opening its slot first when needed.
     pub(crate) fn try_into_graph(mut self) -> std::io::Result<Graph> {
         self.try_graph_mut()?;
-        Ok(self.graph.into_inner().expect("the graph was opened above"))
-    }
-
-    /// The graph when its slot is already open, without opening it.
-    pub(crate) fn opened(&self) -> Option<&Graph> {
-        self.graph.get()
-    }
-
-    /// Whether this graph has been opened (always true for a graph not read from a store).
-    pub fn is_open(&self) -> bool {
-        self.graph.get().is_some()
-    }
-
-    /// The unopened slot, if any.
-    #[cfg(feature = "mmap")]
-    pub(crate) fn pending(&self) -> Option<&PendingSlot> {
-        match self.graph.get() {
-            Some(_) => None,
-            None => self.pending.as_deref(),
+        match self.0 {
+            Slot::Open(graph) => Ok(graph),
+            #[cfg(feature = "mmap")]
+            Slot::Deferred(_) => unreachable!("opened above"),
         }
     }
 
-    /// [`pending`](Self::pending) for updating the store state it joins on open.
+    /// The graph when its slot is already open, without opening it.
+    #[inline]
+    pub(crate) fn opened(&self) -> Option<&Graph> {
+        match &self.0 {
+            Slot::Open(graph) => Some(graph),
+            #[cfg(feature = "mmap")]
+            Slot::Deferred(slot) => slot.graph.get(),
+        }
+    }
+
+    /// Whether this graph has been opened (always true for a graph not read from a store).
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.opened().is_some()
+    }
+
+    #[cfg(feature = "mmap")]
+    pub(crate) fn pending(&self) -> Option<&PendingSlot> {
+        match &self.0 {
+            Slot::Deferred(slot) if slot.graph.get().is_none() => Some(&slot.pending),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "mmap")]
     pub(crate) fn pending_mut(&mut self) -> Option<&mut PendingSlot> {
-        match self.graph.get() {
-            Some(_) => None,
-            None => self.pending.as_deref_mut(),
+        match &mut self.0 {
+            Slot::Deferred(slot) if slot.graph.get().is_none() => Some(&mut slot.pending),
+            _ => None,
         }
     }
 
@@ -168,42 +178,55 @@ impl NamedGraph {
         self.deref_graph().is_directory_backed()
     }
 
+    #[inline]
     fn deref_graph(&self) -> &Graph {
         match self.try_graph() {
             Ok(graph) => graph,
-            Err(e) => panic!("{}", self.open_failure(&e)),
+            Err(e) => open_failed(&e),
         }
     }
+}
 
-    fn open_failure(&self, e: &std::io::Error) -> String {
-        #[cfg(feature = "mmap")]
-        if let Some(pending) = &self.pending {
-            return format!(
-                "the named graph in {} could not be opened: {e}; the store refuses durable \
-                 writes until it is reopened",
-                pending.dir.display()
-            );
+#[cold]
+pub(crate) fn open_failed(e: &std::io::Error) -> ! {
+    panic!("{e}")
+}
+
+#[cfg(feature = "mmap")]
+impl DeferredSlot {
+    /// Opens the slot, or waits for the thread that is opening it.
+    #[cold]
+    fn open(&self) -> std::io::Result<&Graph> {
+        let _opening = self
+            .pending
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(graph) = self.graph.get() {
+            return Ok(graph);
         }
-        format!("a named graph could not be opened: {e}")
+        let graph = self.pending.open()?;
+        Ok(self.graph.get_or_init(|| graph))
     }
 }
 
 #[cfg(feature = "mmap")]
 impl PendingSlot {
     fn open(&self) -> std::io::Result<Graph> {
-        let opened = Graph::open_deferred_slot(self);
-        if opened.is_err() {
-            if let Some(tree) = &self.tree {
-                tree.poison();
-            }
-        }
-        opened
+        Graph::open_deferred_slot(self).map_err(|e| {
+            let dir = self.dir.display();
+            std::io::Error::new(
+                e.kind(),
+                format!("the named graph in {dir} could not be opened: {e}"),
+            )
+        })
     }
 }
 
 impl std::ops::Deref for NamedGraph {
     type Target = Graph;
 
+    #[inline]
     fn deref(&self) -> &Graph {
         self.deref_graph()
     }
@@ -212,9 +235,13 @@ impl std::ops::Deref for NamedGraph {
 impl std::ops::DerefMut for NamedGraph {
     fn deref_mut(&mut self) -> &mut Graph {
         if let Err(e) = self.try_graph_mut() {
-            panic!("{}", self.open_failure(&e));
+            open_failed(&e);
         }
-        self.graph.get_mut().expect("the graph was opened above")
+        match &mut self.0 {
+            Slot::Open(graph) => graph,
+            #[cfg(feature = "mmap")]
+            Slot::Deferred(_) => unreachable!("opened above"),
+        }
     }
 }
 
@@ -226,7 +253,7 @@ impl From<Graph> for NamedGraph {
 
 impl std::fmt::Debug for NamedGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.graph.get() {
+        match self.opened() {
             Some(graph) => f.debug_tuple("NamedGraph").field(&graph.len()).finish(),
             None => f.write_str("NamedGraph(unopened)"),
         }

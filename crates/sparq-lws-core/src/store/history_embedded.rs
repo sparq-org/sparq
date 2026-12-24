@@ -154,7 +154,7 @@ fn versions_for<'a>(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    versions_selected(&graph.fork_scoped(&names), None)
+    versions_selected(&fork_scoped(graph, &names, "history/read")?, None)
 }
 pub(super) fn version_entry(
     graph: &sparq_core::Graph,

@@ -1,4 +1,5 @@
 //! Opening a store leaves its named-graph slots closed until each is first used.
+//! `tests/deferred_slot_pool.rs` checks that opening one never waits for the Rayon pool.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -246,28 +247,221 @@ fn concurrent_first_reads_open_a_slot_once() {
     assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
 }
 
+/// Makes slot `i` of the store in `dir` unopenable; dropping the guard repairs it.
+struct Damaged {
+    slot: PathBuf,
+    aside: PathBuf,
+}
+impl Damaged {
+    fn new(dir: &Path, i: usize) -> Self {
+        let slot = dir.join(NAMED_SUBDIR).join(i.to_string());
+        let aside = dir.join(format!("aside-{i}"));
+        std::fs::rename(&slot, &aside).unwrap();
+        Self { slot, aside }
+    }
+}
+impl Drop for Damaged {
+    fn drop(&mut self) {
+        std::fs::rename(&self.aside, &self.slot).unwrap();
+    }
+}
+
+fn insert(i: usize, v: usize) -> TxnOp {
+    TxnOp::Insert {
+        slot: Some(graph_name(i)),
+        triple: triple(i, v),
+    }
+}
+
 #[test]
-fn a_damaged_slot_fails_on_access_and_stops_durable_writes() {
+fn a_damaged_slot_fails_alone_and_keeps_the_store_writable() {
     let tmp = tempdir();
-    let (graph, _) = create(&tmp.0, 4);
+    let (graph, mut model) = create(&tmp.0, 4);
     drop(graph);
     let damaged = tmp.0.join(NAMED_SUBDIR).join("2");
     write_store_marker(&damaged, Role::Root).unwrap();
     let mut graph = Graph::open(&tmp.0).unwrap();
-    assert_eq!(graph.named_graph(&graph_name(0)).unwrap().len(), 1);
-    let err = graph.named()[2].1.try_graph().err().expect("damaged slot");
-    assert!(
-        err.to_string().contains("not a named graph directory"),
-        "{err}"
-    );
-    assert!(graph.apply_delta(&[triple(9, 9)], &[]).is_err());
+    for _ in 0..2 {
+        let err = graph.named()[2].1.try_graph().err().expect("damaged slot");
+        assert!(
+            err.to_string().contains("not a named graph directory"),
+            "{err}"
+        );
+        assert!(err.to_string().contains(&damaged.display().to_string()));
+    }
+    assert!(graph.try_named_graph(&graph_name(2)).is_err());
+    assert!(graph.try_named_graph(&graph_name(99)).unwrap().is_none());
+    assert!(graph.open_all_named().is_err());
+    assert!(graph.try_fork().is_err());
+    assert!(!graph.is_frozen());
+    // Every other graph is still read and written.
+    write(&mut graph, 1, 7);
+    model.get_mut(&1).unwrap().insert(7);
+    graph.apply_delta(&[triple(9, 9)], &[]).unwrap();
+    // A write that needs the slot is refused before any of it is logged or applied.
     let at = graph.named_graph_index(&graph_name(2)).unwrap();
     assert!(graph
         .apply_delta_to_named(at, &[triple(2, 9)], &[])
         .is_err());
+    let journal = std::fs::read(TxnJournal::path(&tmp.0)).unwrap();
+    let (maybe_written, err) = graph
+        .commit_txn_ops_checked(&[insert(0, 8), insert(2, 8)])
+        .expect_err("a frame for the damaged slot");
+    assert!(!maybe_written, "{err}");
+    assert_eq!(std::fs::read(TxnJournal::path(&tmp.0)).unwrap(), journal);
+    let quad = |i: usize| {
+        let [s, p, o] = triple(i, 8);
+        format!("{s} {p} {o} {} .\n", graph_name(i))
+    };
+    assert!(graph.apply_delta_nquads(&(quad(0) + &quad(2)), "").is_err());
+    assert!(graph.compact().is_err() && graph.vacuum().is_err());
+    assert!(!graph.is_frozen());
+    write(&mut graph, 3, 7);
+    model.get_mut(&3).unwrap().insert(7);
+    let copy = tmp.0.with_extension("copy");
+    assert!(graph.save(&copy).is_err());
+    assert!(!copy.join("dict-meta.bin").exists());
+    std::fs::remove_dir_all(&copy).ok();
     drop(graph);
-    assert!(Graph::open(&tmp.0).unwrap().named()[2]
-        .1
-        .try_graph()
-        .is_err());
+    write_marker(
+        &damaged,
+        Role::Child,
+        &read_marker(&damaged).unwrap().unwrap().id.unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_slot_that_failed_to_open_is_tried_again() {
+    let tmp = tempdir();
+    let (graph, mut model) = create(&tmp.0, 4);
+    drop(graph);
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    let damaged = Damaged::new(&tmp.0, 2);
+    let err = graph.named()[2].1.try_graph().err().expect("missing slot");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| graph.snapshot()));
+    assert!(panicked.is_err(), "a snapshot has no error to return");
+    write(&mut graph, 0, 1);
+    model.get_mut(&0).unwrap().insert(1);
+    drop(damaged);
+    graph.open_all_named().unwrap();
+    assert_matches(&graph.snapshot(), &model);
+    write(&mut graph, 2, 1);
+    model.get_mut(&2).unwrap().insert(1);
+    drop(graph);
+    assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
+}
+
+#[test]
+fn a_slot_that_cannot_take_a_committed_frame_freezes_the_store_until_a_reopen() {
+    let tmp = tempdir();
+    let (graph, mut model) = create(&tmp.0, 4);
+    drop(graph);
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    graph.commit_txn_ops(&[insert(0, 1)]).unwrap();
+    let damaged = Damaged::new(&tmp.0, 2);
+    // Applying a frame may not fail part-way: memory would no longer match the journal.
+    assert!(graph.apply_delta_to_named(2, &[triple(2, 1)], &[]).is_err());
+    assert!(graph.is_frozen());
+    assert!(graph.finish_txn().is_err() || graph.apply_delta(&[triple(9, 9)], &[]).is_err());
+    drop(graph);
+    drop(damaged);
+    model.get_mut(&0).unwrap().insert(1);
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    assert_matches(&graph, &model);
+    write(&mut graph, 2, 1);
+    model.get_mut(&2).unwrap().insert(1);
+    // An open whose journal names a slot it cannot open fails, and keeps the journal.
+    graph.commit_txn_ops(&[insert(1, 1)]).unwrap();
+    model.get_mut(&1).unwrap().insert(1);
+    graph.poison_txn();
+    drop(graph);
+    let damaged = Damaged::new(&tmp.0, 1);
+    assert!(Graph::open(&tmp.0).is_err());
+    drop(damaged);
+    assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
+}
+
+#[test]
+fn a_restore_marks_the_unopened_slots_of_an_older_store() {
+    let tmp = tempdir();
+    let (graph, _) = create(&tmp.0, 3);
+    drop(graph);
+    // Full bases without markers, as saved before markers existed; one is unreadable too.
+    let old = tempdir();
+    let dir = old.0.join("store");
+    Graph::open(&tmp.0).unwrap().save(&dir).unwrap();
+    for i in 0..3 {
+        std::fs::remove_file(
+            dir.join(NAMED_SUBDIR)
+                .join(i.to_string())
+                .join(STORE_MARKER),
+        )
+        .unwrap();
+    }
+    let mut graph = Graph::open(&dir).unwrap();
+    let mut fresh = Graph::new();
+    fresh.apply_delta(&[triple(7, 7)], &[]).unwrap();
+    graph.restore_in_place(fresh).unwrap();
+    assert_eq!((graph.len(), graph.named().len()), (1, 0));
+    graph.apply_delta(&[triple(8, 8)], &[]).unwrap();
+    drop(graph);
+    assert_eq!(Graph::open(&dir).unwrap().len(), 2);
+}
+
+/// A named graph's own journal, or its interrupted swap, waits on disk while the root commits
+/// and keeps frames of its own; it is recovered by the first access, whenever that comes.
+#[test]
+fn a_slots_own_recovery_waits_for_its_first_access() {
+    for swap in [false, true] {
+        for touch_before_crash in [false, true] {
+            let tmp = tempdir();
+            let (graph, mut model) = create(&tmp.0, 4);
+            drop(graph);
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            let slot = tmp.0.join(NAMED_SUBDIR).join("2");
+            let child = graph.named_mut(2).unwrap();
+            if swap {
+                child.apply_delta(&[triple(2, 1)], &[]).unwrap();
+                let staged = staging_path(&slot, "compact-new");
+                fault::crash_at(move |step, p| step == "rename" && p == staged);
+                assert!(child.compact().is_err());
+                fault::disarm();
+                assert!(!slot.exists(), "the swap stopped between its renames");
+            } else {
+                child
+                    .commit_txn_ops(&[TxnOp::Insert {
+                        slot: None,
+                        triple: triple(2, 1),
+                    }])
+                    .unwrap();
+                child.poison_txn();
+            }
+            drop(graph);
+            model.get_mut(&2).unwrap().insert(1);
+
+            // The slot stays unopened while the root commits, materializes and keeps a frame.
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            write(&mut graph, 0, 1);
+            model.get_mut(&0).unwrap().insert(1);
+            assert!(graph.named()[2].1.opened().is_none());
+            assert_eq!(slot.exists(), !swap);
+            if touch_before_crash {
+                // A write recovers the slot first, and is applied on top of what it recovers.
+                write(&mut graph, 2, 2);
+                model.get_mut(&2).unwrap().insert(2);
+                assert!(slot.exists());
+            }
+            graph.commit_txn_ops(&[insert(3, 1)]).unwrap();
+            model.get_mut(&3).unwrap().insert(1);
+            graph.poison_txn();
+            drop(graph);
+
+            let graph = Graph::open(&tmp.0).unwrap();
+            assert_matches(&graph, &model);
+            drop(graph);
+            assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
+        }
+    }
 }

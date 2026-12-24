@@ -236,11 +236,12 @@ impl GraphActor {
     /// Dropping the last [`EmbeddedSparqClient`] clone drains queued jobs and joins the thread,
     /// dropping the graph and releasing its directory locks before returning, including when a
     /// child retains inherited descriptors. A spawn failure is a backend error.
-    fn spawn(graph: Graph) -> Result<Self, SparqError> {
+    /// `lifecycle` is told when the actor stops serving.
+    fn spawn(graph: Graph, lifecycle: Arc<super::Lifecycle>) -> Result<Self, SparqError> {
         let (tx, rx) = mpsc::unbounded_channel::<Job>();
         let thread = std::thread::Builder::new()
             .name(ACTOR_THREAD_NAME.to_string())
-            .spawn(move || actor_loop(graph, rx))
+            .spawn(move || actor_loop(graph, rx, &lifecycle))
             .map_err(|e| {
                 SparqError::Backend(format!(
                     "fatal: embedded graph actor thread spawn failed: {}",
@@ -350,7 +351,8 @@ impl Drop for SaveDirectories {
 /// This deliberately reproduces the previous slice's `Mutex` poisoning: a panic mid-update may have
 /// left the `Graph` half-mutated, so the fail-closed posture is to serve nothing further rather than
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
-fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
+/// `lifecycle` records the stop before any caller hears of it, so readiness fails with them.
+fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &super::Lifecycle) {
     let mut graph = ActorGraph {
         version_members: graph
             .named()
@@ -428,6 +430,9 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
         };
         if error.is_some() {
             graph.poison_txn();
+        }
+        if error.is_some() || graph.stopped {
+            lifecycle.stop();
         }
         for reply in first_reply.into_iter().chain(replies) {
             reply.send(error.as_ref().map(|e| SparqError::Backend(e.clone())));
@@ -516,9 +521,10 @@ impl EmbeddedSparqClient {
     /// Hand `graph` to a freshly-spawned [`GraphActor`] and wrap it as a client. The single place a
     /// `Graph` is moved onto its owning thread, shared by both constructors.
     fn over(graph: Graph) -> Result<Self, SparqError> {
+        let lifecycle = Arc::<super::Lifecycle>::default();
         Ok(Self {
-            actor: Arc::new(GraphActor::spawn(graph)?),
-            lifecycle: Default::default(),
+            actor: Arc::new(GraphActor::spawn(graph, lifecycle.clone())?),
+            lifecycle,
             round_trips: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -659,6 +665,17 @@ fn engine_err(context: &str, e: String) -> SparqError {
     SparqError::Backend(format!("fatal: embedded engine {context}: {e}"))
 }
 
+/// [`Graph::fork_scoped`], failing the operation when one of the graphs cannot be opened from
+/// its directory: a panic would stop the actor for every other resource too.
+fn fork_scoped(graph: &Graph, names: &[oxrdf::Term], op: &str) -> Result<Graph, SparqError> {
+    for name in names {
+        graph
+            .try_named_graph(name)
+            .map_err(|e| engine_err(op, e.to_string()))?;
+    }
+    Ok(graph.fork_scoped(names))
+}
+
 #[cfg(test)]
 thread_local! {
     static NAMED_GRAPH_FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -693,8 +710,11 @@ fn commit_in(
         Some(effects) => effects,
         None => {
             let mut working = match sparq_engine::update_graph_scope(&update).or(scope) {
-                Some(names) => graph.graph.fork_scoped(&names),
-                None => graph.graph.fork(),
+                Some(names) => fork_scoped(&graph.graph, &names, op)?,
+                None => graph
+                    .graph
+                    .try_fork()
+                    .map_err(|e| engine_err(op, e.to_string()))?,
             };
             #[cfg(test)]
             NAMED_GRAPH_FORKS.with(|count| count.set(count.get() + working.named().len()));
@@ -1380,7 +1400,10 @@ impl SparqClient for EmbeddedSparqClient {
         let name = oxrdf::NamedNode::new(container)
             .map_err(|e| SparqError::Backend(format!("container IRI: {e}")))?;
         self.dispatch(move |graph| {
-            let Some(g) = graph.named_graph(&oxrdf::Term::NamedNode(name)) else {
+            let container = graph
+                .try_named_graph(&oxrdf::Term::NamedNode(name))
+                .map_err(|e| engine_err("list_children", e.to_string()))?;
+            let Some(g) = container else {
                 return Ok(Some(Vec::new()));
             };
             let id = |iri: &str| {

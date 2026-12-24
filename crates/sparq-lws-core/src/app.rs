@@ -50,7 +50,7 @@ use crate::pop::sk::handlers::{
 };
 use crate::pop::sk::{OAUTH_PROTECTED_RESOURCE_PATH, SESSION_ENDPOINT_PATH};
 use crate::rate_limit::{rate_limit_middleware, RateLimiter};
-use crate::store::Store;
+use crate::store::{Lifecycle, Store};
 
 /// Path of the liveness probe (process is up). Exempt from admission control + timeout.
 pub const LIVEZ_PATH: &str = "/livez";
@@ -181,6 +181,7 @@ where
     S: Store + 'static,
 {
     let cors = state.cors.clone();
+    let lifecycle = state.ldp.store.lifecycle();
     let app = build_app_routes(state, catalog).layer(crate::body_limit::layer(
         crate::body_limit::DEFAULT_MAX_BODY_BYTES,
     ));
@@ -194,7 +195,7 @@ where
     } else {
         app
     };
-    app.merge(health_routes())
+    app.merge(health_routes(lifecycle))
 }
 
 /// Build the router WITH overload protection (the binary's path): admission control (load shedding)
@@ -212,11 +213,13 @@ where
     S: Store + 'static,
 {
     let cors = state.cors.clone();
-    with_overload_layers_and_cors(
+    let lifecycle = state.ldp.store.lifecycle();
+    overload_layers(
         build_app_routes(state, crate::describe::ServiceCatalog::default()),
         overload,
         cors,
     )
+    .merge(health_routes(lifecycle))
 }
 
 /// Wrap application routes in the overload stack — body ceiling, request timeout, admission
@@ -237,19 +240,36 @@ pub fn with_overload_layers(app: Router, overload: OverloadConfig) -> Router {
 /// Wrap application routes in the overload stack with an explicit browser origin policy.
 /// Completed inner CORS decisions are preserved. This policy governs responses that have not
 /// passed through an inner CORS layer; pass the router's policy to use it for overload rejections too.
+///
+/// `/readyz` here always answers 200; [`with_overload_layers_over_store`] ties it to the store.
 pub fn with_overload_layers_and_cors(
     app: Router,
     overload: OverloadConfig,
     cors: CorsPolicy,
 ) -> Router {
-    let mut app = app;
+    overload_layers(app, overload, cors).merge(health_routes(Default::default()))
+}
 
+/// [`with_overload_layers_and_cors`] for routes served from the backend whose
+/// [`lifecycle`](Store::lifecycle) this is: `/readyz` answers 503 once that backend has stopped.
+pub fn with_overload_layers_over_store(
+    app: Router,
+    overload: OverloadConfig,
+    cors: CorsPolicy,
+    lifecycle: Arc<Lifecycle>,
+) -> Router {
+    overload_layers(app, overload, cors).merge(health_routes(lifecycle))
+}
+
+/// The overload stack alone. The health routes are merged OUTSIDE it by every caller — never
+/// shed, timed-out, or rate-limited.
+fn overload_layers(app: Router, overload: OverloadConfig, cors: CorsPolicy) -> Router {
     // INNERMOST (app routes): the explicit, configurable request-body ceiling (a body over the limit ⇒
     // 413). It only sets the `DefaultBodyLimit` request extension the body extractor reads, so its
     // position among the app-route layers is immaterial to correctness — applied here so the body bound
     // is unmissably part of the app-route stack. See [`crate::body_limit`]; the resident-memory ceiling
     // for body buffering is `max_concurrency × body_limit_bytes`.
-    app = app.layer(crate::body_limit::layer(overload.body_limit_bytes));
+    let mut app = app.layer(crate::body_limit::layer(overload.body_limit_bytes));
 
     // INNER: the request timeout (504 on a stuck request) — applied first so it is INSIDE admission
     // control (a timed-out request still holds its admission permit until it times out; that is
@@ -290,14 +310,10 @@ pub fn with_overload_layers_and_cors(
     }
 
     // Response decoration must surround every rejecting layer, but must never answer a preflight.
-    app = app.layer(axum::middleware::from_fn_with_state(
+    app.layer(axum::middleware::from_fn_with_state(
         cors,
         crate::ldp::cors::cors_response_middleware,
-    ));
-
-    // Health routes are OUTSIDE the overload + rate-limit layers (merged last) — never shed, timed-out,
-    // or rate-limited.
-    app.merge(health_routes())
+    ))
 }
 
 /// The application routes (LDP + notifications), WITHOUT the overload layers or the health routes —
@@ -629,11 +645,24 @@ where
 ///
 /// `/livez` and `/readyz` return 200 + a tiny `text/plain` body. They are deliberately NOT auth-gated
 /// (a probe carries no credentials) and expose no state. They are kept distinct so an operator can map
-/// them to a k8s `livenessProbe` vs `readinessProbe`: today both are a static "the process is up";
-/// `/readyz` is the seam to add a real backend-reachability check (SPARQ/S3) when the live store lands
-/// — at which point a not-ready instance can 503 its `/readyz` to deregister cleanly behind the LB.
-fn health_routes() -> Router {
+/// them to a k8s `livenessProbe` vs `readinessProbe`: `/livez` says the process is up, and `/readyz`
+/// also that the store still serves. Once the store has stopped for good (`lifecycle`, the embedded
+/// graph actor after a panic or an indeterminate commit) `/readyz` answers 503, so the instance is
+/// taken out of service. It does not probe a remote backend.
+fn health_routes(lifecycle: Arc<Lifecycle>) -> Router {
     Router::new()
         .route(LIVEZ_PATH, get(|| async { (StatusCode::OK, "live\n") }))
-        .route(READYZ_PATH, get(|| async { (StatusCode::OK, "ready\n") }))
+        .route(
+            READYZ_PATH,
+            get(move || async move { readiness(&lifecycle) }),
+        )
+}
+
+/// The readiness answer of a server over the store with this `lifecycle`.
+pub(crate) fn readiness(lifecycle: &Lifecycle) -> (StatusCode, &'static str) {
+    if lifecycle.has_stopped() {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+    } else {
+        (StatusCode::OK, "ready\n")
+    }
 }

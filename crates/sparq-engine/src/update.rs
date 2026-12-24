@@ -113,29 +113,37 @@ struct Dataset {
 }
 
 impl Dataset {
-    fn decode(graph: &Graph) -> Dataset {
-        Dataset {
+    fn decode(graph: &Graph) -> Result<Dataset, String> {
+        Ok(Dataset {
             default: decode_triples(graph),
-            named: graph.named().iter().map(|(name, g)| (name.clone(), decode_triples(g))).collect(),
-        }
+            named: Self::decode_named(graph, |_| true)?,
+        })
+    }
+
+    /// The named graphs whose name `keep` accepts. `Err` when a store cannot open one.
+    fn decode_named(
+        graph: &Graph,
+        keep: impl Fn(&Term) -> bool,
+    ) -> Result<Vec<(Term, TripleSet)>, String> {
+        graph
+            .named()
+            .iter()
+            .filter(|(name, _)| keep(name))
+            .map(|(name, g)| Ok((name.clone(), decode_triples(crate::exec::view::open(g)?))))
+            .collect()
     }
 
     /// [`Dataset::decode`] restricted to the installed view: only visible named graphs, and
     /// no default graph when the view empties it. Identical to `decode` with no view.
-    fn decode_visible(graph: &Graph) -> Dataset {
-        Dataset {
+    fn decode_visible(graph: &Graph) -> Result<Dataset, String> {
+        Ok(Dataset {
             default: if crate::exec::view::default_is_empty() {
                 TripleSet::default()
             } else {
                 decode_triples(graph)
             },
-            named: graph
-                .named()
-                .iter()
-                .filter(|(name, _)| crate::exec::view::allows(name))
-                .map(|(name, g)| (name.clone(), decode_triples(g)))
-                .collect(),
-        }
+            named: Self::decode_named(graph, crate::exec::view::allows)?,
+        })
     }
 
     fn graph(&self, name: &Term) -> Option<&TripleSet> {
@@ -320,7 +328,7 @@ fn instantiate_on_store(
     pattern: &GraphPattern,
 ) -> Result<(Vec<SlotTriple>, Vec<SlotTriple>), String> {
     if let Some(using) = using {
-        let active = Dataset::decode_visible(store).build_using(using);
+        let active = Dataset::decode_visible(store)?.build_using(using);
         let _folded = crate::exec::view::suspend_all();
         instantiate_templates(&active, store, delete, insert, pattern)
     } else {
@@ -711,7 +719,7 @@ fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
     crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, || {
-        let mut ds = Dataset::decode(graph);
+        let mut ds = Dataset::decode(graph)?;
         for op in &upd.operations {
             apply_op(&mut ds, op)?;
         }
@@ -1029,7 +1037,7 @@ pub fn update_in_place_atomic_with_budget(
 ) -> Result<(), String> {
     // This path publishes the whole working copy. Keep a full fork so untouched
     // named graphs survive the swap; durable effect capture can use a scoped fork.
-    let mut working = graph.fork();
+    let mut working = graph.try_fork().map_err(|e| e.to_string())?;
     update_in_place_with_budget(&mut working, sparql, budget)?;
     *graph = working;
     Ok(())
@@ -1229,7 +1237,10 @@ pub fn apply_effects_checked(
     effects: &[UpdateEffect],
 ) -> Result<(), ApplyError> {
     // (sq-ycle) (1) RESOLVE + (2) COMMIT: the single durable commit point for the body.
-    let ops = resolve_effect_ops(graph, effects);
+    let ops = resolve_effect_ops(graph, effects).map_err(|message| ApplyError {
+        applied: false,
+        message,
+    })?;
     graph
         .commit_txn_ops_checked(&ops)
         .map_err(|(written, message)| ApplyError {
@@ -1296,7 +1307,7 @@ fn materialize_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<()
 /// that the atomic redo journal commits in ONE fsync — computed against the CURRENT `graph` state
 /// Data operations keep their per-slot order; creates and drops also record graph existence.
 /// CLEAR records retractions while retaining graph existence.
-fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
+fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Result<Vec<TxnOp>, String> {
     let mut records: Vec<TxnOp> = Vec::new();
 
     // (sq-aalh) A CLEAR/DROP retracts the triples PRESENT WHEN IT RUNS — i.e. the state
@@ -1346,13 +1357,21 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         records: &mut Vec<TxnOp>,
         running: &mut Vec<(GraphSlot, SlotView<'_>)>,
         slot: &GraphSlot,
-    ) {
+    ) -> Result<(), String> {
         let view = slot_mut(running, slot);
-        let triples = view.triples.get_or_insert_with(|| {
-            let mut triples = match slot {
+        let mut stored = TripleSet::default();
+        if view.triples.is_none() {
+            stored = match slot {
                 None => decode_triples(graph),
-                Some(name) => graph.named_graph(name).map(decode_triples).unwrap_or_default(),
+                Some(name) => graph
+                    .try_named_graph(name)
+                    .map_err(|e| e.to_string())?
+                    .map(decode_triples)
+                    .unwrap_or_default(),
             };
+        }
+        let triples = view.triples.get_or_insert_with(|| {
+            let mut triples = stored;
             for (inserts, deletes) in view.deltas.drain(..) {
                 for t in deletes {
                     triples.remove(t);
@@ -1369,6 +1388,7 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
                 triple: t,
             });
         }
+        Ok(())
     }
 
     // Retract triples before recording a named-graph removal.
@@ -1377,11 +1397,12 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         records: &mut Vec<TxnOp>,
         running: &mut Vec<(GraphSlot, SlotView<'_>)>,
         slot: &GraphSlot,
-    ) {
-        clear_slot(graph, records, running, slot);
+    ) -> Result<(), String> {
+        clear_slot(graph, records, running, slot)?;
         if let Some(name) = slot {
             records.push(TxnOp::Drop(name.clone()));
         }
+        Ok(())
     }
 
     // Every NAMED slot a `NamedGraphs`/`AllGraphs` CLEAR/DROP must retract: every named graph that
@@ -1430,40 +1451,40 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
             // retracted. They differ in that DROP also removes the slot, which is a change to the
             // dataset's graph SET and so journalled as an existence record of its own.
             UpdateEffect::Clear(target) => match target {
-                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None),
+                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None)?,
                 GraphTarget::NamedNode(n) => {
-                    clear_slot(graph, &mut records, &mut running, &Some(Term::NamedNode(n.clone())))
+                    clear_slot(graph, &mut records, &mut running, &Some(Term::NamedNode(n.clone())))?
                 }
                 GraphTarget::NamedGraphs => {
                     for name in named_slots(graph, &running) {
-                        clear_slot(graph, &mut records, &mut running, &name);
+                        clear_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
                 GraphTarget::AllGraphs => {
-                    clear_slot(graph, &mut records, &mut running, &None);
+                    clear_slot(graph, &mut records, &mut running, &None)?;
                     for name in named_slots(graph, &running) {
-                        clear_slot(graph, &mut records, &mut running, &name);
+                        clear_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
             },
             UpdateEffect::Drop(target) => match target {
                 // The default graph cannot cease to exist, so a DROP DEFAULT is a clear.
-                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None),
+                GraphTarget::DefaultGraph => clear_slot(graph, &mut records, &mut running, &None)?,
                 GraphTarget::NamedNode(n) => drop_slot(
                     graph,
                     &mut records,
                     &mut running,
                     &Some(Term::NamedNode(n.clone())),
-                ),
+                )?,
                 GraphTarget::NamedGraphs => {
                     for name in named_slots(graph, &running) {
-                        drop_slot(graph, &mut records, &mut running, &name);
+                        drop_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
                 GraphTarget::AllGraphs => {
-                    clear_slot(graph, &mut records, &mut running, &None);
+                    clear_slot(graph, &mut records, &mut running, &None)?;
                     for name in named_slots(graph, &running) {
-                        drop_slot(graph, &mut records, &mut running, &name);
+                        drop_slot(graph, &mut records, &mut running, &name)?;
                     }
                 }
             },
@@ -1476,7 +1497,7 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
             }
         }
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -1601,7 +1622,7 @@ mod tests {
         let base = Graph::load_dataset("", "nquads").unwrap();
         let sparql = "PREFIX : <http://ex/> INSERT DATA { GRAPH :x { :a :b :c } } ; CLEAR GRAPH :x";
         let effects = captured("", sparql);
-        let frame = resolve_effect_ops(&base, &effects);
+        let frame = resolve_effect_ops(&base, &effects).unwrap();
         assert!(
             journal_net(&frame).is_empty(),
             "the durable journal frame must NET to empty (insert retracted by the intra-body CLEAR), \
@@ -1618,7 +1639,7 @@ mod tests {
             "",
             "PREFIX : <http://ex/> INSERT DATA { GRAPH :x { :a :b :c } } ; DROP GRAPH :x",
         );
-        let frame = resolve_effect_ops(&base, &effects);
+        let frame = resolve_effect_ops(&base, &effects).unwrap();
         assert!(
             journal_net(&frame).is_empty(),
             "DROP after an intra-body INSERT must net-retract the inserted quad in the journal, got {:?}",
@@ -1636,7 +1657,7 @@ mod tests {
             ds,
             "PREFIX : <http://ex/> DROP GRAPH :x ; INSERT DATA { GRAPH :x { :a :b :c } }",
         );
-        let net = journal_net(&resolve_effect_ops(&base, &effects));
+        let net = journal_net(&resolve_effect_ops(&base, &effects).unwrap());
         let x = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/x"));
         let want = [
             Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/a")),
@@ -1653,7 +1674,7 @@ mod tests {
         let base = Graph::load_dataset("", "nquads").unwrap();
         let sparql = "PREFIX : <http://ex/> INSERT DATA { GRAPH :x { :a :b :c } GRAPH :y { :d :e :f } } ; CLEAR GRAPH :x";
         let effects = captured("", sparql);
-        let net = journal_net(&resolve_effect_ops(&base, &effects));
+        let net = journal_net(&resolve_effect_ops(&base, &effects).unwrap());
         let y = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/y"));
         let yf = [
             Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/d")),
@@ -1675,7 +1696,7 @@ mod tests {
         let base = Graph::load_dataset("", "nquads").unwrap();
         let x = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/x"));
         let sparql = "PREFIX : <http://ex/> CREATE GRAPH :x ; DROP GRAPH :x";
-        let frame = resolve_effect_ops(&base, &captured("", sparql));
+        let frame = resolve_effect_ops(&base, &captured("", sparql)).unwrap();
         assert_eq!(
             frame,
             vec![TxnOp::Create(x.clone()), TxnOp::Drop(x.clone())],
@@ -1688,7 +1709,8 @@ mod tests {
                 "",
                 "PREFIX : <http://ex/> DROP SILENT GRAPH :x ; CREATE GRAPH :x",
             ),
-        );
+        )
+        .unwrap();
         assert_eq!(
             frame,
             vec![TxnOp::Drop(x.clone()), TxnOp::Create(x.clone())]
@@ -1698,7 +1720,8 @@ mod tests {
         let cleared = resolve_effect_ops(
             &Graph::load_dataset(ds, "nquads").unwrap(),
             &captured(ds, "PREFIX : <http://ex/> CLEAR GRAPH :x"),
-        );
+        )
+        .unwrap();
         assert!(
             cleared.iter().all(|op| matches!(op, TxnOp::Delete { .. })),
             "a CLEAR is retractions only, no existence record: {:?}",
@@ -1709,7 +1732,8 @@ mod tests {
         let dropped = resolve_effect_ops(
             &Graph::load_dataset(ds, "nquads").unwrap(),
             &captured(ds, "PREFIX : <http://ex/> DROP GRAPH :x"),
-        );
+        )
+        .unwrap();
         assert!(
             matches!(dropped.first(), Some(TxnOp::Delete { .. }))
                 && dropped.last() == Some(&TxnOp::Drop(x)),
@@ -1736,7 +1760,7 @@ mod tests {
                 "<http://ex/s> <http://ex/p> <http://ex/o> .",
                 "CREATE GRAPH <http://ex/x>",
             );
-            let frame = resolve_effect_ops(&durable, &effects);
+            let frame = resolve_effect_ops(&durable, &effects).unwrap();
             durable.commit_txn_ops(&frame).unwrap();
             // Crash: no materialisation, no clear_txn.
         }
@@ -1830,7 +1854,7 @@ mod tests {
             // Server flow: capture effects on an in-memory working copy (same start state), resolve
             // the frame against the durable graph's CURRENT state, and COMMIT it — the commit point.
             let effects = captured(ds, sparql);
-            let frame = resolve_effect_ops(&durable, &effects);
+            let frame = resolve_effect_ops(&durable, &effects).unwrap();
             durable.commit_txn_ops(&frame).unwrap();
             // Drop WITHOUT materialising / clearing the journal: simulates a crash right after the
             // single commit fsync, before the per-graph WAL materialisation `apply_effects` does.

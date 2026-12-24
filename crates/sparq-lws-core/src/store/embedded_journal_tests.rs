@@ -431,7 +431,10 @@ async fn acknowledged_writes_survive_repeated_recovery() {
 async fn opened_slots(c: &EmbeddedSparqClient) -> (usize, usize) {
     c.dispatch(|g| {
         let named = g.graph.named();
-        Ok((named.iter().filter(|(_, sub)| sub.is_open()).count(), named.len()))
+        Ok((
+            named.iter().filter(|(_, sub)| sub.is_open()).count(),
+            named.len(),
+        ))
     })
     .await
     .unwrap()
@@ -1863,7 +1866,7 @@ fn queued_write_and_read_replies_wait_for_the_whole_group() {
         .unwrap();
     }
     drop(tx);
-    actor_loop(graph, rx);
+    actor_loop(graph, rx, &Default::default());
     assert_eq!(replied.load(Ordering::SeqCst), 9);
     group_block_on(async {
         assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("group-8"));
@@ -1917,7 +1920,7 @@ fn failed_group_errors_every_reply_and_stops_before_the_next_job() {
     })
     .ok()
     .unwrap();
-    actor_loop(graph, rx);
+    actor_loop(graph, rx, &Default::default());
     assert_eq!(errors.load(Ordering::SeqCst), 8);
     assert!(tx.is_closed());
     group_block_on(async {
@@ -2004,7 +2007,7 @@ fn busy_queue_releases_each_bounded_group_without_waiting_for_arrivals() {
         .unwrap();
     }
     drop(tx);
-    actor_loop(Graph::new(), rx);
+    actor_loop(Graph::new(), rx, &Default::default());
     assert_eq!(replied.load(Ordering::SeqCst), 130);
 }
 
@@ -2088,7 +2091,7 @@ fn panic_mid_group_fails_all_requests_and_discards_staged_writes() {
         .ok()
         .unwrap();
     }
-    actor_loop(graph, rx);
+    actor_loop(graph, rx, &Default::default());
     assert!(tx.is_closed());
     assert_eq!(errors.load(Ordering::SeqCst), 4);
     group_block_on(async {
@@ -2116,7 +2119,7 @@ fn lone_job_replies_without_waiting_for_another_arrival() {
     })
     .ok()
     .unwrap();
-    let actor = std::thread::spawn(move || actor_loop(Graph::new(), rx));
+    let actor = std::thread::spawn(move || actor_loop(Graph::new(), rx, &Default::default()));
     let result = reply_rx.recv_timeout(std::time::Duration::from_secs(10));
     drop(tx);
     actor.join().unwrap();
@@ -2678,4 +2681,124 @@ async fn a_durable_purge_forks_only_its_graphs_and_keeps_referenced_bytes() {
     }
     assert!(forks[0] > 0 && forks[0] < 64, "{forks:?}");
     assert_eq!(forks[0], forks[1], "a purge forks only the graphs it names");
+}
+
+/// The slot directory of `name` in the store at `dir`, moved out of reach until dropped.
+struct Unreachable {
+    slot: std::path::PathBuf,
+    aside: std::path::PathBuf,
+}
+
+impl Unreachable {
+    fn new(dir: &Directory, name: &str) -> Self {
+        let name = oxrdf::Term::from(oxrdf::NamedNode::new(name).unwrap());
+        // No graph was dropped, so a graph's position is its slot.
+        let slot = Graph::open(&dir.0)
+            .unwrap()
+            .named_graph_index(&name)
+            .unwrap();
+        let slot = dir.0.join("named").join(slot.to_string());
+        Self {
+            aside: dir.0.join("aside"),
+            slot,
+        }
+    }
+
+    fn take_away(&self) {
+        std::fs::rename(&self.slot, &self.aside).unwrap();
+    }
+
+    fn put_back(&self) {
+        std::fs::rename(&self.aside, &self.slot).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
+    const OTHER: &str = "https://pod.example/c/other";
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    c.create_child(PARENT, OTHER, meta("other")).await.unwrap();
+    drop(c);
+
+    for (lost, container) in [(CHILD, false), (PARENT, true)] {
+        let files = Unreachable::new(&dir, lost);
+        let c = dir.open();
+        files.take_away();
+        let mut errors = vec![
+            c.get_meta(lost).await.unwrap_err(),
+            c.put_meta(lost, meta("refused")).await.unwrap_err(),
+            c.read_plan(lost, &[]).await.map(drop).unwrap_err(),
+        ];
+        if container {
+            errors.push(c.list_children(PARENT).await.unwrap_err());
+            errors.push(c.list_children_within(PARENT, 1 << 20).await.unwrap_err());
+            errors.push(
+                c.create_child(PARENT, "https://pod.example/c/new", meta("new"))
+                    .await
+                    .map(drop)
+                    .unwrap_err(),
+            );
+        }
+        for error in errors {
+            assert!(
+                matches!(error, SparqError::Backend(ref e) if e.contains("could not be opened")),
+                "{error:?}"
+            );
+        }
+        // The actor goes on serving everything else, and the instance stays ready.
+        assert_eq!(c.get_meta(OTHER).await.unwrap(), meta("other"));
+        c.put_meta(OTHER, meta("other")).await.unwrap();
+        assert!(!c.lifecycle().has_stopped());
+        // Once its files are readable again, so is the resource, without a restart.
+        files.put_back();
+        let expected = if container { "parent" } else { "child" };
+        assert_eq!(c.get_meta(lost).await.unwrap(), meta(expected));
+        c.put_meta(lost, meta(expected)).await.unwrap();
+        drop(c);
+    }
+    let c = dir.open();
+    let mut children = c.list_children(PARENT).await.unwrap();
+    children.sort();
+    assert_eq!(children, [CHILD, OTHER]);
+}
+
+#[tokio::test]
+async fn readiness_fails_once_the_graph_actor_has_stopped() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let c = EmbeddedSparqClient::in_memory().unwrap();
+    let store = CompositeStore::new(c.clone(), InMemoryBlobStore::new());
+    let lifecycle = Store::lifecycle(&store);
+    let mut cfg = crate::lws::LwsConfig::new("http://h");
+    cfg.open = true;
+    let lws = crate::lws::router(store, cfg).await.unwrap();
+    let layered = crate::app::with_overload_layers_over_store(
+        lws.clone(),
+        crate::app::OverloadConfig::new(8, None),
+        Default::default(),
+        lifecycle,
+    );
+    let probe = |app: &axum::Router, path: &'static str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request);
+        async { answer.await.unwrap().status() }
+    };
+    for app in [&lws, &layered] {
+        assert_eq!(probe(app, "/readyz").await, StatusCode::OK);
+    }
+    let error = c
+        .dispatch(|_| -> Result<(), SparqError> { panic!("a job panicked") })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SparqError::Backend(ref e) if e == ACTOR_STOPPED));
+    for app in [&lws, &layered] {
+        assert_eq!(probe(app, "/readyz").await, StatusCode::SERVICE_UNAVAILABLE);
+        // The process is up: it is not for the liveness probe to say it cannot serve.
+        assert_eq!(probe(app, "/livez").await, StatusCode::OK);
+    }
 }

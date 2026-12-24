@@ -101,12 +101,17 @@ updates also return `Ok(false)`. Forks and rebuilt indexes start without bounds.
 `(Term, NamedGraph)`; `NamedGraph` derefs to `Graph`, so write `&**g` where a
 `&Graph` value is needed) or `graph.named_graph(&name)`. A store's named graph opens
 its slot (layout check, swap recovery, log replay) on first access, so `Graph::open`
-reads only the manifest and its cost does not grow with the number of named graphs.
-Names and `named_graph_index` never open a slot. Dereferencing a slot that cannot open
-panics and stops durable writes until reopen; `NamedGraph::try_graph()` returns that
-error instead, and `is_open()` reports whether a slot has opened. `compact`, `vacuum`,
-`save` and a full `fork` open every slot first. Undeclared slot residue is removed by an
-open only when no declared slot is still unopened, and by a compaction rewrite.
+reads the manifest and does no file work per named graph.
+Names and `named_graph_index` never open a slot; `NamedGraph::is_open()` reports whether one
+has opened. A slot that cannot open fails alone: it stays unopened, the next access tries it
+again, writes to it are refused before anything is logged, and the rest of the store stays
+usable. `NamedGraph::try_graph()`, `graph.try_named_graph(&name)` and
+`graph.for_named_graphs_with_prefix` (which passes a `&NamedGraph`) let you handle that error;
+`named_graph(&name)` and dereferencing a `NamedGraph` panic. Call `graph.open_all_named()?`
+to open every slot now, and before `snapshot` or a `TransactionManager`, which read them all
+and cannot return an error; `graph.try_fork()?` is `fork` with that error. `compact`, `vacuum` and `save` open every slot
+themselves and return the error. A store with no unopened slot removes undeclared slot
+residue as it opens; otherwise `compact` or `vacuum` removes it.
 Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
@@ -164,7 +169,8 @@ slot directories and manifest changes before truncating the journal. The first l
 checkpoint on an older manifest writes a version-3 image. Later layout checkpoints
 append slot changes and fold history once the manifest grows beyond a bounded share of the
 live image. Compaction folds manifest history on rewrite and packs eligible small named
-graphs while preserving their dictionary IDs. When the outside lock is held, compaction
+graphs while preserving their dictionary IDs. A rewritten base, with every named graph in it, is
+opened and checked in staging before it replaces the old one; if that fails the store is unchanged. When the outside lock is held, compaction
 can also migrate full bases in a clean image and preserve the permutation encoding of
 bases that stay full. For downgrade,
 open the store with the current build and call `save` into a fresh directory.

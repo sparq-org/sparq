@@ -1721,7 +1721,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 // BNODE(): a fresh blank node per call.
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                fresh_bnode(occupied, format_args!("{BNODE_PREFIX}{n}"))
+                fresh_bnode(occupied, format_args!("{BNODE_PREFIX}{n}"))?
             } else {
                 // Equal arguments within one solution share a blank node.
                 match string_literal(&ev(0)?) {
@@ -1730,7 +1730,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                         fresh_bnode(
                             occupied,
                             format_args!("{BNODE_PREFIX}{scope:x}r{idx}h{:016x}", fx64(&s)),
-                        )
+                        )?
                     }
                     None => Value::Error,
                 }
@@ -2684,14 +2684,17 @@ pub(super) fn now_lexical() -> String {
 /// SPARQL 1.1 §17.4.2.9 requires freshness before either term comparison or
 /// ID lookup. Neither base format contains '_', so retries for different
 /// bases stay disjoint. Identical BNODE(str) calls repeat the same search.
-fn fresh_bnode(occupied: &view::BlankNodes, base: std::fmt::Arguments<'_>) -> Value {
+fn fresh_bnode(
+    occupied: &view::BlankNodes,
+    base: std::fmt::Arguments<'_>,
+) -> Result<Value, String> {
     let mut term = Term::BlankNode(BlankNode::new_unchecked(base.to_string()));
     let mut suffix = 0u64;
-    while occupied.contains(&term) {
+    while occupied.contains(&term)? {
         term = Term::BlankNode(BlankNode::new_unchecked(format!("{base}_{suffix}")));
         suffix += 1;
     }
-    Value::Term(term)
+    Ok(Value::Term(term))
 }
 
 /// 64-bit FxHash of a string (label material for BNODE(str)).

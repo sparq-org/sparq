@@ -122,7 +122,7 @@ fn lazy_effect_resolution_matches_eager_sequences() {
                     _ => UpdateEffect::Create(term(&format!("g{}", id % 6))),
                 });
             }
-            let lazy = resolve_effect_ops(&graph, &effects);
+            let lazy = resolve_effect_ops(&graph, &effects).unwrap();
             let eager = eager_effect_ops(&graph, &effects);
             prop_assert_eq!(
                 &lazy,
@@ -159,7 +159,7 @@ fn delta_only_parent_effects_do_not_decode_slots() {
             delta(0, &[4], &[]),
         ];
         crate::dataset::TRIPLE_DECODES.with(|count| count.set(0));
-        let ops = resolve_effect_ops(&graph, &effects);
+        let ops = resolve_effect_ops(&graph, &effects).unwrap();
         let decodes = crate::dataset::TRIPLE_DECODES.with(|count| count.get());
         assert_eq!(
             decodes, 0,
@@ -171,7 +171,7 @@ fn delta_only_parent_effects_do_not_decode_slots() {
         crate::dataset::TRIPLE_DECODES.with(|count| count.set(0));
         let mut clearing = effects;
         clearing.push(UpdateEffect::Clear(target(1)));
-        resolve_effect_ops(&graph, &clearing);
+        resolve_effect_ops(&graph, &clearing).unwrap();
         assert_eq!(
             crate::dataset::TRIPLE_DECODES.with(|count| count.get()),
             1,

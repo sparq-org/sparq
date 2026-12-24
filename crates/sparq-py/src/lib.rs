@@ -58,6 +58,12 @@ use spargebra::Query;
 mod arrow_export;
 mod term_render;
 
+/// A store opened with all its named graphs, so that one that cannot be opened raises `OSError`
+/// from the open rather than failing a later call.
+fn with_named_open(graph: CoreGraph) -> std::io::Result<CoreGraph> {
+    graph.open_all_named().map(|()| graph)
+}
+
 /// Map an engine `Err(String)` (parse/eval failure) to a Python `ValueError`.
 fn engine_err(e: String) -> PyErr {
     PyValueError::new_err(e)
@@ -358,7 +364,7 @@ impl Graph {
     #[staticmethod]
     fn open(py: Python<'_>, dir: std::path::PathBuf) -> PyResult<Graph> {
         let inner = py
-            .detach(|| CoreGraph::open(&dir))
+            .detach(|| CoreGraph::open(&dir).and_then(with_named_open))
             .map_err(|e| PyIOError::new_err(format!("cannot open {}: {e}", dir.display())))?;
         Ok(Graph { inner, text: None })
     }
@@ -370,7 +376,7 @@ impl Graph {
     #[staticmethod]
     fn open_read_only(py: Python<'_>, dir: std::path::PathBuf) -> PyResult<Graph> {
         let inner = py
-            .detach(|| CoreGraph::open_read_only(&dir))
+            .detach(|| CoreGraph::open_read_only(&dir).and_then(with_named_open))
             .map_err(|e| PyIOError::new_err(format!("cannot open {}: {e}", dir.display())))?;
         Ok(Graph { inner, text: None })
     }

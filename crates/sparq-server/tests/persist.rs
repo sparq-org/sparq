@@ -856,3 +856,42 @@ async fn admin_compact_on_in_memory_server_is_409() {
     assert_eq!(post_compact(&cl, &s.base, None).await, 409, "in-memory server has nothing to compact");
     s.stop().await;
 }
+
+/// A named graph whose files do not open is a startup error naming its directory, not a panic,
+/// and the persist dir is left as it was: once the files are readable again the server boots
+/// with every graph.
+#[tokio::test]
+async fn a_damaged_named_graph_is_a_startup_error() {
+    let scratch = ScratchDir::new();
+    let cl = reqwest::Client::new();
+    let s = Server::start(persist_config(scratch.path())).await;
+    for i in 0..3 {
+        let ins = format!(
+            "INSERT DATA {{ GRAPH <http://ex/g{i}> {{ <http://ex/s> <http://ex/p> {i} }} }}"
+        );
+        assert_eq!(post_update(&cl, &s.base, &ins).await, 204);
+    }
+    s.stop().await;
+
+    let slot = scratch.path().join("named").join("1");
+    let moved = scratch.path().with_extension("moved-slot");
+    std::fs::rename(&slot, &moved).unwrap();
+    std::fs::create_dir(&slot).unwrap();
+    let err = match AppState::try_with_config(Graph::new(), persist_config(scratch.path())) {
+        Ok(_) => panic!("a store with a damaged named graph must not boot"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("opening persist dir") && err.contains(&slot.display().to_string()),
+        "{err}"
+    );
+
+    std::fs::remove_dir_all(&slot).unwrap();
+    std::fs::rename(&moved, &slot).unwrap();
+    let s = Server::start(persist_config(scratch.path())).await;
+    assert_eq!(
+        count_rows(&cl, &s.base, "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }").await,
+        3
+    );
+    s.stop().await;
+}

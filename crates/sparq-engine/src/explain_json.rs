@@ -247,12 +247,16 @@ pub fn explain_plan(graph: &Graph, sparql: &str) -> Result<PlanNode, String> {
     let (query, version) = crate::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
     let prepared = crate::PreparedQuery::from_query_with_versions(query, version)?;
     let q = prepared.query();
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (_, pattern) = query_form_pattern(q);
-    Ok(plan_from_pattern(PlanGraphs::new(graph), &pattern, matches!(q, Query::Ask { .. })))
+    plan_from_pattern(
+        PlanGraphs::new(graph),
+        &pattern,
+        matches!(q, Query::Ask { .. }),
+    )
 }
 
 /// Builds a structured plan tree AND executes the query (SELECT / ASK only),
@@ -268,8 +272,8 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
     let (query, version) = crate::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
     let prepared = crate::PreparedQuery::from_query_with_versions(query, version)?;
     let q = prepared.query();
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     if !matches!(q, Query::Select { .. } | Query::Ask { .. }) {
@@ -301,7 +305,11 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
 /// cardinality estimate to conjunctive nodes (the only operators the planner sizes)
 /// — the same estimate the text EXPLAIN prints, computed by replaying the planner
 /// (`exec::bgp_estimate`).
-fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPattern, capped: bool) -> PlanNode {
+fn plan_from_pattern(
+    graphs: PlanGraphs<'_>,
+    p: &spargebra::algebra::GraphPattern,
+    capped: bool,
+) -> Result<PlanNode, String> {
     use spargebra::algebra::GraphPattern as G;
     if exec::is_conjunctive(p) {
         let mut operator = exec::trace_label(p, !capped);
@@ -312,19 +320,21 @@ fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPatter
                 None
             }
         };
-        return PlanNode {
+        return Ok(PlanNode {
             operator,
             estimated,
             actual: None,
             nanos: None,
             q_error: None,
             children: Vec::new(),
-        };
+        });
     }
     let label = exec::trace_label(p, !capped);
     let (first, second) = crate::explain::capped_inputs(p, capped);
     let children = match p {
-        G::Graph { name, inner } => vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))],
+        G::Graph { name, inner } => {
+            vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))?]
+        }
         G::Filter { inner, .. }
         | G::Extend { inner, .. }
         | G::Project { inner, .. }
@@ -332,21 +342,24 @@ fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPatter
         | G::Reduced { inner }
         | G::Slice { inner, .. }
         | G::OrderBy { inner, .. }
-        | G::Group { inner, .. } => vec![plan_from_pattern(graphs, inner, first)],
+        | G::Group { inner, .. } => vec![plan_from_pattern(graphs, inner, first)?],
         G::Join { left, right } | G::Union { left, right } | G::Minus { left, right }
         | G::LeftJoin { left, right, .. } => {
-            vec![plan_from_pattern(graphs, left, first), plan_from_pattern(graphs, right, second)]
+            vec![
+                plan_from_pattern(graphs, left, first)?,
+                plan_from_pattern(graphs, right, second)?,
+            ]
         }
         _ => Vec::new(),
     };
-    PlanNode {
+    Ok(PlanNode {
         operator: label,
         estimated: None,
         actual: None,
         nanos: None,
         q_error: None,
         children,
-    }
+    })
 }
 
 // ---- ANALYZE tree (reconstructed from the pre-order operator trace) ------------
