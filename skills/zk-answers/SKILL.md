@@ -403,6 +403,38 @@ The routing driver includes both native schemes alongside hidden age,
 join-absence, payment-bag and group-count. `Approved::constraints()` reports
 the matrix size. Linkable proof bytes include all digest and signature pairs.
 
+### Post-quantum exact answers
+
+Use `urn:sparq:vcq:method:exact-whir:v1` when both the issuer signatures and the
+proof's soundness must be post-quantum. It answers the same queries as the hidden
+exact method, with the same disclosures, and needs no setup.
+
+1. Issuers publish an ML-DSA-44 key and sign a registry root over their credential
+   messages: `columns::registry::issue`, `Registry::new`, `Registry::sign`. Give the
+   holder the credential and its `Registry::membership`.
+2. The verifier lists `IssuerKey::Registry { key, root }` issuers only (no mixing with
+   other key kinds) and calls `StoredRequest::create_pq`. Set `max_bytes` to
+   at least `Request::explain().encoded_bytes`; `1 << 20` covers every request.
+3. The holder reads with `StoredRequest::read_pq` and independently resolved issuers,
+   imports with `Imported::import_registry`, and presents with `present_pq`. Set
+   `Inputs::min_registry` to the smallest anonymity set you accept (zero, the
+   default, refuses): each root attests its leaf count (`Root::size`), and a small
+   root identifies the holder. The count is only the issuer's claim.
+   For holder binding, generate a fresh `registry::HolderSecret` (never derived from
+   a classic key), put `registry::holder_multikey(&secret)` in the credential and
+   pass the secret in `Inputs::holder_secrets`.
+4. The verifier calls `verify_pq` on the stored request.
+
+Compiled shapes are cached per process, so the timing of an answer can reveal that
+the holder handled the same query before. Call `pq::forget_keys()` after each
+request if that matters.
+
+For an agreement on a fixed dataset, create it with `Agreement::create_pq`, set
+`input_commitment` to its commitment and pass it in `Inputs::agreement`. Pin a
+trust list with `TrustList::pin` as usual; the holder then reads with
+`StoredRequest::read_pinned_pq`. A registry root is part of its row, so pin a new
+list for each epoch. Linkable suites are refused under this method.
+
 ### General exact queries
 
 The [v12 upgrade](#exact-bounded-answers) applies to every schema, including closed
@@ -462,7 +494,7 @@ reports physical and live rows, expression widths, result rows, answer bytes
 and the first failure. `Request::explain()` includes the full envelope in
 `encoded_bytes` and the serialized holder artifact in `setup_bytes`.
 A zero `setup_bytes` means sizing has not run, as in a plan preview or an
-early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
+early failure, or that the request is post-quantum and has no setup. Set `max_bytes` for the presentation. Admission charges 160 bytes
 per key bit in `comparison_bits`, including repeated orders, cuts and aggregate comparisons. This
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source

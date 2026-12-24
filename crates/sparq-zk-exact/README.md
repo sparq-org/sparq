@@ -46,7 +46,7 @@ The [canonical compact build](../../skills/zk-answers/references/exact-order.md#
 
 `request.subject_age(cutoff, validity_ms, accepted_snapshot_digests)?` requires one licence, one subject, one date on that subject, validity, status and holder binding. The general age ASK considers every date. The circuit checks every selected credential, the minimum count and every live pair by issuer IRI and canonical graph SHA-256, including credentials contributing no match.
 
-- `TrustList::pin(url, &issuers)` encodes a compact JSON array of arrays containing suite, issuer, method and canonical Multikey strings. Preload the exact bytes (up to 64 KiB). Check SHA-256 before decoding.
+- `TrustList::pin(url, &issuers)` encodes a compact JSON array of arrays containing suite, issuer, method and canonical Multikey strings. A registry row also carries the epoch, size, root and root signature. Preload the exact bytes (up to 64 KiB, or 128 KiB with registry rows). Check SHA-256 before decoding.
 - `validity_time` and `earliest_created` take signed Unix milliseconds. Start at validFrom or proof creation, include validUntil and exclude proof expiry. Freshness requires creation at or after the threshold.
 - `StatusPolicy` accepts one to sixteen snapshot digests. Validate the list, minimum length and recency before pinning. `Snapshot::new` binds URL, purposes, uncompressed bytes and bit length up to `Snapshot::MAX_BITS`. Up to four root entries each require an in-range zero bit from the left. Only `allow_missing` permits no entries.
 - `holder_binding: Some(vec![])` covers all issuers. A nonempty list narrows scope by issuer IRI. Every entry must name an issuer in the request, or the request is refused. Require one subject and one Multikey confidence method. Use the dedicated holder signature domains once per distinct in-scope key. Regenerate holder-binding setup artifacts. Signing can be delegated.
@@ -62,6 +62,16 @@ Use `Imported::import_linkable` and opt in with `Inputs { allow_linkable: true, 
 
 The proof value appends each big-endian field digest and fixed-width signature in increasing digest order. Agreements use the same order. The verifier checks each signature and binds the exact pairs to the request.
 The circuit folds the recomputed digests into the public input and retains the fresh dataset commitment, all requested checks and the same holder setup validation.
+
+## Post-quantum method
+
+`urn:sparq:vcq:method:exact-whir:v1` proves the same exact relation without Groth16 and without Baby Jubjub issuer signatures. Soundness and zero knowledge rest on hash functions only: a blinded Spartan sumcheck and a hiding WHIR commitment ([`sparq-whir`](../sparq-whir/README.md)) in the Johnson-bound regime. The zero knowledge of masked WHIR rests on its library's analysis, without a published proof. There is no setup: holder and verifier each compile the request shape, and the verification key is a digest of those matrices and the proof parameters.
+
+Each issuer is an ML-DSA-44 key with a signed Poseidon2 registry root (`IssuerKey::Registry { key, root }`). The verifier checks the root signature natively. Each live slot proves membership of its private credential message under one listed root, so no signature is revealed and presentations do not link beyond the leaves under that root. The dataset commitment is a Poseidon2 hash with a uniform field blinder. Holder binding uses a hash holder key (`registry::holder_multikey` of a `registry::HolderSecret`, passed in `Inputs::holder_secrets`); the proof shows knowledge of its preimage. Never derive that secret from a discrete-log key. Each signed root attests its leaf count; the holder must set `Inputs::min_registry`, the smallest anonymity set it accepts, and proving is refused while it is zero. The count is the issuer's claim: an issuer can add leaves that belong to nobody. Reusable agreements use `Agreement::create_pq` and trust lists use `StoredRequest::read_pinned_pq`; neither kind mixes with its classic counterpart. Linkable suites are refused.
+
+Issue with `columns::registry::issue`, build a `Registry`, sign its root and hand the holder a `Membership`. The holder calls `Imported::import_registry`. Use `StoredRequest::create_pq`, `read_pq`, `present_pq` and `verify_pq`, or `pq::prove` and `pq::verify` directly. Proofs have one fixed length per shape. They are much larger than Groth16 proofs. Set `max_bytes` to at least `Request::explain().encoded_bytes`; `1 << 20`, the largest presentation, covers every request.
+
+Both methods refuse circuits above the same size limit, before expanding any row. Compiled shapes stay in a process-wide cache, keyed by query and parameters and bounded by count and size. A later request of a cached shape is answered faster, so its timing can reveal that the holder handled that query before. Call `pq::forget_keys()` after each request if that matters.
 
 ## Setup and trust model
 
@@ -101,17 +111,9 @@ The portable prover chooses window widths from public bases, batches doublings, 
 
 ## 📚 Exchange and disclosures
 
-Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?` or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, slot, select)`. Authenticate the origin independently. Selection authorizes local processing.
-Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }` with an absolute Unix second. Only a complete, self-verified candidate reaches `confirm(request, evidence)`. Return true to allow disclosure. Decline with `None` before wallet lookup.
-Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only `Acceptance::session`.
-The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft UTC seconds are inclusive.
-The comparison adapter uses one bearer and half-open windows. Companion registration under VCQ-AUT-1 remains open.
+Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?` or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, slot, select)`. Authenticate the origin independently. Selection authorizes local processing. Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }` with an absolute Unix second. Only a complete, self-verified candidate reaches `confirm(request, evidence)`. Return true to allow disclosure. Decline with `None` before wallet lookup. Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only `Acceptance::session`. The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft UTC seconds are inclusive. The comparison adapter uses one bearer and half-open windows. Companion registration under VCQ-AUT-1 remains open.
 
-The hidden method’s target disclosure is request, answer, result kind and fact of presentation. The presentation carries the full pinned list. Agreed commitments link exchanges.
-Silence or diagnostics may disclose unsupported query, checks, suite or plan, bad encoding, request, key or policy, unavailable or invalid credentials, capacity, commitment or proof failure, withheld consent, time window or deadline, origin mismatch, replay or store failure.
-Holder read, presentation and proving return only `Error::Refused`. Keep local diagnostics private.
-Schedule release at a fixed public slot allowing for cold validation. Refuse missed deadlines. Use local proving and unlinkable transport. The service gates release on its trusted clock.
-It cannot hide missed slots, external transport timing, network identity, wallet search, silence or cross-query inference.
+The hidden method’s target disclosure is request, answer, result kind and fact of presentation. The presentation carries the full pinned list. Agreed commitments link exchanges. Silence or diagnostics may disclose unsupported query, checks, suite or plan, bad encoding, request, key or policy, unavailable or invalid credentials, capacity, commitment or proof failure, withheld consent, time window or deadline, origin mismatch, replay or store failure. Holder read, presentation and proving return only `Error::Refused`. Keep local diagnostics private. Schedule release at a fixed public slot allowing for cold validation. Refuse missed deadlines. Use local proving and unlinkable transport. The service gates release on its trusted clock. It cannot hide missed slots, external transport timing, network identity, wallet search, silence or cross-query inference.
 
 ## License
 

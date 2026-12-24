@@ -1,13 +1,15 @@
 use crate::plan::{ExactQuery, Program, ResourceReport};
 use crate::{Digest, Error, Result};
-use oxrdf::NamedNode;
 use sha2::{Digest as _, Sha256};
 use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
     term::{NamedNodePattern as N, TermPattern as T, Variable},
     Query,
 };
-use sparq_merkle_suite::{columns, metadata::multikey};
+use sparq_merkle_suite::{
+    columns::{self, registry},
+    metadata::multikey,
+};
 use sparq_zk::sig::PublicKey;
 use std::sync::Arc;
 
@@ -20,6 +22,11 @@ pub const VERIFIED: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 pub enum IssuerKey {
     Hidden(PublicKey),
     Linkable(columns::link::Key),
+    /// Post-quantum hidden issuer: an ML-DSA-44 key and one root it signed.
+    Registry {
+        key: registry::Key,
+        root: registry::Root,
+    },
 }
 
 impl From<PublicKey> for IssuerKey {
@@ -37,6 +44,8 @@ pub struct Issuer {
 }
 
 /// Canonical UTF-8 JSON array of `[suite, issuer, method, Multikey]` tuples.
+/// Registry rows add `[epoch, size, root, signature]`: decimal integers, then
+/// the root and its signature in multibase, and `Multikey` is the raw key.
 /// Content is preloaded locally and carried verbatim in a presentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustList {
@@ -48,15 +57,29 @@ impl TrustList {
     pub fn pin(url: String, issuers: &[Issuer]) -> Result<Self> {
         let mut rows = vec![];
         for k in issuers {
-            let IssuerKey::Hidden(pk) = &k.key else {
-                return Err(Error::Issuer);
+            let mut row = |suite: &str, pk: String, rest: Vec<String>| {
+                let mut row = vec![suite.to_owned(), k.iri.clone(), k.method.clone(), pk];
+                row.extend(rest);
+                rows.push(row);
             };
-            rows.push([
-                columns::SUITE.to_owned(),
-                k.iri.clone(),
-                k.method.clone(),
-                multikey(pk).map_err(|_| Error::Issuer)?,
-            ]);
+            match &k.key {
+                IssuerKey::Hidden(pk) => row(
+                    columns::SUITE,
+                    multikey(pk).map_err(|_| Error::Issuer)?,
+                    vec![],
+                ),
+                IssuerKey::Linkable(_) => return Err(Error::Issuer),
+                IssuerKey::Registry { key, root } => row(
+                    registry::SUITE,
+                    crate::service::mb(key.bytes()),
+                    vec![
+                        root.epoch.to_string(),
+                        root.size.to_string(),
+                        crate::service::mb(&crate::pq::encode_field(root.root)),
+                        crate::service::mb(&root.signature),
+                    ],
+                ),
+            }
         }
         let content = serde_json::to_vec(&rows).map_err(|_| Error::Encoding)?;
         let list = Self {
@@ -71,30 +94,79 @@ impl TrustList {
     }
     pub fn resolve(&self) -> Result<Vec<Issuer>> {
         columns::url_id(&self.url).map_err(|_| Error::Issuer)?;
-        if self.content.len() > 65536 || Sha256::digest(&self.content).as_slice() != self.digest {
+        if self.content.len() > 1 << 17 || Sha256::digest(&self.content).as_slice() != self.digest {
             return Err(Error::Issuer);
         }
-        let rows: Vec<[String; 4]> =
+        let rows: Vec<Vec<String>> =
             serde_json::from_slice(&self.content).map_err(|_| Error::Issuer)?;
         if serde_json::to_vec(&rows).map_err(|_| Error::Encoding)? != self.content {
             return Err(Error::Issuer);
         }
         let mut keys = vec![];
-        for [suite, iri, method, pk] in rows {
-            if suite != columns::SUITE {
-                return Err(Error::Issuer);
-            }
-            let key = columns::parse_multikey(&pk).map_err(|_| Error::Issuer)?;
+        for row in rows {
+            let (iri, method, key) = match row.as_slice() {
+                [suite, iri, method, pk] if suite == columns::SUITE => {
+                    // Only registry rows need the larger bound.
+                    if self.content.len() > 65536 {
+                        return Err(Error::Issuer);
+                    }
+                    let key = columns::parse_multikey(pk).map_err(|_| Error::Issuer)?;
+                    (iri, method, key.into())
+                }
+                [suite, iri, method, pk, epoch, size, root, signature]
+                    if suite == registry::SUITE =>
+                {
+                    (
+                        iri,
+                        method,
+                        registry_row(method, pk, epoch, size, root, signature)?,
+                    )
+                }
+                _ => return Err(Error::Issuer),
+            };
             keys.push(Issuer {
                 schema: columns::SCHEMA,
-                iri,
-                method,
-                key: key.into(),
+                iri: iri.clone(),
+                method: method.clone(),
+                key,
             });
         }
         validate_keys(&keys)?;
         Ok(keys)
     }
+}
+
+// `validate_keys` checks the signature, method, schema and size.
+fn registry_row(
+    method: &str,
+    pk: &str,
+    epoch: &str,
+    size: &str,
+    root: &str,
+    signature: &str,
+) -> Result<IssuerKey> {
+    fn decimal<T: std::str::FromStr + ToString>(s: &str) -> Result<T> {
+        let n = s.parse::<T>().map_err(|_| Error::Issuer)?;
+        if n.to_string() != s {
+            return Err(Error::Issuer);
+        }
+        Ok(n)
+    }
+    let bytes = |s: &str| crate::service::multibase(s).map_err(|_| Error::Issuer);
+    Ok(IssuerKey::Registry {
+        key: registry::Key(bytes(pk)?.try_into().map_err(|_| Error::Issuer)?),
+        root: registry::Root {
+            method: method.into(),
+            schema: columns::SCHEMA,
+            epoch: decimal(epoch)?,
+            size: decimal(size)?,
+            root: bytes(root)?
+                .try_into()
+                .map_err(|_| Error::Issuer)
+                .and_then(|b| crate::pq::decode_field(&b).map_err(|_| Error::Issuer))?,
+            signature: bytes(signature)?,
+        },
+    })
 }
 
 // Every issuer is a required object in the signed table. Setup planning
@@ -118,7 +190,18 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
             || !match &k.key {
                 IssuerKey::Hidden(pk) => pk.is_prime_order(),
                 IssuerKey::Linkable(pk) => keys.len() == 1 && pk.valid(),
+                IssuerKey::Registry { key, root } => {
+                    root.method == k.method
+                        && root.schema == k.schema
+                        && (1..=1 << columns::registry::DEPTH).contains(&root.size)
+                        // Exact as a JSON number in the request.
+                        && root.epoch < 1 << 53
+                        && key.valid()
+                        && key.verify_root(root)
+                }
             }
+            || matches!(k.key, IssuerKey::Registry { .. })
+                != matches!(keys[0].key, IssuerKey::Registry { .. })
             || keys[..i].iter().any(|x| x.method == k.method)
         {
             return Err(Error::Issuer);
@@ -182,17 +265,23 @@ pub(crate) struct Shape {
     pub linkable: bool,
     pub holder: bool,
     pub status: bool,
+    /// Registry issuers and the transparent hash-based proof system.
+    pub pq: bool,
 }
 impl Shape {
     pub fn message_domain(&self) -> u64 {
-        if self.linkable {
+        if self.pq {
+            columns::registry::MESSAGE
+        } else if self.linkable {
             columns::link::MESSAGE
         } else {
             columns::MESSAGE
         }
     }
     pub fn statement_domain(&self) -> u64 {
-        if self.linkable {
+        if self.pq {
+            crate::pq::STATEMENT
+        } else if self.linkable {
             u64::from_be_bytes(*b"LINKSTM1")
         } else {
             crate::statement::STATEMENT
@@ -207,9 +296,11 @@ impl Shape {
         program: None,
         holder: false,
         status: false,
+        pq: false,
     };
     pub fn check(self) -> Result<Self> {
         if (1..=MAX_SLOTS as u8).contains(&self.slots)
+            && !(self.pq && self.linkable)
             && columns::capacity(self.schema).is_some()
             && !(self.schema != columns::SCHEMA && self.linkable)
             && self
@@ -569,17 +660,28 @@ impl Request {
     pub fn link_key(&self) -> Option<&columns::link::Key> {
         match &self.issuers.first()?.key {
             IssuerKey::Linkable(k) => Some(k),
-            IssuerKey::Hidden(_) => None,
+            IssuerKey::Hidden(_) | IssuerKey::Registry { .. } => None,
         }
     }
+    /// Registry issuers select the post-quantum method.
+    pub fn is_pq(&self) -> bool {
+        self.issuers
+            .first()
+            .is_some_and(|i| matches!(i.key, IssuerKey::Registry { .. }))
+    }
     pub fn method(&self) -> &'static str {
-        if self.link_key().is_some() {
+        if self.is_pq() {
+            crate::pq::METHOD
+        } else if self.link_key().is_some() {
             crate::LINKABLE_METHOD
         } else {
             crate::METHOD
         }
     }
     pub fn suite(&self) -> &'static str {
+        if self.is_pq() {
+            return columns::registry::SUITE;
+        }
         self.link_key()
             .map_or(columns::SUITE, columns::link::Key::suite)
     }
@@ -591,6 +693,9 @@ impl Request {
         }
     }
     pub(crate) fn proof_len(&self) -> usize {
+        if self.is_pq() {
+            return crate::pq::PROOF_BOUND;
+        }
         128 + self.link_key().map_or(0, |k| {
             (32 + k.signature_bytes()) * self.max_credentials as usize
         })
@@ -609,6 +714,7 @@ impl Request {
             linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
             status: self.checks.status.is_some(),
+            pq: self.is_pq(),
         }
     }
     /// Analyse the entire request, including the carried presentation budget.
@@ -684,7 +790,11 @@ impl Request {
                 }
             }
         }
-        if let Some(k) = self.input_commitment {
+        if self.is_pq() {
+            if let Some(k) = self.input_commitment {
+                let _ = crate::pq::decode_field(&k)?;
+            }
+        } else if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
         Ok(())
@@ -704,6 +814,16 @@ impl Request {
         let (plan, shape) = self.compile_plan(report)?;
         // The registered dimensions are fixed by the validated artifact.
         // Source spelling can change independently of structural equality.
+        if shape.pq {
+            // No setup: both parties compile locally, within the same size
+            // limit. A Groth16 verifier key never admits such a request.
+            if expected.is_some() {
+                return Err(Error::Plan);
+            }
+            let bytes = crate::pq::circuit_bytes(shape)?;
+            report.check("circuit bytes", bytes, crate::artifacts::MAX_ARTIFACT)?;
+            return Ok(plan);
+        }
         report.setup_bytes = if let Some((registered, fixed)) = expected {
             if registered != &shape {
                 return Err(Error::Plan);

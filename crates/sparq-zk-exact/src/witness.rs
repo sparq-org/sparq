@@ -26,6 +26,21 @@ pub struct Imported {
     date_digest: Fr,
     signature: Signature,
     native: Vec<u8>,
+    membership: Option<columns::registry::Membership>,
+    #[cfg(test)]
+    pub(crate) source: Option<Source>,
+}
+
+/// Issuance inputs of a Baby Jubjub credential, kept by tests to re-issue
+/// the same document under a registry issuer.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub schema: u64,
+    pub document: String,
+    pub method: String,
+    pub salt: [u8; 32],
+    pub times: columns::ProofTimes,
 }
 
 impl Imported {
@@ -50,6 +65,15 @@ impl Imported {
                 response: c.signature.s,
             },
             native: vec![],
+            membership: None,
+            #[cfg(test)]
+            source: Some(Source {
+                schema: c.schema,
+                document: c.document.clone(),
+                method: c.method.clone(),
+                salt: c.salt,
+                times: c.times,
+            }),
         })
     }
 
@@ -65,6 +89,43 @@ impl Imported {
             message,
             signature: Signature::default(),
             native: c.signature.clone(),
+            membership: None,
+            #[cfg(test)]
+            source: None,
+        })
+    }
+
+    /// Import a registry credential for one issuer-signed root that lists it.
+    /// The holder checks the message signature, the path and the root signature.
+    pub fn import_registry(
+        c: &columns::registry::Credential,
+        root: &columns::registry::Root,
+        membership: &columns::registry::Membership,
+    ) -> Result<Self> {
+        let (opening, message) = columns::registry::open(c).map_err(|_| Error::Credential)?;
+        if root.method != c.method
+            || root.schema != c.schema
+            || membership.index >= root.size
+            || membership.root(message) != root.root
+            || !c.key.verify_root(root)
+        {
+            return Err(Error::Credential);
+        }
+        Ok(Self {
+            date_digest: opening.date_digest(),
+            opening,
+            method: c.method.clone(),
+            key: IssuerKey::Registry {
+                key: c.key.clone(),
+                root: root.clone(),
+            },
+            salt: columns::limbs(&c.salt),
+            message,
+            signature: Signature::default(),
+            native: vec![],
+            membership: Some(membership.clone()),
+            #[cfg(test)]
+            source: None,
         })
     }
 }
@@ -93,14 +154,15 @@ pub(crate) fn decode<T: CanonicalDeserialize + CanonicalSerialize>(bytes: &[u8])
 }
 
 /// Private agreement opening. Persist it only for explicit reuse of the same
-/// ordered dataset. The scalar is canonical big-endian.
+/// ordered dataset. The blinder is canonical big-endian: a Baby Jubjub scalar,
+/// or a field element for the post-quantum method.
 #[derive(Clone)]
 pub struct Agreement {
     pub commitment: Digest,
     blinder: zeroize::Zeroizing<Digest>,
 }
 impl Agreement {
-    pub fn create(selection: &[&Imported]) -> Result<Self> {
+    fn distinct(selection: &[&Imported]) -> Result<()> {
         if selection.len() > crate::admission::MAX_SLOTS {
             return Err(Error::Capacity);
         }
@@ -111,6 +173,40 @@ impl Agreement {
             }) {
                 return Err(Error::Credential);
             }
+        }
+        Ok(())
+    }
+    /// Post-quantum agreement: a hash commitment to the ordered registry
+    /// messages, reusable only by the post-quantum method.
+    pub fn create_pq(selection: &[&Imported]) -> Result<Self> {
+        Self::distinct(selection)?;
+        if selection.iter().any(|c| c.membership.is_none()) {
+            return Err(Error::Credential);
+        }
+        let r = Fr::rand(&mut OsRng);
+        let messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
+        let k = crate::pq::commit(&messages, r, columns::registry::MESSAGE);
+        Ok(Self {
+            commitment: crate::pq::encode_field(k),
+            blinder: zeroize::Zeroizing::new(crate::pq::encode_field(r)),
+        })
+    }
+    pub fn restore_pq(commitment: Digest, blinder: Digest) -> Result<Self> {
+        crate::pq::decode_field(&commitment).map_err(|_| Error::Commitment)?;
+        let value = Self {
+            commitment,
+            blinder: zeroize::Zeroizing::new(blinder),
+        };
+        value.field()?;
+        Ok(value)
+    }
+    fn field(&self) -> Result<Fr> {
+        crate::pq::decode_field(&self.blinder).map_err(|_| Error::Commitment)
+    }
+    pub fn create(selection: &[&Imported]) -> Result<Self> {
+        Self::distinct(selection)?;
+        if selection.iter().any(|c| c.membership.is_some()) {
+            return Err(Error::Credential);
         }
         let r = Scalar::rand(&mut OsRng);
         let mut messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
@@ -162,6 +258,12 @@ pub struct Inputs<'a> {
     pub keys: &'a [sig::SecretKey],
     pub snapshots: &'a [crate::Snapshot],
     pub agreement: Option<&'a Agreement>,
+    /// Post-quantum holder secrets, kept apart from the discrete-log keys.
+    pub holder_secrets: &'a [columns::registry::HolderSecret],
+    /// Post-quantum method: refuse any listed registry root that attests
+    /// fewer leaves than this. The default of zero refuses every request, so
+    /// that each holder chooses a floor. The leaf count is the issuer's claim.
+    pub min_registry: u32,
 }
 
 impl Relation {
@@ -185,6 +287,7 @@ impl Relation {
         let holder_message = sparq_zk::poseidon2::hash(&[crate::statement::HOLDER.into(), hi, lo]);
         let mut signed = vec![];
         let mut messages = vec![];
+        let pq = req.is_pq();
         for (slot, c) in slots.iter_mut().zip(selected) {
             let o = &c.opening;
             slot.selected = true;
@@ -229,11 +332,28 @@ impl Relation {
                 slot.issuer = pk.0;
                 slot.signature = c.signature.clone();
             }
+            if let IssuerKey::Registry { key, .. } = &c.key {
+                let m = c.membership.as_ref().ok_or(Error::Credential)?;
+                slot.key_words = key.words();
+                slot.registry_index = m.index;
+                slot.registry_path = m.siblings;
+            }
             slot.times = o.times.map(columns::time_code);
             if let Some(k) = o.holder {
                 slot.holder = [k.0.x, k.0.y];
             }
-            if req.checks.binds(&o.issuer) {
+            if req.checks.binds(&o.issuer) && pq {
+                let pk = o.holder.ok_or(Error::Credential)?;
+                if !signed.contains(&pk) {
+                    let key = inputs
+                        .holder_secrets
+                        .iter()
+                        .find(|k| columns::registry::holder_key(k) == pk)
+                        .ok_or(Error::Credential)?;
+                    slot.holder_secret = key.value();
+                    signed.push(pk);
+                }
+            } else if req.checks.binds(&o.issuer) {
                 let pk = o.holder.ok_or(Error::Credential)?;
                 if !signed.contains(&pk) {
                     let key = inputs
@@ -268,16 +388,30 @@ impl Relation {
                 slot.status_digest = columns::entries_digest(&o.entries);
             }
         }
-        let blinder = match (req.input_commitment, inputs.agreement) {
-            (None, None) => Scalar::rand(&mut OsRng),
-            (Some(k), Some(a)) if k == a.commitment => a.scalar()?,
-            _ => return Err(Error::Commitment),
+        if req.input_commitment != inputs.agreement.map(|a| a.commitment) {
+            return Err(Error::Commitment);
+        }
+        let domain = req.shape_for(plan).message_domain();
+        let mut blinder = Scalar::default();
+        let mut pq_blinder = Fr::default();
+        let mut commitment = Default::default();
+        let mut pq_commitment = Fr::default();
+        let bytes: Vec<u8> = if pq {
+            pq_blinder = match inputs.agreement {
+                None => Fr::rand(&mut OsRng),
+                Some(a) => a.field()?,
+            };
+            pq_commitment = crate::pq::commit(&messages, pq_blinder, domain);
+            crate::pq::encode_field(pq_commitment).to_vec()
+        } else {
+            blinder = match inputs.agreement {
+                None => Scalar::rand(&mut OsRng),
+                Some(a) => a.scalar()?,
+            };
+            commitment = commit(&messages, blinder, domain);
+            encode(&commitment)
         };
-        let commitment = commit(&messages, blinder, req.shape_for(plan).message_domain());
-        if req
-            .input_commitment
-            .is_some_and(|k| encode(&commitment) != k)
-        {
+        if req.input_commitment.is_some_and(|k| bytes != k) {
             return Err(Error::Commitment);
         }
         let release = if let Some(p) = &plan.program {
@@ -288,17 +422,24 @@ impl Relation {
             Default::default()
         };
         let mut statement = Statement::new(req, plan, answer, commitment, release);
+        statement.pq_commitment = pq_commitment;
         if statement.shape.linkable {
             statement.bind_revealed(messages, &revealed_pairs(selected));
         }
         for slot in &mut slots[..selected.len()] {
             slot.authorization = statement.keys[slot.index];
         }
-        Ok(Self {
+        let relation = Self {
             statement,
             slots,
             blinder,
-        })
+            pq_blinder,
+        };
+        #[cfg(test)]
+        if !pq {
+            crate::tests::registry::parity(req, selected, inputs, &relation);
+        }
+        Ok(relation)
     }
     #[cfg(test)]
     pub(crate) fn assignment(self) -> Result<Vec<Fr>> {
@@ -434,6 +575,35 @@ fn revealed_pairs(selected: &[&Imported]) -> Vec<u8> {
     bytes
 }
 
+/// Check the same signed fields locally before running a prover.
+pub(crate) fn precheck(req: &Request, selected: &[&Imported]) -> Result<()> {
+    for (i, c) in selected.iter().enumerate() {
+        let o = &c.opening;
+        let [from, until, created, expires] = o.times;
+        if selected[..i]
+            .iter()
+            .any(|p| p.opening.issuer == o.issuer && p.opening.graph_digest == o.graph_digest)
+            || req
+                .checks
+                .earliest_created
+                .is_some_and(|t| created.is_none_or(|v| v < t))
+            || req.checks.validity_time.is_some_and(|t| {
+                from.or(created).is_none_or(|v| v > t)
+                    || until.is_some_and(|v| v < t)
+                    || expires.is_some_and(|v| v <= t)
+            })
+            || req
+                .checks
+                .status
+                .as_ref()
+                .is_some_and(|p| !p.allow_missing && o.entries.is_empty())
+        {
+            return Err(Error::Credential);
+        }
+    }
+    Ok(())
+}
+
 impl Approved {
     /// Local evidence only. Selection permits wallet access. Consent
     /// follows successful proving and self-verification. Use the scheduled
@@ -508,31 +678,7 @@ impl Approved {
         selected: &[&Imported],
         inputs: &Inputs<'_>,
     ) -> Result<Evidence> {
-        // Check the same signed fields locally before running the prover.
-        for (i, c) in selected.iter().enumerate() {
-            let o = &c.opening;
-            let [from, until, created, expires] = o.times;
-            if selected[..i]
-                .iter()
-                .any(|p| p.opening.issuer == o.issuer && p.opening.graph_digest == o.graph_digest)
-                || req
-                    .checks
-                    .earliest_created
-                    .is_some_and(|t| created.is_none_or(|v| v < t))
-                || req.checks.validity_time.is_some_and(|t| {
-                    from.or(created).is_none_or(|v| v > t)
-                        || until.is_some_and(|v| v < t)
-                        || expires.is_some_and(|v| v <= t)
-                })
-                || req
-                    .checks
-                    .status
-                    .as_ref()
-                    .is_some_and(|p| !p.allow_missing && o.entries.is_empty())
-            {
-                return Err(Error::Credential);
-            }
-        }
+        precheck(req, selected)?;
         let relation = Relation::select(req, plan, selected, inputs)?;
         let answer = relation.statement.answer;
         let select = relation.statement.release.select.clone();

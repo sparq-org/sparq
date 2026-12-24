@@ -21,17 +21,28 @@ const VC: &str = "https://www.w3.org/2018/credentials#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 pub(crate) const MAX_PRESENTATION: usize = 1 << 20;
-const MAX_REQUEST: usize = 65536;
+/// Request bytes and quads. A registry entry carries an ML-DSA key, a root
+/// signature and four more quads, so sixteen of them need the larger bounds.
+const fn request_bounds(pq: bool) -> (usize, usize) {
+    if pq {
+        (1 << 17, 320)
+    } else {
+        (1 << 16, 256)
+    }
+}
 
-fn mb(b: &[u8]) -> String {
+pub(crate) fn mb(b: &[u8]) -> String {
     format!("u{}", URL_SAFE_NO_PAD.encode(b))
 }
 fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or(Error::Encoding)
 }
 fn raw(v: &Value) -> Result<Vec<u8>> {
+    multibase(text(v)?)
+}
+pub(crate) fn multibase(s: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
-        .decode(text(v)?.strip_prefix('u').ok_or(Error::Encoding)?)
+        .decode(s.strip_prefix('u').ok_or(Error::Encoding)?)
         .map_err(|_| Error::Encoding)
 }
 fn digest(v: &Value) -> Result<Digest> {
@@ -139,6 +150,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
                     (multikey(pk).map_err(|_| Error::Issuer)?, "Multikey")
                 }
                 crate::IssuerKey::Linkable(pk) => (mb(pk.bytes()), "NativeIssuerKey"),
+                crate::IssuerKey::Registry { key, .. } => (mb(key.bytes()), "RegistryIssuerKey"),
             };
             emit("_:r", VCQ, "trustedIssuers", node.clone());
             emit(&node, RDF, "type", format!("<{VCQ}IssuerKeys>"));
@@ -151,13 +163,46 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
                 "type",
                 format!(
                     "<{}{key_type}>",
-                    if r.link_key().is_some() { VCQ } else { SEC }
+                    if r.link_key().is_some() || r.is_pq() {
+                        VCQ
+                    } else {
+                        SEC
+                    }
                 ),
             );
             emit(&vm, SEC, "controller", format!("<{}>", k.iri));
             emit(&vm, SEC, "publicKeyMultibase", typed(&pk, SEC, "multibase"));
-            trusted.push(json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
-            "verificationMethod":[{"id":k.method,"type":key_type,"controller":k.iri,"publicKeyMultibase":pk}]}));
+            let mut entry = json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
+            "verificationMethod":[{"id":k.method,"type":key_type,"controller":k.iri,"publicKeyMultibase":pk}]});
+            if let crate::IssuerKey::Registry { root, .. } = &k.key {
+                // The signed root is state of the key, so it sits on the key object.
+                let method = &mut entry["verificationMethod"][0];
+                let digest = mb(&crate::pq::encode_field(root.root));
+                emit(&vm, VCQ, "registryRoot", typed(&digest, SEC, "multibase"));
+                emit(
+                    &vm,
+                    VCQ,
+                    "registryEpoch",
+                    typed(&root.epoch.to_string(), XSD, "nonNegativeInteger"),
+                );
+                emit(
+                    &vm,
+                    VCQ,
+                    "registrySize",
+                    typed(&root.size.to_string(), XSD, "nonNegativeInteger"),
+                );
+                emit(
+                    &vm,
+                    VCQ,
+                    "registrySignature",
+                    typed(&mb(&root.signature), SEC, "multibase"),
+                );
+                method["registryRoot"] = digest.into();
+                method["registryEpoch"] = root.epoch.into();
+                method["registrySize"] = root.size.into();
+                method["registrySignature"] = mb(&root.signature).into();
+            }
+            trusted.push(entry);
         }
     }
     let mut doc = json!({"@context":CTX,"type":"QueryRequest","query":r.query,"trustedIssuers":trusted,
@@ -215,15 +260,16 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     }
     let bytes = crate::compact_json(&doc).into_bytes();
 
-    if bytes.len() > MAX_REQUEST {
+    let (max_bytes, max_quads) = request_bounds(r.is_pq());
+    if bytes.len() > max_bytes {
         return Err(Error::Capacity);
     }
     let canonical = canonicalize_nquads_bounded(
         &rdf,
         &CanonicalizationLimits {
-            max_input_bytes: 4 * MAX_REQUEST,
-            max_output_bytes: 4 * MAX_REQUEST,
-            max_quads: 256,
+            max_input_bytes: 4 * max_bytes,
+            max_output_bytes: 4 * max_bytes,
+            max_quads,
             max_hndq_calls: 4000,
             max_permutation_steps: 20000,
         },
@@ -438,17 +484,20 @@ impl StoredRequest {
     }
 
     fn profile_document(bytes: &[u8]) -> Result<Value> {
-        if bytes.len() > MAX_REQUEST {
+        if bytes.len() > request_bounds(true).0 {
             return Err(Error::Capacity);
         }
         let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
         let Some([method]) = doc["proofMethod"].as_array().map(Vec::as_slice) else {
             return Err(Error::Encoding);
         };
+        if bytes.len() > request_bounds(method["method"] == crate::pq::METHOD).0 {
+            return Err(Error::Capacity);
+        }
         if doc["type"] != "QueryRequest"
             || !matches!(
                 method["method"].as_str(),
-                Some(crate::METHOD | crate::LINKABLE_METHOD)
+                Some(crate::METHOD | crate::LINKABLE_METHOD | crate::pq::METHOD)
             )
             || method["parameters"]["profile"] != PROFILE
         {
@@ -581,6 +630,16 @@ impl StoredRequest {
             input_commitment,
             query: text(&doc["query"])?.into(),
         };
+        // The post-quantum key is a digest of locally compiled matrices.
+        // Reject non-canonical bytes before any local compilation.
+        let pin = if r.is_pq() {
+            if request_bytes(&r)?.0 != bytes {
+                return Err(Error::Encoding);
+            }
+            crate::pq::verification_key(&r)?
+        } else {
+            pin
+        };
         r.check_fields(pin)?;
         let (canonical, digest) = request_bytes(&r)?;
         if canonical != bytes {
@@ -638,9 +697,19 @@ impl StoredRequest {
         slot: &ReleaseSlot<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
+        self.release(slot, || {
+            holder.prepare_many(&self.request, origin, wallet, inputs, select)
+        })
+    }
+
+    fn release(
+        &self,
+        slot: &ReleaseSlot<'_>,
+        prove: impl FnOnce() -> Result<Evidence>,
+    ) -> Result<Vec<u8>> {
         let r = &self.request;
         slot.window(r)?;
-        let evidence = holder.prepare_many(r, origin, wallet, inputs, select)?;
+        let evidence = prove()?;
         let bytes = presentation(r, &evidence);
         if bytes.len() > r.max_bytes as usize
             || bytes.len() > MAX_PRESENTATION
@@ -658,6 +727,88 @@ impl StoredRequest {
         bytes: &[u8],
         domain: &str,
         store: &impl AcceptOnce,
+    ) -> Result<Acceptance> {
+        if self.request.is_pq() {
+            return Err(Error::Key);
+        }
+        self.accept(bytes, domain, store, |r, e| v.verify(r, e))
+    }
+
+    /// Create a post-quantum request. Its verification key is the digest of
+    /// the locally compiled matrices; there is no setup to distribute.
+    pub fn create_pq(mut r: Request, session: Digest) -> Result<Self> {
+        if !r.is_pq() {
+            return Err(Error::Key);
+        }
+        OsRng.fill_bytes(&mut r.challenge);
+        r.verification_key = crate::pq::verification_key(&r)?;
+        r.admit(r.verification_key)?;
+        let (bytes, h) = request_bytes(&r)?;
+        r.digest = h;
+        Ok(Self {
+            session: Some(session),
+            bytes,
+            request: r,
+        })
+    }
+
+    /// Holder side of [`Self::read`] for the post-quantum method: the
+    /// carried verification key must equal the locally compiled digest.
+    pub fn read_pq(bytes: &[u8], issuers: Vec<Issuer>) -> Result<Self> {
+        Self::parse(bytes, issuers, None, [0; 32])
+            .and_then(Self::only_pq)
+            .map_err(|_| Error::Refused)
+    }
+
+    /// Post-quantum counterpart of [`Self::read_pinned`].
+    pub fn read_pinned_pq(bytes: &[u8], content: Vec<u8>) -> Result<Self> {
+        Self::parse(bytes, vec![], Some(content), [0; 32])
+            .and_then(Self::only_pq)
+            .map_err(|_| Error::Refused)
+    }
+
+    fn only_pq(self) -> Result<Self> {
+        if !self.request.is_pq() {
+            return Err(Error::Refused);
+        }
+        Ok(self)
+    }
+
+    /// Post-quantum counterpart of [`Self::present_many`].
+    pub fn present_pq(
+        &self,
+        origin: &str,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        slot: ReleaseSlot<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
+        slot.run(|| {
+            self.release(&slot, || {
+                crate::pq::prove(&self.request, origin, wallet, inputs, select, |_, _| true)
+            })
+        })
+    }
+
+    /// Post-quantum counterpart of [`Self::verify`].
+    pub fn verify_pq(
+        &self,
+        bytes: &[u8],
+        domain: &str,
+        store: &impl AcceptOnce,
+    ) -> Result<Acceptance> {
+        if !self.request.is_pq() {
+            return Err(Error::Key);
+        }
+        self.accept(bytes, domain, store, crate::pq::verify)
+    }
+
+    fn accept(
+        &self,
+        bytes: &[u8],
+        domain: &str,
+        store: &impl AcceptOnce,
+        check: impl FnOnce(&Request, &Evidence) -> Result<()>,
     ) -> Result<Acceptance> {
         let session = self.session.ok_or(Error::InvalidRequest)?;
         let r = &self.request;
@@ -701,7 +852,7 @@ impl StoredRequest {
         if presentation(r, &e) != bytes {
             return Err(Error::Encoding);
         }
-        v.verify(r, &e)?;
+        check(r, &e)?;
         store.accept_once(r.challenge, r.from, r.until)?;
         Ok(Acceptance {
             session,
@@ -882,8 +1033,8 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
     let mut long = valid;
     long["query"] = "".into();
     let size = long.to_string().len();
-    long["query"] = "x".repeat(MAX_REQUEST - size).into();
+    long["query"] = "x".repeat(request_bounds(false).0 - size).into();
     assert_eq!(screen(long.to_string().as_bytes()), Ok(()));
-    long["query"] = "x".repeat(MAX_REQUEST + 1 - size).into();
+    long["query"] = "x".repeat(request_bounds(false).0 + 1 - size).into();
     assert_eq!(screen(long.to_string().as_bytes()), Err(Error::Refused));
 }

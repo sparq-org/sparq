@@ -1,0 +1,25 @@
+[package]
+name = "sparq-whir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Transparent post-quantum zero-knowledge proofs for R1CS over BN254: Spartan-style ZK sumcheck + hiding WHIR (vendored, trimmed from ProveKit 1.2.1)"
+
+[dependencies]
+# The WHIR multilinear commitment (MIT), used exactly as ProveKit 1.2.1 uses it.
+whir = { package = "provekit-whir", version = "=0.3.0", default-features = false, features = ["parallel"] }
+# Fiat-Shamir sponge (SHA-256 duplex), the same instantiation ProveKit uses.
+spongefish = "0.9.0"
+ark-bn254 = { version = "0.6", default-features = false, features = ["scalar_field"] }
+ark-ff = { version = "0.6", features = ["asm", "std"] }
+ark-std = { version = "0.6", features = ["std"] }
+ark-serialize = "0.6"
+rayon.workspace = true
+# 0.11: the digest generation spongefish's `Hash<D>` sponge is built on.
+sha2 = "0.11"
+# Reads the derived WHIR layout (see `size.rs`).
+serde_json = "1"
+# Binds that layout into the key digest, encoded as in the WHIR protocol id.
+ciborium = "0.2"

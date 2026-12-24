@@ -10,7 +10,7 @@ use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
-    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
+    registry, schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
 };
 
 #[derive(Clone, Default)]
@@ -83,6 +83,12 @@ pub struct Slot {
     pub entries: [Option<Entry>; MAX_ENTRIES],
     pub status_digest: Fr,
     pub paths: [Path; MAX_ENTRIES],
+    /// Registry issuer key words, leaf position and siblings (post-quantum).
+    pub key_words: [Fr; 2],
+    pub registry_index: u32,
+    pub registry_path: [Fr; registry::DEPTH],
+    /// Opening of the post-quantum holder commitment, for bound first slots.
+    pub holder_secret: Fr,
 }
 
 impl Slot {
@@ -109,6 +115,10 @@ impl Slot {
             entries: [None; MAX_ENTRIES],
             status_digest: Default::default(),
             paths: Default::default(),
+            key_words: Default::default(),
+            registry_index: 0,
+            registry_path: [Fr::from(0); registry::DEPTH],
+            holder_secret: Fr::from(0),
         }
     }
 
@@ -142,6 +152,8 @@ pub struct Relation {
     pub statement: Statement,
     pub slots: Vec<Slot>,
     pub blinder: Scalar,
+    /// Blinder of the post-quantum hash commitment.
+    pub pq_blinder: Fr,
 }
 
 impl Relation {
@@ -150,6 +162,7 @@ impl Relation {
             statement: Statement::blank(shape.clone()),
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
+            pq_blinder: Default::default(),
         }
     }
 }
@@ -253,9 +266,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 accepted.push((value, present));
             }
         }
-        let holder_message = x
-            .shape
-            .holder
+        let holder_message = (x.shape.holder && !x.shape.pq)
             .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]))
             .transpose()?;
         let mut db = crate::plan::Database::default();
@@ -377,6 +388,23 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 d.conditional_enforce_equal(&zero, &off)?;
                 d
             };
+            // A registry tuple carries one word for the key and the signed
+            // root. The message opens the two key words behind that word.
+            let [k0, k1] = if x.shape.pq {
+                let words = pair(slot.key_words)?;
+                for w in &words {
+                    w.conditional_enforce_equal(&zero, &off)?;
+                }
+                sponge(&[
+                    constant(registry::KEYWORD),
+                    words[0].clone(),
+                    words[1].clone(),
+                ])?
+                .conditional_enforce_equal(&kx, &live)?;
+                words
+            } else {
+                [kx.clone(), ky.clone()]
+            };
             let mut signed = vec![
                 constant(x.shape.message_domain()),
                 schema,
@@ -384,8 +412,8 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 types[1].clone(),
                 id1,
                 id2,
-                kx.clone(),
-                ky.clone(),
+                k0,
+                k1,
             ];
             signed.extend(salt);
             signed.extend(header);
@@ -397,7 +425,19 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(subject_date);
             signed.extend(roots);
             let message = sponge(&signed)?;
-            if x.shape.linkable {
+            if x.shape.pq {
+                // Fixed-depth membership of the private message under the
+                // private choice among the listed, natively verified roots.
+                let mut node = message.clone();
+                for (level, sibling) in slot.registry_path.iter().enumerate() {
+                    let right = boolean(slot.registry_index >> level & 1 == 1)?;
+                    let sibling = alloc(*sibling)?;
+                    let l = right.select(&sibling, &node)?;
+                    let r = right.select(&node, &sibling)?;
+                    node = sponge(&[constant(registry::NODE), l, r])?;
+                }
+                node.conditional_enforce_equal(&ky, &live)?;
+            } else if x.shape.linkable {
                 live.enforce_equal(&Bit::TRUE)?;
                 // Fold the same signed digest used by the dataset commitment.
                 words.push(message.clone());
@@ -422,7 +462,14 @@ impl ConstraintSynthesizer<Fr> for Relation {
                     first &= !(&prev.bound & holder.is_eq(&prev.holder)?);
                 }
             }
-            if let Some(h) = &holder_message {
+            if x.shape.pq && x.shape.holder {
+                // The holder value is (P2(HOLDER, s), 0). Knowledge of s is
+                // proved for this statement, which carries the request digest.
+                let secret = private(&cs, slot.holder_secret)?;
+                sponge(&[constant(registry::HOLDER), secret])?
+                    .conditional_enforce_equal(&holder[0], &first)?;
+                holder[1].conditional_enforce_equal(&zero, &first)?;
+            } else if let Some(h) = &holder_message {
                 slot.binding.verify(
                     cs.clone(),
                     &first,
@@ -457,6 +504,16 @@ impl ConstraintSynthesizer<Fr> for Relation {
         for (slot, message) in prior.iter().zip(messages) {
             data.push(message);
             d = slot.live.select(&sponge(&data)?, &d)?;
+        }
+        if x.shape.pq {
+            let k = sponge(&[
+                constant(crate::pq::COMMIT),
+                d,
+                private(&cs, self.pq_blinder)?,
+            ])?;
+            words.push(Wire::from(answer));
+            words.push(k);
+            return sponge(&words)?.enforce_equal(&input);
         }
         let bits = d.to_bits_le()?;
         let k = fixed(BASES[0], &scalar(cs, self.blinder)?)?
