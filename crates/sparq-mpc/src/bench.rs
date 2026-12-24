@@ -455,8 +455,8 @@ fn model_aggregate(n: usize) -> Result<CommCounter, MpcError> {
 }
 
 /// Model the hidden-value all-pairs equi-join over `|L| = |R| = scale` rows/holder:
-/// `scale²` mutually-independent secret-shared equality tests, each = 3 deals
-/// (key_L, key_R, mask) + 1 multiplication + 1 open. This is the cost center: the
+/// `scale²` mutually-independent secret-shared equality tests, each = 4 deals
+/// (key_L, key_R, mask, random zero) + 1 multiplication + 1 open. This is the cost center: the
 /// opens / mults grow as the PRODUCT of the row counts (the round-count explosion
 /// the literature flags).
 /// `scale²` is a product of a caller-chosen number with itself, so it is counted
