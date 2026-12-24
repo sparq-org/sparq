@@ -160,6 +160,9 @@ directory must be new. It executes every main configuration and a configuration
 from each sweep class repeatedly, checking identities, journal hashes, user and
 padded cycles, segment counts, and every phase count. Rejected cases must abort
 consistently; the SDK returns no session counts or journal for those cases.
+The native `authenticated_rdf_seeds` test checks the same property for the
+hash-map seeds: journals must be equal on threads with different seeds,
+including the suites that parse JSON-LD or selective-disclosure proofs.
 The production exact image also executes both its original and named-dataset
 entries repeatedly, comparing their journals with native evaluation. The same
 check executes the published P-256 alumni credential on the production V5
@@ -184,8 +187,8 @@ suite and RDF query fixtures. It also compares bounded canonicalisation and
 the canonical output reconstructed from the ordered bounded issuer. That diagnostic image is never accepted as an
 authenticated-RDF evaluator image.
 Additional operator cases in `fixtures/paper/determinism.json` force general
-DISTINCT and aggregate paths, cyclic planning, blank-node table encoding and
-capture replacement. The simple indexed DISTINCT query in the paper sweep can
+DISTINCT and aggregate paths, cyclic planning, blank-node table encoding,
+capture replacement and the join of credential graphs with the issuer graph. The simple indexed DISTINCT query in the paper sweep can
 use an index shortcut. These guards also run repeatedly under the observer.
 The example's additive `--set determinism` option selects these cases; its
 existing main and sweep selections and configuration filters are unchanged.
@@ -396,7 +399,9 @@ All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
-must share one blank node as subject. Credential graphs may not use the reserved
+must share one blank node as subject. Each credential has exactly one
+`VerifiableCredential` node with one issuer IRI and at least one
+`credentialSubject`, all in the default graph. Credential graphs may not use the reserved
 predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
 
 The following V5 suites use hidden mode only. In each case the guest derives
@@ -423,7 +428,8 @@ context or shared signature code changes.
   from the [answer adapter](../../proof-methods/answers/README.md).
 
 The mapping (`Mapping::VerifiedIssuerGraphs`, the only one) assigns each
-sorted credential its own named graph with scoped blank nodes. After checking
+sorted credential its own named graph with scoped blank nodes. The graph name
+is itself a blank node that no credential contains. After checking
 the input documents, the guest writes issuer links using the reserved predicate
 in `https://w3id.org/sparq/vcq#verifiedIssuers`. The default graph is the merge
 of the credential graphs. The mapping is part of the policy digest.

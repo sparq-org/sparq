@@ -662,6 +662,7 @@ fn graph_scopes_merge_and_verified_issuer_join() {
         let doc = format!(
             r#"_:vc <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
 _:vc <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
+_:vc <https://www.w3.org/2018/credentials#credentialSubject> _:x .
 _:x <urn:record> <urn:item{i}> .
 <urn:common> <urn:flag> "same" .
 "#
@@ -704,12 +705,10 @@ _:x <urn:record> <urn:item{i}> .
         };
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0], rows[1]);
-        if method.declaration().iri == FullDisclosure.declaration().iri {
-            assert!(
-                rows.iter()
-                    .all(|r| r[0].as_ref().unwrap().starts_with("_:"))
-            );
-        }
+        assert!(
+            rows.iter()
+                .all(|r| r[0].as_ref().unwrap().starts_with("_:"))
+        );
         let Answer::Select { rows, .. } =
             eval("SELECT ?flag WHERE { <urn:common> <urn:flag> ?flag }")
         else {
@@ -729,7 +728,8 @@ fn reserved_assertions_and_issuer_substitution_are_refused_even_when_signed() {
         key: Key::Ed25519(key.verifying_key().to_bytes()),
     }];
     let req = request(POSITIVE, &keys, &[&FullDisclosure]);
-    let doc = "<urn:c> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:c> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .\n";
+    let doc = "<urn:c> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:c> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .\n<urn:c> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .\n";
+    let vm = ZkVm::development();
     for invalid in [
         doc.replace("bank.example/", "bank.example"),
         format!("{doc}<urn:c> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:forged> .\n"),
@@ -742,6 +742,23 @@ fn reserved_assertions_and_issuer_substitution_are_refused_even_when_signed() {
             prove(&FullDisclosure, &req, &wallet, &options()),
             Err(Rejection::Credential)
         );
+    }
+    // The zkVM relation also requires a subject and keeps the reserved predicate out.
+    let vm_req = request(POSITIVE, &keys, &[&vm]);
+    let subject = "<urn:c> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .\n";
+    for (document, admitted) in [
+        (doc.to_string(), true),
+        (doc.replace(subject, ""), false),
+        (
+            format!("{doc}<urn:c> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:i> .\n"),
+            false,
+        ),
+    ] {
+        let wallet = Wallet {
+            ed25519: vec![credential(&document, &key, method)],
+            ..Default::default()
+        };
+        assert_eq!(prove(&vm, &vm_req, &wallet, &options()).is_ok(), admitted);
     }
 }
 

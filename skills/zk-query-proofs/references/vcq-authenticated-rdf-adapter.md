@@ -92,8 +92,8 @@ Per credential, inside the pinned V5 guest and within fixed bounds, the relation
   using RDFC-1.0 Appendix A for blank-node hashing and literal escaping.
 
 The commitment retains the original V5 encoding. The model places each
-canonical document in its own named graph with a per-credential blank-node
-scope, writes the `vcq:verifiedIssuers` graph linking each credential graph to
+canonical document in its own named graph, named by a blank node, with a
+per-credential blank-node scope, writes the `vcq:verifiedIssuers` graph linking each credential graph to
 its authenticated issuer, makes the default graph the merge of the credential
 graphs and evaluates the V3 query over that dataset.
 
@@ -138,7 +138,7 @@ These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsup
 - source evidence `None` or `ReAttested`, or an accepted-suite set without this suite;
 - another mapping or linking profile;
 - required status or holder binding;
-- `CredentialNamedGraphs` or `ExactSourceCatalog` assembly;
+- `ExactSourceCatalog` assembly;
 - SELECT sequence or set contracts;
 - another dialect;
 - a V3 or other-policy descriptor.

@@ -93,7 +93,9 @@ canonicalizes the proof configuration and checks the document in leaf order.
   Any other option rejects, including challenge, expiration, `previousProof` and
   `proofValue`.
 - **Document.** It has no `sec:proof`, `sec:proofValue` or `vcq:verifiedIssuer` predicate, exactly one
-  `VerifiableCredential` node, and exactly one IRI issuer.
+  `VerifiableCredential` node, exactly one issuer, which is an IRI, and at least one
+  `credentialSubject`, both on that node. Every quad is in the default graph. The Merkle
+  suite also rejects literals with code points outside the suite's portable set.
 - **Authorization.** The table must contain the verification method, and the
   document issuer must equal that entry's pinned issuer.
 - **Signature.** The RDFC suites use strict Ed25519, pure ML-DSA-44 or P-256 ECDSA with SHA-256
@@ -104,15 +106,22 @@ canonicalizes the proof configuration and checks the document in leaf order.
 A valid signature alone is therefore insufficient.
 
 Verified credentials are sorted by document hash, and duplicate canonical
-documents reject. The guest places each credential in the named graph
-`urn:sparq:vcq:credential:{index}` using its zero-based sorted index. The
-graph `https://w3id.org/sparq/vcq#verifiedIssuers` links each graph IRI to the
+documents reject. The guest places each credential in its own named graph. The
+graph name is a blank node, `_:g{index}` with the zero-based sorted index. No
+credential contains that node: a credential's own blank nodes are relabelled
+`k{index}_…`, so a graph name never joins with credential data, and a query
+cannot name one by IRI. A released graph name is relabelled by the canonical
+result rules like every other blank node. The
+graph `https://w3id.org/sparq/vcq#verifiedIssuers` links each graph name to the
 issuer of the table entry that authenticated it via
 `https://w3id.org/sparq/vcq#verifiedIssuer`. The default graph is the RDF merge
 of the credential graphs, so a pattern outside `GRAPH` reads all credentials
 together; a query attributes a claim to an issuer by joining `GRAPH ?g` with the
-issuer graph. The issuer graph adds one quad per credential to the V3
-`max_triples` count. Each credential's blank nodes get
+issuer graph. The capacity checks count the credentials' own quads, not the
+issuer graph or the merged copy. `FILTER EXISTS` and `FILTER NOT EXISTS` are
+admitted only when no blank node can reach them: no credential has one and the
+query has no `GRAPH`. `authenticated_rdf::contains_graph` reports the latter.
+Each credential's blank nodes get
 their own scope, so they never join across credentials. Signed literal lexical
 forms are kept, for example `"018"^^xsd:integer`. V3 evaluates under an internal
 `HolderDeclared` authority, and only its result is kept.
@@ -183,6 +192,11 @@ cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml \
 cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml \
   -p sparq-proved-evaluator-model --features authenticated-rdf --lib authenticated_rdf
 ```
+
+`authenticated_rdf_dataset` covers the dataset and the credential rules for each
+suite family. `authenticated_rdf_seeds` evaluates the same witnesses on fresh
+threads, each with its own hash-map seeds, and requires equal journals. It also
+checks that `RAND`, `UUID`, `STRUUID`, `BNODE` and `NOW` are refused.
 
 The committed detached lock includes `ed25519-dalek` and `p256`. A native model validation
 at source `8322a6ff` passed 115 tests with `authenticated-rdf`; its

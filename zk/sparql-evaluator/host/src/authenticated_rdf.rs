@@ -53,13 +53,10 @@ pub use open_issuers::OpenIssuerRequest;
 use crate::v3::CheckedFailure;
 use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_with_limit, verify_receipt};
 use serde::{Deserialize, Serialize};
-use spargebra::{
-    Query,
-    algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression},
-};
+use spargebra::Query;
 use sparq_proved_evaluator_model::authenticated_rdf::{
     Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
-    dataset_commitment, validate_request,
+    contains_graph, dataset_commitment, validate_request,
 };
 use std::{
     convert::Infallible,
@@ -150,86 +147,6 @@ fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-fn contains_graph(pattern: &GraphPattern) -> bool {
-    use GraphPattern as G;
-    match pattern {
-        G::Graph { .. } => true,
-        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => false,
-        G::Join { left, right }
-        | G::Union { left, right }
-        | G::Minus { left, right }
-        | G::Lateral { left, right } => contains_graph(left) || contains_graph(right),
-        G::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            contains_graph(left)
-                || contains_graph(right)
-                || expression.as_ref().is_some_and(expression_contains_graph)
-        }
-        G::Filter { inner, expr }
-        | G::Extend {
-            inner,
-            expression: expr,
-            ..
-        } => contains_graph(inner) || expression_contains_graph(expr),
-        G::OrderBy { inner, expression } => {
-            contains_graph(inner)
-                || expression.iter().any(|order| {
-                    let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
-                    expression_contains_graph(expr)
-                })
-        }
-        G::Group {
-            inner, aggregates, ..
-        } => {
-            contains_graph(inner)
-                || aggregates.iter().any(|(_, aggregate)| match aggregate {
-                    AggregateExpression::CountSolutions { .. } => false,
-                    AggregateExpression::FunctionCall { expr, .. } => {
-                        expression_contains_graph(expr)
-                    }
-                })
-        }
-        G::Project { inner, .. }
-        | G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::Slice { inner, .. }
-        | G::Service { inner, .. } => contains_graph(inner),
-    }
-}
-
-fn expression_contains_graph(expression: &Expression) -> bool {
-    use Expression as E;
-    match expression {
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Exists(pattern) => contains_graph(pattern),
-        E::UnaryPlus(expr) | E::UnaryMinus(expr) | E::Not(expr) => expression_contains_graph(expr),
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_contains_graph(a) || expression_contains_graph(b),
-        E::In(expr, choices) => {
-            expression_contains_graph(expr) || choices.iter().any(expression_contains_graph)
-        }
-        E::If(a, b, c) => {
-            expression_contains_graph(a)
-                || expression_contains_graph(b)
-                || expression_contains_graph(c)
-        }
-        E::Coalesce(args) | E::FunctionCall(_, args) => args.iter().any(expression_contains_graph),
-    }
 }
 
 fn checked_journal(

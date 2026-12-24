@@ -682,10 +682,11 @@ fn stronger_weaker_and_foreign_requests_fail_admission() {
     assert_eq!(tuple(&|s| s.suites = vec!["urn:example:suite:other"]), unsupported);
     assert_eq!(tuple(&|s| s.status = StatusPolicy::Required), unsupported);
     assert_eq!(tuple(&|s| s.holder = HolderPolicy::Required), unsupported);
-    assert_eq!(
-        tuple(&|s| s.assembly = DatasetAssembly::CredentialNamedGraphs),
-        unsupported
-    );
+    let mut graphs = Spec::bag();
+    graphs.assembly = DatasetAssembly::CredentialNamedGraphs;
+    adapter()
+        .admit(graphs.stored().requirements(), &own)
+        .unwrap();
     assert_eq!(
         tuple(&|s| s.assembly = DatasetAssembly::ExactSourceCatalog),
         unsupported

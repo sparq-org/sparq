@@ -4,10 +4,10 @@
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::{
-    self as auth, AuthorizedKey, Journal, Policy, PrivateCredentials, Request, SignedCredential,
-    Witness,
+    self as auth, AuthorizedKey, Cryptosuite, Journal, Policy, PrivateCredentials, Request,
+    SignedCredential, Witness,
 };
-use sparq_proved_evaluator_model::{DatasetAuthority, Rejected, v3};
+use sparq_proved_evaluator_model::{DatasetAuthority, Rejected, merkle_suite, v3};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const CRED: &str = "https://www.w3.org/2018/credentials#";
@@ -51,10 +51,16 @@ fn config(method: &str) -> String {
     config_with_subject("_:proof", method)
 }
 
+// Adds a subject unless the claims name one.
 fn document(id: &str, issuer: &str, claims: &str) -> String {
+    let subject = if claims.contains("credentialSubject") {
+        String::new()
+    } else {
+        subject(id, "did:example:holder")
+    };
     format!(
         "<{id}> <{RDF_TYPE}> <{CRED}VerifiableCredential> .\n\
-         <{id}> <{CRED}issuer> <{issuer}> .\n{claims}"
+         {subject}<{id}> <{CRED}issuer> <{issuer}> .\n{claims}"
     )
 }
 
@@ -88,7 +94,45 @@ fn self_service(id: &str, claims: &str) -> SignedCredential {
     )
 }
 
+// The issuer signs the salted Merkle root of the document quads.
+fn merkle_sign(document: &str, seed: u8) -> SignedCredential {
+    let config =
+        config(UNIVERSITY_VM).replace("eddsa-rdfc-2022", merkle_suite::EDDSA_SHA256_MERKLE_2026);
+    let mut leaves: Vec<_> = oxttl::NQuadsParser::new()
+        .for_slice(document.as_bytes())
+        .map(|quad| {
+            let quad = quad.unwrap();
+            (merkle_suite::leaf(&quad).unwrap(), quad)
+        })
+        .collect();
+    leaves.sort_by_key(|(leaf, _)| *leaf);
+    let hashes: Vec<_> = leaves.iter().map(|(leaf, _)| *leaf).collect();
+    let salt = [0x51; merkle_suite::SALT_BYTES];
+    let message = merkle_suite::signed_message(
+        &salt,
+        hashes.len() as u32,
+        &merkle_suite::root(&hashes).unwrap(),
+        &Sha256::digest(sparq_canon::canonicalize_nquads(&config).unwrap()).into(),
+    );
+    SignedCredential {
+        document: leaves
+            .iter()
+            .map(|(_, quad)| format!("{quad} .\n"))
+            .collect(),
+        proof_config: config,
+        signature: [key(seed).sign(&message).to_bytes().as_slice(), &salt].concat(),
+    }
+}
+
 fn run(query: &str, credentials: Vec<SignedCredential>) -> Result<Journal, Rejected> {
+    run_with(query, credentials, Policy::new(table()))
+}
+
+fn run_with(
+    query: &str,
+    credentials: Vec<SignedCredential>,
+    policy: Policy,
+) -> Result<Journal, Rejected> {
     auth::evaluate(&Witness {
         request: Request {
             version: auth::VERSION,
@@ -96,7 +140,7 @@ fn run(query: &str, credentials: Vec<SignedCredential>) -> Result<Journal, Rejec
                 "PREFIX cred: <{CRED}> PREFIX vcq: <{VCQ}> PREFIX ex: <http://ex/> {query}"
             ),
             authority: DatasetAuthority::HolderDeclared,
-            policy: Policy::new(table()),
+            policy,
             nonce: [9; 32],
         },
         dataset: PrivateCredentials {
@@ -118,6 +162,10 @@ fn rows(query: &str, credentials: Vec<SignedCredential>) -> Vec<Vec<Option<Strin
         v3::CanonicalResult::Select { rows, .. } => rows,
         other => panic!("expected a SELECT result, got {other:?}"),
     }
+}
+
+fn is_blank(cell: &Option<String>) -> bool {
+    cell.as_deref().is_some_and(|text| text.starts_with("_:"))
 }
 
 fn subject(id: &str, subject: &str) -> String {
@@ -221,23 +269,39 @@ fn credential_graphs_can_be_named_and_enumerated() {
         vec![degree.clone(), other.clone()],
     );
     assert_eq!(graphs.len(), 2);
-    // Every credential graph has exactly one issuer link, and nothing else
-    // in the dataset is a graph with a VerifiableCredential node.
-    for row in &graphs {
-        let name = row[0].clone().unwrap();
-        let linked = rows(
-            &format!(
-                "SELECT ?i WHERE {{ GRAPH vcq:verifiedIssuers {{ {name} vcq:verifiedIssuer ?i }} }}"
-            ),
+    // Their names are blank nodes, labelled as the canonical result labels any
+    // blank node, and the two are distinct.
+    assert!(graphs.iter().all(|row| is_blank(&row[0])));
+    assert_ne!(graphs[0], graphs[1]);
+    assert!(ask(
+        "ASK { GRAPH ?g { ?vc a cred:VerifiableCredential } FILTER(isBLANK(?g)) }",
+        vec![degree.clone(), other.clone()],
+    ));
+    // Every credential graph has exactly one issuer link, to its own issuer.
+    let links = rows(
+        "SELECT ?vc ?i WHERE { GRAPH ?g { ?vc a cred:VerifiableCredential } \
+         GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i } }",
+        vec![degree.clone(), other.clone()],
+    );
+    let iri = |text: &str| Some(format!("<{text}>"));
+    assert_eq!(
+        links,
+        vec![
+            vec![iri("urn:vc:self"), iri(SELF_SERVICE)],
+            vec![iri("urn:vc:university"), iri(UNIVERSITY)],
+        ]
+    );
+    // `GRAPH ?g` ranges over the credential graphs and the issuer graph.
+    assert_eq!(
+        rows(
+            "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }",
             vec![degree.clone(), other.clone()],
-        );
-        assert_eq!(linked.len(), 1);
-        // A query can name that graph directly.
-        assert!(ask(
-            &format!("ASK {{ GRAPH {name} {{ ?vc a cred:VerifiableCredential }} }}"),
-            vec![degree.clone(), other.clone()],
-        ));
-    }
+        )
+        .iter()
+        .filter(|row| !is_blank(&row[0]))
+        .collect::<Vec<_>>(),
+        vec![&vec![iri(&format!("{VCQ}verifiedIssuers"))]]
+    );
     // The issuer graph is not a credential graph.
     assert!(!ask(
         "ASK { GRAPH vcq:verifiedIssuers { ?vc a cred:VerifiableCredential } }",
@@ -328,5 +392,157 @@ fn duplicates_reject_and_shared_triples_collapse_in_the_default_graph() {
     assert_eq!(
         count("SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { <did:example:holder> ex:degree ?d } }"),
         integer(2)
+    );
+}
+
+#[test]
+fn graph_names_are_not_nodes_of_a_credential() {
+    // The Merkle suite signs the labels it is given, so these credentials use
+    // the labels that name the credential graphs.
+    let claims = |id: &str| {
+        format!(
+            "<{id}> <{CRED}credentialSubject> _:g0 .\n_:g0 <http://ex/knows> _:g1 .\n\
+             _:g1 <http://ex/degree> \"PhD\" .\n"
+        )
+    };
+    let credentials = || {
+        vec![
+            merkle_sign(&document("urn:vc:a", UNIVERSITY, &claims("urn:vc:a")), 1),
+            merkle_sign(&document("urn:vc:b", UNIVERSITY, &claims("urn:vc:b")), 1),
+        ]
+    };
+    let ask = |query: &str| {
+        let policy = Policy::new(table()).with_cryptosuite(Cryptosuite::EddsaSha256Merkle2026);
+        run_with(query, credentials(), policy).unwrap().result
+    };
+    let yes = v3::CanonicalResult::Ask(true);
+    let no = v3::CanonicalResult::Ask(false);
+    // Control: the credential nodes exist and are linked inside each graph.
+    assert_eq!(
+        ask("ASK { GRAPH ?g { ?a ex:knows ?b . ?b ex:degree ?d } }"),
+        yes
+    );
+    for position in ["?g ?p ?o", "?s ?p ?g"] {
+        assert_eq!(
+            ask(&format!(
+                "ASK {{ GRAPH ?g {{ ?vc a cred:VerifiableCredential }} {{ {position} }} }}"
+            )),
+            no
+        );
+    }
+    assert_eq!(
+        ask("ASK { ?s ex:knows ?x . GRAPH vcq:verifiedIssuers { ?x ?p ?i } }"),
+        no
+    );
+    // The two credentials use equal labels and share no node.
+    let rows = |query: &str| match ask(query) {
+        v3::CanonicalResult::Select { rows, .. } => rows,
+        other => panic!("expected a SELECT result, got {other:?}"),
+    };
+    assert_eq!(rows("SELECT DISTINCT ?s WHERE { ?s ex:knows ?o }").len(), 2);
+    // One graph name keeps one label across the rows of a result.
+    let mut names = rows("SELECT ?g WHERE { GRAPH ?g { ?s ex:knows|ex:degree ?o } }");
+    assert_eq!(names.len(), 4);
+    names.dedup();
+    assert_eq!(names.len(), 2);
+}
+
+#[test]
+fn issuer_graph_does_not_use_the_credential_capacity() {
+    // Two credentials that fill the source capacity exactly.
+    let full = |id: &str, n: usize| {
+        let mut claims = subject(id, "did:example:holder");
+        for i in 0..n - 3 {
+            claims.push_str(&format!(
+                "<did:example:holder> <http://ex/p> \"{id}{i}\" .\n"
+            ));
+        }
+        claims
+    };
+    let capacity = auth::MAX_DOCUMENT_QUADS;
+    assert_eq!(2 * capacity, auth::MAX_TOTAL_QUADS);
+    let credentials = || {
+        vec![
+            university(&full("urn:vc:university", capacity)),
+            self_service("urn:vc:self", &full("urn:vc:self", capacity)),
+        ]
+    };
+    assert!(ask(
+        "ASK { GRAPH vcq:verifiedIssuers { ?a ?p ?i } }",
+        credentials()
+    ));
+    let mut policy = Policy::new(table());
+    policy.evaluation.dataset.max_triples = auth::MAX_TOTAL_QUADS as u32 - 1;
+    assert_eq!(
+        run_with("ASK {}", credentials(), policy).unwrap_err(),
+        Rejected("V5 source quad capacity")
+    );
+    let mut policy = Policy::new(table());
+    policy.evaluation.dataset.max_named_graphs = 2;
+    assert_eq!(
+        run_with("ASK {}", credentials(), policy).unwrap_err(),
+        Rejected("V5 named graph capacity")
+    );
+}
+
+#[test]
+fn exists_is_admitted_only_when_no_blank_node_can_reach_it() {
+    let degree = || university("<did:example:holder> <http://ex/degree> \"PhD\" .\n");
+    let refused = Rejected("V3 EXISTS blank-node correlation is not admitted");
+    assert!(ask(
+        "ASK { ?s ex:degree ?d FILTER NOT EXISTS { ?s ex:revoked ?r } }",
+        vec![degree()]
+    ));
+    for query in [
+        "ASK { GRAPH ?g { ?s ex:degree ?d } FILTER NOT EXISTS { ?g ex:revoked ?r } }",
+        "ASK { { GRAPH vcq:verifiedIssuers { ?g ?p ?i } } FILTER EXISTS { ?g ?q ?r } }",
+    ] {
+        assert_eq!(run(query, vec![degree()]).unwrap_err(), refused, "{query}");
+    }
+    let blank = university(&format!(
+        "<urn:vc:university> <{CRED}credentialSubject> _:s .\n_:s <http://ex/degree> \"PhD\" .\n"
+    ));
+    assert_eq!(
+        run(
+            "ASK { ?s ex:degree ?d FILTER NOT EXISTS { ?s ex:revoked ?r } }",
+            vec![blank]
+        )
+        .unwrap_err(),
+        refused
+    );
+    // MINUS joins on terms, so it states the same condition over graph names.
+    assert!(ask(
+        "ASK { GRAPH ?g { ?s ex:degree ?d } MINUS { GRAPH ?g { ?s ex:revoked ?r } } }",
+        vec![degree()]
+    ));
+}
+
+#[test]
+fn merkle_credentials_meet_the_whole_credential_rules() {
+    let policy = || Policy::new(table()).with_cryptosuite(Cryptosuite::EddsaSha256Merkle2026);
+    let run = |document: &str| run_with("ASK {}", vec![merkle_sign(document, 1)], policy());
+    let claim = |value: &str| {
+        document(
+            "urn:vc:a",
+            UNIVERSITY,
+            &format!("<did:example:holder> <http://ex/note> \"{value}\" .\n"),
+        )
+    };
+    run(&claim("line\\nbreak\\r and \u{80}")).unwrap();
+    for excluded in [
+        "\\u0000", "\t", "\\u000B", "\\u000C", "\\u001F", "\u{7f}", "\u{fffe}", "\u{ffff}",
+    ] {
+        assert_eq!(
+            run(&claim(excluded)).unwrap_err(),
+            Rejected("Merkle literal contains an excluded code point"),
+            "{excluded:?}"
+        );
+    }
+    let no_subject = format!(
+        "<urn:vc:a> <{RDF_TYPE}> <{CRED}VerifiableCredential> .\n<urn:vc:a> <{CRED}issuer> <{UNIVERSITY}> .\n"
+    );
+    assert_eq!(
+        run(&no_subject).unwrap_err(),
+        Rejected("credential must have a credentialSubject")
     );
 }

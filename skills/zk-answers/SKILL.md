@@ -82,8 +82,9 @@ and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
-  RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
-  to the guest. `ZkVm::development()` uses public evidence for replay.
+  RDF triples with a `sparq_vc::SigningKey`. `GRAPH` reads the
+  credential graphs, whose names are blank nodes, and `vcq:verifiedIssuers`.
+  `ZkVm::development()` uses public evidence for replay.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
   (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
   support all seven V5 suites and use `request.digest()?` as the V5 nonce.

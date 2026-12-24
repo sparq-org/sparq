@@ -85,8 +85,16 @@ fn with_created(config: String, lexical: &str, datatype: &str) -> String {
     format!("{config}_:proof <http://purl.org/dc/terms/created> \"{lexical}\"^^<{XSD}{datatype}> .\n")
 }
 
+// Adds a subject unless the claims name one.
 fn document(id: &str, issuer: &str, claims: &str) -> String {
-    format!("<{id}> <{RDF_TYPE}> <{CRED}VerifiableCredential> .\n<{id}> <{CRED}issuer> <{issuer}> .\n{claims}")
+    let subject = if claims.contains("credentialSubject") {
+        String::new()
+    } else {
+        format!("<{id}> <{CRED}credentialSubject> <did:example:subject> .\n")
+    };
+    format!(
+        "<{id}> <{RDF_TYPE}> <{CRED}VerifiableCredential> .\n{subject}<{id}> <{CRED}issuer> <{issuer}> .\n{claims}"
+    )
 }
 
 // Signs hashData = SHA-256(canonical config) || SHA-256(canonical document).
@@ -425,6 +433,17 @@ fn document_structure_is_checked_on_the_signed_canonical_bytes() {
         (
             signed(format!("{}<urn:vc:a> <{CRED}issuer> _:issuer .\n", bare("urn:vc:a"))),
             "credential issuer does not match the authorized issuer",
+        ),
+        (
+            signed(format!("{}<urn:vc:a> <{CRED}issuer> <{ISSUER_A}> .\n", bare("urn:vc:a"))),
+            "credential must have a credentialSubject",
+        ),
+        (
+            signed(format!(
+                "{}<urn:vc:a> <{CRED}issuer> <{ISSUER_A}> .\n<urn:other> <{CRED}credentialSubject> <urn:s> .\n",
+                bare("urn:vc:a")
+            )),
+            "credential must have a credentialSubject",
         ),
     ];
     for (credential, expected) in cases {
@@ -1164,7 +1183,7 @@ fn appendix_a_signatures_preserve_the_v5_commitment() {
     // mapping tag; the commitment encoding is unchanged.
     assert_eq!(
         authenticate(vec![credential.clone()]).unwrap(),
-        hex("7c96619087123e421c183fb3f0362f87fb5f2f55c664f2a62cb2d82c65fdd162")
+        hex("2014ffe7901b432034f9689be07e0fa1822526058eb26da92d15b6285d42ef14")
     );
     credential.signature = old_signature;
     assert!(authenticate(vec![credential]).is_err());

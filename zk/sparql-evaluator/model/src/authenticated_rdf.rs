@@ -49,15 +49,19 @@
 //! canonical document quads, with blank nodes renamed `k{index}_{label}` so that
 //! credentials never share a blank node:
 //!
-//! - the credential at sorted index `i` is the named graph
-//!   `urn:sparq:vcq:credential:{i}`;
+//! - the credential at sorted index `i` is the named graph whose name is the
+//!   blank node `g{i}`, which is no blank node of any credential;
 //! - the named graph `vcq:verifiedIssuers` holds exactly one
 //!   `(graph name, vcq:verifiedIssuer, issuer)` triple per credential, where the
 //!   issuer is that of the table entry whose key authenticated the credential;
 //! - the default graph is the RDF merge of the credential graphs.
 //!
-//! V3 source capacities count each credential quad once and each issuer-graph
-//! quad once, so the issuer graph adds one quad per credential to `max_triples`.
+//! V3 source capacities count each credential quad once. The issuer graph and
+//! the merge add nothing.
+//!
+//! A released graph name is labelled like any other blank node of the result.
+//! `EXISTS` is refused when a credential contains a blank node or the query
+//! uses `GRAPH`, because either could substitute a blank node into its body.
 //!
 //! A pattern outside `GRAPH` therefore reads all credentials together and does
 //! not attribute a claim to an issuer; a query does that by joining `GRAPH ?g`
@@ -119,22 +123,24 @@
 
 #[path = "../../../../crates/sparq-vc/src/ecdsa.rs"]
 mod ecdsa;
+mod dataset;
 mod jwt;
 #[path = "../../../../crates/sparq-vc/src/mldsa.rs"]
 mod mldsa;
 pub mod sd;
+pub use dataset::contains_graph;
 pub use jwt::verify_vc_jwt;
 
 use crate::merkle_suite as merkle;
 use crate::{DatasetAuthority, ProofContract, Rejected, v3};
 use ed25519_dalek::{Signature, VerifyingKey};
-use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxrdf::{NamedNode, NamedOrBlankNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparq_canon::{
     CanonicalizationLimits, canonicalize_quads_appendix_a_with, canonicalize_quads_bounded_with,
 };
-use std::fmt::{self, Write};
+use std::fmt;
 
 /// Wire version, distinct from V1–V3 and from historical V4 work.
 pub const VERSION: u32 = 5;
@@ -193,6 +199,7 @@ pub const RDFC_LIMITS: CanonicalizationLimits = CanonicalizationLimits {
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
 const VC_ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
+const VC_SUBJECT: &str = "https://www.w3.org/2018/credentials#credentialSubject";
 const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 const VERIFIED_ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 const SEC_PROOF: &str = "https://w3id.org/security#proof";
@@ -716,7 +723,8 @@ pub fn disclosed_documents(
         return Err(Rejected("disclosure requires attached proofs"));
     }
     let result = authenticate(dataset, policy, Some(nonce), &mut |_| {})?;
-    Ok((result.commitment, result.documents))
+    let documents = result.graphs.into_iter().map(|graph| graph.quads).collect();
+    Ok((result.commitment, documents))
 }
 
 /// Re-evaluate public credentials. Never admit private base proofs as evidence.
@@ -785,23 +793,12 @@ fn evaluate_inner(
         }
         DatasetAuthority::HolderDeclared => Provenance::HolderSelectedAuthenticated,
     };
-    // The inner V3 journal's request digest and source commitment are discarded;
-    // only this outer journal binds the request and authenticated commitment.
-    let inner = v3::evaluate_merged_default(
-        &v3::Witness {
-            request: inner_request(request),
-            dataset: v3::PrivateDataset {
-                nquads: authenticated.nquads,
-                named_graphs: authenticated.named_graphs,
-                salt: witness.dataset.salt,
-            },
-        },
-        VERIFIED_ISSUERS,
-    )?;
-    if inner.version != v3::VERSION || inner.provenance != crate::Provenance::HolderDeclaredOnly {
-        return Err(Rejected("internal V3 provenance mismatch"));
-    }
-    check_coverage(request, &inner.result)?;
+    // The V3 commitment and request digest are not computed: only this journal
+    // binds the request and the authenticated commitment.
+    let result = dataset::evaluate(&inner_request(request), &authenticated.graphs, || {
+        observe(Phase::Mapping);
+    })?;
+    check_coverage(request, &result)?;
     observe(Phase::Query);
     let journal = Journal {
         version: VERSION,
@@ -809,7 +806,7 @@ fn evaluate_inner(
         request_digest: request_digest(request)?,
         dataset_commitment: authenticated.commitment,
         provenance,
-        result: inner.result,
+        result,
         signed_messages: authenticated.signed_messages,
     };
     observe(Phase::Journal);
@@ -899,11 +896,17 @@ fn lookup<'t>(table: &'t [Entry<'_>], method: &str) -> Result<&'t Entry<'t>, Rej
 }
 
 struct Authenticated {
-    documents: Vec<Vec<Quad>>,
+    /// In commitment order.
+    graphs: Vec<CredentialGraph>,
     commitment: [u8; 32],
-    nquads: String,
-    named_graphs: Vec<String>,
     signed_messages: Vec<SignedMessage>,
+}
+
+/// One authenticated credential: its complete graph and the issuer of the table
+/// entry that authenticated it.
+struct CredentialGraph {
+    quads: Vec<Quad>,
+    issuer: String,
 }
 
 struct Verified {
@@ -973,46 +976,30 @@ fn authenticate(
     hash.update(policy_digest);
     hash.update(dataset.salt);
     hash.update((verified.len() as u32).to_le_bytes());
-    // Only the relation writes the issuer graph, after the checks above; a
-    // credential that uses the reserved predicate has been refused. The default
-    // graph is not written here: V3 builds it as the merge of the credential graphs.
+    // One mapping, so nothing here depends on the policy: `dataset` builds the
+    // issuer graph from these pairs, never from credential statements.
     let Mapping::VerifiedIssuerGraphs = policy.mapping;
-    let mut named_graphs = vec![VERIFIED_ISSUERS.to_owned()];
-    let mut nquads = String::new();
+    let mut graphs = Vec::with_capacity(verified.len());
     let mut signed_messages = Vec::new();
-    for (scope, credential) in verified.iter().enumerate() {
+    for credential in verified {
         hash.update(credential.document_hash);
         hash.update(credential.config_hash);
-        let issuer = &lookup(&table, &credential.method)?.0.issuer;
-        let name = format!("urn:sparq:vcq:credential:{scope}");
-        writeln!(
-            nquads,
-            "<{name}> <{VERIFIED_ISSUER}> <{issuer}> <{VERIFIED_ISSUERS}> ."
-        )
-        .map_err(|_| Rejected("issuer mapping serialization"))?;
-        let graph = format!(" <{name}>");
-        named_graphs.push(name);
-        map_scoped(&mut nquads, scope, &credential.quads, &graph)?;
+        graphs.push(CredentialGraph {
+            quads: credential.quads,
+            issuer: lookup(&table, &credential.method)?.0.issuer.clone(),
+        });
         if policy.signature_mode == SignatureMode::Revealed {
             signed_messages.push(SignedMessage {
-                verification_method: credential.method.clone(),
-                message: credential.message.clone(),
+                verification_method: credential.method,
+                message: credential.message,
             });
         }
     }
-    let authenticated = Authenticated {
-        documents: if disclosure.is_some() {
-            verified.into_iter().map(|v| v.quads).collect()
-        } else {
-            Vec::new()
-        },
+    Ok(Authenticated {
+        graphs,
         commitment: hash.finalize().into(),
-        nquads,
-        named_graphs,
         signed_messages,
-    };
-    observe(Phase::Mapping);
-    Ok(authenticated)
+    })
 }
 
 // N-Quads admits at most one statement per EOL-separated line, so this counts
@@ -1225,6 +1212,9 @@ fn verify(
         Cryptosuite::EddsaSha256Merkle2026 => {
             // No canonicalization: the signed object is the leaf set itself.
             let quads = parse(&credential.document, MAX_DOCUMENT_QUADS)?;
+            if !quads.iter().chain(&config.quads).all(merkle::portable) {
+                return Err(Rejected("Merkle literal contains an excluded code point"));
+            }
             let leaves = quads
                 .iter()
                 .map(merkle::leaf)
@@ -1348,30 +1338,21 @@ fn check_document(quads: &[Quad], issuer: &str) -> Result<(NamedOrBlankNode, Nam
     let (Some(stated), None) = (issuers.next(), issuers.next()) else {
         return Err(Rejected("credential must have exactly one issuer"));
     };
-    match &stated.object {
-        Term::NamedNode(name) if name.as_str() == issuer => Ok((credential.clone(), name.clone())),
-        _ => Err(Rejected(
-            "credential issuer does not match the authorized issuer",
-        )),
+    let issuer = match &stated.object {
+        Term::NamedNode(name) if name.as_str() == issuer => name.clone(),
+        _ => {
+            return Err(Rejected(
+                "credential issuer does not match the authorized issuer",
+            ));
+        }
+    };
+    if !quads
+        .iter()
+        .any(|quad| quad.subject == *credential && quad.predicate.as_str() == VC_SUBJECT)
+    {
+        return Err(Rejected("credential must have a credentialSubject"));
     }
-}
-
-fn map_scoped(out: &mut String, scope: usize, quads: &[Quad], graph: &str) -> Result<(), Rejected> {
-    // Canonical labels start with `c14n`, so each scope prefix yields disjoint labels.
-    let relabel = |node: &BlankNode| BlankNode::new_unchecked(format!("k{scope}_{}", node.as_str()));
-    for quad in quads {
-        let subject = match &quad.subject {
-            NamedOrBlankNode::BlankNode(node) => NamedOrBlankNode::from(relabel(node)),
-            subject => subject.clone(),
-        };
-        let object = match &quad.object {
-            Term::BlankNode(node) => Term::from(relabel(node)),
-            object => object.clone(),
-        };
-        writeln!(out, "{subject} {} {object}{graph} .", quad.predicate)
-            .map_err(|_| Rejected("authenticated mapping serialization"))?;
-    }
-    Ok(())
+    Ok((credential.clone(), issuer))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
