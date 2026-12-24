@@ -568,7 +568,7 @@ fn a_commit_that_was_sealed_twice_counts_once() {
     sync_with(&mut c, &broker, hide(first)).unwrap();
     assert!(rows(&c).is_empty());
     sync(&mut c, &broker);
-    assert_eq!(rows(&copy).len(), 3);
+    assert_eq!(rows(&copy).len(), 4);
     for client in [&b, &c] {
         assert_eq!(rows(client), rows(&copy));
     }

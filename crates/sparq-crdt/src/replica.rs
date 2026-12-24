@@ -12,16 +12,16 @@
 //! [`Replica::advance_epoch`] is one atomic file replacement. A snapshot of an
 //! earlier epoch stays valid for local recovery.
 
-use crate::codec::{basis_size_bound, MAX_DOT_SIZE_BOUND};
-use crate::envelope::{Admission, DeltaEnvelope, Limits};
+use crate::envelope::{Admission, DeltaEnvelope, Limits, MAX_SEQUENCE_GAP};
 use crate::id::{next_after, Dot, EnvelopeId, ReplicaId};
 use crate::journal::{write_snapshot_file, AppendOutcome, Journal, Snapshot};
+use crate::load::Load;
 use crate::quad::CanonicalQuad;
 use crate::state::{seal_parts, DatasetState, LocalDelta};
 use crate::summary::CausalSummary;
-use crate::sync::MAX_HELLO_SUMMARY_BYTES;
+use crate::sync::SyncHello;
 use crate::CrdtError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,22 @@ impl Drop for DirLock {
     }
 }
 
+/// The loads of the causal context and of the frontier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Loads {
+    context: Load,
+    frontier: Load,
+}
+
+impl Loads {
+    fn of(id: &ReplicaId, context: &CausalSummary, frontier: &CausalSummary) -> Self {
+        Loads {
+            context: Load::of(context, id, frontier),
+            frontier: Load::of(frontier, id, frontier),
+        }
+    }
+}
+
 /// A crash-recovering replica of one dataset in one membership epoch.
 ///
 /// The replica holds an exclusive lock on its directory. Do not copy a
@@ -88,6 +104,7 @@ pub struct Replica {
     /// Envelopes incorporated through the journal or through a snapshot.
     frontier: CausalSummary,
     stability: CausalSummary,
+    loads: Loads,
     _lock: DirLock,
 }
 
@@ -156,7 +173,9 @@ impl Replica {
         }
         let mut frontier = covered;
         frontier.union(journal.frontier());
+        let loads = Loads::of(&id, state.context(), &frontier);
         Ok(Replica {
+            loads,
             id,
             limits,
             snapshot_path,
@@ -325,10 +344,11 @@ impl Replica {
     /// members of one epoch. Agreeing on the epoch and its members is outside
     /// this crate.
     pub fn advance_epoch(&mut self, new: u64) -> Result<(), CrdtError> {
+        let old = self.admission().epoch;
         let outcome = self.journal.advance_epoch(new);
-        // The journal can be in the new epoch and still report that the last
-        // sync failed.
-        if self.admission().epoch == new {
+        // The journal can have moved on and still report that the last sync
+        // failed.
+        if self.admission().epoch != old {
             self.stability = CausalSummary::new();
         }
         outcome
@@ -344,10 +364,12 @@ impl Replica {
     /// replica that it has no record of ([`CrdtError::UncertainLineage`]).
     ///
     /// [`CrdtError::AtCapacity`] is not a rejection but a "not now": the state
-    /// would outgrow what a snapshot, the `basis` of a commit or a
-    /// [`crate::SyncHello`] may hold. Nothing has changed, and the envelope is
-    /// not in the frontier, so peers will offer it again. Take envelopes that
-    /// fill gaps first: they make room.
+    /// would outgrow what a snapshot, the `basis` of a commit or a [`SyncHello`]
+    /// may hold, or the envelope is more than [`MAX_SEQUENCE_GAP`] ahead of the
+    /// earlier ones of its origin. Nothing has changed, and the envelope is not
+    /// in the frontier, so peers will offer it again. An envelope that arrives
+    /// after all it depends on, from a replica known here, is never deferred for
+    /// the sake of the causal context or the frontier.
     ///
     /// An identity known only through a snapshot also reports `Duplicate`: its
     /// bytes are gone, so they cannot be compared.
@@ -407,18 +429,22 @@ impl Replica {
         state.join(&DatasetState::from(snapshot))?;
         let mut frontier = self.frontier.clone();
         frontier.union(snapshot.frontier());
-        self.check_summary(
-            self.state.context(),
-            state.context(),
-            self.limits.max_basis_bytes(),
-        )?;
-        self.check_summary(&self.frontier, &frontier, MAX_HELLO_SUMMARY_BYTES)?;
+        let loads = Loads::of(&self.id, state.context(), &frontier);
+        self.check_loads(&loads)?;
+        // Peers that keep to the bound themselves cannot cause a wider gap.
+        for origin in frontier.cloud().iter().map(Dot::replica) {
+            let (before, after) = (self.frontier.span(origin), frontier.span(origin));
+            if after > before {
+                check_gap(after)?;
+            }
+        }
         let mut stability = self.stability.clone();
         stability.union(snapshot.stability());
         self.persist(&self.snapshot_of(&state, &frontier, &stability)?)?;
         self.state = state;
         self.frontier = frontier;
         self.stability = stability;
+        self.loads = loads;
         Ok(())
     }
 
@@ -439,6 +465,7 @@ impl Replica {
     }
 
     fn incorporate(&mut self, envelope: &DeltaEnvelope) {
+        self.loads = self.loads_after(envelope);
         self.state.absorb(envelope);
         self.frontier.insert(envelope.id());
     }
@@ -489,8 +516,8 @@ impl Replica {
     }
 
     /// Defers an envelope after which the state would exceed a count limit that
-    /// [`Snapshot::decode`] enforces, leave a later commit no room for data, or
-    /// make the frontier too large to announce.
+    /// [`Snapshot::decode`] enforces, leave a later commit no room for data,
+    /// leave no room for new replicas, or make the frontier too large to announce.
     fn check_limits(&self, envelope: &DeltaEnvelope) -> Result<(), CrdtError> {
         let context = self.state.context();
         // (live dots before, live dots after) for each quad the envelope touches.
@@ -527,72 +554,87 @@ impl Replica {
             let entries = self.state.len() + opened - closed;
             within("visible quads", entries, self.limits.max_store_entries)?;
         }
+        let run = self.frontier.clock().get(envelope.origin());
+        check_gap(envelope.sequence() - run.copied().unwrap_or(0))?;
+        self.check_loads(&self.loads_after(envelope))
+    }
+
+    /// The loads once `envelope`, which is not in the frontier yet, is applied.
+    fn loads_after(&self, envelope: &DeltaEnvelope) -> Loads {
         let removed = envelope.removes().iter().flat_map(|remove| &remove.dots);
         let dots = envelope.adds().iter().map(|add| &add.dot).chain(removed);
-        self.check_growth(
-            context,
-            dots.cloned().collect(),
-            self.limits.max_basis_bytes(),
-        )?;
-        self.check_growth(&self.frontier, vec![envelope.id()], MAX_HELLO_SUMMARY_BYTES)
+        let dots: BTreeSet<Dot> = dots.cloned().collect();
+        let after = |load: Load, summary, dots| {
+            load.after(summary, &self.id, &self.frontier, envelope.origin(), dots)
+        };
+        Loads {
+            context: after(self.loads.context, self.state.context(), &dots),
+            frontier: after(
+                self.loads.frontier,
+                &self.frontier,
+                &BTreeSet::from([envelope.id()]),
+            ),
+        }
     }
 
-    /// [`Replica::check_summary`] for `summary` grown by `dots`.
-    fn check_growth(
-        &self,
-        summary: &CausalSummary,
-        dots: Vec<Dot>,
-        max_bytes: usize,
-    ) -> Result<(), CrdtError> {
-        let clock = summary.clock().len() + 1 + dots.len();
-        let cloud = summary.cloud().len() + dots.len();
-        if clock <= self.limits.max_clock_entries
-            && cloud <= self.limits.max_cloud_dots
-            && (clock + cloud).saturating_mul(MAX_DOT_SIZE_BOUND) <= max_bytes
-        {
-            return Ok(());
-        }
-        // Possibly close to a limit: measure, since a dot may also close a gap.
-        let mut grown = summary.clone();
-        for dot in dots {
-            grown.insert(dot);
-        }
-        self.check_summary(summary, &grown, max_bytes)
-    }
-
-    /// Refuses to let a summary grow from `before` to `after` beyond the count
-    /// limits or `max_bytes`. A place in the clock is kept for this replica, so
-    /// that its first commit always fits. A change that does not make things
-    /// worse is let through even above a limit, because it may be what brings
-    /// the summary back below.
-    fn check_summary(
-        &self,
-        before: &CausalSummary,
-        after: &CausalSummary,
-        max_bytes: usize,
-    ) -> Result<(), CrdtError> {
-        let measure = |summary: &CausalSummary| {
-            let own = usize::from(!summary.clock().contains_key(&self.id));
+    /// Refuses `after` if it is beyond a limit. A change that does not make
+    /// things worse is let through even then, because it may be what brings the
+    /// summary back below.
+    ///
+    /// Dots that came before the envelopes they depend on, forged ones among
+    /// them, may use half the room of the context. An envelope whose causes have
+    /// all arrived adds no such dots, so it is not affected if that half is
+    /// full, and the other half has room for its origin.
+    fn check_loads(&self, after: &Loads) -> Result<(), CrdtError> {
+        let limits = &self.limits;
+        let hello = SyncHello::max_summary_bytes(&self.admission().dataset, limits);
+        let measure = |loads: &Loads| {
+            let Loads { context, frontier } = loads;
             [
-                summary.clock().len() + own,
-                summary.cloud().len(),
-                basis_size_bound(summary, &self.id),
+                context.replicas,
+                context.cloud,
+                context.bytes,
+                context.strangers,
+                context.loose,
+                frontier.cloud,
+                frontier.bytes,
             ]
         };
-        let limits = [
-            ("causal clock entries", self.limits.max_clock_entries),
-            ("causal cloud dots", self.limits.max_cloud_dots),
-            ("causal summary bytes", max_bytes),
+        let bounds = [
+            ("causal clock entries", limits.max_clock_entries),
+            ("causal cloud dots", limits.max_cloud_dots),
+            ("causal context bytes", limits.max_basis_bytes()),
+            (
+                "replicas known only from removals",
+                limits.max_clock_entries / 2,
+            ),
+            (
+                "causal context bytes ahead of their causes",
+                limits.max_basis_bytes() / 2,
+            ),
+            ("frontier cloud entries", limits.max_cloud_dots),
+            ("frontier bytes", hello),
         ];
-        for ((before, len), (what, max)) in
-            measure(before).into_iter().zip(measure(after)).zip(limits)
-        {
+        let (before, after) = (measure(&self.loads), measure(after));
+        for ((what, max), (before, len)) in bounds.into_iter().zip(before.into_iter().zip(after)) {
             if len > max && len > before {
                 return Err(CrdtError::AtCapacity { what, len, max });
             }
         }
         Ok(())
     }
+}
+
+/// Refuses an origin's sequence `gap` past the end of its unbroken run.
+fn check_gap(gap: u64) -> Result<(), CrdtError> {
+    if gap > MAX_SEQUENCE_GAP {
+        return Err(CrdtError::AtCapacity {
+            what: "gap in the sequences of one origin",
+            len: usize::try_from(gap).unwrap_or(usize::MAX),
+            max: MAX_SEQUENCE_GAP as usize,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1008,6 +1050,11 @@ mod tests {
         let none = CausalSummary::new();
         let peer = bare_snapshot("https://ex/d", none.clone(), none.clone(), stable.clone());
         a.join_snapshot(&peer).unwrap();
+        // A refused change moves nothing.
+        for epoch in [0, 3] {
+            assert!(a.advance_epoch(epoch).is_err());
+            assert_eq!(a.snapshot().unwrap().stability(), &stable);
+        }
         // Before the rename nothing has moved; after it, the epoch has.
         for (step, epoch, stability) in [(Step::Rename, 3, stable), (Step::SyncDir, 4, none)] {
             drop(a);
@@ -1092,7 +1139,7 @@ mod tests {
             ..Limits::default()
         };
         let cases = [
-            ("causal summary bytes", base.clone()),
+            ("causal context bytes ahead of their causes", base.clone()),
             (
                 "causal cloud dots",
                 Limits {
@@ -1101,9 +1148,23 @@ mod tests {
                 },
             ),
             (
+                "replicas known only from removals",
+                Limits {
+                    max_clock_entries: 7,
+                    ..base.clone()
+                },
+            ),
+            (
                 "causal clock entries",
                 Limits {
                     max_clock_entries: 5,
+                    ..base.clone()
+                },
+            ),
+            (
+                "frontier cloud entries",
+                Limits {
+                    max_cloud_dots: 5,
                     ..base
                 },
             ),
@@ -1112,15 +1173,19 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut a = open_with(&dir, 1, limits.clone()).unwrap();
             // Fill the store and one quad's dots, then the limit in question,
-            // with removals of dots that nobody has minted.
+            // with removals of dots that nobody has minted, new origins or gaps.
             a.receive(&foreign(2, 1, &[], &[(1, 1)], &[])).unwrap();
             a.receive(&foreign(3, 1, &[], &[(1, 1), (2, 2)], &[]))
                 .unwrap();
             let phantom = |n: u64| match limit {
-                "causal clock entries" => dot(8 + n as u8, 1),
+                "replicas known only from removals" => dot(8 + n as u8, 1),
                 _ => dot(9, 2 * n),
             };
-            let forged = |n: u64| foreign(2, n + 1, &[], &[], &[(100 + n, phantom(n))]);
+            let forged = |n: u64| match limit {
+                "causal clock entries" => foreign(8 + n as u8, 1, &[], &[], &[]),
+                "frontier cloud entries" => foreign(2, 1 + 2 * n, &[], &[], &[]),
+                _ => foreign(2, n + 1, &[], &[], &[(100 + n, phantom(n))]),
+            };
             let mut n = 1;
             let refused = loop {
                 match a.receive(&forged(n)) {
@@ -1130,7 +1195,6 @@ mod tests {
                 }
             };
             assert_eq!(refused, limit);
-            assert!(!a.frontier().contains(&dot(2, n + 1)));
 
             // However long it goes on, this replica can commit, and a peer
             // under the same limits can take what it commits.
@@ -1145,7 +1209,7 @@ mod tests {
                 a.receive(&forged(n)),
                 Err(CrdtError::AtCapacity { .. })
             ));
-            if limit != "causal clock entries" {
+            if limit.starts_with("causal c") && limit != "causal clock entries" {
                 // Filling the gaps makes room for what was refused.
                 for k in 1..n {
                     let gap = foreign(9, k, &[], &[], &[(200 + k, dot(9, 2 * k - 1))]);
@@ -1205,7 +1269,7 @@ mod tests {
         assert!(matches!(
             a.join_snapshot(&peer(1, &gaps)),
             Err(CrdtError::AtCapacity {
-                what: "causal summary bytes",
+                what: "causal context bytes",
                 max: 3072,
                 ..
             })
@@ -1216,60 +1280,224 @@ mod tests {
         edit(&mut a, &[1], &[]);
     }
 
+    /// An empty envelope.
+    fn no_op(origin: &ReplicaId, sequence: u64) -> Vec<u8> {
+        let (dataset, basis) = (admission().dataset, CausalSummary::new());
+        DeltaEnvelope::new(dataset, 3, origin.clone(), sequence, basis, vec![], vec![])
+            .unwrap()
+            .encode()
+    }
+
+    /// Receives what `offers` yields until the replica defers one; how many it
+    /// took, and why it stopped.
+    fn fill(replica: &mut Replica, offers: impl Iterator<Item = Vec<u8>>) -> (usize, &'static str) {
+        for (taken, envelope) in offers.take(10_000).enumerate() {
+            match replica.receive(&envelope) {
+                Ok(outcome) => assert_eq!(outcome, AppendOutcome::Appended),
+                Err(CrdtError::AtCapacity { what, .. }) => return (taken, what),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("everything was taken");
+    }
+
+    fn dirs<const N: usize>() -> [TempDir; N] {
+        std::array::from_fn(|_| tempfile::tempdir().unwrap())
+    }
+
+    /// Every other member still commits and is received, and new ones can join,
+    /// at `a`, where a hostile origin has used up what it can.
+    fn others_carry_on(a: &mut Replica, b: &mut Replica, limits: &Limits, new: u8) {
+        for n in 1..=3 {
+            let from_a = edit(a, &[1, n], &[]);
+            b.receive(&from_a).unwrap();
+            let from_b = edit(b, &[2], &[1]);
+            a.receive(&from_b).unwrap();
+        }
+        // One new replica starts from a snapshot, the other from nothing.
+        let [dir_c, dir_d] = dirs();
+        let epoch = a.admission().clone();
+        let open = |dir: &TempDir, id| {
+            Replica::open(dir.path(), rid(id), epoch.clone(), limits.clone()).unwrap()
+        };
+        let (mut c, mut d) = (open(&dir_c, new), open(&dir_d, new + 1));
+        c.join_snapshot(&a.snapshot().unwrap()).unwrap();
+        assert_eq!(view(&c), view(a));
+        for joined in [&mut c, &mut d] {
+            let envelopes = [edit(joined, &[5], &[]), edit(joined, &[6], &[5])];
+            for envelope in &envelopes {
+                a.receive(envelope).unwrap();
+                b.receive(envelope).unwrap();
+            }
+        }
+        b.join_snapshot(&a.snapshot().unwrap()).unwrap();
+        a.join_snapshot(&b.snapshot().unwrap()).unwrap();
+        assert_eq!(view(a), view(b));
+        assert_eq!(a.loads, Loads::of(&a.id, a.state.context(), &a.frontier));
+    }
+
     #[test]
-    fn the_frontier_never_outgrows_a_hello() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = open(&dir, 1);
-        let none = CausalSummary::new();
-        let id = ReplicaId::new([9; crate::id::MAX_REPLICA_ID_BYTES]).unwrap();
-        let frontier = |len: u64| {
-            let cloud = (1..=len).map(|n| Dot::new(id.clone(), 2 * n).unwrap());
-            CausalSummary::from_parts(BTreeMap::new(), cloud.collect()).unwrap()
-        };
-        let fits = |len| a.check_summary(&none, &frontier(len), MAX_HELLO_SUMMARY_BYTES);
-        let largest = (1..20_000)
-            .step_by(100)
-            .take_while(|&n| fits(n).is_ok())
-            .last();
+    fn an_origin_that_skips_sequences_blocks_only_itself() {
+        let [dir_a, dir_b] = dirs();
+        let limits = Limits::default();
+        let (mut a, mut b) = (open(&dir_a, 1), open(&dir_b, 2));
+        // The hostile origin sends the even sequences to A and the odd ones,
+        // but the first, to B.
+        let hostile = ReplicaId::new([9; crate::id::MAX_REPLICA_ID_BYTES]).unwrap();
+        let from = |start| (start..).step_by(2).map(|n| no_op(&hostile, n));
+        let gap = "gap in the sequences of one origin";
+        assert_eq!(fill(&mut a, from(2)), (512, gap));
+        assert_eq!(fill(&mut b, from(3)), (511, gap));
         assert!(matches!(
-            fits(largest.unwrap() + 100),
-            Err(CrdtError::AtCapacity {
-                what: "causal summary bytes",
-                ..
-            })
+            a.receive(&no_op(&hostile, u64::MAX)),
+            Err(CrdtError::AtCapacity { max: 1024, .. })
         ));
-        let dataset = DatasetId::new(&format!("https://ex/{}", "d".repeat(4096 - 11))).unwrap();
-        let admission = Admission::new(dataset.clone(), u64::MAX);
-        let hello = crate::SyncHello::new(dataset, u64::MAX, frontier(largest.unwrap()));
-        crate::SyncHello::decode(&hello.encode(), &admission, &Limits::default()).unwrap();
-        // So is what a joined snapshot and one more envelope would add.
-        let mut a = a;
-        let too_large = frontier(largest.unwrap() + 100);
-        let peer = bare_snapshot(
-            "https://ex/d",
-            none.clone(),
-            too_large.clone(),
-            none.clone(),
+        others_carry_on(&mut a, &mut b, &limits, 20);
+        // Neither a new epoch nor a restart gives it a new allowance.
+        a.advance_epoch(4).unwrap();
+        b.advance_epoch(4).unwrap();
+        drop(a);
+        let mut a = open_at(&dir_a, 1, 4).unwrap();
+        let next = DeltaEnvelope::new(
+            admission().dataset,
+            4,
+            hostile.clone(),
+            1026,
+            CausalSummary::new(),
+            vec![],
+            vec![],
         );
+        let next = next.unwrap().encode();
         assert!(matches!(
-            a.join_snapshot(&peer),
-            Err(CrdtError::AtCapacity {
-                what: "causal summary bytes",
-                ..
-            })
-        ));
-        let full = Replica {
-            frontier: too_large,
-            ..a
-        };
-        let next = DeltaEnvelope::decode(
-            &foreign(3, 2, &[], &[], &[]),
-            full.admission(),
-            &Limits::default(),
-        );
-        assert!(matches!(
-            full.check_limits(&next.unwrap()),
+            a.receive(&next),
             Err(CrdtError::AtCapacity { .. })
+        ));
+        // Between them A and B have all but the first, so it frees the origin.
+        assert_eq!(a.frontier().cloud().len(), 1023);
+        let first = DeltaEnvelope::new(
+            admission().dataset,
+            4,
+            hostile,
+            1,
+            CausalSummary::new(),
+            vec![],
+            vec![],
+        );
+        a.receive(&first.unwrap().encode()).unwrap();
+        a.receive(&next).unwrap();
+        assert_eq!(a.frontier().cloud().len(), 1);
+    }
+
+    #[test]
+    fn forged_removals_block_no_envelope_whose_causes_have_arrived() {
+        let limits = Limits {
+            max_envelope_bytes: 8192,
+            max_clock_entries: 24,
+            ..Limits::default()
+        };
+        // The future dots of one replica, with gaps, and dots of replicas nobody knows.
+        let future = |n: u64| (2u8, 1000 + 2 * n);
+        let unknown = |n: u64| (100 + n as u8, 1);
+        for (phantom, limit) in [
+            (
+                &future as &dyn Fn(u64) -> (u8, u64),
+                "causal context bytes ahead of their causes",
+            ),
+            (&unknown, "replicas known only from removals"),
+        ] {
+            let [dir_a, dir_b, dir_c] = dirs();
+            let mut a = open_with(&dir_a, 1, limits.clone()).unwrap();
+            let mut b = open_with(&dir_b, 3, limits.clone()).unwrap();
+            let forged = (1..).map(|n| {
+                let (replica, counter) = phantom(n);
+                foreign(9, n, &[], &[], &[(100 + n, dot(replica, counter))])
+            });
+            let (taken, what) = fill(&mut a, forged);
+            assert_eq!(what, limit);
+            assert!(taken > 10);
+            others_carry_on(&mut a, &mut b, &limits, 20);
+            // An honest removal that comes too early waits for the addition.
+            let mut c = open_with(&dir_c, 40, limits.clone()).unwrap();
+            let add = edit(&mut c, &[7], &[]);
+            b.receive(&add).unwrap();
+            let removal = edit(&mut b, &[], &[7]);
+            let deferred = a.receive(&removal);
+            assert!(matches!(deferred, Err(CrdtError::AtCapacity { .. })));
+            a.receive(&add).unwrap();
+            a.receive(&removal).unwrap();
+            assert!(!a.state().contains(&quad(7)));
+        }
+    }
+
+    #[test]
+    fn several_origins_can_fill_the_frontier_until_the_hello_limit_is_raised() {
+        let [dir_a, dir_b] = dirs();
+        let limits = Limits {
+            max_hello_bytes: 1 << 18,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir_a, 1, limits.clone()).unwrap();
+        let none = CausalSummary::new();
+        // The widest gap each: everything up to the bound but the first.
+        let gapped = |origins: u8| {
+            let ids = (1..=origins)
+                .map(|n| ReplicaId::new([100 + n; crate::id::MAX_REPLICA_ID_BYTES]).unwrap());
+            let cloud = ids.flat_map(|id| {
+                (2..=MAX_SEQUENCE_GAP).map(move |n| Dot::new(id.clone(), n).unwrap())
+            });
+            let frontier = CausalSummary::from_parts(BTreeMap::new(), cloud.collect()).unwrap();
+            bare_snapshot("https://ex/d", none.clone(), frontier, none.clone())
+        };
+        let most = (1..20)
+            .find(|&n| a.join_snapshot(&gapped(n)).is_err())
+            .unwrap()
+            - 1;
+        // By default the limit is far beyond one origin's reach.
+        let eight = gapped(8).frontier().clone();
+        let room = SyncHello::max_summary_bytes(&admission().dataset, &Limits::default());
+        assert!(most >= 2 && Load::of(&eight, a.id(), &eight).bytes < room);
+        assert!(matches!(
+            a.join_snapshot(&gapped(most + 1)),
+            Err(CrdtError::AtCapacity {
+                what: "frontier bytes",
+                ..
+            })
+        ));
+        // What it holds can still be announced.
+        let hello = SyncHello::new(admission().dataset, 3, a.frontier().clone()).encode();
+        SyncHello::decode(&hello, &admission(), &limits).unwrap();
+        // A little more, and no new origin fits.
+        let last = ReplicaId::new([200; crate::id::MAX_REPLICA_ID_BYTES]).unwrap();
+        fill(&mut a, (2..).map(|n| no_op(&last, n)));
+        let mut newcomers = (0..).map(|n: u64| {
+            let mut id = [201; crate::id::MAX_REPLICA_ID_BYTES];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            no_op(&ReplicaId::new(id).unwrap(), 1)
+        });
+        let (_, what) = fill(&mut a, &mut newcomers);
+        assert_eq!(what, "frontier bytes");
+        // Those known go on, and a higher limit lets new ones in again.
+        edit(&mut a, &[1], &[]);
+        drop(a);
+        let raised = Limits {
+            max_hello_bytes: 1 << 19,
+            ..limits
+        };
+        let mut a = open_with(&dir_a, 1, raised.clone()).unwrap();
+        a.receive(&newcomers.next().unwrap()).unwrap();
+        let mut b = open_with(&dir_b, 2, raised).unwrap();
+        b.join_snapshot(&a.snapshot().unwrap()).unwrap();
+        // A snapshot beyond the gap bound is deferred too.
+        let wide = Dot::new(rid(50), MAX_SEQUENCE_GAP + 1).unwrap();
+        let wide = CausalSummary::from_parts(BTreeMap::new(), vec![wide]).unwrap();
+        let peer = bare_snapshot("https://ex/d", none.clone(), wide, none.clone());
+        assert!(matches!(
+            b.join_snapshot(&peer),
+            Err(CrdtError::AtCapacity {
+                len: 1025,
+                max: 1024,
+                ..
+            })
         ));
     }
 

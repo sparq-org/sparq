@@ -1,8 +1,8 @@
 {
   "id": "origin-evaluator/insert-template-blank-nodes",
   "families": ["skolem IRIs"],
-  "requirements": ["CRDT-BNODE-3", "CRDT-UPD-WHERE-1"],
-  "why": "The WHERE has two solutions. The template label _:n is one node within a solution and another in the next one.",
+  "requirements": ["CRDT-BNODE-3", "CRDT-UPD-WHERE-1", "CRDT-UPD-1"],
+  "why": "The WHERE has two solutions. The template label _:n is one node within a solution and another in the next one. A blank node as predicate is an illegal construct, so SPARQL leaves that triple out, and the request has no effect.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",
   "skolemBase": "https://ex.test/.well-known/genid/",
@@ -46,6 +46,13 @@
           ],
           "removes": []
         }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { ?s ?b 9 } WHERE { ?s :p 1 BIND(BNODE() AS ?b) }",
+        "envelope": null
       }
     }
   ]

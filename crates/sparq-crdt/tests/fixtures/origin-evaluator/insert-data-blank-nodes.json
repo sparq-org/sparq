@@ -1,7 +1,13 @@
 {
   "id": "origin-evaluator/insert-data-blank-nodes",
   "families": ["INSERT DATA with blank nodes", "skolem IRIs"],
-  "requirements": ["CRDT-BNODE-1", "CRDT-BNODE-2", "CRDT-BNODE-3", "CRDT-UPD-INSERT-DATA-1"],
+  "requirements": [
+    "CRDT-BNODE-1",
+    "CRDT-BNODE-2",
+    "CRDT-BNODE-3",
+    "CRDT-UPD-INSERT-DATA-1",
+    "CRDT-UPD-BATCH-1"
+  ],
   "why": "In one operation _:x is one node wherever it occurs and _:y is another. The next operation, and the same request sent again, use new nodes. So there are five IRIs under the skolem base, all different, and no blank node.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",

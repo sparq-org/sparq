@@ -50,10 +50,27 @@ const ENVELOPE_HASH_DOMAIN: &[u8] = b"sparq-crdt:envelope:v1\0";
 /// quad of the largest size being replaced, with the most dots it may have.
 pub const DATA_RESERVE_DIVISOR: usize = 4;
 
+/// How far ahead of an origin's contiguous run of envelopes a
+/// [`crate::Replica`] accepts one: at most this many sequences past the last
+/// envelope before the first gap. Anything further is
+/// [`crate::CrdtError::AtCapacity`] until the gap closes.
+///
+/// It bounds what one origin can make the journal frontier hold. An honest
+/// origin leaves no gaps, so only reordering in transit comes near this, and an
+/// origin that skips sequences blocks nobody but itself. The bound holds across
+/// membership epochs, as the frontier does, and joining snapshots of replicas
+/// that keep to it cannot exceed it.
+pub const MAX_SEQUENCE_GAP: u64 = 1024;
+
 /// Resource bounds checked **before** allocation while decoding (research
 /// §6.1: "Resource limits are checked before allocation"). All fields are
-/// public so deployments can tighten them; [`Limits::default`] is the
+/// public so deployments can change them; [`Limits::default`] is the
 /// recommended baseline.
+///
+/// All replicas of a dataset should use the **same** limits. One with higher
+/// limits than its peers can build an envelope, a `basis` above all, that they
+/// reject for good as [`crate::CrdtError::Oversized`]. To raise a limit, stop
+/// committing, raise it on every replica, then go on.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Maximum canonical envelope size in bytes.
@@ -71,6 +88,9 @@ pub struct Limits {
     /// Maximum cloud dots per causal summary (malicious sparse-cloud growth
     /// is a mandatory concern, research §6.2).
     pub max_cloud_dots: usize,
+    /// Maximum [`crate::SyncHello`] size in bytes. A [`crate::Replica`] keeps
+    /// its frontier small enough to fit into one.
+    pub max_hello_bytes: usize,
     /// Maximum snapshot payload size in bytes.
     pub max_snapshot_bytes: usize,
     /// Maximum store entries (distinct quads) per snapshot.
@@ -89,6 +109,7 @@ impl Default for Limits {
             max_quad_bytes: 16 * 1024,
             max_clock_entries: 4_096,
             max_cloud_dots: 65_536,
+            max_hello_bytes: 1 << 20,          // 1 MiB
             max_snapshot_bytes: 256 << 20,     // 256 MiB
             max_store_entries: 4_194_304,
             max_dots_per_quad: 1_024,
@@ -100,6 +121,10 @@ impl Limits {
     /// The most bytes a replica's causal context may take up as a `basis`:
     /// [`Limits::max_envelope_bytes`] less the share kept for data
     /// ([`DATA_RESERVE_DIVISOR`]).
+    ///
+    /// Half of it at most may go to dots that arrived before the envelopes they
+    /// depend on. The other half stays free for the replicas of the dataset, so
+    /// removals of dots nobody has minted cannot keep a new one out.
     pub fn max_basis_bytes(&self) -> usize {
         self.max_envelope_bytes - self.max_envelope_bytes / DATA_RESERVE_DIVISOR
     }

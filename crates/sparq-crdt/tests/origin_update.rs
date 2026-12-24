@@ -10,7 +10,11 @@ use sparq_crdt::{
     SkolemBase, UpdateError,
 };
 use sparq_engine::{query, update_in_place, QueryBudget};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
 use tempfile::TempDir;
 
 const BASE: &str = "https://ex.test/genid/";
@@ -261,7 +265,10 @@ fn ill_formed_instantiations_are_left_out() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = open(&dir, 1);
     update(&mut a, "INSERT DATA { :a :p 1 , :b }");
-    let swapped = "INSERT { ?o :q ?s . :c ?o ?s . GRAPH ?o { :d :q ?s } } WHERE { ?s :p ?o }";
+    let swapped = "INSERT { ?o :q ?s . :c ?o ?s . :e ?blank ?s . :f :q ?l , ?m . \
+                   GRAPH ?o { :d :q ?s } } WHERE { ?s :p ?o BIND(BNODE() AS ?blank) \
+                   BIND(STRDT('x', <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>) AS ?l) \
+                   BIND(STRDT('x', <http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>) AS ?m) }";
     let envelope = update(&mut a, swapped);
     let added: Vec<&str> = envelope
         .adds()
@@ -509,6 +516,8 @@ struct Bare {
     state: DatasetState,
     view: QueryView,
     envelopes: BTreeMap<EnvelopeId, Vec<u8>>,
+    lookups: Cell<usize>,
+    budget: QueryBudget,
 }
 
 impl Bare {
@@ -520,6 +529,8 @@ impl Bare {
             view: QueryView::new(&state),
             state,
             envelopes: BTreeMap::new(),
+            lookups: Cell::new(0),
+            budget: QueryBudget::unlimited(),
         }
     }
 
@@ -533,8 +544,11 @@ impl Bare {
                 skolem: &SkolemBase::new(BASE).unwrap(),
                 limits: &Limits::default(),
             },
-            &QueryBudget::unlimited(),
-            |id| Ok(self.envelopes.get(id).cloned()),
+            &self.budget,
+            |id| {
+                self.lookups.set(self.lookups.get() + 1);
+                Ok(self.envelopes.get(id).cloned())
+            },
         )
     }
 
@@ -601,14 +615,77 @@ fn a_skolem_iri_out_of_view_is_known_from_its_envelope() {
     let iri = line.split(' ').next().unwrap().to_owned();
     a.update(2, 0, "DELETE WHERE { ?s ?p ?o }");
     let again = format!("INSERT DATA {{ {iri} :p 2 }}");
-    // Rebuilt, so that not even the terms of removed quads are left.
-    a.view = QueryView::new(&a.state);
     assert!(a.evaluate(3, &again).is_ok());
+    // Without the envelope it is unknown, also while the view's dictionary
+    // still holds the term.
     a.envelopes.clear();
-    assert!(matches!(
-        a.evaluate(3, &again),
-        Err(UpdateError::Refused(_))
-    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            a.evaluate(3, &again),
+            Err(UpdateError::Refused(_))
+        ));
+        a.view = QueryView::new(&a.state);
+    }
+}
+
+#[test]
+fn a_skolem_iri_is_known_in_every_position_of_a_visible_quad() {
+    let mut a = Bare::new(1);
+    let minted = a.update(1, 0, "INSERT DATA { _:x :p 1 }");
+    let iri = minted.adds()[0].quad.as_str().split(' ').next().unwrap();
+    a.envelopes.clear();
+    let again = format!("INSERT DATA {{ :s :p {iri} }}");
+    let places = [
+        format!("{iri} :p 2"),
+        format!(":s {iri} 2"),
+        format!(":s :p {iri}"),
+        format!("GRAPH {iri} {{ :s :p 2 }}"),
+        format!("GRAPH :g {{ :s {iri} 2 }}"),
+    ];
+    let mut last = format!("{iri} :p 1");
+    for (place, sequence) in places.into_iter().zip(2..) {
+        // Now the only quad with the IRI.
+        let request = format!("INSERT DATA {{ {place} }} ; DELETE DATA {{ {last} }}");
+        a.update(sequence, 0, &request);
+        assert!(a.evaluate(99, &again).is_ok(), "{place}");
+        last = place;
+    }
+}
+
+#[test]
+fn many_skolem_iris_of_one_envelope_cost_one_lookup() {
+    let mut a = Bare::new(1);
+    let blanks: String = (0..50).map(|n| format!("_:b{n} :p {n} . ")).collect();
+    let minted = a.update(1, 0, &format!("INSERT DATA {{ {blanks} }}"));
+    a.update(2, 0, "DELETE WHERE { ?s ?p ?o }");
+    let restore: String = minted
+        .adds()
+        .iter()
+        .map(|add| format!("{} ", add.quad.as_str()))
+        .collect();
+    let restore = format!("INSERT DATA {{ {restore} }}");
+    a.lookups.set(0);
+    assert!(a.evaluate(3, &restore).is_ok());
+    assert_eq!(a.lookups.get(), 1);
+
+    // The time limit covers this work too.
+    let expired = QueryBudget {
+        deadline: Some(Instant::now()),
+        ..QueryBudget::unlimited()
+    };
+    let cancelled = QueryBudget {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..QueryBudget::unlimited()
+    };
+    for budget in [expired, cancelled] {
+        a.budget = budget;
+        let result = a.evaluate(3, &restore);
+        assert!(
+            matches!(result, Err(UpdateError::Evaluation(_))),
+            "{result:?}"
+        );
+    }
+    assert_eq!(a.lookups.get(), 1);
 }
 
 #[test]

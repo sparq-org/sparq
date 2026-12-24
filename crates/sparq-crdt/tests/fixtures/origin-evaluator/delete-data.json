@@ -1,7 +1,7 @@
 {
   "id": "origin-evaluator/delete-data",
   "families": ["DELETE DATA"],
-  "requirements": ["CRDT-UPD-DELETE-DATA-1", "CRDT-MUT-2"],
+  "requirements": ["CRDT-UPD-DELETE-DATA-1", "CRDT-MUT-2", "CRDT-UPD-1"],
   "why": "Only the quad that is there has dots to remove. The absent quad, and the same triple in another graph, add nothing to the envelope. A deletion of absent quads only has no effect, so without an idempotency key nothing is committed.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",
