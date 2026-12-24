@@ -89,8 +89,8 @@
 //! ## Residual leakage (state it loudly — empirical-honesty rule)
 //!
 //! This is the **padded-bound** (exact-obliviousness) output, NOT differential
-//! privacy (DP cardinality / ε-budget is the SEPARATE follow-up bead **sq-shk5**;
-//! deliberately not done here).
+//! privacy. Releasing a noised size under a budget is the separate mode in
+//! [`crate::dp`], which is built on this stage.
 //!
 //! - **To the PARTIES / the protocol transcript:** the slot tags are OPENED to the
 //!   compute parties, so they learn the exact number of real rows — the true match
@@ -107,9 +107,9 @@
 //! - **To the authorized RESULT RECIPIENT** (who must filter the tagged dummies to
 //!   use the result): the true count IS learned, in BOTH output modes — it equals
 //!   the number of non-dummy rows after filtering. This is inherent to a padded-bound scheme: the
-//!   consumer of a result set learns its size. Hiding the count from the *recipient*
-//!   too is exactly the job of the DP cardinality mode (sq-shk5), which adds noise
-//!   + extra dummies on top of this transform; it is out of scope here.
+//!   consumer of a result set learns its size. The noised size of [`crate::dp`] does
+//!   not change this: it limits what the compute parties learn from the number of
+//!   slots, and its recipient filters the dummies too.
 //! - **`B` itself is public and caller-agreed.** Choosing `B` too tight FAILS
 //!   CLOSED (we never silently drop matches — a candidate count `> B` is an error,
 //!   never a truncation that would corrupt the result); choosing it loose costs `B`
@@ -1180,8 +1180,8 @@ pub(crate) fn oblivious_set_output_through(
 /// ## Honest boundary: what this does and does not change
 ///
 /// - The **recipient** learns exactly what the all-party path's recipient learned:
-///   the `B` slots, hence the true count. Hiding the count from the recipient too
-///   is the separate DP-cardinality mode (bead **sq-shk5**), not this.
+///   the `B` slots, hence the true count. No mode of this crate hides the count from
+///   a recipient that receives the rows.
 /// - This crate is an **in-process simulation**: one process plays every party, so
 ///   "each party sends its share" is this one value carrying all `n` shares. A real
 ///   deployment sends `n` messages, one per party, each holding only that party's
@@ -1224,6 +1224,31 @@ impl std::fmt::Debug for RecipientOutputShares {
 }
 
 impl RecipientOutputShares {
+    /// The slots in shuffled order, addressed to `recipient`. The number of slots is the
+    /// bound.
+    pub(crate) fn from_shuffled_slots(
+        recipient: HolderId,
+        payload_arity: usize,
+        threshold: usize,
+        slots: Vec<(Vec<Share>, Vec<Vec<Share>>)>,
+        dummy_block: Vec<Fp>,
+    ) -> Self {
+        RecipientOutputShares {
+            recipient,
+            bound: slots.len(),
+            payload_arity,
+            threshold,
+            slots,
+            dummy_block,
+        }
+    }
+
+    /// The share vectors, for tests that inspect them.
+    #[cfg(test)]
+    pub(crate) fn slots(&self) -> &[(Vec<Share>, Vec<Vec<Share>>)] {
+        &self.slots
+    }
+
     /// The holder the shares are addressed to.
     pub fn recipient(&self) -> &HolderId {
         &self.recipient
@@ -1342,14 +1367,13 @@ pub(crate) fn oblivious_set_output_to_recipient_through(
     // The compute parties opened nothing: the `B` tag opens belong to the recipient.
     cost.opens = 0;
     Ok((
-        RecipientOutputShares {
+        RecipientOutputShares::from_shuffled_slots(
             recipient,
-            bound,
-            payload_arity: widths.arity(),
-            threshold: backend.threshold(),
-            slots: tags.into_iter().zip(limb_blocks).collect(),
+            widths.arity(),
+            backend.threshold(),
+            tags.into_iter().zip(limb_blocks).collect(),
             dummy_block,
-        },
+        ),
         cost,
     ))
 }
@@ -1397,7 +1421,7 @@ type DecodedSlot = (bool, PayloadRow);
 /// What [`output_stage_shuffled_through`] hands back: the shuffled tag sharings,
 /// per slot its payload-limb sharings, the PUBLIC dummy limb block each slot was
 /// selected against, and the modelled cost.
-type ShuffledStage = (
+pub(crate) type ShuffledStage = (
     SecretColumn,
     Vec<Vec<Vec<Share>>>,
     Vec<Fp>,
@@ -1614,7 +1638,7 @@ pub(crate) mod limb_opens {
 /// The returned dummy limb block is PUBLIC — it depends only on the payload arity
 /// and the uniform packed width — and is what the caller compares a dummy-tagged
 /// slot's opened limbs against, limb for limb.
-fn output_stage_shuffled_through(
+pub(crate) fn output_stage_shuffled_through(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,
     candidates: &[Candidate],

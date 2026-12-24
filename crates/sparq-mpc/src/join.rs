@@ -459,6 +459,10 @@ impl HiddenValueJoin {
         HiddenValueJoin { backend }
     }
 
+    pub(crate) fn backend(&self) -> &ShamirBackend {
+        &self.backend
+    }
+
     /// Securely test whether two secret-shared field values are equal, opening
     /// ONLY the match bit. This is the in-process multi-party simulation of the
     /// MPC equality-to-zero test (one multiplication + one open). The cleartext
@@ -871,9 +875,9 @@ impl HiddenValueJoin {
     ///   The exact count is NOT hidden from the compute parties on this path: it is
     ///   the all-party output mode, whose tag opens are in every compute party's
     ///   transcript. Keeping the count out of their transcript is the recipient-only
-    ///   mode ([`crate::oblivious_join::oblivious_set_output_to_recipient`]); hiding
-    ///   it from the recipient as well is the separate DP-cardinality mode
-    ///   (bead sq-shk5).
+    ///   mode ([`crate::oblivious_join::oblivious_set_output_to_recipient`]), or
+    ///   [`Self::dp_batched_join`] for fewer slots than `B`. The recipient learns the
+    ///   count in every mode.
     ///
     /// HONESTY (the gated half — NOT faked). The per-candidate match BIT is still
     /// *opened* by `secure_equal_shared`: deriving a SECRET-shared match bit WITHOUT
@@ -1132,7 +1136,7 @@ impl HiddenValueJoin {
     /// payload row and a SECRET-SHARED match bit that is never opened. Split out so
     /// the candidates (and the payload rows they carry) are reachable without
     /// re-running the output stage.
-    fn fully_oblivious_candidates(
+    pub(crate) fn fully_oblivious_candidates(
         &self,
         source: &mut dyn DistributedRandomness,
         left: &BatchedHiddenInput,
