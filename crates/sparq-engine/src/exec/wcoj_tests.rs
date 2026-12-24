@@ -1661,6 +1661,7 @@ fn keyed_star_pairs_only_bounded_sparse_payload_seeks() {
     for (n, i, m, j, paired) in [
         (128, 8, 129, 127, true),
         (259, 127, 389, 255, true),
+        (389, 386, 777, 770, true),
         (513, 511, 777, 777, true),
         (2100, 2047, 2111, 1536, true),
         (2100, 2048, 2111, 1536, false),

@@ -12224,7 +12224,9 @@ mod inline_probe_tests {
                 ttl.push_str(&format!(" :s{n} :p :c{n} ."));
             }
             if n % 3 == 2 {
-                ttl.push_str(&format!(" :s{n} :p :other ."));
+                // `:x` sorts first but matches nothing, so a decline must
+                // come from seeing the second object.
+                ttl.push_str(&format!(" :s{n} :p :x ."));
             }
             for (p, count) in [("q", n / 3 % 3), ("r", n / 9)] {
                 for i in 0..count {

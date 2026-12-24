@@ -476,7 +476,7 @@ fn is_pn_chars(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{preprocess_unicode_escapes, prologue_versions};
+    use super::{contains_unicode_escape, preprocess_unicode_escapes, prologue_versions};
 
     type Scan = Result<Vec<String>, &'static str>;
 
@@ -488,6 +488,18 @@ mod tests {
 
     fn labels(expected: &[&str]) -> Scan {
         Ok(expected.iter().map(|label| (*label).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_unicode_escape_is_found_before_or_after_another_backslash() {
+        for (text, found) in [
+            ("ASK {}", false),
+            (r"ASK { ?s ?p 'a\tb' }", false),
+            (r"\u0056ERSION '1.2' ASK { ?s ?p 'a\tb' }", true),
+            (r"ASK { ?s ?p 'a\tb\U00000056' }", true),
+        ] {
+            assert_eq!(contains_unicode_escape(text), found, "{text}");
+        }
     }
 
     #[test]
