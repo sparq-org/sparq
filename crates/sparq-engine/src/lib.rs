@@ -216,6 +216,44 @@ pub mod distinct_pushdown_testing {
     }
 }
 
+/// Test-only surface for the streamed joins of [`query_json_stream_with_budget`]. The
+/// settings and counters belong to the current thread. NOT part of the stable query API.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod stream_pipeline_testing {
+    use crate::exec::stream_pipeline::testing::{CONFIG, STATS};
+
+    /// Enables/disables streamed joins, returning the previous value.
+    pub fn set_enabled(v: bool) -> bool {
+        let mut config = CONFIG.get();
+        let previous = std::mem::replace(&mut config.enabled, v);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Sets the rows of the first and the largest block, and the estimated number of
+    /// solutions from which a query is streamed. Returns the previous values.
+    pub fn set_blocks(first: usize, max: usize, min_rows: usize) -> (usize, usize, usize) {
+        let mut config = CONFIG.get();
+        let previous = (config.block_first, config.block_max, config.min_rows);
+        (config.block_first, config.block_max, config.min_rows) = (first, max, min_rows);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Clears the counters.
+    pub fn reset_stats() {
+        STATS.take();
+    }
+
+    /// `(queries streamed, blocks finished, index rows pulled by seed scans, probed patterns
+    /// read as one range)` since the last [`reset_stats`]. A sink can read them mid-stream.
+    pub fn stats() -> (usize, usize, usize, usize) {
+        let s = STATS.get();
+        (s.streamed, s.blocks, s.seed_rows, s.range_joins)
+    }
+}
+
 /// Test-only surface for the OPT-IN characteristic-set anchor-incidence prune (bead
 /// `sq-jnb1e`, the `cs-anchor-incidence` feature): toggle the prune and read whether it fired
 /// plus how many candidate predicates it eliminated, so the differential acceptance test can
@@ -1406,10 +1444,10 @@ pub fn query_json_prepared_with_budget(
 /// streamed body never holds a second whole-result copy in memory.
 const JSON_CHUNK_BYTES: usize = 64 * 1024;
 
-/// [`query_json_with_budget`] as an ordered sequence of chunks whose concatenation is
-/// **byte-identical** to the single-string result — the server streams these as one
-/// HTTP body instead of concatenating a giant `String` (T16), which removes the
-/// second whole-result copy from peak memory on large SELECTs.
+/// [`query_json_with_budget`] as an ordered sequence of chunks — the server streams these
+/// as one HTTP body instead of concatenating a giant `String` (T16), which removes the
+/// second whole-result copy from peak memory on large SELECTs. The concatenation is the
+/// document of [`query_json_stream_with_budget`], including its order of solutions.
 pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<String>, String> {
     let prepared = PreparedQuery::parse(sparql)?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
@@ -1436,8 +1474,18 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
 /// [OPUS-4.8] (sq-7d3dj.34.2) This is the TTFB-streaming entry point: the server sinks each
 /// chunk straight onto the HTTP socket, so the results header + early solutions are written
 /// before the whole result is serialised — and, for the single-pattern scan fast path,
-/// before the scan even finishes. The concatenation of the chunks handed to `sink` is
-/// **byte-identical** to [`query_json_with_budget`] for the same query and budget.
+/// before the scan even finishes.
+///
+/// **Order of solutions.** The concatenation of the chunks handed to `sink` is
+/// **byte-identical** to [`query_json_with_budget`] for the same query and budget, unless
+/// the query is a large join without `ORDER BY`. The native build may then pass on
+/// solutions while it is still joining, in another order than the buffered result:
+///
+/// - `SELECT DISTINCT` has the same set of solutions, and any other `SELECT` the same
+///   multiset.
+/// - `LIMIT` and `OFFSET` without `ORDER BY` select the same number of solutions, but not
+///   always the same ones.
+/// - The same query over the same store still returns the same bytes every time.
 ///
 /// `sink` returns [`std::ops::ControlFlow::Break`] to stop early (the consumer went away —
 /// e.g. the HTTP client disconnected); the engine then abandons the remaining work. A

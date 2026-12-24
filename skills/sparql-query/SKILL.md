@@ -236,7 +236,7 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   unit-row encoding: 0 vars, one empty row iff satisfiable).
 - `query_json(&Graph, &str) -> Result<String, String>` — SELECT/ASK as SPARQL-1.1 JSON.
 - `query_json_chunks_with_budget(&Graph, &str, &QueryBudget) -> Result<Vec<String>, String>` —
-  streamed JSON (concatenation is byte-identical to `query_json`; for HTTP bodies).
+  streamed JSON for HTTP bodies, with the order of solutions of `query_json_stream_with_budget`.
 - `query_json_stream_with_budget(&Graph, &str, &QueryBudget, sink)` (+ the
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
   emits each JSON chunk to `sink` AS produced (TTFB streaming; the HTTP server's read path).
@@ -245,6 +245,11 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   `std::ops::ControlFlow::Break(())` stops further scanning and block decoding.
   A budget that trips mid-stream returns `Err` after some chunks may already have reached `sink`,
   and the document is left unclosed (never a well-formed truncated result).
+  The concatenation is byte-identical to `query_json`, except for a **large join without
+  `ORDER BY`**: the native build may emit its first solutions while it is still joining, in
+  another order than `query_json`. `DISTINCT` keeps the same set, a plain `SELECT` the same
+  multiset, and `LIMIT`/`OFFSET` the same number of solutions; repeated runs return the same
+  bytes. Add `ORDER BY` if the order matters.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 

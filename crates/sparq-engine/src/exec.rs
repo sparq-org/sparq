@@ -585,6 +585,9 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "stream_pipeline.rs"]
+pub(crate) mod stream_pipeline;
 
 mod dispatch;
 pub(crate) use self::dispatch::*;

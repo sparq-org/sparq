@@ -364,15 +364,18 @@ spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 blocking worker feeds a bounded channel so headers and early solutions can arrive during
 serialisation. After admission, bounded in-memory index lookups can also prove a required
 star join empty and return the same buffered JSON inline. The streamed body is
-**byte-identical** to the single materialised JSON string (same solution order, same escaping) —
-`query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
+**byte-identical** to the single materialised JSON string (same solution order, same escaping),
+except that a large join without `ORDER BY` may return its solutions in another order (see
+`query_json_stream_with_budget` in the `sparql-query` skill for the exact contract). Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
 `Content-Length`; a **multi-chunk** result streams under **chunked transfer-encoding** with **no
 `Content-Length`** (the total is unknown until the last row). *Note the streaming scope:* a
-DISTINCT / join / ORDER-BY SELECT must fully evaluate before any solution exists, so its first
-byte still lands after the join materialises (the header is flushed the instant that finishes,
-before serialisation) — the earliest-first-byte win is largest on scan-shaped and
-below-parallel-threshold results. **Error mid-stream (honest
+scan, and a large join of selective index lookups with simple filters, `UNION`, `DISTINCT` or
+`LIMIT`, sends its first solutions while it is still evaluating. Every other SELECT, such as
+`ORDER BY`, `GROUP BY`, `OPTIONAL` or a cyclic join, must fully evaluate before any solution
+exists, so its first byte lands after evaluation (the header is flushed the instant that
+finishes, before serialisation). A join whose estimated result is over the row or byte cap is
+also evaluated first, so that the cap can still answer with `413`. **Error mid-stream (honest
 contract):** the status is chosen from the *first* chunk, so a failure detected before any byte
 (parse error, or a row/byte cap / deadline the engine confirms before the header) still returns
 the correct `400` / `413` / `503`. But once the header has been flushed for a genuinely

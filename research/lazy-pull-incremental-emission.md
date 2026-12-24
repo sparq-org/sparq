@@ -13,6 +13,11 @@ order** (§5.1); byte-identity is retained only where structurally replicable. �
 and the §10 bead specs are amended in place; the superseded text is not preserved
 inline (git history has it).
 
+**Implemented 2026-12:** `crates/sparq-engine/src/stream_pipeline.rs` is the driver of §5. Its
+seed is pulled from the index batch by batch instead of materialised first, and it admits a
+query only if the ordinary plan is a chain of selective index probes with a large estimate.
+`GROUP BY` and `ORDER BY` stay buffered.
+
 This is the
 engine-side counterpart of `research/wave-d-pull-streaming-response-body.md` (Wave D):
 Wave D designed the *transport* (emit sink → bounded channel → chunked HTTP body), and
