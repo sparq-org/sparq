@@ -293,6 +293,16 @@ mod tests {
         assert_eq!(negotiate(Some("text/csv, */*")), Format::Csv);
     }
 
+    #[test]
+    fn equal_ranges_keep_the_first_listed() {
+        // Same weight and specificity: the earlier range wins.
+        assert_eq!(negotiate(Some("text/csv, application/json")), Format::Csv);
+        assert_eq!(
+            negotiate_graph(Some("application/xml, text/turtle")),
+            GraphFormat::Turtle
+        );
+    }
+
     // sq-406acc: the Oxigraph-parity strict negotiator. An ABSENT / empty / `*/*`
     // Accept keeps the JSON default (Ok); a PRESENT-but-unsatisfiable Accept is `NotAcceptable`
     // (the HTTP layer maps it to 406), instead of the lenient `negotiate`'s JSON fallback.
