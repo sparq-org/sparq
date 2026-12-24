@@ -532,6 +532,10 @@ impl Plan {
             variable: var.as_str().to_owned(),
             scope,
         };
+        // An aggregated proof adds a constant for each range.
+        if self.patterns.profile == Profile::CompactMatches {
+            return crate::aggregate::entry_bytes(key);
+        }
         let header = crate::encode_presentation(&key.size_sample())
             .expect("serializable range entry")
             .len();

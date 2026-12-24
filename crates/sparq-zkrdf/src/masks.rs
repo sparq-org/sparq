@@ -2103,6 +2103,7 @@ fn empty_frame(request: &QueryRequest, result: Answer) -> usize {
         result,
         signatures: Vec::new(),
         ranges: Vec::new(),
+        range_proof: None,
         challenge: curve::ZERO,
     };
     encoded_len(&empty) - MAX_CREDENTIALS - 3

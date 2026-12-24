@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use subtle::{Choice, ConditionallySelectable};
 
-static G: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Point::generator()));
-static H: LazyLock<Fixed> = LazyLock::new(|| {
+pub(crate) static G: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Point::generator()));
+pub(crate) static H: LazyLock<Fixed> = LazyLock::new(|| {
     Fixed::new(curve::hash_to_curve(
         b"blinding",
         b"SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_",
@@ -41,7 +41,7 @@ impl Kind {
     // Integer comparisons use twice the signed message. Adjacent even and odd
     // positions represent the same value with different RDF datatypes. This
     // preserves prior integer and date slots and keeps the subtype private.
-    fn ordinal(self, value: i64) -> u128 {
+    pub(crate) fn ordinal(self, value: i64) -> u128 {
         let n = u128::from(value.abs_diff(i64::MIN)) + 1;
         match self {
             Self::LegacyInteger => n,
@@ -63,7 +63,7 @@ impl Kind {
 
     // Apply the same public factor to the BBS nonce and response so that
     // the opening remains bound to the signed message.
-    fn scale(self, x: Scalar) -> Scalar {
+    pub(crate) fn scale(self, x: Scalar) -> Scalar {
         if self.family() == Self::Integer {
             x + x
         } else {
@@ -80,7 +80,7 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
-    fn endpoints(self) -> [u128; 2] {
+    pub(crate) fn endpoints(self) -> [u128; 2] {
         let lower = self.kind.family();
         let upper = if lower == Kind::Integer {
             Kind::UnsignedInt

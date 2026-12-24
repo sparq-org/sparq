@@ -26,7 +26,6 @@ use native as backend;
 pub(crate) use backend::{hash_to_curve, message_generator, scalar_from_bytes, Key, Scalar};
 pub(crate) type Point = backend::Point;
 pub(crate) const ZERO: Scalar = <Scalar as ff::Field>::ZERO;
-#[cfg(test)]
 pub(crate) const ONE: Scalar = <Scalar as ff::Field>::ONE;
 pub(crate) type Affine = <Point as Curve>::AffineRepr;
 
