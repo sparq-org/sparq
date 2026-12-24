@@ -1,0 +1,864 @@
+//! Input commitments that every holder signs, and an outcome bound to them.
+//!
+//! A run without this module leaves no record of what each holder put in. Here each
+//! holder commits to its private inputs and signs the commitment before the computation
+//! starts. Afterwards every holder signs the outcome together with the whole set of
+//! commitments. The steps are:
+//!
+//! 1. The verifier fixes the [`RunTerms`]: its fresh challenge, the digest of the query
+//!    with its public parameters, and the roster of holders and their keys.
+//! 2. Each holder calls [`commit_inputs`]. It publishes the [`SignedCommitment`] and keeps
+//!    the [`InputOpening`] private.
+//! 3. Once all commitments are published, the holders run the computation.
+//! 4. Each holder calls [`sign_outcome`], which refuses a commitment set that is
+//!    incomplete, badly signed, or does not hold the holder's own commitment.
+//! 5. The verifier checks the [`SignedOutcome`] with [`SignedOutcome::verify`].
+//!
+//! ## What the evidence shows
+//!
+//! - Every holder on the roster accepted this outcome, for this challenge and query, and
+//!   for one common set of input commitments. No holder can later deny that or replace its
+//!   inputs, unless it breaks Ed25519 or finds a collision in the truncated SHA-512.
+//! - An auditor to whom the holders open their inputs can check the openings against the
+//!   signed commitments ([`SignedOutcome::open_inputs`]), evaluate the query in the clear
+//!   and compare. A commitment reveals its inputs to nobody else: it includes 256 random
+//!   bits, so small inputs cannot be found by trying them all.
+//!
+//! ## What it does not show
+//!
+//! - **It is not a proof.** Nothing here shows that a holder secret-shared the inputs it
+//!   committed to, or that the outcome is correct. An audit finds a mismatch but does not
+//!   say which holder caused it.
+//! - It does not show that the inputs are true or that an issuer signed them.
+//! - If all holders collude, they can sign any outcome.
+//!
+//! The separate `sparq-verifiable-aggregate` crate (`proof-methods/aggregate`) does prove
+//! the result against signed commitments, for counts, sums and thresholds on them. This
+//! module covers any query, but only an audit can check the result.
+//!
+//! Neither this module nor the crate has been audited externally (sq-qhy4).
+
+use std::collections::BTreeSet;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::federated_binding::{key_set_digest, BindingError, FieldWord, VerifierChallenge};
+use crate::partial::{HolderId, PartialResult};
+use crate::rng::{MpcRng, SecureRng};
+
+/// Domain tag of [`RunTerms::digest`].
+pub const RUN_TERMS_DOMAIN_TAG: &[u8] = b"sparq-mpc/run-terms/v1\0";
+/// Domain tag of an input commitment ([`commit_inputs`]).
+pub const INPUT_COMMITMENT_DOMAIN_TAG: &[u8] = b"sparq-mpc/input-commitment/v1\0";
+/// Domain tag of the message a holder signs over its own commitment.
+pub const COMMITMENT_SIGNATURE_DOMAIN_TAG: &[u8] = b"sparq-mpc/input-commitment-signature/v1\0";
+/// Domain tag of the message every holder signs over the outcome.
+pub const OUTCOME_SIGNATURE_DOMAIN_TAG: &[u8] = b"sparq-mpc/outcome-signature/v1\0";
+/// Domain tag of [`query_digest`].
+pub const QUERY_DOMAIN_TAG: &[u8] = b"sparq-mpc/query/v1\0";
+/// Domain tag of [`result_digest`].
+pub const RESULT_DOMAIN_TAG: &[u8] = b"sparq-mpc/disclosed-result/v1\0";
+/// Domain tag of [`statement_digest`].
+pub const STATEMENT_DOMAIN_TAG: &[u8] = b"sparq-mpc/proof-statement/v1\0";
+
+/// Digest of the query text, byte for byte, and of each public parameter that is not part
+/// of the text, such as a threshold. The text is not normalised, so the parties must agree
+/// on the exact bytes.
+pub fn query_digest(query: &str, parameters: &[u64]) -> FieldWord {
+    let parameters: Vec<[u8; 8]> = parameters.iter().map(|p| p.to_be_bytes()).collect();
+    let mut parts: Vec<&[u8]> = vec![query.as_bytes()];
+    parts.extend(parameters.iter().map(|p| p.as_slice()));
+    FieldWord::digest(QUERY_DOMAIN_TAG, &parts)
+}
+
+/// Digest of the disclosed results, in the given order.
+///
+/// Each result contributes its variable count, its variable names in projection order, its
+/// row count and its rows, sorted by their bytes because a result is a multiset. A row is
+/// the concatenation of its slots: `0x00` for an unbound slot, otherwise `0x01`, the length
+/// of the term in N-Triples as eight big-endian bytes, and the term. Blank nodes count by
+/// label. The holder id of a result is not covered.
+pub fn result_digest(results: &[&PartialResult]) -> FieldWord {
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for result in results {
+        parts.push((result.vars.len() as u64).to_be_bytes().to_vec());
+        parts.extend(result.vars.iter().map(|v| v.as_str().as_bytes().to_vec()));
+        parts.push((result.rows.len() as u64).to_be_bytes().to_vec());
+        let mut rows: Vec<Vec<u8>> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let mut bytes = Vec::new();
+                for slot in row {
+                    match slot {
+                        None => bytes.push(0),
+                        Some(term) => {
+                            let term = term.to_string();
+                            bytes.push(1);
+                            bytes.extend_from_slice(&(term.len() as u64).to_be_bytes());
+                            bytes.extend_from_slice(term.as_bytes());
+                        }
+                    }
+                }
+                bytes
+            })
+            .collect();
+        rows.sort_unstable();
+        parts.extend(rows);
+    }
+    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    FieldWord::digest(RESULT_DOMAIN_TAG, &parts)
+}
+
+/// Digest of the public statement: the challenge, the query, the issuer key-set `K` and the
+/// disclosed result, in that order (`site/specs/mpc-sparql.typ`, "The proof statement").
+/// `K` is sorted and deduplicated first.
+pub fn statement_digest(
+    challenge: &VerifierChallenge,
+    query: &FieldWord,
+    key_set: &[String],
+    result: &FieldWord,
+) -> FieldWord {
+    FieldWord::digest(
+        STATEMENT_DOMAIN_TAG,
+        &[
+            challenge.as_word().as_be_bytes(),
+            query.as_be_bytes(),
+            key_set_digest(key_set).as_be_bytes(),
+            result.as_be_bytes(),
+        ],
+    )
+}
+
+/// A holder's Ed25519 signing key. The key is overwritten on drop.
+pub struct HolderSigningKey(SigningKey);
+
+impl HolderSigningKey {
+    /// A new key from the operating system's randomness.
+    pub fn generate() -> Self {
+        let mut seed = random_bytes();
+        let key = Self::from_seed(&seed);
+        seed.zeroize();
+        key
+    }
+
+    /// The key for a 32-byte Ed25519 seed, which must be secret and random.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        HolderSigningKey(SigningKey::from_bytes(seed))
+    }
+
+    /// The matching public key.
+    pub fn public_key(&self) -> HolderPublicKey {
+        HolderPublicKey(self.0.verifying_key().to_bytes())
+    }
+
+    fn sign(&self, tag: &[u8], digest: &FieldWord) -> [u8; 64] {
+        self.0.sign(&tagged(tag, digest)).to_bytes()
+    }
+}
+
+/// A holder's Ed25519 public key. The caller must know that it belongs to the holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HolderPublicKey(pub [u8; 32]);
+
+impl HolderPublicKey {
+    /// Strict verification, which also refuses keys of small order.
+    fn verifies(&self, tag: &[u8], digest: &FieldWord, signature: &[u8; 64]) -> bool {
+        VerifyingKey::from_bytes(&self.0).is_ok_and(|key| {
+            key.verify_strict(&tagged(tag, digest), &Signature::from_bytes(signature))
+                .is_ok()
+        })
+    }
+}
+
+fn tagged(tag: &[u8], digest: &FieldWord) -> Vec<u8> {
+    [tag, digest.as_be_bytes()].concat()
+}
+
+fn random_bytes() -> [u8; 32] {
+    let mut rng = SecureRng::from_os();
+    let mut bytes = [0u8; 32];
+    for chunk in bytes.chunks_mut(8) {
+        chunk.copy_from_slice(&rng.next_u64().to_be_bytes());
+    }
+    bytes
+}
+
+/// What a run is about, fixed before any holder commits.
+///
+/// The verifier builds this from its own challenge, query and roster, never from values the
+/// federation sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTerms {
+    challenge: VerifierChallenge,
+    query: FieldWord,
+    roster: Vec<(HolderId, HolderPublicKey)>,
+}
+
+impl RunTerms {
+    /// Terms for the given roster of input holders. The order of the roster does not matter.
+    /// Refuses an empty roster and a repeated holder or key.
+    pub fn new(
+        challenge: VerifierChallenge,
+        query: FieldWord,
+        mut roster: Vec<(HolderId, HolderPublicKey)>,
+    ) -> Result<Self, BindingError> {
+        if roster.is_empty() {
+            return Err(BindingError::EmptyFederation);
+        }
+        roster.sort_unstable();
+        let mut keys = BTreeSet::new();
+        for (i, (holder, key)) in roster.iter().enumerate() {
+            if (i > 0 && roster[i - 1].0 == *holder) || !keys.insert(key) {
+                return Err(BindingError::DuplicateHolder {
+                    holder: holder.clone(),
+                });
+            }
+        }
+        Ok(RunTerms {
+            challenge,
+            query,
+            roster,
+        })
+    }
+
+    /// The verifier's challenge.
+    pub fn challenge(&self) -> &VerifierChallenge {
+        &self.challenge
+    }
+
+    /// The query digest ([`query_digest`]).
+    pub fn query(&self) -> &FieldWord {
+        &self.query
+    }
+
+    /// Digest of the challenge, the query and the sorted roster.
+    pub fn digest(&self) -> FieldWord {
+        let challenge = self.challenge.as_word();
+        let mut parts: Vec<&[u8]> = vec![challenge.as_be_bytes(), self.query.as_be_bytes()];
+        for (holder, key) in &self.roster {
+            parts.push(holder.as_str().as_bytes());
+            parts.push(&key.0);
+        }
+        FieldWord::digest(RUN_TERMS_DOMAIN_TAG, &parts)
+    }
+
+    fn require_key(&self, holder: &HolderId, key: &HolderSigningKey) -> Result<(), BindingError> {
+        if self.roster.contains(&(holder.clone(), key.public_key())) {
+            Ok(())
+        } else {
+            Err(BindingError::NotOnRoster {
+                holder: holder.clone(),
+            })
+        }
+    }
+}
+
+/// The private half of a commitment: the inputs and the random nonce. Only the holder keeps
+/// it, and gives it only to an auditor that may see the inputs. It has no `Debug`, and it is
+/// overwritten on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct InputOpening {
+    #[zeroize(skip)]
+    holder: HolderId,
+    values: Vec<u64>,
+    nonce: [u8; 32],
+}
+
+impl InputOpening {
+    /// The holder these inputs belong to.
+    pub fn holder(&self) -> &HolderId {
+        &self.holder
+    }
+
+    fn commitment(&self, terms: &FieldWord) -> FieldWord {
+        let mut values: Vec<[u8; 8]> = self.values.iter().map(|v| v.to_be_bytes()).collect();
+        let mut parts: Vec<&[u8]> = vec![
+            terms.as_be_bytes(),
+            self.holder.as_str().as_bytes(),
+            &self.nonce,
+        ];
+        parts.extend(values.iter().map(|v| v.as_slice()));
+        let commitment = FieldWord::digest(INPUT_COMMITMENT_DOMAIN_TAG, &parts);
+        values.zeroize();
+        commitment
+    }
+}
+
+/// A holder's published commitment to its inputs, with its signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedCommitment {
+    /// The holder that made it.
+    pub holder: HolderId,
+    /// The hash commitment.
+    pub commitment: FieldWord,
+    /// Ed25519 signature over the run terms, the holder and the commitment.
+    pub signature: [u8; 64],
+}
+
+fn commitment_message(terms: &FieldWord, holder: &HolderId, commitment: &FieldWord) -> FieldWord {
+    FieldWord::digest(
+        COMMITMENT_SIGNATURE_DOMAIN_TAG,
+        &[
+            terms.as_be_bytes(),
+            holder.as_str().as_bytes(),
+            commitment.as_be_bytes(),
+        ],
+    )
+}
+
+/// Commit to a holder's private inputs under `terms` and sign the commitment.
+///
+/// Refuses a holder and key that are not a pair on the roster. Publish the first value and
+/// keep the second. The commitment does not reveal the inputs or their number.
+pub fn commit_inputs(
+    terms: &RunTerms,
+    holder: &HolderId,
+    key: &HolderSigningKey,
+    values: &[u64],
+) -> Result<(SignedCommitment, InputOpening), BindingError> {
+    terms.require_key(holder, key)?;
+    let opening = InputOpening {
+        holder: holder.clone(),
+        values: values.to_vec(),
+        nonce: random_bytes(),
+    };
+    let terms = terms.digest();
+    let commitment = opening.commitment(&terms);
+    let signature = key.sign(
+        COMMITMENT_SIGNATURE_DOMAIN_TAG,
+        &commitment_message(&terms, holder, &commitment),
+    );
+    Ok((
+        SignedCommitment {
+            holder: holder.clone(),
+            commitment,
+            signature,
+        },
+        opening,
+    ))
+}
+
+/// Check that `commitments` holds exactly one validly signed commitment for each holder on
+/// the roster, in any order, and return the message that every holder signs for `statement`.
+fn outcome_message(
+    terms: &RunTerms,
+    commitments: &[SignedCommitment],
+    statement: &FieldWord,
+) -> Result<FieldWord, BindingError> {
+    let terms_digest = terms.digest();
+    let mut parts: Vec<&[u8]> = vec![terms_digest.as_be_bytes(), statement.as_be_bytes()];
+    let by_holder = one_per_holder(terms, commitments, |c| &c.holder)?;
+    for (commitment, (holder, key)) in by_holder.into_iter().zip(&terms.roster) {
+        let message = commitment_message(&terms_digest, holder, &commitment.commitment);
+        if !key.verifies(
+            COMMITMENT_SIGNATURE_DOMAIN_TAG,
+            &message,
+            &commitment.signature,
+        ) {
+            return Err(BindingError::BadSignature {
+                holder: holder.clone(),
+                what: "input commitment",
+            });
+        }
+        parts.push(commitment.commitment.as_be_bytes());
+    }
+    Ok(FieldWord::digest(OUTCOME_SIGNATURE_DOMAIN_TAG, &parts))
+}
+
+/// The items in roster order, if there is exactly one for each holder on the roster.
+fn one_per_holder<'a, T>(
+    terms: &RunTerms,
+    items: &'a [T],
+    holder_of: impl Fn(&T) -> &HolderId,
+) -> Result<Vec<&'a T>, BindingError> {
+    let mut sorted: Vec<&T> = items.iter().collect();
+    sorted.sort_by(|a, b| holder_of(a).cmp(holder_of(b)));
+    for (i, item) in sorted.iter().enumerate() {
+        let holder = holder_of(item);
+        if i > 0 && holder_of(sorted[i - 1]) == holder {
+            return Err(BindingError::DuplicateHolder {
+                holder: holder.clone(),
+            });
+        }
+        if !terms.roster.iter().any(|(h, _)| h == holder) {
+            return Err(BindingError::NotOnRoster {
+                holder: holder.clone(),
+            });
+        }
+    }
+    // Distinct holders, all on the roster: only an absent one can still be wrong.
+    for (holder, _) in &terms.roster {
+        if !sorted.iter().any(|item| holder_of(item) == holder) {
+            return Err(BindingError::MissingHolder {
+                holder: holder.clone(),
+            });
+        }
+    }
+    Ok(sorted)
+}
+
+/// A holder's signature over the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeSignature {
+    /// The holder that signed.
+    pub holder: HolderId,
+    /// Ed25519 signature over the run terms, the statement and all commitments.
+    pub signature: [u8; 64],
+}
+
+/// Sign the outcome as the holder of `opening`.
+///
+/// Refuses unless `commitments` holds one validly signed commitment for each holder on the
+/// roster and the caller's own one opens to `opening`. A holder must call this only for a
+/// `statement` ([`statement_digest`]) that it computed itself from the outcome it saw.
+pub fn sign_outcome(
+    terms: &RunTerms,
+    commitments: &[SignedCommitment],
+    statement: &FieldWord,
+    key: &HolderSigningKey,
+    opening: &InputOpening,
+) -> Result<OutcomeSignature, BindingError> {
+    let holder = &opening.holder;
+    terms.require_key(holder, key)?;
+    let message = outcome_message(terms, commitments, statement)?;
+    require_opens(terms, commitments, opening)?;
+    Ok(OutcomeSignature {
+        holder: holder.clone(),
+        signature: key.sign(OUTCOME_SIGNATURE_DOMAIN_TAG, &message),
+    })
+}
+
+fn require_opens(
+    terms: &RunTerms,
+    commitments: &[SignedCommitment],
+    opening: &InputOpening,
+) -> Result<(), BindingError> {
+    let expected = opening.commitment(&terms.digest());
+    let published = commitments.iter().find(|c| c.holder == opening.holder);
+    if published.is_some_and(|c| c.commitment == expected) {
+        Ok(())
+    } else {
+        Err(BindingError::OpeningMismatch {
+            holder: opening.holder.clone(),
+        })
+    }
+}
+
+/// The evidence a run returns: all signed commitments and every holder's signature over the
+/// outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedOutcome {
+    /// One commitment for each holder on the roster, in any order.
+    pub commitments: Vec<SignedCommitment>,
+    /// One signature for each holder on the roster, in any order.
+    pub signatures: Vec<OutcomeSignature>,
+}
+
+impl SignedOutcome {
+    /// Check that every holder on the roster signed `statement` for one common set of
+    /// commitments. The module documentation says what that does and does not show.
+    ///
+    /// Build `terms` and `statement` from your own challenge, query and roster and from the
+    /// outcome you received. This does not spend the challenge: do that first, with
+    /// [`SeenChallenges`](crate::federated_binding::SeenChallenges).
+    pub fn verify(&self, terms: &RunTerms, statement: &FieldWord) -> Result<(), BindingError> {
+        let message = outcome_message(terms, &self.commitments, statement)?;
+        let signatures = one_per_holder(terms, &self.signatures, |s| &s.holder)?;
+        for (signature, (holder, key)) in signatures.into_iter().zip(&terms.roster) {
+            if !key.verifies(OUTCOME_SIGNATURE_DOMAIN_TAG, &message, &signature.signature) {
+                return Err(BindingError::BadSignature {
+                    holder: holder.clone(),
+                    what: "outcome",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// For an auditor: [`SignedOutcome::verify`], then check each holder's opening against
+    /// its signed commitment and return the inputs, sorted by holder. Refuses unless every
+    /// holder on the roster opens.
+    pub fn open_inputs(
+        &self,
+        terms: &RunTerms,
+        statement: &FieldWord,
+        openings: &[InputOpening],
+    ) -> Result<Vec<(HolderId, Vec<u64>)>, BindingError> {
+        self.verify(terms, statement)?;
+        one_per_holder(terms, openings, |o| &o.holder)?
+            .into_iter()
+            .map(|opening| {
+                require_opens(terms, &self.commitments, opening)?;
+                Ok((opening.holder.clone(), opening.values.clone()))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxrdf::{BlankNode, Literal, NamedNode, Term, Variable};
+
+    fn word(byte: u8) -> FieldWord {
+        FieldWord::from_be_bytes([byte; 32])
+    }
+
+    fn hex(word: &FieldWord) -> String {
+        word.as_be_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn key(i: u8) -> HolderSigningKey {
+        HolderSigningKey::from_seed(&[i; 32])
+    }
+
+    fn holder(i: u8) -> HolderId {
+        HolderId::new(format!("holder-{i}"))
+    }
+
+    fn terms_with(challenge: u8, query: u8, holders: &[u8]) -> RunTerms {
+        RunTerms::new(
+            VerifierChallenge::from_word(word(challenge)),
+            word(query),
+            holders
+                .iter()
+                .map(|&i| (holder(i), key(i).public_key()))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// Terms, commitments and openings of holders 1 to 3. Holder `i` commits to `[i, 10]`.
+    fn committed() -> (RunTerms, Vec<SignedCommitment>, Vec<InputOpening>) {
+        let terms = terms_with(1, 2, &[1, 2, 3]);
+        let (commitments, openings) = (1..=3)
+            .map(|i| commit_inputs(&terms, &holder(i), &key(i), &[i.into(), 10]).unwrap())
+            .unzip();
+        (terms, commitments, openings)
+    }
+
+    fn signed(
+        terms: &RunTerms,
+        commitments: &[SignedCommitment],
+        openings: &[InputOpening],
+        statement: &FieldWord,
+    ) -> SignedOutcome {
+        SignedOutcome {
+            commitments: commitments.to_vec(),
+            signatures: openings
+                .iter()
+                .zip(1..)
+                .map(|(o, i)| sign_outcome(terms, commitments, statement, &key(i), o).unwrap())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_signed_outcome_verifies_in_any_order_and_opens() {
+        let (terms, commitments, openings) = committed();
+        let statement = word(9);
+        let mut outcome = signed(&terms, &commitments, &openings, &statement);
+        outcome.verify(&terms, &statement).unwrap();
+        outcome.commitments.reverse();
+        outcome.signatures.rotate_left(1);
+        let terms = terms_with(1, 2, &[3, 1, 2]);
+        outcome.verify(&terms, &statement).unwrap();
+        let opened = outcome.open_inputs(&terms, &statement, &openings).unwrap();
+        let expected: Vec<_> = (1..=3).map(|i| (holder(i), vec![i.into(), 10])).collect();
+        assert_eq!(opened, expected);
+    }
+
+    /// The same evidence fails for another challenge, query, roster or statement.
+    #[test]
+    fn an_outcome_is_bound_to_its_terms_and_statement() {
+        let (terms, commitments, openings) = committed();
+        let outcome = signed(&terms, &commitments, &openings, &word(9));
+        for other in [terms_with(7, 2, &[1, 2, 3]), terms_with(1, 7, &[1, 2, 3])] {
+            assert_eq!(
+                outcome.verify(&other, &word(9)),
+                Err(BindingError::BadSignature {
+                    holder: holder(1),
+                    what: "input commitment"
+                })
+            );
+        }
+        assert_eq!(
+            outcome.verify(&terms_with(1, 2, &[1, 2]), &word(9)),
+            Err(BindingError::NotOnRoster { holder: holder(3) })
+        );
+        assert_eq!(
+            outcome.verify(&terms_with(1, 2, &[1, 2, 3, 4]), &word(9)),
+            Err(BindingError::MissingHolder { holder: holder(4) })
+        );
+        assert_eq!(
+            outcome.verify(&terms, &word(8)),
+            Err(BindingError::BadSignature {
+                holder: holder(1),
+                what: "outcome"
+            })
+        );
+    }
+
+    #[test]
+    fn missing_repeated_swapped_and_altered_items_are_refused() {
+        let (terms, commitments, openings) = committed();
+        let statement = word(9);
+        let honest = signed(&terms, &commitments, &openings, &statement);
+        let refused = |change: &dyn Fn(&mut SignedOutcome)| {
+            let mut outcome = honest.clone();
+            change(&mut outcome);
+            outcome.verify(&terms, &statement).unwrap_err()
+        };
+        let missing = BindingError::MissingHolder { holder: holder(2) };
+        let repeated = BindingError::DuplicateHolder { holder: holder(1) };
+        let bad = |i, what| BindingError::BadSignature {
+            holder: holder(i),
+            what,
+        };
+        assert_eq!(refused(&|o| drop(o.commitments.remove(1))), missing);
+        assert_eq!(refused(&|o| drop(o.signatures.remove(1))), missing);
+        assert_eq!(
+            refused(&|o| o.commitments.push(o.commitments[0].clone())),
+            repeated
+        );
+        assert_eq!(
+            refused(&|o| o.signatures[1] = o.signatures[0].clone()),
+            repeated
+        );
+        assert_eq!(
+            refused(&|o| o.commitments[1].commitment = word(3)),
+            bad(2, "input commitment")
+        );
+        assert_eq!(
+            refused(&|o| o.commitments[1].signature[0] ^= 1),
+            bad(2, "input commitment")
+        );
+        assert_eq!(
+            refused(&|o| o.signatures[2].signature[0] ^= 1),
+            bad(3, "outcome")
+        );
+        // One holder cannot pass off another's commitment or signature as its own.
+        assert_eq!(
+            refused(&|o| {
+                o.commitments[1] = SignedCommitment {
+                    holder: holder(2),
+                    ..o.commitments[0].clone()
+                }
+            }),
+            bad(2, "input commitment")
+        );
+        assert_eq!(
+            refused(&|o| o.signatures[1].signature = o.signatures[0].signature),
+            bad(2, "outcome")
+        );
+    }
+
+    /// A holder that signs a new commitment after the outcome cannot swap it in: the other
+    /// holders signed the old one.
+    #[test]
+    fn a_holder_cannot_replace_its_commitment_later() {
+        let (terms, commitments, openings) = committed();
+        let mut outcome = signed(&terms, &commitments, &openings, &word(9));
+        let (new, opening) = commit_inputs(&terms, &holder(2), &key(2), &[2, 10]).unwrap();
+        outcome.commitments[1] = new;
+        outcome.signatures[1] =
+            sign_outcome(&terms, &outcome.commitments, &word(9), &key(2), &opening).unwrap();
+        assert_eq!(
+            outcome.verify(&terms, &word(9)),
+            Err(BindingError::BadSignature {
+                holder: holder(1),
+                what: "outcome"
+            })
+        );
+    }
+
+    #[test]
+    fn a_holder_signs_only_a_set_with_its_own_commitment() {
+        let (terms, commitments, openings) = committed();
+        let sign = |commitments: &[SignedCommitment], i: u8, opening| {
+            sign_outcome(&terms, commitments, &word(9), &key(i), opening).map(drop)
+        };
+        assert_eq!(sign(&commitments, 1, &openings[0]), Ok(()));
+        // Someone replaced this holder's commitment by an older one of its own.
+        let (older, _) = commit_inputs(&terms, &holder(1), &key(1), &[1, 10]).unwrap();
+        let mut replaced = commitments.clone();
+        replaced[0] = older;
+        assert_eq!(
+            sign(&replaced, 1, &openings[0]),
+            Err(BindingError::OpeningMismatch { holder: holder(1) })
+        );
+        assert_eq!(
+            sign(&commitments[..2], 1, &openings[0]),
+            Err(BindingError::MissingHolder { holder: holder(3) })
+        );
+        assert_eq!(
+            sign(&commitments, 2, &openings[0]),
+            Err(BindingError::NotOnRoster { holder: holder(1) })
+        );
+        assert!(matches!(
+            commit_inputs(&terms, &holder(1), &key(2), &[]),
+            Err(BindingError::NotOnRoster { .. })
+        ));
+    }
+
+    #[test]
+    fn an_opening_must_match_what_was_signed() {
+        let (terms, commitments, openings) = committed();
+        let statement = word(9);
+        let outcome = signed(&terms, &commitments, &openings, &statement);
+        let open = |openings: &[InputOpening]| {
+            outcome
+                .open_inputs(&terms, &statement, openings)
+                .unwrap_err()
+        };
+        let mismatch = BindingError::OpeningMismatch { holder: holder(2) };
+        let changes: [fn(&mut InputOpening); 4] = [
+            |o| o.values[0] += 1,
+            |o| o.values.swap(0, 1),
+            |o| o.values.push(0),
+            |o| o.nonce[0] ^= 1,
+        ];
+        for change in changes {
+            let mut changed = openings.clone();
+            change(&mut changed[1]);
+            assert_eq!(open(&changed), mismatch);
+        }
+        let mut repeated = openings.clone();
+        repeated[2] = openings[1].clone();
+        assert_eq!(
+            open(&repeated),
+            BindingError::DuplicateHolder { holder: holder(2) }
+        );
+        assert_eq!(
+            open(&openings[1..]),
+            BindingError::MissingHolder { holder: holder(1) }
+        );
+        // Openings do not rescue an outcome that does not verify.
+        assert!(outcome.open_inputs(&terms, &word(8), &openings).is_err());
+    }
+
+    /// Two commitments to the same input differ, so equal inputs do not show.
+    #[test]
+    fn commitments_are_randomised() {
+        let terms = terms_with(1, 2, &[1]);
+        let commit = || commit_inputs(&terms, &holder(1), &key(1), &[5]).unwrap().0;
+        assert_ne!(commit().commitment, commit().commitment);
+        assert_ne!(
+            HolderSigningKey::generate().public_key(),
+            HolderSigningKey::generate().public_key()
+        );
+    }
+
+    #[test]
+    fn a_roster_has_distinct_holders_and_keys() {
+        let challenge = VerifierChallenge::from_word(word(1));
+        let roster = |entries: &[(u8, u8)]| {
+            let entries = entries
+                .iter()
+                .map(|&(h, k)| (holder(h), key(k).public_key()))
+                .collect();
+            RunTerms::new(challenge, word(2), entries).map(drop)
+        };
+        assert_eq!(roster(&[]), Err(BindingError::EmptyFederation));
+        assert_eq!(roster(&[(1, 1), (2, 2)]), Ok(()));
+        for repeated in [[(1, 1), (1, 2)], [(1, 1), (2, 1)]] {
+            assert!(matches!(
+                roster(&repeated),
+                Err(BindingError::DuplicateHolder { .. })
+            ));
+        }
+    }
+
+    /// The identity point is a key of small order: anyone can sign for it without strict
+    /// verification.
+    #[test]
+    fn a_small_order_key_verifies_nothing() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        // R = identity and s = 0 satisfy the cofactored equation for every message.
+        let mut signature = [0u8; 64];
+        signature[0] = 1;
+        assert!(!HolderPublicKey(identity).verifies(b"tag", &word(1), &signature));
+    }
+
+    fn result(vars: &[&str], rows: Vec<Vec<Option<Term>>>) -> PartialResult {
+        PartialResult {
+            holder: HolderId::new("federation"),
+            vars: vars.iter().map(|v| Variable::new_unchecked(*v)).collect(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn a_result_digest_is_of_a_multiset_of_rows() {
+        let a = || Some(Term::from(NamedNode::new_unchecked("http://ex/a")));
+        let b = || Some(Term::from(Literal::new_simple_literal("http://ex/a")));
+        let base = result(&["x", "y"], vec![vec![a(), None], vec![b(), a()]]);
+        let digest = |r: &PartialResult| result_digest(&[r]);
+        let mut reordered = base.clone();
+        reordered.rows.reverse();
+        reordered.holder = HolderId::new("other");
+        assert_eq!(digest(&base), digest(&reordered));
+        for other in [
+            result(&["y", "x"], base.rows.clone()),
+            result(&["x", "y"], vec![vec![None, a()], vec![b(), a()]]),
+            result(&["x", "y"], vec![vec![b(), None], vec![b(), a()]]),
+            result(
+                &["x", "y"],
+                [base.rows.clone(), vec![vec![a(), None]]].concat(),
+            ),
+            result(&["x", "y"], vec![]),
+        ] {
+            assert_ne!(digest(&base), digest(&other), "{other:?}");
+        }
+        // The boundary between two results counts.
+        let empty = result(&[], vec![]);
+        assert_ne!(
+            result_digest(&[&base, &empty]),
+            result_digest(&[&empty, &base])
+        );
+        assert_ne!(result_digest(&[&base]), result_digest(&[&base, &empty]));
+    }
+
+    /// Known answers for the digests that `site/specs/mpc-sparql.typ` defines. They were
+    /// computed with an independent script, from the text of the specification.
+    #[test]
+    fn digests_match_the_specification() {
+        let query = query_digest("ASK { ?s ?p ?o }", &[100_000]);
+        let disclosed = result(
+            &["s", "v"],
+            vec![
+                vec![Some(BlankNode::new_unchecked("b0").into()), None],
+                vec![
+                    Some(NamedNode::new_unchecked("http://ex/a").into()),
+                    Some(Literal::from(true).into()),
+                ],
+            ],
+        );
+        let result = result_digest(&[&disclosed]);
+        let challenge = VerifierChallenge::from_word(word(1));
+        let keys = ["k2".to_string(), "k1".to_string(), "k2".to_string()];
+        let statement = statement_digest(&challenge, &query, &keys, &result);
+        assert_eq!(
+            hex(&query),
+            "004e5fe1fe4553d32c766302bf0cb9ede5d7158bc4e17d406ddc8ee01389f491"
+        );
+        assert_eq!(
+            hex(&result),
+            "00ec12adee18dc72860ec127193f5edeabc8834fa78f3de5303671307063932b"
+        );
+        assert_eq!(
+            hex(&key_set_digest(&keys)),
+            "00e95094b921250a63fb983fa34eb9244ebf2158b15f2ba99519594b2e789987"
+        );
+        assert_eq!(
+            hex(&statement),
+            "005f79d9a96d3373127a40e5e192df2d3d1b53f0be2bfcc7f6f2ec8200e610ac"
+        );
+    }
+}

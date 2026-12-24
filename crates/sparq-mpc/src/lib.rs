@@ -16,8 +16,8 @@
 //!
 //! ## FIPS posture (CR-G4)
 //!
-//! This crate's cryptography (Shamir secret sharing + a CSPRNG masking seam over
-//! the BN254 scalar field, reusing the `sparq-zk` primitives) is **not**
+//! This crate's cryptography (Shamir secret sharing over the prime field of
+//! `2^61 − 1`, and a CSPRNG masking seam) is **not**
 //! FIPS-approved and is **not** inside any FIPS 140-3 / CMVP-validated module.
 //! sparq makes **no FIPS claim and no CMVP claim**. The crate is `publish =
 //! false`, native-only, and not in the default dependency graph, so a
@@ -32,8 +32,10 @@
 //! **invariant** to the two open design forks (architecture §5.2):
 //!
 //! - **Q1 (research risk):** verifying a holder's BBS+/EdDSA signature over a
-//!   *secret-shared* witness inside a collaborative proof is unsolved in the
-//!   literature — "the join nobody has built". See [`proof`].
+//!   *secret-shared* witness inside a collaborative proof. We know of no published
+//!   construction. Each holder can compute its own part of the witness locally, which
+//!   may make this easier than it sounds; no cryptographer has confirmed that. See
+//!   [`proof`].
 //! - **Q2 (trust model):** honest-majority vs dishonest-majority reshapes the
 //!   whole MPC primitive choice. See [`backend`].
 //!
@@ -92,6 +94,8 @@
 //!   that the result is correct AND issuer-attested. Interface + doc; impl
 //!   gated on the ZK-foundation remediation (#3 issuer-sig / #4 replay / #5/#6
 //!   FILTER-binding / #8/#9 attribution / #12 revocation) and on Q1.
+//! - [`signed_outcome`] — each holder signs a commitment to its private inputs before
+//!   the run, and all holders sign the outcome. Evidence for an audit, not a proof.
 //! - [`partial`] — shared value types crossing module boundaries
 //!   ([`PartialResult`], [`HolderId`], [`MpcError`]). No crypto.
 //!
@@ -229,6 +233,8 @@ pub mod proof;
 // SCOPING + LAYOUT ONLY: still hard-gated on the ZK foundation (§5.1), and
 // `proof.rs` stays an honest `NotYetImplemented`.
 pub mod federated_binding;
+// #7380: input commitments that every holder signs, and an outcome signed over them.
+pub mod signed_outcome;
 // #3275 / #6186: the per-protocol security-properties annotation graph. Each
 // protocol's trust model as `secx:property`/`secx:level` claims on the ordered
 // `secx:AdversaryModel` / `secx:CorruptionThreshold` dimensions, so a preference
@@ -421,8 +427,14 @@ pub use partial::{HolderId, MpcError, PartialResult};
 pub use term_encode::{encode_term, Collision, EncodeError, KeyEncoder, DOMAIN_TAG};
 // sq-6y92: the federated-pipeline driver surface (architecture §4.3).
 pub use pipeline::{
-    federation_holder_id, run_federated, FederatedQuery, FederatedResponse, Flatmate,
-    OperatorRouting, Routing,
+    audit_signed_response, federation_holder_id, run_federated, run_federated_signed,
+    signed_run_terms, verify_signed_response, FederatedQuery, FederatedResponse, Flatmate,
+    OperatorRouting, Routing, SignedFederatedResponse,
+};
+// #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
+pub use signed_outcome::{
+    commit_inputs, query_digest, result_digest, sign_outcome, statement_digest, HolderPublicKey,
+    HolderSigningKey, InputOpening, OutcomeSignature, RunTerms, SignedCommitment, SignedOutcome,
 };
 pub use proof::{Attestation, CollaborativeProof, ProofStatement};
 // sq-34ml: the M4-v1 out-of-circuit freshness/replay binding + the

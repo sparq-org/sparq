@@ -10,8 +10,10 @@ attested source. Privacy-first.
 
 **The two design forks everything fork-dependent waits on:**
 - **Q1 (research risk):** distributed signature / commitment-opening inside the
-  collaborative proof over a *secret-shared* witness — unsolved in the
-  literature. "The join nobody has built." (architecture §5.2 Q1)
+  collaborative proof over a *secret-shared* witness. We know of no published
+  construction. Each holder can compute its own part of the witness locally, which may
+  make this easier than it sounds, but no cryptographer has confirmed that (#7380).
+  (architecture §5.2 Q1)
 - **Q2 (trust model):** honest-majority vs dishonest-majority — reshapes the MPC
   primitive, round structure, and preprocessing. (architecture §5.2 Q2)
 
@@ -274,8 +276,8 @@ The contribution AND the principal research risk (architecture §5.2 Q1, §3.4).
 secret-shared computation, but NOT correctness-proof (B) or attestation (C) to a
 relying party. Those are M4, and M4 is the Q1 dependency:
 - **SPIKE, not routine engineering:** distributed signature/commitment-opening
-  over secret-shared witnesses inside a collaborative proof — **Q1, unsolved in
-  the literature** ("the join nobody has built"). M3's secret-sharing layer is
+  over secret-shared witnesses inside a collaborative proof — **Q1**, for which
+  we know of no published construction. M3's secret-sharing layer is
   the substrate the collaborative witness would be shared over, but verifying a
   BBS+/EdDSA signature over that shared witness inside one emitted proof is the
   open research problem; M3 does NOT touch it.

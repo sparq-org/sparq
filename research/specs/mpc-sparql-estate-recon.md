@@ -69,7 +69,10 @@ entirely on internal single-model (Opus 4.8) self-audits.
 - **End-to-end federated pipeline driver** for the four-flatmates scenario composing
   `holder → share → disclosed-key join → secure sum → threshold-verdict → ProofStatement`,
   with explicit per-operator Disclosed/Hidden routing and a differential-vs-union-store
-  correctness anchor: `crates/sparq-mpc/src/pipeline.rs:233 run_federated` (sq-6y92).
+  correctness anchor: `crates/sparq-mpc/src/pipeline.rs`, `run_federated` (sq-6y92). The
+  backend may have more compute parties than there are holders. `run_federated_signed` adds
+  signed input commitments and outcome signatures (`signed_outcome.rs`), which support an
+  audit and prove nothing.
 
 - **Network-tier loopback transport** (Tier 2): star-coordinator, each party a process
   holding only its Shamir column, hand-written length-prefixed wire codec with
@@ -110,16 +113,16 @@ entirely on internal single-model (Opus 4.8) self-audits.
 
 - **Distributed issuer-signature attestation over a secret-shared witness** —
   `proof.rs:94–116 Attestation` + `AttestationShare` placeholder (carries NO fields at M0);
-  the unsolved Q1 "join nobody has built" (sq-bjl DEFERRED,
+  Q1, for which no published construction is known (sq-bjl DEFERRED,
   `research/mpc-m4-distributed-sig-feasibility.md §1`).
 
 - **M4-v1 verifier-side authenticated-input attestation gate** (Dutta eprint 2022/1648 +
   Artemis arXiv 2409.12055 commit-and-prove anchor) — bead sq-f7bu OPEN, no code
   (`research/mpc-zkp-build-out-delta.md M-C`).
 
-- **Federated / multi-source `reconstruct_public_inputs` layout** — bead sq-34ml OPEN
-  (blocks sq-f7bu); today `reconstruct_public_inputs` and `bind_issuer_attestations` are
-  single-prover / single-manifest.
+- **Proof over the federated public-input layout** — the layout and the freshness check are
+  built (sq-34ml, `crates/sparq-mpc/src/federated_binding.rs`), but no proof commits to them;
+  `bind_issuer_attestations` is single-prover / single-manifest.
 
 - **Full honest-majority IT-MAC malicious-with-abort** — the registry wiring remains
   (sq-km34.*), and so does the removal of the trusted dealer (sq-yyro), which also needs a

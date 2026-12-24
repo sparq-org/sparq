@@ -167,6 +167,8 @@ impl ShamirBackend {
     /// Refuses `n > crate::robust::MAX_ROBUST_SHARES` with [`MpcError::Protocol`].
     /// The privacy threshold is the honest-majority maximum `t = ⌊(n-1)/2⌋`: any
     /// `<= t` colluding parties learn nothing; reconstruction needs `>= t+1`.
+    /// **With `n = 2` this gives `t = 0`: every share equals the secret, so nothing is
+    /// hidden.** Hiding inputs takes `n >= 3`.
     ///
     /// Masking randomness comes from a fresh OS-seeded ChaCha20 CSPRNG per
     /// dealing session — the only RNG this constructor wires in (sq-1vt). There
@@ -1885,7 +1887,7 @@ impl ShamirBackend {
     /// randomness is drawn. The private contribution is named by a convention
     /// fragment: a single integer the holder agrees to *secret-share* (not
     /// disclose). We use the dedicated private-salary fragment.
-    fn private_input_value(&self, holder: &Holder) -> Result<u64, MpcError> {
+    pub(crate) fn private_input_value(&self, holder: &Holder) -> Result<u64, MpcError> {
         let private = holder.evaluate_local(PRIVATE_SALARY_FRAGMENT)?;
         self.bounded_private_input(extract_single_integer(&private)?)
     }
@@ -1924,7 +1926,7 @@ impl ShamirBackend {
     /// One [`DistributedRandomness::vss_own_input`] per value, in order, each
     /// refused unless it is the canonical sharing for this backend's `n`. Refuses
     /// a source whose `(n, t)` differs from this backend's before any draw.
-    fn share_values_through(
+    pub(crate) fn share_values_through(
         &self,
         source: &mut dyn DistributedRandomness,
         values: &[Fp],

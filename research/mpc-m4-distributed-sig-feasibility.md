@@ -16,6 +16,13 @@ architecture §5.2/§5.3). Sources are cited inline and listed at the end.
 
 ## 1. Is in-circuit distributed-sig TRACTABLE for M4? Does any construction exist?
 
+> **Update (#7380).** "Unsolved" below is too strong. Each holder knows its own graphs and
+> signatures in full, so it can compute its own part of the witness locally, the signature
+> check included, and secret-share the result; only the proof is generated jointly. What
+> remains is to tie that witness to the values shared for the evaluation, to compute the
+> parts that span holders, and to handle provers that misbehave. No cryptographer has
+> reviewed this argument, so read this record as "we know of no published construction".
+
 **No published construction exists, and it is genuinely novel/unsolved.** The
 specific join sparq M4 wants — verify a digital signature whose *signed message
 (the graph commitment) is itself secret-shared across N mutually-distrusting

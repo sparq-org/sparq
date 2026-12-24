@@ -49,8 +49,8 @@
   secure evaluation operators, a simulation-tier wire protocol, and the verifier-side
   binding rules (freshness, key-set anchoring, public-input reconstruction). The
   interoperable artifacts a protocol specification would additionally need — the canonical
-  query form and digest, the deployed party-mesh wire format, the verifier–federation
-  handshake bytes, and the federated public-input layout — are explicitly open (§1.2), and
+  query form, the deployed party-mesh wire format, and the verifier–federation
+  handshake bytes — are explicitly open (§1.2), and
   no security property in this document is production-claimable until external audits of
   both the single-prover layer and the multi-party layer complete (§12.1).
 ]
@@ -111,13 +111,14 @@ specification.] Two independent parties cannot yet interoperate from this docume
 because every load-bearing interoperable artifact a protocol specification would need to pin
 at the byte level is currently open:
 
-+ the canonical SPARQL query form and its digest (§6.4);
++ the canonical SPARQL query form (§6.4) — the digest itself is specified (§9.1), over the
+  query text as written;
 + the deployed party-mesh wire format (§8.2) — only the simulation-tier harness protocol of
-  §8.1 has specified bytes;
-+ the verifier–federation handshake formats (§8.3); and
-+ the federated public-input byte layout that statement binding depends on (§9.2) — this
-  revision adds a proposed single-prover statement serialisation (§9.1), itself pending
-  reconciliation with the reference estate.
+  §8.1 has specified bytes; and
++ the verifier–federation handshake formats (§8.3).
+
+The statement digest (§9.1) and the federated public-input layout (§9.2) are specified at the
+byte level, but no collaborative proof exists yet that would commit to them.
 
 Accordingly, this document claims to be the #emph[requirements baseline and reference
 architecture] that a future protocol-level revision must satisfy, and it #strong[MUST NOT]
@@ -187,7 +188,10 @@ and #cite("RFC8174") when, and only when, they appear in all capitals, as shown 
   guarantee C.
 - A #dfn[holder] (data source) is a party contributing private RDF data; holders are
   mutually distrusting and possibly malicious.
+- A #dfn[compute party] is a party that holds shares and takes part in the MPC. Every holder
+  is one; a compute party that contributes no data is a #dfn[compute-only party] (§3.2).
 - A #dfn[verifier] (relying party) is the consumer of the disclosed result and its evidence.
+  It may also be a compute party (§3.1).
 - A #dfn[planner] is the component that produces the federated query plan and the
   per-operator disclosure routing; it is untrusted for soundness (§3.1).
 - A #dfn[share] is one party's point on a Shamir polynomial over the protocol field (§4.1).
@@ -213,8 +217,8 @@ carries exactly one of two #emph[conformance categories], stamped in an explicit
 - #strong[future-implementation] — the requirement binds a future implementation of a
   designed-but-not-built feature. No conformance test can be executed against it today, and
   it #strong[MUST NOT] be represented as an existing, working capability. All of §10, the
-  canonical-digest requirement of §6.4, and the canonical statement serialisation of §9.1
-  are in this category.
+  canonical-form requirement of §6.4, and the policy on repeated queries of §6.5 are in this
+  category.
 
 Where a section mixes categories, its stamp names the dominant category and the text marks
 the exceptions inline. A conformance test suite #strong[MUST] treat the two categories as
@@ -242,7 +246,8 @@ A conformant MPC-SPARQL federation #strong[MUST] distinguish four roles:
   participate in query evaluation.
 + #strong[Holder] — a data source. Holders are mutually distrusting and possibly malicious.
   Each holder acts #emph[both] as an MPC compute party and, in the collaborative-proof
-  proposal (§10), as a collaborative prover.
+  proposal (§10), as a collaborative prover. Other compute parties, with no input, may take
+  part (§3.2).
 + #strong[Verifier] — the relying party. The verifier is modelled honest-but-curious: it
   issues a fresh challenge nonce N, supplies or agrees the trusted issuer key-set K, and
   checks the returned evidence. The verifier #strong[MUST NOT] be relied upon to keep
@@ -251,6 +256,23 @@ A conformant MPC-SPARQL federation #strong[MUST] distinguish four roles:
   #strong[untrusted]: its output #strong[MUST NOT] be trusted for soundness, and every
   security-relevant property of a plan (source admission, disclosure routing, leakage
   envelope) #strong[MUST] be independently ratified before execution (§6.1).
+
+#strong[A verifier that is also a party.] The verifier #strong[MAY] be a holder or a
+compute-only party of the run it requests. The federation #strong[MUST] tell every holder so
+before that holder shares an input (future-implementation), because it changes what the run
+protects:
+
+- The verifier then holds shares, and it counts towards the corruption threshold t like any
+  other party. With `t = 1` it must not collude with anyone.
+- A verifier that is a holder knows its own input, so the answer tells it about the others
+  alone. It can subtract its input from a disclosed sum; with two holders, that leaves the
+  other holder's input. By choosing its own input it also chooses the threshold against which
+  the others are compared, whatever threshold the query states. Such queries count under the
+  policy of §6.5 like any other.
+- It may learn the answer first and then abort, so that the other parties do not learn it
+  (`Abort`, §3.3).
+- Its own check convinces only itself. A third party #strong[MUST NOT] count it as an
+  independent verification, and #strong[MUST] check the evidence with a nonce of its own.
 
 #impl-status("implemented")[
   The role split and the untrusted-planner seam are implemented in the reference estate: the
@@ -264,7 +286,21 @@ A conformant MPC-SPARQL federation #strong[MUST] distinguish four roles:
 
 #conf("federation", "testable-now")
 
-Each holder #strong[MUST] be exactly one compute party of an honest-majority MPC. For any
+Each holder #strong[MUST] be exactly one compute party of an honest-majority MPC. A
+federation #strong[MAY] add compute-only parties, which hold shares and compute but contribute
+no input. Two holders need at least one: an honest majority that tolerates one corruption takes
+three parties, and with `t = 0` every share equals the secret. A federation #strong[MUST]
+refuse to share a private input unless t is at least 1.
+
+A compute-only party counts towards n and t like a holder. With two holders and one
+compute-only party (`n = 3`, `t = 1`), that party and either holder can together reconstruct the
+other holder's input. A compute-only party #strong[SHOULD] therefore be independent of every
+holder. The federation #strong[MUST] give each holder the list of all compute parties, with the
+compute-only ones marked, before that holder shares an input, and a holder #strong[MAY] refuse
+(future-implementation).
+A compute-only party #strong[MUST NOT] be able to add an input to the result.
+
+For any
 operation that requires interaction beyond local share arithmetic — in particular secret-shared
 multiplication and secure comparison — the federation #strong[MUST] satisfy `n >= 2t + 1`,
 where n is the number of compute parties and t the maximum number of tolerated corruptions.
@@ -275,7 +311,9 @@ met. It #strong[MUST NOT] silently downgrade to a weaker corruption model.
 #impl-status("implemented, with a normativity note")[
   The reference pipeline checks `n >= 2t + 1` fail-closed before any multiplication or
   comparison, and the security-model registry fail-closes rather than downgrading when a
-  requested tier (for example dishonest majority) is unavailable. The estate recon records
+  requested tier (for example dishonest majority) is unavailable. The pipeline accepts more
+  compute parties than holders and refuses fewer; it runs in one process, so showing the list
+  of parties to each holder is left to a deployment. The estate recon records
   that the #emph[normative] force of the refuse-to-run rule had not previously been pinned;
   this draft pins it as the MUST above.
 ]
@@ -330,15 +368,19 @@ relying parties — is testable-now and binds every conformance class.
 - #strong[Setup and key distribution.] Issuer public keys are distributed out of band and
   their authenticity is assumed; this draft specifies no PKI, key-discovery, or
   revocation-distribution mechanism (revocation binding exists single-prover only, §9.4).
-  There is no trusted dealer: each holder deals Shamir shares of its own inputs (§4.1). The
-  trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
+  The design has no trusted dealer: each holder deals Shamir shares of its own inputs (§4.1),
+  and the parties generate masks and MAC keys jointly. The reference implementation is not
+  there yet: one #emph[trusted dealer] in the simulation deals every input, mask and MAC key
+  and performs the shuffles, and its guarantees assume that dealer. Replacing it is open
+  (tracked as sq-yyro). The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
   #emph[input] to the run, not a protocol output.
 - #strong[What the verifier is trusted for.] The verifier is honest-but-curious (§3.1): it
   is trusted to supply a fresh single-use nonce and to actually run the §9 checks it
-  reports; it is #emph[not] trusted with any party's private inputs (it never receives
-  shares) and #emph[not] trusted to keep disclosed outputs confidential. Collusion between
-  the verifier and a subset of holders is not analysed in this draft beyond the observation
-  that the verifier holds no share material.
+  reports; it is #emph[not] trusted with any party's private inputs (it receives no
+  shares unless it is also a party, §3.1) and #emph[not] trusted to keep disclosed outputs
+  confidential. A verifier outside the MPC adds nothing to the shares of the holders it
+  colludes with, but it shares the disclosed output with them. A verifier that is a party
+  counts towards t.
 - #strong[Composition boundary (MPC layer vs single-prover ZK layer).] Guarantees B and C
   compose two distinct mechanisms: the MPC evaluation layer (§7) and the single-prover ZK
   verification layer (§9). A #dfn[sub-proof] is one proof checked by the §9 layer; a
@@ -350,12 +392,15 @@ relying parties — is testable-now and binds every conformance class.
   performed, and the collaborative proof that would tie the MPC execution itself into the
   proven statement is a proposal (§10).
 
-#open-issue("adversary-model details to reconcile with the reference estate")[
-  Whether the reference estate's share-opening and reconstruction steps assume a broadcast
-  channel, and whether they tolerate a rushing adversary, is not recorded in the estate
-  digest this revision was authored from (a no-code-reading authoring constraint applied); a
-  future revision must pin both against the crate sources.
-]
+- #strong[Broadcast and rushing.] In a semi-honest opening, every party sends its share to
+  every other party, and point-to-point channels suffice. In the authenticated tier (§7.5) a
+  party aborts when the shares it received do not lie on one polynomial of the expected
+  degree, or when the MAC check fails. Parties can receive different shares, so one party may
+  abort while another does not (selective abort). The random challenges of the MAC check come from a coin toss in
+  which every party commits before any party reveals. A #emph[rushing] party, which waits for
+  the messages of the others, therefore cannot choose its contribution to fit theirs. The coin
+  toss assumes an #emph[authenticated broadcast] channel, which a deployed transport (§8.2) has
+  to provide.
 
 = Data model and encodings
 
@@ -470,8 +515,8 @@ computed under any other tag #strong[MUST NOT] be accepted as a graph attestatio
 
 #impl-status("implemented at the single-prover layer")[
   Commitment signing and its verifier-side binding are implemented in the single-prover
-  verification layer (§9.3). Their #emph[distributed] counterpart over a secret-shared
-  witness is an unsolved research problem and is deferred (§10.5).
+  verification layer (§9.3). Their #emph[distributed] counterpart, inside a collaborative
+  proof, is not built and is deferred (§10.5).
 ]
 
 == The disclosed issuer key-set K
@@ -487,7 +532,7 @@ pipeline and reflected in the proof-statement structure (§9.1).]
 
 = Protocol overview
 
-This section is informative. A full MPC-SPARQL exchange has six steps; the normative content
+This section is informative. A full MPC-SPARQL exchange has seven steps; the normative content
 of each step lives in the section referenced.
 
 + #strong[Commit and attest] — each issuer signs the commitment of each contributed graph
@@ -497,6 +542,8 @@ of each step lives in the section referenced.
 + #strong[Plan and ratify] — the untrusted planner produces source selection, operator
   routing, and a leakage envelope; the federation independently ratifies them, default-deny
   (§6).
++ #strong[Commit to inputs] — each holder signs a commitment to its private inputs, before
+  any of them is shared (§7.6).
 + #strong[Evaluate] — holders secret-share their private inputs and execute the routed plan:
   disclosed operators in the clear, hidden operators inside the MPC (§7).
 + #strong[Prove] — the holders jointly produce evidence binding the disclosed result to the
@@ -590,12 +637,49 @@ different but identical-in-algebra queries cannot yield distinguishable statemen
 the canonicalisation algorithm is not yet specified.
 
 #open-issue("query canonicalisation")[
-  The reference pipeline currently digests the query string verbatim and declares
-  canonicalisation the caller's responsibility. A normative canonical SPARQL form (algebraic
+  The query digest of §9.1 covers the query text byte for byte, and the parties have to agree
+  on those bytes. A normative canonical SPARQL form (algebraic
   normalisation and serialisation) must be specified before interoperable statements are
   possible. Until then, implementations #strong[MUST] document exactly what byte string they
   digest — this interim documentation duty is the one #emph[testable-now] requirement of
   this section.
+]
+
+== Repeated queries
+
+#conf("holder and federation", "future-implementation")
+
+Every answer discloses something, and answers add up. The nonce of §9.4 stops the replay of
+an old answer; it does not limit new questions about the same data. For example:
+
+- A requester who may choose a new threshold after each verdict finds the exact value of a
+  hidden sum by binary search. Each verdict halves the range that is left.
+- Two sums over groups of holders that differ in one holder give away that holder's input.
+- A requester who is also a holder can repeat one query and vary only its own input (§3.1).
+
+The holders #strong[MUST] therefore agree on a policy for repeated queries before the first
+one, and each holder #strong[MUST] apply it before it shares an input. The policy:
+
++ #strong[MUST] say which earlier queries count against a new one. Unless the holders agree
+  otherwise, that is every query that used the same private property of the same holder,
+  whoever asked it: a limit per requester does not stop requesters who work together.
++ #strong[MUST] say when a query is refused, for example after a fixed number of verdicts, or
+  when its group of holders overlaps an earlier group without being equal to it.
++ #strong[MUST] decide from public data only: the queries with their parameters, the groups of
+  holders, and the policy. A refusal that depends on private data is itself an answer.
+
+Each holder #strong[MUST] keep its own record of the queries it took part in, and refuse on its
+own. The planner is untrusted (§3.1), so its record does not count. A query counts from the
+moment the holder shares an input for it, even if the run aborts, because an abort can disclose
+something too (§7.3).
+
+Where the holders have no reason to choose another policy, they #strong[SHOULD] use this one:
+fix the threshold and the group of holders in advance, answer once for each version of the
+data, and repeat the recorded answer if the same query comes again.
+
+#impl-status("proposal")[
+  The reference pipeline answers each query on its own and keeps no record of earlier ones. A
+  budget based on differential privacy is a separate open item (§12.6).
 ]
 
 = Secure evaluation operators
@@ -691,6 +775,58 @@ For resilience against tampered shares and cheating parties:
   maliciously secure (§12).  // privacy-claims-allow: honesty caveat forbidding the overclaim; the default tier is semi-honest, not a sparq claim
 ]
 
+== Input commitments and signed outcomes
+
+Secret sharing hides what a holder put in, from an auditor too. To leave evidence, each holder
+#strong[SHOULD] commit to its inputs, and all holders #strong[SHOULD] sign the outcome together
+with the commitments. A federation that claims this evidence #strong[MUST] proceed as follows.
+`H` is the digest of §9.1, and `Sign` is Ed25519 #cite("RFC8032") over the tag followed by the
+digest.
+
+```
+terms = H( "sparq-mpc/run-terms/v1\0",
+           N, query, id_1, pk_1, ..., id_m, pk_m )        holders sorted by id
+C_i   = H( "sparq-mpc/input-commitment/v1\0",
+           terms, id_i, r_i, v_1, ..., v_k )
+s_i   = Sign( sk_i, H( "sparq-mpc/input-commitment-signature/v1\0",
+           terms, id_i, C_i ) )
+o_i   = Sign( sk_i, H( "sparq-mpc/outcome-signature/v1\0",
+           terms, statement, C_1, ..., C_m ) )
+```
+
++ The verifier fixes `terms` from its own nonce N, query digest and list of holders with their
+  public keys. No holder and no key may appear twice.
++ Holder i draws 32 random bytes `r_i`, commits to its inputs `v_1` to `v_k` (each an unsigned
+  64-bit big-endian integer), and publishes `C_i` and `s_i`. It keeps `r_i` and the inputs.
++ A holder #strong[MUST NOT] share an input before it has received a validly signed commitment
+  from every holder.
++ After the evaluation, each holder computes `statement` (§9.1) from the outcome it saw and
+  signs `o_i`. It #strong[MUST NOT] sign unless its own commitment is in the set.
++ The verifier checks one `s_i` and one `o_i` for every holder on its own list, and refuses if
+  any is missing, repeated or invalid. It #strong[MUST] refuse public keys of small order.
+
+The evidence shows that every holder accepted this outcome, for this nonce and query, together
+with one common set of commitments. An auditor to whom the holders open their inputs can then
+evaluate the query in the clear and compare.
+
+The evidence is #strong[not a proof]. Nothing in it shows that a holder shared the inputs it
+committed to, that the outcome is correct, or that the inputs are true or signed by an issuer.
+A failed audit does not say who deviated. An implementation #strong[MUST NOT] present these
+signatures as guarantee B or C.
+
+For counts, sums and thresholds on them, a stronger form exists: with homomorphic commitments and
+range proofs, anyone can check the disclosed result against the signed commitments without
+opening an input.
+
+#impl-status("implemented")[
+  The reference pipeline has a signed variant that commits, evaluates and signs as above, with a
+  check for the verifier and an audit of the threshold verdict. All parties run in one process,
+  so the order of the messages is the order of the calls. The stronger form for counts, sums and
+  thresholds is a separate crate with its own protocol over additive shares
+  (`sparq-verifiable-aggregate`); the Shamir operators of this section do not use it. Neither
+  has been externally audited.
+]
+
 = Transport and message formats
 
 == Simulation-tier wire protocol
@@ -744,8 +880,7 @@ inherits. #emph[Sub-proof] and #emph[composed verification] are as defined in §
 sub-proof is one proof checked by this layer, and a composed verification is the conjunction
 of these checks over every sub-proof of a run under the shared nonce and statement binding.
 
-#conf("verifier", "testable-now (single-prover), except the canonical statement
-serialisation below, which is future-implementation")
+#conf("verifier", "testable-now (single-prover)")
 
 == The proof statement
 
@@ -753,7 +888,7 @@ The public statement bound by the evidence is the tuple:
 
 ```
 ProofStatement = {
-  query:              canonical SPARQL digest (see §6.4),
+  query:              digest of the query and its parameters (see §6.4),
   disclosed_key_set:  K, canonicalised per §4.4,
   challenge:          N, the verifier's fresh nonce,
   disclosed_result:   the disclosed output (result multiset or verdict bit)
@@ -764,38 +899,48 @@ ProofStatement = {
 the reference pipeline. What #emph[binds] it for the federated case — the collaborative proof
 — is a proposal (§10).]
 
-#strong[Canonical statement serialisation (category: future-implementation).] For the
-binding rules of §9.2 to be independently implementable, the mapping from `ProofStatement`
-to bytes must be deterministic and canonical. The following single-prover encoding is
-#strong[REQUIRED] of any implementation claiming conformance to a future protocol-level
-revision of this draft; the federated (multi-holder) layout remains open (§9.2's open
-issue):
+#strong[Digests.] Every digest in §7.6 and §9 is a 32-byte word:
 
-+ Component order is fixed: `challenge` N first — so that the nonce is public-input field 0,
-  per §9.2 — then the `query` digest, then `disclosed_key_set` K, then `disclosed_result`.
-+ Each component is length-prefixed with an unsigned 64-bit big-endian byte count and
-  concatenated without padding; field elements are serialised as canonical unsigned 64-bit
-  big-endian integers, consistent with the wire encoding of §8.1.
-+ K is serialised in its canonical sorted, deduplicated order (§4.4), each key individually
-  length-prefixed.
-+ Where a single digest of the statement is bound instead of the full byte string, it
-  #strong[MUST] be computed as `SHA-512( DOMAIN_TAG_STMT || <the concatenation above> )`
-  reduced by the rule of §4.2, with
-  `DOMAIN_TAG_STMT = "sparq-mpc/proof-statement/v1\0"` — a fresh tag that #strong[MUST NOT]
-  be shared with the join-key encoder or any other use.
+```
+H( tag, p_1, ..., p_m ) = 0x00 || bytes 1 to 31 of
+    SHA-512( tag || len(p_1) || p_1 || ... || len(p_m) || p_m )
+```
 
-The full public-input vector that §9.2 requires the verifier to reconstruct additionally
-packs the graph commitments, any disclosed FILTER operator and operands, and per-row source
-attribution; their packing exists in the reference implementation but is not yet transcribed
-into this draft.
+Bytes are counted from 0, so the first byte of the hash is replaced by zero. `len` is the
+length in bytes as an unsigned 64-bit big-endian integer. The length prefixes make the list of
+parts unambiguous. A word therefore carries 248 bits of the hash and is, read as a big-endian
+integer, below the modulus of the BN254 scalar field, so a proof can take it as one public
+input. Finding a collision takes about `2^124` hash evaluations. These words are not elements
+of the protocol field: reducing a digest to the 61 bits of `F_p`, as §4.2 does for join keys,
+would let anyone find two statements with the same digest, and #strong[MUST NOT] be done here.
+Each tag below #strong[MUST NOT] be used for anything else.
 
-#open-issue("statement-serialisation reconciliation")[
-  Whether the reference estate's existing single-prover public-input packing already matches
-  the encoding above is #strong[not established]: this revision was authored from the prose
-  estate digest under a no-code-reading constraint, and the digest records the mapping as
-  previously unspecified. Before any protocol-level revision, the estate's actual packing
-  must be reconciled with — or migrated to — this encoding, and conformance test vectors
-  published.
+The statement digest is computed from words in a fixed order:
+
+```
+query     = H( "sparq-mpc/query/v1\0", text, a_1, ..., a_j )
+key_set   = H( "sparq-mpc/m4v1/key-set/v1\0", k_1, ..., k_l )
+result    = H( "sparq-mpc/disclosed-result/v1\0", R_1, R_2, ... )
+statement = H( "sparq-mpc/proof-statement/v1\0", N, query, key_set, result )
+```
+
+- `text` is the query in UTF-8 as written, and `a_1` to `a_j` are its public parameters that the
+  text does not contain, such as a threshold, each as an unsigned 64-bit big-endian integer.
+- `k_1` to `k_l` are the identifiers in K, sorted by their bytes and without duplicates (§4.4).
+- Each disclosed result `R` contributes these parts: the number of variables, each variable
+  name in projection order, the number of rows, and each row. Numbers are unsigned 64-bit
+  big-endian integers. A row is one part, the concatenation of its slots. A slot is `0x00` if
+  unbound; otherwise it is `0x01`, the length of the term in canonical N-Triples as an unsigned
+  64-bit big-endian integer, and the term. The rows are sorted by their bytes, because a result
+  is a multiset. Blank nodes count by label.
+- A run with both a result and a verdict has the result as `R_1` and the verdict, as a result
+  with one row and one boolean slot, as `R_2`.
+
+#impl-status("implemented")[
+  The reference pipeline computes these digests for its signed outcomes (§7.6), and a test
+  checks them against values from an independent script that follows this text. The
+  single-prover verifier of this section does not use the statement digest: it reconstructs the
+  public inputs themselves (§9.2).
 ]
 
 == Public-input binding
@@ -814,9 +959,34 @@ into this draft.
   prover and a single manifest.
 ]
 
-#open-issue("federated public-input layout — tracked as sq-34ml")[
-  The byte layout that packs #emph[multiple] holders' commitments, result rows, and per-row
-  attribution under #strong[one] federated statement does not exist yet; it is a prerequisite
+#strong[Federated layout.] For several holders under one statement, the vector is the
+following sequence of 32-byte big-endian words, with no header:
+
+```
+N                          the verifier's nonce
+query, key_set             as in §9.1
+freshness                  H( "sparq-mpc/m4v1/freshness/v1\0", N, query, key_set,
+                              commitments, not_before, not_after )
+number of holders
+for each holder, sorted by id:
+    H( "sparq-mpc/m4v1/holder-tag/v1\0", id )
+    k                      number of committed graphs
+    r                      declared number of rows
+    k commitments
+    r rows of 3 words      padded with zero words
+    actual number of rows  at most r
+    k attribution bits     0 or 1, one per committed graph
+```
+
+`commitments` is `H( "sparq-mpc/m4v1/commitments/v1\0", number of holders, then for each holder
+its tag word, its k and its k commitments )`, where every part is a word. `not_before` and
+`not_after` are the ends of the validity window, as unsigned 64-bit big-endian integers. The
+numbers k and r #strong[MUST] be present: without them, different divisions into holders and
+graphs could give the same bytes.
+
+#impl-status("implemented (layout only)")[
+  The reference estate reconstructs this vector, checks the nonce and the validity window, and
+  compares it byte for byte with a given one. No proof commits to it yet; it is a prerequisite
   for the verifier-side attestation gate of §10.4 (tracked as sq-f7bu).
 ]
 
@@ -894,7 +1064,7 @@ security-reviewed for this use.
 
 == Verifier-side authenticated-input attestation gate (v1)
 
-As an interim design that avoids the unsolved distributed signature (§10.5), the v1 proposal
+As an interim design that avoids signature verification inside the joint proof (§10.5), the v1 proposal
 moves attestation checking to the verifier: holders' inputs enter the MPC as
 #emph[authenticated inputs] (following the authenticated-input MPC pattern of
 #cite("EPRINT-2022-1648")), and the verifier checks a commit-and-prove anchor (in the style
@@ -912,10 +1082,22 @@ disclose that it gives up:
 
 == Distributed in-circuit signature verification
 
-The end-state design — verifying issuer signatures #emph[inside] the collaborative circuit
-over a secret-shared witness, yielding a single source-unlinkable proof — is
-#strong[unsolved in the open literature] as known to the reference estate, and is deferred
-(tracked as sq-bjl).
+The end-state design verifies the issuer signatures #emph[inside] the collaborative circuit
+and yields a single source-unlinkable proof. It is deferred (tracked as sq-bjl).
+
+The signature check itself may be less of an obstacle than earlier revisions of this draft
+said. Each holder knows its own graphs and their signatures in full, so it can compute its own
+part of the witness locally, the signature check included, and then secret-share it. Only the
+proof has to be generated jointly. What remains is to tie that witness to the values the
+holder shared for the evaluation, to compute the parts of the witness that depend on several
+holders, and to do both without leaking when a prover misbehaves (§10.2).
+
+#open-issue("needs a cryptographer's review")[
+  The reference estate knows of no published construction that combines these parts, and no
+  cryptographer has reviewed the argument above. Until one has, this draft claims neither that
+  the design is known to work nor that it is an open research problem.
+]
+
 It #strong[MUST NOT] be presented with a feasibility or performance figure, because none
 exists.
 
@@ -933,25 +1115,27 @@ draft's proposals for capabilities.
    masking], [Collaborative ZK proof over a secret-shared witness (`prove`/`verify` are
    honest not-yet-implemented stubs; proof system unchosen)],
   [Disclosed-key and hidden-value joins; verdict-bit-only secure comparison; zero-round
-   secure aggregation with threshold verdicts], [Distributed issuer-signature attestation
-   over a secret-shared witness (placeholder types; unsolved in the literature)],
+   secure aggregation with threshold verdicts; compute-only parties], [Issuer-signature
+   verification inside the collaborative proof (placeholder types; §10.5)],
   [Oblivious shuffle/sort, hidden-key DISTINCT, bounded property paths with planner guard],
-   [Verifier-side authenticated-input attestation gate (v1) and the federated public-input
-   layout it needs],
-  [Robust Reed–Solomon reconstruction; IT-MAC authenticated sharing with MAC-checked
-   disclosure (tamper-evident; not yet malicious-secure)], [Full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
+   [Verifier-side authenticated-input attestation gate (v1)],
+  [Robust Reed–Solomon reconstruction; IT-MAC authenticated sharing with a MAC-checked
+   comparison, threshold verdict, equality test and hidden-value joins, in the trusted-dealer
+   model (tamper-evident; not yet malicious-secure)], [Input sharing, masks, MAC keys and shuffles without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
    dishonest-majority backend; constant-round WAN family],
   [Domain-separated term→field join-key encoder with fail-closed collision detection],
    [In-circuit encoding-correctness proof for hidden join keys],
   [Untrusted-planner seam: default-deny source selection, routing, leakage-envelope dual
    ratification], [Normative leakage vocabulary and differential-privacy epsilon-budget
    format],
+  [Statement digest and federated public-input layout; signed input commitments and signed
+   outcomes, for an audit], [Policy on repeated queries],
   [Single-prover verification layer: public-input reconstruction, external-anchor
    attestation binding, single-use burn-on-mismatch nonce], [Deployed party-mesh transport;
    verifier–federation handshake formats; multi-source revocation policy],
   [End-to-end federated pipeline driver with differential correctness anchor; simulation-tier
    wire protocol; deterministic communication/round counters], [Canonical query
-   normalisation and digest],
+   normalisation],
 )
 
 = Security and Privacy Considerations
@@ -987,7 +1171,7 @@ and #strong[MUST] surface this status to relying parties.
 
 The default operating tier of the reference implementation is #strong[honest-majority
 semi-honest]. The authenticated (IT-MAC) tier targets malicious security with abort but is
-only partially built, and what is built assumes a trusted dealer (§7.5). A deployment #strong[MUST] report the actual per-operator tier (§3.3) and #strong[MUST
+only partially built, and what is built assumes a trusted dealer (§3.4, §7.5). A deployment #strong[MUST] report the actual per-operator tier (§3.3) and #strong[MUST
 NOT] describe a semi-honest run as maliciously secure. Semi-honest security assumes every  // privacy-claims-allow: this is the honesty caveat itself, warning against the overclaim
 party follows the protocol; it provides #emph[no] guarantees against a participant who
 deviates.
@@ -1024,6 +1208,8 @@ admits. The leakage envelope #strong[MUST] be declared and ratified before execu
 A normative leakage vocabulary and a differential-privacy budget format for output
 cardinalities are #strong[not yet specified] (tracked as sq-shk5); until they are, deployments #strong[MUST]
 document their leakage envelope contents ad hoc and conservatively.
+
+The envelope describes one run. What several runs disclose together is the subject of §6.5.
 
 == Unachieved regimes fail closed
 
@@ -1064,6 +1250,8 @@ counters); wall-clock measurements from development machines are non-canonical a
   ("FIPS-180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
   ("RFC8439", [Nir, Y., Langley, A. #emph[ChaCha20 and Poly1305 for IETF Protocols].
     RFC 8439, IETF, June 2018.]),
+  ("RFC8032", [Josefsson, S., Liusvaara, I. #emph[Edwards-Curve Digital Signature Algorithm
+    (EdDSA)]. RFC 8032, IRTF, January 2017.]),
   ("RDF-CANON", [Longley, D., et al. #emph[RDF Dataset Canonicalization]. W3C
     Recommendation, 21 May 2024.]),
 ))

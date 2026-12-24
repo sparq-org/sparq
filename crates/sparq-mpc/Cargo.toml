@@ -99,6 +99,10 @@ subtle = "2"
 # uses so the workspace resolves a single `sha2`/`digest` version.
 sha2 = "0.11"
 
+# Holders sign their input commitments and the outcome (`signed_outcome`). The `zeroize`
+# feature overwrites the signing key on drop. Other crates in the workspace already use it.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+
 # OPTIONAL — `secprop-annotations` feature only (#3275/#6186). The shared
 # `sec-prop:`/`secx:` IRI constants, single-sourced in a ZERO-dependency leaf so the
 # annotation graph's dimension/level IRIs are pinned to the canonical
