@@ -11,8 +11,15 @@ name: ci-fast
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
 #   * ci-fast     — `if: always()`; green iff every job above concluded `success`
-# An independent backing-mode matrix runs the complete storage suite on every change;
-# it is deliberately outside the required aggregator's dependencies.
+# An independent backing-mode matrix runs the complete storage suite on every change
+# that can reach sparq-core; it is deliberately outside the required aggregator's
+# dependencies.
+#
+# SELECTION: a pull request runs a job's tests only for crates its diff can reach.
+# scripts/ci_fast_scope.py decides, from the reverse-dependency closure and the audited
+# ci/path-ownership.toml. Whatever it cannot prove unaffected runs, and so does
+# everything on push, merge_group and dispatch. Jobs skip at the STEP level, so a job
+# with nothing to run still concludes `success` and the aggregator needs no special case.
 #
 # SCOPE: the heavy suites (full-workspace matrix, coverage, wasm, MSRV, SHACL/inference
 # conformance, fuzz, …) run nightly and on dispatch in their own workflows (ci.yml,
@@ -22,7 +29,9 @@ name: ci-fast
 # sparq-reason is named on its own (lint and `test-reason`): it is not a core crate.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Not ready_for_review: drafts run this workflow too, so marking one ready would only
+    # cancel or repeat the run for the same head.
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   merge_group:
@@ -31,13 +40,13 @@ on:
 permissions:
   contents: read
 
-# One run per PR (a new push cancels the stale run) and one per pushed branch: a newer
-# push to main cancels the superseded main run, since the newest commit's run covers it
-# and shared runners otherwise queue a run per merge. merge_group / dispatch runs are
-# never cancelled (the run id is in their group).
-concurrency:
-  group: ci-fast-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref || format('{0}-{1}', github.ref, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+# Concurrency is PER JOB, never on the workflow. The aggregator is `if: always()`, so it
+# still needs a runner after its run is superseded. With one workflow-wide group the
+# replacement run could not even queue its jobs until that runner came free.
+# Every other job carries the same group suffix: per PR (a new push replaces the old
+# job), or per pushed branch, where a running main job finishes and only the newest waiting
+# one is kept, so main always gets a complete result. merge_group / dispatch runs are never
+# replaced (their group is the run id).
 
 # Same build env as ci.yml (copied verbatim, see the sq-6vshe.1 note there): no
 # incremental, thin debuginfo, lld. Keeping it IDENTICAL also keeps Swatinem/rust-cache's
@@ -60,12 +69,17 @@ jobs:
   lint:
     name: lint (clippy core crates; fmt non-blocking)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-lint-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 25
     permissions:
       contents: read
       pull-requests: read
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 2
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: unsafe
         if: github.event_name == 'pull_request'
@@ -95,14 +109,23 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The selection below is only as sound as the ownership map, so check that first.
+      - name: Every out-of-crate test input is declared
+        run: python3 scripts/ci_audit_inputs.py
+      - name: Which of these crates can the change affect?
+        id: scope
+        run: python3 scripts/ci_fast_scope.py $CORE_CRATES -p sparq-reason
       - name: clippy (deny warnings, core crates)
+        if: steps.scope.outputs.any == 'true'
         run: cargo clippy $CORE_CRATES --all-targets -- -D warnings
       # sparq-reason is not a core crate; its tests run in `test-reason`. Lint them here
       # too, with -D warnings, as the core crates' are (#6914).
       - name: clippy (deny warnings, sparq-reason incl. test targets)
+        if: contains(format(' {0} ', steps.scope.outputs.affected), ' sparq-reason ')
         run: cargo clippy -p sparq-reason --all-targets -- -D warnings
       # The LWS server's opt-in SAML suite: its integration code is behind `authn-saml`.
       - name: clippy (deny warnings, LWS server with the SAML suite)
+        if: contains(format(' {0} ', steps.scope.outputs.affected), ' sparq-lws-core ')
         run: cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
       # Informational: `cargo fmt --all -- --check` FAILS on main today (the deferred
       # one-time workspace reformat has not landed — see rustfmt.toml and ci.yml's lint
@@ -116,37 +139,60 @@ jobs:
   test:
     name: test (core crates, default features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      # The core crates' test binaries are large; a stock runner has ~14 GB free.
-      - name: Free runner disk
-        run: ./scripts/ci-free-disk.sh
+        with:
+          fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Which of these crates can the change affect?
+        id: core
+        run: python3 scripts/ci_fast_scope.py $CORE_CRATES
+      - name: Which of the smaller proof crates can the change affect?
+        id: extra
+        run: python3 scripts/ci_fast_scope.py sparq-merkle-suite sparq-zkrdf
+      # The core crates' test binaries are large; some runner images start nearly full.
+      - name: Free runner disk
+        if: steps.core.outputs.any == 'true'
+        run: ./scripts/ci-free-disk.sh
       - name: Install cargo-nextest
+        if: steps.core.outputs.any == 'true'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       # `--profile ci` = the retry policy in .config/nextest.toml (a retried-then-passed
       # test is reported FLAKY in the summary, a test failing every attempt reds the job).
       - name: Tests (nextest)
-        run: cargo nextest run $CORE_CRATES --profile ci --no-fail-fast -E 'not binary(durable_restart) and not binary(backup_restore)'
+        if: steps.core.outputs.any == 'true'
+        # Always build the full package set: a smaller one would resolve different
+        # dependency features. The filter then runs only the affected crates' tests.
+        env:
+          AFFECTED: ${{ steps.core.outputs.filterset }}
+        run: cargo nextest run $CORE_CRATES --profile ci --no-fail-fast -E "($AFFECTED) and not binary(durable_restart) and not binary(backup_restore)"
       - name: Tests (LWS server with the SAML suite)
+        if: contains(format(' {0} ', steps.core.outputs.affected), ' sparq-lws-core ')
         run: cargo nextest run -p sparq-lws-core --features authn-saml --profile ci --no-fail-fast -E 'not binary(durable_restart) and not binary(backup_restore)'
       # Real Unix processes: one crash run in each protocol mode, with no nextest retries.
       # The shared boot helpers remain covered by storage_boot in the nextest steps above.
       - name: Durable restart, SIGKILL and offline restore (Solid and LWS)
+        if: contains(format(' {0} ', steps.core.outputs.affected), ' sparq-lws-core ')
         timeout-minutes: 15
         run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --no-fail-fast -- --test-threads=1
       - name: Doctests (nextest does not run these)
+        if: steps.core.outputs.any == 'true'
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
+        if: contains(format(' {0} ', steps.extra.outputs.affected), ' sparq-merkle-suite ')
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
       - name: Exchange zkRDF ASK proofs with the published verifier
+        if: contains(format(' {0} ', steps.extra.outputs.affected), ' sparq-zkrdf ')
         shell: bash
         run: |
           set -euo pipefail
@@ -162,6 +208,9 @@ jobs:
   test-backing:
     name: storage backing (${{ matrix.backing }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-backing-${{ matrix.backing }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -171,14 +220,21 @@ jobs:
       RUSTFLAGS: '--cfg sparq_backing="${{ matrix.backing }}"'
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: Free runner disk
-        run: ./scripts/ci-free-disk.sh
+        with:
+          fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Which of these crates can the change affect?
+        id: scope
+        run: python3 scripts/ci_fast_scope.py sparq-core
+      - name: Free runner disk
+        if: steps.scope.outputs.any == 'true'
+        run: ./scripts/ci-free-disk.sh
       - name: Complete storage suite
+        if: steps.scope.outputs.any == 'true'
         run: cargo test -p sparq-core --features mmap,dict-spill
 
   # sparq-reason is not a core crate, but its tests load other crates' rule files (for
@@ -187,41 +243,63 @@ jobs:
   test-reason:
     name: test (sparq-reason, default features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-reason-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: Free runner disk
-        run: ./scripts/ci-free-disk.sh
+        with:
+          fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Which of these crates can the change affect?
+        id: scope
+        run: python3 scripts/ci_fast_scope.py sparq-reason
+      - name: Free runner disk
+        if: steps.scope.outputs.any == 'true'
+        run: ./scripts/ci-free-disk.sh
       - name: Install cargo-nextest
+        if: steps.scope.outputs.any == 'true'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       - name: Tests (nextest)
+        if: steps.scope.outputs.any == 'true'
         run: cargo nextest run -p sparq-reason --profile ci --no-fail-fast
       - name: Doctests (nextest does not run these)
+        if: steps.scope.outputs.any == 'true'
         run: cargo test -p sparq-reason --doc
 
   conformance:
     name: W3C SPARQL conformance (ratchet >= 1229 pass+divergence)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-conformance-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Which of these crates can the change affect?
+        id: scope
+        run: python3 scripts/ci_fast_scope.py sparq-conformance
       - name: Fetch W3C test suites (pinned)
+        if: steps.scope.outputs.any == 'true'
         run: ./scripts/fetch-conformance.sh
       # Same command as ci.yml's `conformance` job, including its one-retry transient
       # self-heal (a crates.io hiccup before the report is written is not a regression).
       - name: Run conformance suite
+        if: steps.scope.outputs.any == 'true'
         run: |
           set -uo pipefail
           MAX_ATTEMPTS=2
@@ -242,10 +320,12 @@ jobs:
             attempt=$((attempt + 1))
           done
       - name: Summarize
+        if: steps.scope.outputs.any == 'true'
         run: cat conformance-report.md >> "$GITHUB_STEP_SUMMARY"
       # The floor is the SAME number as ci.yml's `conformance` job. Raise both together;
       # never lower it.
       - name: Enforce ratchet (pass+divergence count must not regress)
+        if: steps.scope.outputs.any == 'true'
         run: |
           RATCHET=1229
           if [ ! -s conformance-report.md ] || ! grep -qE '^## Overall' conformance-report.md; then
@@ -262,6 +342,9 @@ jobs:
   evaluator-docs:
     name: Detached evaluator documentation
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-evaluator-docs-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 2

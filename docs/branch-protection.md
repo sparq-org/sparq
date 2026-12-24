@@ -17,7 +17,7 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, nextest and doctests for the core crates and sparq-reason, and the W3C SPARQL conformance ratchet. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The detached evaluator docs job builds rustdoc with `-D warnings` for `phase-cycles` and all features and checks generated adapter links when evaluator inputs change or the diff is uncertain. The `ci-fast` job requires success from each of these jobs through `needs`. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, nextest and doctests for the core crates and sparq-reason, and the W3C SPARQL conformance ratchet. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The detached evaluator docs job builds rustdoc with `-D warnings` for `phase-cycles` and all features and checks generated adapter links when evaluator inputs change or the diff is uncertain. On a pull request each job tests only the crates its diff can reach (`scripts/ci_fast_scope.py`: reverse dependencies plus the audited `ci/path-ownership.toml`); anything not proven unaffected runs, and every push to `main` runs it all. The `ci-fast` job requires success from each of these jobs through `needs`. |
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging). `ci-fast` also runs on `merge_group`, so it works with or without the
@@ -55,7 +55,8 @@ Lightweight path-filtered PR workflows (docs-quality, js, python, gui, actionlin
 still run on pull requests where their paths change; they report but do not block.
 The heavier ones (js, python, gui, the zk lanes, site e2e/visual, lws, notation3tests,
 xpath-differential, vectors-aarch64) skip draft PR heads and run when the PR is marked
-ready for review; `ci-fast` runs on drafts as before.
+ready for review. `ci-fast`, docs-quality, windows-store and site-preview run on drafts, so
+marking a pull request ready does not run them again for the same commit.
 Jobs whose name carries an `advisory`/`informational` token must be declared in
 [`.github/advisory-registry.json`](../.github/advisory-registry.json)
 (`scripts/check-advisory-registry.py` keeps names and declarations in sync).

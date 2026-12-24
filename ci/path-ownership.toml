@@ -520,6 +520,39 @@ safe = true
 pattern = "ci/formal-verification.toml"
 safe = true
 
+# Certification records and the unsafe-site counts. ci-fast's own path-filtered lint step
+# checks the register and the counts; no crate's tests do.
+[[map]]
+pattern = "compliance/**"
+safe = true
+
+[[map]]
+pattern = "bench/unsafe-snapshot.json"
+safe = true
+
+# Separate workspaces and packages with their own workflows (proof-methods.yml, gui.yml,
+# js.yml). They depend on workspace crates; no workspace crate reads them.
+[[map]]
+pattern = "proof-methods/**"
+safe = true
+
+[[map]]
+pattern = "gui/**"
+safe = true
+
+[[map]]
+pattern = "packages/**"
+safe = true
+
+# Lockfiles of the detached fuzz and bench workspaces: they pin those builds only.
+[[map]]
+pattern = "fuzz/Cargo.lock"
+safe = true
+
+[[map]]
+pattern = "bench/**/Cargo.lock"
+safe = true
+
 # The Noir query method library. sparq-zk-query compiles generated programs against
 # it (statement layout pin, native execution and proof tests) and sparq-merkle-suite
 # pins the suite constants it declares, so a change re-runs both.
