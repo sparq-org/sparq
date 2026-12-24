@@ -2,7 +2,7 @@
 # sparq-server container image (T20).
 #
 # Multi-stage: a rust:slim builder compiles the release binary; the runtime stage is
-# distroless (cc-debian13 — glibc + libgcc only, no shell, no package manager), so the
+# distroless (cc-debian13 — C, C++, OpenSSL and compression runtime libraries; no shell or package manager), so the
 # final image is small (~25 MB + binary) and has a minimal attack surface. The builder
 # is Debian 12 (bookworm): its older glibc links binaries that load on the newer runtime glibc.
 #

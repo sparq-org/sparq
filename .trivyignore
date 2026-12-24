@@ -5,7 +5,7 @@
 # The container-scan CI lane (.github/workflows/container-scan.yml) builds the image and
 # runs `trivy image` failing on FIXABLE HIGH/CRITICAL OS+library vulnerabilities. This
 # file is the ALLOWLIST: one CVE id per line suppresses that finding. The base is
-# gcr.io/distroless/cc-debian13:nonroot (glibc + libgcc only, no shell / package manager),
+# gcr.io/distroless/cc-debian13:nonroot (C, C++, OpenSSL and compression runtime libraries; no shell or package manager),
 # so the OS surface is tiny — every entry below is an UNFIXABLE (no Debian 13 fix) glibc
 # finding, NOT a silenced fixable HIGH/CRITICAL.
 #
