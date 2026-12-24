@@ -160,6 +160,11 @@ percent-encoding = "2.3"
 opt-level = 2
 [profile.dev.package.instant-distance]
 opt-level = 3
+# The same for the E2EE-NG crates' tests, which sign, seal and verify each commit.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3
