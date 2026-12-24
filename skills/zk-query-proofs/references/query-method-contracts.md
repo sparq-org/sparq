@@ -446,8 +446,28 @@ the same plan, key and suite opening per active credential. Hidden mode checks
 Schnorr signatures inside the circuit. In revealed mode the verifier checks the
 signatures externally and uses the proof's membership check against the issuer
 root. The signature, signed digest word and signer public key are disclosed in
-slot order and link reuse of a credential. Openings, presentation salts and
+slot order and link reuse of a signed message. Openings, presentation salts and
 query traces stay private.
+
+CIRC-26 C4 requires a single VerifiableCredential root with one issuer IRI
+and at least one `cred:credentialSubject`. Both whole-document openings check
+these requirements over active triples and exclude `vcq:verifiedIssuer` everywhere.
+The separate holder policy can restrict the subject further.
+
+VCQ-DAT-5 and CIRC-26 C5 require every occupied pair to differ in the root
+issuer IRI or content. The host returns `Error::DuplicateCredential` on a
+duplicate. Each plan selects one input suite. Both signature modes check
+the pairs in the proof and retain holder order for the message commitment.
+
+- Complete Poseidon2 Merkle (Noir and direct ACIR) starts with
+  `Poseidon2(MS26CONT, count)` and folds `Poseidon2(state, quad_hash)` over
+  the strictly increasing unsalted quad hashes used for the signed tree.
+  This private digest excludes padding, salts, signing keys and slot labels.
+  The verifier relies on the proof to detect reissuance under a fresh salt.
+- ECDSA RDFC (Noir) compares all 32 bytes of SHA-256 of the canonical document.
+  The signature covers both configuration and document hashes. Revealed mode
+  also checks for repeated document hashes in the disclosures. Each admitted
+  document already contains its unique issuer IRI.
 
 Authenticated query programs open complete credential identities once. Value-consuming
 FILTER inputs validate each consumed literal on every active input row, including
@@ -651,10 +671,11 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` sorts by signed message and rejects equal messages.
-Fixture evaluation requires strictly increasing message order. The authenticated
-method preserves holder order and checks every active pair in both signature
-modes. Distinct issuances may carry the same RDF claims.
+`canonical_credentials` rejects duplicate issuer and content pairs before
+sorting by signed message. The fixture uses strictly increasing message order
+to assign graph positions. The authenticated method preserves holder order.
+Reissuing the same canonical quads under the same issuer IRI creates no extra
+credential graph in either method.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell
@@ -774,6 +795,51 @@ Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.
 
+## ProveKit
+
+Enable the default-off `provekit` feature of `sparq-zk-query` on native Rust.
+Build `provekit-cli` in a clean, separate [pinned source tree](https://github.com/worldfnd/provekit/tree/5ecf4c7987b35b33e9abd0f807b8e31804bbbc8f).
+For independent key generation, order the combined spread coefficients by
+witness index. At this revision, iterating a hash map there gives different
+R1CS encodings across preparations. Apply this one-line change to the
+external compiler before building on Linux.
+
+```sh
+set -e
+test "$(git rev-parse HEAD)" = 5ecf4c7987b35b33e9abd0f807b8e31804bbbc8f
+file=provekit/r1cs-compiler/src/spread.rs
+sed -i '/let mut combined: HashMap<usize, FieldElement>/s/HashMap/BTreeMap/g' "$file"
+echo "d876db64f5b3df5132b2638ca30e1bfe405fd02bddf955a13d1acbfca3dad4e4  $file" | sha256sum -c -
+cargo build --locked --release --bin provekit-cli
+```
+
+Give both parties a trusted, fixed path to that executable. Each calls
+`Compiler::provekit(root, zk, cli)?` with its own private scratch directory
+and the repository's trusted `zk` tree. Use the usual `prepare`, `prove` and
+`verify` methods. `Compiler::new` still uses UltraHonk.
+
+The CLI embeds Noir beta.26 and prepares the generated package with
+`--hash sha256 --witness-mode zk`. It requires no CRS or recursive wrapper.
+The adapter checks the compiled Noir version, public ABI and verifier file
+header. The operator must establish the provenance of the binary.
+The request key is the backend identifier followed by the SHA-256 digest
+of the locally derived verifier file, which includes the R1CS. The verifier
+checks the JSON proof's complete field vector against the reconstructed
+statement and verifies the proof using its local file. Allow space for the
+JSON proof in the presentation budget. Backend selection is local and
+there is no fallback.
+
+This research-grade, externally unaudited mode selects a hiding witness
+commitment. It establishes neither full-proof zero knowledge nor post-quantum
+credential authentication. The circuit retains its Poseidon2 hashes and
+classical Baby Jubjub Schnorr verification.
+
+Run `cargo test -p sparq-zk-query --features provekit --lib provekit` for host
+checks. The live test uses the pinned Nargo and bb toolchain. It exercises UltraHonk by default and ProveKit when enabled.
+Set `SPARQ_PROVEKIT_CLI` to the trusted executable path for that test only
+(unset by default, required when explicitly running the test), then run
+`cargo test -p sparq-zk-query --features provekit --test proofs -- independent_ask_proofs_and_witness_controls --ignored --exact`.
+
 ## Direct ACIR
 
 The opt-in, unpublished `sparq-zk-acir` crate is research grade and externally unaudited.
@@ -783,6 +849,18 @@ holder bucket policy, authenticated request and verification steps described abo
 Generate the verification key with this compiler and bind it to the request.
 A Noir key and a direct key for the same plan are different. Backend selection
 is a local decision made before accepting a presentation.
+
+The direct compiler also offers a Poseidon2 dataset commitment. The verifier prepares
+with `compiler.with_commitment_hash(plan::CommitmentHash::Poseidon2)`, which changes the
+plan hash and key. `Request` then finds the configuration from the stored descriptor
+(SHA-256 first), records `commitmentHash` in the request parameters and reports it with
+`Request::commitment_hash`. Holders approve the new plan hash in their bucket policy. The
+commitment is `P(POSEIDON2_DATASET_DOMAIN, salt, m_0, ..., m_(n-1))`: the suite's Poseidon2
+hash, the salt read big-endian and reduced into the field, and the canonical message words,
+written as 32 big-endian bytes. Compute it with
+`credential::dataset_commitment_with(&credentials, salt, hash)`. Issuer signatures and
+the cells are unchanged. The Noir compiler and `ecdsa-rdfc-2019` refuse this choice with
+`Unsupported`. SHA-256 stays the default, with unchanged plan hashes, keys and statements.
 
 `sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
 Its compile step receives only the plan. Its prover receives `BackendWitness`

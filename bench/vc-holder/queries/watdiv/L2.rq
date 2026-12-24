@@ -1,0 +1,12 @@
+# WatDiv L2 per holder. holder: user. primary: UserProfileCredential. tier: basic.
+# Unchanged shape; the city constant is the holder's location, whose country the profile states.
+PREFIX dc: <http://purl.org/dc/terms/>
+PREFIX foaf: <http://xmlns.com/foaf/>
+PREFIX gn: <http://www.geonames.org/ontology#>
+PREFIX gr: <http://purl.org/goodrelations/>
+PREFIX mo: <http://purl.org/ontology/mo/>
+PREFIX og: <http://ogp.me/ns#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX sorg: <http://schema.org/>
+PREFIX wsdbm: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+SELECT ?v1 ?v2 WHERE { {{city=wsdbm:City2}} gn:parentCountry ?v1 . ?v2 wsdbm:likes {{product=wsdbm:Product0}} . ?v2 sorg:nationality ?v1 . }

@@ -406,9 +406,11 @@ verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
   (~10–100 triples); for large data graphs validate server-side via the
   `sparq-server` HTTP `validate` path. It needs a `--features shacl` bundle
   (shipped by default; `build:wasm:lean` omits it — see *Install / build*).
-- `REGEX`/`REPLACE` are compiled out of the wasm build (the engine's
-  non-default `regex` cargo feature) to keep the bundle small — use
-  `CONTAINS`/`STRSTARTS`/… or a custom build.
+- `REGEX`/`REPLACE`, the hash functions (`MD5`, `SHA1`, `SHA256`, `SHA384`,
+  `SHA512`) and `NOW`/`RAND`/`UUID`/`STRUUID` ship in the published bundles but
+  are compiled out of `build:wasm:lean` (the `regex`, `digest` and
+  `volatile-builtins` cargo features); there they fail with "unsupported SPARQL
+  function".
 - A specific blank node in `match()` is matched by label via a post-filter
   (SPARQL itself cannot reference a particular bnode); `applyDelta` deletes
   also address bnodes by label (unlike SPARQL `DELETE DATA`).

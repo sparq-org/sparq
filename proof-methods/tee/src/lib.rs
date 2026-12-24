@@ -1,12 +1,21 @@
-//! TEE attestation: `urn:sparq:vcq:method:tee-attestation` v1, platforms
+//! TEE attestation: `urn:sparq:vcq:method:tee-attestation:v1`, platforms
 //! `aws-nitro` (this page, [`verify`]) and `gcp-confidential-space`
 //! ([`confidential_space`]). Both run the same relation and bind the same
 //! statement digest and request nonce; they differ in who signs the evidence.
 //!
+//! The functions here are building blocks over the model request
+//! ([`Request`]), which has no audience, no validity window and no challenge.
+//! They check one attestation against one nonce and do not consume anything,
+//! so a document verifies again for as long as it is fresh. The protocol entry
+//! point is the `TeeAttestation` method of `sparq-zk-answers`
+//! (`proof-methods/answers`): it sets the request nonce to the digest of the
+//! verifier's query request, which binds the query, audience, validity window
+//! and challenge, and its `verify` accepts each challenge once.
+//!
 //! The holder sends the request, its credentials and the commitment salt to a
 //! program running in an AWS Nitro Enclave. The program runs the same relation
 //! as `disclosed-reevaluation` and the `risc0-authenticated-rdf` v5 guest
-//! ([`auth::evaluate`]): it checks every `eddsa-rdfc-2022` signature against
+//! ([`auth::evaluate`]): it checks every issuer proof against
 //! the request's key table, builds the input dataset and evaluates the query.
 //! It then asks the Nitro Secure Module for an attestation document whose
 //! `user_data` is the [statement digest](statement_digest) and whose `nonce` is
@@ -42,8 +51,8 @@ pub mod http;
 pub mod nitro;
 pub mod protocol;
 
-/// Proof-method identifier.
-pub const METHOD_ID: &str = "urn:sparq:vcq:method:tee-attestation";
+/// Proof-method identifier, with its version.
+pub const METHOD_ID: &str = "urn:sparq:vcq:method:tee-attestation:v1";
 /// Proof-method version.
 pub const METHOD_VERSION: u32 = 1;
 /// Kind of evidence, as named in the answer specification.
@@ -80,24 +89,34 @@ pub struct TrustPolicy {
     pub max_age_ms: u64,
 }
 
-/// SHA-256 over a domain tag and the compact JSON encoding of `statement`.
+/// Domain tag of the [statement digest](statement_digest): the ASCII bytes of
+/// `sparq:vcq:tee-attestation:journal:v1` and one zero byte (TEE-10).
+pub const STATEMENT_DIGEST_TAG: &[u8] = b"sparq:vcq:tee-attestation:journal:v1\0";
+
+/// SHA-256 over [`STATEMENT_DIGEST_TAG`] and the compact JSON encoding of
+/// `statement`.
 ///
 /// The encoding is deterministic: [`Journal`] is a struct of fixed field order
-/// with no maps, and byte arrays encode as arrays of numbers.
+/// with no maps, and byte arrays encode as arrays of numbers. The method
+/// specification hashes the word encoding of the journal record instead; this
+/// implementation keeps JSON until the journal has that encoding.
 pub fn statement_digest(statement: &Statement) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"sparq:vcq:tee-attestation:statement:v1\0");
+    hash.update(STATEMENT_DIGEST_TAG);
     hash.update(serde_json::to_vec(statement).expect("Journal serializes"));
     hash.finalize().into()
 }
 
-/// Verifier side: checks the presentation's `statement` and `proof` against
-/// the verifier's stored `request` and its trust `policy`, at time `now_ms`
-/// (milliseconds since the Unix epoch).
+/// Building block of the verifier: checks `statement` and `proof` against the
+/// model `request` and the trust `policy`, at time `now_ms` (milliseconds
+/// since the Unix epoch).
 ///
-/// `request` must be the verifier's own stored request. Replay protection
-/// (consuming the request's challenge) is the caller's step after this
-/// returns `Ok`.
+/// This is not the protocol entry point. It checks that the attestation binds
+/// `request.nonce` and nothing about who asked, when or how often: a verifier
+/// that reuses a nonce accepts the same document again until it is
+/// `policy.max_age_ms` old. Verify answers with the `TeeAttestation` method of
+/// `sparq-zk-answers`, whose nonce is the digest of the query request and whose
+/// `verify` consumes the request's challenge.
 ///
 /// # Errors
 /// Another version or platform; a request in another signature mode than

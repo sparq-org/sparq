@@ -45,11 +45,19 @@ pub(crate) fn epoch_secs() -> i64 {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sample() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// `SystemTime::now` panics on wasm32-unknown-unknown; the host's `Date` is the
+/// clock there (milliseconds since the epoch, floored to whole seconds).
+#[cfg(target_arch = "wasm32")]
+fn sample() -> i64 {
+    (js_sys::Date::now() / 1000.0).floor() as i64
 }
 
 /// Snapshot for the rayon-parallel branches (`Copy`, free).

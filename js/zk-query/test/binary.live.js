@@ -37,7 +37,7 @@ test('native proving gives nargo a private home when the parent home is a file',
       import { canonicalGraph, issueFixture, trustMembers } from ${JSON.stringify(fixturesUrl)};
       const issuer = testIssuerKeygen('00'.repeat(32));
       const stored = request({ query: 'ASK {}', policy: {
-        bounds: { credentials: 1, quadsPerCredential: 2, rowsPerTable: 1 },
+        bounds: { credentials: 1, quadsPerCredential: 3, rowsPerTable: 1 },
         trustedIssuers: [issuer.publicKey], trustMembers: trustMembers(issuer), audience: 'urn:home-test'
       }, nonce: '19'.repeat(32) });
       const { presentation } = await prove({ request: stored, credentials: [issueFixture(issuer, canonicalGraph(''), '01'.repeat(32))] });

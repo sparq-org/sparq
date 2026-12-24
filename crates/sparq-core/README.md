@@ -9,9 +9,9 @@
 The **[RDF](https://www.w3.org/TR/rdf12-concepts/) triplestore** at the heart of
 [sparq](../../README.md) — the storage substrate every other sparq crate builds on.
 
-Load [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) (named graphs and triple terms
-included) from the text formats, in memory or out-of-core for datasets larger than RAM, and
-scan triple patterns. How the store is laid out and why is in the design docs linked below.
+Load [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) with named graphs and triple terms.
+Even after reopening a store, `Graph::has_raw_memory_indexes()` checks whether the
+default graph's raw indexes and dictionary are held entirely in memory.
 
 ## 🚀 Quickstart
 
@@ -50,11 +50,11 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 
 ## ✨ Features
 
-- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads, and TriG from a `&str` or any
-  `Read`; the opt-in `jsonld` and `rdfxml` features add JSON-LD and RDF/XML ingest (kept off
-  the lean default/wasm build). `load_reader*` accepts any `Read`, so you can wrap a `gzip` /
-  `bzip2` / `zstd` decoder around your file and stream it in — sparq does not content-sniff or
-  auto-decompress ([guide](../../skills/data-formats/SKILL.md)).
+- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from a `&str` or any
+  `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML. With `mmap`,
+  `Graph::load_file(path, format)` buffers a UTF-8 file and folds named graphs into the
+  default graph. For compressed input, pass a gzip, bzip2 or zstd decoder to `load_reader*`.
+  There is no automatic detection or decompression ([guide](../../skills/data-formats/SKILL.md)).
 - **Opt-in validated fast ingest** — the `iri-fast` feature (OFF by default) has the byte-level
   N-Triples/N-Quads loader validate every IRI against RFC-3987 through a prefix-memoized fast
   path in front of `oxiri` — accepting *exactly* what `oxiri` accepts (a mandatory
@@ -67,7 +67,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
   full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
   ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
-- **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `scan_perm` returns `None` for unavailable orders. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch.
+- **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `graph.store().has_perm(perm)` checks whether an order is available without reading rows. `scan_perm` returns `None` for unavailable orders. `graph.store().is_compressed()` reports whether any base index uses block compression. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch. Native `Graph::scan_string_objects` can skip raw predicate blocks using lexical bounds learned on a complete scan. One scan per store can build bounds at a time. If the builder is busy or the index is full, scans of new predicates read every block. See the [scan contract](../../skills/data-formats/SKILL.md#plain-string-object-scans).
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.
@@ -90,8 +90,8 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   point lookups for an id that is ABSENT from the permutation (result-equivalent, never
   serialised; for a PRESENT id the zone map already narrows the candidate window to about one
   block, so there is little left to skip).
-  Persisted predicate statistics have deterministic record order across builds and
-  re-saves; older unordered statistics files remain readable.
+  Predicate statistics save in deterministic order. Older unordered files remain readable.
+  Check `graph.store().has_exact_pred_stats()` before using `pred_stat` counts to prove uniqueness.
 - **Compressed-seek column codecs (prototype)** — the opt-in `elias-fano` feature adds
   Elias-Fano and Partitioned-Elias-Fano codecs whose `next_geq(target)` answers a successor
   query *directly on the compressed data*, without the whole-block decode the varint block codec

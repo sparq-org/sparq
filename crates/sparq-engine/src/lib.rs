@@ -557,16 +557,16 @@ pub(crate) mod chunk_select;
 // (CIDR'26 "Not Yannakakis"; research/optimization-techniques.md §1.1/§2(a)). The binary
 // BGP executor builds a membership filter over a join's connecting-variable ids and
 // passes it to the next pattern's scan, dropping rows whose join key cannot match before
-// they enter the join. INTERNAL (`pub(crate)`) — the executor's only consumer is
-// `exec.rs`, so no public surface is added. NON-DEFAULT `semijoin-bitmap` feature: when
-// off, zero of this code compiles and the default native + wasm builds are byte-identical
-// (no new dependencies — sparq-core + rustc-hash are already direct deps; no `unsafe`).
+// they enter the join. The scan prefilter requires `semijoin-bitmap`.
+// Native DISTINCT scans also use the private KeyFilter to represent an
+// already sorted set of anchor IDs. They need no join prefilter or changes
+// to the query plan.
 //
 // [OPUS-4.8] (sq-5zf8i, survey §A4) The same module also hosts the PURE join-tree topology
 // (`build_join_tree`) of the opt-in `yannakakis` Yannakakis bottom-up full-semijoin prepass
 // for acyclic BGPs, which reuses `KeyFilter` for the exact membership test; `yannakakis`
 // implies `semijoin-bitmap`, so the module is available whenever the prepass is.
-#[cfg(feature = "semijoin-bitmap")]
+#[cfg(any(feature = "semijoin-bitmap", not(target_arch = "wasm32")))]
 pub(crate) mod semijoin;
 
 // [OPUS-4.8] (sq-xj29q) Oxigraph-shaped per-solution view over `QueryResult` —
@@ -814,6 +814,21 @@ pub use rustc_hash::FxHashSet;
 pub fn with_view<T>(v: &DatasetView, f: impl FnOnce() -> T) -> T {
     let _guard = exec::view::install(v);
     f()
+}
+
+/// Whether the current scope applies a dataset view's empty default graph.
+/// This follows [`with_view`] on the calling thread and returns false in a
+/// named `GRAPH` scope. It does not inspect the store's contents.
+///
+/// ```
+/// use sparq_engine::{DatasetView, DefaultGraphMode, view_empties_default_graph, with_view};
+/// let data = sparq_core::Graph::new();
+/// let view = DatasetView { base: &data, named: Default::default(), default: DefaultGraphMode::Empty };
+/// assert!(with_view(&view, view_empties_default_graph));
+/// assert!(!view_empties_default_graph());
+/// ```
+pub fn view_empties_default_graph() -> bool {
+    exec::view::default_is_empty()
 }
 
 /// [`query`] restricted to a [`DatasetView`]: `GRAPH` only sees the view's
@@ -3533,9 +3548,8 @@ mod tests {
     /// pre-serialize gate has passed and while the body is still being produced — exactly
     /// the mid-serialize window a deadline falls into, and `budget::exhausted` treats the
     /// two identically. Covers BOTH branches: a below-threshold result (the cooperative
-    /// serial loop) and a >`PAR_THRESHOLD` one (the rayon fan-out, where the whole set is
-    /// already serialised when the trip is seen, so only the post-serialization gate can
-    /// catch it).
+    /// serial loop) and a >`PAR_THRESHOLD` one (the Rayon fan-out, where cancellation
+    /// during delivery must stop the remaining already-encoded fragments).
     #[test]
     fn json_serialize_is_budget_bounded_mid_stream() {
         use std::ops::ControlFlow;
@@ -4074,7 +4088,7 @@ mod tests {
     #[test]
     fn function_registry_xsd_cast_precedence_and_uninstall() {
         for name in [
-            "boolean", "dateTime", "decimal", "double", "float", "integer", "string",
+            "boolean", "date", "dateTime", "decimal", "double", "float", "integer", "string",
         ] {
             assert!(is_builtin_cast(&format!(
                 "http://www.w3.org/2001/XMLSchema#{name}"

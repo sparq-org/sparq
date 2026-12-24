@@ -77,7 +77,7 @@ spargebra = { path = "vendor/spargebra-shim" }
 smallstr = { path = "vendor/smallstr-shim" }
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 license = "MIT"
 # (sq-qmth) MSRV floor 1.88. Upstream-driven: `geo@0.33.1` (a transitive dep
@@ -114,6 +114,11 @@ oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 # §10 (`MULTIPLICITY()`, used by sparq-engine) above all. A plain `spargebra = "0.4"` would
 # build against upstream 0.4.6 on crates.io and lose them.
 spargebra = { package = "sparq-spargebra", version = "0.4.6", path = "vendor/spargebra", features = ["sparql-12", "sep-0006"] }
+# The Python bridge and sparq-arrow exchange RecordBatch and Schema directly.
+arrow-array = "60"
+arrow-schema = "60"
+# Native compressed inputs and query results.
+zstd = "0.14"
 # Fast hashing / maps. These are the NEWEST side of a duplicate pair in Cargo.lock;
 # the lagging copies are held by third-party crates. Blockers are surveyed once, in
 # `deny.toml` § [bans] (the duplicate-version blocker registry) — read that before
