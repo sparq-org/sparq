@@ -87,6 +87,11 @@ export interface WorkspaceContextValue {
    */
   setEditorQuery: (query: string) => Promise<void>;
   /**
+   * (#2700) Persist the query builder's draft (undefined clears it) in the workspace `id`. A no-op
+   * when that workspace is no longer the active one, so a late save cannot reach another.
+   */
+  setBuilderDraft: (id: string, draft: string | undefined) => Promise<void>;
+  /**
    * [OPUS-4.8] sq-lcd6e — create a new, empty workspace and make it active. It seeds NO sample
    * data (an explicitly-created workspace stays empty); the engine store is hydrated empty.
    * Returns the new workspace.
@@ -303,6 +308,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         editor: { ...base.editor, query },
         updatedAt: Date.now(),
       };
+      applyWorkspace(next);
+      await persist(next);
+    },
+    [applyWorkspace, persist],
+  );
+
+  const setBuilderDraft = React.useCallback(
+    async (id: string, draft: string | undefined): Promise<void> => {
+      const base = workspaceRef.current;
+      if (!base || base.id !== id || base.builderDraft === draft) return;
+      const next: Workspace = { ...base, builderDraft: draft, updatedAt: Date.now() };
       applyWorkspace(next);
       await persist(next);
     },
@@ -591,6 +607,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       workspaces,
       recordImport,
       setEditorQuery,
+      setBuilderDraft,
       createWorkspace,
       renameWorkspace,
       deleteWorkspace,
@@ -612,6 +629,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       workspaces,
       recordImport,
       setEditorQuery,
+      setBuilderDraft,
       createWorkspace,
       renameWorkspace,
       deleteWorkspace,

@@ -164,6 +164,12 @@ export interface Workspace {
    */
   serviceAllowlist?: string[];
   /**
+   * (#2700) The visual query builder's draft, as text only the builder reads: it carries its own
+   * version inside, so its shape can change without a schema bump here. Optional and
+   * backward-compatible: an older record omits it, and an older app drops it when it saves.
+   */
+  builderDraft?: string;
+  /**
    * The schema version of this persisted record. Bumped if the on-disk shape changes so a
    * loader can migrate or discard an incompatible old record rather than crash.
    */
@@ -263,6 +269,7 @@ export function parseWorkspace(value: unknown): Workspace | null {
     rulesDocs: parseRulesDocs(v.rulesDocs),
     // [FABLE-5] sq-ixc3.14 — backward-compatible: no `serviceAllowlist` → empty (fail-closed).
     serviceAllowlist: parseServiceAllowlist(v.serviceAllowlist),
+    builderDraft: typeof v.builderDraft === "string" ? v.builderDraft : undefined,
     schema: WORKSPACE_SCHEMA,
   };
 }
