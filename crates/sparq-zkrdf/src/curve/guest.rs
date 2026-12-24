@@ -1,7 +1,14 @@
 //! The backend for the zkVM guest. The guest patches `bls12_381` to a fork
 //! whose field operations are zkVM instructions.
-use bls12_381::{multi_miller_loop, G1Affine, G2Affine, G2Prepared, G2Projective, Gt};
+use bls12_381::{G1Affine, G2Affine, G2Projective};
 use elliptic_curve::hash2curve::ExpandMsgXmd;
+use std::sync::LazyLock;
+
+mod field;
+mod pairing;
+mod raw;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use bls12_381::{G1Projective as Point, Scalar};
 
@@ -79,10 +86,52 @@ impl Key {
 
 /// Whether the product of e(a, key) over all pairs equals e(b, generator).
 pub(crate) fn pairings(pairs: &[(Key, Point)], b: &Point) -> bool {
+    static GENERATOR: LazyLock<Vec<pairing::Line>> = LazyLock::new(|| {
+        let generator = twist(&G2Affine::generator()).expect("a point");
+        pairing::lines(&generator).expect("a point of prime order")
+    });
+    let keys: Option<Vec<_>> = pairs
+        .iter()
+        .map(|(key, _)| pairing::lines(&twist(&key.0)?))
+        .collect();
+    let Some(keys) = keys else {
+        return false;
+    };
     let points: Vec<_> = pairs.iter().map(|(_, a)| *a).chain([-b]).collect();
-    let keys = pairs.iter().map(|(key, _)| key.0);
-    let keys = keys.chain([G2Affine::generator()]).map(G2Prepared::from);
-    let (points, keys): (_, Vec<_>) = (normalize(&points), keys.collect());
-    let terms: Vec<_> = points.iter().zip(&keys).collect();
-    multi_miller_loop(&terms).final_exponentiation() == Gt::identity()
+    let lines = keys.iter().map(Vec::as_slice).chain([GENERATOR.as_slice()]);
+    // The identity pairs to one.
+    let terms: Option<Vec<_>> = normalize(&points)
+        .iter()
+        .zip(lines)
+        .filter(|(point, _)| !bool::from(point.is_identity()))
+        .map(|(point, lines)| Some((affine(point)?, lines)))
+        .collect();
+    terms.is_some_and(|terms| pairing::product_is_one(&terms))
+}
+
+fn affine(point: &G1Affine) -> Option<pairing::G1> {
+    let bytes = point.to_uncompressed();
+    let coordinate = |i: usize| {
+        let mut c: [u8; 48] = bytes[48 * i..][..48].try_into().expect("48 bytes");
+        c[0] &= 0x1f;
+        field::Fp::from_bytes(&c)
+    };
+    Some(pairing::G1 {
+        x: coordinate(0)?,
+        y: coordinate(1)?,
+    })
+}
+
+fn twist(point: &G2Affine) -> Option<pairing::G2> {
+    let bytes = point.to_uncompressed();
+    let coordinate = |i: usize| {
+        let mut c: [u8; 48] = bytes[48 * i..][..48].try_into().expect("48 bytes");
+        c[0] &= 0x1f;
+        field::Fp::from_bytes(&c)
+    };
+    let pair = |i: usize| Some(field::Fp2::new(coordinate(i + 1)?, coordinate(i)?));
+    Some(pairing::G2 {
+        x: pair(0)?,
+        y: pair(2)?,
+    })
 }
