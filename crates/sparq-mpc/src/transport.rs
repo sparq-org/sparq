@@ -714,6 +714,17 @@ impl<S: Read + Write> Channel<S> {
 // The PARTY side — a thin protocol executor over one channel.
 // =============================================================================
 
+/// The dealer's part of one equality test in the harness: sharings of the difference `d`, of a
+/// fresh nonzero mask, and of zero at degree `2t`.
+fn deal_equality_triple(dealer: &mut ShamirDealer, d: Fp) -> Result<[Vec<Share>; 3], MpcError> {
+    let mask = dealer.draw_nonzero_fp();
+    Ok([
+        dealer.share(d),
+        dealer.share(mask),
+        dealer.shared_zero_2t()?,
+    ])
+}
+
 /// Run one party's side of the network protocol over an already-connected
 /// channel: receive a [`StepCode`] + the share batch, do the local computation,
 /// and send the share contributions back to open. This is what each party PROCESS
@@ -1052,27 +1063,20 @@ impl<S: Read + Write> Coordinator<S> {
         // with checked arithmetic and capped before any vector is reserved or a single
         // mask is drawn.
         let pairs = crate::oblivious_join::checked_candidate_pairs(scale, scale)?;
-        let mut d_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
-        let mut r_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
-        let mut z_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
+        let mut triples: Vec<[Vec<Share>; 3]> = Vec::with_capacity(pairs);
         for lkey in 0..scale {
             for rkey in 0..scale {
                 let d = Fp::new(lkey as u64).sub(Fp::new(rkey as u64));
-                let mask = dealer.draw_nonzero_fp();
-                d_sharings.push(dealer.share(d));
-                r_sharings.push(dealer.share(mask));
-                z_sharings.push(dealer.shared_zero_2t()?);
+                triples.push(deal_equality_triple(dealer, d)?);
             }
         }
-        let pairs = d_sharings.len();
+        let pairs = triples.len();
         // Deal each party its interleaved (d_share, r_share, z_share) column, then mul-open.
         for (p, chan) in self.channels.iter_mut().enumerate() {
             chan.send(&Message::Step(StepCode::MulAndOpen))?;
             let mut column = Vec::with_capacity(pairs * 3);
-            for k in 0..pairs {
-                column.push(d_sharings[k][p]);
-                column.push(r_sharings[k][p]);
-                column.push(z_sharings[k][p]);
+            for triple in &triples {
+                column.extend(triple.iter().map(|sharing| sharing[p]));
             }
             chan.send(&Message::Shares(column))?;
         }
@@ -1667,6 +1671,28 @@ mod tests {
             }
             let err = run_party(&mut Channel::new(std::io::Cursor::new(bytes))).unwrap_err();
             assert!(matches!(err, MpcError::Protocol(msg) if msg.contains(reason)));
+        }
+    }
+
+    /// Each pair gets its own sharing of zero, of degree `2t` and no less.
+    #[test]
+    fn every_equality_triple_has_a_fresh_sharing_of_zero() {
+        for n in [3usize, 5, 7] {
+            let backend = ShamirBackend::new_seeded(n, 0x7219).unwrap();
+            let t = backend.threshold();
+            let mut dealer = backend.dealer();
+            let mut seen = Vec::new();
+            for d in [0, 5] {
+                let [ds, rs, zs] = deal_equality_triple(&mut dealer, Fp::new(d)).unwrap();
+                let open = |s: &[Share], degree| shamir::reconstruct_degree(s, degree);
+                assert_eq!(open(&ds, t).unwrap(), Fp::new(d));
+                assert_ne!(open(&rs, t).unwrap(), Fp::zero());
+                assert_eq!(open(&zs, 2 * t).unwrap(), Fp::zero());
+                // The first 2t shares would give the same value if the degree were lower.
+                assert_ne!(open(&zs[..2 * t], 2 * t - 1).unwrap(), Fp::zero());
+                seen.push(zs);
+            }
+            assert_ne!(seen[0], seen[1]);
         }
     }
 

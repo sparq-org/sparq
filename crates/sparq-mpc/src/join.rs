@@ -545,9 +545,9 @@ impl HiddenValueJoin {
     /// candidate. `sa` / `sb` must be degree-`t` sharings on the dealer's `n`-party
     /// points (exactly what `share` / `share_batch` produce).
     ///
-    /// `m = (a - b)·r` is opened with [`shamir::open_product`]; `m == 0 ⇔ a == b`, and for unequal
-    /// keys `m` is uniform nonzero — so ONLY the match bit is revealed, never either
-    /// key or their difference.
+    /// `m = (a - b)·r` is opened with [`shamir::open_product`]; `m == 0 ⇔ a == b`, and
+    /// for unequal keys `m` is uniform nonzero — so ONLY the match bit is revealed, never
+    /// either key or their difference.
     ///
     /// **Integrity envelope — DETECT-only, never CORRECT (bead sq-ji5f; decision
     /// = the honest envelope).** The degree-`2t` open routes through

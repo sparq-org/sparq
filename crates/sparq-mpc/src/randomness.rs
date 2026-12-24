@@ -173,7 +173,8 @@ pub trait DistributedRandomness {
     /// The number of parties `n` this source deals sharings to.
     fn parties(&self) -> usize;
 
-    /// The privacy threshold `t`: every sharing this source returns has degree `t`.
+    /// The privacy threshold `t`: every sharing this source returns has degree `t`, except the
+    /// sharing of zero of degree `2t` ([`shared_zero_2t`](Self::shared_zero_2t)).
     fn threshold(&self) -> usize;
 
     /// Fail-closed refusal gate: `Err(`[`MpcError::NoBackendSatisfies`]`)` unless
@@ -1219,7 +1220,7 @@ mod tests {
     /// the `t` parties know, uniform over the `t` coefficients that are open to them.
     #[test]
     fn the_sharing_of_zero_is_uniform_for_t_parties() {
-        for n in [3usize, 5, 7, 9] {
+        for n in 3usize..=9 {
             let t = (n - 1) / 2;
             let known =
                 |x: u64| (1..=t as u64).fold(Fp::one(), |v, j| v.mul(Fp::new(x).sub(Fp::new(j))));

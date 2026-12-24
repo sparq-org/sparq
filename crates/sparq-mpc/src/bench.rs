@@ -1232,6 +1232,22 @@ mod tests {
         }
     }
 
+    /// What `research/mpc-malicious-security-design.md` says about traffic: the checked join
+    /// sends more than twice the bytes from three parties on, and the ratio grows with `t`.
+    #[test]
+    fn the_checked_join_sends_more_than_twice_the_bytes_from_three_parties() {
+        for scale in [8usize, 16, 64] {
+            let ratio = |n| {
+                let class = QueryClass::HiddenValueEquiJoin;
+                let plain = cell(class, n, scale).unwrap();
+                let checked = tamper_evident_cell(class, n, scale).unwrap();
+                checked.bytes_per_party().unwrap() as f64 / plain.bytes_per_party().unwrap() as f64
+            };
+            assert!(ratio(2) < 2.0 && 2.0 < ratio(3));
+            assert!(ratio(3) < ratio(5) && ratio(5) < ratio(7));
+        }
+    }
+
     // --- JSON schema is well-formed and carries the honest tier label. -----
     #[test]
     fn json_carries_honest_tier_label_and_cells() {

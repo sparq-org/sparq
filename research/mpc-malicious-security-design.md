@@ -535,9 +535,9 @@ five rounds per check, which is one check for a small join and one more for ever
 pairs after that. They do not support it for **bytes**, for two reasons.
 
 1. The semi-honest equality test opens its product at degree `2t`, with a sharing of zero added,
-   and never reduces it. With
-   MACs, each test takes two reductions, and their traffic grows with `n`. That outweighs the
-   doubled shares, so the byte ratio of the join is above two and grows with `N`.
+   and never reduces it. With MACs, each test takes two reductions, and their traffic grows with
+   `n`. From three parties on, that outweighs the doubled shares, so the byte ratio of the join is
+   above two and grows with the threshold `t`.
 2. The check has a fixed cost, which dominates a query as small as one SUM.
 
 The shuffle, sort and bounded-path cells have no counterpart, because no protocol with IT-MACs
