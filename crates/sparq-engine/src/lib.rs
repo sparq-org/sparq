@@ -604,8 +604,11 @@ pub enum SpatialQuery<'a> {
     /// `inclusive` distinguishes `<=` (true) from `<` (false); the provider may
     /// ignore it and return a (still-correct) superset.
     DistanceWithin { point_wkt: &'a str, radius: f64, unit_iri: &'a str, inclusive: bool },
-    /// `geof:sfWithin(?g, box)` / `geof:sfIntersects(?g, box)` — a window/range
-    /// scan. `arg_wkt` is the constant geometry's lexical form.
+    /// A `geof:` relation that holds only between geometries with a common point
+    /// (`sfIntersects`, `sfWithin`, `sfContains`, `sfTouches`, `ehMeet`, `rcc8ec`, …)
+    /// between the variable and a constant, in EITHER operand order — a window/range
+    /// scan. `arg_wkt` is the constant geometry's lexical form. The candidates must
+    /// cover every indexed geometry that intersects it, not only those within it.
     BboxIntersects { arg_wkt: &'a str },
 }
 

@@ -11,13 +11,42 @@ use super::*;
 // superset, the residual `geof:` FILTER is NOT removed, so the result is identical to
 // the post-hoc path.
 
-/// The geof: IRIs the planner can push down. (The engine cannot depend on
-/// sparq-geo's `vocab`, so the IRIs are mirrored here; they are W3C-fixed.)
-pub(super) const GEOF_DISTANCE: &str = "http://www.opengis.net/def/function/geosparql/distance";
-pub(super) const GEOF_SF_WITHIN: &str = "http://www.opengis.net/def/function/geosparql/sfWithin";
-pub(super) const GEOF_SF_INTERSECTS: &str = "http://www.opengis.net/def/function/geosparql/sfIntersects";
-#[cfg(feature = "spatial-exact-pushdown")]
-pub(super) const GEOF_SF_CONTAINS: &str = "http://www.opengis.net/def/function/geosparql/sfContains";
+/// The `geof:` namespace. (The engine cannot depend on sparq-geo's `vocab`, so the names
+/// the planner can push down are mirrored here; they are OGC-fixed.)
+const GEOF_NS: &str = "http://www.opengis.net/def/function/geosparql/";
+
+/// The `geof:` relations that hold only between geometries with a common point, so the
+/// bounding boxes of the two operands intersect whatever the operand order. Each one's
+/// DE-9IM matrix requires a non-empty interior or boundary intersection. `sfEquals` also
+/// holds between two EMPTY geometries, which have no box, so an index has no opinion on
+/// an empty binding. The disjointness tests (`sfDisjoint`, `ehDisjoint`, `rcc8dc`) are
+/// the relations left out.
+fn implies_common_point(relation: &str) -> bool {
+    matches!(
+        relation,
+        "sfEquals"
+            | "sfIntersects"
+            | "sfTouches"
+            | "sfCrosses"
+            | "sfWithin"
+            | "sfContains"
+            | "sfOverlaps"
+            | "ehEquals"
+            | "ehMeet"
+            | "ehOverlap"
+            | "ehCovers"
+            | "ehCoveredBy"
+            | "ehInside"
+            | "ehContains"
+            | "rcc8eq"
+            | "rcc8ec"
+            | "rcc8po"
+            | "rcc8tppi"
+            | "rcc8tpp"
+            | "rcc8ntpp"
+            | "rcc8ntppi"
+    )
+}
 
 /// A recognised pushable spatial FILTER: the geometry variable to restrict, plus an
 /// OWNED description of the index query (so it outlives the borrowed algebra). The
@@ -36,7 +65,9 @@ pub(super) enum SpatialKind {
         /// Features converse `geof:sfContains(REGION, ?g)` — the one predicate an
         /// installed provider may certify EXACTLY via
         /// [`SpatialProvider::candidates_exact`](crate::SpatialProvider::candidates_exact).
-        /// `false` (sfIntersects) keeps the superset + residual-FILTER path.
+        /// `false` (every other relation, and the converse containments
+        /// `geof:sfWithin(REGION, ?g)` / `geof:sfContains(?g, REGION)`) keeps the
+        /// superset + residual-FILTER path.
         #[cfg(feature = "spatial-exact-pushdown")]
         within_region: bool,
     },
@@ -86,17 +117,18 @@ pub(super) fn match_geof_distance(args: &[Expression]) -> Option<(Variable, Stri
 ///
 /// * `geof:distance(?g, point, unit) OP radius` with `OP ∈ {<, <=}` (the bound on the
 ///   non-constant side) → a distance-within window;
-/// * `geof:sfWithin(?g, box)` / `geof:sfIntersects(?g, box)` used directly as the FILTER
-///   → a bbox/window scan.
+/// * a topological relation that [implies a common point](implies_common_point), between
+///   `?g` and a constant in either operand order, used directly as the FILTER → a
+///   bbox/window scan.
 ///
-/// `geof:sfContains/Overlaps/Touches/Crosses/Equals/Disjoint` and distance with `>`/`>=`
-/// (an unbounded EXTERIOR, no finite window) stay post-hoc — see the report.
+/// The disjointness tests and distance with `>`/`>=` (an unbounded EXTERIOR, no finite
+/// window) stay post-hoc.
 pub(super) fn recognise_spatial(e: &Expression) -> Option<SpatialPushdown> {
     use spargebra::algebra::Function;
     // distance(...) OP radius — match the comparison, then the distance call inside.
     let distance_cmp = |call: &Expression, radius: &Expression, inclusive: bool| -> Option<SpatialPushdown> {
         let Expression::FunctionCall(Function::Custom(nn), cargs) = call else { return None };
-        if nn.as_str() != GEOF_DISTANCE {
+        if nn.as_str().strip_prefix(GEOF_NS) != Some("distance") {
             return None;
         }
         let r = match radius {
@@ -119,40 +151,28 @@ pub(super) fn recognise_spatial(e: &Expression) -> Option<SpatialPushdown> {
         Expression::LessOrEqual(l, r) => distance_cmp(l, r, true), // distance(...) <= r
         Expression::Greater(l, r) => distance_cmp(r, l, false), // r > distance(...)
         Expression::GreaterOrEqual(l, r) => distance_cmp(r, l, true), // r >= distance(...)
-        // geof:sfWithin(?g, box) / geof:sfIntersects(?g, box) as the whole FILTER.
+        // A relation between ?g and a constant, in either order, as the whole FILTER.
         Expression::FunctionCall(Function::Custom(nn), cargs) => {
-            let iri = nn.as_str();
-            if (iri == GEOF_SF_WITHIN || iri == GEOF_SF_INTERSECTS) && cargs.len() == 2 {
-                if let (Expression::Variable(v), Some(arg)) = (&cargs[0], wkt_const(&cargs[1])) {
-                    return Some(SpatialPushdown {
-                        geo_var: v.clone(),
-                        kind: SpatialKind::BboxIntersects {
-                            arg_wkt: arg.to_string(),
-                            #[cfg(feature = "spatial-exact-pushdown")]
-                            within_region: iri == GEOF_SF_WITHIN,
-                        },
-                    });
-                }
+            let relation = nn.as_str().strip_prefix(GEOF_NS)?;
+            if !implies_common_point(relation) {
+                return None;
             }
-            // (sq-lk3aw.4) `geof:sfContains(REGION, ?g)` — the constant-region-
-            // FIRST operand order. Simple Features defines `contains(a, b) ⇔ within(b, a)`,
-            // so this is the SAME within-region pushdown as `sfWithin(?g, REGION)` with the
-            // operands swapped: `within(?g, REGION) ⟹ intersects(?g, REGION) ⟹ their AABBs
-            // intersect`, hence the bbox candidate superset is valid for it too. Previously
-            // this orientation was never recognised and never pushed down at all.
-            #[cfg(feature = "spatial-exact-pushdown")]
-            if iri == GEOF_SF_CONTAINS && cargs.len() == 2 {
-                if let (Some(arg), Expression::Variable(v)) = (wkt_const(&cargs[0]), &cargs[1]) {
-                    return Some(SpatialPushdown {
-                        geo_var: v.clone(),
-                        kind: SpatialKind::BboxIntersects {
-                            arg_wkt: arg.to_string(),
-                            within_region: true,
-                        },
-                    });
-                }
-            }
-            None
+            let (geo_var, arg) = match cargs.as_slice() {
+                [Expression::Variable(v), c] | [c, Expression::Variable(v)] => (v, c),
+                _ => return None,
+            };
+            Some(SpatialPushdown {
+                geo_var: geo_var.clone(),
+                kind: SpatialKind::BboxIntersects {
+                    arg_wkt: wkt_const(arg)?.to_string(),
+                    // Simple Features defines `contains(a, b) ⇔ within(b, a)`.
+                    #[cfg(feature = "spatial-exact-pushdown")]
+                    within_region: match &cargs[0] {
+                        Expression::Variable(_) => relation == "sfWithin",
+                        _ => relation == "sfContains",
+                    },
+                },
+            })
         }
         _ => None,
     }
@@ -178,7 +198,7 @@ pub(super) fn apply_spatial_pushdown(graph: &Graph, b: &mut Bindings, pd: &Spati
     // scanned column. A candidate term absent from the dict can never bind here, so
     // dropping it from the id-set is safe (and keeps the set a superset of the matches).
     let cand_ids: FxHashSet<Id> = cands.iter().filter_map(|t| graph.id_of(t)).collect();
-    // The keep predicate (both branches below are IDENTICAL): keep a row when its
+    // The keep predicate (the same in both branches below): keep a row when its
     // binding is a candidate (an indexed match) OR the index has NO opinion on it (NOT
     // indexed — e.g. bound via a non-`geo:asWKT` predicate, a non-geographic CRS, or a
     // different graph). The residual `geof:` FILTER then judges every kept row, so a
@@ -188,8 +208,8 @@ pub(super) fn apply_spatial_pushdown(graph: &Graph, b: &mut Bindings, pd: &Spati
     // FAST PATH: when the provider can give the ID-LEVEL indexed universe resolved
     // against THIS graph's dict (freshness matched), `is_indexed(id)` is a pure
     // `FxHashSet<Id>` lookup — ZERO per-row `Term` materialisation. `indexed.contains(&id)`
-    // equals `is_indexed(&graph.dict.term(id))` by the provider's contract, so the verdict
-    // is unchanged.
+    // implies `is_indexed(&graph.dict.term(id))` by the provider's contract, so no row the
+    // per-row check would keep is dropped.
     let dict_ptr = std::ptr::from_ref(graph.dict()) as usize;
     if let Some(indexed) = idx.indexed_ids(dict_ptr) {
         b.retain_rows(|row| {
@@ -200,7 +220,7 @@ pub(super) fn apply_spatial_pushdown(graph: &Graph, b: &mut Bindings, pd: &Spati
         return true;
     }
     // SLOW FALLBACK (no fresh id-level universe): memoise the per-id not-indexed check to
-    // avoid re-materialising a term per row. Produces the SAME keep verdict as the fast path.
+    // avoid re-materialising a term per row. Keeps the same matches as the fast path.
     let mut verdict: FxHashMap<Id, bool> = FxHashMap::default();
     b.retain_rows(|row| {
         let id = row[col];

@@ -20,14 +20,45 @@ const PREFIXES: &str = "PREFIX geo:  <http://www.opengis.net/ont/geosparql#> \
 const WKT: &str = "http://www.opengis.net/ont/geosparql#wktLiteral";
 const GEOF: &str = "http://www.opengis.net/def/function/geosparql/";
 
-/// A `geof:` registry that COUNTS how many times the pushable predicates
-/// (`distance`, `sfWithin`, `sfIntersects`) are invoked — i.e. how many exact
-/// geometry checks the engine performs. Wraps the real `geof_registry` so the
-/// answers are identical; only the call count is observed.
+/// The `geof:` relations that hold only between geometries sharing a point.
+const POINT_SHARING: [&str; 21] = [
+    "sfEquals",
+    "sfIntersects",
+    "sfTouches",
+    "sfCrosses",
+    "sfWithin",
+    "sfContains",
+    "sfOverlaps",
+    "ehEquals",
+    "ehMeet",
+    "ehOverlap",
+    "ehCovers",
+    "ehCoveredBy",
+    "ehInside",
+    "ehContains",
+    "rcc8eq",
+    "rcc8ec",
+    "rcc8po",
+    "rcc8tppi",
+    "rcc8tpp",
+    "rcc8ntpp",
+    "rcc8ntppi",
+];
+/// Their complement: relations that hold between far-apart geometries.
+const DISJOINT: [&str; 3] = ["sfDisjoint", "ehDisjoint", "rcc8dc"];
+
+/// A `geof:` registry that COUNTS how many times `distance` and the topological
+/// relations are invoked — i.e. how many exact geometry checks the engine performs.
+/// Wraps the real `geof_registry` so the answers are identical; only the call count
+/// is observed.
 fn counting_registry(counter: Arc<AtomicUsize>) -> FunctionRegistry {
     let real = geof_registry();
     let mut reg = FunctionRegistry::new();
-    for name in ["distance", "sfWithin", "sfIntersects"] {
+    for name in ["distance"]
+        .into_iter()
+        .chain(POINT_SHARING)
+        .chain(DISJOINT)
+    {
         let iri = format!("{GEOF}{name}");
         let inner = real.get(&iri).expect("registered").clone();
         let c = counter.clone();
@@ -514,6 +545,171 @@ fn provider_candidates_are_a_superset() {
     }
 }
 
+/// Both operand orders of `geof:relation` between `?wkt` and the constant `wkt`.
+fn orientations(relation: &str, wkt: &str) -> [String; 2] {
+    let constant = format!("\"{wkt}\"^^geo:wktLiteral");
+    [
+        format!("geof:{relation}(?wkt, {constant})"),
+        format!("geof:{relation}({constant}, ?wkt)"),
+    ]
+}
+
+#[test]
+fn every_point_sharing_relation_pushes_down_in_both_operand_orders() {
+    let g = grid(12);
+    let region = "POLYGON((1.9 1.9, 3.1 1.9, 3.1 3.1, 1.9 3.1, 1.9 1.9))";
+    for relation in POINT_SHARING.into_iter().chain(DISJOINT) {
+        for filter in orientations(relation, region) {
+            let q =
+                format!("{PREFIXES} SELECT ?n WHERE {{ ?n geo:asWKT ?wkt . FILTER({filter}) }}");
+            let (_, posthoc, pushed) = compare(&g, &q);
+            assert_eq!(posthoc, 144);
+            if DISJOINT.contains(&relation) {
+                assert_eq!(
+                    pushed, 144,
+                    "a disjointness test must see every geometry: {filter}"
+                );
+            } else {
+                // Nine grid points lie in the window. An exact certificate leaves none to check.
+                assert!(pushed <= 9, "{filter} must push down, but checked {pushed}");
+            }
+        }
+    }
+}
+
+const SQUARE: &str = "POLYGON((1 1, 3 1, 3 3, 1 3, 1 1))";
+
+/// Deterministic xorshift generator.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    /// A small lattice, so that shared vertices, shared edges and equal geometries are
+    /// common, shifted so that it also straddles the antimeridian.
+    fn xy(&mut self) -> (i64, i64) {
+        let x = self.below(6) as i64;
+        (
+            if self.below(4) == 0 { x + 177 } else { x },
+            self.below(6) as i64,
+        )
+    }
+    fn ring(&mut self) -> String {
+        let (x, y) = self.xy();
+        let (w, h) = (1 + self.below(4) as i64, 1 + self.below(4) as i64);
+        match self.below(3) {
+            0 => format!("({x} {y}, {} {y}, {x} {}, {x} {y})", x + w, y + h),
+            _ => format!(
+                "({x} {y}, {} {y}, {} {}, {x} {}, {x} {y})",
+                x + w,
+                x + w,
+                y + h,
+                y + h
+            ),
+        }
+    }
+    fn line(&mut self) -> String {
+        let (x, y) = self.xy();
+        format!(
+            "({x} {y}, {} {})",
+            x + 1 + self.below(4) as i64,
+            y + self.below(4) as i64
+        )
+    }
+    fn wkt(&mut self) -> String {
+        let (x, y) = self.xy();
+        let body = match self.below(12) {
+            0 | 1 => format!("POINT({x} {y})"),
+            2 | 3 => format!("LINESTRING{}", self.line()),
+            4..=6 => format!("POLYGON({})", self.ring()),
+            7 => format!("MULTIPOINT(({x} {y}), ({} {y}))", x + 2),
+            // Far-apart parts: the bounding box covers much that the geometry does not.
+            8 => "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((4 4, 5 4, 5 5, 4 5, 4 4)))".into(),
+            9 => format!(
+                "GEOMETRYCOLLECTION(POINT({x} {y}), LINESTRING{})",
+                self.line()
+            ),
+            10 => [
+                "POINT EMPTY",
+                "POLYGON EMPTY",
+                "GEOMETRYCOLLECTION EMPTY",
+                "",
+            ][self.below(4) as usize]
+                .into(),
+            _ => SQUARE.into(),
+        };
+        match self.below(8) {
+            // Latitude first: the same numbers name a different place.
+            0 if !body.is_empty() => format!("<http://www.opengis.net/def/crs/EPSG/0/4326> {body}"),
+            1 if !body.is_empty() => format!("<http://www.opengis.net/def/crs/EPSG/0/3857> {body}"),
+            _ => body,
+        }
+    }
+}
+
+#[test]
+fn random_geometries_match_without_the_index_for_every_relation_and_order() {
+    let mut rng = Rng(0x5eed_3014);
+    let mut matches = std::collections::BTreeMap::<&str, usize>::new();
+    for _ in 0..3 {
+        let mut ttl = String::from(
+            "@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n@prefix ex: <http://ex/> .\n\
+             ex:bad ex:any ex:wktbad . ex:wktbad geo:asWKT \"POLYGON((\"^^geo:wktLiteral .\n\
+             ex:gml ex:any ex:gmlnode . ex:gmlnode geo:asGML \"<gml:Point xmlns:gml='http://www.opengis.net/gml/3.2'><gml:pos>2 2</gml:pos></gml:Point>\"^^geo:gmlLiteral .\n",
+        );
+        // Relatives of SQUARE for the rarer matrices: covered by it, covering it with a
+        // shared edge, and containing it with none.
+        for (name, wkt) in [
+            ("covered", "POLYGON((1 1, 2 1, 2 2, 1 2, 1 1))"),
+            ("covers", "POLYGON((1 1, 4 1, 4 4, 1 4, 1 1))"),
+            ("contains", "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))"),
+        ] {
+            ttl.push_str(&format!(
+                "ex:{name} geo:asWKT \"{wkt}\"^^geo:wktLiteral .\n"
+            ));
+        }
+        for i in 0..40 {
+            // A quarter of the literals hang off a predicate that the index does not read.
+            let predicate = if rng.below(4) == 0 {
+                "ex:loc"
+            } else {
+                "geo:asWKT"
+            };
+            ttl.push_str(&format!(
+                "ex:n{i} {predicate} \"{}\"^^geo:wktLiteral .\n",
+                rng.wkt()
+            ));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for i in 0..6 {
+            let constant = if i == 0 {
+                SQUARE.to_string()
+            } else {
+                rng.wkt()
+            };
+            for relation in POINT_SHARING.into_iter().chain(DISJOINT) {
+                for filter in orientations(relation, &constant) {
+                    let q = format!(
+                        "{PREFIXES} SELECT ?n ?p WHERE {{ ?n ?p ?wkt . FILTER({filter}) }}"
+                    );
+                    *matches.entry(relation).or_default() += compare3(&g, &q).len();
+                }
+            }
+        }
+    }
+    // A relation that never matched proves nothing.
+    for relation in POINT_SHARING.into_iter().chain(DISJOINT) {
+        assert!(
+            matches[relation] > 0,
+            "no random geometry satisfied {relation}"
+        );
+    }
+}
+
 #[test]
 fn literals_of_a_named_graph_do_not_hide_default_graph_bindings() {
     // Every named graph has its own dictionary, so the two graphs give the same id to
@@ -540,4 +736,26 @@ fn literals_of_a_named_graph_do_not_hide_default_graph_bindings() {
          FILTER(geof:sfIntersects(?wkt, \"POLYGON((-1 -1, 1 -1, 1 1, -1 1, -1 -1))\"^^geo:wktLiteral)) }}"
     );
     assert_eq!(compare3(&g, &q).len(), 20);
+}
+
+#[test]
+fn infinite_coordinates_match_without_the_index() {
+    let g = Graph::load_str(
+        r#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+           @prefix ex: <http://ex/> .
+           ex:a geo:asWKT "LINESTRING(1 1, 1e999 1)"^^geo:wktLiteral .
+           ex:b geo:asWKT "POINT(1e999 1)"^^geo:wktLiteral .
+           ex:c geo:asWKT "POLYGON((-1e999 0, 1 0, 1 1, -1e999 0))"^^geo:wktLiteral .
+           ex:d geo:asWKT "POINT(1 1)"^^geo:wktLiteral ."#,
+        "turtle",
+    )
+    .unwrap();
+    for relation in POINT_SHARING {
+        for filter in orientations(relation, "POLYGON((0 0, 3 0, 3 3, 0 3, 0 0))") {
+            compare3(
+                &g,
+                &format!("{PREFIXES} SELECT ?n WHERE {{ ?n ?p ?wkt . FILTER({filter}) }}"),
+            );
+        }
+    }
 }
