@@ -927,7 +927,7 @@ fn branch_set_secrets() -> Vec<BranchReadSecret> {
 }
 
 fn secret_of(cap: &Capability, branch: u8) -> Option<[u8; 32]> {
-    cap.read_secret_for(&b(branch)).map(|s| *s.expose())
+    cap.read_secret_for(&b(branch), cap.grant.epoch).map(|s| *s.expose())
 }
 
 /// A wrapped multi-branch read capability is self-contained: the recipient can
@@ -956,11 +956,18 @@ fn multi_branch_capability_opens_every_granted_branch() {
         let env =
             seal_block_random(&written_under, &ctx, &ObjectId::random(), 0, 1, b"q").unwrap();
         for held in opened.grant.branch_scope() {
-            let got = open_block(opened.read_secret_for(&held.branch).unwrap(), &ctx, &env);
+            let got = open_block(opened.read_secret_for(&held.branch, Epoch(7)).unwrap(), &ctx, &env);
             assert_eq!(got.is_ok(), held.branch == scoped.branch);
         }
     }
-    assert!(opened.read_secret_for(&b(0x40)).is_none());
+    assert!(opened.read_secret_for(&b(0x40), Epoch(7)).is_none());
+    // The grant has no ceiling, but its secrets are for its own epoch.
+    opened.grant.check_epoch(Epoch(8)).unwrap();
+    for scoped in opened.grant.branch_scope() {
+        for other in [Epoch(6), Epoch(8)] {
+            assert!(opened.read_secret_for(&scoped.branch, other).is_none());
+        }
+    }
 }
 
 /// The grant names the secrets by digest only, and refuses an encoding that
@@ -1622,7 +1629,13 @@ fn epoch_transition_sign_verify() {
         new_read_secret_digest: ReadSecretDigest([0xD1; 32]),
         admin_sig: None,
     };
-    t.sign(&admin).unwrap();
+    let k_read = Secret32([10u8; 32]);
+    assert!(matches!(t.sign(&admin, &k_read), Err(Error::Integrity(_))));
+    assert_eq!(t.admin_sig, None);
+    t.new_read_secret_digest = read_secret_digest(&k_read, &t.repo, &t.branch, t.old_epoch);
+    assert!(matches!(t.sign(&admin, &k_read), Err(Error::Integrity(_))), "old epoch");
+    t.new_read_secret_digest = read_secret_digest(&k_read, &t.repo, &t.branch, t.new_epoch);
+    t.sign(&admin, &k_read).unwrap();
     t.verify(&admin.public()).unwrap();
 
     let bytes = t.encode();
@@ -1646,7 +1659,7 @@ fn epoch_transition_must_increase() {
         new_read_secret_digest: ReadSecretDigest([0xD1; 32]),
         admin_sig: None,
     };
-    assert!(matches!(t.sign(&admin), Err(Error::Schema(_))));
+    assert!(matches!(t.sign(&admin, &Secret32([10u8; 32])), Err(Error::Schema(_))));
 }
 
 #[test]
@@ -1667,7 +1680,7 @@ fn epoch_transition_names_the_new_read_secret() {
     };
     let expected = admin().public();
     assert!(matches!(t.verify_read_secret(&expected, &new), Err(Error::Schema(_))), "unsigned");
-    t.sign(&admin()).unwrap();
+    t.sign(&admin(), &new).unwrap();
     t.verify_read_secret(&expected, &new).unwrap();
     assert!(matches!(t.verify_read_secret(&expected, &old), Err(Error::Integrity(_))));
     let other = SecretSigningKey::from_seed([8u8; 32]).public();
@@ -1677,7 +1690,7 @@ fn epoch_transition_names_the_new_read_secret() {
     let mut at_old = t.clone();
     at_old.new_read_secret_digest = read_secret_digest(&new, &repo, &branch, Epoch(7));
     assert!(matches!(at_old.verify_read_secret(&expected, &new), Err(Error::BadSignature)));
-    at_old.sign(&admin()).unwrap();
+    at_old.admin_sig = Some(admin().sign(&at_old.signing_bytes()));
     assert!(matches!(at_old.verify_read_secret(&expected, &new), Err(Error::Integrity(_))));
 
     // The field is the last entry of the record (2 + 32 + 1 bytes) and required.

@@ -387,7 +387,7 @@ fn vector_epoch_transition_verifies() {
         ),
         admin_sig: None,
     };
-    t.sign(&admin).unwrap();
+    t.sign(&admin, &Secret32([10u8; 32])).unwrap();
     let bytes = t.encode();
     assert_eq!(hex::encode(&bytes), EPOCH_TRANSITION);
     let decoded = EpochTransition::decode(&bytes, Limits::default()).unwrap();
@@ -478,6 +478,6 @@ fn vector_multi_branch_secret_capability() {
     let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
     let opened = unwrap_capability(&recipient, &wrapped, &admin.public(), Limits::default()).unwrap();
     assert_eq!(opened.grant, read.grant);
-    assert_eq!(opened.read_secret_for(&branch).unwrap().expose(), &[9u8; 32]);
-    assert_eq!(opened.read_secret_for(&branch2).unwrap().expose(), &[10u8; 32]);
+    assert_eq!(opened.read_secret_for(&branch, Epoch(7)).unwrap().expose(), &[9u8; 32]);
+    assert_eq!(opened.read_secret_for(&branch2, Epoch(7)).unwrap().expose(), &[10u8; 32]);
 }

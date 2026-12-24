@@ -99,7 +99,7 @@ fn main() {
         ),
         admin_sig: None,
     };
-    t.sign(&admin).unwrap();
+    t.sign(&admin, &Secret32([10u8; 32])).unwrap();
     println!("EPOCH_TRANSITION = {}", hex::encode(t.encode()));
 
     // wrapped secret (fixed ephemeral seed + nonce)

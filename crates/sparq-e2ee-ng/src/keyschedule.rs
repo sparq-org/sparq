@@ -166,3 +166,19 @@ pub(crate) fn check_key_commitment(received: &[u8; 32], derived: &[u8; 32]) -> R
         Err(Error::Decrypt)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_commitment_is_compared_in_full() {
+        let derived = wrap_key_commitment(&[1; 32], &[2; 32], &[3; 32]);
+        check_key_commitment(&derived, &derived).unwrap();
+        for i in 0..32 {
+            let mut received = derived;
+            received[i] ^= 1;
+            assert_eq!(check_key_commitment(&received, &derived), Err(Error::Decrypt));
+        }
+    }
+}

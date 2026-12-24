@@ -187,7 +187,7 @@ sees them, with sizes, timing and which topic replaces which.
   admin `sign`/`verify`, exercise-time `check_epoch`, and a **branch set**: `ScopedBranch` +
   `branch_scope`/`set_branch_scope`/`covers_branch`), `Capability`
   (`new_read`/`new_write`/`new_admin`, `new_read_set`/`new_write_set` for a branch set with
-  one `BranchReadSecret` each, `read_secret_for(&BranchId)`, `validate`, `verify(&admin)`,
+  one `BranchReadSecret` each, `read_secret_for(&BranchId, Epoch)`, `validate`, `verify(&admin)`,
   `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret(bytes, &admin, limits)`),
   `wrap_capability(&cap, &admin, &recipient)`/`unwrap_capability(&sk, &wrapped, &admin, limits)` (the
   typed §4.2 secret-transfer path: encode-secret + recipient-wrap under the fixed
@@ -217,7 +217,7 @@ sees them, with sizes, timing and which topic replaces which.
 - **`broker_protocol`** — `Request`/`Response`/`WireLimits`/`ErrorCode`, `OpaqueBlock`,
   `Cursor`; the signed `AdmissionGrant`/`OpenAuth`/`PublishEvent`/`EpochAdvance`; and
   `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`.
-- **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
+- **`epoch`** — `EpochTransition` (`sign(&admin, &k_read)`/`verify`, monotonic-epoch check,
   `new_read_secret_digest` with `verify_read_secret(&admin, &k_read)`,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
 
@@ -246,12 +246,16 @@ sees them, with sizes, timing and which topic replaces which.
   `Error::Integrity`, a missing or extra one `Error::Separation`, another signer
   `Error::BadSignature`. Take the admin key from somewhere other than the capability. You still
   check the repository, `validity` against the current time, and `check_epoch`.
+- **A read secret is for one epoch, the grant's own.** A grant may be exercised later
+  (`check_epoch`), but `read_secret_for(&branch, epoch)` returns `None` for any other epoch.
+  Prefer it to the public secret fields, which do not say which epoch they are for.
 - **Sign a grant last.** The capability constructors fill in `read_secret_digests` from the
   secrets, and `set_branch_scope` clears them; both change the signed bytes. A grant with `read`
   authority and no digests is malformed.
 - **A new epoch's read secret is checked against the transition.** Call
   `EpochTransition::verify_read_secret(&admin, &k_read)` with the secret you received; it checks
-  the signature too.
+  the signature too. `EpochTransition::sign` takes the new secret and refuses a digest that is
+  not its own.
 - **The opaque header is AD-bound, not serialized.** `open_block` needs the same
   `BlockContext` (repo/branch/epoch/kind) used to seal; those fields are
   authenticated but never appear in `BlockEnvelope` (design §5). A wrong context
