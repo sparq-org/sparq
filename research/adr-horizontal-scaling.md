@@ -8,6 +8,11 @@ single sequenced writer + group commit, tiered scheduler, response cache keyed o
 `prod-solid-server` ADRs 0003 (QLever update contract) and 0012 (app-tier horizontal
 scaling). **Design only; no implementation in this wave.**
 
+> **Later record for the Solid/LWS server:** [`shared-durable-index.md`](./shared-durable-index.md)
+> (sq-54zxy / #3212) covers N instances over the embedded LWS index. It keeps this ADR's single
+> sequenced writer and its fencing rule, puts read replicas before pod sharding, and ships the
+> existing journal frames. This ADR still describes the `sparq-server` cluster.
+
 ---
 
 ## 1. Context
