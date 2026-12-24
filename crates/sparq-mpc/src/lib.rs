@@ -86,9 +86,11 @@
 //!   whose compare-exchange access pattern is data-independent — the obliviousness
 //!   substrate). DISTINCT / ORDER BY / GROUP BY-over-hidden / MIN-MAX /
 //!   OPTIONAL-MINUS / the set-returning oblivious-join output path / ~linear joins
-//!   all reduce to it. The disclosed-key sort is sound; the secret-key comparator
-//!   is honestly gated on degree reduction (no fake secure comparison). See the
-//!   module docs for the per-primitive security/leakage statement.
+//!   all reduce to it. See the module docs for the per-primitive security/leakage
+//!   statement.
+//! - [`shared_table`] / [`sort_merge_join`] — oblivious sort by a shared key, oblivious
+//!   compaction, and unique-key (inner and outer), semi, anti and COUNT/SUM joins of
+//!   secret-shared tables. Honest-majority, semi-honest.
 //! - [`proof`] — **(§4.3 step 5; §4.4; §5.1 hard dependency; §5.2 Q1)** The
 //!   [`CollaborativeProof`] / [`Attestation`] boundary that will emit the ZKP
 //!   that the result is correct AND issuer-attested. Interface + doc; impl
@@ -279,8 +281,8 @@ pub mod shamir;
 // (ORQ SOSP'25). DISTINCT / ORDER BY / GROUP BY-over-hidden / MIN-MAX /
 // OPTIONAL-MINUS / the set-returning oblivious-join output path / ~linear joins
 // all reduce to it. The shuffle is sound today; the sort NETWORK + its
-// data-independent access pattern (the substrate) are sound, with the secret-key
-// comparator honestly gated on degree reduction. See the module docs.
+// data-independent access pattern (the substrate) are sound; `shared_table` sorts by a
+// shared key on top of them. See the module docs.
 pub mod oblivious;
 // sq-jnkm: oblivious result-size protection + match-bit aggregation
 // output path for SET-returning hidden joins, built on the sq-18lk shuffle
@@ -294,6 +296,10 @@ pub mod oblivious_join;
 // #2990: a noised output size with a privacy budget per relying party, on top of
 // `oblivious_join`.
 pub mod dp;
+// #2991 / #2988: oblivious sort and compaction of secret-shared rows by a shared
+// key, and the sort-merge joins built on them.
+pub mod shared_table;
+pub mod sort_merge_join;
 // sq-tg6b: the NETWORK tier of the MPC benchmark matrix. `transport`
 // is the REAL multi-process loopback transport (Tier 2) — each party is its own
 // PROCESS exchanging the actual protocol messages over a socket, so wall-clock
@@ -432,6 +438,11 @@ pub use oblivious::{
     SortWithKeysResult, SortingNetwork, Switch, WaksmanNetwork, MAX_NETWORK_WIDTH,
 };
 pub use partial::{HolderId, MpcError, PartialResult};
+pub use shared_table::{
+    CircuitStep, Compacted, KeyedRow, KeyedTable, SharedTable, TableCircuit, MAX_TABLE_CELLS,
+    MAX_TABLE_ROWS,
+};
+pub use sort_merge_join::Aggregate;
 // sq-dl81: the collision-resistant Term->Fp join-key encoder surface.
 pub use term_encode::{encode_term, Collision, EncodeError, KeyEncoder, DOMAIN_TAG};
 // sq-6y92: the federated-pipeline driver surface (architecture §4.3).

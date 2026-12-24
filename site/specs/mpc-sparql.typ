@@ -703,8 +703,9 @@ Two join forms are defined:
   field equality, never revealing the keys.
 
 #impl-status("implemented")[Both join forms are implemented and tested. The hidden join's
-current form compares candidate pairs exhaustively; an oblivious sort-merge or circuit-PSI
-join with better asymptotics is an open improvement in the reference estate, not part of this
+current form compares candidate pairs exhaustively. The reference estate also has sort-merge
+joins of secret-shared tables (unique keys on one side, semi, anti, COUNT and SUM), which are
+not yet connected to query evaluation. Neither they nor a circuit-PSI join are part of this
 draft's normative surface.]
 
 == Secure comparison

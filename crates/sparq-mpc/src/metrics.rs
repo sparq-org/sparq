@@ -175,8 +175,9 @@ pub struct CommCounter {
     /// are mutually independent). Used to derive a batched round LOWER bound so the
     /// round structure is not over-stated.
     pub batchable_ops: u64,
-    /// Field elements re-shared by degree reductions. Only authenticated multiplications and
-    /// [`Self::record_parallel_round`] record their re-sharings here.
+    /// Field elements re-shared by degree reductions: those of authenticated multiplications, of
+    /// [`Self::record_parallel_round`] and of [`crate::shared_table::TableCircuit`]. No other
+    /// operation records its re-sharings here.
     pub field_elements_reshared: u64,
     /// Public coins tossed, one per batched MAC check. Each takes two rounds, commit and
     /// reveal, and [`COIN_BYTES_PER_PARTY`] bytes from every party.
@@ -421,6 +422,45 @@ impl CommCounter {
                 .ok_or_else(|| overflowed("the round total"))?;
         }
         *self = next;
+        Ok(())
+    }
+
+    /// Record `k` independent multiplications that run in one round, with their re-sharings.
+    pub(crate) fn record_mult_round(&mut self, k: u64, threshold: usize) -> Result<(), MpcError> {
+        let mut next = *self;
+        next.record_modelled_mults(k, 1)?;
+        next.record_reductions(k, threshold)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Record `k` multiplications in `rounds` rounds, without their re-sharings.
+    pub(crate) fn record_modelled_mults(&mut self, k: u64, rounds: u64) -> Result<(), MpcError> {
+        let mults = self
+            .multiplications
+            .checked_add(k)
+            .ok_or_else(|| overflowed("the multiplication total"))?;
+        let rounds = self
+            .mult_rounds
+            .checked_add(rounds)
+            .ok_or_else(|| overflowed("the mult-round total"))?;
+        self.multiplications = mults;
+        self.mult_rounds = rounds;
+        Ok(())
+    }
+
+    /// Record `k` values opened together in one round.
+    pub(crate) fn record_open_round(&mut self, k: u64) -> Result<(), MpcError> {
+        let opened = self
+            .field_elements_opened
+            .checked_add(k)
+            .ok_or_else(|| overflowed("the opened-element total"))?;
+        let rounds = self
+            .open_rounds
+            .checked_add(1)
+            .ok_or_else(|| overflowed("the open-round total"))?;
+        self.field_elements_opened = opened;
+        self.open_rounds = rounds;
         Ok(())
     }
 

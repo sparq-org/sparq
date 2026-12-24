@@ -359,9 +359,10 @@ credentialed host, so the measured envelope is not baked into any doc.
   documented under M3 "Deferred malicious-security seams" (bead sq-6d6g);
   attribution sharpening is bead sq-6u6b.
 - **Q3** (BGP-join obliviousness cost / RQ2b) — surfaced concretely at **M3**:
-  the hidden-value join is `O(|L|·|R|)` all-pairs; the ~linear cuckoo-bin /
-  oblivious-hashing optimisation and the fragment it applies to is **still open**
-  (analysis + impl remain).
+  the hidden-value join is `O(|L|·|R|)` all-pairs. `sort_merge_join` replaces that
+  with `O(m log m)` compare-exchanges for unique-key, outer, semi, anti and COUNT/SUM joins.
+  Many-to-many row output still needs all pairs, and the ~linear cuckoo-bin /
+  oblivious-hashing optimisation is **still open** (analysis + impl remain).
 - **Q4** (coZK soundness post-2025/1026) re-audited at **M4**.
 - **Hard dependency:** M1 (ZK foundation #3/#4/#5/#6/#8/#9/#12) gates M4 entirely
   and is a prerequisite for any relying-party meaning.

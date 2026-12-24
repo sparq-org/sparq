@@ -160,7 +160,9 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   malicious hardening of the reshare (IT-MACs / verifiable resharing) is future work behind the
   same backend (`sq-km34.*`), not claimed by the semi-honest `degree_reduce` itself.
 - **The hidden equi-join is still all-pairs** `O(|L|·|R|)` `secure_equal` (`join.rs:411,
-  443`). ORQ-style O(n log n) sort-merge is **OPEN** (bead **sq-ujz8**).
+  443`). A sort-merge join on shared tables is **BUILT** for unique-key (inner and outer),
+  semi, anti and COUNT/SUM joins (`sort_merge_join.rs`); many-to-many row output is **OPEN**
+  (bead **sq-ujz8**).
 - **No collaborative ZK proof; no in-circuit signature.** `proof.rs` is honest
   `NotYetImplemented` stubs.
 - **Single-dealer randomness simulation.** A real federation needs PRSS / dealer-less VSS;
@@ -311,11 +313,11 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 
 | Config | Tier | Most performant | sparq |
 |---|---|---|---|
-| SH, HM, any N | **BUILT (naive)** | sparq runs **all-pairs** `O(\|L\|·\|R\|)` `secure_equal`. **SOTA is O(n log n)** ORQ sort-merge join-aggregation OR ~linear **circuit-PSI** (cuckoo+simple hashing; VOLE-PSI eprint 2021/266) | `HiddenValueJoin` all-pairs (`join.rs:443`); SOTA = bead **sq-ujz8 OPEN** |
+| SH, HM, any N | **BUILT (naive)** | sparq runs **all-pairs** `O(\|L\|·\|R\|)` `secure_equal`. **SOTA is O(n log n)** ORQ sort-merge join-aggregation OR ~linear **circuit-PSI** (cuckoo+simple hashing; VOLE-PSI eprint 2021/266) | `HiddenValueJoin` all-pairs (`join.rs:443`); sort-merge for unique-key (inner and outer), semi, anti and COUNT/SUM (`sort_merge_join.rs`); the rest of bead **sq-ujz8 OPEN** |
 | SH, HM, **disclosed global-IRI key** | **BUILT, crypto-free** | hash-join `O(\|L\|+\|R\|)` in cleartext — sparq's genuine lead (global IRIs as cross-holder join keys) | `DisclosedKeyJoin` (`join.rs:119`) |
 | Mal, HM, N=3 | KNOWN | **ORQ 4-party Fantastic Four** sort-merge; relational SOTA | not built |
 | Mal, DM | KNOWN | malicious circuit-PSI (VOLE-PSI, malicious, single equi-join only — does NOT compose into multi-pattern BGP) | no backend |
-| any, multi-pattern BGP | **primitives BUILT; awaits sort-merge join** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the remaining dependency is the SOTA sort-merge join (`sq-ujz8`, OPEN) |
+| any, multi-pattern BGP | **primitives BUILT; not wired to BGPs** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the sort-merge join is BUILT for unique-key joins and its output can be joined again (`sort_merge_join.rs`); what remains is wiring it into a BGP plan |
 
 **Cost note (N, network):** all-pairs join is the **cost center** at every config (the parent
 record's ORQ anchor: even SOTA O(n log n) joins are minutes-to-tens-of-minutes on LAN, ×1.2–6.9
@@ -410,7 +412,7 @@ in the trusted-dealer model and without external review
 | Config | Tier | Most performant | sparq |
 |---|---|---|---|
 | disclosed | BUILT (verifier) | recompute | convention #4 |
-| hidden | **P4 BUILT; awaits sort-merge join** | **ORQ** outer/anti: same sort-merge, different gating bits + a per-left-row "had-any-match" OR-fold (P4) to drive NULL padding (OPTIONAL) / row retention (MINUS) | **[RECONCILED 2026-06-16]** P4 (`sq-dvuc`) CLOSED; the OR-fold primitive exists. The remaining dependency is the SOTA sort-merge join (`sq-ujz8`, OPEN) it composes over |
+| hidden | **cores BUILT; not wired to SPARQL** | **ORQ** outer/anti: same sort-merge, different gating bits + a per-left-row "had-any-match" OR-fold (P4) to drive NULL padding (OPTIONAL) / row retention (MINUS) | **[RECONCILED 2026-06-16]** P4 (`sq-dvuc`) CLOSED; the OR-fold primitive exists. `TableCircuit::anti_join` and `outer_join_on_unique_key` work on one shared key (`sort_merge_join.rs`); the outer join needs unique keys on the optional side. SPARQL compatibility over several or unbound variables is not covered (`sq-ujz8`, OPEN) |
 
 #### BIND / expression eval / arithmetic
 
@@ -625,8 +627,9 @@ wiring is the remaining engineering — was "ASPIRATIONAL, all behind sq-dvuc"):
   secure division, multi-pattern BGP, top-k — the degree reduction (P4, `sq-dvuc`) and secure
   comparator (P5, `sq-rrz4`) they need are **CLOSED**; what remains is wiring each operator's
   secret-key path over the landed primitives. **None is research-novel.**
-- OPTIONAL/MINUS (hidden) and the SOTA O(n log n) sort-merge join (replace all-pairs) — KNOWN
-  (ORQ), bead `sq-ujz8` (the remaining structural dependency for these two).
+- Many-to-many row output of the sort-merge join, and wiring OPTIONAL/MINUS to it — KNOWN
+  (ORQ), bead `sq-ujz8`. The unique-key (inner and outer), semi, anti and COUNT/SUM forms are
+  built (`sort_merge_join.rs`).
 - DP result-size protection — KNOWN (ShrinkWrap), bead `sq-shk5`.
 
 **RESEARCH-NOVEL / OPEN (budget as risk, never "seconds"):**
@@ -665,7 +668,7 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    wave.
 3. **ORQ-style O(n log n) sort-merge join-aggregation** (replace all-pairs `HiddenValueJoin`;
    consume the BUILT shuffle; emit shuffled padded prefix → reduces the COST of the join path).
-   Bead **sq-ujz8 (OPEN)** ✅ tracked — this is now a **performance** follow-up, NOT a privacy
+   Bead **sq-ujz8 (OPEN; unique-key, outer, semi, anti and COUNT/SUM built in `sort_merge_join.rs`)** ✅ tracked — this is now a **performance** follow-up, NOT a privacy
    one: the sq-jnkm result-size/match-bit path is wired into the join operator via
    `batched_join` (sq-khf9) and the fully-oblivious `fully_oblivious_batched_join` (**sq-xhaw
    CLOSED** — secret-shared match bit, no per-pair open), so L1/L2 are closed on the all-pairs
