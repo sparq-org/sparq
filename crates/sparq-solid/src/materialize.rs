@@ -1322,6 +1322,16 @@ mod tests {
             .expect("materializes");
             assert!(s.index_millis > 0.0, "{s:?}");
             assert_eq!(store.last_rebuild().map(|l| l.millis), Some(s.millis));
+            // So does a build that spends a request's ledger.
+            let mut ledger = AuthLedger::new(default_auth_budget());
+            let s = if acp {
+                store.materialize_acp_in(&mut ledger)
+            } else {
+                store.materialize_wac_in(&mut ledger)
+            }
+            .expect("materializes");
+            assert!(s.reason_millis > 0.0 && s.index_millis > 0.0, "{s:?}");
+            assert_eq!(store.last_rebuild().map(|l| l.millis), Some(s.millis));
             // An access-control write records the rebuild it ran.
             let doc = if acp {
                 "https://pod.ex/x.acr"

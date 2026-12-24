@@ -168,6 +168,7 @@ pub(crate) struct AuthBuildPool {
     query_hook: std::sync::Mutex<Option<Arc<BuildHook>>>,
     #[cfg(test)]
     hit_dispatches: std::sync::atomic::AtomicUsize,
+    /// Replaces the default budget of every view this pool builds.
     #[cfg(test)]
     view_budget: std::sync::Mutex<Option<sparq_solid::AuthBudget>>,
     #[cfg(test)]
@@ -247,6 +248,15 @@ impl AuthBuildPool {
             #[cfg(all(test, feature = "solid-authz-trust"))]
             trust_verification_calls: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// The budget a stateless request's ledger starts from.
+    fn body_budget(&self) -> sparq_solid::AuthBudget {
+        #[cfg(test)]
+        if let Some(budget) = *self.view_budget.lock().unwrap() {
+            return budget;
+        }
+        sparq_solid::default_auth_budget()
     }
 
     /// Builds this pool has admitted since it was created. Test observability: the 503 a
@@ -1373,9 +1383,9 @@ where
 {
     let owned = req.clone();
     let source_limit = state.config().max_body_bytes;
+    let budget = state.authz_build_pool().body_budget();
     on_build_pool(state, move || {
-        let mut ledger =
-            AuthLedger::with_source_limit(sparq_solid::default_auth_budget(), source_limit);
+        let mut ledger = AuthLedger::with_source_limit(budget, source_limit);
         #[cfg(feature = "odrl-authz")]
         if owned.carries_odrl {
             odrl_request_context(&owned, mode)?;
@@ -1964,6 +1974,7 @@ async fn trust_authz_decide(
     mode: sparq_solid::Mode,
 ) -> Response {
     let st = state.clone();
+    let budget = state.authz_build_pool().body_budget();
     #[cfg(test)]
     let pool = state.authz_build_pool().clone();
     match on_build_pool(state, move || {
@@ -1973,6 +1984,7 @@ async fn trust_authz_decide(
             &resource,
             mode,
             st.config(),
+            budget,
             #[cfg(test)]
             &pool.trust_verification_calls,
         )
@@ -1990,6 +2002,7 @@ fn trust_authz_decide_blocking(
     resource: &str,
     mode: sparq_solid::Mode,
     config: &crate::http::ServerConfig,
+    budget: sparq_solid::AuthBudget,
     #[cfg(test)] verification_calls: &std::sync::atomic::AtomicUsize,
 ) -> Response {
     use sparq_trust::{
@@ -2344,7 +2357,8 @@ fn trust_authz_decide_blocking(
     // Build the store over the original dataset with admitted facts injected.
     let admitted_count = all_admitted.len();
     let admitted_source = all_admitted.first().map(|f| f.issuer.as_str().to_owned());
-    let store = match build_store_with_admitted_limit(req, &all_admitted, config.max_body_bytes) {
+    let mut ledger = AuthLedger::with_source_limit(budget, config.max_body_bytes);
+    let store = match build_store_with_admitted_in(req, &all_admitted, &mut ledger) {
         Ok(store) => store,
         Err(response) => return response,
     };
@@ -2409,11 +2423,9 @@ fn build_store_with_admitted(
     req: &AuthzRequest,
     admitted: &[sparq_trust::AdmittedFact],
 ) -> Result<sparq_solid::PodStore, Response> {
-    build_store_with_admitted_limit(
-        req,
-        admitted,
-        crate::http::ServerConfig::default().max_body_bytes,
-    )
+    let source_limit = crate::http::ServerConfig::default().max_body_bytes;
+    let mut ledger = AuthLedger::with_source_limit(sparq_solid::default_auth_budget(), source_limit);
+    build_store_with_admitted_in(req, admitted, &mut ledger)
 }
 
 #[cfg(feature = "solid-authz-trust")]
@@ -2451,14 +2463,12 @@ impl std::fmt::Write for MeteredAdmittedText<'_> {
 
 #[cfg(feature = "solid-authz-trust")]
 #[allow(clippy::result_large_err)]
-fn build_store_with_admitted_limit(
+fn build_store_with_admitted_in(
     req: &AuthzRequest,
     admitted: &[sparq_trust::AdmittedFact],
-    source_limit: usize,
+    ledger: &mut AuthLedger,
 ) -> Result<PodStore, Response> {
     use std::fmt::Write as _;
-    let mut ledger =
-        AuthLedger::with_source_limit(sparq_solid::default_auth_budget(), source_limit);
     ledger
         .with_dataset_bytes(|core| {
             core.charge(sparq_core::meter::Dim::SourceBytes, req.dataset.len())
@@ -2516,7 +2526,7 @@ fn build_store_with_admitted_limit(
     materialize_body_graph_in(
         graph,
         req.view.unwrap_or_else(|| infer_view(&req.dataset)),
-        &mut ledger,
+        ledger,
     )
 }
 
@@ -6284,8 +6294,12 @@ mod request_ledger_tests {
             ..Default::default()
         };
         assert!(body.to_string().len() < config.max_body_bytes);
+        let state = AppState::with_config(sparq_core::Graph::default(), config);
+        // The size caps are under test, not how fast this machine works through them.
+        *state.authz_build_pool().view_budget.lock().unwrap() =
+            Some(sparq_solid::default_auth_budget().without_deadline());
         let response = decide_endpoint(
-            State(AppState::with_config(sparq_core::Graph::default(), config)),
+            State(state),
             HeaderMap::new(),
             Bytes::from(body.to_string()),
         )
@@ -6326,12 +6340,15 @@ mod request_ledger_tests {
             ),
             issuer: NamedNode::new("urn:issuer").unwrap(),
         };
-        let store = build_store_with_admitted_limit(&req, &[fact], req.dataset.len());
+        let ledger = |source_limit| {
+            AuthLedger::with_source_limit(sparq_solid::default_auth_budget(), source_limit)
+        };
+        let store = build_store_with_admitted_in(&req, &[fact], &mut ledger(req.dataset.len()));
         assert!(
             store.is_ok(),
             "generated text does not spend external source allowance"
         );
-        let refusal = build_store_with_admitted_limit(&req, &[], req.dataset.len() - 1)
+        let refusal = build_store_with_admitted_in(&req, &[], &mut ledger(req.dataset.len() - 1))
             .err()
             .unwrap();
         assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);

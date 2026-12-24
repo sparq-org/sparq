@@ -86,15 +86,21 @@ fn cases() -> Vec<(String, Value)> {
     cases
 }
 
+/// These cases pin the size and count caps, so they run without the wall-clock limit: on a
+/// loaded machine it would refuse the largest ones.
+fn untimed_state(config: ServerConfig) -> AppState {
+    let state = AppState::with_config(sparq_core::Graph::default(), config);
+    *state.authz_build_pool().view_budget.lock().unwrap() =
+        Some(sparq_solid::default_auth_budget().without_deadline());
+    state
+}
+
 #[tokio::test]
 async fn stateless_auth_ledger_equivalence() {
-    let state = AppState::with_config(
-        sparq_core::Graph::default(),
-        ServerConfig {
-            solid_authz: true,
-            ..Default::default()
-        },
-    );
+    let state = untimed_state(ServerConfig {
+        solid_authz: true,
+        ..Default::default()
+    });
     let mut snapshots = serde_json::Map::new();
     for (name, body) in cases() {
         let config = ServerConfig {
@@ -104,7 +110,7 @@ async fn stateless_auth_ledger_equivalence() {
             ..Default::default()
         };
         let state = if body.get("trust").is_some() {
-            AppState::with_config(sparq_core::Graph::default(), config)
+            untimed_state(config)
         } else {
             state.clone()
         };
@@ -431,7 +437,7 @@ async fn dense_and_resource_boundaries_preserve_default_admission_without_tcp() 
             ..Default::default()
         };
         let response = decide_endpoint(
-            State(AppState::with_config(sparq_core::Graph::default(), config)),
+            State(untimed_state(config)),
             HeaderMap::new(),
             Bytes::from(body.to_string()),
         )
