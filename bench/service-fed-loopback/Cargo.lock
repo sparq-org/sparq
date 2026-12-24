@@ -1330,6 +1330,7 @@ version = "0.1.9"
 dependencies = [
  "fs4",
  "hashbrown",
+ "libc",
  "memchr",
  "memmap2",
  "oxjsonld",
@@ -1337,6 +1338,7 @@ dependencies = [
  "oxttl",
  "rayon",
  "rustc-hash",
+ "rustix",
  "same-file",
  "winapi-util",
  "windows-sys 0.61.2",

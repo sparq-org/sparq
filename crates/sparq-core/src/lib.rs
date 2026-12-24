@@ -31,6 +31,10 @@ mod checkpoint;
 #[cfg(feature = "mmap")]
 mod child_base;
 #[cfg(feature = "mmap")]
+mod staged_sync;
+#[cfg(feature = "mmap")]
+mod superseded;
+#[cfg(feature = "mmap")]
 mod named_append;
 #[cfg(feature = "mmap")]
 mod group;
@@ -730,7 +734,6 @@ struct TempCell {
 }
 
 /// The temporal-value cache cells for a dictionary (see [`TempData::Owned`]).
-/// Parallel when the `parallel` feature is on.
 fn temporals_of(dict: &Dict) -> Vec<TempCell> {
     let n = dict.len();
     let cell = |i: usize| -> TempCell {
@@ -739,15 +742,23 @@ fn temporals_of(dict: &Dict) -> Vec<TempCell> {
             None => TempCell { instant: f64::NAN, flag: 0 },
         }
     };
+    cells_of(n, cell)
+}
+
+/// The dictionary size from which its value caches are computed on the pool. Below it, handing
+/// the work over costs more than doing it: a store of many small named graphs computes one pair
+/// of caches for each as it opens.
+#[cfg(feature = "parallel")]
+const PARALLEL_CELLS: usize = 4096;
+
+/// `cell` of each of a dictionary's `n` term indexes, in order.
+fn cells_of<T: Send>(n: usize, cell: impl Fn(usize) -> T + Send + Sync) -> Vec<T> {
     #[cfg(feature = "parallel")]
-    {
+    if n >= PARALLEL_CELLS {
         use rayon::prelude::*;
-        (0..n).into_par_iter().map(cell).collect()
+        return (0..n).into_par_iter().map(cell).collect();
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(cell).collect()
-    }
+    (0..n).map(cell).collect()
 }
 
 /// Writes the temporal-value cache to disk (`n` little-endian f64 instants, then `n`
@@ -2533,6 +2544,19 @@ impl Graph {
                 check_store_internals(dir)?;
             }
         }
+        Self::open_dir_recovered(dir, lock, writable, role)
+    }
+
+    /// Opens a store whose directory needs no recovery or checks of its own: they have run, or
+    /// a swap has just put its new base there (and the base it replaced, beside it, is not
+    /// residue of a crash).
+    #[cfg(feature = "mmap")]
+    fn open_dir_recovered(
+        dir: &std::path::Path,
+        lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+        writable: bool,
+        role: Role,
+    ) -> std::io::Result<Graph> {
         let marker = read_marker(dir)?;
         if writable && marker.is_none() && holds_store_files(dir) {
             write_store_marker(dir, role)?;
@@ -4933,6 +4957,8 @@ impl Graph {
 
     #[cfg(feature = "mmap")]
     fn checkpoint_before_base_rewrite(&self) -> std::io::Result<()> {
+        // The staging paths are free again only once the tree the last swap replaced is gone.
+        self.tree.removal.wait();
         let validated: std::io::Result<()> = (|| {
             if let Some(dir) = self.persist_dir() {
                 if read_store_marker(&dir)?.unwrap_or(Role::Root) == Role::Root {
@@ -5016,10 +5042,11 @@ impl Graph {
             }
         };
         let failure = match published {
-            Ok(mut reopened) => {
+            Ok((mut reopened, superseded)) => {
                 reopened.tree = std::sync::Arc::clone(&tree);
                 reopened.share_tree();
                 *self = reopened;
+                tree.removal.start(superseded);
                 return Ok(());
             }
             Err(failure) => failure,
@@ -5316,11 +5343,11 @@ impl Graph {
             // its files in the directory before the renames, keeps its lock (the same `Arc`)
             // throughout, and adopts the graph re-opened from the new base with a fresh WAL, so
             // subsequent updates WAL-append to it (`publish_staged_base_or_freeze`).
-            return self
-                .publish_staged_base_or_freeze(|_, new_dir, role| {
-                    fresh.save_unlocked(new_dir, role)
-                })
-                .map_err(|e| e.to_string());
+            self.publish_staged_base_or_freeze(|_, new_dir, role| fresh.save_unlocked(new_dir, role))
+                .map_err(|e| e.to_string())?;
+            // What was erased is still in the replaced tree: wait until that is gone.
+            tree.removal.wait();
+            return Ok(());
         }
         // Adopt the freshly re-interned image in place.
         std::mem::swap(self, &mut fresh);
@@ -5418,7 +5445,8 @@ impl FreshFile {
     /// Makes the written bytes durable and puts them at the target path: sync the file
     /// (`fsync`, or `FlushFileBuffers` on Windows), [`publish_rename`] it over the target, then
     /// [`fsync_dir`] the directory. Every publication error is returned; removing the temporary
-    /// file after a failure is best effort.
+    /// file after a failure is best effort. In a staged base the syncs are left to its barrier,
+    /// except that the file's write-out is started here ([`staged_sync::sync_contents`]).
     pub(crate) fn commit(self) -> std::io::Result<()> {
         self.commit_with(publish_rename)
     }
@@ -5442,15 +5470,20 @@ impl FreshFile {
             },
             _ => file,
         };
-        if let Err(e) = file.sync_all() {
-            drop(file);
-            std::fs::remove_file(&self.tmp).ok();
-            return Err(e);
-        }
-        #[cfg(test)]
-        crash::synced(&self.tmp);
-        fault_point("file-synced", &self.path)?;
+        let step = staged_sync::sync_contents(&file, &self.path);
         drop(file);
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => {
+                std::fs::remove_file(&self.tmp).ok();
+                return Err(e);
+            }
+        };
+        #[cfg(test)]
+        if step == "file-synced" {
+            crash::synced(&self.tmp);
+        }
+        fault_point(step, &self.path)?;
         if let Err(e) = publish(&self.tmp, &self.path) {
             std::fs::remove_file(&self.tmp).ok();
             return Err(e);
@@ -5540,7 +5573,8 @@ fn fsync_file(path: &std::path::Path) -> std::io::Result<()> {
 
 /// (review 1593) fsync a DIRECTORY so a rename of (or into) it is durable. An absent
 /// directory is accepted; all other open errors and every sync error are returned,
-/// including `InvalidInput` from a filesystem that cannot sync a directory.
+/// including `InvalidInput` from a filesystem that cannot sync a directory. In a staged base
+/// the sync waits for its barrier ([`staged_sync`]).
 ///
 /// On Windows there is nothing to do: a directory cannot be synced through a plain handle
 /// (opening one needs `FILE_FLAG_BACKUP_SEMANTICS`), and the renames that need it are made
@@ -5553,6 +5587,9 @@ fn fsync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
 /// See the Windows variant above.
 #[cfg(all(feature = "mmap", not(windows)))]
 fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if staged_sync::covers_dir(dir) {
+        return Ok(());
+    }
     match std::fs::File::open(dir) {
         Ok(f) => {
             f.sync_all()?;
@@ -5569,10 +5606,43 @@ fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 #[cfg(feature = "mmap")]
 fn remove_tree(dir: &std::path::Path) -> std::io::Result<()> {
     fault_point("remove-tree", dir)?;
-    match std::fs::remove_dir_all(dir) {
+    match remove_stores_marker_last(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// Removes the directory `dir` and all it holds (links as links), the marker of each store in it
+/// after that store's other files. A removal cut short then never leaves a store's files without
+/// their marker, which recovery and later swaps refuse as someone else's
+/// ([`refuse_foreign_descendants`]).
+#[cfg(feature = "mmap")]
+fn remove_stores_marker_last(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut marker = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == STORE_MARKER {
+            marker = Some(entry);
+        } else {
+            remove_entry(&entry)?;
+        }
+    }
+    if let Some(marker) = marker {
+        remove_entry(&marker)?;
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Removes one entry of a directory being removed ([`remove_stores_marker_last`]).
+#[cfg(feature = "mmap")]
+fn remove_entry(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    let path = entry.path();
+    fault_point("remove-entry", &path)?;
+    if entry.file_type()?.is_dir() {
+        remove_stores_marker_last(&path)
+    } else {
+        std::fs::remove_file(&path)
     }
 }
 
@@ -6278,9 +6348,13 @@ fn publish_named_manifest(
     write_named_manifest(dir, entries, next_slot)
 }
 
-/// Syncs child trees, the named container, and regular root files in order.
+/// Syncs child trees, the named container, and regular root files in order. In a staged base
+/// all of them wait for its barrier ([`staged_sync`]).
 #[cfg(feature = "mmap")]
 fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std::io::Result<()> {
+    if staged_sync::covers_dir(root) {
+        return Ok(());
+    }
     for tree in trees {
         fsync_tree(tree)?;
     }
@@ -6292,9 +6366,13 @@ fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std
     fsync_files_in(root)
 }
 
-/// Syncs every regular file directly inside the directory, then the directory.
+/// Syncs every regular file directly inside the directory, then the directory, unless the
+/// barrier of a staged base covers them ([`staged_sync`]).
 #[cfg(feature = "mmap")]
 fn fsync_files_in(dir: &std::path::Path) -> std::io::Result<()> {
+    if staged_sync::covers_dir(dir) {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -6325,13 +6403,7 @@ fn remove_staging_dir(staging: &std::path::Path) -> std::io::Result<()> {
         if dir_lock::comparable_name(&entry.file_name().to_string_lossy()) == STAGING_MARKER {
             continue;
         }
-        let path = entry.path();
-        fault_point("remove-entry", &path)?;
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
+        remove_entry(&entry)?;
     }
     // Only the record remains. Move it to the scratch namespace before removing it:
     // recovery accepts an empty or record-only scratch, but never an unrecorded staging
@@ -7000,7 +7072,8 @@ fn needs_writable_open(dir: &std::path::Path) -> std::io::Result<Option<String>>
 ///      the old half its record;
 ///   3. remove the new half's record and rename `<dir>.compact-new` -> `dir`, fsync the parent;
 ///   4. re-open from the new base, THEN remove `<dir>.compact-old`, its record last (open mmaps
-///      keep unlinked files alive on unix, so the re-open must precede the cleanup).
+///      keep unlinked files alive on unix, so the re-open must precede the cleanup), in the
+///      background where that is safe ([`superseded`]).
 ///
 /// At every step one half carries a staging record naming the store, which is what recovery
 /// goes by. A root store's swap needs the outside lock ([`dir_lock::DirLock`]): it renames the
@@ -7021,7 +7094,9 @@ fn swap_dir_to_new_base<F>(
 where
     F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
 {
-    stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)
+    let (graph, superseded) = stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)?;
+    graph.tree.removal.start(superseded);
+    Ok(graph)
 }
 
 /// A new base written and synced beside the directory it is to replace (the first half of
@@ -7077,6 +7152,10 @@ where
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
     create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
+    // From here to `finish`, every sync below `new_dir` is left to one barrier (`staged_sync`),
+    // which knows only the files written as a `FreshFile`: `write_new_base` may put no others
+    // there, save empty ones.
+    let sync = staged_sync::StagedSync::begin(&new_dir).map_err(unchanged)?;
     write_marker(&new_dir, role, &id).map_err(unchanged)?;
     write_new_base(&new_dir, role).map_err(unchanged)?;
     // A root store's new base gets its inside lock file now; on Unix it is locked now too, so
@@ -7086,7 +7165,7 @@ where
     } else {
         None
     };
-    fsync_dir(&new_dir).map_err(unchanged)?;
+    sync.finish().map_err(unchanged)?;
     Ok(StagedBase {
         dir: dir.to_path_buf(),
         new_dir,
@@ -7129,11 +7208,11 @@ fn new_inside_lock(new_dir: &std::path::Path) -> std::io::Result<Option<dir_lock
 #[cfg(feature = "mmap")]
 impl StagedBase {
     /// The second half of [`swap_dir_to_new_base`]: the two renames, then the re-open from the
-    /// new base under `lock`.
+    /// new base under `lock`. The replaced base is returned for the caller to remove.
     fn publish(
         self,
         lock: Option<std::sync::Arc<dir_lock::DirLock>>,
-    ) -> Result<Graph, SwapFailure> {
+    ) -> Result<(Graph, superseded::Superseded), SwapFailure> {
         let StagedBase {
             dir,
             new_dir,
@@ -7146,7 +7225,8 @@ impl StagedBase {
         let dir = dir.as_path();
         let changed = |error| SwapFailure { error };
         let unchanged = changed;
-        let root_lock = lock.as_deref().filter(|_| role == Role::Root);
+        let superseded_lock = lock.clone().filter(|_| role == Role::Root);
+        let root_lock = superseded_lock.as_deref();
         let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
         // On Windows a file held open inside the directory blocks its rename: let go of the
         // inside lock for the renames (the outside lock still excludes every holder that can
@@ -7205,10 +7285,10 @@ impl StagedBase {
         drop(locks);
         // Re-open memory-mapped from the new base (fresh, empty WAL); only then drop the old files.
         // The lock the caller holds goes with the re-opened graph (and its named graphs).
-        let reopened = Graph::open_dir(dir, lock, true, role).map_err(changed)?;
-        remove_staging_dir(&old_dir).ok();
-        drop(old_inside);
-        Ok(reopened)
+        let reopened = Graph::open_dir_recovered(dir, lock, true, role).map_err(changed)?;
+        let superseded =
+            superseded::Superseded::new(old_dir, old_inside.flatten(), superseded_lock);
+        Ok((reopened, superseded))
     }
 }
 
@@ -8493,6 +8573,8 @@ struct TreeState {
     materializing: std::sync::atomic::AtomicBool,
     /// A base rewrite refused during validation preserves its recovery files through drop.
     checkpoint_on_drop: std::sync::atomic::AtomicBool,
+    /// The removal of the base the last swap replaced; dropping the tree waits for it.
+    removal: superseded::Removal,
 }
 
 /// Tracks replacement generations by directory.
@@ -8534,6 +8616,7 @@ impl TreeState {
             group_active: std::sync::atomic::AtomicBool::new(false),
             materializing: std::sync::atomic::AtomicBool::new(false),
             checkpoint_on_drop: std::sync::atomic::AtomicBool::new(true),
+            removal: superseded::Removal::default(),
         })
     }
 
@@ -9107,7 +9190,7 @@ fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
 }
 
 /// The numeric-value cache for a dictionary. Each cell holds the cached image
-/// or NaN for a miss. Parallel when the `parallel` feature is on.
+/// or NaN for a miss.
 ///
 /// (sq-7d3dj.6) Rebuilt from borrowed `TermParts` — no per-id owned `Term`
 /// allocation. Uses the `is_numeric_datatype_str` borrowed-component path already proven
@@ -9125,15 +9208,7 @@ fn numerics_of(dict: &Dict) -> Vec<f64> {
             _ => f64::NAN,
         }
     };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        (0..n).into_par_iter().map(numeric_of_parts).collect()
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(numeric_of_parts).collect()
-    }
+    cells_of(n, numeric_of_parts)
 }
 
 /// The 8-byte header of `numerics-v3.bin`, naming the cache's VALUE semantics. Bump it whenever
@@ -15594,6 +15669,7 @@ mod tests {
         assert!(!g2.store.has_overlay());
         assert_eq!(dump_terms(&g2), expected);
         assert_eq!(dir.join("wal.log").metadata().unwrap().len(), 0, "compact must truncate the WAL");
+        g2.tree.removal.wait();
         assert!(!staging_path(&dir, "compact-new").exists());
         assert!(!staging_path(&dir, "compact-old").exists());
         drop(g2);
@@ -18400,6 +18476,7 @@ mod tests {
         assert!(live.iter().any(|(s, _, _)| s.contains("/r1")), "restored content present");
         assert_eq!(restored.len(), 2, "two default-graph triples after restore");
         // No sibling leftovers from the swap.
+        restored.tree.removal.wait();
         assert!(!staging_path(&dir, "compact-new").exists());
         assert!(!staging_path(&dir, "compact-old").exists());
 
@@ -19627,6 +19704,17 @@ mod tests {
                 std::fs::remove_dir_all(&dir).ok();
             }
         }
+    }
+
+    /// The value caches of a small dictionary are computed where they are asked for, those of a
+    /// large one on the pool, in the same order.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn small_value_caches_are_not_handed_to_the_pool() {
+        let me = std::thread::current().id();
+        let on = cells_of(PARALLEL_CELLS - 1, |_| std::thread::current().id());
+        assert!(on.iter().all(|&id| id == me));
+        assert!(cells_of(PARALLEL_CELLS, |i| i).into_iter().eq(0..PARALLEL_CELLS));
     }
 
     /// (sq-7d3dj.6) The borrowed-path `numerics_of` must produce the SAME f64 cache

@@ -34,7 +34,7 @@ compact-index = []
 # reads sort and allocate; forks copy retained projections. See the crate README.
 overlay-deleted-projections = []
 # Out-of-core querying: persist the indexes and memory-map them (native only).
-mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys"]
+mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys", "dep:rustix", "dep:libc"]
 # sq-wihld (survey §A1): OPT-IN per-block Bloom filters on the high-NDV
 # (subject/object) leading column of a BLOCK-COMPRESSED permutation. The directory's
 # first-triple already gives an implicit min/max zone map that prunes RANGE scans, but for
@@ -162,6 +162,12 @@ libc = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 winapi-util = { version = "0.1.11", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
+
+# Linux, for the `mmap` feature: `syncfs`, which makes a staged base durable in one call, and
+# the kernel version and filesystem type that decide whether it is enough (through rustix,
+# already in the lockfile via `fs4`). It has no `sync_file_range`, for which `mmap` uses `libc`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs", "system"], optional = true }
 
 # sq-3dyje.2: property-based testing harness — DEV/TEST ONLY (does NOT appear
 # in [dependencies] or in any feature, so it is never pulled into the shipped crate or wasm

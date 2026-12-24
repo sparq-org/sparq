@@ -871,7 +871,9 @@ Rules that follow:
   record just before it is renamed in; a rollback marks the new half again before renaming the
   old one back, and clears the old one's record last. Cleanup removes the other entries,
   moves the record-only directory to its `.sparq-part` name, then removes its record and
-  directory; recovery can discard an empty scratch after a stop between those removals.
+  directory; recovery can discard an empty scratch after a stop between those removals. Each
+  named store in the tree loses its `sparq-store` marker after its other files, so a tree
+  removed in part is still recognised as this store's.
   A named drop saves its matching manifest with the staged survivor tree and recovery
   publishes that manifest before removing the old tree.
   Recovery, and the next swap, promote or remove a staging directory only when its record
@@ -940,6 +942,14 @@ Rules that follow:
   it open or mapped. On Windows, a fork or snapshot that still maps the store makes the swap
   fail (the directory is left as it was). Durable named graphs stay within their root store;
   the named accessors refuse to take them out.
+- **The replaced base goes in the background.** `compact` and the restores return once the new
+  base is in place and open; a thread then removes `<dir>.compact-old` (on Windows, and where
+  no thread can start, that happens before they return). Count on up to twice the store's disk
+  space until it ends. The thread holds the store's lock, so nobody else opens the store
+  meanwhile. The next `compact`, `vacuum` or `restore_in_place`, `close`, and dropping the graph
+  wait for it; `vacuum` also waits for its own, so that what it erased is gone when it returns.
+  If the process dies first, the next writable open removes the rest; a read-only open is
+  refused until then, as after any interrupted swap.
 - **A failed swap** (`compact`, `vacuum`, `restore_in_place`) leaves the directory old-or-new,
   never lost: it is recovered at once, under the graph's lock. Completed, the call succeeds and
   the graph is the new store; rolled back, the error is returned and the graph keeps logging to

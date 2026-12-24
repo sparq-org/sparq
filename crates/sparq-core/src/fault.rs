@@ -13,11 +13,15 @@
 //! - [`panic_at`]: the first matching step panics;
 //! - [`observe`]: nothing fails; a callback sees every step before it runs.
 //!
+//! A swap removes the tree it replaced on another thread, where this thread's plan does not
+//! apply: [`for_removal`] arms one there.
+//!
 //! The steps: `rename` (a publishing rename; the path is its source), `mark` and `clear` (a
 //! staging record written or removed; the path is the directory), `create` (a staging
 //! directory about to be made; its staging path), `remove-entry` (one entry of a staging
 //! directory being removed), `remove-record` and `remove-dir` (the record, then the directory,
-//! last; the path is the staging directory).
+//! last; the path is the staging directory), `retire` (the removal of the tree a swap replaced
+//! about to start; the path is its staging path).
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -44,8 +48,24 @@ struct Plan {
     countdown: Option<usize>,
 }
 
+type Arm = Box<dyn FnOnce() + Send>;
+
 thread_local! {
     static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    static FOR_REMOVAL: RefCell<Option<Arm>> = const { RefCell::new(None) };
+}
+
+/// `arm` runs on the thread that removes the tree replaced by the next swap this thread makes,
+/// before anything is removed: it arms a plan there, or holds the removal up.
+pub(crate) fn for_removal(arm: impl FnOnce() + Send + 'static) {
+    FOR_REMOVAL.with(|next| *next.borrow_mut() = Some(Box::new(arm)));
+}
+
+/// What [`for_removal`] was given, for the swap about to start a removal.
+pub(crate) fn take_for_removal() -> Arm {
+    FOR_REMOVAL
+        .with(|next| next.borrow_mut().take())
+        .unwrap_or_else(|| Box::new(|| ()))
 }
 
 fn arm(mode: Mode, pred: impl FnMut(&str, &Path) -> bool + 'static) {
