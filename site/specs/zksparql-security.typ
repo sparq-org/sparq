@@ -270,7 +270,7 @@ Privacy covers openings, selected rows, directory groups, holder keys and status
 
 = Post-quantum exact method <sec-sec-pqx>
 
-#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the relation of the exact method (@sec-sec-exact) and replaces the issuer signature, the holder key, the commitment and the argument. All steps are assumed.
+#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the version 1 relation (profile `algebra-bn254-v12`) of the exact method (@sec-sec-exact) and replaces the issuer signature, the holder key, the commitment and the argument. The paragraph on version 2 there does not apply. All steps are assumed.
 
 == Issuer registry <sec-sec-pqx-registry>
 
@@ -303,7 +303,7 @@ Quantum collision costs of about 2⁸⁴ for P (@sec-sec-hash) and 2⁸⁰ for t
   table.header([Property], [C], [Q]),
   [S1], [`+` MLD, CR-P2, CR-SHA256, CA1, honest registry and extraction (assumed)], [`+` Same premises at quantum margins, extraction in the QROM (assumed)],
   [S2], [`+` CR-P2 binds ordered C and the extracted opening (assumed).], [`+` CR-P2 at the quantum margin, extraction in the QROM (assumed)],
-  [S3, S4], [`+` Same relation as the exact method, with extraction (assumed)], [`+` Extraction in the QROM (assumed)],
+  [S3, S4], [`+` Same relation as version 1 of the exact method, with extraction (assumed)], [`+` Extraction in the QROM (assumed)],
   [Request binding], [`+` CR-SHA256, CR-P2 and the transcript], [`+` Same premises],
   [Possession], [`+` Extraction (assumed) gives an opening of m and, for covered slots, the holder secret under PRE-P2.], [`+` Extraction in the QROM (assumed), PRE-P2 at a key search cost of 2¹²⁷],
   [Replay], [`+` STORE with request binding], [`+` Same premises],

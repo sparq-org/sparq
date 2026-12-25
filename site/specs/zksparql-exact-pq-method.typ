@@ -60,7 +60,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
 
 == Conformance <sec-pqx-conformance>
 
-#rid("PQX-1") Issuers (I), Holders (H) and Verifiers (V) MUST meet the requirements that Appendix C assigns to them. Every requirement of EXACT and COL applies to this method and suite except as Table 1 states. The named rule takes the place of a *replaced* requirement and of the parts of an *amended* requirement that it restates. Capitalized keywords follow BCP 14 (#cite("RFC2119"), #cite("RFC8174")). Each identifier governs the text, steps and tables up to the next identifier or heading. Conformance claims MUST name the items of #exact("EXACT-1").
+#rid("PQX-1") Issuers (I), Holders (H) and Verifiers (V) MUST meet the requirements that Appendix C assigns to them. References to EXACT mean its version 1, that is, the text as amended by #exact("EXACT-51"). Every requirement of EXACT and COL applies to this method and suite except as Table 1 states. The named rule takes the place of a *replaced* requirement and of the parts of an *amended* requirement that it restates. Capitalized keywords follow BCP 14 (#cite("RFC2119"), #cite("RFC8174")). Each identifier governs the text, steps and tables up to the next identifier or heading. Conformance claims MUST name the items of #exact("EXACT-1").
 
 == Differences <sec-pqx-differences>
 
@@ -445,8 +445,8 @@ H stores `word(b)` and the order as the opening. Agreement MUST refuse repeated 
 
 ```
 authᵢ = P(EXACTAU1, I_hi, I_lo, keyWord, root, schemaWord, class, scope, sel)
-u     = P(PQSTMT01, words of EXACT-42 rows 1 to 3 after the label,
-          release words, answer bit, K)
+u     = P(PQSTMT01, words of rows 1 to 3 of the binding word (EXACT-42)
+          after the label, release words, answer bit, K)
 ```
 
 `keyWord` and `root` belong to row i.
@@ -638,7 +638,7 @@ The initial draft dates from 24 December 2026.
   ("FIPS204", [NIST. FIPS 204, Module-Lattice-Based Digital Signature Standard. 2024.]),
   ("BLAKE3", [J. O'Connor et al. BLAKE3, one function, fast everywhere. 2020.]),
   ("PROVEKIT-WHIR", [World Foundation. `provekit-whir` 0.3.0, revision `c6512dc0643973f8baa87e6509ef9d74013e4343` of https://github.com/worldfnd/whir. Package SHA-256 `aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80` on crates.io.]),
-  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `0169bdd736b5f91b8e5c1a2e8a65b689983364e6`.]),
+  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `eb5f0a951b39fbaa6cd78d2be66728d2f3a5b1e3`.]),
 ))
 
 == Informative references <sec-pqx-refs-informative>
