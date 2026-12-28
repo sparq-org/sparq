@@ -172,9 +172,7 @@ impl Fixture {
     }
 
     pub fn request_as(&self, method: Method, path: &str, subject: Option<&str>) -> RequestBuilder {
-        let request = self
-            .client
-            .request(method, format!("{}{path}", self.endpoint));
+        let request = self.client.request(method, format!("{}{path}", self.endpoint));
         match subject {
             Some(subject) if self.mode == Mode::Lws => request.bearer_auth(self.token(subject)),
             _ => request,

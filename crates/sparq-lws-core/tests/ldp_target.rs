@@ -144,14 +144,7 @@ fn an_interior_empty_segment_is_no_target() {
         );
     }
     // Leading and trailing repeated slashes are kept in the key, as they always were.
-    for path in [
-        "/",
-        "//",
-        "/alice/c/",
-        "/alice/c",
-        "//alice/c",
-        "/alice/c//",
-    ] {
+    for path in ["/", "//", "/alice/c/", "/alice/c", "//alice/c", "/alice/c//"] {
         let t = parse_target(BASE, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         assert_eq!(t.iri, format!("{BASE}{path}"));
     }

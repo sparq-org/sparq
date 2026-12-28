@@ -7461,7 +7461,13 @@ mod tests {
         let status = send(dave.clone(), "POST", page.clone(), other()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         store.counters.take_methods();
-        let status = send(dave.clone(), "POST", page, vec![("if-match", "*".into())]).await;
+        let status = send(
+            dave.clone(),
+            "POST",
+            page,
+            vec![("if-match", "*".into())],
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED);
         assert!(
             !store
@@ -10877,10 +10883,7 @@ mod tests {
         *store.refuse_delete_of.lock().unwrap() = Some(record.clone());
         let began = tokio::time::Instant::now();
         touch_container(&st, &container).await;
-        assert!(
-            began.elapsed() >= LOCK_WAIT,
-            "cleanup did not keep retrying"
-        );
+        assert!(began.elapsed() >= LOCK_WAIT, "cleanup did not keep retrying");
         assert!(store.exists(&record).await.unwrap());
         // Reuse the tracked backend: the faulting store itself has no shared lease.
         let backend = st.store.clone();
@@ -14257,10 +14260,7 @@ mod tests {
                     std::slice::from_ref(&there),
                     std::collections::HashMap::from([(
                         there.clone(),
-                        Prior {
-                            existed: Some(true),
-                            ..Default::default()
-                        },
+                        Prior { existed: Some(true), ..Default::default() },
                     )]),
                 );
             }
@@ -14441,9 +14441,7 @@ mod tests {
                         "{headers:?} {path}"
                     );
                     assert!(
-                        trace
-                            .iter()
-                            .all(|call| call == &format!("read {}", meta_key(&uri))),
+                        trace.iter().all(|call| call == &format!("read {}", meta_key(&uri))),
                         "a denied precondition probed the target: {headers:?} {trace:?}"
                     );
                     answers.push(answer);
@@ -14490,14 +14488,8 @@ mod tests {
                 ],
                 StatusCode::NO_CONTENT,
             ),
-            (
-                vec![("if-none-match", "*")],
-                StatusCode::PRECONDITION_FAILED,
-            ),
-            (
-                vec![("if-match", "*, \"tag\"")],
-                StatusCode::PRECONDITION_FAILED,
-            ),
+            (vec![("if-none-match", "*")], StatusCode::PRECONDITION_FAILED),
+            (vec![("if-match", "*, \"tag\"")], StatusCode::PRECONDITION_FAILED),
             (vec![("if-match", "")], StatusCode::PRECONDITION_FAILED),
             (
                 vec![("if-unmodified-since", "Sun, 06 Nov 1994 08:49:37 GMT")],
@@ -14534,15 +14526,8 @@ mod tests {
             .unwrap(),
         );
         let container = format!("{root}c/");
-        state
-            .store
-            .write(&container, Bytes::new(), LWS_JSON)
-            .await
-            .unwrap();
-        assert!(!state
-            .check(Action::Read, &container, &writer)
-            .await
-            .unwrap());
+        state.store.write(&container, Bytes::new(), LWS_JSON).await.unwrap();
+        assert!(!state.check(Action::Read, &container, &writer).await.unwrap());
         for (field, path, expected) in [
             ("if-match", "/c/", StatusCode::CREATED),
             ("if-none-match", "/c/", StatusCode::PRECONDITION_FAILED),
@@ -14581,17 +14566,10 @@ mod tests {
                     &writer,
                 )
                 .await;
-                assert_eq!(
-                    response.status(),
-                    StatusCode::FORBIDDEN,
-                    "{path} {headers:?}"
-                );
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {headers:?}");
             }
         }
-        assert_eq!(
-            state.store.list_children(&container).await.unwrap().len(),
-            1
-        );
+        assert_eq!(state.store.list_children(&container).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -14622,10 +14600,7 @@ mod tests {
                 std::slice::from_ref(&root),
                 std::collections::HashMap::from([(
                     root.clone(),
-                    Prior {
-                        existed: Some(true),
-                        ..Default::default()
-                    },
+                    Prior { existed: Some(true), ..Default::default() },
                 )]),
             );
             let mut answers = Vec::new();
@@ -15091,10 +15066,7 @@ mod tests {
                     std::slice::from_ref(&root),
                     std::collections::HashMap::from([(
                         root.clone(),
-                        super::super::Prior {
-                            existed: Some(true),
-                            ..Default::default()
-                        },
+                        super::super::Prior { existed: Some(true), ..Default::default() },
                     )]),
                 );
             }

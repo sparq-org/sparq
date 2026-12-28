@@ -3607,10 +3607,7 @@ mod tests {
             .unwrap();
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("not known yet"), "{body}");
-        assert!(
-            state.access.grant_policies().is_empty(),
-            "put back in force"
-        );
+        assert!(state.access.grant_policies().is_empty(), "put back in force");
         store.fail_reads_after_fence.store(false, Ordering::SeqCst);
         store.fail_exists.store(false, Ordering::SeqCst);
         store.fail_list.store(false, Ordering::SeqCst);

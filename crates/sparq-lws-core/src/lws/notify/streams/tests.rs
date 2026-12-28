@@ -2126,10 +2126,7 @@ async fn nonreader_wildcard_deletes_announce_only_present_targets() {
         for headers in [vec![], vec![("if-match", "*")]] {
             let target = h.create("deleted").await;
             let created = frame(&mut body).await.unwrap();
-            assert_eq!(
-                notification(&created).1["activity"]["type"],
-                json!(["Create"])
-            );
+            assert_eq!(notification(&created).1["activity"]["type"], json!(["Create"]));
             let response = h.call(Method::DELETE, &target, caller, &headers, "").await;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             let deleted = frame(&mut body).await.unwrap();
@@ -2181,11 +2178,7 @@ async fn count_retention_and_restart_reset_the_replay_cursor() {
         drop(draining);
     });
     drop(h);
-    test_store::wait_for_stop(
-        &store,
-        "count_retention_and_restart_reset_the_replay_cursor",
-    )
-    .await;
+    test_store::wait_for_stop(&store, "count_retention_and_restart_reset_the_replay_cursor").await;
     assert!(drain.is_finished(), "the detached task released its lease");
     let h = Harness::with_state(LwsState::new(store, cfg).await.unwrap());
     let mut body = h.stream(&doc, Some(&current_id)).await.into_body();

@@ -517,7 +517,7 @@ mod tests {
         // Day zero / day beyond the month's true length.
         assert_eq!(parse_imf_fixdate("Wed, 00 Nov 1994 08:49:37 GMT"), None);
         assert_eq!(parse_imf_fixdate("Thu, 31 Nov 1994 08:49:37 GMT"), None); // Nov has 30 days
-                                                                              // Feb 29 exists only in a leap year.
+        // Feb 29 exists only in a leap year.
         assert_eq!(parse_imf_fixdate("Mon, 29 Feb 1999 00:00:00 GMT"), None);
         assert_eq!(parse_imf_fixdate("Tue, 29 Feb 1900 00:00:00 GMT"), None); // century, not leap
         assert_eq!(

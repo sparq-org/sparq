@@ -145,9 +145,7 @@ impl BlobStore for TestBlobStore {
     }
 
     async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
-        Err(BlobError::Backend(
-            "snapshot enumeration unsupported".into(),
-        ))
+        Err(BlobError::Backend("snapshot enumeration unsupported".into()))
     }
 
     async fn list_stream(

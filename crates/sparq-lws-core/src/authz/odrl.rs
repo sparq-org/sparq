@@ -120,10 +120,7 @@ impl PolicyOdrlGate {
                 ));
             }
         }
-        let mut gate = PolicyOdrlGate {
-            policy,
-            members: BTreeMap::new(),
-        };
+        let mut gate = PolicyOdrlGate { policy, members: BTreeMap::new() };
         for (member, collection) in edges {
             gate = gate.with_asset_membership(member, collection);
         }
@@ -134,11 +131,7 @@ impl PolicyOdrlGate {
     /// rule targeting `collection` also governs reads of `member`. For membership the pod
     /// states outside the policy document. An edge into a collection no rule targets is
     /// ignored.
-    pub fn with_asset_membership(
-        mut self,
-        member: impl Into<String>,
-        collection: impl Into<String>,
-    ) -> Self {
+    pub fn with_asset_membership(mut self, member: impl Into<String>, collection: impl Into<String>) -> Self {
         let collection = collection.into();
         if self.targets(&collection) {
             let of = self.members.entry(member.into()).or_default();
@@ -175,12 +168,12 @@ impl OdrlGate for PolicyOdrlGate {
         let request = Request::new(ODRL_READ)
             .on(target_graph)
             .by(agent)
-            .with(sparq_policy::ODRL_RECIPIENT, Value::Iri(agent.to_owned()))
+            .with(
+                sparq_policy::ODRL_RECIPIENT,
+                Value::Iri(agent.to_owned()),
+            )
             .with_asset_memberships(
-                collections
-                    .into_iter()
-                    .flatten()
-                    .map(|c| (target_graph, c.as_str())),
+                collections.into_iter().flatten().map(|c| (target_graph, c.as_str())),
             );
         if evaluate(&self.policy, &request).allow {
             OdrlVerdict::Permit
@@ -286,28 +279,19 @@ mod tests {
         assert_eq!(gate.decide_read(DOC, Some(ALICE)), OdrlVerdict::Permit);
         assert_eq!(gate.decide_read(DOC, Some(BOB)), OdrlVerdict::Deny);
         assert_eq!(gate.decide_read(DOC, None), OdrlVerdict::Deny);
-        assert_eq!(
-            gate.decide_read(member, Some(BOB)),
-            OdrlVerdict::NotApplicable
-        );
+        assert_eq!(gate.decide_read(member, Some(BOB)), OdrlVerdict::NotApplicable);
         let gate = gate
             .with_asset_membership(member, coll)
             .with_asset_membership(other, "https://pod.example/untargeted/");
         assert_eq!(gate.decide_read(member, Some(BOB)), OdrlVerdict::Deny);
-        assert_eq!(
-            gate.decide_read(other, Some(BOB)),
-            OdrlVerdict::NotApplicable
-        );
+        assert_eq!(gate.decide_read(other, Some(BOB)), OdrlVerdict::NotApplicable);
     }
 
     #[test]
     fn untargeted_graph_is_not_applicable() {
         let gate = permit_alice_prohibit_bob();
         let other = "https://pod.example/alice/c/other";
-        assert_eq!(
-            gate.decide_read(other, Some(ALICE)),
-            OdrlVerdict::NotApplicable
-        );
+        assert_eq!(gate.decide_read(other, Some(ALICE)), OdrlVerdict::NotApplicable);
         assert_eq!(gate.decide_read(other, None), OdrlVerdict::NotApplicable);
     }
 }

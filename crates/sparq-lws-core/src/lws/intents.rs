@@ -467,8 +467,7 @@ mod tests {
             .list_children(&st.cfg.storage())
             .await
             .unwrap()
-            .iter()
-            .any(|child| child.as_str() == d));
+            .iter().any(|child| child.as_str() == d));
     }
 
     /// An unsettled intent create cannot reappear after rollback or commit clears it.
@@ -866,8 +865,11 @@ mod tests {
         let mut cfg = LwsConfig::new("http://localhost:3001");
         cfg.open = true;
         drop(st);
-        super::super::test_store::wait_for_stop(&store, "a_start_leaves_another_storages_holds")
-            .await;
+        super::super::test_store::wait_for_stop(
+            &store,
+            "a_start_leaves_another_storages_holds",
+        )
+        .await;
         let other = LwsState::new(store.clone(), cfg).await.expect("starts");
         assert_eq!(
             other.store.holds().await.unwrap().len(),
@@ -944,14 +946,8 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            st.store.holds().await.unwrap().is_empty(),
-            "a hold was left"
-        );
-        assert_eq!(
-            snapshot(&st, &store, std::slice::from_ref(&d), &[]).await,
-            before
-        );
+        assert!(st.store.holds().await.unwrap().is_empty(), "a hold was left");
+        assert_eq!(snapshot(&st, &store, std::slice::from_ref(&d), &[]).await, before);
     }
 
     /// A change whose rollback kept failing (set aside, put back in the background) when the
@@ -1347,10 +1343,7 @@ mod tests {
             .err()
             .expect("refused");
         assert!(refused.contains("cannot be served"), "{refused}");
-        assert!(
-            !store.exists(&cfg.storage()).await.unwrap(),
-            "the root was written"
-        );
+        assert!(!store.exists(&cfg.storage()).await.unwrap(), "the root was written");
         store.shared.store(false, Ordering::SeqCst);
         LwsState::new(store, cfg).await.expect("starts");
     }
@@ -1469,8 +1462,11 @@ mod tests {
         let mut cfg = LwsConfig::new("http://localhost:3000");
         cfg.open = true;
         drop(st);
-        super::super::test_store::wait_for_stop(&store, "an_unreadable_intent_stops_the_start")
-            .await;
+        super::super::test_store::wait_for_stop(
+            &store,
+            "an_unreadable_intent_stops_the_start",
+        )
+        .await;
         let err = LwsState::new(store.clone(), cfg)
             .await
             .err()

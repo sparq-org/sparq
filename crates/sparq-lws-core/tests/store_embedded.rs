@@ -49,8 +49,7 @@ async fn durable_middle_delete_and_post_compaction_rewrites_preserve_other_resou
         .unwrap()
         .as_nanos();
     let dir = TestDir(std::env::temp_dir().join(format!(
-        "sparq-lws-durability-{}-{nonce}",
-        std::process::id()
+        "sparq-lws-durability-{}-{nonce}", std::process::id()
     )));
     std::fs::create_dir(&dir.0).unwrap();
     let path = dir.0.join("store");

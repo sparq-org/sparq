@@ -1726,9 +1726,7 @@ mod tests {
         let (state, store) = super::super::test_store::state(100).await;
         let (container, iri) = listed_record(&state, "r1").await;
         *store.unsettle_next_delete_of.lock().unwrap() = Some((iri.clone(), shut()));
-        store
-            .slow_fence_ms
-            .store((LOCK_WAIT * 2).as_millis() as u64, Ordering::SeqCst);
+        store.slow_fence_ms.store((LOCK_WAIT * 2).as_millis() as u64, Ordering::SeqCst);
         let settled = Arc::new(std::sync::Mutex::new(None));
         let faster = async {
             while store.fences_tried.load(Ordering::SeqCst) == 0 {
@@ -1739,16 +1737,10 @@ mod tests {
             store.slow_fence_ms.store(0, Ordering::SeqCst);
         };
         let (answer, ()) = tokio::join!(
-            remove_as_request(&state, &container, &iri, settled.clone()),
-            faster
-        );
-        let body = axum::body::to_bytes(answer.err().unwrap().into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&body).contains("not known yet"),
-            "a second fence attempt changed the in-request answer"
-        );
+            remove_as_request(&state, &container, &iri, settled.clone()), faster);
+        let body = axum::body::to_bytes(answer.err().unwrap().into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("not known yet"),
+                "a second fence attempt changed the in-request answer");
     }
 
     /// The actual set-aside worker fences a Remove before it releases the resource.
@@ -2071,10 +2063,7 @@ mod tests {
         let left = super::super::settle(&state.store, undo)
             .await
             .expect("the step is left, its delete unfenced");
-        assert!(matches!(
-            left.0.as_slice(),
-            [Undo::Fence { .. }, Undo::Remove { .. }]
-        ));
+        assert!(matches!(left.0.as_slice(), [Undo::Fence { .. }, Undo::Remove { .. }]));
         // The set-aside puts it back, fence first.
         for undo in &left.0 {
             super::super::put_back_until_done(undo, &state.store).await;
@@ -2088,10 +2077,7 @@ mod tests {
             .unwrap();
         gate.add_permits(1);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            state.store.exists(&iri).await.unwrap(),
-            "a late delete removed it"
-        );
+        assert!(state.store.exists(&iri).await.unwrap(), "a late delete removed it");
     }
 
     /// Review of #7183: the background put-back of a set-aside change tried a removal again
@@ -2114,10 +2100,7 @@ mod tests {
             tokio::spawn(async move { super::super::put_back_until_done(&undo, &store).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        assert!(
-            !task.is_finished(),
-            "tried again before its fence succeeded"
-        );
+        assert!(!task.is_finished(), "tried again before its fence succeeded");
         store.fail_fence.store(false, Ordering::SeqCst);
         tokio::time::timeout(std::time::Duration::from_secs(10), task)
             .await
@@ -2130,10 +2113,7 @@ mod tests {
             .unwrap();
         gate.add_permits(1);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            state.store.exists(&iri).await.unwrap(),
-            "a late delete removed it"
-        );
+        assert!(state.store.exists(&iri).await.unwrap(), "a late delete removed it");
     }
 
     /// Review of #7183: a removal whose fence succeeded but whose outcome could not then be

@@ -7788,11 +7788,7 @@ mod tests {
                 true => StatusCode::PRECONDITION_FAILED,
                 false => StatusCode::CREATED,
             };
-            assert_eq!(
-                post(vec![("if-match", etag)]).await,
-                expected,
-                "stored: {stored}"
-            );
+            assert_eq!(post(vec![("if-match", etag)]).await, expected, "stored: {stored}");
         }
     }
 
