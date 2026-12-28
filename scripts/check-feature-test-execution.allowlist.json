@@ -28,11 +28,6 @@
       "reason": "tests/preset_live_conformance.rs is an opt-in probe that drives the driver presets against EXTERNAL SPARQL engines (Blazegraph, GraphDB, QLever, MillenniumDB, Fuseki, Oxigraph, Virtuoso) named by SPARQ_METAMORPH_* environment variables. Every test is #[ignore]d and additionally self-skips when its endpoint variable is unset, so no CI executor can ever make one run — the same live-network-off-in-CI contract as sparq-kb/literature-live, nlq/live and vectors/embeddings (see feature-matrix.yml SCOPE comment). This is NOT a coverage gap to be closed with a leg: bit-rot protection already exists, because ci.yml's workspace-wide `cargo clippy --workspace --all-targets --all-features -- -D warnings` compiles and lints the file. The pure request-building layer the presets configure is unit-tested without sockets in src/driver.rs."
     },
     {
-      "crate": "sparq-reason-dl",
-      "features": ["dispatch"],
-      "reason": "sparq-reason-dl is not yet wired into any CI executor: it is absent from PER_COMMIT_CRATES in coverage.sh and has no feature-matrix fragment. The dispatch feature drives the L4 fragment-dispatch checker (sq-pbz04.4.4). Tracked gap: add a sparq-reason-dl fragment with a dispatch leg."
-    },
-    {
       "crate": "sparq-reason-el",
       "features": ["hasse", "rbox"],
       "reason": "snomed_go_scale.rs requires BOTH rbox and hasse simultaneously (a combined SNOMED/GO scaling test). Separate legs exist for rbox alone and hasse alone, but no combined leg covers the AND requirement. Tracked gap: add a combined rbox,hasse leg to sparq-reason-el fragment."

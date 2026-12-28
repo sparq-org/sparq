@@ -49,6 +49,14 @@
 #                             open. Fail-OPEN on any probe error, and it NEVER blocks the
 #                             recovery path (lowering under --allow-lower).
 #
+#   --check-tracked           #6121: the UNTRACKED-CRATE gate. Every other mode starts from
+#                             the rows already in the floor file, so a new crate that never
+#                             got one was invisible and the file drifted. FAIL (exit 1) if a
+#                             crate under crates/ has no row (and is not in EXEMPT), or if a
+#                             row carries a floor > 0 or `seed_pending` that
+#                             scripts/coverage.sh never measures, so nothing enforces it.
+#                             No compile, no summary.
+#
 # THE `seed_pending` FLAG (sq-iwf3c)
 # -----------------------------------------------
 # A floor entry may carry `"seed_pending": true`. It means: THIS FLOOR WAS NOT MEASURED
@@ -124,6 +132,11 @@ ARTIFACT_ZERO = {
                  "sees only a few unit tests. Low % is expected; floor 0.",
     "sparq-gpu": "GPU kernels need a device; CPU-only line coverage is low by design.",
 }
+# Crates with no llvm-cov number at all, so no row in the floor file (--check-tracked).
+EXEMPT = {
+    "sparq-bench": "perf harness: benchmarks, no shipped surface",
+    "sparq-py": "pyo3/maturin bindings tested by pytest, not an llvm-cov target",
+}
 # Crates measured only in the nightly tier (heavy tests). The per-commit --check must
 # NOT fail just because they are absent from a per-commit summary.
 NIGHTLY_NOTE = {
@@ -157,6 +170,9 @@ def seed(summary_path, floor_path, allow_lower):
     def is_merged_row(crate, row):
         return (crate in CONFORMANCE_MERGE_CRATES and tier and tier != "per-commit"
                 and "conformance-merge" in (row.get("features") or []))
+    # #6121: a COVERAGE_CRATES or shard summary seeds its own crates and keeps the rest.
+    out.update(ratchet.missing_rows(existing, s["crates"]))
+    changes.kept += len(out)
     for crate, row in sorted(s["crates"].items()):
         prev_entry = dict(existing.get(crate, {}))   # carry forward the WHOLE entry
         if not row.get("measured", False):
@@ -252,7 +268,8 @@ def check(summary_path, floor_path, require_all):
     # failure was lumped into `missing`, so it was caught ONLY under --require-all, which
     # the nightly/per-commit --check-robust invocations do NOT pass. An unmeasured crate
     # with an effective floor of 0 (the ARTIFACT_ZERO crates) is not %-gated anyway, so
-    # its measure-failure is reported but not fatal (the test-presence gate guards it).
+    # its measure-failure is reported but not fatal (the test-presence gate guards it). A
+    # floor-0 `seed_pending` crate IS fatal: only a measurement can ever settle its floor.
     #
     # sq-3dr4t: a third shape joins those two — INHERITED. Under enforced
     # changed-cone coverage (COVERAGE_CONE, see scripts/coverage.sh) a crate outside the
@@ -273,7 +290,8 @@ def check(summary_path, floor_path, require_all):
     pending = []
     for crate, fentry, floor, row in present:
         if not row.get("measured", False):
-            unmeasured.append((crate, floor)); continue
+            waiting = isinstance(fentry, dict) and fentry.get("seed_pending")
+            unmeasured.append((crate, floor, bool(floor > 0 or waiting))); continue
         val = row["lines_pct"]
         if _below_floor(val, floor):
             # A sub-floor crate is reported as the ordinary floor breach it is, with no
@@ -284,9 +302,9 @@ def check(summary_path, floor_path, require_all):
             oks.append((crate, val, floor))
             if isinstance(fentry, dict) and fentry.get("seed_pending"):
                 pending.append((crate, val, floor, max(0, math.floor(val) - MARGIN)))
-    # A crate that failed to MEASURE but carries a real (>0) effective floor is a hard
+    # A crate that failed to MEASURE but carries a real (>0) or pending floor is a hard
     # failure regardless of --require-all; a floor-0 (artifact) crate is not %-gated.
-    unmeasured_gated = [(c, f) for c, f in unmeasured if f > 0]
+    unmeasured_gated = [c for c, _f, gated in unmeasured if gated]
     for crate, val, floor in oks:
         print(f"  ok   {crate:<20} {val:6.2f}% >= floor {floor}")
     for crate, floor in missing.items():
@@ -295,8 +313,8 @@ def check(summary_path, floor_path, require_all):
                   f"unchanged since main; floor {floor} verdict carried forward)")
         else:
             print(f"  --   {crate:<20} MISSING (not in this tier's summary)")
-    for crate, floor in unmeasured:
-        if floor > 0:
+    for crate, floor, gated in unmeasured:
+        if gated:
             print(f"  FAIL {crate:<20} UNMEASURED (measure step errored) "
                   f"— floor {floor} NOT enforced")
         else:
@@ -330,8 +348,8 @@ def check(summary_path, floor_path, require_all):
     if unmeasured_gated:
         ratchet.error(
             f"{len(unmeasured_gated)} crate(s) FAILED TO MEASURE but have a "
-            f"non-zero floor (would otherwise be SILENTLY un-gated): "
-            f"{', '.join(c for c, _ in unmeasured_gated)}")
+            f"non-zero or pending floor (would otherwise be SILENTLY un-gated): "
+            f"{', '.join(unmeasured_gated)}")
     absent = ratchet.report_missing(missing, require_all, "floor crate(s) absent from the summary")
     n_inherited = sum(1 for c in missing if c in cone_inherited)
     print(f"\ncoverage gate: {len(oks)} ok / {len(fails)} fail / "
@@ -682,6 +700,44 @@ def check_monotonic(floor_path, base_ref, base_file, allow_lower, log=print):
     return 1
 
 
+def untracked_problems(crates, floors, measured, exempt):
+    """Pure: every way `crates/`, the floor rows and the measured set can disagree."""
+    problems = []
+    for crate in sorted(set(crates) - floors.keys() - exempt):
+        problems.append(f"{crate}: no row in bench/coverage-floor.json")
+    for crate in sorted(floors.keys() - set(crates)):
+        problems.append(f"{crate}: has a floor row but no crates/{crate}/Cargo.toml")
+    for crate in sorted(floors.keys() & exempt):
+        problems.append(f"{crate}: has a floor row but is listed in EXEMPT")
+    for crate, entry in sorted(floors.items()):
+        pending = isinstance(entry, dict) and entry.get("seed_pending")
+        if crate not in measured and (floor_of(entry) > 0 or pending):
+            problems.append(f"{crate}: its floor is never enforced, because "
+                            f"scripts/coverage.sh does not measure it")
+    return problems
+
+
+def check_tracked(floor_path):
+    scripts = os.path.dirname(os.path.abspath(__file__))
+    crates = ratchet.crates_on_disk(os.path.join(scripts, "..", "crates"))
+    measured = subprocess.run(
+        ["bash", os.path.join(scripts, "coverage.sh"), "--print-crates"],
+        env={k: v for k, v in os.environ.items() if not k.startswith("COVERAGE_")},
+        capture_output=True, text=True, check=True).stdout.split()
+    problems = untracked_problems(crates, load(floor_path)["crates"], set(measured),
+                                  EXEMPT.keys())
+    for problem in problems:
+        ratchet.error(problem)
+    if problems:
+        print("To track a crate, add it to PER_COMMIT_CRATES and SHARD_GROUPS in "
+              "scripts/coverage.sh, then run COVERAGE_CRATES=<crate> scripts/coverage.sh && "
+              "scripts/coverage-gate.py --seed target/coverage/coverage-summary.json. If you "
+              'cannot measure it, give it the row {"floor": 0, "seed_pending": true}: the next '
+              "measured run fails with the floor to commit.")
+    print(f"coverage untracked-crate gate: {len(crates)} crates / {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
 def main():
     # --self-test is a standalone mode (mirrors scripts/perf-gate.py --self-test):
     # unit-test the PURE aggregation logic on synthetic measurement sequences, no files.
@@ -693,8 +749,8 @@ def main():
         sys.exit(_cli_merge_max(sys.argv[1:]))
 
     ap = argparse.ArgumentParser(description="per-crate coverage ratchet gate")
-    # `summary` is required for --seed/--check/--check-robust but NOT for --check-monotonic
-    # (which diffs floor FILES, not a measured summary); validated below after parsing.
+    # `summary` is required for --seed/--check/--check-robust but NOT for the modes that only
+    # read committed files (--check-monotonic, --check-tracked); validated after parsing.
     ap.add_argument("summary", nargs="?", default=None,
                     help="coverage-summary.json from scripts/coverage.sh "
                          "(not used by --check-monotonic)")
@@ -709,6 +765,9 @@ def main():
                    help="sq-6vshe.17: FAIL if the floor file RAISES a floor "
                         "while the post-merge coverage alarm issue is OPEN (fail-OPEN on "
                         "any probe error; never blocks a lowering)")
+    g.add_argument("--check-tracked", action="store_true",
+                   help="#6121: FAIL if a crate under crates/ has no floor row, or if "
+                        "coverage.sh never measures a gated row")
     ap.add_argument("--floor", default=DEFAULT_FLOOR)
     ratchet.add_options(ap, ratchet.FLOOR,
                         allow_help="permit --seed/--check-monotonic to LOWER a floor "
@@ -734,6 +793,8 @@ def main():
         sys.exit(check_monotonic(floor, a.base_ref, a.base_file, a.allow_lower))
     if a.check_advance_allowed:
         sys.exit(check_advance_allowed(floor, a.base_ref, a.base_file, a.alarm_lane))
+    if a.check_tracked:
+        sys.exit(check_tracked(floor))
     if a.summary is None:
         ap.error("the 'summary' argument is required for "
                  "--seed/--check/--check-robust")
@@ -1076,6 +1137,10 @@ def self_test():
     # unmeasured/missing rules apply unchanged, never the seed check.
     assert run_check({}, FSP, require_all=False) == 0, \
         "a seed_pending crate absent from the summary keeps the MISSING semantics"
+    # But a pending floor-0 crate whose measurement ERRORED would otherwise stay un-gated
+    # for ever, since an unmeasured floor of 0 is normally not fatal.
+    assert run_check({"p": (0, False)}, {"p": {"floor": 0, "seed_pending": True}},
+                     require_all=False) == 1, "a pending crate must be measurable"
     # The flag is tier-aware via effective_floor: nightly gates the (higher) nightly_floor,
     # so the same 95.0 that is a stale seed against floor 90 CONFIRMS a nightly_floor 93.
     FSPN = {"p": {"floor": 90, "nightly_floor": 93, "seed_pending": True}}
@@ -1088,6 +1153,26 @@ def self_test():
         reseeded = load(fp)["crates"]["p"]
     assert reseeded["floor"] == 93, f"--seed must raise the floor to 93, got {reseeded}"
     assert "seed_pending" not in reseeded, "--seed must clear the seed_pending flag"
+
+    # Seeding from a summary that covers only some crates must keep the other rows (#6121).
+    with ratchet.fixtures({"crates": {"kept": {"floor": 70, "note": "n"}}},
+                          summ({"new": 95.0})) as (fp, sp):
+        ratchet.capture(seed, sp, fp, allow_lower=False)
+        assert load(fp)["crates"] == {"kept": {"floor": 70, "note": "n"}, "new": {"floor": 93}}
+
+    # === UNTRACKED CRATES (#6121): drift between crates/, the floor rows and coverage.sh ===
+    def drift(crates, floors, measured=("a", "b"), exempt=("x",)):
+        return [p.split(":")[0]
+                for p in untracked_problems(crates, floors, set(measured), set(exempt))]
+    assert drift(["a", "b", "x"], {"a": {"floor": 80}, "b": 83}) == []
+    assert drift(["a", "b", "x"], {"a": {"floor": 80}}) == ["b"], "a crate with no row fails"
+    assert drift(["a"], {"a": {"floor": 80}, "b": 83}) == ["b"], "a row with no crate fails"
+    assert drift(["a", "x"], {"a": 80, "x": 0}) == ["x"], "an exempt crate has no row"
+    # A gated or pending row that no lane measures would never be enforced...
+    assert drift(["c"], {"c": {"floor": 80}}) == ["c"]
+    assert drift(["c"], {"c": {"floor": 0, "seed_pending": True}}) == ["c"]
+    # ...while an unmeasured floor-0 row is the documented wasm-bundle artifact.
+    assert drift(["c"], {"c": {"floor": 0}}) == []
 
     print("coverage-gate self-test: ALL ASSERTIONS PASSED")
     return 0

@@ -574,6 +574,15 @@ jobs:
       # No compile / no files / no subprocess (mirrors perf-gate.py --self-test in bench.yml).
       - name: Self-test coverage-gate.py (ratchet + monotonicity aggregation logic)
         run: python3 scripts/coverage-gate.py --self-test
+      # #6121 / #5140: the coverage and test-count floors are enforced by the nightly ci.yml,
+      # which only sees crates already in the floor files. These source-only checks (under a
+      # second) catch a new crate, or one that lost its tests, before the PR merges.
+      - name: Every crate is tracked by the coverage and test-presence floors
+        run: |
+          python3 scripts/coverage-gate.py --check-tracked
+          python3 scripts/coverage-presence.py --check
+      - name: Coverage shard wiring (scripts/coverage.sh against the ci.yml matrices)
+        run: python3 scripts/tests/test_coverage_shards.py
       # sq-6vshe.6: the demotion auto-bead filer's PURE logic (id derivation +
       # per-lane dedupe + append-only JSONL + log-tail truncation + issue-body assembly).
       # It fires from fuzz.yml's randomized-run failure path (and any future demoted lane),

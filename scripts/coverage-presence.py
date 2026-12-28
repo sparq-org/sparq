@@ -16,7 +16,7 @@
 #   --seed                 (re)generate bench/coverage-presence.json from the tree
 #   --check                FAIL if any crate dropped below its recorded test count, or
 #                          lost its integration-tests dir (had_integration_dir: true ->
-#                          now absent).
+#                          now absent), or if a crate under crates/ has no row at all.
 #   --allow-lower          permit --seed to LOWER a count (deliberate test removal).
 import argparse, os, re, sys
 
@@ -41,7 +41,9 @@ NO_TEST_CRATES = {
     "sparq-py": "pyo3 bindings; tested via pytest, not Rust #[test] (see crates/sparq-py/tests)",
 }
 
-TEST_ATTR = re.compile(r'#\[\s*(?:tokio::|async_std::)?test\s*\]|#\[\s*rstest\s*\]')
+# `#[tokio::test(flavor = "...")]` counts too: some crates write nearly all their tests that way.
+TEST_ATTR = re.compile(
+    r'#\[\s*(?:tokio::|async_std::)?test\s*(?:\([^\]]*\)\s*)?\]|#\[\s*rstest\s*\]')
 
 def count_tests(crate_dir):
     n = 0
@@ -61,10 +63,8 @@ def count_tests(crate_dir):
 
 def scan():
     out = {}
-    for crate in sorted(os.listdir(CRATES_DIR)):
+    for crate in ratchet.crates_on_disk(CRATES_DIR):
         cdir = os.path.join(CRATES_DIR, crate)
-        if not os.path.isdir(cdir) or not os.path.exists(os.path.join(cdir, "Cargo.toml")):
-            continue
         out[crate] = {
             "tests": count_tests(cdir),
             "integration_dir": os.path.isdir(os.path.join(cdir, "tests")),
@@ -123,12 +123,17 @@ def check(path):
         else:
             oks.append(f"{crate}: {info['tests']} tests (floor {mn})"
                        + (" +integ" if info["integration_dir"] else ""))
+    # Without this arm a new crate is never gated and the file drifts silently (#5140).
+    untracked = [crate for crate in cur if crate not in floors]
     for o in oks:   print(f"  ok   {o}")
     for fl in fails: print(f"  FAIL {fl}")
     if fails:
         ratchet.error(f"test-presence gate: {len(fails)} crate(s) regressed")
+    if untracked:
+        ratchet.error(f"no test-presence floor for {', '.join(untracked)}; "
+                      "run scripts/coverage-presence.py --seed")
     print(f"\npresence gate: {len(oks)} ok / {len(fails)} fail")
-    return 1 if fails else 0
+    return 1 if fails or untracked else 0
 
 def main():
     ap = argparse.ArgumentParser(description="per-crate test-presence ratchet gate")
