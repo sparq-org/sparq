@@ -116,7 +116,7 @@ pub fn open_lexical<let L: u32, let D: u32, let G: u32>(
     cell: TermCell, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>, language: BoundedVec<u8, G>,
 ) {
     assert(cell.bound, "unbound lexical opening");
-    let rebuilt = open_term(cell.kind, lexical, datatype, language, key_bytes(cell.key), cell.credential);
+    let rebuilt = open_term(cell.kind, lexical, datatype, language, cell.key.to_be_bytes::<31>(), cell.credential);
     assert((rebuilt.enc == cell.enc) & (rebuilt.identity == cell.identity) & (rebuilt.dt == cell.dt) & (rebuilt.lang == cell.lang)
         & (rebuilt.key_class == cell.key_class), "lexical opening differs");
 }
@@ -223,22 +223,6 @@ pub(crate) fn bounded_lt<let B: u32>(a: Field, b: Field) -> bool {
     let gap = if less { b - a - 1 } else { a - b };
     gap.assert_max_bit_size::<B>();
     less
-}
-
-/// The 31 bytes of a comparison key.
-pub(crate) fn key_bytes(key: Field) -> [u8; 31] {
-    // Safety: 31 bytes stay below the field modulus, so only one array has this sum.
-    let bytes = unsafe { key_bytes_hint(key) };
-    let mut sum: Field = 0;
-    for i in 0..31 { sum = sum * 256 + bytes[i] as Field; }
-    assert(sum == key, "key width");
-    bytes
-}
-unconstrained fn key_bytes_hint(key: Field) -> [u8; 31] {
-    let wide = key.to_be_bytes::<32>();
-    let mut bytes = [0; 31];
-    for i in 0..31 { bytes[i] = wide[i + 1]; }
-    bytes
 }
 
 /// RDF equality uses key-independent identity and issuer blank-node scope.
@@ -356,13 +340,4 @@ fn bounded_order_matches_the_field_order() {
     let top = 0x1000000000000000000000000000000000000000000000000000000000000;
     let values = [0, 1, 2, top / 2, top - 2, top - 1];
     for i in 0..6 { for j in 0..6 { assert(bounded_lt::<240>(values[i], values[j]) == (i < j)); } }
-}
-#[test]
-fn key_bytes_are_big_endian() {
-    let bytes = key_bytes(0x01020000000000000000000000000000000000000000000000000000000003);
-    assert((bytes[0] == 1) & (bytes[1] == 2) & (bytes[2] == 0) & (bytes[30] == 3));
-}
-#[test(should_fail_with = "key width")]
-fn a_key_has_no_thirty_second_byte() {
-    let _bytes = key_bytes(0x0100000000000000000000000000000000000000000000000000000000000000);
 }

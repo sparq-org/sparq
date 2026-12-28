@@ -129,16 +129,6 @@ pub(crate) struct Number<let L: u32> {
     pub is_power: [bool; L],
 }
 
-unconstrained fn split(total: Field) -> ([u16; 4], [bool; 3]) {
-    let mut rest = total as u128;
-    let mut lanes: [u16; 4] = [0; 4];
-    for i in 0..4 {
-        lanes[i] = (rest & 0xffff) as u16;
-        rest = rest >> 16;
-    }
-    (lanes, [rest & 1 == 1, rest & 2 == 2, rest & 4 == 4])
-}
-
 /// `text` has zero padding, as every opened or constructed string.
 pub(crate) fn read<let L: u32>(text: BoundedVec<u8, L>) -> Number<L> {
     std::static_assert(L < 65536, "number capacity");
@@ -160,19 +150,17 @@ pub(crate) fn read<let L: u32>(text: BoundedVec<u8, L>) -> Number<L> {
         is_power[i] = IS_POWER[at];
         places[i] = if is_digit[i] { byte - 48 } else { 0 };
     }
-    // Safety: the lanes and bits have integer types and recompose the total.
     // No walk passes a point, a marker or an exponent minus twice, so each
-    // lane and bit of the total is in its range and the split is unique.
-    let (lanes, bits) = unsafe { split(total) };
-    let mut sum = bits[0] as Field + 2 * bits[1] as Field + 4 * bits[2] as Field;
-    for i in 0..4 { sum = sum * LANE + lanes[3 - i] as Field; }
-    assert(sum == total, "number counts");
+    // lane and bit of the total stays in its range.
+    let bytes = total.to_le_bytes::<9>();
+    let lane = |i: u32| bytes[2 * i] as Field + 256 * bytes[2 * i + 1] as Field;
+    let bits = (bytes[8] as Field).to_le_bits::<3>();
     Number {
         // An interior zero byte leaves fewer bytes read than the text has.
-        valid: ACCEPTS[state as u32] & (lanes[0] as u32 == text.len()),
+        valid: ACCEPTS[state as u32] & (lane(0) == text.len() as Field),
         signed: negative | (first == 43), negative,
         point: bits[0], exponent: bits[1], exponent_negative: bits[2],
-        digits: lanes[1] as Field, fraction: lanes[2] as Field, significant: lanes[3] as Field,
+        digits: lane(1), fraction: lane(2), significant: lane(3),
         places, is_digit, pointed, is_power,
     }
 }
