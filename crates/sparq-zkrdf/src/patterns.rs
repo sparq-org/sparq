@@ -562,17 +562,64 @@ fn whole_bgp(mut left: Pattern, right: Pattern) -> (Pattern, Pattern) {
 /// level, and the code that walks the algebra is recursive.
 const MAX_LEVELS: usize = 128;
 
+/// The most arms in one list of UNIONs. The parser regroups a longer list, and
+/// then the scopes of its arms would not have the numbers that the
+/// specification gives them.
+const MAX_ARMS: usize = 64;
+
+/// The most UNION operators in a query. Each one adds a column to every row.
+const MAX_UNIONS: usize = 128;
+
+// The operands of a tree of one operator from left to right, each with its
+// depth. That is at least its depth in the tree that groups to the left, so
+// that a limit does not depend on how the parser groups a long list.
+fn operands<'a>(
+    root: &'a Pattern,
+    split: impl Fn(&'a Pattern) -> Option<[&'a Pattern; 2]>,
+) -> Vec<(&'a Pattern, usize)> {
+    let mut found = vec![];
+    let mut open = vec![(root, 0)];
+    while let Some((pattern, depth)) = open.pop() {
+        match split(pattern) {
+            Some([left, right]) => open.extend([(right, depth + 1), (left, depth + 1)]),
+            None => found.push((pattern, depth)),
+        }
+    }
+    let count = found.len();
+    for (i, (_, depth)) in found.iter_mut().enumerate() {
+        *depth = (*depth).max(count - i.max(1));
+    }
+    found
+}
+
 pub(crate) fn check_levels(pattern: &Pattern) -> Result<()> {
     let mut patterns = vec![(pattern, 1)];
     let mut exprs = vec![];
+    let mut unions = 0;
     while let Some((pattern, level)) = patterns.pop() {
         if level > MAX_LEVELS {
             return Err(Error::Capacity);
         }
         match pattern {
-            Pattern::Join { left, right }
-            | Pattern::Union { left, right }
-            | Pattern::Minus { left, right } => {
+            Pattern::Join { .. } => {
+                let parts = operands(pattern, |p| match p {
+                    Pattern::Join { left, right } => Some([left, right]),
+                    _ => None,
+                });
+                patterns.extend(parts.into_iter().map(|(p, depth)| (p, level + depth)));
+            }
+            Pattern::Union { .. } => {
+                let arms = operands(pattern, |p| match p {
+                    Pattern::Union { left, right } => Some([left, right]),
+                    _ => None,
+                });
+                unions += arms.len() - 1;
+                if arms.len() > MAX_ARMS || unions > MAX_UNIONS {
+                    return Err(Error::Capacity);
+                }
+                patterns.extend(arms.into_iter().map(|(p, depth)| (p, level + depth)));
+            }
+            Pattern::Minus { left, right } => {
                 patterns.extend([(&**left, level + 1), (&**right, level + 1)]);
             }
             Pattern::LeftJoin {

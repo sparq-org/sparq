@@ -455,10 +455,13 @@ columns distinguishes all the tuples. Each such column must use one
 common credential or fully visible facts throughout the group.
 Exceeding the allowance returns `Capacity` at verification.
 A query whose algebra has more than 128 levels returns `Capacity` at admission.
-Each BIND, VALUES or OPTIONAL of a group and each arithmetic operator of a flat
-list adds a level. Long lists of FILTER conditions, `&&`, `||` and UNION arms
-do not. This limit holds for every profile, also for older presentations. The
-parser refuses still longer lists, and `admit` then returns `UnsupportedQuery`.
+Each BIND, VALUES, OPTIONAL or subgroup of a group and each arithmetic operator
+of a flat list adds a level. Long lists of FILTER conditions, `&&` and `||` do
+not. A list of UNIONs has at most 64 arms and a query at most 128 UNIONs, or
+`admit` returns `Capacity`. These limits hold for every profile, also for older
+presentations. They apply after parsing, and the parser refuses some long
+queries itself (`UnsupportedQuery`), so limit the length of a query from
+someone else first.
 A failed holder self-check can instead yield `ResultNotProvable`.
 
 Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the

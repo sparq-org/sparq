@@ -1674,9 +1674,18 @@ fn a_long_list_of_parts_or_operators_is_refused_before_it_overflows() {
             };
             assert_eq!(admit(&query(100)), Ok(()), "{before}{after}");
             assert_eq!(admit(&query(200)), Err(Error::Capacity), "{before}{after}");
-            // The parser refuses the longest lists, or it balances them.
-            let _ = admit(&query(1000));
+            assert!(admit(&query(1000)).is_err(), "{before}{after}");
         }
+        // Each arm has the scope number of a tree that groups to the left.
+        let union = |arms: usize| vec!["{ ?s <urn:p> ?n }"; arms].join(" UNION ");
+        let select = |body: String| format!("SELECT ?n {{ {body} }}");
+        assert_eq!(admit(&select(union(64))), Ok(()));
+        for arms in [65, 200, 1000] {
+            assert_eq!(admit(&select(union(arms))), Err(Error::Capacity));
+        }
+        let groups = |count: usize| vec![format!("{{ {} }}", union(33)); count].join(" ");
+        assert_eq!(admit(&select(groups(4))), Ok(()));
+        assert_eq!(admit(&select(groups(5))), Err(Error::Capacity));
     }
     let filters = |count| {
         format!(
