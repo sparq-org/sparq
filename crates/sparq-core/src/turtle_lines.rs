@@ -89,6 +89,7 @@ fn count_lines(body: &[u8]) -> Option<Vec<usize>> {
 }
 
 /// [`count_lines`] on this thread.
+#[cfg(all(unix, feature = "mmap"))]
 pub(super) fn count_chunk(body: &[u8]) -> Option<usize> {
     (0..body.len().div_ceil(BLOCK))
         .map(|i| count_block(body, i))
@@ -513,6 +514,7 @@ mod tests {
                 "<urn:t> a <urn:o> . @prefix x: <urn:> .\nx:t x:p x:o .",
                 "<urn:t> a <urn:o> . PREFIX x: <urn:> x:t x:p x:o .",
                 "pReFiX x: <urn:> x:t x:p x:o .",
+                "Version \"1.2\" PREFIX x: <urn:> x:t x:p x:o .",
                 "<urn:t> <urn:p> \"\"\"first .\n\\n\\nlast\"\"\" .",
                 "<urn:t> <urn:p> '''first .\n\\n\\nlast''' .",
                 &format!("{prefix}{padding}\"\"\"{value}\"\"\"@en ."),
