@@ -756,7 +756,8 @@ relations check every active candidate, including rejected NOT EXISTS rows and
 non-minimum aggregate operands. Boolean BIND leaves errors unbound. Private SUM and AVG
 use the [promoting accumulator](noir-expressions.md#aggregates), including
 in keyed groups. An unbound operand, a failed expression,
-a blank member or a nonnumeric literal makes the affected total unbound.
+a blank member or a nonnumeric literal makes the affected total unbound. AVG is
+zero when no member has a value.
 Other aggregates keep their own selections. MIN and MAX preserve the chosen
 RDF term. COUNT and extrema skip failed expressions.
 
@@ -846,7 +847,7 @@ slice, including matches in the issuer graph when the pattern admits it.
 COUNT(DISTINCT *) ignores query blank labels when comparing solutions.
 A variable absent from all solutions is an unbound group key or argument.
 On nonempty input this key produces a single group. COUNT of an absent
-variable is zero, SUM and AVG of it are unbound, and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
+variable is zero, SUM is unbound, AVG is zero, and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
 group with at most N members, L bytes per member and S bytes per separator,
 the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
 this bound through aliases and takes the larger width at a union. The request

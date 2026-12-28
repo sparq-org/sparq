@@ -55,7 +55,13 @@ pub(crate) fn evaluate(
                     .filter(|v| v.bound)
                     .min_by_key(|&v| crate::interp::row_key(&[v]))
                     .unwrap_or_default(),
-                _ if aggregate.total() && selected.iter().any(|&i| errors[i][m]) => Cell::default(),
+                // AVG of no values is zero, whatever the operands failed on.
+                _ if aggregate.total()
+                    && selected.iter().any(|&i| errors[i][m])
+                    && (item.kind == AggregateKind::Sum || cells.clone().any(|v| v.bound)) =>
+                {
+                    Cell::default()
+                }
                 _ => lexical.aggregate(aggregate, cells)?,
             };
             row.push(result);

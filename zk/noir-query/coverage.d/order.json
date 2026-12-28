@@ -2891,7 +2891,7 @@
                 [
                   "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
-                  null,
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
                   null
                 ]
@@ -2899,7 +2899,7 @@
             }
           }
         },
-        "engine_query": "SELECT (COUNT(?missing) AS ?n) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?s) (AVG(IF(isNumeric(?missing), ?missing, \"\")) AS ?a) (MIN(?missing) AS ?lo) (MAX(?missing) AS ?hi) WHERE { VALUES ?v { 1 } }"
+        "engine_query": "SELECT (COUNT(?missing) AS ?n) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?s) (IF(COUNT(?missing) = 0, 0, AVG(IF(isNumeric(?missing), ?missing, \"\"))) AS ?a) (MIN(?missing) AS ?lo) (MAX(?missing) AS ?hi) WHERE { VALUES ?v { 1 } }"
       }
     },
     {
@@ -2937,7 +2937,7 @@
             }
           }
         },
-        "engine_query": "SELECT (COUNT(?v) AS ?n) (SUM(IF(isNumeric(?v), ?v, \"\")) AS ?s) (AVG(IF(isNumeric(?v), ?v, \"\")) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { 1 UNDEF 3 } }"
+        "engine_query": "SELECT (COUNT(?v) AS ?n) (SUM(IF(isNumeric(?v), ?v, \"\")) AS ?s) (IF(COUNT(?v) = 0, 0, AVG(IF(isNumeric(?v), ?v, \"\"))) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { 1 UNDEF 3 } }"
       }
     },
     {
@@ -3283,7 +3283,7 @@
                   "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
-                  null,
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
                   null,
                   null
@@ -3292,7 +3292,7 @@
             }
           }
         },
-        "engine_query": "SELECT (COUNT(?v) AS ?members) (COUNT(?v + 1 > 2) AS ?n) (SUM(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\")) AS ?s) (AVG(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\")) AS ?a) (MIN(?v + 1 > 2) AS ?lo) (MAX(?v + 1 > 2) AS ?hi) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?zero) WHERE { VALUES ?v { \"invalid\" } }"
+        "engine_query": "SELECT (COUNT(?v) AS ?members) (COUNT(?v + 1 > 2) AS ?n) (SUM(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\")) AS ?s) (IF(COUNT(?v + 1 > 2) = 0, 0, AVG(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\"))) AS ?a) (MIN(?v + 1 > 2) AS ?lo) (MAX(?v + 1 > 2) AS ?hi) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?zero) WHERE { VALUES ?v { \"invalid\" } }"
       }
     }
   ],

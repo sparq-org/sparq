@@ -1158,6 +1158,8 @@ impl Context<'_> {
             Kind::Avg => {
                 let empty = c.is(count, 0);
                 let present = c.not(empty);
+                // AVG of no values is zero, whatever the operands failed on.
+                error = c.mul(error, present);
                 // Empty AVG is integer zero. A nonempty exact decimal has
                 // a bounded scaled quotient. The product of this magnitude
                 // and a u32 count cannot wrap in the circuit field.

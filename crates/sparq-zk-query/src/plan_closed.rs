@@ -707,6 +707,10 @@ pub fn with_row_bounds(
             return Err(Error::Capacity("per-table row bucket".into()));
         }
         node.output.capacity = rounded;
+        // The other buckets chose this join. Choose again below.
+        if let Operator::Closed(ClosedOperator::Join { left, right }) = node.operator {
+            node.operator = Operator::Join(left, right);
+        }
     }
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;

@@ -1606,14 +1606,19 @@ impl Builder {
             unreachable!()
         };
         // The engine skips an unbound variable of SUM and AVG. Here it is an
-        // error like any other operand that is not a number.
-        for (_, agg) in aggregates {
+        // error like any other operand that is not a number. A count of the
+        // values of each AVG finds the groups without any.
+        let mut counts = vec![];
+        for (at, (_, agg)) in aggregates.iter_mut().enumerate() {
             if let FunctionCall {
-                name: Sum | Avg,
+                name: name @ (Sum | Avg),
                 expr,
                 ..
             } = agg
             {
+                if *name == Avg {
+                    counts.push((variables.len() + at, expr.clone()));
+                }
                 *expr = E::If(
                     Box::new(E::FunctionCall(F::IsNumeric, vec![expr.clone()])),
                     Box::new(expr.clone()),
@@ -1621,7 +1626,27 @@ impl Builder {
                 );
             }
         }
-        let rows = self.public_rows(&empty, names.clone(), group)?;
+        let mut selected = names.clone();
+        for (at, expr) in &counts {
+            let count = Variable::new_unchecked(format!("#count-{at}"));
+            selected.push(count.clone());
+            let count_values = FunctionCall {
+                name: Count,
+                expr: expr.clone(),
+                distinct: false,
+            };
+            aggregates.push((count, count_values));
+        }
+        let mut rows = self.public_rows(&empty, selected, group)?;
+        let zero = oxrdf::Term::from(oxrdf::Literal::from(0_i64));
+        for row in &mut rows {
+            for (i, (at, _)) in counts.iter().enumerate() {
+                if row[names.len() + i].as_ref() == Some(&zero) {
+                    row[*at] = Some(zero.clone());
+                }
+            }
+            row.truncate(names.len());
+        }
         self.plan.scalar_program = true;
         let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
         let values = rows

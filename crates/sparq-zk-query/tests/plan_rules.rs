@@ -198,9 +198,9 @@ fn a_bound_tree_over_concatenations_reads_every_byte() {
     }
 }
 
-/// `{T}` is SUM or AVG over an operand that can be unbound. The engine skips
-/// an unbound variable, so it evaluates the operand as a value that is a number
-/// or a string.
+/// SUM or AVG over an operand that can be unbound. The engine skips an unbound
+/// variable, so it evaluates the operand as a value that is a number or a
+/// string, after a test for an AVG without any value.
 const TOTALS: &[(&str, &str)] = &[
     ("?q", "?s :p ?p OPTIONAL { ?s :q ?q }"),
     ("DISTINCT ?q", "?s :p ?p OPTIONAL { ?s :q ?q }"),
@@ -234,12 +234,14 @@ fn a_total_over_an_unbound_operand_has_no_value() {
             None => ("", *operand),
         };
         for name in ["SUM", "AVG"] {
-            let select = |argument: &str| {
-                format!("SELECT ({name}({distinct}{argument}) AS ?t) {{ {body} }}")
-            };
+            let select = |total: &str| format!("SELECT ({total} AS ?t) {{ {body} }}");
+            let mut expected = format!("{name}({distinct}IF(isNumeric({value}), {value}, \"\"))");
+            if name == "AVG" {
+                expected = format!("IF(COUNT({value}) = 0, 0, {expected})");
+            }
             agrees_with(
-                &select(value),
-                &select(&format!("IF(isNumeric({value}), {value}, \"\")")),
+                &select(&format!("{name}({distinct}{value})")),
+                &select(&expected),
                 NUMBERS,
             );
         }

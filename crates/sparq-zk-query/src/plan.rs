@@ -1146,23 +1146,19 @@ impl Plan {
         // pairwise join for each capacity above 4. Their bytes are published.
         let published = self.row_buckets && self.capabilities() == 0;
         for i in 0..self.nodes.len() {
-            if let Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) =
-                self.nodes[i].operator
-            {
+            if let Operator::Join(left, right) = self.nodes[i].operator {
                 let a = self.nodes[left as usize].output.capacity;
                 let b = self.nodes[right as usize].output.capacity;
                 let rows = self.nodes[i].output.capacity;
                 // When a private bag can outgrow both sources, avoid
                 // rescanning the expanded output once for every pair.
                 let expanded = self.member_scans.contains_key(&i) && rows > a.max(b);
-                self.nodes[i].operator = if expanded
+                if expanded
                     || (published && a.max(b).max(rows) > 4)
                     || !Self::fits_join(a, b, rows)
                 {
-                    Operator::Closed(C::Join { left, right })
-                } else {
-                    Operator::Join(left, right)
-                };
+                    self.nodes[i].operator = Operator::Closed(C::Join { left, right });
+                }
             }
         }
         crate::plan_closed::check_capture_rows(self)

@@ -182,4 +182,4 @@ overflowing integer sum promotes to double. Even a constant operand
 or an operand from `VALUES` may repeat privately after a join. The
 accumulator accounts for the selected rows. Members add in canonical table order. An
 unbound operand or a failed operand expression makes `SUM` and `AVG`
-unbound. Their result over no rows is zero. Extrema skip failed expressions.
+unbound. `SUM` over no rows is zero, and `AVG` is zero when no row has a value. Extrema skip failed expressions.

@@ -153,8 +153,9 @@ COUNT(DISTINCT *) compares solution variables, excluding query blank labels.
 COUNT, MIN, MAX, SAMPLE and GROUP_CONCAT skip unbound and failed operands.
 SUM and AVG treat an unbound operand as an error, as SPARQL 1.1 does, so
 one such row leaves the total unbound. A bound nonnumeric member does the
-same. SUM and AVG of no rows are zero. The engine skips an unbound variable
-there, so use `SUM(COALESCE(?v, 0))` or `FILTER(BOUND(?v))` for one answer
+same. SUM of no rows is zero, and so is AVG when no row has a value. The
+engine skips an unbound variable in both, and leaves AVG unbound when an
+expression fails in every row, so use `SUM(COALESCE(?v, 0))` or `FILTER(BOUND(?v))` for one answer
 from both. For a supported BIND expression such as `COUNT(?v + 1 > 2)`, the
 compiler sets `GroupAggregate::evaluated`.
 Private groups open each lexical operand and follow the engine's numeric
@@ -502,7 +503,7 @@ lowering can compute the alternatives in advance. For predicates it checks wheth
 all public candidates fit the comparison keys. If any need extra precision,
 the plan records the engine's Boolean results and errors for the domain.
 Scalar plans bind folded RDF results and mark expression operands in groups.
-`SUM` and `AVG` are unbound when an operand is unbound or its expression fails.
+`SUM` and `AVG` are unbound when an operand is unbound or its expression fails, except that `AVG` without any value is zero.
 A join can select rows privately from that domain. The generated
 program checks each selection by RDF identity and represents an expression
 error as an unbound term. Term tests, `IF` and `COALESCE` can also consume

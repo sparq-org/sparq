@@ -561,7 +561,8 @@ pub fn accumulate<let A: u32, let L: u32, let R: u32>(
 }
 
 pub fn aggregate<let L: u32>(total: Total, average: bool, scales: Scales) -> TermCell {
-    let v = if average & (total.count > 0) {
+    // AVG of no values is zero, whatever the operands failed on.
+    let v = if average & (total.count == 0) { counter(0) } else if average {
         calculate_bounded::<L>(total.value, counter(total.count), arithmetic::DIV)
     } else { total.value };
     if !v.valid { unbound() }
@@ -593,6 +594,15 @@ fn private_total_separates_missing_and_failed_members() {
     members.errors[1] = true;
     let expression = accumulate([one, absent], members, [[true, true]])[0];
     assert(!expression.value.valid);
+    let failed = accumulate([absent], crate::ops_closed_group_plan::Members {
+        selected: [true], errors: [true],
+    }, [[true]])[0];
+    assert(!failed.value.valid & (failed.count == 0));
+    let scales: Scales = [[0; 3]; 2046];
+    let zero = aggregate::<1>(failed, true, scales);
+    assert(crate::table::same_term(zero, crate::ops_lexical::integer(false, 0)));
+    assert(!aggregate::<1>(failed, false, scales).bound);
+    assert(!aggregate::<1>(expression, true, scales).bound);
     absent.identity = true;
     members.errors[1] = false;
     let mixed = accumulate([one, absent], members, [[true, true]])[0];
