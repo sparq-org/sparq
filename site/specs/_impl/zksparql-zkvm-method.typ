@@ -161,6 +161,10 @@ Guest approval cases include the following.
 - *Result table.* An unordered SELECT with one variable and one solution that binds a
   blank node: the result table `_:row0 t:type t:Row`, `_:value0 t:type t:Value` and
   `_:row0 t:column0 _:value0`, and the cell `_:c14n1`.
+- *Credential and issuer graphs.* Two credentials of two issuers, each with one triple of
+  the predicate `<urn:ex:p>`: `SELECT ?g ?i WHERE { GRAPH ?g { ?s <urn:ex:p> ?o } GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i } }`
+  gives two rows with distinct blank nodes and the issuer of each row, and
+  `ASK { ?g vcq:verifiedIssuer ?i }` returns false.
 - *Merkle timezone grammar.* With the Merkle suite, an ASK whose `FILTER` compares a
   credential value `"2000-02-29T00:00:00+05:30"^^xsd:dateTime` by `=` with the constant
   `"2000-02-29T00:00:00Z05:30"^^xsd:dateTime`, which is ill-typed under the timezone grammar
@@ -235,7 +239,7 @@ following cases by operation.
 - `Supports`: a failure at step 8 for each rule of
   #link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4] (node count, with the normalized
   initial join and transparent ToList and ToMultiSet, capacities of aggregate domains,
-  statically empty patterns, and the path restriction on the query as written:
+  statically empty patterns, `GRAPH` together with `EXISTS`, and the path restriction on the query as written:
   `ASK { ?s <urn:p>*/<urn:q> ?o }`), which Admit Proof Method Entry maps to
   `PROOF_METHOD_NOT_ADMITTED_ERROR`\; and `ok` for the control
   `ASK { ?s <urn:p>* ?v . ?v <urn:q> ?o }`.
@@ -269,12 +273,15 @@ At sparq revision `941bc2de2`:
   configuration with that suite.
 - Test coverage of `EncodeResult` and the normal-form test remains unestablished.
 
-Revision `2fb1160db` (pull request 7565, not merged) changes the guest relation in `model/src/authenticated_rdf/dataset.rs`:
+Version 6 of the method is implemented at `2fb1160db` (pull request 7565, not merged). Main implements the default graph of version 5. In `zk/sparql-evaluator/` at that revision:
 
-- It refuses `DESCRIBE`, `FROM`, `FROM NAMED` and `MINUS` inside `EXISTS` from the query alone, and applies case 10 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] during evaluation. The tests `minus_is_admitted_outside_exists_only` and `concatenation_never_uses_a_dataset_label` in `model/tests/authenticated_rdf_dataset.rs` cover both.
-- It admits `GRAPH` over one graph per credential and the issuer graph, which #link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4] rejects, and refuses `GRAPH` together with `EXISTS` from the query alone.
+- `model/src/authenticated_rdf/dataset.rs` builds the input dataset of #link("../zksparql-zkvm-method/#sec-zkvm-dataset")[the dataset section] with the names of #link("../zksparql-zkvm-method/#req-zkvm-20")[ZKVM-20] and the labels of #link("../zksparql-zkvm-method/#req-zkvm-30")[ZKVM-30]. The tests `credential_graphs_can_be_named_and_enumerated`, `graph_names_are_not_nodes_of_a_credential`, `issuer_statements_inside_a_credential_are_not_issuer_links`, `duplicates_reject_and_shared_triples_collapse_in_the_default_graph` and `issuer_graph_does_not_use_the_credential_capacity` in `model/tests/authenticated_rdf_dataset.rs` cover it.
+- `check_dataset_query` refuses `DESCRIBE`, `FROM`, `FROM NAMED`, `MINUS` inside `EXISTS` and `GRAPH` together with `EXISTS` from the query alone (#link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4]). Evaluation applies cases 2 and 10 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7]. The tests `exists_is_admitted_only_when_no_blank_node_can_reach_it`, `minus_is_admitted_outside_exists_only` and `concatenation_never_uses_a_dataset_label` cover these rules.
+- The policy digest frames the version 6 string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. The version word 5 and the tags of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15], #link("../zksparql-zkvm-method/#req-zkvm-16")[ZKVM-16] and #link("../zksparql-zkvm-method/#req-zkvm-22")[ZKVM-22] are those of version 5. The commitment pinned in `appendix_a_signatures_preserve_the_v5_commitment` (`model/tests/authenticated_rdf.rs`) was recomputed from the text of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] and #link("../zksparql-zkvm-method/#req-zkvm-22")[ZKVM-22].
+- The full disclosure and trusted execution adapters use the same relation and therefore frame the version 6 string too.
 - `ORDER BY` compares two blank nodes by their labels in the dataset, and rows that tie on every key keep the order of evaluation (#link("../zksparql-zkvm-method/#req-zkvm-6")[ZKVM-6]). The adapter `host/src/vcq.rs` refuses ordered SELECT requests.
-- The adapter in `proof-methods/answers` uses the identifier `urn:sparq:vcq:method:risc0-authenticated-rdf:v6`.
+- The protocol host `host/src/vcq_authenticated.rs` names the mapping `urn:sparq:vcq:map:v5-verified-issuer-graphs`. It admits `GRAPH` only for requests that ask for credential named graphs.
+- The adapter in `proof-methods/answers` uses `urn:sparq:vcq:method:risc0-authenticated-rdf:v6` with a runner and `urn:sparq:vcq:method:development-replay:v6` without one.
 
 At `4b18f3d58`, the opt-in host control in `host/tests/vcq_authenticated_genuine.rs`
 covers concurrent use of one in-memory challenge store per case. Restart persistence

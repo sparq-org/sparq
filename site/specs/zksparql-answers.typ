@@ -513,7 +513,7 @@ A #dfn[view dataset] follows Definition 1 with secured views. D′ #dfn[contains
 
 == Answers <sec-answers>
 
-*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). Only the following cast, the following comparison and the extensions declared under #rref("VCQ-ANS-7") change SPARQL 1.2. The cast of an `xsd:double` to `xsd:float` is the conversion of #cite("IEEE754") from binary64 to binary32 that rounds to nearest, ties to even. The result keeps the sign of the operand, and magnitudes from 2¹²⁸ − 2¹⁰³ give an infinity. Pairs of `xsd:date` values compare for `= != < > <= >=` and `ORDER BY` by `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
+*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). A cast of an `xsd:date` to `xsd:dateTime`, which #cite("SPARQL12-QUERY") §17.5 does not define, raises an error. Only the following cast, the following comparison and the extensions declared under #rref("VCQ-ANS-7") change SPARQL 1.2. The cast of an `xsd:double` to `xsd:float` is the conversion of #cite("IEEE754") from binary64 to binary32 that rounds to nearest, ties to even. The result keeps the sign of the operand, and magnitudes from 2¹²⁸ − 2¹⁰³ give an infinity. Pairs of `xsd:date` values compare for `= != < > <= >=` and `ORDER BY` by `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
 
 #rid("VCQ-ANS-7") H, V and methods evaluating Q or specifying evaluation MUST recognize exactly `rdf:langString`, `xsd:string`, `xsd:boolean`, `xsd:decimal`, `xsd:integer` and its built-in derivatives (#cite("XMLSCHEMA11-2")), `xsd:float`, `xsd:double`, `xsd:dateTime` and `xsd:date`. All others, including `rdf:dirLangString` and `xsd:dateTimeStamp`, are unrecognized. M MAY declare two further extensions of Definition 2. In the operators `= != < > <= >=`, but not in `ORDER BY`, an `xsd:dateTimeStamp` literal compares as the `xsd:dateTime` literal with the same lexical form. A filter constant MAY be an `xsd:date` cast of a literal (#cite("XPATH-FUNCTIONS-31")).
 
@@ -841,7 +841,7 @@ Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denot
 == Admit Proof Method Entry <sec-alg-admit>
 
 + In `Admit(request,entry,methods)` raise `PROOF_METHOD_NOT_ADMITTED_ERROR` if `entry.method` is absent from `methods` or #rref("VCQ-HASH-3") fails.
-+ Run Supports with applicable holder inputs. Raise `UNSUPPORTED_CREDENTIAL_CHECK_ERROR` if Supports fails on a credential check and `PROOF_METHOD_NOT_ADMITTED_ERROR` for other failures.
++ Run Supports with applicable holder inputs. Raise `UNSUPPORTED_CREDENTIAL_CHECK_ERROR` if Supports fails on a credential check, `RESOURCE_LIMIT_ERROR` if M declares that error for the failure and `PROOF_METHOD_NOT_ADMITTED_ERROR` otherwise.
 + Run EstablishKey. Failure raises `VERIFICATION_KEY_MISMATCH_ERROR`.
 + Return ok.
 
@@ -1121,7 +1121,7 @@ The files `methods.json`, `requirements.json` and `parameters/*.schema.json` und
   set text(size: 8pt)
   table(columns: (auto,1fr,auto),
     table.header[Type][Raising steps][Side],
-    [`RESOURCE_LIMIT_ERROR`],[Digest 1, 6, Validate 1, 4, Create 8, Result 5 and Verify 13],[Both],
+    [`RESOURCE_LIMIT_ERROR`],[Digest 1, 6, Validate 1, 4, Admit 2, Create 8, Result 5 and Verify 13],[Both],
     [`MALFORMED_REQUEST_ERROR`],[Digest 1–5 and Validate 3, 5],[Both],
     [`INVALID_QUERY_ERROR`],[Validate 4],[Both],
     [`UNSUPPORTED_ISSUER_POLICY_ERROR`],[Validate 5],[Both],

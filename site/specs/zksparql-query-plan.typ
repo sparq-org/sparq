@@ -62,7 +62,7 @@ BCP 14 (#cite("RFC2119"), #cite("RFC8174")) applies to uppercase MUST.
   [Row bounds], [Optional array of one row capacity per node],
   [Profile], [Opening profile (Table 9), by default `solid`],
   [Checks], [Sum of holder binding 1, status 2, validity 4 and freshness 8],
-  [Suite], [`schnorr` (default) or `lms-poseidon2-merkle-2026`],
+  [Suite], [`schnorr` (default), `lms-poseidon2-merkle-2026` or `mldsa44-poseidon2-merkle-2026`],
   [Commitment], [SHA-256 (default) or Poseidon2],
 )
 

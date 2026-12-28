@@ -441,7 +441,7 @@ Here `H` denotes the effective hash. Each `for each` clause concatenates items i
 
 + Compute `policyDigest` by applying `H` to the concatenation in #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] #cite("ZKSPARQL-ZKVM").
   Use the policy string for `cfg` (@tab-suites) and the ordered FD key table. Encode issuer and verification method IRIs in UTF-8 and keys as in @tab-suites. For compatibility with existing commitments, omit `frame(signature-mode:revealed)` at step 4.
-  Use the zkVM dataset rule, the fourteen fixed capacities in zkVM Table 9 and `EVALUATION`, the #link("../zksparql-zkvm-method/#sec-zkvm-entry")[zkVM limits text] with all Table 8 values at their maxima.
+  At step 3 frame `hashed-canonical-default-graph-union:per-credential-blank-scope` instead. Use the fourteen fixed capacities in zkVM Table 9 and `EVALUATION`, the #link("../zksparql-zkvm-method/#sec-zkvm-entry")[zkVM limits text] with all Table 8 values at their maxima.
   Capacities 10–12 and `EVALUATION` apply only to this digest.
 + Return the following digest as `k`, retaining the literal domain even for `ecdsa-rdfc-2019`.
 
@@ -453,12 +453,11 @@ Here `H` denotes the effective hash. Each `for each` clause concatenates items i
 
 FD commits to ordered canonical documents and canonical proof configurations (#mreq("VCQ-STM-3")), excluding signatures, JSON spelling and accepted profile sets in trust requirements.
 
-For inputs both methods admit, FD and zkVM produce byte-identical `policyDigest` (#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15]) and `k` (#link("../zksparql-zkvm-method/#req-zkvm-22")[ZKVM-22]) under these six conditions.
+For inputs both methods admit, FD and the trusted execution method #cite("ZKSPARQL-TEE") produce byte-identical `policyDigest` and `k` under these five conditions. The zkVM method frames another string at step 3, so its digests differ.
 
-- The effective hashes match. zkVM version 5 (`urn:sparq:vcq:method:risc0-authenticated-rdf:v5`) fixes SHA-256 (#link("../zksparql-zkvm-method/#req-zkvm-34")[ZKVM-34]).
-- The zkVM entry names the `cfg` suite.
-- The zkVM presentation uses hidden mode.
-- The zkVM entry omits `limits` or sets every zkVM Table 8 member to its maximum.
+- The FD effective hash is SHA-256, which the trusted execution method fixes.
+- The trusted execution entry names the `cfg` suite.
+- The trusted execution entry omits `limits` or sets every zkVM Table 8 member to its maximum.
 - The derived key tables match. It suffices that every trust requirement listing a key of the `cfg` type names `vcq:DataIntegrityRdfc`.
 - The salt, ordered canonical documents and canonical proof configurations match.
 
@@ -777,6 +776,8 @@ The 16 December revision also changed reference counts (#rref("DISC-10")), datat
     Unofficial Proposal Draft, 24 December 2026. Published as `zk-term-encodings`.]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #link("../zksparql-answers/")[#emph[SPARQL Query Answers over Verifiable Credentials]].
     Unofficial Proposal Draft, 24 December 2026. Published as `zksparql-answers`.]),
+  ("ZKSPARQL-TEE", [The sparq project. #link("../zksparql-tee-method/")[#emph[Trusted Execution Proof Method for SPARQL Query Answers]].
+    Unofficial Proposal Draft, 24 December 2026. Published as `zksparql-tee-method`.]),
   ("ZKSPARQL-ZKVM", [The sparq project. #link("../zksparql-zkvm-method/")[#emph[zkVM Proof Method for SPARQL Query Answers]].
     Unofficial Proposal Draft, 24 December 2026. Published as `zksparql-zkvm-method`.]),
 ))

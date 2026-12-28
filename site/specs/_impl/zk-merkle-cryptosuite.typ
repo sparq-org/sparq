@@ -130,8 +130,8 @@ The test-vector plan adds the following cases.
   (#link("../zk-merkle-cryptosuite/#req-mrk-64")[MRK-64]). The
   #link("../zk-term-encodings/#req-enc-4")[ENC-4] timezone case expects the
   class `0x00` key for an ill-typed date-time in the leaf, root and message.
-+ For `eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026` and
-  `mldsa44-poseidon2-merkle-2026`, the document cases cover each code point or range in
++ For `eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026`,
+  `lms-poseidon2-merkle-2026` and `mldsa44-poseidon2-merkle-2026`, the document cases cover each code point or range in
   #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62]. Expect
   `PROOF_TRANSFORMATION_ERROR` from Create Proof and from Verify Proof step 3
   (#link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44]) and refusal of an
@@ -176,7 +176,7 @@ task.
   [`mldsa44-poseidon2-merkle-2026`], [yes], [`sparq-merkle-suite`, module `mldsa`, at
     commit `9e28048d8`], [The circuit library (`zk/noir-query/core`, module `suite_pq`)
     and the circuit proof method, by whole-tree opening in revealed mode with listed
-    keys.], [`mldsa.rs` (unit tests). In `crates/sparq-zk-query`,
+    keys (configuration K5).], [`mldsa.rs` (unit tests). In `crates/sparq-zk-query`,
     `ml_dsa_member_executes_all_six_solid_targets`, `pq_checks_issuer_membership`,
     `pq_checks_signed_holder_literal` and the opt-in `pq_ml_dsa_request_round_trip`.],
   [`lms-poseidon2-merkle-2026`], [yes], [`sparq-merkle-suite`, module `hbs`,
@@ -227,5 +227,5 @@ At sparq commit `941bc2de2`, the `sha256_salted` module of
 #link("../zk-term-encodings/#req-enc-12")[ENC-12] remains unestablished for
 the `sha256` module and the zkVM authorization table (`zk/sparql-evaluator/model`).
 Evidence for #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62] remains
-open for `eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026` and
-`mldsa44-poseidon2-merkle-2026`.
+open for these four members, whose code canonicalizes with the same
+function (`sparq_canon::canonicalize_nquads`).

@@ -791,6 +791,7 @@ def samples():
     ecdsa = change(schnorr, inputSuite="ecdsa-rdfc-2019", openingProfile="ecdsa-rdfc-2019", envelopeFeatures=0,
                    bounds__documentBytes=16384, bounds__configBytes=1024)
     lms = change(schnorr, inputSuite="lms-poseidon2-merkle-2026", envelopeFeatures=8)
+    mldsa = change(lms, inputSuite="mldsa44-poseidon2-merkle-2026")
     yield "noir-query", (
         [
             schnorr,
@@ -799,6 +800,7 @@ def samples():
             ecdsa,
             lms,
             change(lms, envelopeFeatures=0),
+            mldsa,
             change(schnorr, openingProfile="wide", tableRowBounds=[64], bounds__rowsPerTable=64,
                    bounds__quadsPerCredential=256, credentialQuadBounds=[256, 1]),
             change(schnorr, generator="https://example.org/generator#" + "0123456789abcdef" * 4),
@@ -809,6 +811,8 @@ def samples():
             change(lms, backend=acir),
             change(lms, envelopeFeatures=9),
             change(lms, envelopeFeatures=1),
+            change(mldsa, backend=acir),
+            change(mldsa, envelopeFeatures=4),
             change(ecdsa, envelopeFeatures=1),
             change(ecdsa, backend=acir),
             change(ecdsa, openingProfile=DROP),

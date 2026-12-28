@@ -144,7 +144,7 @@ Conformance requires meeting all requirements assigned to the class for the impl
 
 A member identifier fixes all of that member's encodings (#rref("MRK-57")). The hash profile determines whether a member is a SHA-256 or Poseidon2 member.
 
-E, ES, PS and ML accept only configurations satisfying #rref("MRK-29") and #rref("MRK-30"). E, PS and ML also apply #rref("MRK-62") and use the legacy timezone reading (#enc("ENC-4")).
+E, ES, PS and ML accept only configurations satisfying #rref("MRK-29") and #rref("MRK-30"). E, PS, PL and ML also apply #rref("MRK-62"). E, PS and ML use the legacy timezone reading (#enc("ENC-4")).
 
 #rid("MRK-2") Processors MUST use the algorithms of the member named by the issuer proof's `cryptosuite` and MUST refuse issuer proofs naming unsupported members.
 
@@ -345,7 +345,7 @@ m = P(MS26MESG, suite, sigma, n,
   [Transformation and \ Proof Configuration],[Number and total size of named contexts \ Number of map members and array elements in the document, or byte length for byte input \ Number of quads that conversion produces, before removing duplicates \ Canonical N-Quads byte length \ Number of Hash N-Degree Quads calls #cite("RDF-CANON") \ Total permutations tried across those calls],
 )
 
-#rid("MRK-62") For E, PS and ML, #rref("MRK-45") step 5 MUST fail if any literal in the converted dataset contains `U+0000–U+0009`, `U+000B`, `U+000C`, `U+000E–U+001F`, `U+007F`, `U+FFFE` or `U+FFFF` in its lexical form. Issuing processors MUST refuse issuance if this test fails for the document or for the configuration (#rref("MRK-47") step 4). Verify Proof raises `PROOF_TRANSFORMATION_ERROR` in either case. Create Proof raises `PROOF_GENERATION_ERROR` for the configuration and `PROOF_TRANSFORMATION_ERROR` for the document alone.
+#rid("MRK-62") For E, PS, PL and ML, #rref("MRK-45") step 5 MUST fail if any literal in the converted dataset contains `U+0000–U+0009`, `U+000B`, `U+000C`, `U+000E–U+001F`, `U+007F`, `U+FFFE` or `U+FFFF` in its lexical form. Issuing processors MUST refuse issuance if this test fails for the document or for the configuration (#rref("MRK-47") step 4). Verify Proof raises `PROOF_TRANSFORMATION_ERROR` in either case. Create Proof raises `PROOF_GENERATION_ERROR` for the configuration and `PROOF_TRANSFORMATION_ERROR` for the document alone.
 
 #note[These exclusions preserve #cite("RDF-CANON") Appendix A canonicalization while avoiding divergent blank node labels #cite("ZKSPARQL-SECURITY").]
 
@@ -422,7 +422,7 @@ The Check Revealed Signature Records algorithm (#msec("sec-alg-records")) suppli
 
 When #mreq("VCQ-CHK-7") or #mreq("VCQ-CHK-8") needs the creation instant, the computation MUST read the authenticated literal from `config` or the attested `created` entering `meta`. It MUST derive the key under #enc("ENC-5") and refuse the credential if a supplied key differs. For a missing literal or a key class other than `0x03`, the method MUST refuse the credential in `Order` (credential indices) or `Derive` (secured views) per #msec("sec-operations") Table 7. Such credentials fall outside the completeness premises of #mreq("VCQ-STM-2").
 
-#rid("MRK-63") For E, PS and ML, an opening with a checked configuration MUST refuse when a literal in `quads` or `config` contains a #rref("MRK-62") code point in its lexical form. Test the term encodings entering leaves and decode N-Quads escapes before testing `config`.
+#rid("MRK-63") For E, PS, PL and ML, an opening with a checked configuration MUST refuse when a literal in `quads` or `config` contains a #rref("MRK-62") code point in its lexical form. Test the term encodings entering leaves and decode N-Quads escapes before testing `config`.
 
 #note[Given collision resistance, unforgeability, proof soundness (@sec-mrk-security) and hidden-mode signature access (#mreq("VCQ-MTH-5")), the message binds the returned quads, keys, count, configuration digest and applicable metadata, with unchecked facts resting on the issuer #cite("ZKSPARQL-SECURITY").]
 
@@ -826,7 +826,7 @@ Unprefixed vectors appear in @sec-mrk-vectors. In #esec("sec-enc-vectors"), ENC 
   [ES],[A.2, ENC A.2],[1–4, 6],
   [PS],[A.3, ENC A.1, ENC A.2],[1–4, 6, 8],
   [ML],[A.5, ENC A.1, ENC A.2],[1–3, 6, 8],
-  [PL],[ENC A.1, ENC A.2],[1–3, 6, 7],
+  [PL],[ENC A.1, ENC A.2],[1–3, 6–8],
   [PI],[A.4, ENC A.1, ENC A.2],[1–6],
 )
 
@@ -887,7 +887,7 @@ The 14 December 2026 rewrite of the 10 October 2026 draft replaced `schnorr-pose
 #table(columns: (auto,1fr),
   table.header([*Topic*],[*Decision or change*]),
   [Indexed member],[PI's identifier and index order became final on 16 December 2026 (#rref("MRK-53")).],
-  [Canonicalization],[#rref("MRK-62") and #rref("MRK-63") preserve E, PS and ML compatibility.],
+  [Canonicalization],[#rref("MRK-62") and #rref("MRK-63") preserve E, PS, PL and ML compatibility.],
   [ML-DSA-44 member],[On 28 December 2026 ML took the Poseidon2 profile and a key digest in its Multikey under a new identifier (#rref("MRK-57"), #rref("MRK-65")).],
   [Assurance],[@sec-mrk-assumptions records the Table 5 assumptions.],
   [Modules and review],[Status and primitive rules moved (@sec-mrk-status, Table 8). The review corrected PL provisioning and PI vectors (#rref("MRK-64"), @sec-mrk-vec-indexed).],

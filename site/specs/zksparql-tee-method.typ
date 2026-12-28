@@ -245,8 +245,10 @@ Apply those rules with this method’s IRI and entry, `parameters.cryptosuite`,
 #table(
   columns: (auto, 1fr),
   table.header([*zkVM rule*], [*Only parts that apply*]),
+  [#zreq("ZKVM-4")], [Everything except the admission of `GRAPH`, which this method rejects],
   [#zreq("ZKVM-6")], [The paragraphs on ordered SELECT and the starting instant of an `xsd:date`],
   [#zreq("ZKVM-7")], [The numbered cases],
+  [#zreq("ZKVM-15")], [All steps, with `hashed-canonical-default-graph-union:per-credential-blank-scope` as the string of step 3],
   [#zreq("ZKVM-24")], [The predicates G1–G12 on the input and journal],
 )
 
@@ -368,8 +370,8 @@ the query, dataset and evaluation limits, even for absent or rejected guest inpu
 sequences. `Evaluate` 5 fixes the canonical result in normal form.
 
 The closed list of procedure cases (#mreq("VCQ-ANS-6")) comprises #zreq("ZKVM-7")
-cases 1–9, absence of a canonical result and failure to obtain normal form at
-`Evaluate` 5. Only case 2 depends on credentials. All eleven belong to Create 8
+cases 1–10, absence of a canonical result and failure to obtain normal form at
+`Evaluate` 5. Only cases 2 and 10 depend on credentials. All twelve belong to Create 8
 (#mreq("VCQ-STM-2")). `Order` failures belong to Create 6.
 
 == Configurations <sec-tee-configurations>
@@ -648,12 +650,13 @@ issuer records. It returns k (32 bytes) or failure.
 
 Obtain the presentation salt under #zreq("ZKVM-28").
 
-Use the dataset text and issuance link of #zsec("sec-zkvm-dataset").
+Use the dataset text, input dataset and issuance link of #zsec("sec-zkvm-dataset").
+Queries read only its default graph.
 #zsec("sec-zkvm-commit") specifies the committed data and omissions (#mreq("VCQ-STM-3")).
 Identical credentials, salt, suite, authorization table, limits and effective hash
-give the same k here and in the zkVM method’s hidden mode. One agreed request
-restricted to hidden mode can list both. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives the same k under
-the zkVM commitment conditions and needs a request that allows revealed mode.
+give the same k. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives this k under the conditions of its
+#link("../zksparql-disclosure-methods/#sec-disc-commit")[`Commit`] and needs a request that allows revealed mode.
+The zkVM method frames another string at #zreq("ZKVM-15") step 3, so its k differs.
 
 Under #mreq("VCQ-MTH-10"), `EncodeResult` errors cause `RESULT_NOT_PROVABLE_ERROR`
 at `Evaluate` 5 and failure at `Verify` 3. At `Prove` 2 they cause refusal during

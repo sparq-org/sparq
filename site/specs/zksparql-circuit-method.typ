@@ -141,7 +141,7 @@
   issuer signatures and the verifier service verifies revealed ones. Presentations
   carry the result, a salted commitment and the proof, plus records in revealed
   mode. Requests can require holder signatures and either specify authorized
-  issuers or defer issuer decisions. Five configurations combine three suites,
+  issuers or defer issuer decisions. Six configurations combine four suites,
   two in-proof hashes and two backends. Extraction of credential quads and private openings
   in either mode depends on the assumptions in @sec-circ-trust.
 ]
@@ -233,7 +233,7 @@ operator’s input and output tables.
 A #dfn[generator release] is the compiler and the gadgets in the source repository
 at one URL and one commit (#rref("CIRC-48")). #cite("SPARQ-GENERATOR") describes one such repository. The `plan` argument of `Derive` (#msec("sec-operations")) is a different object. This method defines no `Derive` operation.
 
-Table 3 registers configurations K1, K2, K2P, K3 and K4.
+Table 3 registers configurations K1, K2, K2P, K3, K4 and K5.
 For issuer policies, T denotes a trust-list reference, L denotes listed keys
 and O denotes open issuers. C1–C11 are the conditions of the circuit relation
 (@sec-circ-relation). CI1–CI11 are the assumptions in @sec-circ-trust.
@@ -299,7 +299,7 @@ References incorporate the cited rules.)
   [#decl("8a")], [7], [Compatibility], [The circuit reads the quads signed by the suite in Table 5 (@sec-circ-suites). The loader uses only the two #mreq("VCQ-DOC-3") protocol context copies including `https://www.w3.org/ns/credentials/v2`, with SHA-256 pins from #msec("sec-vocab-defs"). If a credential names any other context URL, loading and Obtain Credential Graph (#msec("sec-issuance-model")) both fail. This includes URLs in `@context`, nodes, scoped contexts and `@import`.],
   [#decl("8b")], [8], [Dataset], [The dataset uses whole credentials in the holder's order. Graph names depend on the request digest and credential index. C5 enforces #mreq("VCQ-DAT-5") (@sec-circ-dataset, @sec-circ-relation).],
   [#decl("8c")], [7], [Policy, mode], [Table 5 pairs policy forms with signature modes for each suite (@sec-circ-suites). Revealed mode uses records (#mreq("VCQ-MOD-2")).],
-  [#decl("8d")], [9], [Checks, trust list, status], [K1, K2 and K2P support holder binding, status, validity and freshness. K3 supports no checks. K4 supports only freshness. #rref("CIRC-16") defines the trust-list encoding and its 8192-byte limit. #rref("CIRC-19") defines the snapshot digest.],
+  [#decl("8d")], [9], [Checks, trust list, status], [K1, K2 and K2P support holder binding, status, validity and freshness. K3 supports no checks. K4 and K5 support only freshness. #rref("CIRC-16") defines the trust-list encoding and its 8192-byte limit. #rref("CIRC-19") defines the snapshot digest.],
   [#decl("8e")], [10], [Open limits], [`bounds`, `credentialQuadBounds` and `tableRowBounds` are open request limits. #rref("CIRC-10") sets capacities (@sec-circ-entry).],
   [#decl("9")], [10], [#bid("verificationKey"), #bid("parameters")], [The entry contains derived or catalogued key bytes (@sec-circ-key) and the parameters in Table 6 (@sec-circ-entry).],
   [#decl("10")], [11], [Fixed choices], [#rref("CIRC-5") fixes the rules for slices, `REDUCED`, aggregates and arithmetic, including totals and `AVG`. Comparisons use the `xsd:dateTimeStamp` extension (@sec-circ-queries).],
@@ -383,7 +383,7 @@ P denotes the field hash of #enc("ENC-9"). For a domain d and input bytes x,
 The symbol ∥ denotes byte concatenation and word(a) encodes the field element a.
 Eight-byte ASCII labels follow #enc("ENC-11"), Table 4 of #esec("sec-enc-labels").
 
-For both MRK suites, Poseidon2 forms leaves and signed messages with the
+For the MRK suites, Poseidon2 forms leaves and signed messages with the
 member’s `suite` value. The signed message is one word below r (#mrk("MRK-22"))
 and `S.Message` returns it unchanged. `S.KeyWord` is the #enc("ENC-10") term hash
 of the Multikey lexical form as `xsd:string`.
@@ -406,6 +406,9 @@ defines DLB, HBP and DPI. See MRK #link("../zk-merkle-cryptosuite/#sec-mrk-assum
   [*S HBS-Merkle* #bid("lms-poseidon2-merkle-2026") #bid("vcq:MerkleRoot")],
   [The suite uses a stateful hash-based signature (HBS) built on Poseidon2. Use Schnorr-Merkle openings, signed bytes, message word, content and cells with this member's identifier and key. This member uses the XSD timezone grammar everywhere, including leaves (#enc("ENC-4")). Decode the signature under #sig("SIG-4") and verify it under #sig("SIG-3"). Validate the key under #sig("SIG-6"). `S.KeyBytes` concatenates identifier I and root T, each in 32 big-endian bytes. `S.KeyLeaf` returns H(`suite`,I,T). The suite supports only hidden mode and has no holder scheme.],
   [CI2 assumes HBP and MA2/DPI separation. CI6 requires #sig("SIG-5"). Binding and hiding follow Schnorr-Merkle.],
+  [*S ML-DSA-Merkle* #bid("mldsa44-poseidon2-merkle-2026") #bid("vcq:MerkleRoot")],
+  [The suite uses ML-DSA-44 (#cite("FIPS204")). Use Schnorr-Merkle openings, signed bytes, message word, content, cells and timezone readings with this member's identifier and key. The key is the key digest δ (#mrk("MRK-65")), which the Multikey contains. `S.KeyValid` requires δ < r. `S.KeyBytes` encodes δ in 32 big-endian bytes and `S.KeyLeaf` returns H(`suite`,δ,0). The suite supports only revealed mode, so the circuit takes no signature, and it has no holder scheme.],
+  [CI2 assumes MLD for signatures and CR-P2 for the key digest. #rref("CIRC-49") covers the raw key. Binding and hiding follow Schnorr-Merkle.],
   [*H Poseidon2 cells* #bid("urn:sparq:vcq:noir-query:poseidon2-cells:v1")],
   [The field order r is the BN254 group order. H equals P on 2…6 inputs. Use #enc("ENC-10") for identities, hashes and identifiers and #enc("ENC-3") for class and key with the suite profile and timezones.],
   [CI2 assumes CR-P2 at all used arities. Cells agree by definition.],
@@ -436,6 +439,7 @@ covers the residue and ordered words (#security("sec-sec-circuit")).
   [K3], [ECDSA-RDFC], [Poseidon2 cells], [SHA-256], [Noir],
   [K2P], [Schnorr-Merkle], [Poseidon2 cells], [Poseidon2-BN254], [ACIR],
   [K4], [HBS-Merkle], [Poseidon2 cells], [SHA-256], [Noir],
+  [K5], [ML-DSA-Merkle], [Poseidon2 cells], [SHA-256], [Noir],
 )
 
 #rid("CIRC-36") A revision registers a component with a new Table 2 row and
@@ -560,10 +564,11 @@ The cases do not apply to values that the planner computes (#plan("PLAN-19"), #p
 *Table 5. Compatibility* (#mreq("VCQ-MTH-8")). Table 1 row 8d lists the supported checks.
 
 #table(
-  columns: (1fr, 1.7fr, 0.9fr, 0.7fr, 1.2fr),
+  columns: (1fr, 1.7fr, auto, 0.7fr, 1.2fr),
   table.header([*Profile*], [*Identifier*], [*Configurations*], [*Policy forms*], [*Modes*]),
   [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-2026")], [K1, K2, K2P], [T, L, O], [Hidden or revealed (O revealed only)],
   [#bid("vcq:MerkleRoot")], [#bid("lms-poseidon2-merkle-2026")], [K4], [L], [Hidden],
+  [#bid("vcq:MerkleRoot")], [#bid("mldsa44-poseidon2-merkle-2026")], [K5], [L], [Revealed],
   [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019") P-256], [K3], [L], [Hidden or revealed],
 )
 
@@ -580,6 +585,15 @@ or `validityTime` as `credential check`. It MUST refuse with the reason
 `other` if the request uses a trust-list reference or open issuers, or if
 `signatureMode` omits hidden mode. `ResultKind` MUST return an error for revealed
 mode. C1 MUST require the #rref("CIRC-25") signature-mode word to equal 1.
+
+#rid("CIRC-49") For K5, `Supports` MUST refuse `holderBinding`, `statusPolicy`
+or `validityTime` as `credential check`. It MUST refuse with the reason
+`other` if the request uses a trust-list reference or open issuers, or if
+`signatureMode` omits revealed mode. `ResultKind` MUST return an error for hidden
+mode. C1 MUST require the #rref("CIRC-25") signature-mode word to equal 0.
+A verifier service MUST list K5 only if it holds the raw key (#mrk("MRK-65")) of every
+listed key that admits this suite. It MUST verify `signatureValue` with that raw key
+under #mrk("MRK-49").
 
 == Proof method entry <sec-circ-entry>
 
@@ -807,7 +821,8 @@ or the preparation inputs of @sec-circ-backends.
 + Run the `generator` compiler on the query, adjusted parameters and checks.
   The inputs of #cite("ZKSPARQL-QUERY-PLAN") Table 1 are `bounds`, `credentialQuadBounds`,
   `tableRowBounds`, `openingProfile`, `envelopeFeatures` and the effective D. The suite is
-  `lms-poseidon2-merkle-2026` for K4 and `schnorr` for the others.
+  `lms-poseidon2-merkle-2026` for K4, `mldsa44-poseidon2-merkle-2026` for K5 and
+  `schnorr` for the others.
   Refuse if the compiler refuses, if a derived term parameter lacks a
   #rref("CIRC-30") cell under the Table 4 rules for constants or if an index
   parameter i falls outside 0 ≤ i < r.
@@ -844,7 +859,8 @@ the default reason `other` to `PROOF_METHOD_NOT_ADMITTED_ERROR`.
 
 + If `entry.parameters.inputSuite` names ECDSA-RDFC, first refuse any credential check as
   `credential check`, then refuse any violation of #rref("CIRC-42") as `other`.
-  If it names HBS-Merkle, apply #rref("CIRC-46") with its stated reasons.
+  If it names HBS-Merkle or ML-DSA-Merkle, apply #rref("CIRC-46") or #rref("CIRC-49")
+  respectively, with the stated reasons.
 + Refuse if #rref("CIRC-34") fails, if a plan-independent rule of
   #rref("CIRC-9") or #rref("CIRC-10") is violated or if the configuration,
   release or opening profile is unsupported.
@@ -868,7 +884,7 @@ the default reason `other` to `PROOF_METHOD_NOT_ADMITTED_ERROR`.
 
 `ResultKind` (R1) takes a signature mode IRI for Create and Check Result.
 
-+ Return the exact answer kind for revealed mode except in K4, or for hidden mode under T or L.
++ Return the exact answer kind for revealed mode except in K4, or for hidden mode under T or L except in K5.
 + Otherwise return an error. Check Result raises `SIGNATURE_MODE_ERROR`.
 
 == EstablishKey <sec-circ-key>
@@ -1183,8 +1199,8 @@ key, signature and membership path.
 Let n be the number of occupied slots. Item numbers refer to @sec-circ-statement.
 Let Q be the request query after substitution of the parameters in items 5 and 6.
 
-*C1. Statement.* The binding fold is correct. K4 satisfies #rref("CIRC-46").
-Policy flags are binary. The hashes of the issuers listed for holder binding
+*C1. Statement.* The binding fold is correct. K4 satisfies #rref("CIRC-46")
+and K5 satisfies #rref("CIRC-49"). Policy flags are binary. The hashes of the issuers listed for holder binding
 increase strictly up to the stated count, which equals the number of listed
 issuers. All remaining positions are zero. If the issuer flag is zero, the
 count and list are zero. All words for disabled checks are zero. Only C1
@@ -1283,7 +1299,7 @@ This section is non-normative.
 
 CI1–CI6 and CI8–CI11 are assumptions about the method. CI7 concerns the verifier's policy.
 
-*CI1.* All five configurations satisfy the backend properties of #rref("CIRC-35")
+*CI1.* All six configurations satisfy the backend properties of #rref("CIRC-35")
 with an honestly generated reference string. X#sub[B] denotes the KS extractor of B
 and εKS its knowledge error.
 
@@ -1298,7 +1314,7 @@ assumes separation of complete signature hash inputs from other uses
 *CI3.* The named release conforms.
 
 *CI4.* The specified compilers and the programs for key derivation and verification
-preserve the semantics of the release. K1, K3 and K4 use Noir and `bb`.
+preserve the semantics of the release. K1, K3, K4 and K5 use Noir and `bb`.
 K2 and K2P use `bb`.
 
 *CI5.* Any catalogue used is honest.
@@ -1328,7 +1344,7 @@ Under RF-P2 a secret uniform tree salt hides the quads in Merkle signed messages
 *CI10.* Quantum estimates assume CR-SHA256, CR-P2 and generic salt search under
 #msec("sec-premises"). They assume no improvement on generic collision search
 for 256-bit BLAKE3 plan hashes. For K4 they also assume HBP with
-#sig("SIG-5") and CI2 separation.
+#sig("SIG-5") and CI2 separation, and for K5 MLD.
 
 *CI11.* For each presentation, the pinned `bb` prover uses a uniformly random
 tape independent of the witness and other proofs. The proof bytes omit the
@@ -1427,24 +1443,28 @@ cases follow @sec-circ-link.
   )
 }
 
-K3 and K4 inherit K1 assessments for properties omitted from Table 10.
+K3, K4 and K5 inherit K1 assessments for properties omitted from Table 10.
 A dash marks an inapplicable property.
 
-*Table 10. K3 and K4 differences*
+*Table 10. K3, K4 and K5 differences*
 
-#table(
-  columns: (1.4fr, 1.3fr, 1fr, 1.3fr, 1.3fr),
-  table.header([*Property*], [*K3 C*], [*K3 Q*], [*K4 C*], [*K4 Q*]),
-  [Issuer authenticity (S, H, B, CI6, L, C4/C6/C7)], [Y under DL-P256, CR-SHA256, message binding, CI1 and CI3–CI5], [F for public keys under Shor, N for the proof], [Y under HBP, #sig("SIG-5"), MA2/DPI separation, CR-P2 and CI1–CI5], [N for KZG under Shor. The signature alone resists forgery under CI10.],
-  [Holder binding], [—], [—], [—], [—],
-  [Commitment binding], [Y under CI2 for CR-SHA256 and CR-P2], [Y at CI10 margins], [=], [=],
-  [Quad privacy in revealed mode], [F because SHA-256(d) is revealed and testable], [F for the same reason], [—], [—],
-  [Hidden unlinkability (both K1 cases)], [=], [=], [=], [=],
-  [Revealed unlinkability], [F because the document hash recurs], [F for the same reason], [—], [—],
-)
+#{
+  set text(size: 9pt)
+  table(
+    columns: (1.2fr, 1.1fr, 0.9fr, 1.1fr, 1.1fr, 1.1fr, 1.1fr),
+    inset: 3pt,
+    table.header([*Property*], [*K3 C*], [*K3 Q*], [*K4 C*], [*K4 Q*], [*K5 C*], [*K5 Q*]),
+    [Issuer authenticity (S, H, B, CI6, L, C4/C6/C7)], [Y under DL-P256, CR-SHA256, message binding, CI1 and CI3–CI5], [F for public keys under Shor, N for the proof], [Y under HBP, #sig("SIG-5"), MA2/DPI separation, CR-P2 and CI1–CI5], [N for KZG under Shor. The signature alone resists forgery under CI10.], [Y under MLD, CR-P2 and CI1–CI5], [N for KZG under Shor. The signature alone resists forgery under CI10.],
+    [Holder binding], [—], [—], [—], [—], [—], [—],
+    [Commitment binding], [Y under CI2 for CR-SHA256 and CR-P2], [Y at CI10 margins], [=], [=], [=], [=],
+    [Quad privacy in revealed mode], [F because SHA-256(d) is revealed and testable], [F for the same reason], [—], [—], [=], [=],
+    [Hidden unlinkability (both K1 cases)], [=], [=], [=], [=], [—], [—],
+    [Revealed unlinkability], [F because the document hash recurs], [F for the same reason], [—], [—], [F because the signed message recurs], [F for the same reason],
+  )
+}
 
-All five configurations rely on the same backend security for answer soundness,
-including K4 with its hash-based issuer signature (#security("sec-sec-circuit-verdicts")).
+All six configurations rely on the same backend security for answer soundness,
+including K4 and K5 with their post-quantum issuer signatures (#security("sec-sec-circuit-verdicts")).
 
 Quantum hash assessments assume reduced margins and model only generic salt
 search for hiding (#security("sec-sec-circuit-verdicts")).
@@ -1560,7 +1580,7 @@ proofs include one accepted instance and deterministic reproduction inputs.
 #table(
   columns: (auto, 1.4fr, 3fr),
   table.header([*Set*], [*Operations*], [*Inputs and expected values*]),
-  [R1], [Supports, ResultKind], [Accepted requests and modes, every refusal including K4, uncompiled correlated subquery at step 8 giving `other` and #bid("PROOF_METHOD_NOT_ADMITTED_ERROR")],
+  [R1], [Supports, ResultKind], [Accepted requests and modes, every refusal including K4 and K5, uncompiled correlated subquery at step 8 giving `other` and #bid("PROOF_METHOD_NOT_ADMITTED_ERROR")],
   [R2], [Compile Plan, EstablishKey], [Hash and key per configuration by both routes, mismatch, key under another configuration],
   [R3], [Order, GraphName, Commit], [Credentials, signed messages, graph names, salts, commitments, K2P salts at or above r, every credential refusal],
   [R4], [DecodeTrustList], [List bytes, digest, leaves, root, paths, each error and size limits],
@@ -1623,6 +1643,7 @@ This section is non-normative.
   [#rref("CIRC-46")], [@sec-circ-suites], [K4 policy forms, mode and checks],
   [#rref("CIRC-47")], [@sec-circ-config], [Evidence for a backend registered against the quantum adversary],
   [#rref("CIRC-48")], [@sec-circ-backends], [Generator release identifier and contents],
+  [#rref("CIRC-49")], [@sec-circ-suites], [K5 policy forms, mode, checks and raw keys],
 )
 
 = Appendix C. Revision history <sec-circ-revisions>
@@ -1636,6 +1657,7 @@ This section is non-normative.
   [15], [The first v1 registration replaces the provisional comparison value with the Merkle content digest.],
   [16], [The draft now uses shared encodings and signatures, cites the implementation report and opened scans extension and states the security premises explicitly. See @sec-circ-req-index for the operative rules.],
   [24], [#iri("urn:sparq:vcq:method:noir-query:v2") replaces #iri("urn:sparq:vcq:method:noir-query:v1"), which is reserved and defined by this document at commit `bb405ff0429c2e97ca761d35df7f7a5ec257ef00`. The relation takes capacities, read sites and all supported queries from #cite("ZKSPARQL-QUERY-PLAN") and a larger numeric range. `generator` names a repository and a commit.],
+  [28], [Configuration K5 was registered for `mldsa44-poseidon2-merkle-2026` (#rref("CIRC-49")).],
 )
 
 = References <sec-circ-refs>
@@ -1646,6 +1668,7 @@ This section is non-normative.
   ("BARRETENBERG", [Aztec Protocol. #link("https://github.com/AztecProtocol/aztec-packages/releases/tag/v5.0.0-nightly.20260324")[Barretenberg]. `aztec-packages` release `v5.0.0-nightly.20260324`, directory `barretenberg`.]),
   ("BLAKE3", [J. O'Connor, J.-P. Aumasson, S. Neves and Z. Wilcox-O'Hearn. #link("https://github.com/BLAKE3-team/BLAKE3-specs")[BLAKE3, one function, fast everywhere]. BLAKE3 specification, 2020.]),
   ("FIPS180-4", [National Institute of Standards and Technology. #link("https://doi.org/10.6028/NIST.FIPS.180-4")[Secure Hash Standard (SHS)]. FIPS 180-4, August 2015.]),
+  ("FIPS204", [National Institute of Standards and Technology. #link("https://doi.org/10.6028/NIST.FIPS.204")[Module-Lattice-Based Digital Signature Standard]. FIPS 204, August 2024.]),
   ("NOIR", [Noir contributors. #link("https://github.com/noir-lang/noir/tree/v1.0.0-beta.21")[Noir compiler and ACIR]. Release `1.0.0-beta.21`.]),
   ("RDF-CANON", [World Wide Web Consortium. #link("https://www.w3.org/TR/2024/REC-rdf-canon-20240521/")[RDF Dataset Canonicalization]. W3C Recommendation, 21 May 2024. Algorithm RDFC-1.0.]),
   ("RDF12-CONCEPTS", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/CR-rdf12-concepts-20260407/")[RDF 1.2 Concepts and Abstract Data Model]. W3C Candidate Recommendation Snapshot, 7 April 2026.]),

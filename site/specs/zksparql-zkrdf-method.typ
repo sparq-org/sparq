@@ -356,6 +356,7 @@ of solutions at every point of an evaluation, whatever the join order.
 - An integer operand or result of arithmetic or of a function, or the result of a cast to `xsd:integer`, leaves −2^63…2^63−1, or the
   digits of a decimal operand or result, read as one integer without the point, leave −2^127…2^127−1.
 V MUST complete Evaluate View in every other case, except at a limit of the implementation on working memory or on the nesting depth of the algebra, which its implementation report states.
+A limit that depends on the query alone MAY also make `Supports` fail with this error.
 
 #rid("ZKRDF-44") P SHOULD output only proofs whose masked views have an evaluation size of at most 100,000 and, in compact matches, meet none of the cases of #rref("ZKRDF-43").
 
@@ -584,7 +585,7 @@ variable of a range comparison.
 Evaluate View step 1 evaluates each visible expression where it occurs, by Definition 2 of #cite("ZKSPARQL-ANSWERS") and with the
 extension of #mreq("VCQ-ANS-7") that compares `xsd:dateTimeStamp` as `xsd:dateTime`. A placeholder is a blank node there. Language tags
 of query constants are lowercased first. A cast to `xsd:boolean` or `xsd:integer` returns the canonical lexical form #cite("XMLSCHEMA11-2")
-of its value, after leading and trailing white space is removed from an `xsd:string` argument. E1, E2 and E3 raise errors.
+of its value, after leading and trailing white space is removed from an `xsd:string` argument. E1 and E2 raise errors.
 
 - *E1.* `=`, `!=`, `IN` or `NOT IN` compares two literals that belong to two different groups. The groups are the numeric datatypes that
   #mreq("VCQ-ANS-7") recognizes, `xsd:string`, `xsd:boolean`, and the times `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`. A literal
@@ -592,7 +593,6 @@ of its value, after leading and trailing white space is removed from an `xsd:str
 - *E2.* A comparison operator, `IN` or `NOT IN` compares two values of `xsd:dateTime` or two of `xsd:date`, one with and one without a time
   zone, whose instants differ by at most 14 hours when the one without is read in time zone `Z`. The instant of an `xsd:date` is its start,
   and an `xsd:dateTimeStamp` counts as `xsd:dateTime`.
-- *E3.* A cast to `xsd:dateTime` has an argument of datatype `xsd:date`.
 
 A filter keeps a solution when the effective boolean value #cite("SPARQL12-QUERY") of each of its visible expressions is true, and an error counts
 as false. The effective boolean value of an `rdf:langString` literal is an error. After this evaluation V removes each solution that meets one of these conditions in an active scope.
@@ -624,7 +624,7 @@ Four cases exclude a solution of Q from every proof.
 - *R2.* The solution depends on an `OPTIONAL` part without a match, leaves a projected or grouping
   variable unbound, needs two credentials of one issuer, needs more than four credentials, or needs more pair comparisons than row 3 of Table 6 allows.
 - *R3.* The active scopes of the solution contain no triple pattern, as in a `UNION` arm that consists of `VALUES`.
-- *R4.* For compact matches, Definition 2 of #cite("ZKSPARQL-ANSWERS") keeps the solution but Evaluate View removes it, because E1, E2 or E3 makes a visible expression an
+- *R4.* For compact matches, Definition 2 of #cite("ZKSPARQL-ANSWERS") keeps the solution but Evaluate View removes it, because E1 or E2 makes a visible expression an
   error, because a term that a visible expression reads violates a requirement of Admit (F1), or because of F2 or F3 (@sec-zkrdf-visible).
 
 Under #mreq("VCQ-ANS-6") two credentials of one issuer and more than four credentials are credential exclusions, assigned

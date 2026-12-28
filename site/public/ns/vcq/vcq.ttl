@@ -319,7 +319,11 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:noir-query-pos:v1> rdfs:label "Circuit Proof Method with Opened Scans"@en ;
   rdfs:comment "The circuit proof method extended for indexed Merkle-root credentials: the prover opens only the quads each scan needs, by authentication paths or a complete sorted interval. Provisional identifier."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-opened-scans/#sec-os-opened> .
-<urn:sparq:vcq:method:risc0-authenticated-rdf:v5> rdfs:label "zkVM Proof Method"@en ;
+<urn:sparq:vcq:method:risc0-authenticated-rdf:v5> rdfs:label "zkVM Proof Method, version 5"@en ;
+  rdfs:comment "Superseded by version 6. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-revisions> .
+<urn:sparq:vcq:method:risc0-authenticated-rdf:v6> rdfs:label "zkVM Proof Method"@en ;
   rdfs:comment "One program, run inside a zero-knowledge virtual machine, authenticates the credentials, builds the dataset and evaluates the query; the verifier checks a receipt."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-declaration> .
 <urn:sparq:vcq:method:zkrdf:v1> rdfs:label "zkRDF ASK Proof Method, version 1"@en ;

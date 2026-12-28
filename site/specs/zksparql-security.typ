@@ -322,11 +322,11 @@ The number of honest leaves under the listed roots bounds the anonymity set. The
 
 = Circuit proof method <sec-sec-circuit>
 
-#cite("ZKSPARQL-CIRCUIT") Tables 2–3 register K1, K2 and K2P (Schnorr-Merkle), K3 (ECDSA-RDFC) and K4 (hash-based Merkle). All five use the Poseidon2 cell hash H and an UltraHonk backend B. The in-proof hash D is SHA-256 except in K2P, which uses Poseidon2.
+#cite("ZKSPARQL-CIRCUIT") Tables 2–3 register K1, K2 and K2P (Schnorr-Merkle), K3 (ECDSA-RDFC), K4 (hash-based Merkle) and K5 (ML-DSA-Merkle). All six use the Poseidon2 cell hash H and an UltraHonk backend B. The in-proof hash D is SHA-256 except in K2P, which uses Poseidon2.
 
 With an honestly generated reference string, CI1 assumes KS, completeness, input and cross-key binding for all keys sharing a verifier, disjoint procedure encodings and the claimed ZK level. The pinned variant lacks published analysis. CI3–CI5 trust the release, toolchain and any catalogue. CI8 assumes that the generated circuit enforces CIRC-26 constraints C1–C11 in both directions.
 
-CI2 assumes CR-SHA256, CR-P2 at every used arity and collision resistance for BLAKE3 and `D.Digest`. It also assumes infeasible effective-salt commitment collisions and unforgeable issuer and applicable holder signatures. For K4 it extends DPI and MA2 through unlabelled H, excluding shared nodes and repeated #sig("SIG-3") computations.
+CI2 assumes CR-SHA256, CR-P2 at every used arity and collision resistance for BLAKE3 and `D.Digest`. It also assumes infeasible effective-salt commitment collisions and unforgeable issuer and applicable holder signatures. For K4 it extends DPI and MA2 through unlabelled H, excluding shared nodes and repeated #sig("SIG-3") computations. For K5, CR-P2 on the key digest ties the listed key to the raw key of the MLD signature.
 
 P takes one field per word. `VCQDIGST` frames lengths and ordered 31-byte groups. Splitting ECDSA data or coordinates into 31/31/2 bytes is reversible. SHA-256 uses a fixed prefix, salt and fixed-width words. K2P reduces 32 uniform bytes modulo r, leaving at most six preimages per residue and over 253 bits of min-entropy.
 
@@ -369,11 +369,12 @@ Create step 9 fixes fresh or agreed salt. Commit and Prove share credentials, re
   [K1/K2/K2P issuers and scoped holders], [`+` DLB and key secrecy], [− Shor breaks DL-BJJ. Withholding public keys gives no guarantee.],
   [K3 issuers], [`+` DL-P256], [− Shor breaks DL-P256.],
   [K4 issuers only], [`+` HBP and CI2], [`+` HBP and CI2 even with public I and T],
+  [K5 issuers only], [`+` MLD and CI2], [`+` MLD and CI2 with a public key],
 )
 
 #table(
   columns: (1.3fr,1.6fr,2.1fr),
-  table.header([K1–K4 and K2P], [C], [Q]),
+  table.header([K1–K5 and K2P], [C], [Q]),
   [Answers, access, statement and circuit identity], [`+` Applicable CI1–CI8 and authentication above], [− Shor breaks DL-BN254 for KZG. Revealing signatures or changing D leaves C4/C6/C7 dependent on the backend. Migration needs quantum KS, input and cross-key binding and separate keys and encodings.],
   [Reproduction], [`+` CI3/CI4 and catalogue CI2/CI5], [`+` Same premises at CI10 margins without guaranteed uniqueness],
   [Single use], [`+` STORE alone suffices. Association follows @sec-sec-circuit-binding.], [`+` STORE without assured association],
@@ -411,7 +412,7 @@ CIRC-38 fixes the strategy in the plan hash independently of data. Acceptance im
 
 Distinct tags, fixed order, typed widths, lengths, counts, presence indicators and suite-specific key lengths make #cite("ZKSPARQL-ZKVM") encodings injective (ZKVM-14–17, ZKVM-22). Equal digests for different encodings require a SHA-256 collision. The optional mode frame cannot match the first capacity. Sorting by unique verification method IRI removes dependence on guest row order.
 
-Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. ZKVM-15 steps 1–8 and ZKVM-22 steps 1–3 give the same k as full disclosure under the six conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence.
+Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. Full disclosure and the TEE method frame one dataset string and give the same k under the five conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence. The zkVM method frames another string, so its k differs.
 
 For a fixed request and entry, normal results (ZKVM-24 G12) decode uniquely modulo blank labels. RDFC-1.0 canonicalizes labels before unordered sorting. `t:index` preserves ordered positions. Under ZV1 or TE6, re-encoding preserves bytes and repeated decoding preserves results.
 
@@ -430,7 +431,7 @@ Classical soundness assumes B1, B3, ZV1, applicable ZV2, ZV6 and ZV8. B1 extract
   [G4–G6], [The guest checks proof configurations and computes messages. It verifies hidden signatures or journals method IRIs and messages in credential order. ZKVM-23 steps 2 and 4 link these to service-checked records (Table 12).],
   [G7–G8], [G7 checks conversion, URLs and one issuer per credential (ZKVM-21). G8 enforces order and distinctness for S1. Canonical labels and lowercase tags give duplicates equal document digests or salt-independent Merkle counts and hashes.],
   [G9–G10], [G9 commits the same collection and salt for S2. G10 bounds dataset bytes and quads.],
-  [G11–G12], [For queries passing ZKVM-4, the default graph suffices. The fixed evaluation and normal journal result establish exact S3. Guest bounds and Check Result give S4 without credential checks.],
+  [G11–G12], [For queries passing ZKVM-4, the guest builds #msec("sec-input") Definition 1 from all committed quads. The issuer graph takes each issuer from the row that authenticates the credential. The fixed evaluation and normal journal result establish exact S3. Guest bounds and Check Result give S4 without credential checks.],
 )
 
 For S1, ZV1 covers JSON sources and contexts outside the guest. Verifiers also trust accepted issuers to sign only graphs and configurations of admitted credentials. For open issuance, step 13 of Verify Answer Presentation checks supplied keys before step 14 extends issuer trust (@sec-sec-attribution).
@@ -664,7 +665,7 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
 == zkRDF compact matches <sec-sec-zkrdf-compact>
 
 Each visible expression reads only IRIs and literals of one solution (F1), which σ fixes, so it has the same value in every dataset
-that contains the views. An error in place of an argument's value leaves a result unchanged or makes it an error. E1, E2 and E3 therefore only
+that contains the views. An error in place of an argument's value leaves a result unchanged or makes it an error. E1 and E2 therefore only
 remove solutions, and false acceptance (Definition 7) needs the same events as for typed matches.
 
 The aggregated range proof shows for each key that `M−X` equals, modulo r, a sum of some of its weights. The weights are not negative

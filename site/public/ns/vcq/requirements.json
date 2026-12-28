@@ -272,6 +272,7 @@
     {"id": "CIRC-6", "document": "zksparql-circuit-method", "section": "sec-circ-queries", "level": "MUST"},
     {"id": "CIRC-7", "document": "zksparql-circuit-method", "section": "sec-circ-suites", "level": "MUST"},
     {"id": "CIRC-46", "document": "zksparql-circuit-method", "section": "sec-circ-suites", "level": "MUST"},
+    {"id": "CIRC-49", "document": "zksparql-circuit-method", "section": "sec-circ-suites", "level": "MUST"},
     {"id": "CIRC-8", "document": "zksparql-circuit-method", "section": "sec-circ-entry", "level": "MUST"},
     {"id": "CIRC-9", "document": "zksparql-circuit-method", "section": "sec-circ-entry", "level": "MUST"},
     {"id": "CIRC-10", "document": "zksparql-circuit-method", "section": "sec-circ-entry", "level": "MUST"},

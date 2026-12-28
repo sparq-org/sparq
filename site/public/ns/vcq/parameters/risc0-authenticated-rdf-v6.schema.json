@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://w3id.org/sparq/vcq/parameters/risc0-authenticated-rdf-v5.schema.json",
-  "title": "Parameters of urn:sparq:vcq:method:risc0-authenticated-rdf:v5",
+  "$id": "https://w3id.org/sparq/vcq/parameters/risc0-authenticated-rdf-v6.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:risc0-authenticated-rdf:v6",
   "$comment": "VCQ-DOC-8: artifactDigest is a base64url multibase string of 32 bytes, the SHA-256 digest of the guest file. ZKVM-10: verificationKey encodes the image ID of the same guest.",
   "type": "object",
   "required": ["backend", "artifactDigest", "cryptosuite"],
