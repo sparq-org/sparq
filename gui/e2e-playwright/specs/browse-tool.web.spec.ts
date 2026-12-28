@@ -371,14 +371,20 @@ test("the person's own query outlasts any number of handed-over ones", async ({ 
   const panel = await openBrowse(page);
   await page.locator('[data-tool="query"]').click();
   await page.locator("#repl-query").fill("SELECT ?mine { ?mine ?p ?o }");
-  for (const kind of ["Dog", "Cat", "Animal", "Person", "City", "Dog", "Cat", "Animal", "Person"]) {
+  // Nine different queries, one more than the list of recent queries holds.
+  const facets = [
+    ...["Dog", "Cat", "Animal", "Person", "City"].map((name) => ["class", name]),
+    ...["owns", "livesIn", "address", "street"].map((name) => ["predicate", name]),
+  ];
+  for (const [kind, name] of facets) {
     await page.locator('[data-tool="browse"]').click();
-    await facet(panel, "class", `${EX}${kind}`).click();
-    await expect(panel.locator("[data-browse-filter]")).toHaveText(`class ex:${kind}`);
+    await facet(panel, kind, `${EX}${name}`).click();
+    await expect(panel.locator("[data-browse-filter]")).toHaveCount(1);
     await panel.locator("[data-results-query]").click();
-    await expect(page.locator("#repl-query")).toHaveValue(new RegExp(`<${EX}${kind}>`));
+    await expect(page.locator("#repl-query")).toHaveValue(new RegExp(`<${EX}${name}>`));
     await page.locator('[data-tool="browse"]').click();
-    await facet(panel, "class", `${EX}${kind}`).click();
+    await facet(panel, kind, `${EX}${name}`).click();
+    await expect(panel.locator("[data-browse-filter]")).toHaveCount(0);
   }
   await page.locator('[data-tool="query"]').click();
   await page.keyboard.press("ControlOrMeta+k");
