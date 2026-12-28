@@ -831,6 +831,8 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 ///
 /// Both strategies are exact and order-independent; the choice only affects work, never the
 /// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
+/// Inlined into the batch closure, its loops compile to more work per value.
+#[inline(never)]
 pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
     // Cost model: the block scan touches ~`distinct(block)` values at O(1) each; the
     // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
@@ -1348,10 +1350,10 @@ pub(super) fn probe_anchor_distinct(
     // incidence toggle compares pruning against this same exact block scan.
     let conditioned =
         cfg!(feature = "cs-anchor-incidence") && ppos == 1 && probe_ip[third].is_some();
-    let (order, kp, jk) = if conditioned {
-        ([third, ppos, jpos], 1, 2)
+    let order = if conditioned {
+        [third, ppos, jpos]
     } else {
-        ([ppos, jpos, third], 0, 1)
+        [ppos, jpos, third]
     };
     let want = perm_for_order(order).ok_or("no such permutation")?;
     // (sq-jnb1e, sq-3m7qw) OPT-IN predicate incidence, conditioned on the probe's extra
@@ -1377,6 +1379,10 @@ pub(super) fn probe_anchor_distinct(
     let flow = graph.store().scan_perm_batches(probe_ip, want, |scan| {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         distinct_scan_tests::BATCHES.set(distinct_scan_tests::BATCHES.get() + 1);
+        // Columns of `?p` and the join value. Without the feature they are constants, and
+        // naming them here rather than capturing them lets the scan below compile that way.
+        let kp = usize::from(cfg!(feature = "cs-anchor-incidence") && conditioned);
+        let jk = kp + 1;
         let rows = scan.rows.as_ref();
         let mut i = 0usize;
         // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
