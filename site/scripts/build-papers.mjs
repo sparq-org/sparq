@@ -179,13 +179,12 @@ function runBuildBoundaryHonestyScan(papers) {
 // present) but never checks that a record's `value` still MATCHES its committed source — a
 // ratchet/floor rise, or a rename, silently republishes a STALE number. This step runs
 // scripts/verify-paper-evidence.py at the build boundary: every environment=canonical record
-// must carry a machine-verified `binding` (json-pointer / rust-anchor / doc-anchor) whose
+// must carry a machine-verified `binding` (kinds: see the verifier's header) whose
 // source resolves AND whose value matches, OR sit on the shrink-only allowlist
 // (scripts/paper-evidence-binding-allowlist.json). FAIL-CLOSED: a drifted value, a
 // missing/renamed source, or a grown allowlist ABORTS the build (no artifact written).
 //
-// HONEST SCOPE (do not oversell): the verifier is MECHANICAL — value<->source EQUALITY /
-// EXISTENCE only. A semantic overclaim (a true number framed misleadingly) is NOT caught here;
+// HONEST SCOPE (do not oversell): the verifier is MECHANICAL — value<->source match only. A semantic overclaim (a true number framed misleadingly) is NOT caught here;
 // that stays the Stage-5 claims<->evidence human review (skills/academic-paper/SKILL.md,
 // sq-dxi3). It does not touch the ZK/MPC posture (external audit pending, sq-qhy4).
 function runEvidenceBindingVerifier() {
