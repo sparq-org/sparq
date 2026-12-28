@@ -696,7 +696,7 @@ impl Setup {
     fn header(&self) -> Vec<u8> {
         let mut bytes = vec![
             self.1.slots,
-            self.1.holder as u8,
+            self.1.holder as u8 | ((self.1.pseudonym as u8) << 1),
             self.1.status as u8
                 | ((self.1.signed as u8) << 7)
                 | ((self.1.linkable as u8) << 1)
@@ -730,7 +730,7 @@ impl Setup {
         Self::decode_with_pin(bytes, None)
     }
     fn decode_with_pin(bytes: &[u8], pin: Option<Digest>) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=1, flags, ref rest @ ..] = bytes else {
+        let &[slots, holder @ 0..=2, flags, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
         let &[a, b, c, d, ref payload @ ..] = rest else {
@@ -766,7 +766,8 @@ impl Setup {
             schema,
             subject: flags & 8 != 0,
             slots,
-            holder: holder != 0,
+            holder: holder == 1,
+            pseudonym: holder == 2,
             status,
             signed,
             linkable: flags & 2 != 0,

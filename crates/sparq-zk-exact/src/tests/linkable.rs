@@ -277,6 +277,7 @@ fn canonical_pair_order_and_all_slot_checks() {
             allow_linkable: true,
             keys: &keys,
             snapshots: std::slice::from_ref(&snapshot),
+            choose_use: None,
             agreement: Some(&agreement),
         };
         let stored = StoredRequest::create(req.clone(), &owner, [7; 32]).unwrap();

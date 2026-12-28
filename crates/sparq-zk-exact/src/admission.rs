@@ -141,6 +141,9 @@ pub struct Checks {
     /// None disables binding. An empty vector binds every issuer.
     /// Any other entry must name an issuer in the request.
     pub holder_binding: Option<Vec<String>>,
+    /// Prove the same signed holder key for all selected credentials and
+    /// disclose a scoped pseudonym. Mutually exclusive with holder_binding.
+    pub pseudonym: Option<crate::Pseudonym>,
     pub status: Option<StatusPolicy>,
     /// Require issuer-signed lists in place of independently pinned digests.
     pub signed_status: Option<crate::SignedStatus>,
@@ -182,6 +185,7 @@ pub(crate) struct Shape {
     pub subject: bool,
     pub linkable: bool,
     pub holder: bool,
+    pub pseudonym: bool,
     // Full entry check. With signed status off, this is the original digest policy.
     pub status: bool,
     pub signed: bool,
@@ -209,12 +213,14 @@ impl Shape {
         linkable: false,
         program: None,
         holder: false,
+        pseudonym: false,
         status: false,
         signed: false,
     };
     pub fn check(self) -> Result<Self> {
         if (1..=MAX_SLOTS as u8).contains(&self.slots)
             && columns::capacity(self.schema).is_some()
+            && !(self.pseudonym && (self.holder || self.linkable))
             && !((self.signed || self.schema != columns::SCHEMA) && self.linkable)
             && self
                 .program
@@ -222,7 +228,7 @@ impl Shape {
                 .is_none_or(|p| p.profile == self.schema)
             && (!self.subject
                 || (self.program.is_none()
-                    && self.holder
+                    && (self.holder || self.pseudonym)
                     && (self.status || self.signed)
                     && self.slots == 1))
         {
@@ -563,7 +569,9 @@ impl Request {
             accepted,
             allow_missing: false,
         });
-        self.checks.holder_binding = Some(vec![]);
+        if self.checks.pseudonym.is_none() {
+            self.checks.holder_binding = Some(vec![]);
+        }
         validate_keys(&self.issuers)?;
         self.shape()?;
         Ok(self)
@@ -615,6 +623,7 @@ impl Request {
             schema: self.schema(),
             linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
+            pseudonym: self.checks.pseudonym.is_some(),
             status: self.checks.status.is_some()
                 || self
                     .checks
@@ -676,6 +685,9 @@ impl Request {
             if list.resolve()? != self.issuers {
                 return Err(Error::Issuer);
             }
+        }
+        if let Some(policy) = &self.checks.pseudonym {
+            policy.check(self)?;
         }
         if let Some(scope) = &self.checks.holder_binding {
             // A name outside the trust list would bind nothing.
@@ -739,6 +751,9 @@ impl Request {
         Ok(plan)
     }
     fn compile_plan(&self, report: &mut ResourceReport) -> Result<(Plan, Shape)> {
+        if let Some(policy) = &self.checks.pseudonym {
+            policy.check(self)?;
+        }
         // Signature testing identifies the key and the number of live slots.
         // Both must already be fixed by the request.
         if self
@@ -765,7 +780,8 @@ impl Request {
                 || self.checks.validity_time.is_none()
                 || (self.checks.signed_status.is_none()
                     && self.checks.status.as_ref().is_none_or(|s| s.allow_missing))
-                || self.checks.holder_binding.as_deref() != Some(&[]))
+                || (self.checks.pseudonym.is_none()
+                    && self.checks.holder_binding.as_deref() != Some(&[])))
         {
             return Err(Error::UnsupportedChecks);
         }

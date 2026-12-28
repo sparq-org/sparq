@@ -67,6 +67,7 @@ pub(super) fn snapshot() -> Snapshot {
 pub(super) fn policy(s: &Snapshot) -> Request {
     let mut r = request([1; 32]);
     r.checks = Checks {
+        pseudonym: None,
         signed_status: None,
         validity_time: Some(INSTANT),
         earliest_created: Some(INSTANT - 1),
@@ -230,6 +231,7 @@ fn status_bits_and_holder_signature() {
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
     };
     let c = Imported::import(&checked(1, Some(9), 8)).unwrap();
@@ -431,6 +433,7 @@ fn scoped_shared_keys_and_complete_entries() {
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
     };
     let mut full = checked(1, Some(9), 8).document;
@@ -565,6 +568,7 @@ fn checked_exchange() {
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
     };
     let w = [
@@ -695,6 +699,7 @@ fn differential_checked_age() {
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
     };
     let matrix = local(req.shape().unwrap());
@@ -997,4 +1002,5 @@ fn holder_scope_names_listed_issuers() {
     }
 }
 
+mod pseudonyms;
 mod signed;

@@ -5,6 +5,7 @@ mod admission;
 mod artifacts;
 mod plan;
 mod prover;
+mod pseudonym;
 mod r1cs;
 mod relation;
 pub mod service;
@@ -19,6 +20,7 @@ pub use plan::{
     Width, WidthEncoding,
 };
 pub use prover::PROVER;
+pub use pseudonym::{ChooseUse, Pseudonym};
 pub use status::{
     signed::{SignedSnapshot, SignedStatus, StatusList},
     Snapshot,

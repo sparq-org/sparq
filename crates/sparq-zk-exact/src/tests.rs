@@ -288,6 +288,7 @@ fn e2e() {
     for change in [
         |e: &mut Evidence| e.answer = !e.answer,
         |e: &mut Evidence| e.commitment[1] ^= 4,
+        |e: &mut Evidence| e.pseudonym = Some([0; 32]),
         |e: &mut Evidence| e.proof.push(0),
         |e: &mut Evidence| e.proof.truncate(127),
         |e: &mut Evidence| e.proof.fill(255),
@@ -753,6 +754,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             check(&first),
             Ok(Acceptance {
+                pseudonym: None,
                 graph: None,
                 select: None,
                 session,
@@ -774,6 +776,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             other.verify(v, &false_bytes, &req.domain, &store),
             Ok(Acceptance {
+                pseudonym: None,
                 graph: None,
                 select: None,
                 session,

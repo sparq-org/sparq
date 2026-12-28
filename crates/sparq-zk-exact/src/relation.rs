@@ -213,6 +213,7 @@ pub struct Relation {
     pub statement: Statement,
     pub slots: Vec<Slot>,
     pub blinder: Scalar,
+    pub pseudonym: crate::pseudonym::Opening,
 }
 
 impl Relation {
@@ -221,6 +222,7 @@ impl Relation {
             statement: Statement::blank(shape.clone()),
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
+            pseudonym: Default::default(),
         }
     }
 }
@@ -296,6 +298,11 @@ impl ConstraintSynthesizer<Fr> for Relation {
             }
             None => Bit::FALSE,
         };
+        let shared_key = public
+            .pseudonym
+            .as_ref()
+            .map(|words| self.pseudonym.enforce(&cs, words))
+            .transpose()?;
         let mut db = crate::plan::Database::default();
         let mut prior: Vec<Prior> = vec![];
         let mut messages = vec![];
@@ -408,6 +415,10 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 .map(alloc)
                 .collect::<Result<Vec<_>>>()?;
             let holder = pair(slot.holder)?;
+            if let Some(key) = &shared_key {
+                holder[0].conditional_enforce_equal(&key.x, &live)?;
+                holder[1].conditional_enforce_equal(&key.y, &live)?;
+            }
             for w in salt
                 .iter()
                 .chain(&header)

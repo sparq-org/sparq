@@ -63,6 +63,9 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     let from = instant(r.from)?;
     let until = instant(r.until)?;
     let mut params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    if let Some(policy) = &r.checks.pseudonym {
+        params["pseudonym"] = json!({"label":policy.label,"uses":policy.uses});
+    }
     if let Some(policy) = &r.checks.signed_status {
         params["signedStatus"] = policy.json();
     }
@@ -243,6 +246,7 @@ pub(crate) fn envelope_bytes(r: &Request) -> usize {
             graph: None,
             select: None,
             commitment: [0; 32],
+            pseudonym: r.checks.pseudonym.as_ref().map(|_| [0; 32]),
             proof: vec![0; r.proof_len()],
         },
     )
@@ -255,6 +259,9 @@ pub(super) fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
         "result":{"head":{},"boolean":e.answer},
         "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":r.method(),
         "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}});
+    if let Some(n) = &e.pseudonym {
+        doc["pseudonym"] = mb(n).into();
+    }
     if let Some(g) = &e.graph {
         doc.as_object_mut().unwrap().remove("result");
         doc["resultGraph"] = g.json();
@@ -412,6 +419,8 @@ impl ReleaseSlot<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Acceptance {
     pub session: Digest,
+    /// Scoped value consumed in the same transaction as the challenge.
+    pub pseudonym: Option<Digest>,
     pub answer: bool,
     pub select: Option<crate::Select>,
     pub graph: Option<crate::Construct>,
@@ -534,6 +543,7 @@ impl StoredRequest {
             None
         };
         let mut checks = Checks {
+            pseudonym: None,
             signed_status: None,
             validity_time: stamp("validityTime")?,
             earliest_created: stamp("earliestCreated")?,
@@ -560,6 +570,15 @@ impl StoredRequest {
                 .ok_or(Error::Encoding)
         };
         let params = &doc["proofMethod"][0]["parameters"];
+        if let Some(p) = params.get("pseudonym") {
+            checks.pseudonym = Some(crate::Pseudonym {
+                label: text(&p["label"])?.into(),
+                uses: p["uses"]
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or(Error::Encoding)?,
+            });
+        }
         checks.signed_status = params
             .get("signedStatus")
             .map(|v| crate::SignedStatus::parse(v, &issuers))
@@ -705,13 +724,19 @@ impl StoredRequest {
             graph,
             proof: raw(&p["proof"]["proofValue"])?,
             commitment: digest(&p["inputCommitment"])?,
+            pseudonym: p.get("pseudonym").map(digest).transpose()?,
         };
         if presentation(r, &e) != bytes {
             return Err(Error::Encoding);
         }
         v.verify(r, &e)?;
-        store.accept_once(r.challenge, r.from, r.until)?;
+        if let Some(n) = e.pseudonym {
+            store.accept_once_with_pseudonym(r.challenge, r.from, r.until, n)?;
+        } else {
+            store.accept_once(r.challenge, r.from, r.until)?;
+        }
         Ok(Acceptance {
+            pseudonym: e.pseudonym,
             session,
             answer: e.answer,
             select: e.select,
@@ -724,10 +749,25 @@ impl StoredRequest {
 /// All verifier instances and methods must share a challenge namespace.
 pub trait AcceptOnce {
     fn accept_once(&self, challenge: Digest, from: u64, until: u64) -> Result<()>;
+
+    /// Check the window and atomically consume both previously unused values.
+    /// Share challenges with ordinary calls and pseudonyms across requests,
+    /// including across changes to the use limit or the verifier key.
+    /// Challenge-only stores refuse this mode.
+    fn accept_once_with_pseudonym(
+        &self,
+        _challenge: Digest,
+        _from: u64,
+        _until: u64,
+        _pseudonym: Digest,
+    ) -> Result<()> {
+        Err(Error::UnsupportedChecks)
+    }
 }
 
 /// Local Unix service. Supply a pre-existing private durable directory on a
-/// filesystem supporting flock and directory sync. Markers are never pruned.
+/// filesystem supporting flock, hard links and directory sync. Keep all
+/// markers and preserve hard links when backing up or restoring the store.
 #[cfg(unix)]
 pub struct DirectoryStore<'a> {
     pub path: &'a std::path::Path,
@@ -736,6 +776,29 @@ pub struct DirectoryStore<'a> {
 #[cfg(unix)]
 impl AcceptOnce for DirectoryStore<'_> {
     fn accept_once(&self, challenge: Digest, from: u64, until: u64) -> Result<()> {
+        self.record(challenge, from, until, None)
+    }
+
+    fn accept_once_with_pseudonym(
+        &self,
+        challenge: Digest,
+        from: u64,
+        until: u64,
+        pseudonym: Digest,
+    ) -> Result<()> {
+        self.record(challenge, from, until, Some(pseudonym))
+    }
+}
+
+#[cfg(unix)]
+impl DirectoryStore<'_> {
+    fn record(
+        &self,
+        challenge: Digest,
+        from: u64,
+        until: u64,
+        pseudonym: Option<Digest>,
+    ) -> Result<()> {
         use std::fs::{File, OpenOptions};
         let dir = File::open(self.path).map_err(|_| Error::Store)?;
         rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
@@ -743,21 +806,50 @@ impl AcceptOnce for DirectoryStore<'_> {
         if !(from..=until).contains(&(self.clock)()) {
             return Err(Error::Window);
         }
-        let marker = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(self.path.join(mb(&challenge)))
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    Error::Replay
-                } else {
-                    Error::Store
+        let challenge = self.path.join(mb(&challenge));
+        let conflict = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::Replay
+            } else {
+                Error::Store
+            }
+        };
+        let mut create = OpenOptions::new();
+        create.create_new(true).write(true);
+        if let Some(n) = pseudonym {
+            use std::os::unix::fs::MetadataExt;
+            if challenge.try_exists().map_err(|_| Error::Store)? {
+                return Err(Error::Replay);
+            }
+            // One name is an uncommitted reservation, reusable after a
+            // crash. Persist it before creating the second name. The one
+            // atomic link publishes both the challenge and nlink == 2.
+            let reservation = self.path.join(format!("nym-{}", mb(&n)));
+            let marker = match create.open(&reservation) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let file = File::open(&reservation).map_err(|_| Error::Store)?;
+                    if file.metadata().map_err(|_| Error::Store)?.nlink() != 1 {
+                        return Err(Error::Replay);
+                    }
+                    file
                 }
-            })?;
-        marker
-            .sync_all()
-            .and_then(|_| dir.sync_all())
-            .map_err(|_| Error::Store)
+                Err(_) => return Err(Error::Store),
+            };
+            marker
+                .sync_all()
+                .and_then(|_| dir.sync_all())
+                .map_err(|_| Error::Store)?;
+            std::fs::hard_link(&reservation, &challenge).map_err(conflict)?;
+            marker.sync_all().map_err(|_| Error::Store)?;
+        } else {
+            create
+                .open(challenge)
+                .map_err(conflict)?
+                .sync_all()
+                .map_err(|_| Error::Store)?;
+        }
+        dir.sync_all().map_err(|_| Error::Store)
     }
 }
 
@@ -817,6 +909,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
         graph: None,
         select: Some(select.clone()),
         commitment: [3; 32],
+        pseudonym: None,
         proof: vec![9; req.proof_len()],
     };
     let bytes = presentation(&req, &e);
