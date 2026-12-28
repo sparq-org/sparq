@@ -122,3 +122,10 @@
   crate: "sparq-cli"
   features: "datalog"
   test: true
+
+# `reason --profile`: tests/reason_profile_cli.rs is feature-gated. The feature-off exit 2 runs
+# in the default lane (tests/error_paths_cli.rs).
+- name: "sparq-cli (reason-profile — per-rule reasoning cost)"
+  crate: "sparq-cli"
+  features: "reason-profile"
+  test: true
