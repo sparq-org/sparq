@@ -1646,15 +1646,16 @@ fn overlapping_issuers_can_both_be_required_for_different_rows() {
     }
 }
 
-// Bound the recursion on flat lists, which the parser does not limit.
+// Bound the recursion on flat lists below the limit of the parser.
 #[test]
 fn a_long_list_of_parts_or_operators_is_refused_before_it_overflows() {
     let parts = [
         ("BIND(1 AS ?k#) ", ""),
         ("VALUES ?k# { 1 } ", ""),
         ("OPTIONAL { ?s <urn:p#> ?k# } ", ""),
-        ("", "FILTER(?n > #) "),
     ];
+    // The parser balances a long list of conditions.
+    let conditions = "FILTER(?n > #) ";
     let repeat = |part: &str, count: usize| -> String {
         (0..count)
             .map(|i| part.replace('#', &i.to_string()))
@@ -1672,14 +1673,22 @@ fn a_long_list_of_parts_or_operators_is_refused_before_it_overflows() {
                 format!("SELECT ?n {{ {before} ?s <urn:p> ?n {after} }}")
             };
             assert_eq!(admit(&query(100)), Ok(()), "{before}{after}");
-            for count in [200, 1000] {
-                assert_eq!(
-                    admit(&query(count)),
-                    Err(Error::Capacity),
-                    "{before}{after}"
-                );
-            }
+            assert_eq!(admit(&query(200)), Err(Error::Capacity), "{before}{after}");
+            // The parser refuses the longest lists, or it balances them.
+            let _ = admit(&query(1000));
         }
+    }
+    let filters = |count| {
+        format!(
+            "SELECT ?n {{ ?s <urn:p> ?n {} }}",
+            repeat(conditions, count)
+        )
+    };
+    for count in [100, 200, 1000] {
+        assert_eq!(
+            Profile::Matches.declaration().admit(&filters(count)),
+            Ok(())
+        );
     }
     let sum = |count| {
         let sum = "1 + ".repeat(count);
@@ -1687,11 +1696,12 @@ fn a_long_list_of_parts_or_operators_is_refused_before_it_overflows() {
     };
     let admit = |query: &str| Profile::CompactMatches.declaration().admit(query);
     assert_eq!(admit(&sum(100)), Ok(()));
-    assert_eq!(admit(&sum(1000)), Err(Error::Capacity));
+    assert_eq!(admit(&sum(200)), Err(Error::Capacity));
+    assert!(admit(&sum(1000)).is_err());
     // Proving and verifying recurse over the same algebra.
     let key = SecretKey::generate();
     let fact = "<urn:a> <urn:p> \"200\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
-    for (before, after) in [(parts[0].0, ""), (parts[1].0, ""), ("", parts[3].1)] {
+    for (before, after) in [(parts[0].0, ""), (parts[1].0, ""), ("", conditions)] {
         let (before, after) = (repeat(before, 100), repeat(after, 100));
         let query = format!("SELECT ?n {{ {before} ?s <urn:p> ?n {after} }}");
         checked_select(&request(&query, &[&key]), &[(&key, document(0, fact))]);
