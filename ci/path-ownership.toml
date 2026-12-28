@@ -649,3 +649,14 @@ readers = ["sparq-canon", "sparq-policy"]
 [[map]]
 pattern = "zk/sparql-evaluator/methods/guest-canon/src/profile.rs"
 crates = ["sparq-canon"]
+
+# sparq-bench's fuzz-shard guard READS this workflow file at test time, so a change
+# to it must run that crate's tests. The §4.1 `.github/` trigger used to be the whole
+# proof of that, but the required check (scripts/ci_fast_scope.py) now treats a
+# `.github/**` path as having no Rust effect UNLESS it is attributed here or on that
+# check's own full-tier list, and scripts/ci_audit_inputs.py enforces the attribution.
+# The entry is inert for ci_select itself (the trigger still wins at step 1) and it
+# matches no representative trigger path, so it weakens nothing.
+[[map]]
+pattern = ".github/workflows/differential.yml"
+crates = ["sparq-bench"]

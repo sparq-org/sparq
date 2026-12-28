@@ -12,7 +12,9 @@
 #   on the input. This audit greps every crate's src/tests/benches/build.rs for
 #   such out-of-crate reads and PROVES each one is covered:
 #     * a repo-level input  => covered by a §4.1 full-run trigger, or by a
-#       ci/path-ownership.toml `[[map]]` entry whose `crates` list names C;
+#       ci/path-ownership.toml `[[map]]` entry whose `crates` list names C. The
+#       trigger is NOT a proof under the roots the required check may treat as
+#       having no Rust effect — see _TRIGGER_IS_NOT_A_PROOF;
 #     * a sibling-crate input (path under crates/<D>/, D != C) => covered iff C
 #       is in the reverse-dependency closure of D (a change to D's dir already
 #       runs C's tests).
@@ -137,6 +139,28 @@ class Residual:
 #   crate-local (rooted at CARGO_MANIFEST_DIR), pinned by that guard's
 #   `textual_guard_reads_only_crate_local_sources` test.
 KNOWN_RESIDUALS: tuple[Residual, ...] = ()
+
+# --- roots a full-run trigger no longer proves -------------------------------
+# The required check's own selector (scripts/ci_fast_scope.py `_CI_ONLY_ROOTS`) may
+# now treat a path under these roots as having no Rust effect, because that check
+# runs no cargo-deny and no cargo-vet and reads only the handful of workflow,
+# action and script paths its own audited list names. So "it is a §4.1 full-run
+# trigger" has stopped being a PROOF that a crate read of such a path is covered:
+# the trigger still forces the full matrix in ci_select (every other workflow), but
+# ci-fast would skip the reading crate's tests. A read under these roots must
+# therefore be ATTRIBUTED in ci/path-ownership.toml like any other out-of-crate
+# input, which is what ci_fast_scope then reads to keep the path out of its inert
+# set. Everything else in the trigger table (Cargo.lock, Cargo.toml,
+# rust-toolchain*, .cargo/, ci/path-ownership.toml) is still a proof: those are on
+# ci_fast_scope's full-tier list too.
+_TRIGGER_IS_NOT_A_PROOF: tuple[str, ...] = ("deny.toml", "supply-chain/", ".github/", "scripts/")
+
+
+def _trigger_proves_coverage(path: str) -> bool:
+    for root in _TRIGGER_IS_NOT_A_PROOF:
+        if path == root.rstrip("/") or (root.endswith("/") and path.startswith(root)):
+            return False
+    return True
 
 
 # --- discovery ---------------------------------------------------------------
@@ -362,7 +386,7 @@ def audit_refs(
         if owner is None:
             # Repo-level input: trigger, then map, then ack, then FAIL.
             trig = cs._trigger_match(ref.resolved)
-            if trig is not None:
+            if trig is not None and _trigger_proves_coverage(ref.resolved):
                 res.covered.append((ref.crate, ref.resolved, "full-run trigger"))
                 continue
             verdict = None

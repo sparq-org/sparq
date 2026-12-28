@@ -218,11 +218,16 @@ jobs:
       - name: Free runner disk
         if: steps.plan.outputs.tier == 'full'
         run: ./scripts/ci-free-disk.sh
+      # PINNED. .config/nextest.toml carries a `[sparq.slow-tests]` table that nextest
+      # itself does not define and tolerates, and `profile.quick`'s `default-filter`
+      # must keep intersecting an `-E` expression. Both are properties of the runner
+      # version, so the version is pinned here and in every other job of this file
+      # rather than floating to whatever is newest on the day.
       - name: Install cargo-nextest
         if: steps.plan.outputs.tests_any == 'true'
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest
+          tool: nextest@0.9.108
       # `--profile ci` (full) = the retry policy in .config/nextest.toml and EVERY test;
       # `--profile quick` = the same retries with the `[sparq.slow-tests]` list left out.
       # A retried-then-passed test is reported FLAKY in the summary; a test failing every
@@ -234,12 +239,19 @@ jobs:
         run: >-
           cargo nextest run ${{ steps.plan.outputs.packages }}
           --profile ${{ steps.plan.outputs.profile }} --no-fail-fast -E "$FILTERSET"
+      # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
+      # feature set and then runs that crate's whole suite a second time, and every path
+      # the SAML suite is about — authentication, authorisation, access control, policy —
+      # is on the full-tier list, so a quick-tier diff cannot reach one. What the quick
+      # tier gives up is a non-auth change that breaks the crate under `authn-saml`
+      # alone; the SAML clippy leg above still builds that feature set on every tier.
+      #
       # `-E` and not the profile alone: under `--profile ci` nothing would otherwise keep
       # the slow list out of this leg, and those binaries fork real servers and must run
       # single-threaded in the dedicated step below. The expression is rendered from the
       # same `[sparq.slow-tests]` table, so there is still one list.
       - name: Tests (LWS server with the SAML suite)
-        if: steps.plan.outputs.lws_saml == 'true'
+        if: steps.plan.outputs.lws_saml_tests == 'true'
         env:
           SLOW: ${{ steps.plan.outputs.slow }}
         run: >-
@@ -430,7 +442,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest
+          tool: nextest@0.9.108
       - name: Tests (nextest)
         run: cargo nextest run $CORE_CRATES --profile ci --no-fail-fast -E 'not (binary(durable_restart) + binary(backup_restore))'
       - name: Tests (LWS server with the SAML suite)
@@ -445,12 +457,17 @@ jobs:
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
-      # Nothing here is a verdict — every one of these has its own job. This builds, and
-      # does not run, the remaining legs the gate can reach, so the `ci-fast-gate` cache
-      # this job saves covers them too and a pull request does not rebuild them cold.
+      # This job is the only saver of the `ci-fast-gate` cache, so the bucket must cover
+      # every leg the gate can reach — including clippy, whose workspace-member artefacts
+      # come from clippy-driver and are NOT the ones the test build above leaves behind.
+      # The clippy lines are byte-identical to the `lint` job's (fingerprints must match
+      # to be reused) and are the only lines here that can red: everything else only
+      # builds. The verdict for all of them is still their own job's.
       - name: Warm the required job's cache with the legs this job does not run
         if: github.ref == 'refs/heads/main'
         run: |
+          cargo clippy $CORE_CRATES --all-targets -- -D warnings
+          cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
           cargo build --profile release-fast -p sparq-conformance
           cargo test --locked -p sparq-zkrdf --no-run
           cargo test -p sparq-reason --no-run
@@ -543,7 +560,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: nextest
+          tool: nextest@0.9.108
       - name: Tests (nextest)
         run: cargo nextest run -p sparq-reason --profile ci --no-fail-fast
       - name: Doctests (nextest does not run these)

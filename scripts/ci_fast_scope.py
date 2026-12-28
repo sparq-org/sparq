@@ -11,9 +11,13 @@ ONE place decides three things, in this order:
      verdict (`role=aggregate`) — so every work output below is empty there. That is
      NOT a skip: ci-fast.yml's `ci-fast` job `needs:` every one of those jobs and
      fails unless each concluded `success` (pinned by test_ci_fast_scope.py).
-  2. RUST. Can the diff affect any Rust build or test at all? Decided from the
-     CLOSURE layer alone (no crate is changed and none is affected), so a prose /
-     orchestration / deploy-only diff pays no toolchain, no cache and no cargo.
+  2. RUST. Can the diff affect any Rust build or test at all? Decided from PATHS and
+     the CLOSURE layer alone (no crate is changed and none is affected), so a prose,
+     orchestration, deploy-only or CI-only diff pays no toolchain, no cache and no
+     cargo. CI-only means a `.github/**`, `scripts/**`, `deny.toml` or
+     `supply-chain/**` path proven to be read neither by this job nor by any crate —
+     see `_CI_ONLY_ROOTS`, which is this file's own narrower view of a trigger table
+     `ci_select` keeps wide for every other workflow.
   3. TIER. `full` for the audited `_FULL_TIER` path list below and for every
      uncertainty; `quick` otherwise. `quick` tests the DIRECTLY CHANGED crates;
      `full` tests everything affected that this check tests today.
@@ -64,12 +68,14 @@ DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf"}
 # A `/**` suffix is a directory prefix (the directory itself or anything under it);
 # a `*` elsewhere is an fnmatch wildcard; any other entry is an exact repo path.
 #
-# ALSO-COVERED-ELSEWHERE: `vendor/`, `.cargo/`, `.github/`, `scripts/`,
-# `ci/path-ownership.toml`, `Cargo.toml`, `Cargo.lock` and `rust-toolchain*` are
-# already `ci_select._FULL_TRIGGERS`, so the selector returns mode=full for them and
-# `plan()` maps that to tier=full on its own. They are STILL named here: this list is
-# the statement of record for what the required check will not narrow, and it must not
-# depend on another file's trigger table staying as wide as it is today.
+# ALSO-COVERED-ELSEWHERE: `vendor/`, `.cargo/`, `ci/path-ownership.toml`, `Cargo.toml`,
+# `Cargo.lock` and `rust-toolchain*` are already `ci_select._FULL_TRIGGERS`, so the
+# selector returns mode=full for them and `plan()` maps that to tier=full on its own.
+# They are STILL named here: this list is the statement of record for what the required
+# check will not narrow, and it must not depend on another file's trigger table staying
+# as wide as it is today. The `.github/**` and `scripts/**` entries below are the
+# opposite case — the trigger table is WIDER than this check needs, and these entries
+# are the whole of what this check keeps from those roots (see _CI_ONLY_ROOTS).
 # ---------------------------------------------------------------------------
 _FULL_TIER: list[tuple[str, str]] = [
     # -- the storage substrate every evaluator and server reads ---------------
@@ -131,14 +137,62 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("vendor/**", "a vendored crate is built into the graph the whole workspace resolves"),
     # -- the selection itself, and the runner config it drives ---------------
     (".github/workflows/ci-fast.yml", "the required check's own definition"),
+    (".github/actions/zk-exact-setup/**", "the local action a step of this job runs"),
     ("scripts/ci_fast_scope.py", "this selector"),
     ("scripts/ci_select.py", "the affected-set selector underneath"),
-    ("scripts/ci_exact_evaluator_paths.py", "the evaluator-leg selector"),
+    ("scripts/ci_exact_evaluator_*.py", "the evaluator-leg selector and its evidence writer"),
     ("scripts/ci_audit_inputs.py", "the out-of-crate-input audit the selection rests on"),
     ("scripts/unsafe-gate.py", "the unsafe register and count ratchet"),
+    ("scripts/fetch-conformance.sh", "the pinned W3C suite fetch the ratchet reads"),
+    ("scripts/ci-free-disk.sh", "the disk the full tier's build needs"),
+    ("scripts/lib/fetch-retry.sh", "the retry helper that fetch sources"),
+    ("scripts/tests/test_ci_exact_evaluator_paths.py", "a wiring test this job runs"),
+    ("scripts/tests/_workflow_trigger_paths.py", "that wiring test's own helper module"),
     ("ci/path-ownership.toml", "the ownership map the selection reads"),
     (".config/nextest.toml", "the test-runner profiles, including the slow list"),
 ]
+
+# ---------------------------------------------------------------------------
+# THE CI-ONLY ROOTS. `.github/**`, `scripts/**`, `deny.toml` and `supply-chain/**` are
+# unconditional full-run triggers in `ci_select._FULL_TRIGGERS`, which this file leaves
+# exactly as it is — every other workflow reads that table. For THIS check they are
+# over-broad: a workflow- or script-only pull request is the commonest no-Rust change
+# after prose, and almost nothing under those roots is read by this job or by any crate.
+# `deny.toml` and `supply-chain/**` are cargo-deny and cargo-vet configuration; this job
+# runs neither (supply-chain.yml does, on its own trigger).
+#
+# A path under one of these roots has no Rust effect for this check when ALL of:
+#   1. it is not on `_FULL_TIER` above, which names this workflow, the local action a
+#      step of it runs, every script it runs plus what those import, and the nextest
+#      config. test_ci_fast_scope.py re-derives that set FROM ci-fast.yml and reds if a
+#      step ever runs a script the list omits, so the list cannot silently fall behind;
+#   2. no crate reads it. A crate read of a path under these roots must be declared in
+#      ci/path-ownership.toml, and scripts/ci_audit_inputs.py no longer accepts "it is a
+#      full-run trigger" as the proof for them — an undeclared read is a finding. A
+#      declared path is NOT inert here, so the check keeps running everything for it;
+#   3. nothing about the path is uncertain: a `safe = true` verdict is the map's own
+#      proof of inertness, any other verdict, any reader and any error means full.
+# ---------------------------------------------------------------------------
+_CI_ONLY_ROOTS = ("deny.toml", "supply-chain/", ".github/", "scripts/")
+
+
+def _under_ci_only_root(path: str) -> bool:
+    return any(path == root.rstrip("/") or path.startswith(root) if root.endswith("/")
+               else path == root for root in _CI_ONLY_ROOTS)
+
+
+def ci_only_inert(path: str, map_entries: list[dict]) -> bool:
+    """Is `path` a CI-only path proven to leave every Rust build and test here alone?
+
+    Fail-closed in every direction: a path outside the roots, on the full-tier list,
+    attributed to a crate, or carrying an additional reader is NOT inert.
+    """
+    if not _under_ci_only_root(path) or full_tier_match(path) is not None:
+        return False
+    verdict = ci_select.apply_ownership_map(path, map_entries)
+    if verdict is not None and verdict[0] != "safe":
+        return False
+    return not ci_select.additional_readers(path, map_entries)
 
 
 def full_tier_match(path: str) -> str | None:
@@ -235,8 +289,16 @@ def plan(root: Path = ROOT) -> Plan:
         paths = _diff_paths(root)
         if not paths:
             return Plan("gate", "full", True, "empty diff: everything runs")
-        forced = next(((p, why) for p in paths if (why := full_tier_match(p))), None)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
+        # CI-ONLY paths come off the diff FIRST (see _CI_ONLY_ROOTS): each one is proven
+        # to be read neither by this job nor by any crate, so it changes no Rust build or
+        # test here. Dropping them before the selector also stops one of them widening a
+        # mixed diff to the full tier through `ci_select`'s broader trigger table.
+        paths = [p for p in paths if not ci_only_inert(p, ownership)]
+        if not paths:
+            return Plan("gate", "none", False,
+                        "no Rust effect: only CI paths this job and every crate ignore")
+        forced = next(((p, why) for p in paths if (why := full_tier_match(p))), None)
         # The NO-RUST decision comes first and reads PATHS ONLY — `classify_change`
         # takes no cargo metadata by design — so a prose / orchestration / deploy-only
         # diff never reaches `cargo metadata` and the job installs no toolchain, restores
@@ -327,7 +389,11 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         # The slow list as a filterset, for a leg that has no `filterset` of its own.
         "slow": slow_filterset(root),
         # Legs with their own command line, each keyed on one crate as today.
+        # The SAML CLIPPY leg builds the second feature set on either tier; the SAML TEST
+        # leg repeats the whole sparq-lws-core suite under it and is full-tier only —
+        # every path the SAML suite is about is itself on the full-tier list.
         "lws_saml": str("sparq-lws-core" in scope).lower(),
+        "lws_saml_tests": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "merkle": str("sparq-merkle-suite" in scope).lower(),
         "zkrdf": str("sparq-zkrdf" in scope).lower(),

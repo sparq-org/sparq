@@ -263,8 +263,22 @@ class AuditUnitTests(unittest.TestCase):
         self.assertTrue(any("UNMAPPED" in f for f in r.findings))
 
     def test_trigger_path_is_covered(self):
-        r = self._audit([_ref("crate-a", "scripts/gen.sh")], [])
+        r = self._audit([_ref("crate-a", "Cargo.lock")], [])
         self.assertTrue(r.ok, r.findings)
+
+    def test_a_trigger_the_required_check_may_narrow_is_not_a_proof(self):
+        """`.github/**`, `scripts/**`, `deny.toml` and `supply-chain/**` force the full
+        matrix here but may count as having no Rust effect for the one required check
+        (scripts/ci_fast_scope.py), so a crate read of one must be ATTRIBUTED — that
+        attribution is also what keeps the path out of that check's inert set."""
+        for path in ("scripts/gen.sh", ".github/workflows/x.yml", "deny.toml",
+                     "supply-chain/audits.toml"):
+            with self.subTest(path):
+                r = self._audit([_ref("crate-a", path)], [])
+                self.assertFalse(r.ok)
+                self.assertTrue(any("UNMAPPED" in f for f in r.findings), r.findings)
+                attributed = [{"pattern": path, "crates": ["crate-a"]}]
+                self.assertTrue(self._audit([_ref("crate-a", path)], attributed).ok)
 
     def test_cross_crate_read_in_closure_is_covered(self):
         # crate-b reads a file inside crate-c; b in closure(c) -> covered.

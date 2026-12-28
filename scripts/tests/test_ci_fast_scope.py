@@ -141,6 +141,11 @@ class Plan(unittest.TestCase):
             ".github/workflows/ci-fast.yml", "scripts/ci_fast_scope.py",
             "scripts/ci_select.py", "scripts/ci_exact_evaluator_paths.py",
             "scripts/ci_audit_inputs.py", "scripts/unsafe-gate.py",
+            "scripts/fetch-conformance.sh", "scripts/ci-free-disk.sh",
+            "scripts/lib/fetch-retry.sh", "scripts/ci_exact_evaluator_evidence.py",
+            "scripts/tests/test_ci_exact_evaluator_paths.py",
+            "scripts/tests/_workflow_trigger_paths.py",
+            ".github/actions/zk-exact-setup/action.yml",
             "ci/path-ownership.toml", ".config/nextest.toml",
         }
         for path in sorted(samples):
@@ -176,7 +181,7 @@ class Plan(unittest.TestCase):
                 self.assertEqual(self.plan(base=base).tier, "full")
 
     def test_shared_and_unowned_paths_run_everything(self):
-        for path in (".github/workflows/x.yml", "scripts/x.py", "Cargo.lock", "unowned/file",
+        for path in ("Cargo.lock", "unowned/file",
                      "crates/leaf/Cargo.toml", "vendor/shim/src/lib.rs"):
             with self.subTest(path):
                 self.setUp()
@@ -210,6 +215,57 @@ class Plan(unittest.TestCase):
         p = self.plan()
         self.assertEqual((p.tier, p.rust), ("quick", True))
         self.assertEqual(p.changed, ["leaf"])
+
+    # -- CI-only paths ---------------------------------------------------------
+    def test_a_workflow_or_script_only_diff_needs_no_cargo_either(self):
+        """The commonest no-Rust change after prose: nothing here is read by this job
+        (its own list names what is) or by any crate (the input audit enforces that)."""
+        self.make_merge(".github/workflows/pages.yml", ".github/dependabot.yml",
+                        "scripts/release-notes.py", "scripts/tests/test_path_ownership.py",
+                        "deny.toml", "supply-chain/audits.toml")
+        with patch.object(ci_select, "load_metadata",
+                          side_effect=AssertionError("cargo metadata was called")):
+            p = self.plan()
+        self.assertEqual((p.tier, p.rust, p.role), ("none", False, "gate"))
+
+    def test_a_ci_only_path_does_not_widen_a_diff_that_changed_one_crate(self):
+        self.make_merge("crates/engine/src/lib.rs", ".github/workflows/pages.yml",
+                        "scripts/release-notes.py")
+        p = self.plan()
+        self.assertEqual((p.tier, p.changed), ("quick", ["engine"]))
+
+    def test_a_ci_path_the_gate_itself_runs_is_never_inert(self):
+        for path in (".github/workflows/ci-fast.yml", "scripts/ci_select.py",
+                     "scripts/fetch-conformance.sh", "scripts/ci-free-disk.sh",
+                     ".github/actions/zk-exact-setup/action.yml",
+                     "scripts/tests/test_ci_exact_evaluator_paths.py"):
+            with self.subTest(path):
+                self.assertFalse(ci_fast_scope.ci_only_inert(path, []))
+
+    def test_a_ci_path_a_crate_reads_is_never_inert(self):
+        """The audit forces the attribution; this is the half that honours it. Without
+        it the reading crate's tests would be skipped by the one required check."""
+        attributed = [{"pattern": ".github/workflows/differential.yml",
+                       "crates": ["sparq-bench"]}]
+        reader = [{"pattern": "scripts/shard.py", "readers": ["sparq-bench"]}]
+        self.assertFalse(ci_fast_scope.ci_only_inert(
+            ".github/workflows/differential.yml", attributed))
+        self.assertFalse(ci_fast_scope.ci_only_inert("scripts/shard.py", reader))
+        # ...and the same path with nothing declared about it is inert.
+        self.assertTrue(ci_fast_scope.ci_only_inert(".github/workflows/differential.yml", []))
+
+    def test_the_real_ownership_map_keeps_every_declared_ci_read_out_of_the_inert_set(self):
+        """Against the real repo: the audit's findings and this file's inert set are two
+        views of one declaration, so every attributed CI path must fail `ci_only_inert`."""
+        entries = ci_select.load_ownership_map(
+            str(ci_fast_scope.ROOT / "ci/path-ownership.toml"))
+        declared = [e["pattern"] for e in entries
+                    if (e.get("crates") or e.get("readers"))
+                    and ci_fast_scope._under_ci_only_root(e["pattern"])]
+        self.assertTrue(declared, "no CI path is attributed to a crate; the audit says one is")
+        for pattern in declared:
+            with self.subTest(pattern):
+                self.assertFalse(ci_fast_scope.ci_only_inert(pattern, entries))
 
     # -- outputs ---------------------------------------------------------------
     def test_outputs_are_written_for_every_gated_step(self):
@@ -378,6 +434,91 @@ class Wiring(unittest.TestCase):
         for command in ("-p sparq-conformance", "-p sparq-zkrdf", "-p sparq-reason"):
             with self.subTest(command):
                 self.assertIn(command, warm["run"])
+        # clippy's workspace-member artefacts come from clippy-driver, so the test build
+        # above leaves none behind: every clippy line the gate can run must be warmed by
+        # the same command the `lint` job uses, or the fingerprints will not match.
+        lint_clippy = [s["run"].strip() for s in self.jobs["lint"]["steps"]
+                       if str(s.get("run", "")).strip().startswith("cargo clippy")]
+        self.assertTrue(lint_clippy)
+        for command in lint_clippy:
+            if "sparq-reason" in command:  # the gate never lints it; test-reason does
+                continue
+            with self.subTest(command):
+                self.assertIn(command, warm["run"])
+
+    def test_the_full_tier_list_names_every_script_and_action_this_job_runs(self):
+        """DERIVED FROM THE WORKFLOW, so the audited list cannot fall behind it: a step
+        that starts running a new script makes this red until the list names the script
+        (or the gate would treat a change to it as having no Rust effect)."""
+        referenced: set[str] = set()
+        actions: set[str] = set()
+        for step in self.gate["steps"]:
+            uses = str(step.get("uses", ""))
+            if uses.startswith("./"):
+                actions.add(uses[2:])
+            run = str(step.get("run", ""))
+            # `-m unittest discover -s scripts/tests -p 'x.py'` names one file, not a dir.
+            for directory, pattern in re.findall(r"-s\s+(scripts/\S+)\s+-p\s+'([^']+)'", run):
+                referenced.add(f"{directory}/{pattern}")
+                run = run.replace(directory, "")
+            referenced.update(re.findall(r"\bscripts/[\w./-]*\w", run))
+        # ...and whatever those scripts SOURCE, CALL or IMPORT (a mention in a comment or
+        # in a path list is not a gate input, so the patterns are the call forms only).
+        pending, seen = sorted(referenced), set()
+        while pending:
+            script = pending.pop()
+            if script in seen:
+                continue
+            seen.add(script)
+            path = ci_fast_scope.ROOT / script
+            if not path.is_file():
+                continue
+            body = path.read_text(encoding="utf-8", errors="replace")
+            found = {m for groups in re.findall(
+                r"""(?x)
+                    (?:^|\s)(?:source|\.)\s+"?[^"\s]*?(scripts/[\w./-]+)
+                  | (?:python3?|bash|sh)\s+"?(scripts/[\w./-]+)
+                  | (?:^|\s)\./(scripts/[\w./-]+)""", body, re.MULTILINE)
+                for m in groups if m}
+            for name in re.findall(r"^\s*(?:import|from) (\w+)", body, re.MULTILINE):
+                for candidate in (path.parent / f"{name}.py",
+                                  ci_fast_scope.ROOT / f"scripts/{name}.py"):
+                    if candidate.is_file():
+                        found.add(str(candidate.relative_to(ci_fast_scope.ROOT)))
+            referenced |= found
+            pending.extend(sorted(found - seen))
+        # A path the workflow names but that is not on disk is a broken step, not a
+        # selection question, so only real files are asserted on here.
+        referenced = {p for p in referenced if (ci_fast_scope.ROOT / p).is_file()}
+        self.assertIn("scripts/ci_fast_scope.py", referenced)  # the derivation found work
+        self.assertIn("scripts/lib/fetch-retry.sh", referenced)  # ...transitively, too
+        for path in sorted(referenced) + [f"{a}/action.yml" for a in sorted(actions)]:
+            with self.subTest(path):
+                self.assertIsNotNone(
+                    ci_fast_scope.full_tier_match(path),
+                    f"{path} is run by the gate but is not on the full-tier list")
+
+    def test_the_test_runner_version_is_pinned_wherever_it_is_installed(self):
+        """.config/nextest.toml carries a table nextest does not define and a profile
+        whose default-filter must intersect `-E`; both are version properties."""
+        tools = [s["with"]["tool"] for job in self.jobs.values() for s in job["steps"]
+                 if "install-action" in str(s.get("uses", ""))
+                 and "nextest" in str(s.get("with", {}).get("tool", ""))]
+        self.assertTrue(tools)
+        self.assertEqual(len(set(tools)), 1, f"the runner version differs between jobs: {tools}")
+        self.assertRegex(tools[0], r"^nextest@\d+\.\d+\.\d+$")
+
+    def test_the_saml_test_leg_is_full_tier_only(self):
+        """It recompiles sparq-lws-core under a second feature set and repeats its whole
+        suite; every path the SAML suite is about is on the full-tier list already."""
+        step = next(s for s in self.gate["steps"]
+                    if s.get("name") == "Tests (LWS server with the SAML suite)")
+        self.assertEqual(step["if"], "steps.plan.outputs.lws_saml_tests == 'true'")
+        quick = ci_fast_scope.outputs(
+            ci_fast_scope.Plan("gate", "quick", True, "", ["sparq-lws-core"], ["sparq-lws-core"]))
+        full = ci_fast_scope.outputs(
+            ci_fast_scope.Plan("gate", "full", True, "", ["sparq-lws-core"], ["sparq-lws-core"]))
+        self.assertEqual((quick["lws_saml_tests"], full["lws_saml_tests"]), ("false", "true"))
 
     def test_the_core_crate_set_cannot_drift_from_the_selector(self):
         env = self.workflow["env"]["CORE_CRATES"].split()
