@@ -7,6 +7,7 @@ use crate::{
     codegen,
     credential::{Credential, SuiteEncoder},
     credential_pq::{self, PqCredential, PqPolicy},
+    envelope_policy::TrustMember,
     interp::{self, EncodeTerm},
     lower::lower,
     plan::{CommitmentHash, EnvelopeFeatures, Plan},
@@ -728,8 +729,9 @@ impl Compiler {
         )
     }
 
-    /// Verify the statement, then apply the verifier's decision to every open
-    /// credential's signing key in slot order, including repeated keys. Listed
+    /// Verify the statement, then apply the verifier's decision to the issuer,
+    /// the verification method and the key of every open credential in slot
+    /// order, including repeated ones. The proof binds each of them. Listed
     /// and digest-pinned requests enforce membership without calling `accept`.
     pub fn verify_with_issuer_decision(
         &self,
@@ -738,16 +740,20 @@ impl Compiler {
         expected_audience: &Identifier,
         store: &dyn ChallengeStore,
         now: impl Fn() -> u64,
-        accept: impl FnOnce(&[sparq_zk::sig::PublicKey]) -> bool,
+        accept: impl FnOnce(&[TrustMember]) -> bool,
     ) -> Result<Answer, Error> {
         self.verify_data(request, presentation, expected_audience, store, now, || {
             if request.issuer_policy() == &IssuerPolicy::Open {
-                let keys: Vec<_> = presentation
-                    .revealed_signatures
-                    .iter()
-                    .map(|s| s.key)
-                    .collect();
-                if !accept(&keys) {
+                let signers = presentation.revealed_signatures.iter().map(|s| {
+                    let issuer = s.identifiers.issuer.clone();
+                    Ok(TrustMember {
+                        issuer: issuer
+                            .ok_or_else(|| Error::Invalid("open issuer disclosure".into()))?,
+                        verification_method: s.identifiers.verification_method.clone(),
+                        key: s.key,
+                    })
+                });
+                if !accept(&signers.collect::<Result<Vec<_>, Error>>()?) {
                     return Err(Error::Invalid("open issuer decision rejected".into()));
                 }
             }

@@ -293,6 +293,9 @@ impl Request {
         quad_bounds: Option<&[u32]>,
         table_rows: Option<&[u32]>,
     ) -> Result<Self, Error> {
+        let entries = members.iter();
+        let entries = entries.map(|m| (&m.issuer, &m.verification_method, m.key));
+        crate::revealed::check_methods(&entries.collect::<Vec<_>>())?;
         let leaves = members
             .iter()
             .map(crate::ecdsa::TrustMember::digest)

@@ -1795,8 +1795,8 @@ fn round_trip(name: &str, expected: Answer, issuers: IssuerPolicy) {
                     &audience,
                     &store,
                     || now,
-                    |keys| {
-                        assert_eq!(keys, [f.credentials[0].issuer]);
+                    |signers| {
+                        assert_eq!(signers, [f.credentials[0].trust_member().unwrap()]);
                         decision.expect("issuer decision before proof verification")
                     },
                 )
