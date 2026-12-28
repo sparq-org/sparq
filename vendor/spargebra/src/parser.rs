@@ -2187,7 +2187,9 @@ parser! {
             i("VALUES") _ p:DataBlock() { Some(p) } /
             { None }
 
-        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:(Update_item() ** (";" _))  ( ";" _)? { u.into_iter().flatten().collect() }
+        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:(Update_item() ** Update_separator())  Update_separator()? { u.into_iter().flatten().collect() }
+        // VERSION stays an error here: the engine reads labels from the first prologue only.
+        rule Update_separator() = ";" _ (BaseDecl() _ / PrefixDecl() _)* {}
         rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ { u }
         rule Update_clear() = {
             state.used_bnodes.clear();

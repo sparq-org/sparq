@@ -477,3 +477,13 @@ tests here run those on a thread with a larger stack. Release builds are within 
 `tests/size_limits.rs` covers each limit, the shapes on both sides of it, nested
 constructs and long lists that must be read in time, and ordinary long requests that
 must still parse.
+
+## 18. A prologue before each update operation
+
+`Update ::= Prologue ( Update1 ( ';' Update )? )?` ([SPARQL 1.1, rule 29](https://www.w3.org/TR/sparql11-query/#rUpdate))
+is recursive, so `PREFIX` and `BASE` may come before every operation and after
+the last `;`. Upstream reads one prologue, at the start of the request. A later
+declaration adds to the earlier ones or replaces them. A later `VERSION`
+(SPARQL 1.2) is still a syntax error: `sparq-engine` checks the labels of the
+first prologue only, and must not run a request whose version it has not seen.
+`tests/update_prologue.rs` covers it.
