@@ -20,7 +20,7 @@ pub(super) fn meta(key: &str) -> ResourceMeta {
 pub(super) struct Directory(pub(super) std::path::PathBuf);
 
 impl Directory {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self::saved(&Graph::load_str("", "ntriples").unwrap())
     }
 

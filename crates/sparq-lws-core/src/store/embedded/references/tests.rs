@@ -4,6 +4,7 @@ use super::*;
 use crate::store::history::{TrashFields, VersionFields};
 use crate::store::{CompositeStore, InMemoryBlobStore, Store};
 use bytes::Bytes;
+use oxrdf::NamedNode;
 
 const ROOT: &str = "https://pod.example/";
 const DOCS: [&str; 3] = [
@@ -181,6 +182,15 @@ async fn the_index_answers_as_a_search_of_every_graph_does() {
     assert!(named > 500 && absent > 500, "{named} named, {absent} not");
 }
 
+/// The reading for references, and the graphs forked to evaluate writes, since last asked.
+async fn counted(client: &EmbeddedSparqClient) -> (Read, usize) {
+    let taken = client.dispatch(|_| {
+        let forks = NAMED_GRAPH_FORKS.with(|count| count.replace(0));
+        Ok((READ.with(|read| read.take()), forks))
+    });
+    taken.await.unwrap()
+}
+
 /// Counts work, not time: the graphs read for references and the graphs forked by ordinary
 /// writes are the same in a small store and a large one.
 #[tokio::test]
@@ -194,12 +204,6 @@ async fn overwrites_and_deletes_do_the_same_index_work_in_any_store() {
             } else {
                 EmbeddedSparqClient::over(Graph::open(&dir.0).unwrap().fork()).unwrap()
             };
-            let counted = || {
-                client.dispatch(|_| {
-                    let forks = NAMED_GRAPH_FORKS.with(|count| count.replace(0));
-                    Ok((GRAPHS_READ.with(|count| count.replace(0)), forks))
-                })
-            };
             let store = CompositeStore::new(client.clone(), InMemoryBlobStore::new());
             let write = |body: &'static str| {
                 store.write(DOCS[0], Bytes::from_static(body.as_bytes()), "text/plain")
@@ -209,34 +213,34 @@ async fn overwrites_and_deletes_do_the_same_index_work_in_any_store() {
                 .await
                 .unwrap();
             write("first").await.unwrap();
-            counted().await.unwrap();
+            counted(&client).await;
             // The first question reads the store, once.
             write("second").await.unwrap();
-            let (read, _) = counted().await.unwrap();
-            assert!(read >= size, "{read} graphs read in a store of {size}");
+            let (read, _) = counted(&client).await;
+            assert!(read.graphs >= size, "{read:?} in a store of {size}");
             write("third").await.unwrap();
-            let overwrite = counted().await.unwrap();
-            assert!(overwrite.0 > 0, "an overwrite is followed");
+            let overwrite = counted(&client).await;
+            assert!(overwrite.0.graphs > 0, "an overwrite is followed");
             store.delete(DOCS[0], Some(ROOT)).await.unwrap();
-            let delete = counted().await.unwrap();
+            let delete = counted(&client).await;
             let child = Bytes::from_static(b"<urn:s> <urn:p> 1 .");
             store
                 .create_in_container(ROOT, DOCS[2], child, "text/turtle")
                 .await
                 .unwrap();
-            let create = counted().await.unwrap();
+            let create = counted(&client).await;
             let line = Bytes::from_static(b"<urn:s> <urn:p> <urn:o> .\n");
             store.append(DOCS[2], line).await.unwrap();
-            let append = counted().await.unwrap();
+            let append = counted(&client).await;
             // Replacing the document also reclaims what was appended to it.
             store
                 .write(DOCS[2], Bytes::from_static(b""), "text/turtle")
                 .await
                 .unwrap();
-            let replace = counted().await.unwrap();
+            let replace = counted(&client).await;
             let work_here = [overwrite, delete, create, append, replace];
             for (reads, forks) in work_here {
-                assert!(reads < 32 && forks < 32, "{work_here:?}");
+                assert!(reads.graphs < 32 && forks < 32, "{work_here:?}");
             }
             work.push(work_here);
 
@@ -258,4 +262,53 @@ async fn overwrites_and_deletes_do_the_same_index_work_in_any_store() {
         }
         assert_eq!(work[0], work[1], "durable: {durable}");
     }
+}
+
+/// Nor does that work depend on the size of a graph a write changes: a container with many
+/// members, or the list of the keys being reclaimed.
+#[tokio::test]
+async fn a_large_changed_graph_is_neither_read_nor_copied_for_references() {
+    let mut work = Vec::new();
+    for size in [8, 512] {
+        let dir = Directory::empty();
+        let client = dir.open();
+        client.put_meta(ROOT, meta("root")).await.unwrap();
+        // The first question builds the index.
+        assert!(client.begin_reclaim("reclaimed").await.unwrap());
+        let mut grow = String::new();
+        for i in 0..size {
+            let (root, reclaiming) = (sparql::iri(ROOT).unwrap(), sparql::RECLAIMING);
+            grow.push_str(&format!(
+                "GRAPH {root} {{ {root} <{}> <{ROOT}member/{i}> }} \
+                 GRAPH <{reclaiming}> {{ <{reclaiming}> <{}> \"k{i}\" }} ",
+                sparql::LDP_CONTAINS,
+                sparql::p_reclaiming(),
+            ));
+        }
+        let held = client.dispatch(move |graph| {
+            commit(graph, &format!("INSERT DATA {{ {grow} }}"), "grow")?;
+            Ok([ROOT, sparql::RECLAIMING].map(|name| {
+                let name = NamedNode::new_unchecked(name).into();
+                graph.named_graph(&name).unwrap().len()
+            }))
+        });
+        assert!(held.await.unwrap().iter().all(|held| *held > size));
+        counted(&client).await;
+
+        client.create_child(ROOT, DOCS[0], meta("a")).await.unwrap();
+        let create = counted(&client).await;
+        assert_eq!(create.0.graphs, 1, "only the new record names bytes");
+        client.end_reclaim("reclaimed").await.unwrap();
+        let end_reclaim = counted(&client).await;
+        assert_eq!(end_reclaim.0, Read::default());
+        work.push([create, end_reclaim]);
+
+        // The container's own bytes are found, before and after, without a copy of it.
+        client.replace_meta(ROOT, meta("root2")).await.unwrap();
+        let (own, _) = counted(&client).await;
+        assert_eq!((own.graphs, own.copies), (2, 0));
+        assert!(client.begin_reclaim("root").await.unwrap());
+        assert!(!client.begin_reclaim("root2").await.unwrap());
+    }
+    assert_eq!(work[0], work[1]);
 }
