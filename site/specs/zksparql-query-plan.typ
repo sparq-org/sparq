@@ -628,14 +628,18 @@ _Read widths_ raise datatype to 64 and language to 16. Refuse a width above 8192
 Refuse a lexical operand, sort key or order key (@sec-plan-release) that can hold the name of a credential or issuer graph. Sources of such names are a selector variable, except of a Graph with g = C, a PathReach of `*` or `?` over g = C without seed and origins and, if the predicate can be `vcq:verifiedIssuer`, the subject of an XScan or PathNegated with g = C or of a GraphScan with a variable or `vcq:verifiedIssuers` as selector. A variable that Compute binds counts as holding such a name if any variable of its expression can.
 Refuse a constant wider than (256, 256, 128) that can reach a read site with column 2³² − 1 (#rref("PLAN-45")).
 
-#rid("PLAN-41") The planner MUST append to the folded list, in ascending order, each other term parameter that satisfies the first condition or the three others.
+#rid("PLAN-41") The planner MUST append to the folded list, in ascending order, each other term parameter that is a _marked constant_ or satisfies all three conditions.
 
-- It is an invalid `xsd:string` or a valid `xsd:dateTimeStamp`, and a comparison, IN, connective or condition reads it, also through IF or COALESCE.
 - It belongs to Values, Extend, a seed of `*` or `?` or a Compute Term or branch.
 - It is wider than (65, 41, 1), or than (65, 53, 16) for a lone Compute Term of class byte 6.
 - Its value can reach an operand that a later node reads.
 
 Values pass through each aggregate to its output. If a needed column is in the schema of a node but in that of none of its inputs, and the node does not bind it, all columns of the inputs count. An operand variable outside the input of the reading node reads nothing. Comparisons, connectives, IN, isNUMERIC, conditions, totals, extrema and lexical operations read their operands, unlike Ordered, Concat and Membership.
+
+The condition of a Filter or LeftJoin #dfn[hides errors], and so do the operands of an And or Or that hides them. No other expression does. A constant read through IF or COALESCE is read as their result is. A #dfn[marked constant] is one of these.
+
+- An invalid `xsd:string` or valid `xsd:dateTimeStamp` that is an operand of a comparison or IN, except an operand of an ordering with an exact tree and, where the comparison or IN hides errors, an invalid `xsd:string` operand of `=` or IN and any operand of `=` with an exact tree
+- An invalid `xsd:string` read as an effective boolean value
 
 = Release record <sec-plan-release>
 
