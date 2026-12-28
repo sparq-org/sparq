@@ -988,28 +988,35 @@ mod tests {
         };
         let opened = two.sealed.open(k_read, &scope).unwrap();
         let plain = opened.commit().unwrap().encode();
-        let mut again = two.clone();
-        again.sealed.commit = seal_object(k_read, &context, &ObjectId::random(), &plain).unwrap();
-        assert_ne!(again.sealed.id().unwrap(), two.sealed.id().unwrap());
         admit(&mut b, &one);
-        admit(&mut b, &again);
-        let three = update(&mut b, "INSERT DATA { <urn:s> <urn:p> 3 }");
-        admit(&mut b, &two);
 
-        let commits = [one, two, again, three];
-        // Which of two ids is settled first can also depend on the order in a hash map.
-        for order in (0..256).cycle().take(4 * 256) {
-            let order = [order % 4, order / 4 % 4, order / 16 % 4, order / 64];
-            if (0..4).any(|i| !order.contains(&i)) {
-                continue;
+        // Which of two ids is settled first can depend on which one is lower.
+        for lower in [true, false] {
+            let id = |record: &CommitRecord| record.sealed.id().unwrap();
+            let mut again = two.clone();
+            while id(&again) == id(&two) || (id(&again) < id(&two)) != lower {
+                let object = ObjectId::random();
+                again.sealed.commit = seal_object(k_read, &context, &object, &plain).unwrap();
             }
-            let mut c = keys.open(MemoryStore::default());
-            order.iter().for_each(|i| admit(&mut c, &commits[*i]));
-            for _ in 0..2 {
-                assert_eq!(c.graph().len(), 3, "{order:?}");
-                assert_eq!(c.frontier(), b.frontier(), "{order:?}");
-                assert!(c.gaps().is_empty(), "{order:?}");
-                c = keys.open(c.store.clone());
+            let mut b = keys.open(b.store.clone());
+            admit(&mut b, &again);
+            let three = update(&mut b, "INSERT DATA { <urn:s> <urn:p> 3 }");
+            admit(&mut b, &two);
+
+            let commits = [&one, &two, &again, &three];
+            for order in 0..256 {
+                let order = [order % 4, order / 4 % 4, order / 16 % 4, order / 64];
+                if (0..4).any(|i| !order.contains(&i)) {
+                    continue;
+                }
+                let mut c = keys.open(MemoryStore::default());
+                order.iter().for_each(|i| admit(&mut c, commits[*i]));
+                for _ in 0..2 {
+                    assert_eq!(c.graph().len(), 3, "{order:?}");
+                    assert_eq!(c.frontier(), b.frontier(), "{order:?}");
+                    assert!(c.gaps().is_empty(), "{order:?}");
+                    c = keys.open(c.store.clone());
+                }
             }
         }
     }
