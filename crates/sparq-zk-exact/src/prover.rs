@@ -6,7 +6,7 @@ mod msm;
 mod ntt;
 
 use crate::{artifacts::Template, relation::Relation, Approved, Error, Result};
-use ark_bn254::{Bn254, Fr};
+use ark_bn254::{Bn254, Fr, G1Projective, G2Projective};
 use ark_ec::CurveGroup;
 use ark_ff::Field;
 use ark_groth16::{Groth16, Proof, ProvingKey};
@@ -170,6 +170,67 @@ impl Prover {
                 })
             }
         }
+    }
+}
+
+/// The sums that one of several proving parties computes from its additive
+/// share of the assignment.
+pub(crate) struct Sums {
+    pub a: G1Projective,
+    pub b1: G1Projective,
+    pub b2: G2Projective,
+    /// The private wires and the quotient. Mask it before it leaves the party.
+    pub c: G1Projective,
+}
+
+impl Prover {
+    /// The tables for [`Prepared::sums`], also without the fast prover.
+    pub(crate) fn tables(&self, key: &Approved) -> Result<Arc<Prepared>> {
+        match self {
+            Self::Portable(p) => Ok(p.clone()),
+            Self::Arkworks => match Self::portable(&key.template, &key.pk, None)? {
+                Self::Portable(p) => Ok(p),
+                Self::Arkworks => Err(Error::Plan),
+            },
+        }
+    }
+}
+
+impl Prepared {
+    /// `z` is an additive share of the assignment. `rows` is as in
+    /// [`ntt::Plan::summand`], with the public inputs after the rows of A.
+    pub(crate) fn sums(&self, z: &[Fr], rows: [Zeroizing<Vec<Fr>>; 5]) -> Result<Sums> {
+        let (pk, t) = (&self.key, &self.template);
+        let n = t.domain.size();
+        if z.len() != t.variables || rows.iter().any(|r| r.len() != n) {
+            return Err(Error::Plan);
+        }
+        let scalars = msm::Scalar::split_all(z)?;
+        let (high, ((a, b1), (b2, l))) = rayon::join(
+            || self.h.run(&pk.h_query, &self.transform.summand(rows)),
+            || {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || self.a.run(&pk.a_query, &scalars),
+                            || self.b.run(&pk.b_g1_query, &scalars),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || self.b2.run(&pk.b_g2_query, &scalars),
+                            || self.l.run(&pk.l_query, &scalars[t.inputs..]),
+                        )
+                    },
+                )
+            },
+        );
+        Ok(Sums {
+            a: a?,
+            b1: b1?,
+            b2: b2?,
+            c: l? + high?,
+        })
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::{
     admission::Shape,
-    joint::tape::{mark, Part},
+    joint::tape::{expose, mark, Part},
     r1cs::*,
     statement::{policy_tag, Statement, BASES, DATASET},
     status::{self, Path},
@@ -9,7 +9,7 @@ use ark_bn254::Fr;
 use ark_ec::{AffineRepr, PrimeGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_ff::PrimeField;
-use ark_r1cs_std::prelude::*;
+use ark_r1cs_std::{fields::fp::AllocatedFp, prelude::*};
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
     schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
@@ -210,6 +210,10 @@ pub struct Relation {
     pub statement: Statement,
     pub slots: Vec<Slot>,
     pub blinder: Scalar,
+    /// The signed digests that several holders agreed on. A value for a slot
+    /// replaces the digest computed from it, and the program is left out. The
+    /// constraints of the rest do not change.
+    pub agreed: Option<Vec<Fr>>,
 }
 
 impl Relation {
@@ -218,6 +222,7 @@ impl Relation {
             statement: Statement::blank(shape.clone()),
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
+            agreed: None,
         }
     }
 }
@@ -447,7 +452,11 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(status);
             signed.push(subject_date);
             signed.extend(roots);
-            let message = sponge(&signed)?;
+            let mut message = sponge(&signed)?;
+            if let (Some(agreed), Wire::Var(own)) = (&self.agreed, &message) {
+                let value = agreed.get(prior.len()).copied();
+                message = Wire::Var(AllocatedFp::new(value, own.variable, own.cs.clone()));
+            }
             if x.shape.linkable {
                 live.enforce_equal(&Bit::TRUE)?;
                 // Reveal the same signed digest used by the dataset commitment.
@@ -497,7 +506,10 @@ impl ConstraintSynthesizer<Fr> for Relation {
         if let Some(plan) = &x.shape.program {
             // The digest covers every signed table that `open` read.
             mark(&cs, Part::Program);
-            answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
+            if self.agreed.is_none() {
+                answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
+                expose(&cs, |out, row| out.answer = row(&answer.clone().into()));
+            }
             mark(&cs, Part::Public);
         }
         let bits = d.to_bits_le()?;

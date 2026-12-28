@@ -11,6 +11,8 @@ fn survey() {
         "ASK { { SELECT (SUM(?v) AS ?t) { ?s :amount ?v } } FILTER(?t > 3000) }",
         "ASK { { SELECT (SUM(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } } } FILTER(?t > 3000) }",
         "SELECT (SUM(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } }",
+        "SELECT (AVG(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } }",
+        "SELECT ?s ?v { ?s :amount ?v }",
         "SELECT (COUNT(*) AS ?t) { ?s :amount ?v }",
         "SELECT (COUNT(DISTINCT ?s) AS ?t) { GRAPH ?g { ?s :amount ?v } }",
     ] {
@@ -23,42 +25,42 @@ fn survey() {
                     continue;
                 }
             };
+            let relation = Relation::template(shape.clone());
+            let program = shape.program.as_ref().unwrap();
+            let result = relation
+                .statement
+                .result_columns(program.fixed_words())
+                .unwrap();
             let cs = ConstraintSystem::new_ref();
             cs.set_mode(SynthesisMode::Setup);
             watch(&cs);
-            Relation::template(shape.clone())
-                .generate_constraints(cs.clone())
-                .unwrap();
+            relation.generate_constraints(cs.clone()).unwrap();
             let marks = marks(&cs);
             let t = artifacts::local(shape);
-            let tape = Tape::new(&t, &marks).unwrap();
+            let Some(tape) = Tape::new(&t, &marks.parts, &result) else {
+                println!("{slots} slots refused {q}");
+                continue;
+            };
             let mut n: BTreeMap<String, usize> = BTreeMap::new();
-            for c in &tape.classes {
-                *n.entry(format!("{c:?}")).or_default() += 1;
-            }
             let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-            let mut depth = vec![0usize; t.variables];
-            let mut deepest = 0;
-            for (rule, class) in &tape.rules {
-                if *class != Class::Shared {
-                    continue;
+            for e in &tape.entries {
+                let (_, width) = e.rule.span();
+                *n.entry(format!("{:?} late={}", e.class, e.late))
+                    .or_default() += width;
+                if e.class == Class::Shared {
+                    let name = match &e.rule {
+                        Rule::Product { .. } => "product".to_string(),
+                        Rule::Bits { bits, .. } => format!("bits{bits}"),
+                        Rule::Nonzero { .. } => "nonzero".into(),
+                        Rule::Linear { .. } => "linear".into(),
+                        Rule::Hint { .. } => "HINT".into(),
+                    };
+                    *kinds.entry(name).or_default() += 1;
                 }
-                let d = rule.reads().map(|j| depth[j]).max().unwrap_or(0);
-                let (name, first, width, cost) = match rule {
-                    Rule::Product { out, .. } => ("product".to_string(), *out, 1, 1),
-                    Rule::Bits { first, bits, .. } => (format!("bits{bits}"), *first, *bits, 1),
-                    Rule::Nonzero { out, .. } => ("nonzero".into(), *out, 2, 1),
-                    Rule::Linear { out, .. } => ("linear".into(), *out, 1, 0),
-                    Rule::Hint { out } => ("HINT".into(), *out, 1, 0),
-                };
-                for j in first..first + width {
-                    depth[j] = d + cost;
-                }
-                deepest = deepest.max(d + cost);
-                *kinds.entry(name).or_default() += 1;
             }
+            println!("  rows {} answer {}", marks.outcome.rows, marks.outcome.answer.len());
             println!(
-                "{slots} slots, {} rows, domain {}\n  {q}\n  {n:?}\n  {kinds:?} depth {deepest}",
+                "{slots} slots, {} rows, domain {}\n  {q}\n  {n:?}\n  {kinds:?}",
                 t.matrices[0].len(),
                 ark_poly::EvaluationDomain::size(&t.domain)
             );

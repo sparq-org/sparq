@@ -5,7 +5,7 @@ use super::{
     eval::{alloc, any, BoundedField},
     Construct, Database, Program,
 };
-use crate::{r1cs::*, relation::Slot, Error, Result};
+use crate::{joint::tape::expose, r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, Field, PrimeField};
 use ark_r1cs_std::prelude::*;
@@ -444,6 +444,46 @@ impl Program {
     pub fn evaluate_public(&self) -> Result<(bool, Release)> {
         self.evaluate(&[], crate::statement::dataset(&[], 0))
     }
+    /// How many released words the query alone fixes.
+    pub fn fixed_words(&self) -> usize {
+        self.constants().len()
+    }
+    pub fn ask(&self) -> bool {
+        self.names.is_none() && !self.construct()
+    }
+    /// Whether the result is a truth value or at most one row, whose cells
+    /// [`Self::opened`] can read.
+    pub fn single(&self) -> bool {
+        self.ask() || (!self.construct() && self.whole())
+    }
+    /// The release for the kinds and values of the only row, or for no row.
+    pub fn opened(&self, row: Option<&[[Fr; 2]]>) -> Result<Release> {
+        let Some(variables) = &self.names else {
+            return Ok(self.blank());
+        };
+        let mut rows = vec![];
+        if let Some(cells) = row {
+            let mut binding = vec![];
+            for &[kind, value] in cells {
+                binding.push(if kind == Fr::from(0) {
+                    None
+                } else {
+                    Some(computed(kind, value)?)
+                });
+            }
+            if let Some(projection) = &self.projection {
+                let [cell] = binding.as_mut_slice() else {
+                    return Err(Error::Encoding);
+                };
+                *cell = Some(projection.apply(cell.as_ref().ok_or(Error::Encoding)?)?);
+            }
+            rows.push(binding);
+        }
+        self.release(Some(Select {
+            variables: variables.clone(),
+            rows,
+        }))
+    }
     /// `factor` is the dataset digest, as in [`Self::enforce`].
     pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
         let mut db = Database::default();
@@ -530,22 +570,6 @@ impl Program {
                     Some(b.into())
                 } else if let Some(t) = dictionary.get(&id) {
                     Some(t.clone())
-                } else if k == Fr::from(INT) || k == Fr::from(DEC) || k == Fr::from(DEC_ZERO) {
-                    let bytes = (c.value.value()? + Fr::from(OFFSET))
-                        .into_bigint()
-                        .to_bytes_le();
-                    let value = u128::from_le_bytes(bytes[..16].try_into().unwrap());
-                    if value >= OFFSET * 2 {
-                        return Err(Error::Capacity);
-                    }
-                    let kind = if k == Fr::from(INT) {
-                        INT
-                    } else if k == Fr::from(DEC) {
-                        DEC
-                    } else {
-                        DEC_ZERO
-                    };
-                    Some(number(value as i128 - OFFSET as i128, kind))
                 } else {
                     Some(computed(k, c.value.value()?)?)
                 });
@@ -634,6 +658,13 @@ impl Program {
             return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
         }
         if self.names.is_some() || self.construct() {
+            expose(cs, |out, row| {
+                out.rows = rows.len();
+                if let [only] = rows.as_slice() {
+                    let cells = self.output.iter().map(|&v| only.get(v));
+                    out.cells = cells.map(|c| [row(&c.kind), row(&c.value)]).collect();
+                }
+            });
             let mut labels: Vec<Wire> = vec![];
             if r.labels.len() != self.label_capacity {
                 return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
@@ -984,6 +1015,14 @@ fn the_network_sorts_every_zero_one_input() {
 }
 
 fn computed(k: Fr, value: Fr) -> Result<Term> {
+    if let Some(kind) = [INT, DEC, DEC_ZERO].into_iter().find(|&n| k == n.into()) {
+        let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
+        let value = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+        if value >= OFFSET * 2 {
+            return Err(Error::Capacity);
+        }
+        return Ok(number(value as i128 - OFFSET as i128, kind));
+    }
     if k == Fr::from(promotion::DOUBLE) {
         let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
         let biased = u128::from_le_bytes(bytes[..16].try_into().unwrap());
