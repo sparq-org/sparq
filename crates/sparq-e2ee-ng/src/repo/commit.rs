@@ -50,10 +50,10 @@ pub const MAX_OPERATION_LEN: usize = 1024 * 1024;
 /// consequences as too many bytes.
 pub const MAX_OBJECT_BLOCKS: u64 = 512;
 
-/// How the two records are decoded. Spelled out, so that a change to
+/// How the two records and the blocks are decoded. Spelled out, so that a change to
 /// `Limits::default` cannot change which commits are valid. The bounds on map
 /// entries and nesting concern extension fields, which decoders ignore.
-const RECORD_LIMITS: Limits = Limits {
+pub(super) const RECORD_LIMITS: Limits = Limits {
     max_str_len: MAX_RECORD_LEN,
     max_array_len: 4096,
     max_map_len: 64,

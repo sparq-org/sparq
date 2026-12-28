@@ -77,13 +77,14 @@ fn main() {
         parents: vec![CommitId::from_bytes([8u8; 32])],
         author: AuthorKeyId::from_bytes([0u8; 32]),
         clock: 42,
-        crdt_kind: "or-set-quads-v0".to_string(),
+        crdt_kind: "sparq-crdt-delta/1".to_string(),
         operations: vec![ObjectRoot::from_bytes(*object.as_bytes())],
         snapshot: None,
         author_sig: None,
     };
     commit.sign(&author);
     println!("COMMIT_PLAINTEXT = {}", hex::encode(commit.encode()));
+    println!("COMMIT_CONTENT_ID = {}", hex::encode(commit.content_id().as_bytes()));
 
     // Signatures of the same commit by the same author that must be refused.
     let message = commit.signing_bytes();

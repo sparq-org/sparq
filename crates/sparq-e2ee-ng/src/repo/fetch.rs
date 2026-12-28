@@ -1,6 +1,6 @@
 //! Reading objects from blocks that arrive one by one and in any order.
 
-use super::commit::{CommitHeader, CommitScope, OpenedCommit, SealedCommit};
+use super::commit::{CommitHeader, CommitScope, OpenedCommit, SealedCommit, RECORD_LIMITS};
 use super::Snapshot;
 use crate::cbor::Limits;
 use crate::envelope::{open_block, BlockContext, BlockEnvelope, ObjectKind, PAD_CLASSES};
@@ -244,7 +244,7 @@ impl Inbox {
         let largest = PAD_CLASSES.iter().max().copied().unwrap_or(0) + 16;
         let limits = Limits {
             max_str_len: largest,
-            ..Limits::default()
+            ..RECORD_LIMITS
         };
         let block = BlockEnvelope::decode(bytes, limits)?;
         let digest = block.digest();

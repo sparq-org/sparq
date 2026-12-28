@@ -8,6 +8,7 @@ use sparq_e2ee_ng::capability::{base_grant, Authority, PublicGrant, Validity};
 use sparq_e2ee_ng::cbor::{enc_array, enc_bytes, enc_map, enc_text, enc_uint};
 use sparq_e2ee_ng::envelope::{
     open_block, seal_block, seal_block_random, BlockContext, BlockEnvelope, Commit, ObjectKind,
+    PAD_CLASSES,
 };
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
@@ -575,11 +576,8 @@ fn ignored(n: u8, value: &[u8]) -> Vec<u8> {
 }
 
 fn inner(index: u64, count: u64, plaintext: &[u8]) -> BlockEnvelope {
-    let class = if plaintext.len() + 4 <= 256 {
-        256
-    } else {
-        1024
-    };
+    let fits = |class: &&usize| plaintext.len() + 4 <= **class;
+    let class = *PAD_CLASSES.iter().find(fits).unwrap() as u64;
     seal_padded(index, count, class, &pad(plaintext, class as usize, 0))
 }
 
@@ -599,6 +597,11 @@ fn chain(levels: u64) -> Vec<BlockEnvelope> {
 fn under_root(plaintext: impl Fn(Link) -> Vec<u8>) -> Vec<BlockEnvelope> {
     let leaf = odd_leaf(1, 2);
     vec![inner(0, 2, &plaintext(link(&leaf))), leaf]
+}
+
+/// The entry `-1` with a string of `len` octets.
+fn ignored_string(len: usize) -> Vec<u8> {
+    ignored(0, &enc_bytes(&vec![0; len]))
 }
 
 /// How the operation object `blocks` is taken, in any order of arrival: its
@@ -659,6 +662,10 @@ fn odd_operation_objects_are_accepted() {
             "ignored value 16 deep",
             under_root(|l| node(1, &[l], 1, &[ignored(0, &nested)])),
         ),
+        (
+            "longest ignored string",
+            under_root(|l| node(1, &[l], 1, &[ignored_string(1 << 18)])),
+        ),
     ];
     for (what, blocks) in cases {
         assert_eq!(taken(what, blocks), Some(b"x".to_vec()), "{what}");
@@ -697,6 +704,11 @@ fn malformed_operation_objects_are_skipped() {
         (
             "65 map entries",
             under_root(|l| node(1, &[l], 1, &entries)),
+            true,
+        ),
+        (
+            "ignored string that is too long",
+            under_root(|l| node(1, &[l], 1, &[ignored_string((1 << 18) + 1)])),
             true,
         ),
         (
@@ -2719,5 +2731,27 @@ proptest! {
             prop_assert_eq!(&along.state().0, &expected);
             prop_assert_eq!(repo.quarantined(), 0);
         }
+    }
+}
+
+/// The spec is the one list of what decides which commits count, so its numbers
+/// and labels are compared with the ones the crate uses.
+#[test]
+fn the_spec_has_the_same_fixed_limits() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/specs/e2ee-sparql.typ"
+    );
+    let spec = std::fs::read_to_string(path).unwrap();
+    let spec = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    for statement in [
+        format!("invalid if it is longer than {MAX_RECORD_LEN} octets"),
+        format!("names more than {MAX_PARENTS} parents"),
+        format!("{MAX_OPERATIONS} operation objects or {MAX_PUBLISHERS} publishers"),
+        format!("skipped (`ED-5`) if it is longer than {MAX_OPERATION_LEN} octets"),
+        format!("has at most {MAX_OBJECT_BLOCKS} blocks"),
+        format!("The content token is `{DELTA_KIND}`, or `{EPOCH_TRANSITION_KIND}`"),
+    ] {
+        assert!(spec.contains(&statement), "{statement}");
     }
 }

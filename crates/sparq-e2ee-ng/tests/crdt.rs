@@ -4,12 +4,13 @@
 
 use proptest::prelude::*;
 use proptest::sample::Index;
+use sparq_crdt::id::MAX_REPLICA_ID_BYTES;
 use sparq_crdt::quad::CanonicalQuad;
 use sparq_crdt::{
     Admission, CausalSummary, CrdtError, DatasetState, DeltaEnvelope, Dot, DottedAdd, Limits,
     ObservedRemove, Replica, ReplicaId,
 };
-use sparq_e2ee_ng::crdt::{dataset_id, CrdtDataset};
+use sparq_e2ee_ng::crdt::{dataset_id, CrdtDataset, DELTA_LIMITS};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, Secret32, TopicId};
 use sparq_e2ee_ng::keyschedule::read_secret_digest;
@@ -695,4 +696,33 @@ fn counts(repo: &Repo, id: &CommitId) -> bool {
     let mut m = Materialized::new(Ids(vec![]));
     m.update(repo).unwrap();
     m.state().0.contains(id)
+}
+
+/// See `the_spec_has_the_same_fixed_limits` in `repo.rs`.
+#[test]
+fn the_spec_has_the_same_delta_limits() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/specs/e2ee-sparql.typ"
+    );
+    let spec = std::fs::read_to_string(path).unwrap();
+    let spec = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    let l = DELTA_LIMITS;
+    assert_eq!(
+        (l.max_adds, l.max_envelope_bytes),
+        (l.max_removes, MAX_OPERATION_LEN)
+    );
+    for statement in [
+        format!("more than {} entries in `adds` or in `removes`", l.max_adds),
+        format!(
+            "more than {} dots in one entry of `removes`",
+            l.max_dots_per_remove
+        ),
+        format!("a quad longer than {} octets", l.max_quad_bytes),
+        format!("a replica identifier that is empty or longer than {MAX_REPLICA_ID_BYTES} octets"),
+        format!("more than {} entries in `clock`", l.max_clock_entries),
+        format!("or {} dots in `cloud`", l.max_cloud_dots),
+    ] {
+        assert!(spec.contains(&statement), "{statement}");
+    }
 }
