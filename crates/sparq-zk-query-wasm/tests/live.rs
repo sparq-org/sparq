@@ -13,11 +13,11 @@ const PROOFS: [&str; 8] = [
     "test/scan.live.js",
     "test/layout.live.js",
 ];
-/// Compiler agreement runs after them, because it divides its own programs into jobs.
+/// Compiler agreement runs after them, because its largest programs need most of the memory.
 const AGREEMENT: [&str; 1] = ["scripts/agreement-live.mjs"];
 const PROOF_JOBS: &str = "3";
-/// The largest agreement programs need several gigabytes each, so fewer run at once.
-const AGREEMENT_JOBS: &str = "2";
+/// Two of the largest agreement programs at once do not fit in a hosted runner's memory.
+const AGREEMENT_JOBS: &str = "1";
 
 #[test]
 fn node_split_prover_and_operator_agreement() {

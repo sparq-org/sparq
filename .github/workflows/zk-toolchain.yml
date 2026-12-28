@@ -182,7 +182,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     # Rebuilds the whole catalogue (including the Solid targets), then runs every live
-    # Node contract and the WebAssembly proofs, then compiler agreement, a few at a time.
+    # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
     timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: "3"
