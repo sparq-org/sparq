@@ -384,7 +384,7 @@
       ],
       "files": [],
       "status": "not yet published",
-      "note": "Includes the accepted exchange with every intermediate value and the two witnesses with equal masked views (code N of Table 13)."
+      "note": "Includes the statement order, term encodings, evaluation and multiplicity cases per method (Appendix A)."
     },
     {
       "set": "Planned set per configuration",

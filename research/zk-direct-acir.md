@@ -100,8 +100,8 @@ For doubling, the curve equation gives denominators `u = x² + y²` and `2 - u`.
 Cross multiplication checks both coordinates using the same complete denominators.
 The resulting difference of subgroup points also puts the required nonce in the
 subgroup. The full canonical hash exponent has the same action on a
-subgroup point as its reduction modulo the subgroup order. In disclosed mode the
-existing verifier checks the signatures and the circuit binds the disclosed messages
+subgroup point as its reduction modulo the subgroup order. In revealed mode the
+existing verifier checks the signatures and the circuit binds the revealed messages
 and keys. A hidden signature is checked in the circuit.
 
 For the supported envelope profile, all active credentials share one required holder
