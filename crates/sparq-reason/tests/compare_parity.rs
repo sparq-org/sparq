@@ -94,6 +94,7 @@ ex:bob ex:invalidWhitespace " 5"^^xsd:integer .
 ex:bob ex:rawIntegerWhitespace " 1 "^^xsd:integer .
 ex:bob ex:rawDecimalWhitespace " 7 "^^xsd:decimal .
 ex:bob ex:rawBooleanWhitespace " true "^^xsd:boolean .
+ex:bob ex:invalidBoolean "maybe"^^xsd:boolean .
 
 "#;
 

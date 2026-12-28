@@ -1259,69 +1259,141 @@ impl BridgeLedger {
     /// the corresponding `materialize_*` returned a materialized outcome (`granted` /
     /// `prohibited`). A no-op materialization is NOT tracked (nothing to retract).
     ///
-    /// Idempotent on `(kind, target, party)`: re-recording the same grant slot REPLACES
-    /// the tracked `(policy, request)` rather than appending a duplicate, so a caller can
-    /// re-bridge with an updated policy/request and the ledger tracks exactly one entry
-    /// per logical grant.
+    /// Entries are kept per `(kind, action, target, party)` slot **and policy**, so
+    /// materializations for different actions, or from different policies, never displace
+    /// each other. Recording the same policy again (the same IRI, or the same content)
+    /// for a slot replaces its entry, except that a tracked deny is kept where the new
+    /// request states other evidence ([`Request::states_same_evidence`]) or the new
+    /// version has no prohibition: only [`BridgeLedger::update`] withdraws a deny. A
+    /// policy without an IRI is recognised by its content alone, blank node ids included,
+    /// so one parsed anew each time adds an entry each time.
     pub fn record(&mut self, policy: &ValidatedPolicy, request: &Request, kind: BridgeKind) {
-        let slot = (kind, request.target.clone(), request.party.clone());
-        if let Some(e) = self.entries.iter_mut().find(|e| {
-            (e.kind, e.request.target.clone(), e.request.party.clone()) == slot
-        }) {
-            e.policy = policy.clone();
-            e.request = request.clone();
-            return;
-        }
-        self.entries.push(BridgeEntry { policy: policy.clone(), request: request.clone(), kind });
+        self.record_each(policy, [request], kind);
     }
 
-    /// [`BridgeLedger::record`] for each of `requests`, with the same per-slot
-    /// replacement, indexing the existing slots once instead of scanning them per request.
+    /// [`BridgeLedger::record`] for each of `requests`, in one pass over the entries.
     pub(crate) fn record_each<'r>(
         &mut self,
         policy: &ValidatedPolicy,
         requests: impl IntoIterator<Item = &'r Request>,
         kind: BridgeKind,
     ) {
-        let mut slots: rustc_hash::FxHashMap<(BridgeKind, Option<String>, Option<String>), usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| ((e.kind, e.request.target.clone(), e.request.party.clone()), i))
-            .collect();
+        let mut fresh: Vec<&Request> = Vec::new();
+        let mut by_slot: rustc_hash::FxHashMap<Slot, Vec<usize>> = Default::default();
         for request in requests {
-            let slot = (kind, request.target.clone(), request.party.clone());
-            match slots.get(&slot) {
-                Some(&i) => {
-                    self.entries[i].policy = policy.clone();
-                    self.entries[i].request = request.clone();
-                }
+            let at = by_slot.entry(slot(kind, request)).or_default();
+            match at.iter().find(|&&i| fresh[i].states_same_evidence(request)) {
+                Some(&i) => fresh[i] = request,
                 None => {
-                    slots.insert(slot, self.entries.len());
-                    self.entries.push(BridgeEntry { policy: policy.clone(), request: request.clone(), kind });
+                    at.push(fresh.len());
+                    fresh.push(request);
                 }
             }
         }
+        // Where both versions prohibit, both materialized a deny for the slot, and the two
+        // cover the same sessions: replacing the entry changes no refreshed decision.
+        self.entries.retain(|e| {
+            let Some(at) = by_slot.get(&slot(e.kind, &e.request)) else { return true };
+            let replaced = same_policy(&e.policy, policy)
+                && (!may_deny(&e.policy)
+                    || (may_deny(policy)
+                        && at.iter().any(|&i| fresh[i].states_same_evidence(&e.request))));
+            !replaced
+        });
+        self.entries.extend(fresh.into_iter().map(|request| BridgeEntry {
+            policy: policy.clone(),
+            request: request.clone(),
+            kind,
+        }));
     }
 
-    /// Replace the tracked `(policy, request)` for the grant slot matching
-    /// `(kind, request.target, request.party)` with the supplied (updated) ones, so the
+    /// Track what `policy` decides for `requests` while the store has no view to write to:
+    /// the next static materialization replays the ledger. A deny is recorded; for any other
+    /// request the policy only ends allows ([`BridgeLedger::revise_allows`]), and an allow
+    /// it gives must be materialized again.
+    pub(crate) fn record_unwritten<'r>(
+        &mut self,
+        policy: &ValidatedPolicy,
+        requests: impl IntoIterator<Item = &'r Request>,
+        kind: BridgeKind,
+    ) {
+        let (denied, rest): (Vec<_>, Vec<_>) =
+            requests.into_iter().partition(|r| denies(policy, r, kind));
+        self.record_each(policy, denied, kind);
+        self.revise_allows(policy, rest, kind);
+    }
+
+    /// `policy` was evaluated for `requests` and materialized nothing. Where an earlier
+    /// version of it (the same IRI) is tracked as an allow in one of their slots, track
+    /// the new version instead, so the next [`BridgeLedger::refresh`] ends an allow it no
+    /// longer grants. The tracked request is kept: another request's context says nothing
+    /// about it. A version with prohibitions stores no allow ([`may_deny`]), so it ends the
+    /// tracked ones instead: evaluated for their requests, it could deny what no call asked
+    /// it to. A tracked prohibition is left alone, as in [`BridgeLedger::record`].
+    pub(crate) fn revise_allows<'r>(
+        &mut self,
+        policy: &ValidatedPolicy,
+        requests: impl IntoIterator<Item = &'r Request>,
+        kind: BridgeKind,
+    ) {
+        if self.entries.is_empty() || policy.iri.is_none() {
+            return;
+        }
+        let slots: rustc_hash::FxHashSet<Slot> =
+            requests.into_iter().map(|r| slot(kind, r)).collect();
+        self.entries.retain_mut(|e| {
+            let revised = same_iri(&e.policy, policy)
+                && !may_deny(&e.policy)
+                && slots.contains(&slot(e.kind, &e.request));
+            if revised && !may_deny(policy) {
+                e.policy = policy.clone();
+            }
+            !revised || !may_deny(policy)
+        });
+    }
+
+    /// Replace the tracked `(policy, request)` in the slot `(kind, request.action,
+    /// request.target, request.party)` with the supplied (updated) ones, so the
     /// next [`BridgeLedger::refresh`] re-evaluates against the NEW policy / request
     /// context (a withdrawn permission, a lapsed window, a now-Deny). Returns `true` if a
-    /// tracked entry matched. A no-match returns `false` and changes nothing — there is
-    /// no bridged grant to refresh for that slot. sq-dpk4.
+    /// tracked entry matched. A no-match returns `false` and changes nothing. sq-dpk4.
+    ///
+    /// The entries replaced are those of `policy` itself: the ones tracked with its IRI,
+    /// or with the same content. If there are none, `policy` replaces the slot's allows
+    /// (which can only lose access), but never a prohibition some other policy still
+    /// states. A policy without an IRI replaces a prohibition without one only when the
+    /// slot holds no other policy; otherwise nothing says which of them it updates.
+    ///
+    /// A tracked deny ends only when the update shows that its prohibition is gone:
+    /// - a `policy` the bridge refuses ([`conflict_admissibility`]) decides nothing, so the
+    ///   deny stays as tracked, while an allow it replaces is retracted;
+    /// - evidence that the tracked request stated and `request` leaves out
+    ///   ([`Request::with_unstated_evidence`]) is still counted where the deny rests on it.
     pub fn update(&mut self, policy: &ValidatedPolicy, request: &Request, kind: BridgeKind) -> bool {
-        let slot = (kind, request.target.clone(), request.party.clone());
-        match self.entries.iter_mut().find(|e| {
-            (e.kind, e.request.target.clone(), e.request.party.clone()) == slot
-        }) {
-            Some(e) => {
-                e.policy = policy.clone();
-                e.request = request.clone();
-                true
-            }
-            None => false,
+        let wanted = slot(kind, request);
+        let mut tracked: Vec<&mut BridgeEntry> =
+            self.entries.iter_mut().filter(|e| slot(e.kind, &e.request) == wanted).collect();
+        if tracked.iter().any(|e| same_policy(&e.policy, policy)) {
+            tracked.retain(|e| same_policy(&e.policy, policy));
+        } else if policy.iri.is_some()
+            || tracked.iter().any(|e| e.policy.iri.is_some() || e.policy != tracked[0].policy)
+        {
+            tracked.retain(|e| !may_deny(&e.policy));
         }
+        let refused = conflict_admissibility(policy).is_err();
+        for e in &mut tracked {
+            if may_deny(&e.policy) {
+                if refused {
+                    continue;
+                }
+                let filled = request.clone().with_unstated_evidence(&e.request);
+                e.request = if denies(policy, &filled, kind) { filled } else { request.clone() };
+            } else {
+                e.request = request.clone();
+            }
+            e.policy = policy.clone();
+        }
+        !tracked.is_empty()
     }
 
     /// Snapshot the current `<urn:sparq:auth>` triples as the static baseline — the
@@ -1398,6 +1470,45 @@ impl BridgeLedger {
     pub(crate) fn set_count_store(&mut self, store: &count::CounterHandle) {
         self.count_store = Some(store.clone());
     }
+}
+
+/// What a tracked materialization decides: `(kind, action, target, party)`.
+type Slot<'a> = (BridgeKind, &'a str, Option<&'a str>, Option<&'a str>);
+
+fn slot(kind: BridgeKind, request: &Request) -> Slot<'_> {
+    (kind, &request.action, request.target.as_deref(), request.party.as_deref())
+}
+
+/// Whether `a` and `b` are versions of one policy. A policy without an IRI is no version
+/// of any other.
+fn same_iri(a: &ValidatedPolicy, b: &ValidatedPolicy) -> bool {
+    a.iri.is_some() && a.iri == b.iri
+}
+
+/// Whether an entry for `a` is one for `b`: versions of one policy, or the same content.
+fn same_policy(a: &ValidatedPolicy, b: &ValidatedPolicy) -> bool {
+    same_iri(a, b) || a == b
+}
+
+/// Whether a refresh of `(policy, request, kind)` gives a deny.
+fn denies(policy: &ValidatedPolicy, request: &Request, kind: BridgeKind) -> bool {
+    let graph = &mut Graph::default();
+    match kind {
+        BridgeKind::Prohibition => refresh_prohibition(graph, policy, request),
+        BridgeKind::Policy => refresh_policy(graph, policy, request),
+        BridgeKind::ProhibitionConditional => {
+            refresh_prohibition_conditional(graph, policy, request)
+        }
+        // The allow-only kinds.
+        _ => return false,
+    }
+    .is_ok_and(|out| out.prohibited)
+}
+
+/// Whether an entry for `policy` can stand for a deny. A policy with prohibitions never
+/// stores an allow ([`Permit::lasting`]), so an entry stands for one or the other.
+fn may_deny(policy: &ValidatedPolicy) -> bool {
+    !policy.prohibitions.is_empty()
 }
 
 /// Re-run a tracked entry's original bridge function against the current graph,
@@ -1487,7 +1598,13 @@ fn refresh_prohibition_conditional(
 /// - [`ProhibitionStatus::Withdrawn`] — no prohibition names the request, or every one
 ///   that does is *definitely* false given the evidence: emit nothing → the deny is
 ///   retracted and access is restored (subject to deny-overrides composition).
+///
+/// A policy the bridge refuses ([`refuse_unimplementable_conflict`]) emits nothing here, as
+/// when it is materialized; [`BridgeLedger::update`] keeps the deny it was to replace.
 fn refresh_prohibition(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> Result<BridgeOutcome, String> {
+    if let Some(refused) = refuse_unimplementable_conflict(policy) {
+        return Ok(refused);
+    }
     match prohibition_status(policy, request) {
         // Genuinely gone → behave exactly like the materialize path (which now also
         // finds no match), emitting nothing so the deny is dropped.
@@ -1894,19 +2011,25 @@ impl crate::PodStore {
         let budget = self.auth_budget;
         let limits = self.auth_limits;
         let Some(view) = self.grant_view() else {
+            let scratch = &mut Graph::default();
+            let (_, policy) =
+                materialize_odrl_n3_limited(scratch, policy_ttl, request, budget, limits)
+                    .map_err(N3BridgeError::message)?;
+            self.bridge_ledger.record_unwritten(&policy, [request], BridgeKind::Policy);
             return Ok(BridgeOutcome::default());
         };
         let result = materialize_odrl_n3_limited(view, policy_ttl, request, budget, limits);
         let (outcome, policy) = match result {
             Ok(result) => result,
             Err(N3BridgeError::Prepare(error)) => return Err(error),
-            Err(N3BridgeError::Write(error)) => return self.grant_write_result(Err(error)),
+            Err(N3BridgeError::Write(error)) => {
+                let failed = self.grant_write_result(Err(error));
+                // The view is dropped now, so this only tracks what the policy decides.
+                self.materialize_odrl_n3(policy_ttl, request)?;
+                return failed;
+            }
         };
-        if outcome.granted || outcome.prohibited {
-            self.bridge_ledger
-                .record(&policy, request, BridgeKind::Policy);
-            self.reindex_with(crate::ReindexScope::Full);
-        }
+        self.track_bridged(&outcome, &policy, request, BridgeKind::Policy);
         Ok(outcome)
     }
 }

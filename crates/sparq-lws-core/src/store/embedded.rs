@@ -246,6 +246,8 @@ impl GraphActor {
         let actor_lifecycle = lifecycle.clone();
         let thread = std::thread::Builder::new()
             .name(ACTOR_THREAD_NAME.to_string())
+            // As on the other threads that evaluate requests: nested requests use much stack.
+            .stack_size(8 << 20)
             .spawn(move || actor_loop(graph, rx, &actor_lifecycle))
             .map_err(|e| {
                 SparqError::Backend(format!(

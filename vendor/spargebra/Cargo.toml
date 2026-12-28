@@ -76,6 +76,10 @@ path = "tests/recursion_depth.rs"
 name = "custom_aggregate_distinct"
 path = "tests/custom_aggregate_distinct.rs"
 
+[[test]]
+name = "size_limits"
+path = "tests/size_limits.rs"
+
 [dependencies.oxilangtag]
 version = "0.1"
 

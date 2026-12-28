@@ -281,8 +281,22 @@ fn bind_http3_endpoint(
     Ok(quinn::Endpoint::server(quic, udp_addr)?)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// The stack of each worker and blocking thread, and of those that a large query is spread over.
+/// Reading RDF and answering SPARQL recurse once per level of nesting, which the parsers limit. This
+/// leaves more room for that than the default of 2 MiB, as `sparq-server` does.
+const THREAD_STACK: usize = 8 << 20;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "embedded-sparq")]
+    sparq_engine::set_worker_stack_size(THREAD_STACK);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Ensure the rustls process-wide crypto provider (aws-lc-rs) is installed before any TLS use.
     // The SSRF-guarded fetcher uses rustls for HTTPS to the IdP/WebID; installing it here is honest.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -892,15 +906,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let shutdown_handle = handle.clone();
                 tokio::spawn(async move {
                     shutdown_signal().await;
-                    // DRAIN TIMEOUT (best-call, per the standing rule): give in-flight requests up to 10s
-                    // to finish, then force-close. 10s is the conventional reverse-proxy / k8s
-                    // `terminationGracePeriod` default — long enough for a normal LDP request (incl. a
-                    // backend SPARQ round-trip) to complete, short enough that a stuck connection cannot
-                    // wedge shutdown. `Some(..)` (not `None`) is deliberate: `None` would wait FOREVER for
-                    // a hung connection, which is the opposite of graceful. Shutdown compaction stays
-                    // safe after a force-close: it queues behind every job already sent to the
-                    // embedded actor, and a dropped request leaves at most what a crash would.
-                    shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+                    // `Some(..)` (not `None`) is deliberate: `None` would wait FOREVER.
+                    shutdown_handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
                 });
 
                 // Build the axum-server, then:
@@ -997,12 +1004,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // IP to the rate limiter.
                 let listener = sparq_lws_core::nodelay::tap_nodelay(listener);
                 // Same as the TLS path: serve WITH connect-info so the rate limiter sees the peer IP.
-                axum::serve(
+                let (stopping, stopped) = tokio::sync::oneshot::channel();
+                let serve = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
                 )
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    let _ = stopping.send(());
+                });
+                // axum waits without limit for connections that are still busy, so apply the TLS
+                // path's limit here. The connections left behind end with the process.
+                tokio::select! {
+                    served = async { serve.await } => served?,
+                    () = async {
+                        let _ = stopped.await;
+                        tokio::time::sleep(DRAIN_TIMEOUT).await;
+                    } => eprintln!(
+                        "  SHUTDOWN: connections still open after {}s — stopping without them.",
+                        DRAIN_TIMEOUT.as_secs()
+                    ),
+                }
             }
         }
         Ok(())
@@ -1491,6 +1513,14 @@ fn parse_bidirectional(raw: Option<&str>) -> BidirectionalMode {
         _ => BidirectionalMode::Strict,
     }
 }
+
+/// How long in-flight requests may take to finish once shutdown begins, on the TLS and plain TCP
+/// paths. Long enough for a normal LDP request (incl. a backend SPARQ round-trip), and short enough
+/// to leave time for compaction inside a usual orchestrator grace period. Without a limit, one client
+/// that stops reading a response or sending a body would keep the server from compacting and exiting.
+/// Compaction stays safe after the limit: it queues behind every job already sent to the embedded
+/// actor, and a dropped request leaves at most what a crash would.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolve when EITHER Ctrl-C (SIGINT) OR SIGTERM is received, so the server drains gracefully on a
 /// container/orchestrator stop, not just an interactive Ctrl-C. SIGTERM is what a load balancer /

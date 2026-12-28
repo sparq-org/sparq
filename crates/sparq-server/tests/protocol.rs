@@ -1329,6 +1329,192 @@ async fn gsp_malformed_rdfxml_body_is_400() {
     assert_eq!(resp.status(), 400, "malformed RDF/XML must be a 400");
 }
 
+/// XML entities that expand out of proportion to the body are a 400, and the server goes on
+/// answering. Nine levels of nesting fit in under a kilobyte, and expanding them exhausts memory
+/// and aborts the process. The body cap counts the bytes sent, so it does not stop them.
+#[tokio::test]
+async fn gsp_write_of_expanding_rdfxml_entities_is_400_and_the_server_keeps_serving() {
+    let base = spawn().await;
+    let document = |entities: &str, namespace: &str, body: &str| {
+        format!(
+            r#"<!DOCTYPE rdf:RDF [{entities}]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="{namespace}">
+<rdf:Description rdf:about="http://ex/s">{body}</rdf:Description></rdf:RDF>"#
+        )
+    };
+    let nested: String = (1..=9)
+        .map(|i| format!(r#"<!ENTITY e{i} "{}">"#, format!("&e{};", i - 1).repeat(10)))
+        .collect();
+    let nested = format!(r#"<!ENTITY e0 "xxxxxxxxxx">{nested}"#);
+    let long = format!(r#"<!ENTITY a "{}">"#, "x".repeat(100_000));
+    let bodies = [
+        document(&nested, "http://ex/", "<ex:p>&e9;</ex:p>"),
+        // A malformed definition after the others: the parser has expanded them by then.
+        document(&format!("{nested}<!ENTITY z>"), "http://ex/", ""),
+        document(&long, "http://ex/", &format!("<ex:p>{}</ex:p>", "&a;".repeat(60_000))),
+        document(&long, "http://ex/&a;", &"<ex:p/>".repeat(20_000)),
+        // An XML literal escapes its text again, and the annotations copy it.
+        document(
+            &format!(r#"<!ENTITY a "{}">"#, "'".repeat(500_000)),
+            "http://ex/",
+            &format!(
+                r#"<ex:p rdf:ID="i" rdf:annotation="http://ex/n" rdf:annotationNodeID="b" rdf:parseType="Literal">{}</ex:p>"#,
+                "&a;".repeat(67)
+            ),
+        ),
+    ];
+    for (i, body) in bodies.into_iter().enumerate() {
+        for request in [
+            client().put(format!("{base}/graphs/entities")),
+            client().post(format!("{base}/sparql/graph?default")),
+        ] {
+            let resp = request
+                .header("content-type", "application/rdf+xml")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "body {i}");
+            assert!(resp.text().await.unwrap().contains("entities expand"), "body {i}");
+        }
+    }
+    // Namespace entities, the form real RDF/XML uses, still load.
+    let put = client()
+        .put(format!("{base}/graphs/entities"))
+        .header("content-type", "application/rdf+xml")
+        .body(document(r#"<!ENTITY ex "http://ex/ns#">"#, "&ex;", r#"<ex:p rdf:resource="&ex;o"/>"#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+    let get = client()
+        .get(format!("{base}/graphs/entities"))
+        .header("accept", "application/n-triples")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.text().await.unwrap().trim(), "<http://ex/s> <http://ex/ns#p> <http://ex/ns#o> .");
+}
+
+/// A body whose terms expand out of proportion to its size, or whose triple terms nest too deeply, is
+/// a 400 that names the limit, in every syntax, and the server goes on answering. Reading one of
+/// these would exhaust memory or overflow a stack, and either aborts the process.
+#[tokio::test]
+async fn gsp_write_of_a_body_that_expands_or_nests_too_far_is_400_and_the_server_keeps_serving() {
+    let base = spawn().await;
+    let long = "x".repeat(20_000);
+    let deep = |open: &str, close: &str| format!("{}1{}", open.repeat(20_000), close.repeat(20_000));
+    let rdfxml = |body: &str| {
+        format!(
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://ex/{long}">{body}</rdf:RDF>"#
+        )
+    };
+    let prefixed = format!("@prefix p: <http://ex/{long}> . <http://ex/s> <http://ex/p> {} 1 .", "p:o , ".repeat(100_000));
+    let bodies = [
+        ("text/turtle", prefixed.clone(), "expand"),
+        ("application/trig", prefixed, "expand"),
+        ("text/turtle", format!("<http://ex/{long}> <http://ex/p> {} 1 .", "1,".repeat(300_000)), "expand"),
+        // Neither IRI has a scheme, so each repeats the base.
+        ("text/turtle", format!("@base <http://ex/{}/> .\n{}", long.repeat(15), "@prefix p: <x/:> .\n".repeat(30_000)), "expand"),
+        ("application/trig", "@base <aaaaaaaa/:/> .\n".repeat(20_000), "expand"),
+        ("application/rdf+xml", rdfxml(&format!("<ex:C{}/>", (0..50_000).map(|i| format!(" ex:a{i}=\"\"")).collect::<String>())), "too many"),
+        ("application/rdf+xml", rdfxml(&format!(r#"<ex:C rdf:about="http://ex/s">{}</ex:C>"#, "<ex:p/>".repeat(100_000))), "expand"),
+        ("text/turtle", format!("<http://ex/s> <http://ex/p> {} .", deep("<<( <a:s> <a:p> ", " )>>")), "nests"),
+        ("application/trig", format!("<http://ex/s> <http://ex/p> {} .", deep("<<( <a:s> <a:p> ", " )>>")), "nests"),
+        ("application/n-triples", format!("<http://ex/s> <http://ex/p> {} .", deep("<<( <a:s> <a:p> ", " )>>")), "nests"),
+        ("application/n-quads", format!("<http://ex/s> <http://ex/p> {} .", deep("<<( <a:s> <a:p> ", " )>>")), "nests"),
+        (
+            "application/rdf+xml",
+            rdfxml("").replace(
+                "</rdf:RDF>",
+                &r#"<rdf:Description rdf:about="http://ex/s"><ex:p rdf:parseType="Triple">"#.repeat(10_000),
+            ).replace(&long, ""),
+            "nests",
+        ),
+    ];
+    for (i, (content_type, body, limit)) in bodies.into_iter().enumerate() {
+        let resp = client()
+            .post(format!("{base}/sparql/graph?default"))
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "body {i}");
+        let message = resp.text().await.unwrap();
+        assert!(message.contains(limit), "body {i}: {message}");
+    }
+    let put = client()
+        .put(format!("{base}/graphs/alternating"))
+        .header("content-type", "text/turtle")
+        .body((0..20_000).map(|i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n")).collect::<String>())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+    let put = client()
+        .put(format!("{base}/graphs/nested"))
+        .header("content-type", "text/turtle")
+        .body("@prefix e: <http://ex/> . e:s e:p <<( e:a e:b <<( e:c e:d e:e )>> )>> .")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+}
+
+/// A short query with a long chain of operators, or calls nested thousands deep, is a 400. The
+/// parser would otherwise build a tree so deep that walking it overflows the stack and aborts the
+/// process.
+#[test]
+fn queries_with_deep_operator_trees_are_400_and_the_server_keeps_serving() {
+    // A debug build takes many times the stack of a release build for each level.
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_stack_size(64 << 20)
+        .build()
+        .unwrap()
+        .block_on(deep_operator_trees());
+}
+
+async fn deep_operator_trees() {
+    let base = spawn().await;
+    let n = 20_000;
+    let deep = [
+        format!("SELECT ({} AS ?x) {{}}", vec!["1"; n].join("+")),
+        format!("SELECT ({}1{} AS ?x) {{}}", "STR(".repeat(n), ")".repeat(n)),
+        format!("ASK {{ {} }}", "OPTIONAL{?s ?p ?o}".repeat(n)),
+        format!("ASK {{ {} }}", (0..n).map(|i| format!("BIND(1 AS ?v{i})")).collect::<String>()),
+        format!("ASK {{ ?s {} ?o }}", vec!["a"; n].join("/")),
+    ];
+    let long = format!("PREFIX p: <http://ex/{}> ASK {{ VALUES ?x {{ {} }} }}", "x".repeat(20_000), "p:o ".repeat(100_000));
+    for query in deep.into_iter().chain([long]) {
+        let resp = client()
+            .post(format!("{base}/sparql"))
+            .header("content-type", "application/sparql-query")
+            .body(query.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{query:.60}");
+    }
+    // Long chains that make a shallow tree still run.
+    for query in [
+        format!("ASK {{ FILTER({}) }}", vec!["true"; n].join("&&")),
+        format!("ASK {{ {{}} {} }}", "UNION {}".repeat(n)),
+        format!("SELECT ({} AS ?x) {{}}", vec!["1"; 200].join("+")),
+    ] {
+        let resp = client()
+            .post(format!("{base}/sparql"))
+            .header("content-type", "application/sparql-query")
+            .body(query.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{query:.60}");
+    }
+}
+
 /// CONSTRUCT with `Accept: application/rdf+xml` returns a well-formed RDF/XML document that
 /// re-parses to the constructed triples.
 #[tokio::test]

@@ -128,8 +128,8 @@ pub struct Suite {
 ///
 /// sq-z1xv8 — every floor whose ENFORCING runner lives in another crate
 /// (SHACL core/SPARQL, both OGC GeoSPARQL lanes, Solid WAC/ACP parity + the two
-/// differential oracles, the SolidLab ODRL suite, the sparq-text BM25 oracle and the
-/// sparq-rsp expressivity oracle) now lives in the zero-dependency
+/// differential oracles + the Solid SPARQL query suite, the SolidLab ODRL suite, the
+/// sparq-text BM25 oracle and the sparq-rsp expressivity oracle) now lives in the zero-dependency
 /// `sparq-conformance-floors` crate and is IMPORTED into both the runner's
 /// `assert!(count >= FLOOR)` and the `Suite` row here
 /// (`ratchet_floor: sparq_conformance_floors::<module>::<FLOOR>`) — the same
@@ -190,6 +190,8 @@ pub struct Suite {
 ///   `DIVERGENCE_FLOOR = 0` (sq-t58w.8; a divergence-count floor, hard 0 — the WAC
 ///   and ACP differential rows share this one const).
 /// * Solid ACP differential 0 — same `DIVERGENCE_FLOOR = 0` (sq-t58w.8).
+/// * Solid SPARQL query 15 — `sparq-solid`
+///   `tests/conformance_solid_sparql_query.rs`, every vendored case.
 /// * SolidLab ODRL 67 — `sparq-policy` `tests/odrl_test_suite.rs`
 ///   `ODRL_SUITE_FLOOR = 67` (sq-tmsd6 wired it at 59; the constraint-matching batch
 ///   sq-euhr3/sq-k7itg/sq-a0zef raised it to 67 of 68 cases pass, 1 in a documented
@@ -586,6 +588,20 @@ pub const SUITES: &[Suite] = &[
         floor_basis: "0 divergences",
         note: "engine vs an independent reference evaluator vs the hand Expect table, \
                over the ACP parity corpus (zero divergence)",
+    },
+    Suite {
+        label: "Solid SPARQL query semantics",
+        family: "Solid SPARQL query",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_sparql_query",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::SPARQL_QUERY_FLOOR,
+        floor_basis: "pass",
+        note: "the vendored query-semantics cases of the Access-Controlled SPARQL Query over a \
+               Solid Pod Editor's Draft (jeswr/solid-sparql-query, not a W3C suite), run on \
+               the PodStore read path: empty default graph, union opt-in, non-disclosure",
     },
     // sq-oy1f.2 / sq-3uos5 / sq-oy1f.19 / sq-oy1f — the W3C JSON-LD 1.1
     // conformance ratchets. The runner is crate-local here (`tests/jsonld_suite.rs`)
@@ -1379,7 +1395,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 229,
+        ratchet_floor: 529,
         floor_basis: "definitive expected verdicts through the L4 dispatch, EXACT-pinned \
                       (sparq EXTENSION over the scoped fragment — NOT full OWL 2 DL); \
                       re-pinned by sq-pbz04.4.11 (M1 named-composite fix, net +8); \
@@ -1404,10 +1420,13 @@ pub const SUITES: &[Suite] = &[
                       (bottom properties decided as empty roles: +2, 227 -> 229; composition \
                       136+19+72+2 — New-Feature-BottomObjectProperty-001 and \
                       New-Feature-BottomDataProperty-001 move from abstention to a correct \
-                      Inconsistent; the top properties stay refused; fail set unchanged at 5)",
+                      Inconsistent; fail set unchanged at 5); re-pinned by #7682 (every abstention \
+                      is asked of the OWL 2 DL hypertableau, top properties included: +300, \
+                      229 -> 529, nine of them from #7515; composition 268+96+156+9; fail set \
+                      unchanged at 5)",
         note: "EXTENSION ratchet — the DIRECT-arm consistency / inconsistency / positive- / \
                negative-entailment tests decided by the REAL sparq-reason-dl L4 dispatch \
-               (RL guarded / EL guarded / QL deferred / ALCH tableau) under a pinned \
+               (RL guarded / EL guarded / QL deferred / ALCH tableau / OWL 2 DL hypertableau) under a pinned \
                deterministic count budget; fail-closed abstentions are reported, never \
                passes, and all 5 remaining wrong-verdict divergences are pinned by name \
                with audited mechanisms (M1 FIXED sq-pbz04.4.11; M4 FIXED sq-pbz04.4.12; \

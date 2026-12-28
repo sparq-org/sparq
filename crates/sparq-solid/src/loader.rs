@@ -16,8 +16,9 @@
 //!
 //! The `.acl`/`.acr`/group graphs are emitted as they are, so each must speak only for
 //! itself. [`admits`] keeps a document's triple only when it describes one of the
-//! document's own nodes, names no minted `urn:skolem:` IRI, and uses none of the view's
-//! `auth:`/`solidx:` vocabulary (which only this loader and the rules produce). A document
+//! document's own nodes, names no minted `urn:skolem:` IRI, uses none of the view's
+//! `auth:`/`solidx:` vocabulary (which only this loader and the rules produce), and, in an
+//! `.acr`, uses only ACP terms the rules evaluate ([`evaluates_acp`]). A document
 //! with any other triple contributes nothing, and the resources it governs fail closed
 //! (see [`assemble_facts`]). Principal values in the view's reserved spaces are refused
 //! ([`validate_principal_iri`]).
@@ -153,11 +154,199 @@ fn term_names_minted_iri(x: &Term) -> bool {
 /// an ACL naming a group document, trusts whoever may edit that document, as in Solid.
 /// Pointing at a document is the owner's choice; what this check removes is a document
 /// describing nodes it does not define.
+///
+/// An access-control resource (`.acr`) may also use only the ACP terms the rules evaluate
+/// ([`evaluates_acp`]): a condition they do not read could be one that narrows an allow or
+/// that a deny or an exception needs. A condition stated in another vocabulary shows only
+/// from the node it stands on (see [`UnreadNodes`]).
 fn admits(t: &[Term; 3], graph_iri: &str) -> bool {
     !is_reserved_derivation_predicate(t)
+        && (!graph_iri.ends_with(ACR_SUFFIX) || evaluates_acp(t))
         && !names_reserved_principal(t)
         && !names_minted_iri(t)
         && speaks_for(t, graph_iri)
+}
+
+const ACP_NS: &str = "http://www.w3.org/ns/solid/acp#";
+const ACL_NS: &str = "http://www.w3.org/ns/auth/acl#";
+const RDFS_SUB_PROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
+const FOAF_AGENT: &str = "http://xmlns.com/foaf/0.1/Agent";
+
+/// Vocabularies whose properties describe a node and never condition access.
+const ANNOTATION_NAMESPACES: [&str; 5] = [
+    "http://www.w3.org/2000/01/rdf-schema#",
+    "http://purl.org/dc/terms/",
+    "http://purl.org/dc/elements/1.1/",
+    "http://www.w3.org/2004/02/skos/core#",
+    "http://www.w3.org/ns/prov#",
+];
+
+/// Whether the rules implement every ACP term triple `t` of an access-control resource uses:
+/// one of ACP's authorization-graph properties, a matcher attribute whose value is a concrete
+/// IRI or a named individual implemented for that attribute, and, in the `acp:`/`acl:`
+/// namespaces, one of the four modes the view decides.
+fn evaluates_acp(t: &[Term; 3]) -> bool {
+    let Term::NamedNode(p) = &t[1] else { return false };
+    let iri = match &t[2] {
+        Term::NamedNode(o) => Some(o.as_str()),
+        _ => None,
+    };
+    let in_acp = |o: &str| o.starts_with(ACP_NS);
+    // A value that is an ordinary IRI, or a term of `ns` the rules implement here.
+    let value = |ns: &str, implemented: &[&str]| {
+        iri.is_some_and(|o| {
+            let reserved = in_acp(o) || o.starts_with(ACL_NS) || o == FOAF_AGENT;
+            !reserved || o.strip_prefix(ns).is_some_and(|n| implemented.contains(&n))
+        })
+    };
+    let Some(term) = p.as_str().strip_prefix(ACP_NS) else {
+        // A sub-property of an ACP term is an attribute of the document's own, and an instance
+        // of `acp:AlwaysSatisfiedRestriction` a named individual of its own.
+        return match p.as_str() {
+            RDFS_SUB_PROPERTY_OF => !iri.is_some_and(in_acp),
+            RDF_TYPE => {
+                iri.and_then(|o| o.strip_prefix(ACP_NS)) != Some("AlwaysSatisfiedRestriction")
+            }
+            _ => true,
+        };
+    };
+    match term {
+        "resource" | "accessControlResource" | "accessControl" | "memberAccessControl"
+        | "apply" | "allOf" | "anyOf" | "noneOf" => true,
+        // Applies a policy to the access-control resource itself. The rules do not read it, so
+        // an allow stated this way grants nothing; a deny must not be lost (see
+        // [`Role::AcrPolicy`]).
+        "access" => true,
+        "allow" | "deny" => value(ACL_NS, &["Read", "Write", "Append", "Control"]),
+        "agent" => value(
+            ACP_NS,
+            &["PublicAgent", "AuthenticatedAgent", "CreatorAgent", "OwnerAgent"],
+        ),
+        "client" => value(ACP_NS, &["PublicClient"]),
+        "issuer" => value(ACP_NS, &["PublicIssuer"]),
+        "vc" => value(ACP_NS, &[]),
+        _ => false,
+    }
+}
+
+/// What a statement shows a node to be, where the rules leave something about such a node
+/// unread.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Role {
+    /// A matcher: the object of `acp:allOf`, `acp:anyOf` or `acp:noneOf`, or the subject of a
+    /// matcher attribute or of the type `acp:Matcher`.
+    Matcher,
+    /// A policy on the access-control resource itself: the object of `acp:access`.
+    AcrPolicy,
+}
+
+/// The node triple `t` gives a [`Role`].
+fn role_of(t: &[Term; 3]) -> Option<(Role, &Term)> {
+    let Term::NamedNode(p) = &t[1] else { return None };
+    if p.as_str() == RDF_TYPE {
+        let matcher = matches!(&t[2], Term::NamedNode(o)
+            if o.as_str().strip_prefix(ACP_NS) == Some("Matcher"));
+        return matcher.then_some((Role::Matcher, &t[0]));
+    }
+    match p.as_str().strip_prefix(ACP_NS)? {
+        "allOf" | "anyOf" | "noneOf" => Some((Role::Matcher, &t[2])),
+        "agent" | "client" | "issuer" | "vc" => Some((Role::Matcher, &t[0])),
+        "access" => Some((Role::AcrPolicy, &t[2])),
+        _ => None,
+    }
+}
+
+/// The role in which the subject of `t` may not be used, because the rules would not read `t`
+/// there. On a matcher that is any predicate but an ACP term ([`evaluates_acp`] judges those),
+/// `rdf:type` or an annotation: ACP §4.5 lets a deployment define matcher attributes of its
+/// own. On a policy of the access-control resource it is a deny.
+fn unread(t: &[Term; 3]) -> Option<Role> {
+    let Term::NamedNode(p) = &t[1] else { return None };
+    let p = p.as_str();
+    match p.strip_prefix(ACP_NS) {
+        Some("deny") => Some(Role::AcrPolicy),
+        Some(_) => None,
+        None => (p != RDF_TYPE && !ANNOTATION_NAMESPACES.iter().any(|ns| p.starts_with(ns)))
+            .then_some(Role::Matcher),
+    }
+}
+
+/// The nodes each access-control resource states something [`unread`] of, by the role it
+/// matters in. In any other role that is ignored, as metadata; an access-control resource that
+/// uses such a node in that role ([`role_of`]) is rejected, whichever document defines it.
+///
+/// The names kept are a part of the input already charged when it was read.
+#[derive(Default)]
+struct UnreadNodes<'a> {
+    nodes: FxHashMap<&'a str, FxHashSet<(Role, Term)>>,
+    /// Whether some node is stated unread, and whether some node is used, as a matcher and as
+    /// a policy of an access-control resource.
+    matcher: [bool; 2],
+    acr_policy: [bool; 2],
+}
+
+impl<'a> UnreadNodes<'a> {
+    fn seen(&mut self, role: Role) -> &mut [bool; 2] {
+        match role {
+            Role::Matcher => &mut self.matcher,
+            Role::AcrPolicy => &mut self.acr_policy,
+        }
+    }
+
+    fn note(&mut self, doc: &'a str, t: &[Term; 3]) {
+        if let Some(role) = unread(t) {
+            self.seen(role)[0] = true;
+            self.nodes
+                .entry(doc)
+                .or_default()
+                .insert((role, t[0].clone()));
+        }
+        if let Some((role, _)) = role_of(t) {
+            self.seen(role)[1] = true;
+        }
+    }
+
+    /// Whether no document noted can use such a node, as in any pod of ordinary documents.
+    fn is_empty(&self) -> bool {
+        self.matcher != [true; 2] && self.acr_policy != [true; 2]
+    }
+
+    /// Whether triple `t` of `doc` uses one of these nodes in the role that matters.
+    fn used_by(&self, doc: &str, t: &[Term; 3]) -> bool {
+        role_of(t).is_some_and(|(role, n)| {
+            // Only a node's own document describes it, and a blank node is `doc`'s own.
+            let home = match n {
+                Term::NamedNode(n) => group_doc_of(n.as_str()),
+                _ => doc,
+            };
+            self.nodes
+                .get(home)
+                .is_some_and(|nodes| nodes.contains(&(role, n.clone())))
+        })
+    }
+}
+
+/// The first of the `added` triples that takes part in making `doc` use a node in a role for
+/// which it states something [`unread`], where `state` is all `doc` states after the write.
+fn unread_condition<'t>(
+    doc: &str,
+    state: &[&[Term; 3]],
+    mut added: impl Iterator<Item = &'t [Term; 3]>,
+) -> Option<&'t [Term; 3]> {
+    let mut nodes = UnreadNodes::default();
+    state.iter().for_each(|t| nodes.note(doc, t));
+    if nodes.is_empty() {
+        return None;
+    }
+    let conditioned: FxHashSet<(Role, &Term)> = state
+        .iter()
+        .filter(|t| nodes.used_by(doc, t))
+        .filter_map(|t| role_of(t))
+        .collect();
+    added.find(|t| {
+        unread(t).is_some_and(|role| conditioned.contains(&(role, &t[0])))
+            || role_of(t).is_some_and(|used| conditioned.contains(&used))
+    })
 }
 
 /// Refuse a write that would make the access-control document `doc` state a triple it may not
@@ -170,13 +359,17 @@ fn refuse_inadmissible<'a>(
 ) -> Result<(), String> {
     match added.find(|t| !admits(t, doc)) {
         None => Ok(()),
-        Some(t) => Err(format!(
-            "the access-control document <{doc}> may not state `{} {} {}`: it may describe only \
-             its own nodes, in the access-control vocabularies, naming no reserved name or \
-             principal; nothing was changed",
-            t[0], t[1], t[2]
-        )),
+        Some(t) => Err(inadmissible(doc, t)),
     }
+}
+
+fn inadmissible(doc: &str, t: &[Term; 3]) -> String {
+    format!(
+        "the access-control document <{doc}> may not state `{} {} {}`: it may describe only \
+         its own nodes, in the access-control terms the view evaluates, naming no reserved \
+         name or principal; nothing was changed",
+        t[0], t[1], t[2]
+    )
 }
 
 /// The check of what one write adds to the access-control documents the active view reads
@@ -274,11 +467,13 @@ impl<'g> ControlWrites<'g> {
         }
         let mut rejected = FxHashSet::default();
         let mut referrers: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+        let mut unread = UnreadNodes::default();
         let mut visit =
             |iri: &'g str, t: &[Term; 3], ledger: &mut AuthLedger| -> Result<(), String> {
                 if !admits(t, iri) {
                     rejected.insert(iri);
                 }
+                unread.note(iri, t);
                 record_dependency(
                     &loaded,
                     &mut rejected,
@@ -310,8 +505,50 @@ impl<'g> ControlWrites<'g> {
                 visit(iri, triple, ledger)?;
             }
         }
+        // Every row is admitted above; a second pass is needed only when a document states
+        // something of a node that the rules would not read on a matcher.
+        if !unread.is_empty() {
+            for (iri, graph) in self.control_graphs() {
+                ledger.checkpoint()?;
+                let scan = graph.store().scan(&[None, None, None]);
+                if scan.rows.iter().any(|row| {
+                    let t = scan.to_spo(row).map(|id| graph.dict().term(id));
+                    unread.used_by(iri, &t)
+                }) {
+                    rejected.insert(iri);
+                }
+            }
+            if let Some((iri, triples)) = replacement {
+                if triples.iter().any(|t| unread.used_by(iri, t)) {
+                    rejected.insert(iri);
+                }
+            }
+        }
         reject_referrers(&mut rejected, &referrers, Some(ledger))?;
-        Ok(Documents { loaded, rejected })
+        Ok(Documents { loaded, rejected, unread })
+    }
+
+    /// [`unread_condition`] of what the write adds to `doc`, reading the document only when it
+    /// adds a statement that could be part of one.
+    fn unread_condition<'t>(
+        &self,
+        doc: &str,
+        added: impl Clone + Iterator<Item = &'t [Term; 3]>,
+    ) -> Option<&'t [Term; 3]> {
+        if !added.clone().any(|t| unread(t).is_some() || role_of(t).is_some()) {
+            return None;
+        }
+        if let Some((_, content)) = self.replaced.filter(|(replaced, _)| *replaced == doc) {
+            return unread_condition(doc, &content.iter().collect::<Vec<_>>(), added);
+        }
+        let stored: Vec<[Term; 3]> = self
+            .graph
+            .named()
+            .iter()
+            .filter(|(name, _)| graph_iri(name) == Some(doc))
+            .flat_map(|(_, g)| graph_triples(g))
+            .collect();
+        unread_condition(doc, &stored.iter().collect::<Vec<_>>(), added)
     }
 
     /// Refuse `added` to the access-control document `doc`, naming the first statement it
@@ -327,12 +564,24 @@ impl<'g> ControlWrites<'g> {
             return Ok(());
         }
         refuse_inadmissible(doc, added.clone())?;
+        if let Some(t) = self
+            .acp
+            .then(|| self.unread_condition(doc, added.clone()))
+            .flatten()
+        {
+            return Err(inadmissible(doc, t));
+        }
         let depends = |t: &[Term; 3]| {
             matches!((&t[1], &t[2]), (Term::NamedNode(p), Term::NamedNode(o))
                 if ACP_DEPENDENCY_PREDICATES.contains(&p.as_str())
                     && group_doc_of(o.as_str()) != doc)
         };
-        if !self.acp || !added.clone().any(&depends) {
+        // An unread statement about a named node can also withhold another document that uses
+        // the node, and through it `doc`, where `doc` in turn uses a node of that one.
+        let unread_of_a_name =
+            |t: &[Term; 3]| unread(t).is_some() && matches!(&t[0], Term::NamedNode(_));
+        let states_unread = added.clone().any(unread_of_a_name);
+        if !self.acp || !(states_unread || added.clone().any(&depends)) {
             return Ok(());
         }
         if self.documents.get().is_none() {
@@ -348,14 +597,17 @@ impl<'g> ControlWrites<'g> {
         // A reference the view does not resolve — to a document it rejects, or to one it does
         // not read at all — would withhold `doc` too (see [`document_view_metered`]), Control
         // included, so the writer could not repair it. `depends` has already excluded a
-        // reference to `doc`'s own nodes, which the state the write leaves always resolves.
+        // reference to `doc`'s own nodes, which the state the write leaves always resolves. A
+        // matcher whose own document states something unread of it withholds `doc` the same way.
         let unresolved = |t: &&[Term; 3]| {
             depends(t)
                 && matches!(&t[2], Term::NamedNode(o)
                     if !documents.loaded.contains(group_doc_of(o.as_str()))
-                        || documents.rejected.contains(group_doc_of(o.as_str())))
+                        || documents.rejected.contains(group_doc_of(o.as_str()))
+                        || documents.unread.used_by(doc, t))
         };
-        if !added.clone().any(|t| unresolved(&t)) {
+        let closes_itself = states_unread && documents.rejected.contains(doc);
+        if !closes_itself && !added.clone().any(|t| unresolved(&t)) {
             return Ok(());
         }
         // One body for every such refusal. It names neither the statement nor the reference
@@ -405,13 +657,14 @@ fn speaks_for(t: &[Term; 3], graph_iri: &str) -> bool {
 
 /// The ACP edges along which a control document depends on the document defining the
 /// object: the access controls, policies and matchers ACP evaluation reads.
-const ACP_DEPENDENCY_PREDICATES: [&str; 6] = [
+const ACP_DEPENDENCY_PREDICATES: [&str; 7] = [
     "http://www.w3.org/ns/solid/acp#accessControl",
     "http://www.w3.org/ns/solid/acp#memberAccessControl",
     "http://www.w3.org/ns/solid/acp#apply",
     "http://www.w3.org/ns/solid/acp#allOf",
     "http://www.w3.org/ns/solid/acp#anyOf",
     "http://www.w3.org/ns/solid/acp#noneOf",
+    "http://www.w3.org/ns/solid/acp#access",
 ];
 
 /// What the loader makes of the control documents of one store state.
@@ -422,6 +675,8 @@ struct Documents<'a> {
     loaded: FxHashSet<&'a str>,
     /// The control documents that contribute nothing (see [`document_view_metered`]).
     rejected: FxHashSet<&'a str>,
+    /// The nodes no control document may use as a matcher.
+    unread: UnreadNodes<'a>,
 }
 
 fn record_dependency<'a>(
@@ -474,11 +729,12 @@ fn reject_referrers<'a>(
 }
 
 /// The control documents the loader reads, and those among them that contribute nothing:
-/// each with a triple it may not state ([`admits`]) and, for ACP, each that names, as an
-/// access control, a policy or a matcher, a node of such a document OR a node of a
-/// document that is not loaded at all, to a fixpoint.
+/// each with a triple it may not state ([`admits`]) and, for ACP, each that uses a node
+/// in a role in which the rules do not read all that is stated of it ([`UnreadNodes`]), and
+/// each that names, as an access control, a policy or a matcher, a node of such a document OR
+/// a node of a document that is not loaded at all, to a fixpoint.
 ///
-/// The second case is the one a reference out of the loaded set falls into — another pod's
+/// The last case is the one a reference out of the loaded set falls into — another pod's
 /// document, or a document a partial load left out. What such a node says is unknown, and
 /// an unknown statement may be an `acp:deny`, an `acp:noneOf` exception or a condition on
 /// an allow; a loaded document, by contrast, is known in full, so a node it simply does
@@ -499,7 +755,19 @@ fn document_view_metered<'a>(
         .filter(|(iri, triples)| !triples.iter().all(|t| admits(t, iri)))
         .map(|(iri, _)| *iri)
         .collect();
+    let mut unread = UnreadNodes::default();
     if system == System::Acp {
+        for (iri, triples) in control_graphs {
+            triples.iter().for_each(|t| unread.note(iri, t));
+        }
+        if !unread.is_empty() {
+            rejected.extend(
+                control_graphs
+                    .iter()
+                    .filter(|(iri, triples)| triples.iter().any(|t| unread.used_by(iri, t)))
+                    .map(|(iri, _)| *iri),
+            );
+        }
         // Referenced document -> the control documents that use a node of it as an access
         // control, a policy or a matcher. A principal or any other value named as an object
         // is not a dependency. A reference to a document outside the loaded set resolves to
@@ -519,7 +787,7 @@ fn document_view_metered<'a>(
         }
         reject_referrers(&mut rejected, &referrers, meter)?;
     }
-    Ok(Documents { loaded, rejected })
+    Ok(Documents { loaded, rejected, unread })
 }
 
 /// Drop ALL named graphs in the reserved IRI space — including a pre-existing
@@ -650,8 +918,11 @@ pub(crate) fn write_admission_refusal(error: String) -> String {
     match crate::auth_allowance_refusal(&error) {
         Some(kind) => crate::materialize::allowance_refusal(
             kind,
-            "write refused during access-control admission; the previous authorization view \
-             is still in force; nothing was changed",
+            &format!(
+                "write refused during access-control admission ({}); the previous authorization \
+                 view is still in force; nothing was changed",
+                kind.limit_name()
+            ),
         ),
         None => error,
     }

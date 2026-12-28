@@ -58,8 +58,7 @@
 
 This research prototype depends on the drafts #cite("ZKSPARQL-CIRCUIT"),
 #cite("ZK-MERKLE-CRYPTOSUITE"), #cite("ZK-TERM-ENCODINGS") and #cite("ZKSPARQL-ANSWERS").
-It lacks an external security audit. The main branch does not implement it
-(#cite("ZKSPARQL-CIRCUIT") Table 5, pending `966c30a83`). Registration under
+It lacks an external security audit. #cite("ZKSPARQL-IMPL") gives its implementation status. Registration under
 #rref("CIRC-36") with the vectors in @sec-os-vectors fixes the method IRI.
 
 = Introduction <sec-os-intro>
@@ -78,7 +77,7 @@ Only uppercase MUST and MUST NOT carry BCP 14 meanings
 
 This document defines #rref("CIRC-38")–#rref("CIRC-41") in the CIRC series
 of #cite("ZKSPARQL-CIRCUIT"). Other CIRC identifiers, unqualified table numbers,
-C1–C11, A1–A11, circuit operations and steps, $R$ and $x$ refer to that method.
+C1–C11, CI1–CI11, circuit operations and steps, $R$ and $x$ refer to that method.
 MRK, ENC and VCQ identifiers refer to
 #cite("ZK-MERKLE-CRYPTOSUITE"), #cite("ZK-TERM-ENCODINGS") and
 #cite("ZKSPARQL-ANSWERS") respectively.
@@ -147,7 +146,9 @@ Indexed entries MUST specify an integer `bounds.openedRun` in `1…64`.
 `Supports` MUST refuse indexed entries with missing or invalid `bounds.openedRun`.
 Compile Plan MUST choose openings from the plan alone. Canonical plan bytes
 MUST cover the choice, each range selector's form and the run capacity
-even for whole openings.
+even for whole openings. The format of #link("../zksparql-query-plan/#req-plan-43")[PLAN-43]
+has no field for these values. A revision that registers an indexed configuration
+has to define them and the condition for Join.
 
 If an openable plan contains a scan and meets the profile conditions,
 apply Success to every default-graph and credential-graph scan.
@@ -277,7 +278,6 @@ reads. The other #rref("CIRC-23") cases apply to each whole credential that `Pro
 
 `Prove` step 3 applies #rref("CIRC-6") evaluation cases, including table
 limits, only to opened evaluations over the actual C9 tables.
-Each #rref("CIRC-5") stop counts as a case.
 
 #table(columns:(auto,1fr),
   table.header([Condition],[Meaning]),
@@ -333,22 +333,23 @@ to recompute each signed message from openings (#rref("CIRC-41") C4, C9).
 
 Evaluation cases remain #mreq("VCQ-ANS-6") query cases under #rref("CIRC-41").
 
-The query-constant exception also applies where #rref("CIRC-6") propagates
-dataset origin through joins, `DISTINCT`, grouping, slice, `MIN`, `MAX` or `SAMPLE`.
+The query-constant exception also applies to dataset values that pass through
+joins, `DISTINCT`, grouping, slices, `MIN`, `MAX` or `SAMPLE`.
 
 In Table 6 (#rref("CIRC-9")), `parameters.bounds` includes `openedRun` exactly
 when `inputSuite` names the indexed member. #rref("CIRC-38") specifies
 `openingProfile` and the capacity.
 
-Both profiles use the `solid` row of Table 7, so `Supports` refuses holder
-binding (#rref("CIRC-18")). The limit for literal value reads is 65 bytes
-for quads in a run or selection and 32 bytes for whole openings.
+Both profiles use the `solid` capacities, so `Supports` refuses holder
+binding (#rref("CIRC-18")). Values are read at the widths of
+#link("../zksparql-query-plan/#req-plan-40")[PLAN-40].
 
 == Order
 
-For opened scans, direct value reads use quads in the run or selection
-in place of pattern matches. The sole-reader and scope conditions of
-#csec("sec-circ-dataset") still apply.
+A filter or expression-binding `Extend` makes a #dfn[direct value read] when it
+reads the object of a quad in the run or selection of a single credential scan,
+is the sole reader of the scan table and lies outside `EXISTS`, `NOT EXISTS` and
+patterns that read external bindings.
 
 Keep both `Order` steps unchanged, renumbering step 2 as step 3.
 
@@ -370,13 +371,13 @@ security and privacy arguments.
 
 == Soundness and completeness <sec-os-soundness>
 
-A6 also assumes that the issuer supplies a complete, sorted index and
-meets #mrk("MRK-58"). A8 covers the revised C2–C5, C9 and C10.
+CI6 also assumes that the issuer supplies a complete, sorted index and
+meets #mrk("MRK-58"). CI8 covers the revised C2–C5, C9 and C10.
 
 Under these assumptions the openings bind the C7 issuer to the quads
 and satisfy Convert Payload steps 4–6 (#mrk("MRK-32")) and #mrk("MRK-35").
 
-Range openings prove exact SELECT and ASK answers over all quads, including
+Range openings prove exact answers over all quads, including
 a false ASK. A true ASK proved by paths holds over the full dataset.
 
 In opened evaluations outside #rref("CIRC-6") cases, the query-constant
@@ -452,10 +453,10 @@ and `SELECT ?s WHERE { ?s <urn:p> ?x . FILTER(?x >= 18) }` with the stated varia
   [Fixture with `<urn:p>` and `>= 18`, then `<urn:absent>` and `<urn:q>`],[All proofs succeed with (start, run, positions read) `(2,[30],3)`, `(3,[],2)`, `(5,[],1)` respectively.],
   [SELECT with `> 18` and the fixture values replaced by 18 and 19],[The bound key `key(18)` gives the lower endpoint `key(18)+1`. The run `[19]` at position 2 with lower neighbour 18 proves one solution.],
   [Test `"18"^^xsd:int` and the #cite("ZK-TERM-ENCODINGS") Table 5 date `"1970-01-01"^^xsd:date` as data, private neighbours and selector constants.],[All proofs succeed.],
-  [SELECT with `<urn:p>` object `xsd:integer` spelled with 31 zeros before `18`],[The 33-byte direct read fits 65 but exceeds 32. One solution is proved.],
+  [SELECT with `<urn:p>` object `xsd:integer` spelled with 31 zeros before `18`],[The 33-byte direct read fits 65 bytes. One solution is proved.],
   [Interval with private neighbour `"254"^^xsd:unsignedByte`],[The 45-byte datatype IRI exceeds 41. `Order` refuses. #linebreak() _Not provable_],
   [SELECT with upper run neighbour `"true"^^xsd:boolean` (`0x05`) under the next predicate],[`Order` refuses the uncheckable key. #linebreak() _Not provable_ (2)],
-  [`indexed`, `ASK { ?s <urn:p> ?x . FILTER(?x >= 18) }` without credential checks. Add `-6000000000000000` to the fixture as a third `xsd:integer` value of `<urn:p>`, beyond the #rref("CIRC-6") numeric bound and outside the run and neighbours.],[Direct `Prove` accepts `true` and refuses `false` (3, _other_).],
+  [`indexed`, `ASK { ?s <urn:p> ?x . FILTER(?x >= 18) }` without credential checks. Add `-6000000000000000` to the fixture as a third `xsd:integer` value of `<urn:p>`, outside the run and neighbours.],[Direct `Prove` accepts `true` and refuses `false` (3, _other_).],
 )
 
 The next table uses `indexed` and one credential. Prepend
@@ -488,7 +489,7 @@ This section is non-normative. All listed requirements remain active.
   [#rref("CIRC-6")],[@sec-os-changes],[Further admission and evaluation cases],
   [#rref("CIRC-9")],[@sec-os-changes],[Indexed entry parameters],
   [#rref("CIRC-18")],[@sec-os-changes],[Holder binding],
-  [#rref("CIRC-21")],[@sec-os-changes],[`Order` and direct value reads],
+  [#rref("CIRC-21")],[@sec-os-changes],[`Order` with direct value reads],
   [#rref("CIRC-23")],[@sec-os-opened],[Credential capacity checks],
   [#rref("CIRC-26")],[@sec-os-opened],[Circuit relation and private values],
 )
@@ -519,10 +520,10 @@ This section is non-normative.
   ("RFC2119", [S. Bradner. #link("https://www.rfc-editor.org/rfc/rfc2119")[Key words for use in RFCs to Indicate Requirement Levels]. IETF, BCP 14, RFC 2119, March 1997.]),
   ("RFC8174", [B. Leiba. #link("https://www.rfc-editor.org/rfc/rfc8174")[Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words]. IETF, BCP 14, RFC 8174, May 2017.]),
   ("XMLSCHEMA11-2", [World Wide Web Consortium. #link("https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/")[W3C XML Schema Definition Language (XSD) 1.1 Part 2: Datatypes]. W3C Recommendation, 5 April 2012.]),
-  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
-  ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026.]),
-  ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
-  ("ZKSPARQL-CIRCUIT", [sparq project. #link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 14 December 2026, revision of 16 December 2026.]),
+  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
+  ("ZK-TERM-ENCODINGS", [sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 24 December 2026.]),
+  ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
+  ("ZKSPARQL-CIRCUIT", [sparq project. #link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 14 December 2026, revision of 24 December 2026.]),
 ))
 
 == Informative references <sec-os-refs-informative>
@@ -531,5 +532,5 @@ This section is non-normative.
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. Informative. `zksparql-security`.]),
-  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 16 December 2026.]),
+  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 24 December 2026.]),
 ))

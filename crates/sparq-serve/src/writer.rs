@@ -469,6 +469,7 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
         let (tx, rx) = mpsc::channel::<Cmd<U, S>>();
         let thread = thread::Builder::new()
             .name("sparq-serve-writer".into())
+            .stack_size(crate::THREAD_STACK)
             .spawn(move || run(ring, applier, config, rx, hook))
             .expect("spawn writer thread");
         Writer {
