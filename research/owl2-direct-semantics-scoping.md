@@ -229,7 +229,8 @@ the tableau abstains. Four rules, all of them the dispatch's own:
    budget), the owner's outcome is returned UNCHANGED — same verdict, same `UnknownReason`,
    same `Branch`. A guard's diagnosis is never overwritten by a `ResourceBudget` the tableau
    earned second, and no abstention becomes less informative than it was.
-3. **`RlPr1Preconditions` (usage-level punning) does NOT fall through.** It is the one
+3. **`RlPr1Preconditions` (usage-level punning) does NOT fall through** (superseded, see the
+   amendment for #4588 and #4762 below)**.** It is the one
    abstention in steps 1–3 that is not an incompleteness guard. The other guards say "this
    branch cannot decide this ontology"; the punning guard says the INPUT is ill-posed — an id
    used as more than one of {class, property, individual} is not an OWL 2 DL ontology, so the
@@ -303,6 +304,29 @@ standing. Future abstention-reducing work on this dispatch should expect the sam
 for it. Full re-pin evidence lives in the `DL_DIRECT_FLOOR` / `DL_DIRECT_ABSTAINED` notes in
 `crates/sparq-conformance/tests/dl_suite.rs`.
 
+**§4 amendment, #4588 and #4762 (punning, and the OWL 2 DL fall-through).** Two changes to
+the rules above.
+
+*Punning falls through.* Rule 3 rested on punned input not being an OWL 2 DL ontology. That is
+wrong: Structural Specification §5.8.1 forbids one IRI from being both a class and a datatype, or
+more than one kind of property, and allows every other overlap, so everything the punning guard
+detects (class, object property, individual) is legal. The Direct Semantics interprets the uses
+separately (`·C`, `·OP`, `·I`), and so does the tableau, whose concept names, roles and
+individuals are different things even when they share an id. Theorem PR1 is still not available,
+because the RL rules work on triples and do mix the uses, so the RL branch keeps withholding
+both verdicts and the tableau gives them.
+
+*The hypertableau decides what the ALCH layers cannot.* #4762 asked for a universal role in the
+ALCH tableau. The crate already has a complete procedure for one: the `owl2dl` hypertableau
+encodes `owl:topObjectProperty` through a nominal every element reaches. Extending the ALCH
+calculus would have meant a second blocking argument for the same answer, so `DirectChecker`
+asks the hypertableau instead, whenever every ALCH layer abstained, and this covers the rest of
+§5 as well. Its answers are used only when its reading of the graph is reliable (`check.rs`,
+"OWL 2 DL fall-through"). Entailment reduces to consistency there as below, with anonymous
+witnesses, since a key could merge named ones (`owl2dl/entail.rs`). The reduction is checked
+against every interpretation over a two-element domain, exactly in both directions for premises
+that fix the domain (`tests/owl2dl_entail.rs`).
+
 **Entailment by refutation** (`PositiveEntailmentTest`): `O ⊨ α` is checked per
 conclusion-axiom, each with an explicit sound encoding into a consistency question —
 `SubClassOf(C,D)` → `O ∪ {(C ⊓ ¬D)(x_fresh)}` inconsistent; `ClassAssertion(C,a)` →
@@ -365,6 +389,9 @@ wrong species check would poison the lane. Untagged species assertions are not c
 ---
 
 ## 5. Deferral ledger (what is OUT, and why)
+
+This ledger is about the ALCH layers (L1 to L3). The `owl2dl` hypertableau decides most of it,
+and `DirectChecker` asks it when those layers abstain (§4, last amendment).
 
 | Construct / capability | Deferred because | Unlock path |
 |---|---|---|

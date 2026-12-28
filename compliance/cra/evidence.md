@@ -14,7 +14,7 @@ documentation) would inspect.
 | Threat model (STRIDE, boundaries B1–B5, incl. B3 no-auth + B5 unsafe surface) | `research/threat-model.md` | Read; cross-check B3 against the server bind/auth posture below. |
 | Fail-closed non-loopback bind | `crates/sparq-server/src/main.rs` (sq-o4qf) | Run `sparq-server --addr 0.0.0.0:3030` without `--allow-remote`/auth → server **refuses** + exits non-zero. |
 | Optional Bearer auth + read-gating | `crates/sparq-server/src/main.rs` (sq-zcby) | `SPARQ_AUTH_TOKEN=t sparq-server …` then a request without the bearer → 401; with `SPARQ_AUTH_TOKEN_READ=1` reads are gated too. |
-| Distroless **non-root** runtime, SHA-pinned base | `Dockerfile` (runtime `FROM gcr.io/distroless/cc-debian12:nonroot@sha256:…`) | `docker inspect` the image → user is non-root, no shell present. |
+| Distroless **non-root** runtime, SHA-pinned base | `Dockerfile` (runtime `FROM gcr.io/distroless/cc-debian13:nonroot@sha256:…`) | `docker inspect` the image → user is non-root, no shell present. |
 | `#![forbid(unsafe_code)]` posture + concentrated unsafe under UB lanes | 31/36 crates; `compliance/memsafety/`, `.github/workflows/{miri,fuzz}.yml` | `grep -rl 'forbid(unsafe_code)' crates/*/src/lib.rs` → 31 (36 crates total); CI miri/fuzz lanes green. |
 | Secure-coding standard (contributor-facing) | `CONTRIBUTING.md` §"unsafe policy"/"Input validation"/"Supply chain" | Read; maps to NIST SSDF PW + ASVS V1/V5/V7. |
 
