@@ -20,7 +20,6 @@ use chrono::{SecondsFormat, Utc};
 use ed25519_dalek::{Signer as _, Verifier as _};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use sparq_jsonld::{Json as LdJson, JsonLdOptions};
 
 use crate::{
     did::{DidKeyResolver, DidResolver},
@@ -313,14 +312,8 @@ impl Service {
         // Refuse members that would be missing from the signed RDF.
         crate::jsonld::check_with(&value, &self.contexts)
             .map_err(|e| ApiError::new(e.to_string()))?;
-        let input =
-            LdJson::parse(&value.to_string()).map_err(|_| ApiError::new("invalid JSON-LD"))?;
-        let expanded =
-            sparq_jsonld::expand::expand(&input, &JsonLdOptions::default(), &self.contexts)
-                .map_err(|e| ApiError::new(format!("JSON-LD expansion failed: {e}")))?;
-        let mut expanded_text = String::new();
-        expanded.write(&mut expanded_text);
-        let expanded = expanded_text;
+        let expanded = crate::jsonld::expand_with(&value, &self.contexts)
+            .map_err(|e| ApiError::new(e.to_string()))?;
         let mut expanded: Value = serde_json::from_str(&expanded)
             .map_err(|_| ApiError::new("invalid expanded JSON-LD"))?;
         model::expanded_types(&expanded)?;

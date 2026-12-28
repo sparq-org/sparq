@@ -7,7 +7,7 @@
 //! The signature covers the RDF, so the `@context` decides what a member name means.
 //! Before an application reads the JSON members of a credential whose proof verified, it
 //! must also compare the `@context` values, at every level, with those it expects. An
-//! empty array is accepted, although it adds nothing to the RDF.
+//! empty array and a repeated value are accepted, although they add nothing to the RDF.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -107,7 +107,8 @@ impl DocumentLoader for Supplied<'_> {
 /// where expansion would keep it: the keywords `@included`, `@index`, `@list`,
 /// `@nest`, `@reverse`, `@set` and `@propagate` in place of a term, index, id and type
 /// maps, and a property-scoped context that redefines a protected term. `@direction` does
-/// not reach RDF, but is accepted because the VC data model uses it.
+/// not reach RDF, but is accepted because the VC data model uses it. A blank node label is
+/// kept as a node, but its text is not signed.
 ///
 /// ```
 /// use serde_json::json;
@@ -130,6 +131,33 @@ pub fn check(document: &Value, contexts: &[(&str, &str)]) -> Result<(), JsonLdRe
         )),
         None => error,
     })
+}
+
+/// [`check`] the document and return its expanded form as JSON text. That text has no
+/// `@context`, so a converter to RDF cannot read the document in another way.
+///
+/// # Errors
+/// As [`check`].
+pub fn expand(document: &Value, contexts: &[(&str, &str)]) -> Result<String, JsonLdRefusal> {
+    let loader = Supplied {
+        contexts,
+        missing: RefCell::new(None),
+    };
+    check(document, contexts)?;
+    expand_with(document, &loader)
+}
+
+/// The expanded form of a document that [`check_with`] accepted.
+pub(crate) fn expand_with(
+    document: &Value,
+    loader: &dyn DocumentLoader,
+) -> Result<String, JsonLdRefusal> {
+    let expanded =
+        sparq_jsonld::expand::expand(&parse(document)?, &JsonLdOptions::default(), loader)
+            .map_err(|e| JsonLdRefusal::Expansion(e.to_string()))?;
+    let mut text = String::new();
+    expanded.write(&mut text);
+    Ok(text)
 }
 
 /// [`check`] with the contexts held by `loader`.
@@ -156,7 +184,7 @@ pub(crate) fn check_with(
         typed: &empty,
         nested: &empty,
         property: None,
-        graph: true,
+        at: At::Document,
     };
     check_terms(document, &place, loader)
 }
@@ -198,8 +226,10 @@ fn check_limits(document: &Value) -> Result<(), JsonLdRefusal> {
 fn check_expanded(value: &Json) -> Result<(), JsonLdRefusal> {
     let iri = |text: &str| !text.starts_with(UNMAPPED) && oxrdf::NamedNode::new(text).is_ok();
     let node = |id: &Json| {
-        id.as_str()
-            .is_some_and(|id| id.starts_with("_:") || iri(id))
+        id.as_str().is_some_and(|id| match id.strip_prefix("_:") {
+            Some(label) => oxrdf::BlankNode::new(label).is_ok(),
+            None => iri(id),
+        })
     };
     let refuse = |what: &str, value: &Json| {
         let mut text = String::new();
@@ -211,6 +241,7 @@ fn check_expanded(value: &Json) -> Result<(), JsonLdRefusal> {
         Json::Arr(items) => return items.iter().try_for_each(check_expanded),
         _ => return Ok(()),
     };
+    let literal = object.iter().any(|(key, _)| key == "@value");
     for (key, child) in object {
         let items = match child {
             Json::Arr(items) => items.as_slice(),
@@ -227,7 +258,7 @@ fn check_expanded(value: &Json) -> Result<(), JsonLdRefusal> {
             }
             "@id" if !node(child) => return refuse("JSON-LD id is not an IRI", child),
             "@type" => {
-                let kept = |kind: &&Json| node(kind) || kind.as_str() == Some("@json");
+                let kept = |kind: &&Json| node(kind) || literal && kind.as_str() == Some("@json");
                 if let Some(kind) = items.iter().find(|kind| !kept(kind)) {
                     return refuse("unmapped JSON-LD type", kind);
                 }
@@ -249,6 +280,14 @@ fn check_expanded(value: &Json) -> Result<(), JsonLdRefusal> {
     Ok(())
 }
 
+/// The position of a value. Only a property links a node that has no statement of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Document,
+    Graph,
+    Property,
+}
+
 /// Where [`check_terms`] found a value.
 struct Place<'a> {
     /// The context of the parent node with its type-scoped terms.
@@ -256,8 +295,7 @@ struct Place<'a> {
     /// The context of the parent node without them. A nested node starts from this one.
     nested: &'a ActiveContext,
     property: Option<&'a TermDefinition>,
-    /// The document itself or a member of a graph, where only a node reaches RDF.
-    graph: bool,
+    at: At,
 }
 
 /// Refuse members with no mapping of their own in the source document, which includes
@@ -275,7 +313,7 @@ fn check_terms(
                 .iter()
                 .try_for_each(|item| check_terms(item, place, loader));
         }
-        _ if place.graph => {
+        _ if place.at != At::Property => {
             return Err(dropped(
                 "JSON-LD graph item is not a node",
                 &value.to_string(),
@@ -332,13 +370,15 @@ fn check_terms(
         let expanded = active.expand_iri(key, false, true);
         match expanded.as_deref() {
             Some("@id") => (),
-            Some("@type" | "@graph") => states = true,
+            Some("@type") => states |= !is_empty(child),
+            // A graph name inside another graph does not reach RDF.
+            Some("@graph") => states |= place.at != At::Graph && !is_empty(child),
             Some("@value") => has_value = true,
             Some("@language" | "@direction") => has_language = true,
             Some(keyword) if keyword.starts_with('@') => {
                 return Err(dropped("JSON-LD keyword is not followed", key));
             }
-            Some(iri) if iri.contains(':') => states = true,
+            Some(iri) if iri.contains(':') => states |= !is_empty(child),
             _ => return Err(dropped("unmapped JSON-LD property", key)),
         }
         let graph = expanded.as_deref() == Some("@graph");
@@ -353,6 +393,7 @@ fn check_terms(
             return Err(dropped("JSON-LD container is not followed", key));
         }
         if json {
+            states = true;
             continue;
         }
         if has_null(child) {
@@ -366,8 +407,9 @@ fn check_terms(
             // The keys of a language map are data, and expansion refuses other values
             // than strings.
             Value::Object(map) if holds("@language") => {
-                if let Some((entry, _)) = map.iter().find(|(_, value)| has_null(value)) {
-                    return Err(dropped("null JSON-LD value", entry));
+                let lost = |value: &Value| has_null(value) || is_empty(value);
+                if map.is_empty() || map.values().any(lost) {
+                    return Err(dropped("empty JSON-LD language map", key));
                 }
             }
             _ => check_terms(
@@ -376,7 +418,11 @@ fn check_terms(
                     typed: &active,
                     nested: &nested,
                     property: definition,
-                    graph: graph || holds("@graph"),
+                    at: if graph || holds("@graph") {
+                        At::Graph
+                    } else {
+                        At::Property
+                    },
                 },
                 loader,
             )?,
@@ -385,7 +431,7 @@ fn check_terms(
     if has_language && !has_value {
         return Err(dropped("JSON-LD language without a value", "@language"));
     }
-    if place.graph && (has_value || !states) {
+    if place.at != At::Property && (has_value || !states) {
         return Err(dropped("JSON-LD node states nothing", &value.to_string()));
     }
     Ok(())
@@ -411,6 +457,14 @@ fn has_null(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(has_null),
         other => other.is_null(),
+    }
+}
+
+/// Whether `value` is an array that holds nothing at any depth.
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(is_empty),
+        _ => false,
     }
 }
 
@@ -484,6 +538,16 @@ mod tests {
             json!({"parts": [{"name": "a"}, {"@value": "a"}]}),
             json!({"@graph": [{"name": "a"}, {"id": "urn:a"}]}),
             json!({"@graph": [{"@value": "a"}]}),
+            json!({"@graph": [{"name": "a"}, {"id": "urn:a", "type": []}]}),
+            json!({"@graph": [{"id": "urn:a", "@graph": [{"name": "a"}]}]}),
+            json!({"id": "urn:a", "@graph": [], "name": [[]]}),
+            json!({"parts": {"id": "urn:a", "name": []}}),
+            json!({"link": {"id": "_:not valid", "name": "a"}}),
+            json!({"link": {"id": "_:"}}),
+            json!({"link": {"type": "_:a b"}}),
+            json!({"type": ["Kind", "@json"]}),
+            json!({"label": {}}),
+            json!({"label": {"en": []}}),
             json!({"@graph": [{"@list": ["a"]}]}),
             json!({"name": "a", "@included": [{"id": "urn:a"}]}),
             json!({"name": {"@value": null}}),

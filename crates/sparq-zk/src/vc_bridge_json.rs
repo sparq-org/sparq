@@ -23,13 +23,14 @@
 //!    ├─ split           → unsecured document | proof
 //!    ├─ proof config    = proof − proofValue, @context ← document.@context   (DI §3.2.2)
 //!    ├─ multibase       → proofValue (`z` or `u` by suite) → raw signature bytes
-//!    ├─ refuse JSON members that expansion would drop from the signed RDF
-//!    ├─ expand (oxjsonld, caller-supplied contexts, NO network) → RDF triples
+//!    ├─ expand (sparq-jsonld, caller-supplied contexts, NO network), refusing JSON
+//!    │  members that would not reach the signed RDF
+//!    ├─ expanded form (oxjsonld) → RDF triples
 //!    └─ verify_source_proof_by_token(credential, proof_config, cryptosuite, pk, sig)
 //! ```
 //!
 //! # No ambient network — the `contexts` allowlist (load-bearing)
-//! `oxjsonld` is driven with a `LoadDocumentCallback` backed **exclusively** by the
+//! Expansion reads remote contexts **exclusively** from the
 //! caller-supplied `contexts` slice, and a referenced `@context` URL that is not in
 //! it is refused by name. That slice *is* the allowlist: this crate opens no socket
 //! and links no HTTP client, matching `sparq_jsonld::NoopLoader`'s deny-by-default
@@ -308,7 +309,7 @@ fn decode_multibase_base58btc(proof_value: &str) -> Result<Vec<u8>, VcBridgeErro
 
 /// Expand a JSON-LD document to the RDF triples the DI transform canonicalises.
 ///
-/// [`sparq_vc::jsonld::check`] first bounds the expansion and refuses members that would
+/// [`sparq_vc::jsonld::expand`] bounds the expansion and refuses members that would
 /// not reach the signed RDF. Remote `@context` resolution is restricted to `contexts` (see the module docs);
 /// `what` names the half being expanded so an error says which one failed.
 fn expand_to_triples(
@@ -316,7 +317,7 @@ fn expand_to_triples(
     contexts: &[(&str, &str)],
     what: &str,
 ) -> Result<Vec<Triple>, VcBridgeError> {
-    sparq_vc::jsonld::check(document, contexts).map_err(|e| {
+    let expanded = sparq_vc::jsonld::expand(document, contexts).map_err(|e| {
         let why = format!("the {}: {}", what, e);
         match e {
             sparq_vc::jsonld::JsonLdRefusal::Expansion(_) => VcBridgeError::JsonLdExpansion(why),
@@ -324,34 +325,8 @@ fn expand_to_triples(
         }
     })?;
 
-    // The callback must be `'static`, so the allowlist is copied into it.
-    let allowlist: Vec<(String, String)> = contexts
-        .iter()
-        .map(|(url, doc)| ((*url).to_string(), (*doc).to_string()))
-        .collect();
-
-    let json = serde_json::to_vec(document).map_err(|e| {
-        VcBridgeError::MalformedVcJson(format!("could not re-serialize the {}: {}", what, e))
-    })?;
-
-    let parser = oxjsonld::JsonLdParser::new()
-        .for_slice(&json)
-        .with_load_document_callback(move |url, _options| {
-            match allowlist.iter().find(|(iri, _)| iri == url) {
-                Some((iri, document)) => Ok(oxjsonld::JsonLdRemoteDocument {
-                    document: document.as_bytes().to_vec(),
-                    document_url: iri.clone(),
-                }),
-                // Fail-closed: the supplied slice IS the allowlist. Name the URL so
-                // the caller knows exactly which context it has to pass in.
-                None => Err(format!(
-                    "remote @context <{}> was not supplied to the VC bridge (it performs no \
-                     network access; retrieve the context yourself and pass it in `contexts`)",
-                    url
-                )
-                .into()),
-            }
-        });
+    // The expanded text has no `@context`, so this parser loads nothing.
+    let parser = oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes());
 
     let mut triples = Vec::new();
     for quad in parser {
@@ -808,6 +783,25 @@ mod tests {
     }
 
     /// A member added after signing which expansion drops leaves the signed RDF unchanged.
+    // The check and the conversion to RDF must read the contexts in the same way.
+    #[test]
+    fn a_type_scoped_null_does_not_reach_a_nested_node() {
+        let document = |name: Value| {
+            let mut nested = serde_json::json!({"@id": "urn:b"});
+            nested["name"] = name;
+            serde_json::json!({
+                "@context": {
+                    "name": "urn:name", "link": "urn:link",
+                    "Hides": {"@id": "urn:Hides", "@context": {"name": null}}
+                },
+                "@type": "Hides", "link": nested
+            })
+        };
+        let triples = |name| expand_to_triples(&document(name), &[], "credential").unwrap();
+        assert_eq!(triples("a".into()).len(), 3);
+        assert_eq!(triples(serde_json::json!([])).len(), 2);
+    }
+
     #[test]
     fn members_that_expansion_drops_are_refused() {
         let (vc, pk) = signed_eddsa_vc(CONTEXT);
