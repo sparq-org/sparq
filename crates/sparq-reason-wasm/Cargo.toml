@@ -60,10 +60,12 @@ wasm-bindgen-test = "0.3"
 [package.metadata.wasm-pack.profile.release]
 # Optimise the wasm for size (the regex automata are the bundle-size risk flagged in the bead).
 wasm-opt = ["-Oz"]
-# sq-7d3dj.15 — `js build:reason-wasm` now passes `--profile release-wasm`
-# (NOT `--release`). wasm-pack only recognises the built-in `dev`/`profiling`/`release` profile
-# keys; the above `release` block is IGNORED for `--profile release-wasm` and wasm-opt uses its
-# default `-O` instead. The size win comes from the cargo `release-wasm` profile (opt-level "z"
+
+[package.metadata.wasm-pack.profile.custom]
+# `js build:reason-wasm` passes `--profile release-wasm`, for which wasm-pack reads this block and
+# not `release`. The level matches sparq-wasm; see the note there (#3081).
+wasm-opt = ["-O"]
+# sq-7d3dj.15 — The size win comes from the cargo `release-wasm` profile (opt-level "z"
 # on cold parse crates + strip=symbols). `--config profile.release-wasm.strip=false` is passed
 # in the build script so wasm-opt can read the wasm `target_features` custom section (which
 # cargo's strip would otherwise discard) — wasm-opt does the final strip.

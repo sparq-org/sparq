@@ -700,6 +700,21 @@ fn classify_triple(
     }
 }
 
+/// Whether `s a o` is a structural typing the RDF mapping has no use for (#7686): `rdf:List` on
+/// a node that is not a list cell, or `rdf:Property` on one with no property kind. Dropping it
+/// would read a graph that states it as one that states nothing.
+fn undescribed(v: &Vocab, idx: &Index, s: Id, o: Id) -> bool {
+    if o == v.rdf_list {
+        !idx.first.contains_key(&s) && !idx.rest.contains_key(&s) && s != v.rdf_nil
+    } else if o == v.rdf_property {
+        ![&idx.object_props, &idx.data_props, &idx.annotation_props]
+            .iter()
+            .any(|kind| kind.contains(&s))
+    } else {
+        false
+    }
+}
+
 /// Handles an `rdf:type` triple `s a o`.
 fn classify_type(
     dict: &Dict,
@@ -711,7 +726,14 @@ fn classify_type(
 ) -> Result<(), ExtractError> {
     // Declaration / structural typings carry no ALCH-logical import — ignore.
     if v.declaration_types.contains(&o) {
-        return Ok(());
+        return match undescribed(v, idx, s, o) {
+            false => Ok(()),
+            true => Err(ExtractError::Unclassifiable(format!(
+                "rdf:type {} on {}, which nothing else in the graph describes as one",
+                term_iri(dict, o),
+                term_iri(dict, s)
+            ))),
+        };
     }
     // sq-zfwzq (opt-in `dl_transitive`): `s rdf:type owl:TransitiveProperty` is an
     // in-fragment RBox axiom — `TransitiveObjectProperty(s)`. The subject goes through the
@@ -1265,6 +1287,8 @@ struct Vocab {
     bottom_object_property: Id,
     bottom_data_property: Id,
     rdf_nil: Id,
+    rdf_list: Id,
+    rdf_property: Id,
     /// Class-expression / list backbone predicates (inert on their own; consumed in-context).
     backbone: FxHashSet<Id>,
     /// Ignorable built-in annotation / ontology-header predicates.
@@ -1478,6 +1502,8 @@ impl Vocab {
             bottom_object_property: owl("bottomObjectProperty"),
             bottom_data_property: owl("bottomDataProperty"),
             rdf_nil: look(format!("{}nil", RDF)),
+            rdf_list: look(format!("{}List", RDF)),
+            rdf_property: look(format!("{}Property", RDF)),
             backbone,
             annotation,
             declaration_types,

@@ -37,14 +37,19 @@ vcq:TrustRequirement a rdfs:Class ; rdfs:label "Trust requirement"@en ;
 vcq:IssuerKeys a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Issuer keys"@en ;
   rdfs:comment "An issuer and its verification methods, given with their public keys."@en ;
   rdfs:isDefinedBy spec:sec-trust .
+vcq:NativeIssuerKey a rdfs:Class ; rdfs:label "Native issuer key"@en ;
+  rdfs:comment "An issuer verification key given as raw public key bytes of the signature algorithm that the cryptosuite fixes."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+vcq:RegistryIssuerKey a rdfs:Class ; rdfs:label "Registry issuer key"@en ;
+  rdfs:comment "A raw issuer verification key with the signed root of the registry that lists the issuer's credentials."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:TrustListReference a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trust-list reference"@en ;
   rdfs:comment "A URL and SHA-256 digest identifying one external issuer list snapshot."@en ;
   rdfs:isDefinedBy spec:sec-trust .
 vcq:OpenIssuers a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Open issuers"@en ;
   rdfs:comment "Disclose each credential's signing key for the verifier to evaluate after verification."@en ;
   rdfs:isDefinedBy spec:sec-trust .
-# The four reserved trust-requirement classes below predate the current specification text, which
-# no longer names them (see vocab-notes). They are kept so that their IRIs stay stable.
+# The Answers specification reserves the next four trust-requirement classes.
 vcq:TrustedList a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trusted list (reserved)"@en ;
   rdfs:comment "Reserved: issuers on an ETSI trusted list or list of trusted entities."@en .
 vcq:FederationTrustAnchor a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Federation trust anchor (reserved)"@en ;
@@ -72,10 +77,10 @@ vcq:hidden a vcq:SignatureMode ; rdfs:label "hidden"@en ;
   rdfs:comment "The proof shows the credentials are signed without revealing the signatures."@en ;
   rdfs:isDefinedBy spec:sec-modes .
 vcq:revealed a vcq:SignatureMode ; rdfs:label "revealed"@en ;
-  rdfs:comment "The signatures and signed messages are given to the verifier, which checks them itself."@en ;
+  rdfs:comment "The verifier receives the issuer signatures, in records or in the method proof, and checks them itself."@en ;
   rdfs:isDefinedBy spec:sec-modes .
-vcq:disclosed a vcq:SignatureMode ; rdfs:label "disclosed"@en ;
-  rdfs:comment "The credentials, or selectively disclosed presentations of them, are given to the verifier."@en ;
+vcq:disclosed a rdfs:Resource ; rdfs:label "disclosed (reserved)"@en ; owl:deprecated true ;
+  rdfs:comment "Reserved name of a former signature mode, kept because the published context maps it. Each proof method specifies which claims the verifier sees."@en ;
   rdfs:isDefinedBy spec:sec-modes .
 
 vcq:freshProof a vcq:ReuseMode ; rdfs:label "fresh proof"@en ;
@@ -110,7 +115,7 @@ vcq:MerkleRoot a vcq:IssuanceProfile ; rdfs:label "Merkle-root cryptosuites"@en 
   rdfs:comment "Data Integrity proof with a Merkle-root cryptosuite; signs RDF; whole coverage."@en ;
   rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-merkle .
 vcq:Columns a vcq:IssuanceProfile ; rdfs:label "Columnar credentials"@en ;
-  rdfs:comment "Data Integrity proof with the cryptosuite schnorr-poseidon2-columns-v2; signs RDF; whole coverage."@en ;
+  rdfs:comment "Data Integrity proof with the cryptosuite schnorr-poseidon2-columns-v3, or a registry credential of the suite mldsa44-registry-columns-v1; signs RDF; whole coverage."@en ;
   rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-columns .
 vcq:VcSdJwt a vcq:IssuanceProfile ; rdfs:label "VC secured as SD-JWT (reserved)"@en ;
   rdfs:comment "Reserved for credentials secured as application/vc+sd-jwt; a request must not name it."@en ;
@@ -149,6 +154,18 @@ vcq:credentialIndex a rdf:Property ; rdfs:range xsd:nonNegativeInteger ; rdfs:la
 # so it states no domain.
 vcq:issuer a rdf:Property ; rdfs:label "issuer"@en ;
   rdfs:comment "The IRI of an issuer: the issuer a listed-keys requirement names, the issuer of a revealed signature record under open issuers, or an issuer whose credentials a holder-binding check covers."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+vcq:registryRoot a rdf:Property ; rdfs:domain vcq:RegistryIssuerKey ; rdfs:range sec:multibase ; rdfs:label "registry root"@en ;
+  rdfs:comment "The root of the issuer's credential registry, in the encoding of the cryptosuite."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+vcq:registryEpoch a rdf:Property ; rdfs:domain vcq:RegistryIssuerKey ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "registry epoch"@en ;
+  rdfs:comment "The number of the registry state that the root describes."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+vcq:registrySize a rdf:Property ; rdfs:domain vcq:RegistryIssuerKey ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "registry size"@en ;
+  rdfs:comment "The number of credentials under the registry root."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+vcq:registrySignature a rdf:Property ; rdfs:domain vcq:RegistryIssuerKey ; rdfs:range sec:multibase ; rdfs:label "registry signature"@en ;
+  rdfs:comment "The issuer's signature on the registry state, which covers suite, method, schema, epoch, size and root."@en ;
   rdfs:isDefinedBy spec:sec-trust .
 vcq:signatureMode a rdf:Property ; rdfs:range vcq:SignatureMode ; rdfs:label "signature mode"@en ;
   rdfs:comment "A signature mode the request accepts, or the one the presentation uses."@en ;
@@ -292,7 +309,11 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 # The method IRIs are URNs that the method specifications declare (their Declaration sections); the
 # main specification has no class for proof methods, so these carry no rdf:type.
 
-<urn:sparq:vcq:method:noir-query:v1> rdfs:label "Circuit Proof Method"@en ;
+<urn:sparq:vcq:method:noir-query:v1> rdfs:label "Circuit Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-revisions> .
+<urn:sparq:vcq:method:noir-query:v2> rdfs:label "Circuit Proof Method"@en ;
   rdfs:comment "A zero-knowledge proof of a circuit compiled for one query template from a library of SPARQL operator gadgets."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-declaration> .
 <urn:sparq:vcq:method:noir-query-pos:v1> rdfs:label "Circuit Proof Method with Opened Scans"@en ;
@@ -301,13 +322,68 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:risc0-authenticated-rdf:v5> rdfs:label "zkVM Proof Method"@en ;
   rdfs:comment "One program, run inside a zero-knowledge virtual machine, authenticates the credentials, builds the dataset and evaluates the query; the verifier checks a receipt."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-declaration> .
-<urn:sparq:vcq:method:zkrdf:v2> rdfs:label "zkRDF Proof Method"@en ;
-  rdfs:comment "One BBS signature covers every triple and term of a credential; the holder shows chosen triples with chosen terms hidden, and the verifier evaluates the query over them."@en ;
+<urn:sparq:vcq:method:zkrdf:v1> rdfs:label "zkRDF ASK Proof Method, version 1"@en ;
+  rdfs:comment "Proves that an ASK query is true over BBS-signed credentials with hidden terms. Statements are signed in lexical order."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
-<urn:sparq:vcq:method:full-disclosure:v2> rdfs:label "Full Disclosure Proof Method"@en ;
+<urn:sparq:vcq:method:zkrdf:v2> rdfs:label "zkRDF Proof Method, version 2"@en ;
+  rdfs:comment "Superseded by the methods in the zkRDF specification. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-methods> .
+<urn:sparq:vcq:method:zkrdf:v3> rdfs:label "zkRDF ASK Proof Method, version 3"@en ;
+  rdfs:comment "Proves that an ASK query is true over BBS-signed credentials with hidden terms and keyed statement order."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
+<urn:sparq:vcq:method:zkrdf-matches:ordered-v1> rdfs:label "zkRDF Matches Proof Method, ordered"@en ;
+  rdfs:comment "Proves that each returned row or constructed triple follows from signed statements."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
+<urn:sparq:vcq:method:zkrdf-matches:typed-v1> rdfs:label "zkRDF Matches Proof Method, typed"@en ;
+  rdfs:comment "As the ordered method, with constants and query-supplied operands compared across integer and timestamp datatypes."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
+<urn:sparq:vcq:method:zkrdf-matches:compact-v1> rdfs:label "zkRDF Matches Proof Method, compact"@en ;
+  rdfs:comment "As the typed method, with filters and binds evaluated over disclosed terms and one aggregated range proof."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
+<urn:sparq:vcq:method:zkrdf-matches:v1> rdfs:label "zkRDF Matches Proof Method, interim"@en ;
+  rdfs:comment "Superseded by the ordered method. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-methods> .
+<urn:sparq:vcq:method:exact-g16:v1> rdfs:label "Exact Proof Method"@en ;
+  rdfs:comment "A Groth16 proof of a constraint system derived from one query over columnar credentials."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
+<urn:sparq:vcq:method:exact-g16:v2> rdfs:label "Exact Proof Method, version 2 (provisional)"@en ;
+  rdfs:comment "Version 2 of the exact proof method, with public inputs for the statement words the relation reads and fixed-depth status snapshots. Provisional identifier."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
+<urn:sparq:vcq:method:exact-whir:v1> rdfs:label "Post-Quantum Exact Proof Method"@en ;
+  rdfs:comment "A transparent hash-based proof of a constraint system derived from one query over columnar credentials in ML-DSA-44 signed registries."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-pq-method/#sec-pqx-declaration> .
+<urn:sparq:vcq:method:exact-g16-linkable:v1> rdfs:label "Exact Proof Method, linkable, version 1"@en ;
+  rdfs:comment "The IRI is reserved. Implementations refuse it."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-entry> .
+<urn:sparq:vcq:method:exact-g16-linkable:compact:v2> rdfs:label "Exact Proof Method, linkable (provisional)"@en ;
+  rdfs:comment "The exact proof method with issuer signatures that the verifier checks. Provisional identifier."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link> .
+<urn:sparq:vcq:method:exact-g16-linkable:compact:v3> rdfs:label "Exact Proof Method version 2, linkable (provisional)"@en ;
+  rdfs:comment "Version 2 of the exact proof method with issuer signatures that the verifier checks. Provisional identifier."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link> .
+<urn:sparq:vcq:method:full-disclosure:v1> rdfs:label "Full Disclosure Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:full-disclosure:v2> rdfs:label "Full Disclosure Proof Method, version 2"@en ;
+  rdfs:comment "Superseded by version 3. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:full-disclosure:v3> rdfs:label "Full Disclosure Proof Method, version 3"@en ;
   rdfs:comment "The method proof carries whole credentials; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
-<urn:sparq:vcq:method:selective-disclosure:v2> rdfs:label "Selective Disclosure Proof Method"@en ;
+<urn:sparq:vcq:method:selective-disclosure:v1> rdfs:label "Selective Disclosure Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:selective-disclosure:v2> rdfs:label "Selective Disclosure Proof Method, version 2"@en ;
+  rdfs:comment "Superseded by version 3. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:selective-disclosure:v3> rdfs:label "Selective Disclosure Proof Method, version 3"@en ;
   rdfs:comment "The method proof carries credentials derived under a selective-disclosure cryptosuite; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
 <urn:sparq:vcq:method:tee-attestation:v1> rdfs:label "Trusted Execution Proof Method"@en ;

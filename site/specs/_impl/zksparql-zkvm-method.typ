@@ -206,11 +206,11 @@ ML-DSA-44, ES256, ECDSA SD (`ecdsa-sd-2023`) and baseline BBS (`bbs-2023`).
 They stop at journal production. The recorded SELECT receipt belongs to an earlier
 image. Guest approval remains pending.
 
-=== From Appendix B of the zkVM method: implementation status <impl-zkvm-status>
+=== Implementation status of the zkVM method <impl-zkvm-status>
 
-Table 14 covers sparq on 16 December 2026 (`4b18f3d58`). For ECDSA SD and baseline BBS,
+The following table covers sparq on 16 December 2026 (`4b18f3d58`). For ECDSA SD and baseline BBS,
 private evaluation verifies the issuer’s original proof, the base proof (#link("../zksparql-answers/#req-vcq-iss-1")[VCQ-ISS-1]).
-Disclosed development replay verifies derived views. For ECDSA SD, evidence covers
+Native development replay verifies derived views. Under the current definitions, BBS uses hidden mode and the other suites use revealed mode. For ECDSA SD, evidence covers
 contained positive ASK answered `true`. The other six suites give exact answers.
 
 #table(
@@ -261,7 +261,7 @@ At sparq revision `941bc2de2`:
 
 - The guest evaluates with the general SPARQL engine `sparq-engine`, which compares
   datatypes outside the set of #link("../zksparql-zkvm-method/#req-zkvm-36")[ZKVM-36]
-  (#link(<impl-answers-code-status>)[code status of the main specification]).
+  (#link(<impl-answers-code-status>)[code status of Answers]).
 - Guest conformance to #link("../zksparql-zkvm-method/#req-zkvm-24")[ZKVM-24],
   #link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21] and MRK-62 remains unestablished.
 - The host fixes one bound on the session cycle count per credential suite, which is one
@@ -271,4 +271,4 @@ At sparq revision `941bc2de2`:
 
 At `4b18f3d58`, the opt-in host control in `host/tests/vcq_authenticated_genuine.rs`
 covers concurrent use of one in-memory challenge store per case. Restart persistence
-lies outside that evidence (STORE, #link("../zksparql-answers/#prem-store")[premises of the main specification]).
+lies outside that evidence (STORE, #link("../zksparql-answers/#prem-store")[premises of Answers]).
