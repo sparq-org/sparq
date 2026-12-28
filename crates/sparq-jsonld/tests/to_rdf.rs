@@ -1237,12 +1237,11 @@ fn wide_reverse_maps_keep_every_value() {
     assert_eq!(quads, expected);
 }
 
-/// The least `max_memory` that a conversion of the text needs.
-fn memory_needed(doc: &str) -> usize {
-    let accepted = |max_memory: usize| {
-        let limits = ToRdfLimits { max_memory, ..Default::default() };
+/// The least value of a limit with which the text converts.
+fn least(doc: &str, limits: impl Fn(usize) -> ToRdfLimits) -> usize {
+    let accepted = |limit: usize| {
         let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
-        to_rdf_sink_str(doc, &options, &NoopLoader, limits, &mut sink).is_ok()
+        to_rdf_sink_str(doc, &options, &NoopLoader, limits(limit), &mut sink).is_ok()
     };
     let (mut low, mut high) = (0, 1 << 30);
     while high - low > 1 {
@@ -1250,6 +1249,29 @@ fn memory_needed(doc: &str) -> usize {
         if accepted(middle) { high = middle } else { low = middle }
     }
     high
+}
+
+fn memory_needed(doc: &str) -> usize {
+    least(doc, |max_memory| ToRdfLimits { max_memory, ..Default::default() })
+}
+
+/// `n` terms, each with an IRI of a few bytes more than `len`.
+fn terms(n: usize, len: usize) -> String {
+    let pad = "x".repeat(len);
+    (0..n).map(|i| format!(r#""t{i}":"urn:{pad}{i}""#)).collect::<Vec<_>>().join(",")
+}
+
+/// Nested objects, for each of which the context of `p` defines its terms anew. All of them stay
+/// in use.
+fn redefined(terms: &str, levels: usize, inner: &str) -> String {
+    let (open, close) = (r#""p":{"#.repeat(levels), "}".repeat(levels));
+    format!(r#"{{"@context":[{{"p":{{"@id":"urn:p","@context":{{{terms}}}}}}}],{open}{inner}{close}}}"#)
+}
+
+/// Nested objects, each with a context that adds a term to a large one.
+fn extended(terms: &str, levels: usize) -> String {
+    let open: String = (0..levels).map(|i| format!(r#""urn:p":{{"@context":{{"own{i}":"urn:o"}},"#)).collect();
+    format!(r#"{{"@context":{{{terms}}},{open}"t1":1{}}}"#, "}".repeat(levels))
 }
 
 #[test]
@@ -1263,14 +1285,60 @@ fn memory_covers_the_input_what_expansion_adds_and_the_contexts() {
     let map = format!(r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@id"}}}},"p":{{{entries}}}}}"#);
     let map = memory_needed(&map);
     assert!(map > 300 * n, "{map}");
-    // The context of `p` defines its terms anew at each level, and all of them stay in use.
-    let terms = (0..n).map(|i| format!(r#""t{i}":"urn:{i}""#)).collect::<Vec<_>>().join(",");
-    let nested = |levels: usize| {
-        let (open, close) = (r#""p":{"#.repeat(levels), "}".repeat(levels));
-        memory_needed(&format!(
-            r#"{{"@context":{{"p":{{"@id":"urn:p","@context":{{{terms}}}}}}},{open}"p":1{close}}}"#
-        ))
-    };
+    let nested = |levels: usize| memory_needed(&redefined(&terms(n, 0), levels, r#""t1":1"#));
     let (few, many) = (nested(10), nested(40));
     assert!(many - few > 30 * n * 500, "{few} {many}");
+    // Contexts that share their definitions still have a table each.
+    let nested = |levels: usize| memory_needed(&extended(&terms(10 * n, 0), levels));
+    let (few, many) = (nested(10), nested(40));
+    assert!(many - few > 30 * 10 * n * 30, "{few} {many}");
+}
+
+#[test]
+fn context_work_covers_copies_and_the_text_of_definitions() {
+    let work = |doc: &str| least(doc, |max_context_work| ToRdfLimits { max_context_work, ..Default::default() });
+    // Each level copies a table of 1,000 terms, for a quarter of a unit each.
+    let copies = work(&extended(&terms(1_000, 0), 40)) - work(&extended(&terms(1_000, 0), 10));
+    assert!((30 * 250..30 * 300).contains(&copies), "{copies}");
+    // The IRIs count that the terms expand to, not only the text of the context.
+    let compact = terms(100, 0).replace("urn:", "pre:");
+    let expanded = |len: usize| {
+        work(&format!(r#"{{"@context":{{"pre":"urn:{}:",{compact}}},"t1":1}}"#, "x".repeat(len)))
+    };
+    let (short, long) = (expanded(0), expanded(320));
+    assert!((500..600).contains(&(long - short)), "{short} {long}");
+}
+
+/// A loader can run conversions of its own while a document is converted.
+#[test]
+fn a_conversion_that_a_loader_runs_has_a_memory_limit_of_its_own() {
+    struct Converting(String, ToRdfLimits);
+    impl DocumentLoader for Converting {
+        fn load_document(&self, url: &str) -> Result<sparq_jsonld::RemoteDocument, JsonLdError> {
+            to_rdf_sink_str(&self.0, &JsonLdOptions::default(), &NoopLoader, self.1, &mut Recorder::default())?;
+            Ok(sparq_jsonld::RemoteDocument::new(r#"{"@context":{"remote":"urn:r"}}"#, url))
+        }
+    }
+    let limits = |max_memory: usize| ToRdfLimits { max_memory, ..Default::default() };
+    let inner = redefined(&terms(100, 0), 20, r#""t1":1"#);
+    // Conversions keep a few small contexts for the next one, so this can be a little low.
+    let needed = memory_needed(&inner) * 5 / 4;
+    let convert = |doc: &str, max_memory: usize, inner_limit: usize| {
+        let loader = Converting(inner.clone(), limits(inner_limit));
+        let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
+        to_rdf_sink_str(doc, &options, &loader, limits(max_memory), &mut sink)
+    };
+    // The inner conversion does not count what the outer one holds.
+    let late = redefined(&terms(100, 0), 40, r#""@context":"urn:c","t1":1"#);
+    convert(&late, 1 << 30, needed).unwrap();
+    assert!(convert(&late, 1 << 30, needed / 2).is_err());
+    // The outer one goes on counting after it, and does not count what the inner one held.
+    let alone = redefined(&terms(100, 0), 10, r#""t1":1"#);
+    let early = alone.replacen("[{", r#"["urn:c",{"#, 1);
+    let outer = memory_needed(&alone) * 5 / 4;
+    assert!(outer < needed);
+    for inner_limit in [needed, usize::MAX] {
+        convert(&early, outer, inner_limit).unwrap();
+        assert!(convert(&early, outer / 2, inner_limit).is_err());
+    }
 }

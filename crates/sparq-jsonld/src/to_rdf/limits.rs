@@ -29,8 +29,9 @@ pub struct ToRdfLimits {
     /// About how many bytes of memory the input, what it expands to and the term definitions in
     /// use may take together, where a document that is read item by item counts one item at a
     /// time. It stops documents with very many small values, of which each takes some hundred
-    /// bytes, and those whose nested objects each define a large context anew. It is an estimate,
-    /// and leaves out what becomes of the quads.
+    /// bytes, and those whose nested objects each define a large context anew. The contexts that
+    /// the conversion remembers, up to some 64 MB, count as in use. It is an estimate, and leaves
+    /// out what becomes of the quads.
     pub max_memory: usize,
 }
 
