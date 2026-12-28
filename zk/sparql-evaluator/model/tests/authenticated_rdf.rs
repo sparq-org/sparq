@@ -1154,7 +1154,7 @@ fn phases_are_reported_in_order_and_do_not_change_the_journal() {
 }
 
 #[test]
-fn appendix_a_signatures_preserve_the_v5_commitment() {
+fn signatures_and_commitments_use_the_appendix_a_text() {
     let input = document(
         "urn:vc:test",
         ISSUER_A,
@@ -1178,12 +1178,10 @@ fn appendix_a_signatures_preserve_the_v5_commitment() {
     let proof = sparq_canon::canonicalize_nquads(&credential.proof_config).unwrap();
     let data = [Sha256::digest(proof), Sha256::digest(canonical)].concat();
     credential.signature = key(1).sign(&data).to_bytes().to_vec();
-    // Commitment first captured on d93f5926b with the same RDF, policy and salt,
-    // and captured again when the policy digest framed the credential-graph
-    // mapping tag; the commitment encoding is unchanged.
+    // Captured from the commitment over the two hashes in `data`.
     assert_eq!(
         authenticate(vec![credential.clone()]).unwrap(),
-        hex("2014ffe7901b432034f9689be07e0fa1822526058eb26da92d15b6285d42ef14")
+        hex("3ca666f313b2417806f7a064dbb9d18b447aab32fae80b11ac954501781e8d3f")
     );
     credential.signature = old_signature;
     assert!(authenticate(vec![credential]).is_err());

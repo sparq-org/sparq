@@ -243,8 +243,8 @@ pub(super) fn verify(
     let document = expand(&payload, &entry.issuer)?;
     observe(Phase::Document);
     Ok(Verified {
-        document_hash: document.commitment_hash,
-        identity: document.commitment_hash,
+        document_hash: document.hash,
+        identity: document.hash,
         config_hash: Sha256::digest(input).into(),
         quads: document.quads,
         method: header.kid,

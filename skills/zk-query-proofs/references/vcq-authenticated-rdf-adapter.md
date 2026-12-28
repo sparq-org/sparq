@@ -91,7 +91,7 @@ Per credential, inside the pinned V5 guest and within fixed bounds, the relation
 - It verifies strict Ed25519 or pure ML-DSA-44 over `SHA-256(canonical config) || SHA-256(canonical document)`
   using RDFC-1.0 Appendix A for blank-node hashing and literal escaping.
 
-The commitment retains the original V5 encoding. The model places each
+The commitment covers the same hashes. The model places each
 canonical document in its own named graph, named by a blank node, with a
 per-credential blank-node scope, writes the `vcq:verifiedIssuers` graph linking each credential graph to
 its authenticated issuer, makes the default graph the merge of the credential

@@ -143,8 +143,8 @@ for the vcq adapter. No public API exposes it.
 `Policy::cryptosuite` selects one suite for every credential of a request; set
 it with `Policy::with_cryptosuite`. The suite profile is framed into the policy
 digest. All RDFC suites hash Appendix A bytes for the signature, including
-escapes for U+FFFE and U+FFFF in literals. The [V5 model](authenticated-rdf-model.md#relation)
-retains the original commitment and query mapping.
+escapes for U+FFFE and U+FFFF in literals. The [commitment](authenticated-rdf-model.md#relation)
+covers the same hashes.
 
 - `EddsaRdfc2022` (the default): W3C `eddsa-rdfc-2022`, as described above.
 - `Mldsa44Rdfc2024` accepts a raw ML-DSA-44 public key. In hidden mode

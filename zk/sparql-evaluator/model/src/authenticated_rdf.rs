@@ -104,9 +104,8 @@
 //!
 //! [`dataset_commitment`] is SHA-256 over a version-5 domain tag, the policy
 //! digest, the salt, a `u32` credential count and, per sorted credential, the
-//! 32-byte document and configuration hashes in the original V5 encoding.
-//! Data Integrity signatures use Appendix A on the same RDF. The two encodings
-//! can differ when literals contain U+FFFE or U+FFFF.
+//! 32-byte document and configuration hashes. For an RDFC suite these are the
+//! hashes that the issuer signed.
 //! The policy digest frames the suite and mapping profile tags, every fixed bound,
 //! the serialized V3 policy and the table, sorted by verification method. A
 //! commitment under one policy therefore cannot stand for another. Salt reuse is
@@ -1114,8 +1113,7 @@ fn parse(text: &str, max_quads: usize) -> Result<Vec<Quad>, Rejected> {
 
 struct CanonicalInput {
     quads: Vec<Quad>,
-    commitment_hash: [u8; 32],
-    signature_hash: [u8; 32],
+    hash: [u8; 32],
 }
 
 fn canonical(text: &str, limit: usize, suite: Cryptosuite) -> Result<CanonicalInput, Rejected> {
@@ -1128,32 +1126,15 @@ fn canonical_quads(
     suite: Cryptosuite,
 ) -> Result<CanonicalInput, Rejected> {
     let rejected = |_| Rejected("bounded RDFC-1.0 canonicalization rejected");
-    let legacy =
-        || canonicalize_quads_bounded_with::<Sha256>(&input, &RDFC_LIMITS).map_err(rejected);
-    let rdfc = suite != Cryptosuite::EddsaSha256Merkle2026;
-    let signed = if rdfc {
+    let text = if suite == Cryptosuite::EddsaSha256Merkle2026 {
+        canonicalize_quads_bounded_with::<Sha256>(&input, &RDFC_LIMITS)
+    } else {
         canonicalize_quads_appendix_a_with::<Sha256>(&input, Some(&RDFC_LIMITS))
-            .map_err(rejected)?
-    } else {
-        legacy()?
-    };
-    let signature_hash = Sha256::digest(&signed).into();
-    // Only these literal characters differ between the two renderers. They
-    // can also change blank-node labels, so rebuild the original V5 mapping
-    // from the same input quads when the encodings can differ.
-    let (stored, commitment_hash) = if rdfc && input.iter().any(
-        |q| matches!(&q.object, Term::Literal(l) if l.value().contains(['\u{fffe}', '\u{ffff}'])),
-    ) {
-        let stored = legacy()?;
-        let hash = Sha256::digest(&stored).into();
-        (stored, hash)
-    } else {
-        (signed, signature_hash)
-    };
+    }
+    .map_err(rejected)?;
     Ok(CanonicalInput {
-        quads: parse(&stored, limit)?,
-        commitment_hash,
-        signature_hash,
+        quads: parse(&text, limit)?,
+        hash: Sha256::digest(&text).into(),
     })
 }
 
@@ -1196,9 +1177,9 @@ fn verify(
             )?;
             observe(Phase::Signature);
             return Ok(Verified {
-                document_hash: document.commitment_hash,
+                document_hash: document.hash,
                 identity,
-                config_hash: config.commitment_hash,
+                config_hash: config.hash,
                 quads: document.quads,
                 method,
                 message: Vec::new(),
@@ -1206,11 +1187,11 @@ fn verify(
         }
         Cryptosuite::EddsaRdfc2022 | Cryptosuite::EcdsaRdfc2019 | Cryptosuite::Mldsa44Rdfc2024 => {
             let document = canonical(&credential.document, MAX_DOCUMENT_QUADS, suite)?;
-            let message = signed_bytes(&config.signature_hash, &document.signature_hash);
+            let message = signed_bytes(&config.hash, &document.hash);
             (
                 document.quads,
-                document.commitment_hash,
-                document.commitment_hash,
+                document.hash,
+                document.hash,
                 message.to_vec(),
             )
         }
@@ -1232,7 +1213,7 @@ fn verify(
                 .try_into()
                 .map_err(|_| Rejected("Merkle tree salt must be 32 bytes"))?;
             let message =
-                merkle::signed_message(&salt, leaves.len() as u32, &root, &config.signature_hash);
+                merkle::signed_message(&salt, leaves.len() as u32, &root, &config.hash);
             let mut identity = Sha256::new();
             identity.update((leaves.len() as u32).to_be_bytes());
             identity.update(root);
@@ -1252,7 +1233,7 @@ fn verify(
     Ok(Verified {
         document_hash,
         identity,
-        config_hash: config.commitment_hash,
+        config_hash: config.hash,
         quads,
         method,
         message,

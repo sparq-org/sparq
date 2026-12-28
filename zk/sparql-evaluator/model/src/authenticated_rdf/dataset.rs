@@ -54,10 +54,10 @@ fn check_dataset_clause(prepared: &PreparedQuery) -> Result<(), Rejected> {
 }
 
 fn check_version(prepared: &PreparedQuery) -> Result<(), Rejected> {
-    prepared
-        .resolve_ebv_semantics(Some(EBV_SEMANTICS))
-        .map(drop)
-        .map_err(|_| Rejected("query VERSION contradicts the SPARQL 1.2 profile"))
+    if prepared.versions().iter().any(|version| version != "1.2") {
+        return Err(Rejected("query VERSION contradicts the SPARQL 1.2 profile"));
+    }
+    Ok(())
 }
 
 fn check_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {

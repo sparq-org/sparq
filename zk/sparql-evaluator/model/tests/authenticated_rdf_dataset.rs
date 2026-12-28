@@ -526,7 +526,7 @@ fn an_ill_typed_literal_has_no_effective_boolean_value() {
 fn a_version_announcement_must_name_sparql_1_2() {
     for (version, admitted) in [
         ("1.2", true),
-        ("1.2-basic", true),
+        ("1.2-basic", false),
         ("1.1", false),
         ("2", false),
     ] {

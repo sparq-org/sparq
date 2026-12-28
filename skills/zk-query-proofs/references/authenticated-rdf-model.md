@@ -159,8 +159,8 @@ a version-5 domain:
 - per sorted credential, the 32-byte document hash (the salted message for
   Merkle) followed by the 32-byte proof-configuration hash.
 
-The commitment and query mapping retain the original V5 encoding even when
-Appendix A changes a label or literal escape in the RDFC signature input.
+For an RDFC suite, the document and configuration hashes are those that the
+issuer signed.
 
 A commitment accepted under one policy cannot anchor another. Salt reuse is
 publicly linkable.
