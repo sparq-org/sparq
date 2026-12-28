@@ -101,6 +101,8 @@ pub fn compare<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lan
     else if (op == EQ) & same {
         let (size, infinity) = magnitude(u);
         truth(!(floating(a.dt) & u.valid & (size > infinity)), false)
+    } else if plain(u) & plain(v) {
+        truth(crate::ops_decimal::lexical_relation(u.text, v.text, op), false)
     } else if number_a & number_b { crate::ops_number::compare_direct(u, v, op) }
     else if boolean_a & boolean_b {
         truth(relation(left == right, !left & right, left & !right, op), false)
@@ -373,6 +375,37 @@ fn a_date_outside_the_timeline_is_still_well_formed() {
     text.cell.enc = 1;
     let (result, error) = compare(text, far, EQ);
     assert(!result.value & !error & compare(text, far, crate::expr_compare::LT).1);
+}
+
+fn number_value<let N: u32>(text: [u8; N], datatype: [u8; 40], dt: Field) -> Value<65> {
+    let mut raw = crate::ops_core_profile::empty::<65>();
+    raw.bound = true;
+    raw.kind = 3;
+    for i in 0..N { raw.lexical[i] = text[i]; }
+    raw.lexical_len = N;
+    for i in 0..40 { raw.datatype[i] = datatype[i]; }
+    raw.datatype_len = 40;
+    let key = crate::term_key::recompute(BoundedVec::<u8, N>::from_array(text), dt).1;
+    raw.key = key.to_be_bytes::<31>();
+    let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    constant(crate::ops_lexical::constant(cell, raw))
+}
+
+#[test]
+fn two_exact_numbers_compare_beyond_binary64() {
+    let decimal = "http://www.w3.org/2001/XMLSchema#decimal".as_bytes();
+    let integer = "http://www.w3.org/2001/XMLSchema#integer".as_bytes();
+    let gt = crate::expr_compare::GT;
+    let accept = |r: (Lane<bool>, bool)| crate::expr_core::filter_accept(r);
+    let exact = crate::suite_constants::DT_DECIMAL;
+    let a = number_value("1.0000000000000000001".as_bytes(), decimal, exact);
+    let b = number_value("1.00000000000000000010".as_bytes(), decimal, exact);
+    let one = number_value("1".as_bytes(), integer, crate::suite_constants::DT_INTEGER);
+    assert(accept(compare(a, b, EQ)) & accept(compare(a, one, gt)));
+    assert(!accept(compare(a, one, EQ)));
+    let odd = number_value("9007199254740993".as_bytes(), integer, crate::suite_constants::DT_INTEGER);
+    let even = number_value("9007199254740992".as_bytes(), integer, crate::suite_constants::DT_INTEGER);
+    assert(accept(compare(odd, even, gt)) & !accept(compare(odd, even, EQ)));
 }
 
 #[test(should_fail_with="calendar range")]
