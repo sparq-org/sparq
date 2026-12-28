@@ -235,10 +235,10 @@ const CH_DIGEST: u64 = 3;
 
 /// One authenticated edge from a Merkle node to a child block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChildLink {
-    block: BlockId,
-    chunk_index: u64,
-    digest: [u8; 32],
+pub(crate) struct ChildLink {
+    pub(crate) block: BlockId,
+    pub(crate) chunk_index: u64,
+    pub(crate) digest: [u8; 32],
 }
 
 /// The decrypted plaintext of an internal Merkle node.
@@ -626,11 +626,8 @@ pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
     let mut opener = Opener {
         k_read,
         ctx,
-        object: root.object_id,
-        chunk_count: root.chunk_count,
         store,
-        visited: BTreeSet::from([root.block_id]),
-        positions: BTreeSet::from([root.chunk_index]),
+        links: Links::new(root),
         limits,
         sink,
         written: 0,
@@ -639,7 +636,7 @@ pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
     opener.visit(node, None)?;
 
     // Completeness: exactly the declared number of blocks was reachable.
-    if opener.visited.len() as u64 != root.chunk_count {
+    if opener.links.visited.len() as u64 != root.chunk_count {
         return Err(Error::Schema("object block count does not match chunk count"));
     }
     opener.sink.flush().map_err(|e| Error::Sink(e.kind()))?;
@@ -647,7 +644,7 @@ pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
 }
 
 /// What can be rejected from the root's clear fields alone, before any work.
-fn check_root(root: &BlockEnvelope, limits: &ObjectLimits) -> Result<()> {
+pub(crate) fn check_root(root: &BlockEnvelope, limits: &ObjectLimits) -> Result<()> {
     if root.chunk_index != ROOT_CHUNK_INDEX {
         return Err(Error::Schema("object root is not chunk 0"));
     }
@@ -660,28 +657,27 @@ fn check_root(root: &BlockEnvelope, limits: &ObjectLimits) -> Result<()> {
     Ok(())
 }
 
-struct Opener<'a, S: ?Sized, W> {
-    k_read: &'a Secret32,
-    ctx: &'a BlockContext,
+/// The links followed so far in one object, which must name every block and every
+/// position at most once.
+pub(crate) struct Links {
     object: ObjectId,
     chunk_count: u64,
-    store: &'a mut S,
     visited: BTreeSet<BlockId>,
     positions: BTreeSet<u64>,
-    limits: ObjectLimits,
-    sink: W,
-    written: usize,
 }
 
-impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
-    fn open_node(&self, env: &BlockEnvelope) -> Result<Node> {
-        Node::decode(&open_block(self.k_read, self.ctx, env)?, self.limits.cbor)
+impl Links {
+    pub(crate) fn new(root: &BlockEnvelope) -> Self {
+        Links {
+            object: root.object_id,
+            chunk_count: root.chunk_count,
+            visited: BTreeSet::from([root.block_id]),
+            positions: BTreeSet::from([root.chunk_index]),
+        }
     }
 
-    /// Fetch the block a link names and check it against that link. Repeats are
-    /// rejected before the store is asked, so a hostile tree cannot make one open
-    /// fetch more than `chunk_count` blocks.
-    fn fetch(&mut self, link: &ChildLink) -> Result<BlockEnvelope> {
+    /// Check a link against the root and the links before it.
+    pub(crate) fn follow(&mut self, link: &ChildLink) -> Result<()> {
         if link.chunk_index == ROOT_CHUNK_INDEX {
             return Err(Error::Schema("only the root may occupy chunk 0"));
         }
@@ -697,10 +693,11 @@ impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
         if !self.positions.insert(link.chunk_index) {
             return Err(Error::Schema("duplicate (object, chunk) position"));
         }
-        let child =
-            self.store.get(&link.block)?.ok_or(Error::Schema("object child block is missing"))?;
-        // The digest covers the whole canonical child envelope, so it alone
-        // is binding; the field checks make a mismatch diagnosable.
+        Ok(())
+    }
+
+    /// Check a block against the link that names it, all but the digest.
+    pub(crate) fn check(&self, link: &ChildLink, child: &BlockEnvelope) -> Result<()> {
         if child.block_id != link.block
             || child.object_id != self.object
             || child.chunk_count != self.chunk_count
@@ -708,6 +705,35 @@ impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
         {
             return Err(Error::Integrity("child block does not match its merkle link"));
         }
+        Ok(())
+    }
+}
+
+struct Opener<'a, S: ?Sized, W> {
+    k_read: &'a Secret32,
+    ctx: &'a BlockContext,
+    store: &'a mut S,
+    links: Links,
+    limits: ObjectLimits,
+    sink: W,
+    written: usize,
+}
+
+impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
+    fn open_node(&self, env: &BlockEnvelope) -> Result<Node> {
+        Node::decode(&open_block(self.k_read, self.ctx, env)?, self.limits.cbor)
+    }
+
+    /// Fetch the block a link names and check it against that link. Repeats are
+    /// rejected before the store is asked, so a hostile tree cannot make one open
+    /// fetch more than `chunk_count` blocks.
+    fn fetch(&mut self, link: &ChildLink) -> Result<BlockEnvelope> {
+        self.links.follow(link)?;
+        let child =
+            self.store.get(&link.block)?.ok_or(Error::Schema("object child block is missing"))?;
+        // The digest covers the whole canonical child envelope, so it alone
+        // is binding; the field checks make a mismatch diagnosable.
+        self.links.check(link, &child)?;
         if child.digest() != link.digest {
             return Err(Error::Integrity("merkle child digest mismatch"));
         }
@@ -782,8 +808,7 @@ pub(crate) struct NodeLinks {
     pub(crate) level: u64,
     /// Plaintext bytes the node declares for everything below it.
     pub(crate) plaintext_len: u64,
-    /// Id and digest of each child.
-    pub(crate) children: Vec<(BlockId, [u8; 32])>,
+    pub(crate) children: Vec<ChildLink>,
 }
 
 /// Decrypt one Merkle node.
@@ -797,6 +822,6 @@ pub(crate) fn node_links(
     Ok(NodeLinks {
         level: node.level,
         plaintext_len: node.subtree_len,
-        children: node.children.iter().map(|c| (c.block, c.digest)).collect(),
+        children: node.children,
     })
 }

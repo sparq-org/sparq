@@ -56,6 +56,9 @@ sparq-crdt = { path = "../sparq-crdt", optional = true }
 
 [dev-dependencies]
 hex = "0.4"
+# Signatures that no signer makes by accident, for the vectors. Already in the tree
+# through the two dalek crates above.
+curve25519-dalek = { version = "4", default-features = false }
 proptest = "1"
 # The durable CRDT replica in the `crdt` tests lives in a directory.
 tempfile = "3"

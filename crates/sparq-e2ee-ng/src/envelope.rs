@@ -76,9 +76,13 @@ fn pad(plaintext: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Reverse [`pad`]: validate the padded length matches a class and extract the
-/// real plaintext.
-fn unpad(padded: &[u8]) -> Result<Vec<u8>> {
+/// Reverse [`pad`]: check that the padded length is `pad_class`, and that this is
+/// one of the classes, and extract the real plaintext. The choice of class and the
+/// content of the padding are up to the sender.
+fn unpad(padded: &[u8], pad_class: u64) -> Result<Vec<u8>> {
+    if padded.len() as u64 != pad_class {
+        return Err(Error::Malformed("padded length is not the declared pad class"));
+    }
     if !PAD_CLASSES.contains(&padded.len()) {
         return Err(Error::Malformed("padded length is not a pad class"));
     }
@@ -321,7 +325,8 @@ pub fn seal_block_random(
 /// Open a block, rebuilding the associated data from `ctx`. The key commitment is
 /// compared before anything is decrypted. Fails closed if the
 /// key, tag, or any bound field (including the opaque-header repo/branch/epoch/
-/// kind and chunk position) does not match.
+/// kind and chunk position) does not match, or if the declared padding class is not
+/// the padded length.
 pub fn open_block(
     k_read: &Secret32,
     ctx: &BlockContext,
@@ -342,7 +347,7 @@ pub fn open_block(
         &env.key_commitment,
     );
     let padded = aead_open(&bk, &env.nonce, &aad, &env.ciphertext)?;
-    unpad(&padded)
+    unpad(&padded, env.pad_class)
 }
 
 // ===========================================================================

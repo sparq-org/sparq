@@ -5,18 +5,20 @@
 use proptest::prelude::*;
 use proptest::sample::Index;
 use sparq_e2ee_ng::capability::{base_grant, Authority, PublicGrant, Validity};
+use sparq_e2ee_ng::cbor::{enc_array, enc_bytes, enc_map, enc_text, enc_uint};
 use sparq_e2ee_ng::envelope::{
-    open_block, seal_block, seal_block_random, BlockContext, Commit, ObjectKind,
+    open_block, seal_block, seal_block_random, BlockContext, BlockEnvelope, Commit, ObjectKind,
 };
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
-    AuthorKeyId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot, ReadSecretDigest,
-    RepoId, Secret32, TopicId,
+    AuthorKeyId, BlockId, BranchId, CommitId, ContentId, Epoch, ObjectId, ObjectRoot,
+    ReadSecretDigest, RepoId, Secret32, TopicId,
 };
-use sparq_e2ee_ng::keyschedule::read_secret_digest;
+use sparq_e2ee_ng::keyschedule::{block_key, block_key_commitment, object_key, read_secret_digest};
 use sparq_e2ee_ng::object::{seal_object, ObjectLimits, SealedObject};
 use sparq_e2ee_ng::repo::*;
 use sparq_e2ee_ng::sign::SecretSigningKey;
+use sparq_e2ee_ng::suite::{aead_seal, SUITE_V0};
 use sparq_e2ee_ng::Error;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -475,6 +477,303 @@ fn an_unreadable_transition_record_invalidates_its_commit() {
     let bad = with_object(&draft, unreadable_objects().remove(0), &admin());
     assert_rejects!(&mut repo, &bad, Rejection::Malformed(Error::Decrypt));
     assert!(repo.draft(vec![]).is_ok(), "it starts no epoch");
+}
+
+const ODD: ObjectId = ObjectId([0xDD; 32]);
+
+/// Seal octets as they are, as a block of [`ODD`] that declares `class`. This
+/// follows the design record, not the crate's own sealing code.
+fn seal_padded(index: u64, count: u64, class: u64, padded: &[u8]) -> BlockEnvelope {
+    let (id, nonce) = (BlockId([index as u8; 32]), [index as u8; 24]);
+    let ok = object_key(&k_read(Epoch(0)), &REPO, &BRANCH, Epoch(0), &ODD);
+    let key_commitment = block_key_commitment(&ok, &id, index);
+    let associated_data = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_text(SUITE_V0)),
+        (3, enc_bytes(&REPO.0)),
+        (4, enc_bytes(&BRANCH.0)),
+        (5, enc_uint(0)),
+        (6, enc_bytes(&ODD.0)),
+        (7, enc_bytes(&id.0)),
+        (8, enc_uint(index)),
+        (9, enc_uint(count)),
+        (10, enc_uint(2)),
+        (11, enc_uint(class)),
+        (12, enc_bytes(&key_commitment)),
+    ]);
+    BlockEnvelope {
+        block_id: id,
+        object_id: ODD,
+        chunk_index: index,
+        chunk_count: count,
+        suite: SUITE_V0.to_string(),
+        nonce,
+        ciphertext: aead_seal(
+            &block_key(&ok, &id, index),
+            &nonce,
+            &associated_data,
+            padded,
+        ),
+        pad_class: class,
+        key_commitment,
+    }
+}
+
+fn pad(plaintext: &[u8], len: usize, filler: u8) -> Vec<u8> {
+    let mut out = (plaintext.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(plaintext);
+    out.resize(len, filler);
+    out
+}
+
+/// The leaf that all objects below have, at `index`.
+fn odd_leaf(index: u64, count: u64) -> BlockEnvelope {
+    seal_padded(index, count, 256, &pad(b"x", 256, 0))
+}
+
+type Link = (BlockId, u64, [u8; 32]);
+
+fn link(b: &BlockEnvelope) -> Link {
+    (b.block_id, b.chunk_index, b.digest())
+}
+
+/// The plaintext of an inner block, with `ignored` appended after its four fields.
+fn node(level: u64, links: &[Link], len: u64, ignored: &[Vec<u8>]) -> Vec<u8> {
+    let child = |(id, index, digest): &Link| {
+        enc_map(vec![
+            (1, enc_bytes(&id.0)),
+            (2, enc_uint(*index)),
+            (3, enc_bytes(digest)),
+        ])
+    };
+    let children: Vec<Vec<u8>> = links.iter().map(child).collect();
+    let mut out = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_uint(level)),
+        (3, enc_array(&children)),
+        (4, enc_uint(len)),
+    ]);
+    let entries = 4 + ignored.len() as u8;
+    let head = if entries < 24 {
+        vec![0xa0 + entries]
+    } else {
+        vec![0xb8, entries]
+    };
+    out.splice(..1, head);
+    out.extend(ignored.concat());
+    out
+}
+
+/// The entry `-1 - n: value`.
+fn ignored(n: u8, value: &[u8]) -> Vec<u8> {
+    let key = if n < 24 {
+        vec![0x20 + n]
+    } else {
+        vec![0x38, n]
+    };
+    [&key, value].concat()
+}
+
+fn inner(index: u64, count: u64, plaintext: &[u8]) -> BlockEnvelope {
+    let class = if plaintext.len() + 4 <= 256 {
+        256
+    } else {
+        1024
+    };
+    seal_padded(index, count, class, &pad(plaintext, class as usize, 0))
+}
+
+/// One leaf below `levels` inner blocks.
+fn chain(levels: u64) -> Vec<BlockEnvelope> {
+    let mut blocks = vec![odd_leaf(levels, levels + 1)];
+    for level in 1..=levels {
+        let below = link(blocks.last().unwrap());
+        let plaintext = node(level, &[below], 1, &[]);
+        blocks.push(inner(levels - level, levels + 1, &plaintext));
+    }
+    blocks.reverse();
+    blocks
+}
+
+/// A root with `plaintext` made from the link to its one leaf.
+fn under_root(plaintext: impl Fn(Link) -> Vec<u8>) -> Vec<BlockEnvelope> {
+    let leaf = odd_leaf(1, 2);
+    vec![inner(0, 2, &plaintext(link(&leaf))), leaf]
+}
+
+/// How the operation object `blocks` is taken, in any order of arrival: its
+/// payload, or `None` if the commit is skipped.
+fn taken(what: &str, blocks: Vec<BlockEnvelope>) -> Option<Vec<u8>> {
+    let mut repo = new_repo();
+    let object = SealedObject {
+        object_id: ODD,
+        blocks: blocks.clone(),
+    };
+    let c = with_object(&repo.draft(vec![]).unwrap(), object, &publisher(0));
+    let commit = c.sealed.commit.blocks.iter();
+    let mut arrive: Vec<_> = commit.chain(&blocks).map(BlockEnvelope::encode).collect();
+    for _ in 0..2 {
+        let mut inbox = Inbox::new(REPO, BRANCH, 1 << 24);
+        inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
+        inbox.want(c.id());
+        arrive.iter().for_each(|b| inbox.add_block(b).unwrap());
+        let ready = inbox.take_ready();
+        assert_eq!(ready.len(), 1, "{what}");
+        assert_eq!(ready[0].1.unreadable(), c.open().unreadable(), "{what}");
+        arrive.reverse();
+    }
+    assert_eq!(repo.admit(c.open()).status, Status::Accepted, "{what}");
+    let m = materialize::<Log>(&repo);
+    assert_eq!(m.skipped().is_empty(), m.state().0.len() == 1, "{what}");
+    m.state().0.first().cloned()
+}
+
+/// Rules for the sender only: every replica has to take these objects, or an
+/// author could make replicas differ.
+#[test]
+fn odd_operation_objects_are_accepted() {
+    let leaf = |padded: &[u8]| {
+        let leaf = seal_padded(1, 2, padded.len() as u64, padded);
+        vec![inner(0, 2, &node(1, &[link(&leaf)], 1, &[])), leaf]
+    };
+    let inner_first = {
+        let leaf = odd_leaf(2, 3);
+        let middle = inner(1, 3, &node(1, &[link(&leaf)], 1, &[]));
+        let root = inner(0, 3, &node(2, &[link(&middle)], 1, &[]));
+        vec![root, leaf, middle]
+    };
+    let entries = |n| -> Vec<Vec<u8>> { (0..n).map(|i| ignored(i, &[0])).collect() };
+    // Arrays in each other: the innermost item is at depth 16.
+    let nested = [vec![0x81; 16], vec![0]].concat();
+    let cases = [
+        ("smallest class", leaf(&pad(b"x", 256, 0))),
+        ("larger class than needed", leaf(&pad(b"x", 4096, 0))),
+        ("padding that is not zero", leaf(&pad(b"x", 256, 0xff))),
+        ("inner block before the leaf", inner_first),
+        ("64 levels", chain(64)),
+        (
+            "64 map entries",
+            under_root(|l| node(1, &[l], 1, &entries(60))),
+        ),
+        (
+            "ignored value 16 deep",
+            under_root(|l| node(1, &[l], 1, &[ignored(0, &nested)])),
+        ),
+    ];
+    for (what, blocks) in cases {
+        assert_eq!(taken(what, blocks), Some(b"x".to_vec()), "{what}");
+    }
+}
+
+#[test]
+fn malformed_operation_objects_are_skipped() {
+    let two = |level, links: &dyn Fn(Link) -> Vec<Link>, len| {
+        under_root(|l| node(level, &links(l), len, &[]))
+    };
+    let one = |l| vec![l];
+    let entries: Vec<Vec<u8>> = (0..61).map(|i| ignored(i, &[0])).collect();
+    let nested = [vec![0x81; 17], vec![0]].concat();
+    let good = node(1, &[link(&odd_leaf(1, 2))], 1, &[]);
+    let root = |class, padded: &[u8]| vec![seal_padded(0, 2, class, padded), odd_leaf(1, 2)];
+    let leaf_class = {
+        let leaf = seal_padded(1, 2, 1024, &pad(b"x", 256, 0));
+        vec![inner(0, 2, &node(1, &[link(&leaf)], 1, &[])), leaf]
+    };
+    // The last field: whether the root block alone shows it.
+    let cases = [
+        (
+            "smaller than its class",
+            root(1024, &pad(&good, 256, 0)),
+            true,
+        ),
+        (
+            "larger than its class",
+            root(256, &pad(&good, 1024, 0)),
+            true,
+        ),
+        ("not a class", root(300, &pad(&good, 300, 0)), true),
+        ("leaf of another class", leaf_class, false),
+        ("65 levels", chain(65), true),
+        (
+            "65 map entries",
+            under_root(|l| node(1, &[l], 1, &entries)),
+            true,
+        ),
+        (
+            "ignored value 17 deep",
+            under_root(|l| node(1, &[l], 1, &[ignored(0, &nested)])),
+            true,
+        ),
+        ("level 0", two(0, &one, 1), true),
+        ("no children", two(1, &|_| vec![], 0), true),
+        ("a leaf as a node", two(2, &one, 1), false),
+        ("wrong length", two(1, &one, 2), false),
+        (
+            "child at position 0",
+            two(1, &|l| vec![(l.0, 0, l.2)], 1),
+            true,
+        ),
+        (
+            "position not below the count",
+            two(1, &|l| vec![(l.0, 2, l.2)], 1),
+            true,
+        ),
+        ("block named twice", two(1, &|l| vec![l, l], 2), true),
+        (
+            "position used twice",
+            under_root(|l| {
+                let other = (BlockId([9; 32]), 1, [9; 32]);
+                node(1, &[l, other], 2, &[])
+            }),
+            true,
+        ),
+    ];
+    // Blocks that do not fit their link, or that no tree can have. They settle the
+    // object although it names a block that never arrives.
+    let absent = (BlockId([9; 32]), 2, [9; 32]);
+    let fits = odd_leaf(1, 3);
+    let (id, position, digest) = link(&fits);
+    let (k, ctx) = (k_read(Epoch(0)), scope(Epoch(0)));
+    let ctx = BlockContext {
+        repo: ctx.repo,
+        branch: ctx.branch,
+        epoch: ctx.epoch,
+        kind: ObjectKind::Operation,
+    };
+    let of_another = seal_block(&k, &ctx, &ObjectId([1; 32]), &id, 1, 3, [1; 24], b"x").unwrap();
+    let childless = inner(1, 3, &node(1, &[], 0, &[]));
+    let early = [
+        (
+            "another id",
+            1,
+            fits.clone(),
+            (BlockId([8; 32]), position, digest),
+        ),
+        (
+            "another position",
+            1,
+            odd_leaf(2, 3),
+            (BlockId([2; 32]), 1, odd_leaf(2, 3).digest()),
+        ),
+        ("another count", 1, odd_leaf(1, 4), link(&odd_leaf(1, 4))),
+        ("another object", 1, of_another.clone(), link(&of_another)),
+        (
+            "inner block without children",
+            2,
+            childless.clone(),
+            link(&childless),
+        ),
+    ]
+    .map(|(what, level, block, link)| {
+        let root = inner(0, 3, &node(level, &[link, absent], 2, &[]));
+        (what, vec![root, block], false)
+    });
+    for (what, blocks, root_alone) in cases.into_iter().chain(early) {
+        if root_alone {
+            assert_eq!(taken(what, blocks[..1].to_vec()), None, "{what}");
+        }
+        assert_eq!(taken(what, blocks), None, "{what}");
+    }
 }
 
 #[test]

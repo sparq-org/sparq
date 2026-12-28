@@ -1,6 +1,10 @@
 //! Throwaway generator that prints the deterministic golden vectors baked into
 //! `tests/vectors.rs`. Run: `cargo run -p sparq-e2ee-ng --example gen_vectors`.
 
+use curve25519_dalek::constants::EIGHT_TORSION;
+use curve25519_dalek::traits::Identity;
+use curve25519_dalek::{EdwardsPoint, Scalar};
+use sha2::{Digest, Sha512};
 use sparq_e2ee_ng::capability::{
     base_grant, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
     CAPABILITY_WRAP_AAD,
@@ -80,6 +84,19 @@ fn main() {
     };
     commit.sign(&author);
     println!("COMMIT_PLAINTEXT = {}", hex::encode(commit.encode()));
+
+    // Signatures of the same commit by the same author that must be refused.
+    let message = commit.signing_bytes();
+    let public = author.public().to_bytes();
+    let a = ed25519_dalek::SigningKey::from_bytes(&author.to_seed()).to_scalar();
+    let signature = |r_point: EdwardsPoint, r: Scalar| {
+        let r_bytes = r_point.compress().to_bytes();
+        let k = Scalar::from_hash(Sha512::new().chain_update(r_bytes).chain_update(public).chain_update(&message));
+        hex::encode([r_bytes, (r + k * a).to_bytes()].concat())
+    };
+    println!("SIGNATURE_R_IDENTITY = {}", signature(EdwardsPoint::identity(), Scalar::ZERO));
+    let r = Scalar::from(5u8);
+    println!("SIGNATURE_R_MIXED_ORDER = {}", signature(EdwardsPoint::mul_base(&r) + EIGHT_TORSION[1], r));
 
     // epoch transition (fixed admin seed)
     let mut t = EpochTransition {
