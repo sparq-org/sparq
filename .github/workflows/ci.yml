@@ -2437,8 +2437,8 @@ jobs:
         # time optimized compile of sparq-reason-dl + the dl_suite harness is amortized
         # by the Swatinem release cache (the `Run inference suites` step above already
         # warms the release-fast profile via `cargo run --profile release-fast`). COVERAGE IS UNCHANGED:
-        # same test target, same `dl-direct` feature, same EXACT `==` pins (68 profile /
-        # 184 direct) asserted in-runner and re-grepped from source — only the codegen
+        # same test target, same `dl-direct` feature, same EXACT `==` pins asserted
+        # in-runner and re-grepped from source — only the codegen
         # optimization level changes, never the assertions or the fail-closed behavior.
         run: |
           set -uo pipefail
