@@ -112,33 +112,42 @@ pub(crate) fn ieee_literal<let L: u32>(text: BoundedVec<u8, L>, single: bool, ke
 }
 
 fn ieee_result(value: Numeric, scales: Scales) -> TermCell {
-    render_ieee(value, scales, crate::ops_number_format::ARITHMETIC)
-}
-
-fn render_ieee(value: Numeric, scales: Scales, style: u8) -> TermCell {
     let single = value.ty == FLOAT;
-    let text = crate::ops_number_format::floating::<32>(
-        value.bits, single, scales, style,
-    );
+    let text = crate::ops_number_format::floating::<32>(value.bits, single, scales);
     ieee_literal(text, single, ieee_key(true, single, value.bits))
 }
 
-pub(crate) fn trimmed(mut n: fixed::Value) -> fixed::Value {
-    // A nonzero u128 has at most 38 fractional trailing zeros.
-    if n.magnitude == 0 { n.scale = 0; }
+unconstrained fn trailing_zeros(n: fixed::Value) -> u32 {
+    let mut count = 0;
+    let mut rest = n.magnitude;
     for _ in 0..38 {
-        if (n.scale > 0) & (n.magnitude % 10 == 0) {
-            n.magnitude = n.magnitude / 10;
-            n.scale = n.scale - 1;
+        if (count < n.scale) & (rest != 0) & (rest % 10 == 0) {
+            rest = rest / 10;
+            count = count + 1;
         }
     }
+    count
+}
+
+// The value without the trailing zeros of its fraction.
+pub(crate) fn trimmed(mut n: fixed::Value) -> fixed::Value {
+    if n.magnitude == 0 { n.scale = 0; }
+    // Safety: the division is exact, and the last digit that remains is
+    // checked. Hence there is one count that is accepted.
+    let zeros = unsafe { trailing_zeros(n) };
+    assert(zeros <= n.scale, "trailing zeros");
+    let (rest, tail) = fixed::tail(n.magnitude, zeros);
+    assert(tail == 0, "trailing zeros");
+    n.magnitude = rest;
+    n.scale = n.scale - zeros;
+    assert((n.scale == 0) | (rest % 10 != 0), "trailing zeros");
     n
 }
 
 fn exact_result<let L: u32>(value: fixed::Value) -> TermCell {
     let n = trimmed(value);
     assert(!n.integer | (n.scale == 0), "fractional computed integer");
-    let text = render::<L>(n.negative, n.magnitude, -(n.scale as i32), value.scale > 0, false);
+    let text = render::<L>(n.negative, n.magnitude, -(n.scale as i32), !n.integer, false);
     let dt = if n.integer { "http://www.w3.org/2001/XMLSchema#integer".as_bytes() }
         else { "http://www.w3.org/2001/XMLSchema#decimal".as_bytes() };
     literal(text, dt, crate::term_key::computed_key(n.negative, n.magnitude, n.scale))
@@ -255,7 +264,7 @@ pub fn compare(x: Amount, y: Amount, op: u8) -> (crate::expr_core::Lane<bool>, b
 pub(crate) fn compare_bounded<let L: u32>(
     x: Amount, y: Amount, op: u8,
 ) -> (crate::expr_core::Lane<bool>, bool) {
-    let (result, _) = fixed::compare(x.number, y.number, op);
+    let result = fixed::compare(x.number, y.number, op);
     if (op == crate::expr_compare::EQ) & ((x.identity & numeric(y)) | (numeric(x) & y.identity)) {
         crate::expr_core::truth(false, false)
     } else if !numeric(x) | !numeric(y) { crate::expr_core::truth(false, true) }
@@ -277,37 +286,26 @@ fn compare_valid<let L: u32>(
     }
 }
 
-// The engine first tries Dec::parse and checked arithmetic for a
-// comparison. Keep this alongside the promoted value. If *either* side
-// loses exactness, both sides must use the ordinary numeric tower.
 pub struct Operand<let L: u32> {
     beyond: bool,
     text: BoundedVec<u8, L>,
     value: Amount,
-    decimal: fixed::Value,
-    available: bool,
     // Derived solely from lexical slot widths, folded public literals
     // and the operator tree. Never inspect a private scale to choose a gadget.
     short_scale: bool,
 }
 
-pub fn folded(
-    mut value: Amount, identity: bool, available: bool, negative: bool, magnitude: u128, scale: u32,
-) -> Operand<1> {
+pub fn folded(mut value: Amount, identity: bool) -> Operand<1> {
     value.identity = identity;
     Operand {
-        short_scale: value.number.scale <= 72,
-        value, decimal: fixed::Value { integer: false, negative, magnitude, scale }, available,
-        beyond: false, text: BoundedVec::new(),
+        short_scale: value.number.scale <= 72, value, beyond: false, text: BoundedVec::new(),
     }
 }
 
 pub fn operand<let L: u32>(input: Parsed<L>) -> Operand<L> {
-    let valid = plain(input);
-    let (decimal, available) = fixed::normalized(input.text, valid);
     Operand {
-        short_scale: L <= 72,
-        value: amount(input), decimal, available, text: input.text, beyond: valid & !input.valid,
+        short_scale: L <= 72, value: amount(input), text: input.text,
+        beyond: plain(input) & !input.valid,
     }
 }
 
@@ -320,17 +318,12 @@ pub fn combine<let L: u32, let M: u32>(
     // Addition and subtraction take the larger scale. Multiplication
     // can add the scales. Exact division produces at most 18 places.
     let short_scale = (operation == arithmetic::DIV) | (short & (operation != arithmetic::MUL));
-    let (decimal, overflow) = if operation == arithmetic::DIV { (fixed::zero(), true) }
-        else { fixed::binary(x.decimal, y.decimal, operation) };
-    Operand {
-        value, decimal, short_scale, available: x.available & y.available & !overflow,
-        beyond: false, text: BoundedVec::new(),
-    }
+    Operand { value, short_scale, beyond: false, text: BoundedVec::new() }
 }
 
 // Direct pairs use ops_value::compare. With at least one computed
 // operand only the direct term can have a valid beyond-tower spelling.
-fn promoted<let L: u32, let M: u32>(
+pub fn relation<let L: u32, let M: u32>(
     x: Operand<L>, y: Operand<M>, op: u8,
 ) -> (crate::expr_core::Lane<bool>, bool) {
     if x.beyond & y.value.valid & y.value.exact {
@@ -343,21 +336,6 @@ fn promoted<let L: u32, let M: u32>(
     } else if x.short_scale & y.short_scale {
         compare_bounded::<72>(x.value, y.value, op)
     } else { compare(x.value, y.value, op) }
-}
-
-pub fn relation<let L: u32, let M: u32>(
-    x: Operand<L>, y: Operand<M>, op: u8,
-) -> (crate::expr_core::Lane<bool>, bool) {
-    let (result, overflow) = fixed::compare(x.decimal, y.decimal, op);
-    if x.available & y.available & !overflow { crate::expr_core::truth(result, false) }
-    else { promoted(x, y, op) }
-}
-
-// IN compares values after promotion, even when an argument was computed.
-pub fn member<let L: u32, let M: u32>(
-    x: Operand<L>, y: Operand<M>,
-) -> (crate::expr_core::Lane<bool>, bool) {
-    promoted(x, y, crate::expr_compare::EQ)
 }
 
 pub fn predicate(input: (crate::expr_core::Lane<bool>, bool)) -> TermCell {
@@ -502,8 +480,10 @@ fn private_numeric_predicate_promotion_and_error() {
         assert(!v.beyond & !v.valid);
     }
     assert(calculate(lost, real, arithmetic::ADD).beyond);
-    // The quotient fits, but its first scaled numerator does not.
+    // The mantissa of a quotient has at least one fractional place.
     assert(calculate(last, one, arithmetic::DIV).beyond);
+    let quotient = calculate(last, integer(10), arithmetic::DIV);
+    assert(quotient.valid & (quotient.number.scale == 1) & (quotient.number.magnitude == last.number.magnitude));
     let mut resource = absent;
     resource.identity = true;
     let (same, error) = compare(resource, lost, crate::expr_compare::EQ);
@@ -535,36 +515,24 @@ fn promotion_converts_only_a_decimal_without_an_image() {
 }
 
 #[test]
-fn arithmetic_relation_precedes_integer_promotion() {
-    let integer = |n: u128| {
-        let decimal = fixed::Value { integer: false, negative: false, magnitude: n, scale: 0 };
-        let mut promoted = decimal;
-        promoted.integer = true;
-        let value = Amount {
-            exact: true, number: promoted, ieee: floating(DOUBLE, 0), valid: true, beyond: false,
-            intermediate: true, known_single: Option::none(), identity: false,
-        };
-        Operand {
-            value, decimal, short_scale: true, available: true, beyond: false, text: BoundedVec::<u8, 1>::new(),
-        }
-    };
+fn a_relation_refuses_a_computed_value_outside_the_tower() {
+    let integer = |n: u128| folded(known(true, 0, false, n, 0, 0, 0), false);
     let x = integer(9223372036854775807);
     let one = integer(1);
     let a = combine(x, one, arithmetic::ADD);
     let b = combine(x, integer(2), arithmetic::ADD);
     let same = relation(a, b, crate::expr_compare::EQ);
     assert(!same.0.value & !same.1);
-    assert(!crate::expr_core::filter_accept(member(a, b)) & crate::expr_core::filter_accept(member(a, a)));
+    assert(crate::expr_core::filter_accept(relation(a, a, crate::expr_compare::EQ)));
     let divided = combine(a, one, arithmetic::DIV);
     assert(crate::expr_core::filter_accept(relation(divided, b, crate::expr_compare::LT)));
-    // The complete exact relation needs no promoted value.
-    let mut lost = a;
-    lost.value.valid = false;
-    lost.value.beyond = true;
-    assert(crate::expr_core::filter_accept(relation(lost, b, crate::expr_compare::LT)));
-    let text = BoundedVec::<u8, 64>::from_array("10.12000000000000000000000000000000000000000000".as_bytes());
-    let (trimmed, ok) = fixed::normalized(text, true);
-    assert(ok & (trimmed.scale == 2) & (trimmed.magnitude == 1012));
+}
+
+#[test(should_fail_with = "exact number range")]
+fn a_relation_with_a_lost_operand_fails() {
+    let integer = |n: u128| folded(known(true, 0, false, n, 0, 0, 0), false);
+    let lost = combine(integer(0x7fffffffffffffffffffffffffffffff), integer(1), arithmetic::ADD);
+    let _ = relation(lost, integer(1), crate::expr_compare::GT);
 }
 
 // SUM and AVG share their promoted total. An absent variable is
@@ -615,8 +583,7 @@ pub fn aggregate<let L: u32>(total: Total, average: bool, scales: Scales) -> Ter
     assert(!v.beyond, "exact number range");
     if !v.valid { unbound() }
     else if v.exact { exact_result::<L + 42>(v.number) }
-    else if average { ieee_result(v.ieee, scales) }
-    else { render_ieee(v.ieee, scales, crate::ops_number_format::CANONICAL) }
+    else { ieee_result(v.ieee, scales) }
 }
 
 #[test]
@@ -675,13 +642,13 @@ fn promotion_after_arithmetic_preserves_scale_boundaries() {
     let x = folded(known(true, 1, false, 1, 40,
         crate::term_float::from_decimal(1, 40, false, true),
         crate::term_float::from_decimal(1, 40, false, false),
-    ), false, true, false, 1, 40);
+    ), false);
     let sum = combine(x, x, arithmetic::ADD);
     let product = combine(x, x, arithmetic::MUL);
     for item in [sum, product] {
         let v = item.value.number;
         let bits = crate::term_float::from_decimal(v.magnitude, v.scale, false, false);
-        let real = folded(known(true, 3, false, 0, 0, 0, bits), false, false, false, 0, 0);
+        let real = folded(known(true, 3, false, 0, 0, 0, bits), false);
         assert(crate::expr_core::filter_accept(relation(item, real, crate::expr_compare::EQ)));
         assert(crate::expr_core::filter_accept(relation(real, item, crate::expr_compare::EQ)));
     }

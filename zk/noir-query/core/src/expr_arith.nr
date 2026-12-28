@@ -115,6 +115,45 @@ pub fn widen_float(bits: u64) -> u64 {
         sign + (exp + 896) * 0x10000000000000 + mant * 0x20000000
     }
 }
+// binary64 -> binary32 to nearest, ties to even, straight from the bits. A
+// result below the normal range has more discarded places.
+pub(crate) fn narrow_double(bits: u64) -> u64 {
+    let sign = (bits >> 63) << 31;
+    let exp = (bits >> 52) & 2047;
+    let raw = bits & 0xfffffffffffff;
+    let normal = exp >= 897;
+    let shift = if normal { 29 } else if exp >= 872 { 926 - exp } else { 54 };
+    let mut units: [u64; 55] = [1; 55];
+    for i in 1..55 { units[i] = units[i - 1] * 2; }
+    let unit = units[shift as u32];
+    let mantissa = raw + if exp == 0 { 0 } else { 0x10000000000000 };
+    let quotient = mantissa / unit;
+    let rest = mantissa % unit;
+    let up = (rest > unit / 2) | ((rest == unit / 2) & (quotient & 1 == 1));
+    // A carry out of the mantissa increments the exponent, up to infinity.
+    let value = (if normal { exp - 897 } else { 0 }) * 0x800000 + quotient + up as u64;
+    if (exp == 2047) & (raw != 0) { 0x7fc00000 }
+    else { sign + if value >= 0x7f800000 { 0x7f800000 } else { value } }
+}
+
+#[test]
+fn narrowing_rounds_once_to_the_nearest_even_float() {
+    let cases: [(u64, u64); 17] = [
+        (0x3ff0000010000000, 0x3f800000), (0x3ff0000030000000, 0x3f800002),
+        (0x3ff0000010000001, 0x3f800001), (0xbfefffffffffffff, 0xbf800000),
+        (0x47efffffefffffff, 0x7f7fffff), (0x47effffff0000000, 0x7f800000),
+        (0xffefffffffffffff, 0xff800000), (0x7ff0000000000000, 0x7f800000),
+        (0xfff8000000000000, 0x7fc00000), (0x380fffffffffffff, 0x00800000),
+        (0x36a0000000000000, 0x00000001), (0x3690000000000000, 0), (0x3690000000000001, 1),
+        (0x36a8000000000000, 2), (0xb68fffffffffffff, 0x80000000), (1, 0),
+        (0x8000000000000000, 0x80000000),
+    ];
+    for i in 0..17 { assert_eq(narrow_double(cases[i].0), cases[i].1); }
+    for single in [1, 0x7fffff, 0x800000, 0x3f800001, 0x7f7fffff, 0x80000003] {
+        assert_eq(narrow_double(widen_float(single)), single);
+    }
+}
+
 pub fn to_float(a: Numeric) -> u32 {
     check_numeric(a);
     assert(a.ty <= FLOAT, "float promotion");

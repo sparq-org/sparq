@@ -72,10 +72,10 @@ pub(crate) fn trim<let L: u32>(raw: BoundedVec<u8, L>) -> BoundedVec<u8, L> {
     }
     // Move the text by each bit of the leading count. A bit whose step
     // exceeds the capacity is zero, because start is at most L.
-    std::static_assert(L < 1024, "trimmed text capacity");
-    let moved = (start as Field).to_le_bits::<10>();
+    std::static_assert(L < 16384, "trimmed text capacity");
+    let moved = (start as Field).to_le_bits::<14>();
     let mut bytes = raw.storage();
-    for k in 0..10 {
+    for k in 0..14 {
         let step: u32 = 1 << k;
         for i in 0..L {
             if (step <= L) & moved[k] {

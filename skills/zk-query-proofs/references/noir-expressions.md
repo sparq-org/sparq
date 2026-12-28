@@ -67,12 +67,18 @@ limits on DFA construction. Exceeding a limit returns the capacity error
 The evaluator follows the engine's extensions for public arguments.
 `REGEX(?x, 3)` uses the lexical pattern `"3"`. With input `"33"`,
 `REPLACE(?x, "3", 4)` returns `"44"`. A malformed pattern, unsupported
-flags or a numeric input string operand produces an expression error.
-`LANGMATCHES` accepts language-tagged strings in either position and
-uses their lexical forms. A numeric range produces an error. These
-errors leave a BIND target unbound and remove the row in FILTER.
+flags or a numeric input string operand produces an expression error. So does
+a `REPLACE` pattern that matches the empty string, such as `a*`.
+`LANGMATCHES` and `STRLANG` accept strings without a language only. The
+datatypes `rdf:langString` and `rdf:dirLangString` are errors of `STRDT`.
+These errors leave a BIND target unbound and remove the row in FILTER.
 `STRLANG` follows oxrdf's parsing of language tags, including repeated
-variants and repeated extension singletons.
+variants and repeated extension singletons. String functions read the
+characters of every `xsd:string`, including those that XSD does not allow.
+
+The calendar functions accept a valid `xsd:dateTime`. An `xsd:dateTimeStamp`
+is an error, also in a cast to `xsd:dateTime`. The hour `24:00:00` is midnight
+of the next day. `SECONDS` returns a decimal such as `"0.0"`.
 
 ## Arithmetic and numeric predicates
 
@@ -85,7 +91,19 @@ key or aggregate argument, as in `SUM(?x + 1)`.
 
 `ROUND` resolves half ties toward positive infinity. Floating-point
 results preserve the sign of zero. For example, rounding a private
-`"-0.5"^^xsd:float` returns `"-0"^^xsd:float`.
+`"-0.5"^^xsd:float` returns `"-0.0E0"^^xsd:float`.
+
+Every computed number has its canonical XSD 1.1 form, also after a cast that
+keeps the datatype: `"2.0"^^xsd:decimal`, `"1.0E10"^^xsd:double`, `"INF"`.
+Unary plus returns its operand. A result beyond the largest float or double
+is an infinity.
+
+A cast reads the exact value of its source. `xsd:decimal` of a float or a double
+takes the closest value with 18 fractional digits, a tie the one closer to zero.
+`xsd:float` of a double rounds once to the nearest float, a tie to the even one. `xsd:string` prints an integral decimal
+as an integer and a float or a double from one millionth up to one million as a
+decimal. The sources are those of SPARQL 17.5. An invalid literal and a
+language-tagged string are errors.
 
 The evaluator keeps intermediate arithmetic values in the circuit for
 numeric comparisons and expression lists such as `?x IN (1 / 0, 1)`.
@@ -113,12 +131,15 @@ evaluates itself.
   casts to `xsd:integer` are exact and keep the type `xsd:integer` in the
   signed 128-bit range. A decimal has a signed 128-bit mantissa.
 - An exact operand or result outside that range refuses with `exact number
-  range`. This covers `/`, AVG and casts to decimal, float and double. The
+  range`. This covers `/`, AVG and casts to decimal, float, double and boolean.
+  The decimal value of a float or a double always fits. The
   refusal applies where a consumer needs the value. A type error of the same
   operation takes precedence, as in `?x + "a"`.
 - A valid literal outside the range keeps its term. Unary plus,
-  `xsd:string`, `xsd:boolean`, a direct comparison with another exact
+  `xsd:string`, a direct comparison with another exact
   literal and `ORDER BY ?x` use its digits. `ORDER BY ABS(?x)` refuses.
+- The engine prints computed numbers in shorter forms, such as `"2"^^xsd:decimal`.
+  It also reads the calendar fields of an `xsd:dateTimeStamp`.
 - A valid date, dateTime or dateTimeStamp without a 64-bit instant refuses
   with `calendar range` when a comparison in its own family, ORDER BY, MIN,
   MAX, a calendar accessor or a dateTime cast needs the instant. Term identity,
@@ -146,8 +167,8 @@ full digits. A valid noncompact decimal differs from every compact exact
 value. For mixed comparisons the circuit checks the rounding interval
 or converts the opened decimal to the selected IEEE width. A rounded
 match can make `?x IN (1e0)` true even when `?x = 1` is false.
-Decimal casts accept XML whitespace.
-A nonbreaking space is outside that lexical space.
+A cast ignores XML whitespace around a string. A nonbreaking space is outside
+that lexical space.
 
 ## Conditions and ordering
 

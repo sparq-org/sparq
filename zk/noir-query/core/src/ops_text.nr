@@ -193,11 +193,20 @@ pub fn binary<let R: u32, let L: u32, let D: u32, let G: u32, let M: u32, let E:
             if !error {
                 let text = bytes(parts.value.lexical);
                 let dt = bytes(parts.value.datatype);
+                // A literal of these datatypes needs a language tag.
+                let language = crate::term_key::equals(
+                    dt, "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".as_bytes(),
+                )
+                    | crate::term_key::equals(
+                        dt, "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString".as_bytes(),
+                    );
                 let id = crate::term_ids::datatype(dt);
                 let (_, key) = crate::term_key::recompute(text, id);
-                result[r] = crate::ops_core_suite::table_cell(crate::term::open_term(
-                    3, text, dt, BoundedVec::<u8, 0>::new(), key.to_be_bytes::<31>(), 0,
-                ));
+                if !language {
+                    result[r] = crate::ops_core_suite::table_cell(crate::term::open_term(
+                        3, text, dt, BoundedVec::<u8, 0>::new(), key.to_be_bytes::<31>(), 0,
+                    ));
+                }
             }
         } else {
             let a = crate::expr_term_contract::read(left[r]);
@@ -218,7 +227,9 @@ pub fn binary<let R: u32, let L: u32, let D: u32, let G: u32, let M: u32, let E:
                     let mut range = term::text::<M, M>(b.lexical);
                     tag.value.lang = a.cell.language();
                     range.value.lang = b.cell.language();
-                    let (matched, error) = term::lang_matches((tag, false), (range, false));
+                    // Both arguments are language tags in an untagged string.
+                    let tagged = (a.cell.datatype() != DT_STRING) | (b.cell.datatype() != DT_STRING);
+                    let (matched, error) = term::lang_matches((tag, tagged), (range, false));
                     if !error { result[r] = boolean(matched.value); }
                 } else if (b.language.len() == 0) | same {
                     result[r] = search(a.lexical, b.lexical, a.language, op);

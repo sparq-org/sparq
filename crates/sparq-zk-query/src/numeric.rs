@@ -1,27 +1,114 @@
-//! Mirror the engine's numeric value tower and cast spellings for the
-//! holder. Numeric coercion is distinct from RDF term identity. Exact
-//! arithmetic deviates from the engine's: see [`Number`].
+//! Numeric values, their arithmetic, the casts of SPARQL and the canonical
+//! forms of XSD 1.1. Numeric coercion is distinct from RDF term identity.
+//! Constants and private values share every rule here: see [`Number`].
 use crate::{
     plan::{Compare, Expr, Slot, TermOp as Op},
     Error,
 };
+use num_bigint::BigInt;
 use oxrdf::{vocab::xsd, Literal, Term};
-use sparq_substrate::numeric::{as_numeric, parse_xsd_f32, parse_xsd_f64, ArithOp, Dec, Num};
+use sparq_substrate::numeric::{as_numeric, split_decimal, ArithOp, Dec, Num};
 
-fn trimmed(mut value: String, fraction: bool) -> String {
-    if let Some(dot) = value.find('.') {
-        let len = value.trim_end_matches('0').len();
-        value.truncate(if fraction {
-            len.max(dot + 2)
-        } else if len == dot + 1 {
-            dot
-        } else {
-            len
-        });
-    } else if fraction {
-        value.push_str(".0");
+/// The canonical form of a valid decimal lexical of any length. A decimal
+/// has a fractional digit, an integer and a string cast need none.
+fn exact_text(text: &str, point: bool) -> String {
+    let (negative, whole, fraction) = split_decimal(text).expect("decimal digits");
+    let sign = if negative && !(whole.is_empty() && fraction.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    let whole = if whole.is_empty() { "0" } else { whole };
+    match fraction {
+        "" if point => format!("{sign}{whole}.0"),
+        "" => format!("{sign}{whole}"),
+        _ => format!("{sign}{whole}.{fraction}"),
     }
-    value
+}
+
+/// The digits and the decimal exponent of a finite nonzero IEEE value by the
+/// canonical mapping of XSD 1.1: round its exact value half up at the fewest
+/// digits that still denote it. The shortest spelling that rounds to the
+/// value can differ, because it need not be the nearest one of its length.
+pub(crate) fn significant(value: Num) -> (String, i32) {
+    let exact = format!("{:.1074e}", value.f64().abs());
+    let (mantissa, exponent) = exact.split_once('e').expect("exponent");
+    let digits = mantissa.replace('.', "");
+    let exponent: i32 = exponent.parse().expect("exponent");
+    (1..=17)
+        .find_map(|n| {
+            let (kept, rest) = digits.split_at(n);
+            let up = u64::from(rest.as_bytes()[0] >= b'5');
+            let rounded = (kept.parse::<u64>().expect("digits") + up).to_string();
+            // A carry out of the first digit leaves a power of ten.
+            let exponent = exponent + (rounded.len() - n) as i32;
+            let text = format!("{}.{}e{exponent}", &rounded[..1], &rounded[1..]);
+            let same = match value {
+                Num::Float(f) => text.parse() == Ok(f.abs()),
+                _ => text.parse() == Ok(value.f64().abs()),
+            };
+            same.then(|| (rounded.trim_end_matches('0').to_owned(), exponent))
+        })
+        .expect("seventeen digits denote a double")
+}
+
+/// The canonical form of a float or a double.
+fn float_text(value: Num) -> String {
+    let v = value.f64();
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    if v.is_nan() {
+        "NaN".into()
+    } else if v.is_infinite() {
+        format!("{sign}INF")
+    } else if v == 0.0 {
+        format!("{sign}0.0E0")
+    } else {
+        let (digits, exponent) = significant(value);
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        format!("{sign}{first}.{rest}E{exponent}")
+    }
+}
+
+/// The string cast of a float or a double: plain digits from one millionth
+/// up to one million, otherwise the canonical form.
+fn float_string(value: Num) -> String {
+    let v = value.f64();
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    if !(1e-6..1e6).contains(&v.abs()) {
+        return float_text(value);
+    }
+    let (mut digits, exponent) = significant(value);
+    let point = 1 + exponent;
+    if point < 1 {
+        digits.insert_str(0, &"0".repeat((1 - point) as usize));
+    }
+    let point = point.max(1) as usize;
+    while digits.len() < point {
+        digits.push('0');
+    }
+    digits.insert(point, '.');
+    exact_text(
+        &format!("{}{digits}", if v < 0.0 { "-" } else { "" }),
+        false,
+    )
+}
+
+/// The closest decimal with at most 18 fractional digits to the exact value
+/// of a finite float or double. A tie takes the one closer to zero.
+fn float_decimal(value: f64) -> String {
+    let exact = format!("{value:.1074}");
+    let (kept, rest) = exact.split_at(exact.len() - 1074 + 18);
+    let away = rest.trim_end_matches('0') > "5";
+    if !away {
+        return exact_text(kept, true);
+    }
+    // A value with a fraction has at most sixteen whole digits.
+    let mant: i128 = kept.replace('.', "").parse().expect("scaled double");
+    let mant = mant + if value < 0.0 { -1 } else { 1 };
+    exact_text(&Dec { mant, scale: 18 }.lexical(), true)
 }
 
 fn literal(input: &Term) -> Option<&Literal> {
@@ -98,17 +185,6 @@ impl Number {
         }
     }
 
-    /// The engine's own integer tier holds only this value.
-    fn small(self) -> Option<i64> {
-        let d = self.exact().filter(|_| self.integer)?;
-        i64::try_from(d.mant).ok()
-    }
-
-    /// An integer that the engine reads as a decimal.
-    pub(crate) fn wide(self) -> bool {
-        self.integer && self.small().is_none()
-    }
-
     pub(crate) fn binop(self, other: Self, op: ArithOp) -> Result<Option<Self>, Error> {
         let Some((a, b)) = self.exact().zip(other.exact()) else {
             let value = self.value.binop(other.value, op);
@@ -118,12 +194,13 @@ impl Number {
             }));
         };
         let value = match op {
-            ArithOp::Add => a.checked_add(b),
-            ArithOp::Sub => a.checked_sub(b),
-            ArithOp::Mul => a.checked_mul(b),
+            ArithOp::Add => aligned(a, b).and_then(|(x, y, s)| Some((x.checked_add(y)?, s))),
+            ArithOp::Sub => aligned(a, b).and_then(|(x, y, s)| Some((x.checked_sub(y)?, s))),
+            ArithOp::Mul => (a.mant.checked_mul(b.mant)).map(|n| (n, a.scale + b.scale)),
             ArithOp::Div if b.mant == 0 => return Ok(None),
-            ArithOp::Div => a.checked_div(b),
-        };
+            ArithOp::Div => quotient(a, b),
+        }
+        .map(|(mant, scale)| Dec { mant, scale });
         Ok(Some(Self {
             value: Num::Dec(value.ok_or_else(beyond)?),
             integer: self.integer && other.integer && op != ArithOp::Div,
@@ -151,16 +228,45 @@ impl Number {
     }
 }
 
+/// Both integers at the larger scale. Each must stay in range there.
+fn aligned(a: Dec, b: Dec) -> Option<(i128, i128, u32)> {
+    let scale = a.scale.max(b.scale);
+    let at = |d: Dec| match d.mant {
+        0 => Some(0),
+        n => n.checked_mul(10i128.checked_pow(scale - d.scale)?),
+    };
+    Some((at(a)?, at(b)?, scale))
+}
+
+/// The quotient at the least scale from 1 to 18 that is exact, or else at 18,
+/// rounded half away from zero. Only the quotient itself must be in range.
+fn quotient(a: Dec, b: Dec) -> Option<(i128, u32)> {
+    let power = |n: u32| BigInt::from(10).pow(n);
+    let numerator = BigInt::from(a.mant) * power(18 + b.scale);
+    let divisor = BigInt::from(b.mant) * power(a.scale);
+    let mut scale = 18;
+    let mut value = &numerator / &divisor;
+    let twice: BigInt = (&numerator % &divisor) * 2;
+    let zero = BigInt::from(0);
+    if twice == zero {
+        while scale > 1 && &value % 10 == zero {
+            value /= 10;
+            scale -= 1;
+        }
+    } else if twice.magnitude() >= divisor.magnitude() {
+        value += if (a.mant < 0) == (b.mant < 0) { 1 } else { -1 };
+    }
+    Some((i128::try_from(value).ok()?, scale))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Operand<'a> {
     /// The spelling of a valid literal outside the exact tower.
     pub(crate) beyond: Option<&'a str>,
-    /// A computed value outside the exact tower. It can take part in a
-    /// comparison only through `decimal`. Any other use is a refusal.
+    /// A computed value outside the exact tower. Every use is a refusal.
     pub(crate) lost: bool,
     pub(crate) number: Option<Number>,
     pub(crate) identity: bool,
-    pub(crate) decimal: Option<Dec>,
 }
 
 impl<'a> Operand<'a> {
@@ -185,11 +291,6 @@ impl<'a> Operand<'a> {
             lost: false,
             number,
             identity,
-            decimal: literal
-                .filter(|l| {
-                    sparq_core::exact_numeric_literal_valid(l.value(), l.datatype().as_str())
-                })
-                .and_then(|l| Dec::parse(l.value())),
         }
     }
 
@@ -217,12 +318,6 @@ impl<'a> Operand<'a> {
             lost,
             number,
             identity: false,
-            decimal: self.decimal.zip(other.decimal).and_then(|(x, y)| match op {
-                ArithOp::Add => x.checked_add(y),
-                ArithOp::Sub => x.checked_sub(y),
-                ArithOp::Mul => x.checked_mul(y),
-                ArithOp::Div => None,
-            }),
         }
     }
 
@@ -427,14 +522,7 @@ pub(crate) fn predicate<'a>(
             if let (Expr::Term(x), Expr::Term(y)) = (&**a, &**b) {
                 return direct(*op, source(x), source(y));
             }
-            // cmp_expr and eq_expr try exact decimal arithmetic first.
-            // IN instead compares the promoted RDF values of its arguments.
-            let x = amount(a, &lookup);
-            let y = amount(b, &lookup);
-            match x.decimal.zip(y.decimal).and_then(|(a, b)| a.cmp(b)) {
-                Some(order) => Some(relation(*op, order)),
-                None => compare(*op, x, y)?,
-            }
+            compare(*op, amount(a, &lookup), amount(b, &lookup))?
         }
         Expr::And(a, b) | Expr::Or(a, b) => logical(
             predicate(a, source)?,
@@ -491,165 +579,109 @@ pub(crate) fn evaluate(op: Op, input: &Term, extra: Option<&Term>) -> Result<Opt
     } else {
         a.value()?.map(|n| n.unary(op)).transpose()?
     };
-    Ok(value.map(|n| result(n, false)))
+    Ok(value.map(result))
 }
 
-pub(crate) fn result(number: Number, canonical: bool) -> Term {
-    if let (0, Some(d)) = (number.rank(), number.exact()) {
-        return Literal::new_typed_literal(d.lexical(), xsd::INTEGER).into();
-    }
-    let value = number.num();
-    let text = if canonical {
-        value.canonical_lexical()
-    } else {
-        value.lexical()
+/// The canonical literal of a computed number.
+pub(crate) fn result(number: Number) -> Term {
+    let (text, datatype) = match number.exact() {
+        Some(d) if number.rank() == 0 => (d.lexical(), xsd::INTEGER),
+        Some(d) => (exact_text(&d.lexical(), true), xsd::DECIMAL),
+        None => (float_text(number.num()), number.num().datatype()),
     };
-    let text = if matches!(value, Num::Dec(_)) && text.contains('.') {
-        trimmed(text, true)
-    } else {
-        text
-    };
-    Literal::new_typed_literal(text, value.datatype()).into()
+    Literal::new_typed_literal(text, datatype).into()
 }
 
-fn plain_float(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{value:.1}")
-    } else {
-        value.to_string()
-    }
-}
+/// XML white space, which a cast removes around a string.
+pub(crate) const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
 
+/// Casts have the sources of SPARQL 17.5. Every other term is an error, also
+/// an invalid literal and a language-tagged string.
 fn cast(op: Op, input: &Term) -> Result<Option<Term>, Error> {
-    if let (Op::CastString, Term::NamedNode(iri)) = (op, input) {
-        return Ok(Some(Literal::new_simple_literal(iri.as_str()).into()));
+    let l = match input {
+        Term::Literal(l) => l,
+        Term::NamedNode(iri) if op == Op::CastString => {
+            return Ok(Some(Literal::new_simple_literal(iri.as_str()).into()))
+        }
+        _ => return Ok(None),
+    };
+    if op == Op::CastString {
+        return Ok(string_text(l).map(|text| Literal::new_simple_literal(text).into()));
     }
-    let Some(l) = literal(input) else {
+    // Read a string in the lexical space of the target.
+    let read;
+    let string = l.datatype() == xsd::STRING;
+    let l = if string {
+        let target = match op {
+            Op::CastInteger => xsd::INTEGER,
+            Op::CastDecimal => xsd::DECIMAL,
+            Op::CastFloat => xsd::FLOAT,
+            Op::CastDouble => xsd::DOUBLE,
+            _ => xsd::BOOLEAN,
+        };
+        read = Literal::new_typed_literal(l.value().trim_matches(SPACE), target);
+        &read
+    } else {
+        l
+    };
+    let source = if let Some(b) = boolean(l) {
+        Number::integer(b.into())
+    } else if let Some(n) = Number::of(l) {
+        n
+    } else if !plain(l) {
         return Ok(None);
+    } else {
+        // Trailing zeros of a string do not count towards its value.
+        let value = string.then(|| Dec::parse(l.value())).flatten();
+        Number {
+            value: Num::Dec(value.ok_or_else(beyond)?),
+            integer: false,
+        }
     };
-    let lexical = l.value();
-    let string =
-        (l.datatype() == xsd::STRING).then(|| lexical.trim_matches([' ', '\t', '\r', '\n']));
-    let boolean = boolean(l);
-    let number = Number::of(l);
-    // Every exact value outside the tower has a nonzero digit, so its
-    // effective value is known. Its spelling is still its string.
-    let outside = number.is_none() && plain(l);
-    if outside && !matches!(op, Op::CastBoolean | Op::CastString) {
-        return Err(beyond());
+    let value = source.num();
+    let number = |value| Number {
+        value,
+        integer: false,
+    };
+    Ok(Some(match op {
+        Op::CastBoolean => Literal::from(!value.is_zero() && !value.is_nan()).into(),
+        Op::CastFloat => result(number(Num::Float(value.f32()))),
+        Op::CastDouble => result(number(Num::Double(value.f64()))),
+        _ => match value {
+            Num::Dec(d) if op == Op::CastInteger => result(Number::integer(
+                10i128.checked_pow(d.scale).map_or(0, |p| d.mant / p),
+            )),
+            Num::Dec(_) => result(number(value)),
+            _ if !value.f64().is_finite() => return Ok(None),
+            _ if op == Op::CastDecimal => {
+                Literal::new_typed_literal(float_decimal(value.f64()), xsd::DECIMAL).into()
+            }
+            _ => {
+                let limit = i128::MIN as f64;
+                if !(limit..-limit).contains(&value.f64().trunc()) {
+                    return Err(beyond());
+                }
+                result(Number::integer(value.f64() as i128))
+            }
+        },
+    }))
+}
+
+/// The cast of a literal to `xsd:string`.
+fn string_text(l: &Literal) -> Option<String> {
+    if l.datatype() == xsd::STRING {
+        return crate::lexical::xsd_string(l.value()).then(|| l.value().to_owned());
     }
-    // The target grammar of a string and its exact value, if it has one.
-    let parsed = |dt: oxrdf::NamedNodeRef<'_>| match string {
-        // Dec's parser trims Unicode whitespace. XSD permits only the
-        // XML whitespace stripped above.
-        Some(text) if sparq_core::numeric_literal_valid(text, dt.as_str()) => {
-            Dec::parse_lexical(text).ok_or_else(beyond).map(Some)
-        }
-        _ => Ok(None),
-    };
-    let result = match op {
-        Op::CastString => {
-            let value = match (boolean, number.map(Number::num)) {
-                (Some(b), _) => b.to_string(),
-                (_, Some(Num::Dec(d))) => trimmed(d.lexical(), false),
-                (_, Some(Num::Float(f))) if f.is_finite() => f.to_string(),
-                (_, Some(Num::Double(d))) if d.is_finite() => d.to_string(),
-                (_, Some(n)) => n.lexical(),
-                _ => lexical.to_owned(),
-            };
-            Literal::new_simple_literal(value)
-        }
-        Op::CastBoolean => Literal::from(match (boolean, number.map(Number::num)) {
-            (Some(b), _) => b,
-            (_, Some(n)) => !n.is_zero() && !n.is_nan(),
-            _ if outside => true,
-            _ => match string {
-                Some("true" | "1") => true,
-                Some("false" | "0") => false,
-                _ => return Ok(None),
-            },
-        }),
-        Op::CastInteger => {
-            let whole = |d: Dec| 10i128.checked_pow(d.scale).map_or(0, |p| d.mant / p);
-            let value = match (boolean, number.map(Number::num)) {
-                (Some(b), _) => i128::from(b),
-                (_, Some(Num::Dec(d))) => whole(d),
-                (_, Some(n)) => {
-                    let lower = i128::MIN as f64;
-                    let f = n.f64();
-                    if !f.is_finite() {
-                        return Ok(None);
-                    }
-                    if !(lower..-lower).contains(&f) {
-                        return Err(beyond());
-                    }
-                    f as i128
-                }
-                _ => match parsed(xsd::INTEGER)? {
-                    Some(d) => whole(d),
-                    None => return Ok(None),
-                },
-            };
-            return Ok(Some(result(Number::integer(value), false)));
-        }
-        Op::CastDecimal | Op::CastFloat | Op::CastDouble => {
-            let decimal = op == Op::CastDecimal;
-            let single = op == Op::CastFloat;
-            let dt = if decimal {
-                xsd::DECIMAL
-            } else if single {
-                xsd::FLOAT
-            } else {
-                xsd::DOUBLE
-            };
-            let small = number.and_then(Number::small);
-            let value = match (boolean, number.map(Number::num)) {
-                (Some(b), _) if decimal => if b { "1.0" } else { "0.0" }.to_owned(),
-                (Some(b), _) => if b { "1.0E0" } else { "0E0" }.to_owned(),
-                _ if small == Some(0) => "0".into(),
-                // The engine adds a point only within its integer tier.
-                (_, Some(Num::Dec(d))) if small.is_some() => format!("{}.0", d.mant),
-                (_, Some(Num::Dec(d))) => d.lexical(),
-                (_, Some(n)) if decimal && !n.f64().is_finite() => return Ok(None),
-                (_, Some(n)) => plain_float(n.f64()),
-                _ if decimal => match parsed(dt)? {
-                    Some(d) => trimmed(d.lexical(), true),
-                    None => return Ok(None),
-                },
-                _ => {
-                    let Some(text) = string else {
-                        return Ok(None);
-                    };
-                    let value = if text.parse::<i64>().is_ok() {
-                        Some(text.to_owned())
-                    } else if single {
-                        parse_xsd_f32(text).map(|f| {
-                            if f.is_finite() {
-                                format!("{f:E}")
-                            } else {
-                                Num::Float(f).lexical()
-                            }
-                        })
-                    } else {
-                        parse_xsd_f64(text).map(|f| {
-                            if f.is_finite() {
-                                format!("{f:E}")
-                            } else {
-                                Num::Double(f).lexical()
-                            }
-                        })
-                    };
-                    match value {
-                        Some(value) => value,
-                        None => return Ok(None),
-                    }
-                }
-            };
-            Literal::new_typed_literal(value, dt)
-        }
-        _ => unreachable!("numeric or string cast"),
-    };
-    Ok(Some(result.into()))
+    if l.datatype() == xsd::DATE_TIME {
+        return crate::lexical::date_time_text(l.value());
+    }
+    if let Some(b) = boolean(l) {
+        return Some(b.to_string());
+    }
+    if plain(l) {
+        return Some(exact_text(l.value(), false));
+    }
+    Number::of(l).map(|n| float_string(n.num()))
 }
 
 pub(crate) fn against_literal(

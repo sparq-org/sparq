@@ -8,7 +8,11 @@ use crate::{
     plan_closed::ClosedOperator,
     Error,
 };
-use oxrdf::{vocab::xsd, Literal, Quad, Term};
+use num_bigint::BigInt;
+use oxrdf::{
+    vocab::{rdf, xsd},
+    Literal, Quad, Term,
+};
 use std::{collections::BTreeMap, fmt::Write};
 
 pub(crate) fn dimensions(value: &Term) -> [usize; 3] {
@@ -314,8 +318,12 @@ pub(crate) fn derived(
         TermOp::Lang => input.language,
         TermOp::Sha384 => 96,
         TermOp::Sha512 => 128,
-        TermOp::CastDecimal | TermOp::CastFloat | TermOp::CastDouble | TermOp::CastString => {
-            l.checked_add(3).ok_or_else(overflow)?.max(328)
+        // The least double has 309 digits, a sign and ".0".
+        TermOp::CastDecimal => l.checked_add(3).ok_or_else(overflow)?.max(312),
+        // A canonical double has at most 24 bytes, a plain one 25. A dateTime
+        // can gain a digit of its year, and a decimal its leading zero.
+        TermOp::CastFloat | TermOp::CastDouble | TermOp::CastString => {
+            l.checked_add(1).ok_or_else(overflow)?.max(25)
         }
         // Each input's lexical width bounds its scale, including leading
         // fractional zeroes. The substrate caps division at scale 18.
@@ -516,24 +524,18 @@ impl Terms {
                 self.recover(column(*v))?;
             }
         }
-        let input = self.get(cell).expect("recovered RDF operand");
-        let right = || match &extra[0] {
-            Expr::Term(Slot::Variable(v)) => self.get(column(*v)),
-            parameter => Some(constant(parameter, plan)),
-        };
-        let result = if op.number() {
-            crate::numeric::evaluate(op, input, op.binary_number().then(right).flatten())?
-        } else if op.text_pair() {
-            right().and_then(|right| pair(op, input, right))
-        } else if op == TermOp::SubStr {
-            substring(input, slice(extra, plan))
-        } else if op == TermOp::MakeIri {
-            resolve_iri(input, base_iri(extra, plan))
-        } else if op.pattern() {
-            crate::pattern::evaluate(op, input, extra, plan)
-        } else {
-            apply(op, input)?
-        };
+        let mut args = vec![self.get(cell).expect("recovered RDF operand")];
+        for arg in extra {
+            let value = match arg {
+                Expr::Term(Slot::Variable(v)) => self.get(column(*v)),
+                parameter => Some(constant(parameter, plan)),
+            };
+            let Some(value) = value else {
+                return Ok(Cell::default());
+            };
+            args.push(value);
+        }
+        let result = call(op, &args)?;
         self.store(result)
     }
 
@@ -586,7 +588,7 @@ impl Terms {
         } else {
             Some(sum)
         };
-        self.store(value.map(|n| crate::numeric::result(n, !average)))
+        self.store(value.map(crate::numeric::result))
     }
 
     fn store(&mut self, result: Option<Term>) -> Result<Cell, Error> {
@@ -599,11 +601,35 @@ impl Terms {
     }
 }
 
+/// Whether every character of a string belongs to `xsd:string`.
+pub(crate) fn xsd_string(value: &str) -> bool {
+    !value.contains(['\0', '\u{FFFE}', '\u{FFFF}'])
+}
+
 pub(crate) fn base_iri<'a>(args: &[Expr], plan: &'a Plan) -> &'a str {
     let Term::Literal(base) = constant(&args[0], plan) else {
         unreachable!("IRI base parameter")
     };
     base.value()
+}
+
+/// The value of an operation on bound RDF terms, or `None` for an error.
+pub(crate) fn call(op: TermOp, args: &[&Term]) -> Result<Option<Term>, Error> {
+    let (input, extra) = args.split_first().expect("operand");
+    Ok(if op.number() {
+        crate::numeric::evaluate(op, input, extra.first().copied())?
+    } else if op.text_pair() {
+        pair(op, input, extra[0])
+    } else if op == TermOp::SubStr {
+        substring(input, slice(extra))
+    } else if op == TermOp::MakeIri {
+        let base = text_literal(extra[0]).expect("IRI base");
+        resolve_iri(input, base.value())
+    } else if op.pattern() {
+        crate::pattern::evaluate(op, input, extra)
+    } else {
+        apply(op, input)?
+    })
 }
 
 fn resolve_iri(input: &Term, base: &str) -> Option<Term> {
@@ -624,7 +650,7 @@ fn apply(op: TermOp, term: &Term) -> Result<Option<Term>, Error> {
         // An accessor needs a value on the timeline.
         if op.calendar() {
             let (text, dt) = calendar_source(op, l);
-            if dt != xsd::DATE {
+            if dt == xsd::DATE_TIME {
                 crate::temporal::place(text, dt.as_str())?;
             }
         }
@@ -634,7 +660,7 @@ fn apply(op: TermOp, term: &Term) -> Result<Option<Term>, Error> {
 
 fn calendar_source(op: TermOp, l: &Literal) -> (&str, oxrdf::NamedNodeRef<'_>) {
     if op == TermOp::DateTime && l.datatype() == xsd::STRING {
-        let text = l.value().trim_matches([' ', '\t', '\r', '\n']);
+        let text = l.value().trim_matches(crate::numeric::SPACE);
         (text, xsd::DATE_TIME)
     } else {
         (l.value(), l.datatype())
@@ -712,16 +738,20 @@ pub(crate) fn constant<'a>(expr: &Expr, plan: &'a Plan) -> &'a Term {
     value
 }
 
+pub(crate) fn constants<'a>(args: &[Expr], plan: &'a Plan) -> Vec<&'a Term> {
+    args.iter().map(|arg| constant(arg, plan)).collect()
+}
+
 /// Lower constant XPath positions once. Clamp the end after adding the
 /// signed length so that a start before position one cannot extend a slice.
-pub(crate) fn slice(args: &[Expr], plan: &Plan) -> Option<(u32, u32)> {
-    let integer = |arg: &Expr| {
-        let Term::Literal(l) = constant(arg, plan) else {
+pub(crate) fn slice(args: &[&Term]) -> Option<(u32, u32)> {
+    let integer = |arg: &Term| {
+        let Term::Literal(l) = arg else {
             return None;
         };
         integer_argument(l)
     };
-    let start = integer(&args[0])?;
+    let start = integer(args[0])?;
     let end = match args.get(1) {
         Some(len) => start.saturating_add(integer(len)?.max(0)),
         None => i128::MAX,
@@ -771,9 +801,9 @@ fn pair(op: TermOp, left: &Term, right: &Term) -> Option<Term> {
         let Term::NamedNode(dt) = right else {
             return None;
         };
-        return a
-            .language()
-            .is_none()
+        // Both datatypes need the language that this function cannot give.
+        let tagged = [rdf::LANG_STRING, rdf::DIR_LANG_STRING].contains(&dt.as_ref());
+        return (a.language().is_none() && !tagged)
             .then(|| Literal::new_typed_literal(a.value(), dt.clone()).into());
     }
     let b = text_literal(right)?;
@@ -785,12 +815,10 @@ fn pair(op: TermOp, left: &Term, right: &Term) -> Option<Term> {
             &format!("{text}{needle}"),
             lang.filter(|_| lang == other),
         )),
-        TermOp::StrLang if lang.is_none() && other.is_none() => {
-            Literal::new_language_tagged_literal(text, needle)
-                .ok()
-                .map(Term::Literal)
-        }
-        TermOp::StrLang => None,
+        TermOp::StrLang | TermOp::LangMatches if lang.is_some() || other.is_some() => None,
+        TermOp::StrLang => Literal::new_language_tagged_literal(text, needle)
+            .ok()
+            .map(Term::Literal),
         TermOp::LangMatches => {
             let tag = text.to_ascii_lowercase();
             let range = needle.to_ascii_lowercase();
@@ -819,53 +847,98 @@ fn pair(op: TermOp, left: &Term, right: &Term) -> Option<Term> {
     }
 }
 
-fn calendar(op: TermOp, literal: &Literal) -> Option<Term> {
-    let (text, dt) = calendar_source(op, literal);
-    if dt != xsd::DATE_TIME && dt != xsd::DATE_TIME_STAMP {
+/// The components of a valid dateTime of any year, with `24:00:00` as
+/// midnight of the next day.
+struct DateTime<'a> {
+    year: BigInt,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    /// Two digits, and the fraction without its trailing zeros.
+    second: &'a str,
+    fraction: &'a str,
+    zone: &'a str,
+}
+
+fn date_time(text: &str) -> Option<DateTime<'_>> {
+    if !crate::temporal::well_formed(text, xsd::DATE_TIME.as_str()) {
         return None;
     }
-    sparq_core::temporal::ExactTimeline::parse_datetime(text)?;
     let (date, time) = text.split_once('T')?;
     let (time, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));
-    if dt == xsd::DATE_TIME_STAMP && zone.is_empty() {
+    let (rest, day) = date.rsplit_once('-')?;
+    let (year, month) = rest.rsplit_once('-')?;
+    let (second, fraction) = time[6..].split_once('.').unwrap_or((&time[6..], ""));
+    let mut value = DateTime {
+        year: year.parse().ok()?,
+        month: month.parse().ok()?,
+        day: day.parse().ok()?,
+        hour: time[..2].parse().ok()?,
+        minute: time[3..5].parse().ok()?,
+        second,
+        fraction: fraction.trim_end_matches('0'),
+        zone,
+    };
+    if value.hour == 24 {
+        value.hour = 0;
+        value.day += 1;
+        // The calendar repeats after 400 years.
+        let cycle = ((&value.year % 400) + 400) % 400 + 2000;
+        let next = format!("{cycle}-{:02}-{:02}", value.month, value.day);
+        if sparq_core::temporal::parse_civil_date(&next).is_none() {
+            value.day = 1;
+            value.month += 1;
+            if value.month == 13 {
+                value.month = 1;
+                value.year += 1;
+            }
+        }
+    }
+    Some(value)
+}
+
+/// The canonical form of a valid dateTime. It keeps the timezone.
+pub(crate) fn date_time_text(text: &str) -> Option<String> {
+    let t = date_time(text)?;
+    let sign = if t.year < BigInt::from(0) { "-" } else { "" };
+    let year = t.year.magnitude();
+    let point = if t.fraction.is_empty() { "" } else { "." };
+    let zone = match t.zone {
+        "+00:00" | "-00:00" => "Z",
+        zone => zone,
+    };
+    Some(format!(
+        "{sign}{year:0>4}-{:02}-{:02}T{:02}:{:02}:{}{point}{}{zone}",
+        t.month, t.day, t.hour, t.minute, t.second, t.fraction
+    ))
+}
+
+fn calendar(op: TermOp, literal: &Literal) -> Option<Term> {
+    let (text, dt) = calendar_source(op, literal);
+    if dt != xsd::DATE_TIME {
         return None;
     }
-    let (date_prefix, day) = date.rsplit_once('-')?;
-    let (year, month) = date_prefix.rsplit_once('-')?;
-    let mut year = year.parse::<i64>().ok()?;
-    let mut month = month.parse::<i64>().ok()?;
-    let mut day = day.parse::<i64>().ok()?;
-    let mut hour = time[..2].parse::<i64>().ok()?;
-    if hour == 24 {
-        hour = 0;
-        day += 1;
-        if sparq_core::temporal::parse_civil_date(&format!("{date_prefix}-{day:02}")).is_none() {
-            day = 1;
-            month += 1;
-            if month == 13 {
-                month = 1;
-                year += 1;
-            }
-        }
-    }
+    let t = date_time(text)?;
+    let integer = |n: u8| Literal::from(i64::from(n));
     Some(Term::Literal(match op {
         TermOp::DateTime => Literal::new_typed_literal(text, xsd::DATE_TIME),
-        TermOp::Year => year.into(),
-        TermOp::Month => month.into(),
-        TermOp::Day => day.into(),
-        TermOp::Hours => hour.into(),
-        TermOp::Minutes => time[3..5].parse::<i64>().ok()?.into(),
+        TermOp::Year => Literal::new_typed_literal(t.year.to_string(), xsd::INTEGER),
+        TermOp::Month => integer(t.month),
+        TermOp::Day => integer(t.day),
+        TermOp::Hours => integer(t.hour),
+        TermOp::Minutes => integer(t.minute),
         TermOp::Seconds => {
-            let (whole, fraction) = time[6..].split_once('.').unwrap_or((&time[6..], ""));
-            let mut digits = whole.parse::<u8>().ok()?.to_string();
-            if !fraction.is_empty() {
-                let end = fraction.trim_end_matches('0').len().max(1);
-                write!(digits, ".{}", &fraction[..end]).unwrap();
-            }
-            Literal::new_typed_literal(digits, xsd::DECIMAL)
+            let fraction = if t.fraction.is_empty() {
+                "0"
+            } else {
+                t.fraction
+            };
+            let whole = t.second.strip_prefix('0').unwrap_or(t.second);
+            Literal::new_typed_literal(format!("{whole}.{fraction}"), xsd::DECIMAL)
         }
-        TermOp::Tz => Literal::new_simple_literal(zone),
-        TermOp::Timezone => Literal::new_typed_literal(duration(zone)?, xsd::DAY_TIME_DURATION),
+        TermOp::Tz => Literal::new_simple_literal(t.zone),
+        TermOp::Timezone => Literal::new_typed_literal(duration(t.zone)?, xsd::DAY_TIME_DURATION),
         _ => unreachable!("calendar operation"),
     }))
 }

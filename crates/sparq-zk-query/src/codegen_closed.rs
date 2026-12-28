@@ -66,9 +66,8 @@ fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
     }
     let value = result.number.unwrap_or(Number::integer(0));
     let (mant, scale) = value.exact().map_or((0, 0), |d| (d.mant, d.scale));
-    let (raw, digits) = result.decimal.map_or((0, 0), |d| (d.mant, d.scale));
     Some(format!(
-        "core::ops_number::folded(core::ops_number::known({}, {}, {}, {}, {scale}, {}, {}), {}, {}, {}, {}, {digits})",
+        "core::ops_number::folded(core::ops_number::known({}, {}, {}, {}, {scale}, {}, {}), {})",
         result.number.is_some(),
         value.rank(),
         mant < 0,
@@ -76,9 +75,6 @@ fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
         value.num().f32().to_bits(),
         value.num().f64().to_bits(),
         result.identity,
-        result.decimal.is_some(),
-        raw < 0,
-        raw.unsigned_abs(),
     ))
 }
 
@@ -171,7 +167,7 @@ fn numeric_tree(
                         write!(bindings, "let needle = {}; ", visit(a)?).unwrap();
                         promoted = true;
                     }
-                    format!("{prefix}::member(needle, {})", visit(arg)?)
+                    format!("{prefix}::relation(needle, {}, 0)", visit(arg)?)
                 };
                 result = format!("core::expr_core::logical_or({result}, {test})");
             }
@@ -416,18 +412,14 @@ fn lexical_columns(
                 )
                 .unwrap();
             }
-            // Text width: a negative subnormal double has 327 bytes and an
-            // exact number adds its sign, point and mantissa to the scale.
-            // Digit width: a double prints at most 20 mantissa digits.
-            let [rows, width, text, digits] = [
-                plan.nodes[input as usize].output.capacity,
-                limits.object,
-                (limits.object + 64).max(328),
-                limits.object.max(20),
-            ];
+            // A cast to a decimal reads either the opened spelling or 350
+            // bytes for a double. It adds at most three bytes to them.
+            let rows = plan.nodes[input as usize].output.capacity;
+            let width = limits.object;
+            let text = width.max(350) + 3;
             let count = casts.len();
             let ops = casts.iter().map(|&op| op as u8).collect::<Vec<_>>();
-            writeln!(out, "    let casts_{i}_{column} = core::ops_cast::project::<{rows}, {width}, {count}, {text}, {digits}>(cast_{i}_{column}, {ops:?}, scales);").unwrap();
+            writeln!(out, "    let casts_{i}_{column} = core::ops_cast::project::<{rows}, {width}, {count}, {text}>(cast_{i}_{column}, {ops:?}, scales);").unwrap();
         }
         if bindings.iter().any(|(_, e)| {
             e.lexical()
@@ -717,7 +709,7 @@ pub(super) fn generate(
                         continue;
                     }
                     if op == TermOp::SubStr {
-                        let range = crate::lexical::slice(args, plan);
+                        let range = crate::lexical::slice(&crate::lexical::constants(args, plan));
                         let (first, end) = range.unwrap_or_default();
                         values.push(format!(
                             "core::ops_text::substring({}, {first}, {end}, {})",
