@@ -44,12 +44,13 @@ fn parse(transcript: &Value) -> Vec<Exchange> {
 
 #[test]
 fn site_transcripts_match_the_cli() {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../site/src/data/terminal-walkthroughs.json");
-    let Ok(json) = std::fs::read_to_string(&file) else {
-        // The crate packaged for crates.io has no website next to it.
-        eprintln!("{} is absent, skipping", file.display());
-        return;
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = manifest_dir.join("../../site/src/data/terminal-walkthroughs.json");
+    let json = match std::fs::read_to_string(&file) {
+        Ok(json) => json,
+        // Only the crate packaged for crates.io has no website next to it.
+        Err(_) if !manifest_dir.join("../../site").is_dir() => return,
+        Err(e) => panic!("{}: {e}", file.display()),
     };
     let walkthroughs: Value = serde_json::from_str(&json).expect("valid JSON");
 
