@@ -58,7 +58,8 @@ pub(in crate::plan) fn public_sample_input(mut g: &G) -> bool {
 pub struct ClosedSelectPreview {
     /// Decoded VERSION declarations in source order. Empty means the default.
     pub versions: Vec<String>,
-    /// Effective Boolean value rules only.
+    /// Effective Boolean value rules only, as the native engine applies them to
+    /// this text. The exact method always uses the SPARQL 1.2 rules.
     pub ebv: sparq_engine::EbvSemantics,
     /// Upper bound on final rows, including duplicates.
     pub row_bound: usize,

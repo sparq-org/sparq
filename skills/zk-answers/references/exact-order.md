@@ -304,9 +304,9 @@ cut, requires a positive credential minimum.
 ```rust
 use sparq_zk_exact::{ClosedSelectPreview, SelectClassification};
 let SelectClassification::Admitted(preview) = ClosedSelectPreview::classify(
-    "VERSION '1.1' SELECT ?x { VALUES ?x { 3 1 1 } } ORDER BY ?x LIMIT 2",
+    "VERSION '1.2' SELECT ?x { VALUES ?x { 3 1 1 } } ORDER BY ?x LIMIT 2",
 ).unwrap() else { panic!("expected a constant query") };
-assert_eq!(preview.versions, ["1.1"]);
+assert_eq!(preview.versions, ["1.2"]);
 assert_eq!(preview.row_bound, 2);
 assert_eq!(preview.descending, Some(false));
 assert!(preview.engine_budget().strict_numeric_capacity);
@@ -319,8 +319,11 @@ profile, including UNION of VALUES. Syntax errors, unsupported labels,
 over-limit source nesting and non-SELECT forms return an error.
 
 `versions` preserves declarations in order. `ebv` identifies only the
-effective Boolean value rule. The default and 1.1 give `Rec2013`. Both
-1.2 and 1.2-basic give `Draft20260912`. Conflicting or unknown labels
+effective Boolean value rule that the native engine applies to the text.
+The default and 1.1 give `Rec2013`. Both 1.2 and 1.2-basic give
+`Draft20260912`. The exact method itself always evaluates under 1.2 and
+refuses 1.1 and 1.2-basic, so declare `VERSION '1.2'` when the preview
+should agree with the method on language-tagged strings. Conflicting or unknown labels
 and Unicode escape markers anywhere in the source refuse.
 
 Start with the empty pattern or constant VALUES. Projection, aliases,

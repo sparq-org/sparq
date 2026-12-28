@@ -54,7 +54,7 @@ The [canonical compact build](../../skills/zk-answers/references/exact-order.md#
 
 ## Opt-in linkable method
 
-`urn:sparq:vcq:method:exact-g16-linkable:compact:v2` adds the salted digest and native issuer signature per credential to the hidden method's disclosure target. **Every presentation of that credential is linkable by any verifier, observer or the issuer.** The pair is stable and transferable. Keep the salt private. ML-DSA-44 makes only the issuer signature post-quantum. Groth16 soundness remains classical, as do the commitment and holder binding assumptions.
+`urn:sparq:vcq:method:exact-g16-linkable:compact:v3` adds the salted digest and native issuer signature per credential to the hidden method's disclosure target. **Every presentation of that credential is linkable by any verifier, observer or the issuer.** The pair is stable and transferable. Keep the salt private. ML-DSA-44 makes only the issuer signature post-quantum. Groth16 soundness remains classical, as do the commitment and holder binding assumptions.
 
 Use [native issuance](../../skills/merkle-credentials/SKILL.md#revealed-column-signatures) with Ed25519 or ML-DSA-44. Pin one issuer and method with `IssuerKey::Linkable(key)`, no trust list and equal positive minimum and maximum.
 The draft request explicitly carries the method, scheme and revealed mode. Generate a separate setup per linkable shape. Both native schemes use that same circuit.
