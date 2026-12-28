@@ -72,8 +72,8 @@
 //! (for example `secx:SemiHonest` or `secx:IssuerHonesty`). Write one constraint per
 //! forbidden assumption. The `ASSUMPTION_RULES` read two kinds of annotation:
 //!
-//! - `secx:assumption X` on any of the method's assertions records that the method
-//!   rests on `X`;
+//! - `secx:assumption X` on any of the method's assertions, or on the method IRI itself,
+//!   records that the method rests on `X`;
 //! - `secx:doesNotAssume X` on the method IRI states that it does not.
 //!
 //! | recorded for `X` | verdict |
@@ -81,6 +81,7 @@
 //! | `secx:doesNotAssume X` only | satisfied |
 //! | `secx:assumption X` | not satisfied |
 //! | both (the annotations contradict each other) | not satisfied |
+//! | anything, and the constraint's operator is not `odrl:eq` | not satisfied |
 //! | neither | not satisfied |
 //!
 //! The last row is the fail-closed choice. A graph that lists some assumptions, or none,
@@ -119,6 +120,12 @@ pub const SECX_FORBIDS_ASSUMPTION: &str =
 /// `secx:violates` — concluded when a method's own annotations record an assumption that
 /// a constraint forbids. [`admissible`] lets it override [`SECX_SATISFIES`].
 pub const SECX_VIOLATES: &str = "https://w3id.org/zkp-sparql/sec-prop#violates";
+
+const ODRL_LEFT_OPERAND: &str = "http://www.w3.org/ns/odrl/2/leftOperand";
+const ODRL_OPERATOR: &str = "http://www.w3.org/ns/odrl/2/operator";
+const ODRL_RIGHT_OPERAND: &str = "http://www.w3.org/ns/odrl/2/rightOperand";
+const ODRL_EQ: &str = "http://www.w3.org/ns/odrl/2/eq";
+const ODRL_GTEQ: &str = "http://www.w3.org/ns/odrl/2/gteq";
 
 /// The N3 prefix preamble every ruleset / policy / annotation document shares.
 pub const PREFIXES: &str = "\
@@ -211,11 +218,11 @@ pub const DISCHARGE_RULE: &str = "\
   ?have secx:atLeast ?required .\n\
 } => { ?m secx:satisfies ?c } .\n";
 
-/// The two rules for `secx:forbidsAssumption` constraints (see the module docs for the
+/// The rules for `secx:forbidsAssumption` constraints (see the module docs for the
 /// full table of outcomes).
 ///
 /// The first discharges the constraint from an explicit `secx:doesNotAssume` statement.
-/// The second marks a recorded `secx:assumption` as a violation, whatever the
+/// The other two mark a recorded `secx:assumption` as a violation, whatever the
 /// constraint's operator is. The rules are monotone, so a violation cannot retract a
 /// `secx:satisfies` fact; [`admissible`] applies it afterwards.
 pub const ASSUMPTION_RULES: &str = "\
@@ -224,6 +231,9 @@ pub const ASSUMPTION_RULES: &str = "\
 } => { ?m secx:satisfies ?c } .\n\
 { ?c odrl:leftOperand secx:forbidsAssumption ; odrl:rightOperand ?x .\n\
   ?m secx:hasProperty ?a . ?a secx:assumption ?x .\n\
+} => { ?m secx:violates ?c } .\n\
+{ ?c odrl:leftOperand secx:forbidsAssumption ; odrl:rightOperand ?x .\n\
+  ?m secx:assumption ?x .\n\
 } => { ?m secx:violates ?c } .\n";
 
 /// The complete admissibility N3 ruleset: [`LEVEL_ORDERS`], [`CLOSURE_RULES`],
@@ -267,8 +277,10 @@ pub struct Admissibility {
 ///
 /// **Operator scope (fail-closed):** the `secx:requires…` leftOperands are reduced with
 /// `odrl:gteq` only (the design §4.3.2 discharge rule), and `secx:forbidsAssumption`
-/// with `odrl:eq` only. A constraint with any *other* operator never produces a `secx:satisfies` fact and is therefore counted
-/// **unsatisfied** — the method is denied, never accidentally admitted. A level `eq`
+/// with `odrl:eq` only. A constraint with any *other* operator is counted **unsatisfied** —
+/// the method is denied, never accidentally admitted. So is a constraint that does not have
+/// exactly one left operand, one operator and one right operand: the rules would discharge
+/// it from any one of them, although it asks for all. A level `eq`
 /// over a *top* level is expressible as `gteq` that top (only the top satisfies
 /// `gteq`-top); richer operators are a later phase (`sq-uor3g` ODRL profile).
 ///
@@ -303,11 +315,36 @@ pub fn admissible(
     // recorded violation wins over a `satisfies` drawn from contradictory annotations.
     let unsatisfied: Vec<String> = constraint_iris
         .iter()
-        .filter(|c| !satisfied.contains(*c) || violated.contains(*c))
+        .filter(|c| {
+            !satisfied.contains(*c)
+                || violated.contains(*c)
+                || !is_single_reducible(c, &closure.facts)
+        })
         .map(|c| (*c).to_string())
         .collect();
 
     Ok(Admissibility { admissible: unsatisfied.is_empty(), unsatisfied })
+}
+
+/// Whether `constraint` has exactly one left operand, one operator and one right operand, and
+/// an operator that its left operand is reduced with.
+fn is_single_reducible(constraint: &str, facts: &[[sparq_reason::n3::Term; 3]]) -> bool {
+    let only = |predicate: &str| {
+        let mut values = facts
+            .iter()
+            .filter(|[s, p, _]| iri(s) == Some(constraint) && iri(p) == Some(predicate))
+            .map(|[_, _, o]| o);
+        let first = values.next()?;
+        values.all(|v| v == first).then_some(first)
+    };
+    let (Some(left), Some(operator), Some(_)) =
+        (only(ODRL_LEFT_OPERAND), only(ODRL_OPERATOR), only(ODRL_RIGHT_OPERAND))
+    else {
+        return false;
+    };
+    let reduced_with =
+        if iri(left) == Some(SECX_FORBIDS_ASSUMPTION) { ODRL_EQ } else { ODRL_GTEQ };
+    iri(operator) == Some(reduced_with)
 }
 
 /// The IRI string of a `sparq-reason` `n3::Term`, if it is one. The N3 closure

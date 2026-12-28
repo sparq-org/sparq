@@ -1458,11 +1458,12 @@ crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibi
 **Forbidding an assumption (#3610).** `secx:forbidsAssumption odrl:eq X` requires that the method does
 not rest on assumption `X` (`secx:SemiHonest`, `secx:HonestMajority`, `secx:IssuerHonesty`, …); write one
 constraint per assumption. It is met only if the annotations state `M secx:doesNotAssume X` and no
-assertion of `M` records `secx:assumption X`. A method that says nothing about `X` is refused, because a
+assertion of `M` records `secx:assumption X`. `admissible` also refuses any constraint that has more
+than one left operand, operator or right operand. A method that says nothing about `X` is refused, because a
 missing annotation does not show that the assumption is absent; so is one whose annotations contradict
-each other. Any operator but `odrl:eq` is refused. The rules are `ASSUMPTION_RULES`. In the bundled
-sparq-zk graph, `zk:poseidon2-rdfc10-v1` states that it does not assume `secx:IssuerHonesty` and the
-dual-leaf methods record that they do. Every `sparq-mpc` protocol records `secx:SemiHonest` and
+each other. Any operator but `odrl:eq` is refused. The rules are `ASSUMPTION_RULES`. No method in the
+bundled sparq-zk and `sparq-mpc` graphs states `secx:doesNotAssume` yet, so such a constraint excludes
+all of them. The dual-leaf methods record `secx:IssuerHonesty`, and every `sparq-mpc` protocol records `secx:SemiHonest` and
 `secx:HonestMajority`. These are recorded claims, not proofs.
 
 ### Property-admissibility PRE-CHECK in the admission gate — opt-in `secprop-precheck` (sq-dt5hv Phase 5 + sq-nrwqs Phase 5.1, design §5b)

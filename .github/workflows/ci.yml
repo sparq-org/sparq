@@ -3135,8 +3135,8 @@ jobs:
       # shards (that would re-create the "only the first few crates measured" bug). max-parallel
       # bounds concurrent runners so the sweep does not crowd out PR checks — 60 jobs
       # (23 whole-crate + 3 sparq-reason shards + 24 sparq-engine shards + 10 sparq-mpc shards)
-      # once a week, at most 3 runners at a time. At 8 the 2026-10-17 sweep held 8 of the 20 standard runners all day
-      # and PR-head ci-fast queued for over an hour. At 3 the sweep spans the weekend, which is
+      # once a week, at most 3 runners at a time. At 8 the 2026-10-17 sweep held 8 of the 20
+      # standard runners all day and PR-head ci-fast queued for over an hour. At 3 the sweep spans the weekend, which is
       # why the Saturday tick has its own concurrency group; wall-clock is non-critical for a
       # weekly sweep and the staggered waves warm the shared rust-cache for later waves.
       # sq-has2g COST NOTE, stated plainly: sub-sharding sparq-engine 1->24 is a
@@ -3162,9 +3162,9 @@ jobs:
           - sparq-algos
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
-          # (--shard 1/24 … 24/24). sq-has2g
+          # (--shard 0/24 … 23/24). sq-has2g
           # sparq-reason is NOT listed here — it is sub-sharded into 3 include entries below
-          # (--shard 1/3, 2/3, 3/3) so 3230 mutants fit in 3×120min instead of one ~6h job.
+          # (--shard 0/3, 1/3, 2/3) so 3230 mutants fit in 3×120min instead of one ~6h job.
           # sq-qcnn.28
           # sparq-mpc is NOT listed here — it is sub-sharded into 10 include entries below. #5892
           - sparq-shacl
@@ -3290,15 +3290,79 @@ jobs:
           # 3230 mutants at ~13s each with 2 workers needs ~350min — over the 360min hard cap.
           # Split into 3 shards of ~1077 mutants each; each fits in ~120min with the runner's
           # 2 concurrent workers. cargo-mutants --shard k/n divides the full mutant list into
-          # n equal slices and processes only slice k. Since sparq-reason is unseeded, the
+          # n equal slices and processes only slice k. It counts k from 0: with 1/n … n/n the
+          # last job exits with an error and slice 0 is never measured. Since sparq-reason is unseeded, the
           # ratchet --check reports "UNSEEDED" for each shard (exit 0) — no ceiling conflict.
           # The 3 artifact uploads use per-shard suffixes set by GITHUB_OUTPUT in the run step.
+          - crate: sparq-reason
+            shard: "0/3"
           - crate: sparq-reason
             shard: "1/3"
           - crate: sparq-reason
             shard: "2/3"
-          - crate: sparq-reason
-            shard: "3/3"
+          # #5892: sparq-mpc SUB-SHARDS. The single job never produced an artifact: one sweep was
+          # cancelled at the 360min cap, and others lost their runner part-way. The split and the
+          # sizing rule are the ones described for sparq-engine below; 10 is likewise an
+          # operational initial value to RE-TUNE from the first sweep that completes.
+          #   • opt_level: the suite is field arithmetic, so running it unoptimised is most of
+          #     the cost of a mutant. Optimising the test build is the "shrink the per-mutant test
+          #     cost" lever. Overflow checks and debug assertions stay on, because the profile is
+          #     still a debug one, so the same tests decide the same mutants.
+          #   • features: src/secprop.rs is compiled only with `secprop-annotations`; without it
+          #     every mutant there is trivially missed (the sparq-canon / sparq-prov quirk).
+          # SEEDING: pass all 10 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
+          # These entries come before sparq-engine's: jobs start in this order, and a sweep that
+          # is cut short has not finished the engine shards.
+          - crate: sparq-mpc
+            shard: "0/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "1/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "2/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "3/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "4/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "5/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "6/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "7/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "8/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "9/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
           # sq-has2g: sparq-engine SUB-SHARDS — seed the LARGEST crate.
           # sparq-engine has been in this matrix (one job, 360min) since sq-qcnn.28 and is
           # STILL absent from bench/mutants-baseline.json: the single job has never finished
@@ -3343,6 +3407,9 @@ jobs:
           # refuses outright when a shard ships no readable mutants.json at all, so an artifact
           # with NO completeness evidence can never pass for a whole run
           # (--allow-unverified-completeness is the explicit, deliberate override).
+          - crate: sparq-engine
+            shard: "0/24"
+            timeout_minutes: 360
           - crate: sparq-engine
             shard: "1/24"
             timeout_minutes: 360
@@ -3411,70 +3478,6 @@ jobs:
             timeout_minutes: 360
           - crate: sparq-engine
             shard: "23/24"
-            timeout_minutes: 360
-          - crate: sparq-engine
-            shard: "24/24"
-            timeout_minutes: 360
-          # #5892: sparq-mpc SUB-SHARDS. The single job never produced an artifact: one sweep was
-          # cancelled at the 360min cap, and others lost their runner part-way. The split and the
-          # sizing rule are the ones described for sparq-engine above; 10 is likewise an
-          # operational initial value to RE-TUNE from the first sweep that completes.
-          #   • opt_level: the suite is field arithmetic, so running it unoptimised is most of
-          #     the cost of a mutant. Optimising the test build is the "shrink the per-mutant test
-          #     cost" lever. Overflow checks and debug assertions stay on, because the profile is
-          #     still a debug one, so the same tests decide the same mutants.
-          #   • features: src/secprop.rs is compiled only with `secprop-annotations`; without it
-          #     every mutant there is trivially missed (the sparq-canon / sparq-prov quirk).
-          # SEEDING: pass all 10 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
-          - crate: sparq-mpc
-            shard: "1/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "2/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "3/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "4/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "5/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "6/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "7/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "8/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "9/10"
-            features: secprop-annotations
-            opt_level: "1"
-            timeout_minutes: 360
-          - crate: sparq-mpc
-            shard: "10/10"
-            features: secprop-annotations
-            opt_level: "1"
             timeout_minutes: 360
     concurrency:
       # sq-qcnn.11: per-crate + per-ref concurrency key ("its own concurrency keys")
@@ -3546,8 +3549,9 @@ jobs:
             export CARGO_PROFILE_DEV_OPT_LEVEL="$OPT_LEVEL"
           fi
           # sq-qcnn.28: sub-shard support. SHARD is empty for most crates;
-          # for sparq-reason it is "1/3", "2/3", or "3/3" (sparq-engine and sparq-mpc likewise). The shard suffix maps "/" to "-"
-          # for use in file paths and artifact names ("1/3" -> "shard-1-3").
+          # for sparq-reason it is "0/3", "1/3", or "2/3" (sparq-engine and sparq-mpc
+          # likewise). The shard suffix maps "/" to "-" for use in file paths and artifact
+          # names ("1/3" -> "shard-1-3").
           shard_args=()
           artifact_suffix=""
           if [ -n "$SHARD" ]; then

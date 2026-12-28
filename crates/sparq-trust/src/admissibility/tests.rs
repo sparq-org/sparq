@@ -247,6 +247,9 @@ fn a_recorded_assumption_overrides_a_does_not_assume_statement() {
              [ secx:assumption secx:SemiHonest ] ."
         )
     ));
+    // Recorded on the method itself instead of on an assertion.
+    let on_method = "zk:m secx:assumption secx:SemiHonest .";
+    assert!(!forbids_semi_honest("eq", &format!("{stated}\n{on_method}")));
     assert!(forbids_semi_honest(
         "eq",
         &format!("{stated}\nzk:other secx:hasProperty [ secx:assumption secx:SemiHonest ] .")
@@ -258,6 +261,41 @@ fn a_recorded_assumption_overrides_a_does_not_assume_statement() {
 fn forbidden_assumption_with_another_operator_is_fail_closed() {
     for operator in ["gteq", "neq", "isNoneOf"] {
         assert!(!forbids_semi_honest(operator, "zk:m secx:doesNotAssume secx:SemiHonest ."));
+    }
+    // The level rule must not discharge it from an assertion about `secx:Assumption` either.
+    let crafted = "zk:m secx:hasProperty [ secx:property secx:Assumption ; \
+                   secx:level secx:SemiHonest ] .\n\
+                   secx:forbidsAssumption secx:overDimension secx:Assumption .";
+    assert!(!forbids_semi_honest("gteq", crafted));
+}
+
+/// A constraint with several operands or operators is refused, although one of its readings
+/// is met. A repeated identical statement is one statement.
+#[test]
+fn a_constraint_with_several_operands_is_fail_closed() {
+    let annotations = "zk:m secx:doesNotAssume secx:SemiHonest ; secx:hasProperty \
+         [ secx:property secx:Soundness ; secx:level secx:Sound ] .";
+    let met = |constraint: &str| {
+        let c = "https://sparq.dev/ns/zk#c";
+        admissible("https://sparq.dev/ns/zk#m", &[c], constraint, annotations)
+            .expect("reason")
+            .admissible
+    };
+    let forbids = "zk:c odrl:leftOperand secx:forbidsAssumption ; odrl:operator odrl:eq ; \
+                   odrl:rightOperand secx:SemiHonest .";
+    let sound = "zk:c odrl:leftOperand secx:requiresSoundness ; odrl:operator odrl:gteq ; \
+                 odrl:rightOperand secx:Sound .";
+    assert!(met(forbids) && met(sound));
+    assert!(met(&format!("{forbids}\nzk:c odrl:operator odrl:eq .")));
+    for (constraint, more) in [
+        (forbids, "odrl:rightOperand secx:DiscreteLog"),
+        (forbids, "odrl:rightOperand \"x\""),
+        (forbids, "odrl:operator odrl:neq"),
+        (forbids, "odrl:leftOperand secx:requiresSoundness"),
+        (sound, "odrl:rightOperand secx:KnowledgeSound"),
+        (sound, "odrl:operator odrl:lt"),
+    ] {
+        assert!(!met(&format!("{constraint}\nzk:c {more} .")), "{more}");
     }
 }
 

@@ -1336,33 +1336,22 @@ mod precheck {
             );
         }
 
-        /// `forbidsAssumption` (#3610) over the bundled graph. The string-canonical
-        /// method is stated not to rest on issuer honesty and passes. The dual-leaf
-        /// methods record that assumption and are denied. Each denial names the operand.
+        /// `forbidsAssumption` (#3610) over the bundled graph. Some methods record the
+        /// assumption and the others say nothing about it. All of them are denied: silence
+        /// is not a pass. Each denial names the operand.
         #[test]
-        fn forbidden_issuer_honesty_separates_the_bundled_methods() {
-            let forbid = || vec![c(SECX_FORBIDS_ASSUMPTION, secx::SECX_ISSUER_HONESTY)];
-            assert_eq!(run(Some(&pref(METHOD, forbid()))), PrecheckOutcome::Admitted);
-            for dual_leaf in ["poseidon2-dualleaf-v1", "poseidon2-dualleaf-v2"] {
-                let method = format!("https://sparq.dev/ns/zk#{dual_leaf}");
-                assert_eq!(
-                    run(Some(&pref(&method, forbid()))),
-                    PrecheckOutcome::Denied {
-                        unsatisfied: vec![SECX_FORBIDS_ASSUMPTION.to_owned()]
-                    },
-                    "{dual_leaf}",
-                );
-            }
-        }
-
-        /// The bundled graph says nothing about discrete log on the commitment methods,
-        /// and records it on the signature suite. All of them are denied: silence is not
-        /// a pass.
-        #[test]
-        fn forbidding_an_unrecorded_assumption_denies_every_bundled_method() {
+        fn forbidding_an_assumption_denies_every_bundled_method() {
             for method in BUNDLED_ANNOTATIONS.keys() {
-                let p = pref(method, vec![c(SECX_FORBIDS_ASSUMPTION, secx::SECX_DISCRETE_LOG)]);
-                assert!(matches!(run(Some(&p)), PrecheckOutcome::Denied { .. }), "{method}");
+                for assumption in [secx::SECX_ISSUER_HONESTY, secx::SECX_DISCRETE_LOG] {
+                    let p = pref(method, vec![c(SECX_FORBIDS_ASSUMPTION, assumption)]);
+                    assert_eq!(
+                        run(Some(&p)),
+                        PrecheckOutcome::Denied {
+                            unsatisfied: vec![SECX_FORBIDS_ASSUMPTION.to_owned()]
+                        },
+                        "{method} {assumption}",
+                    );
+                }
             }
         }
 

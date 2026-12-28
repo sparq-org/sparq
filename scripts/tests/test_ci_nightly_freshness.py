@@ -535,14 +535,15 @@ class ProductionWiring(unittest.TestCase):
         self.assertEqual(sum(s.get("name") == freshness.COVERAGE_STEP for s in coverage["steps"]), 1)
 
     def test_every_sub_sharded_crate_has_its_complete_shard_set(self):
-        # A missing slice would be a part of the crate that nobody measures.
+        # A missing slice would be a part of the crate that nobody measures. cargo-mutants
+        # counts slices from 0 and exits with an error for `--shard n/n`.
         shards = {}
         for include in self.mutation["strategy"]["matrix"]["include"]:
             if "shard" in include:
                 shards.setdefault(include["crate"], []).append(include["shard"])
         self.assertIn("sparq-mpc", shards)
         for crate, found in shards.items():
-            self.assertEqual(found, [f"{k + 1}/{len(found)}" for k in range(len(found))], crate)
+            self.assertEqual(found, [f"{k}/{len(found)}" for k in range(len(found))], crate)
 
     def test_mutants_run_under_a_memory_limit(self):
         # Without the limit, a mutant that allocates without end takes the runner down and the

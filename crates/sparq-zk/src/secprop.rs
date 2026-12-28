@@ -791,9 +791,8 @@ mod tests {
     }
 
     /// The assumption record of each method (#3610): the dual-leaf versions rest on issuer
-    /// honesty, the string-canonical method is stated not to, and the signature suite
-    /// rests on discrete log. No method both records and denies one assumption, and
-    /// only the string-canonical method carries a `secx:doesNotAssume` statement.
+    /// honesty and the signature suite on discrete log. The graph records no assumption for
+    /// the string-canonical method, and no method carries a `secx:doesNotAssume` statement.
     #[test]
     fn recorded_assumptions_match_the_graph() {
         use sparq_secprop_vocab::{SECX_DISCRETE_LOG, SECX_ISSUER_HONESTY};
@@ -804,16 +803,12 @@ mod tests {
             crate::registry::ZK_SCHEME_POSEIDON2_DUALLEAF_V2,
         ] {
             assert_eq!(r[dl].assumed, set(&[SECX_ISSUER_HONESTY]), "{dl}");
-            assert!(r[dl].not_assumed.is_empty(), "{dl}");
         }
-        let canonical = &r[crate::registry::ZK_SCHEME_POSEIDON2_RDFC10_V1];
-        assert!(canonical.assumed.is_empty());
-        assert_eq!(canonical.not_assumed, set(&[SECX_ISSUER_HONESTY]));
+        assert!(!r.contains_key(crate::registry::ZK_SCHEME_POSEIDON2_RDFC10_V1));
         let suite = &r[crate::sig::SignatureScheme::POSEIDON2_SCHNORR_V1_IRI];
         assert_eq!(suite.assumed, set(&[SECX_DISCRETE_LOG]));
-        assert!(suite.not_assumed.is_empty());
         for (method, record) in &r {
-            assert!(record.assumed.is_disjoint(&record.not_assumed), "{method}");
+            assert!(record.not_assumed.is_empty(), "{method}");
         }
     }
 
