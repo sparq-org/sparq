@@ -3,7 +3,7 @@
 //! The general sort in `modifiers` builds every key of every row and compares through them.
 //! Here each column gets a `u64` that never contradicts the full comparison: a smaller key
 //! means the term sorts no later. Only the rows of a run with equal keys have their values
-//! read, once each, and a later column is read only for rows that still tie on the earlier
+//! read, once each, and a later column is compared only for rows that still tie on the earlier
 //! ones. With a row limit, the rows past the cutoff are dropped before the others are sorted.
 //!
 //! The order is exactly that of [`cmp_sort_cells`], with ties kept in input order.
@@ -257,7 +257,15 @@ impl<'a> Column<'a> {
         let total = |a: &(T, u32), b: &(T, u32)| cmp(a, b).then_with(|| a.1.cmp(&b.1));
         let limit = sort.limit - start as usize;
         // A later column still has to choose among the rows that tie with the last one kept.
-        let kept = if sort.last { keep_first(&mut values, limit, total) } else { keep_first(&mut values, limit, cmp) };
+        let kept = if !sort.last {
+            keep_first(&mut values, limit, cmp)
+        } else if limit < values.len() {
+            // Row numbers break every tie, so nothing ties with the last one.
+            values.select_nth_unstable_by(limit - 1, total);
+            &mut values[..limit]
+        } else {
+            &mut values
+        };
         sort_polled(kept, total, sort.limits)?;
         for (e, (_, row)) in entries.iter_mut().zip(kept.iter()) {
             e.1 = *row;

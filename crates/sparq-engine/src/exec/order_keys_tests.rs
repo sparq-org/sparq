@@ -16,7 +16,8 @@ const POOL: &str = r#"
     "2020-01-01T00:00:00"^^xsd:dateTime, "2020-01-01T00:00:00.0"^^xsd:dateTime,
     "2020-01-01T00:00:00.25"^^xsd:dateTime, "2020-01-01T00:00:00.125Z"^^xsd:dateTime,
     "2020-01-01T05:00:00+05:00"^^xsd:dateTime, "1969-12-31T23:59:59.5Z"^^xsd:dateTime,
-    "99999999999-01-01T00:00:00"^^xsd:dateTime, "2019-13-01"^^xsd:date, "10:00:00"^^xsd:time, "PT1H"^^xsd:duration,
+    "99999999999-01-01T00:00:00"^^xsd:dateTime, "-99999999999-01-01T00:00:00"^^xsd:dateTime,
+    "19000-01-01T00:00:00"^^xsd:dateTime, "292277026596-01-01T00:00:00"^^xsd:dateTime, "2019-13-01"^^xsd:date, "10:00:00"^^xsd:time, "PT1H"^^xsd:duration,
     "z"^^<urn:dt>, "y"^^<urn:dt>, <urn:a>, <urn:b>, <http://example.org/x>, <http://example.org/x/y>,
     <http://example.org/y#z>, <http://example.org/>, <aaa:>, <zzz:>, _:x, _:y .
 "#;
