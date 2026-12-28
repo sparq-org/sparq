@@ -355,7 +355,7 @@ of solutions at every point of an evaluation, whatever the join order.
   that a filled triple has at the position of a variable that a visible expression reads, in a triple pattern whose IRIs, literals and repeated variables the triple agrees with.
 - An integer operand or result of arithmetic or of a function, or the result of a cast to `xsd:integer`, leaves −2^63…2^63−1, or the
   digits of a decimal operand or result, read as one integer without the point, leave −2^127…2^127−1.
-V MUST complete Evaluate View in every other case.
+V MUST complete Evaluate View in every other case, except at a limit of the implementation on working memory or on the nesting depth of the algebra, which its implementation report states.
 
 #rid("ZKRDF-44") P SHOULD output only proofs whose masked views have an evaluation size of at most 100,000 and, in compact matches, meet none of the cases of #rref("ZKRDF-43").
 
