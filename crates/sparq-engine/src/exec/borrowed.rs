@@ -1,9 +1,8 @@
 //! Functions of a stored term's text or kind, read from the dictionary without building the
 //! term.
 //!
-//! Every entry point answers `None` for an operand it does not cover, an argument of the wrong
-//! type included. The evaluator then takes its general path, which also decides which error
-//! the expression gives.
+//! Unsupported operands, including arguments of the wrong type, go back to the general
+//! evaluator. Only that evaluator decides which error the expression gives.
 use super::compiled::stored_operand;
 use super::*;
 use spargebra::algebra::Function as F;
@@ -73,21 +72,27 @@ fn to_term(f: &F, value: Cow<str>) -> Term {
     }
 }
 
-/// How deep calls may nest. The general path tries again at each level it takes, so without a
-/// bound a long chain over a term of the wrong type would be walked once per level.
-const NESTED: usize = 4;
+/// These functions look through calls in their arguments for text. After a failed walk,
+/// the evaluator can skip further attempts until it leaves the chain.
+pub(super) fn walks(f: &F) -> bool {
+    matches!(
+        f,
+        F::LCase
+            | F::UCase
+            | F::SubStr
+            | F::StrBefore
+            | F::StrAfter
+            | F::Contains
+            | F::StrStarts
+            | F::StrEnds
+            | F::LangMatches
+            | F::Regex
+            | F::StrLen
+    )
+}
 
 /// An expression whose value is a string literal.
 fn text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<Text<'a>> {
-    nested_text(graph, row, e, NESTED)
-}
-
-fn nested_text<'a>(
-    graph: &'a Graph,
-    row: &[Id],
-    e: &'a CompiledExpr,
-    depth: usize,
-) -> Option<Text<'a>> {
     #[cfg(test)]
     READS.set(READS.get() + 1);
     match e {
@@ -108,9 +113,7 @@ fn nested_text<'a>(
             } if datatype == xsd::STRING.as_str() => Some(Text::simple(value)),
             _ => None,
         },
-        CompiledExpr::FunctionCall(f, args) => {
-            text_call(graph, row, f, args, depth.checked_sub(1)?)
-        }
+        CompiledExpr::FunctionCall(f, args) => text_call(graph, row, f, args),
         _ => None,
     }
 }
@@ -141,7 +144,6 @@ fn text_call<'a>(
     row: &[Id],
     f: &F,
     args: &'a [CompiledExpr],
-    depth: usize,
 ) -> Option<Text<'a>> {
     let [arg, rest @ ..] = args else { return None };
     match f {
@@ -165,7 +167,7 @@ fn text_call<'a>(
             _ => None,
         },
         F::LCase | F::UCase => {
-            let Text { value, lang } = nested_text(graph, row, arg, depth)?;
+            let Text { value, lang } = text(graph, row, arg)?;
             Some(Text {
                 value: change_case(&value, f).into(),
                 lang,
@@ -183,7 +185,7 @@ fn text_call<'a>(
                 Some(len) => start + i128::from(position(len)?),
                 None => i128::MAX,
             };
-            let text = nested_text(graph, row, arg, depth)?;
+            let text = text(graph, row, arg)?;
             // Where character `n` starts, counting from one.
             let offset = |n: i128| {
                 let before = usize::try_from((n - 1).max(0)).unwrap_or(usize::MAX);
@@ -197,8 +199,8 @@ fn text_call<'a>(
             Some(text.slice(from..to))
         }
         F::StrBefore | F::StrAfter => {
-            let part = nested_text(graph, row, rest.first()?, depth)?;
-            let whole = nested_text(graph, row, arg, depth)?;
+            let part = text(graph, row, rest.first()?)?;
+            let whole = text(graph, row, arg)?;
             if !compatible(&whole, &part) {
                 return None;
             }
@@ -217,7 +219,7 @@ fn text_call<'a>(
 }
 
 /// The ID of a variable's integer, if the ID itself holds it.
-fn inline(row: &[Id], e: &CompiledExpr) -> Option<Id> {
+pub(super) fn inline(row: &[Id], e: &CompiledExpr) -> Option<Id> {
     match e {
         CompiledExpr::Var(Some(c)) if dict::is_inline(row[*c]) => Some(row[*c]),
         _ => None,
@@ -337,29 +339,41 @@ pub(super) fn call(graph: &Graph, row: &[Id], f: &F, args: &[CompiledExpr]) -> O
             let iri = datatype(graph, row, args)?;
             return Some(Value::Term(to_term(f, iri.into())));
         }
-        _ => return text_call(graph, row, f, args, NESTED).map(to_value),
+        _ => return text_call(graph, row, f, args).map(to_value),
     }))
 }
 
-/// Whether two operands of `=` are equal, or `None` if that takes the general comparison.
-pub(super) fn equal(graph: &Graph, row: &[Id], a: &CompiledExpr, c: &CompiledExpr) -> Option<bool> {
+/// A comparison may have already tried the left call. Only that case suppresses a retry.
+#[derive(PartialEq, Eq)]
+pub(super) enum Declined {
+    LeftRead,
+    Other,
+}
+
+/// Whether two operands of `=` are equal.
+pub(super) fn equal(
+    graph: &Graph,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Result<bool, Declined> {
     use CompiledExpr::{FunctionCall, NamedNode};
 
     if !enabled() {
-        return None;
+        return Err(Declined::Other);
     }
     match (a, c) {
         (NamedNode(iri), FunctionCall(F::Datatype, args))
         | (FunctionCall(F::Datatype, args), NamedNode(iri)) => {
-            Some(datatype(graph, row, args)? == iri.as_str())
+            Ok(datatype(graph, row, args).ok_or(Declined::Other)? == iri.as_str())
         }
         (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
             // Compare both pieces without allocating a joined IRI.
-            let id = stored_operand(row, expr)?;
+            let id = stored_operand(row, expr).ok_or(Declined::Other)?;
             let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
-                return None;
+                return Err(Declined::Other);
             };
-            Some(iri.as_str().strip_prefix(prefix) == Some(suffix))
+            Ok(iri.as_str().strip_prefix(prefix) == Some(suffix))
         }
         _ => strings(graph, row, a, c).map(|(left, right)| left == right),
     }
@@ -378,13 +392,16 @@ pub(super) fn any_equal(
     }
     // Computed once, however long the list is.
     let string = text(graph, row, a).and_then(Text::untagged);
+    if string.is_none() && matches!(a, CompiledExpr::FunctionCall(f, _) if walks(f)) {
+        return None;
+    }
     for item in list {
         let found = match (&string, item) {
             (
                 Some(string),
                 CompiledExpr::Literal(..) | CompiledExpr::Var(_) | CompiledExpr::FunctionCall(..),
             ) => *string == text(graph, row, item)?.untagged()?,
-            _ => equal(graph, row, a, item)?,
+            _ => equal(graph, row, a, item).ok()?,
         };
         if found {
             return Some(true);
@@ -400,17 +417,20 @@ pub(super) fn strings<'a>(
     row: &[Id],
     a: &'a CompiledExpr,
     c: &'a CompiledExpr,
-) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
+) -> Result<(Cow<'a, str>, Cow<'a, str>), Declined> {
     if !enabled() {
-        return None;
+        return Err(Declined::Other);
     }
     let read = |e| text(graph, row, e)?.untagged();
-    // A call may do work that is lost if the other operand turns out not to be a string.
+    // Check the right operand first when a left call might otherwise do wasted work.
     if let CompiledExpr::FunctionCall(..) = a {
-        let c = read(c)?;
-        return Some((read(a)?, c));
+        let right = read(c).ok_or(Declined::Other)?;
+        return Ok((read(a).ok_or(Declined::LeftRead)?, right));
     }
-    Some((read(a)?, read(c)?))
+    Ok((
+        read(a).ok_or(Declined::LeftRead)?,
+        read(c).ok_or(Declined::Other)?,
+    ))
 }
 
 /// The id of an expression's value, or the new term that the query's vocabulary has to take in.

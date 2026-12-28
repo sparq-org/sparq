@@ -267,16 +267,19 @@ fn covered_calls_build_no_terms() {
     assert_eq!(take_column_visits(), 0);
     for &text in NUMERIC {
         let compiled = compile_expr(&expression(text), &b, &local);
-        take_column_visits();
+        let cast = matches!(&compiled, CompiledExpr::FunctionCall(spargebra::algebra::Function::Custom(_), args)
+            if matches!(args.as_slice(), [CompiledExpr::Var(_)]));
         for id in [
             dict::INLINE_BASE + 7,
             graph
                 .id_of(&Literal::new_typed_literal("1.5", xsd::DECIMAL).into())
                 .unwrap(),
         ] {
+            take_column_visits();
             eval_compiled(&graph, &local, &b, &[id, id], &compiled).unwrap();
+            let general = text == "+?x" || (cast && !dict::is_inline(id));
+            assert_eq!(take_column_visits(), usize::from(general), "{text} on {id}");
         }
-        assert_eq!(take_column_visits() > 0, text == "+?x", "{text}");
     }
     let expected = [
         r#"CONTAINS(?x, "bc"@en)"#,
@@ -289,6 +292,9 @@ fn covered_calls_build_no_terms() {
         r#"?x IN (<urn:a>, <http://ex.org/>)"#,
         r#"?x IN (1, "abc")"#,
         r#"?x IN ()"#,
+        // Invalid flags decline after reading STR. Its fallback now builds the term.
+        #[cfg(feature = "regex")]
+        r#"REGEX(STR(?x), "B", "bad flags")"#,
         #[cfg(feature = "regex")]
         r#"REGEX(?x, "(")"#,
         #[cfg(feature = "regex")]
@@ -298,22 +304,133 @@ fn covered_calls_build_no_terms() {
     assert_eq!(general, expected);
 }
 
-/// Each level of a chain that the general path has to take tries again from there.
+thread_local! {
+    pub(super) static CAST_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[test]
-fn long_chains_are_not_walked_from_every_level() {
+fn casts_check_for_an_inline_integer_before_looking_up_the_name() {
     let graph = graph();
     let local = LocalVocab::for_dataset(&graph);
-    let b = pairs(&[dict::INLINE_BASE + 1]);
+    let ids: Vec<_> = graph.iter_ids().map(|t| t[2]).collect();
+    let b = pairs(&ids);
+    for target in ["integer", "date"] {
+        let e = expression(&format!("<http://www.w3.org/2001/XMLSchema#{target}>(?x)"));
+        let compiled = compile_expr(&e, &b, &local);
+        for &id in &ids {
+            let row = [id, NO_ID];
+            let want = eval_expr(&graph, &local, &b, &row, &e).unwrap();
+            CAST_LOOKUPS.set(0);
+            take_column_visits();
+            let got = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{target} on {id}");
+            assert_eq!(
+                take_column_visits(),
+                usize::from(!dict::is_inline(id)),
+                "{target} on {id}"
+            );
+            if !dict::is_inline(id) {
+                assert_eq!(CAST_LOOKUPS.get(), 1, "{target} on {id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn long_chains_walk_the_text_once_even_on_failure() {
+    let graph = graph();
+    let local = LocalVocab::for_dataset(&graph);
+    let abc = graph
+        .id_of(&Literal::new_simple_literal("abc").into())
+        .unwrap();
+    let b = pairs(&[abc, dict::INLINE_BASE + 1]);
     for depth in [20, 40] {
         let chain = format!("{}?x{}", "LCASE(".repeat(depth), ")".repeat(depth));
         let compiled = compile_expr(&expression(&chain), &b, &local);
-        borrowed::READS.set(0);
-        assert!(matches!(
-            eval_compiled(&graph, &local, &b, &b.rows[0], &compiled),
-            Ok(Value::Error)
-        ));
-        assert_eq!(borrowed::READS.get(), 5 * depth - 10, "{depth}");
+        for row in &b.rows {
+            borrowed::READS.set(0);
+            take_column_visits();
+            let got = eval_compiled(&graph, &local, &b, row, &compiled).unwrap();
+            if row[0] == abc {
+                assert_eq!(
+                    value_as_term(&got),
+                    Some(Literal::new_simple_literal("abc").into())
+                );
+                assert_eq!(take_column_visits(), 0);
+            } else {
+                assert!(matches!(got, Value::Error));
+                assert_eq!(take_column_visits(), 1);
+            }
+            assert_eq!(borrowed::READS.get(), depth, "{depth}");
+        }
     }
+}
+
+#[test]
+fn a_failed_walk_stops_at_the_next_unrelated_expression() {
+    let graph = graph();
+    let local = LocalVocab::for_dataset(&graph);
+    let abc = graph
+        .id_of(&Literal::new_simple_literal("abc").into())
+        .unwrap();
+    let number = dict::INLINE_BASE + 1;
+    let b = pairs(&[abc, number]);
+    for (source, x, reads, visits) in [
+        ("LCASE(UCASE(?x))", number, 2, 1),
+        ("UCASE(LCASE(?x))", number, 2, 1),
+        ("SUBSTR(LCASE(?x), 1)", number, 2, 1),
+        ("STRBEFORE(LCASE(?x), 'a')", number, 3, 1),
+        ("STRAFTER(LCASE(?x), 'a')", number, 3, 1),
+        ("CONTAINS(LCASE(?x), 'a')", number, 3, 1),
+        ("STRSTARTS(LCASE(?x), 'a')", number, 3, 1),
+        ("STRENDS(LCASE(?x), 'a')", number, 3, 1),
+        ("LANGMATCHES(LCASE(?x), 'en')", number, 3, 1),
+        #[cfg(feature = "regex")]
+        ("REGEX(LCASE(?x), 'a')", number, 2, 1),
+        ("STRLEN(LCASE(?x))", number, 2, 1),
+        // The second argument can cause a decline before the first is read.
+        ("CONTAINS(LCASE(?x), ?y)", abc, 1, 2),
+        // The inner calls below a different expression can borrow again.
+        ("LCASE(CONCAT(UCASE(?x), ''))", abc, 2, 0),
+        ("LCASE(IF(true, UCASE(?x), ''))", abc, 2, 0),
+        ("LCASE(STRLEN(?x) + 1)", abc, 2, 0),
+        // Comparisons only skip the left call when it was actually tried.
+        ("UCASE(LCASE(?x)) = 'a'", number, 4, 1),
+        ("UCASE(LCASE(?x)) < 'a'", number, 4, 1),
+        ("UCASE(?x) = ?y", abc, 2, 1),
+        ("UCASE(?x) < ?y", abc, 2, 1),
+    ] {
+        let row = [x, number];
+        let e = expression(source);
+        let compiled = compile_expr(&e, &b, &local);
+        let want = eval_expr(&graph, &local, &b, &row, &e).unwrap();
+        borrowed::READS.set(0);
+        take_column_visits();
+        let got = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{source}");
+        assert_eq!(borrowed::READS.get(), reads, "{source}");
+        assert_eq!(take_column_visits(), visits, "{source}");
+    }
+}
+
+#[test]
+fn a_failed_list_operand_declines_before_reading_items() {
+    let graph = graph();
+    let local = LocalVocab::for_dataset(&graph);
+    let b = pairs(&[dict::INLINE_BASE + 1]);
+    let row = &b.rows[0];
+    let e = expression("LCASE(LCASE(?x)) IN ('a', 'b')");
+    let compiled = compile_expr(&e, &b, &local);
+    let CompiledExpr::In(a, list) = &compiled else {
+        panic!()
+    };
+    borrowed::READS.set(0);
+    assert_eq!(borrowed::any_equal(&graph, row, a, list), None);
+    assert_eq!(borrowed::READS.get(), 3);
+    assert!(matches!(
+        eval_compiled(&graph, &local, &b, row, &compiled),
+        Ok(Value::Error)
+    ));
 }
 
 /// The text looked for in a list is made once.

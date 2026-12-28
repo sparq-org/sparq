@@ -2036,10 +2036,14 @@ pub(super) fn cmp_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((left, right)) = borrowed::strings(graph, row, a, c) {
-        return Ok(Value::Bool(f(left.cmp(&right))));
-    }
-    let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
+    let skip_left = match borrowed::strings(graph, row, a, c) {
+        Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(&right)))),
+        Err(reason) => reason == borrowed::Declined::LeftRead,
+    };
+    #[cfg(target_arch = "wasm32")]
+    let skip_left = false;
+    let x = eval_compiled_inner(graph, local, b, row, a, skip_left)?;
+    let y = eval_compiled(graph, local, b, row, c)?;
     Ok(relational_value(&x, &y, arith, f))
 }
 
@@ -2145,10 +2149,14 @@ pub(super) fn equal_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(eq) = borrowed::equal(graph, row, a, c) {
-        return Ok(Value::Bool(eq));
-    }
-    let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
+    let skip_left = match borrowed::equal(graph, row, a, c) {
+        Ok(eq) => return Ok(Value::Bool(eq)),
+        Err(reason) => reason == borrowed::Declined::LeftRead,
+    };
+    #[cfg(target_arch = "wasm32")]
+    let skip_left = false;
+    let x = eval_compiled_inner(graph, local, b, row, a, skip_left)?;
+    let y = eval_compiled(graph, local, b, row, c)?;
     Ok(match values_equal(&x, &y) {
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
@@ -2191,13 +2199,15 @@ fn number_compiled(
     Ok(as_numeric(&eval_compiled(graph, local, b, row, e)?))
 }
 
-/// Whether the function makes no difference between a numeric term and its number.
+/// For casts, only inline integers justify a shortcut. Check the ID before looking up
+/// the cast name, which the general evaluator will also do.
 #[cfg(not(target_arch = "wasm32"))]
-fn takes_a_number(f: &spargebra::algebra::Function, args: usize) -> bool {
+fn takes_a_number(f: &spargebra::algebra::Function, row: &[Id], args: &[CompiledExpr]) -> bool {
     use spargebra::algebra::Function as F;
     match f {
         F::Abs | F::Ceil | F::Floor | F::Round => true,
-        F::Custom(name) => args == 1 && XsdCast::from_iri(name.as_ref()).is_some(),
+        F::Custom(name) => matches!(args, [arg] if borrowed::inline(row, arg).is_some())
+            && XsdCast::from_iri(name.as_ref()).is_some(),
         _ => false,
     }
 }
@@ -2213,7 +2223,7 @@ pub(super) fn arith_compiled(
 ) -> Result<Value, String> {
     // Under capacity limits, evaluate both operands before converting either.
     // A failure on the right must precede a conversion failure on the left.
-    let (x, y) = if cfg!(target_arch = "wasm32") || budget::evaluation_capacity_active() {
+    let (x, y) = if budget::evaluation_capacity_active() {
         let x = eval_compiled(graph, local, b, row, a)?;
         let y = eval_compiled(graph, local, b, row, c)?;
         (as_numeric(&x), as_numeric(&y))
@@ -2236,6 +2246,21 @@ pub(super) fn eval_compiled(
     row: &[Id],
     e: &CompiledExpr,
 ) -> Result<Value, String> {
+    eval_compiled_inner(graph, local, b, row, e, false)
+}
+
+/// Only adjacent calls that walk their arguments propagate a failed text attempt.
+/// All other expression nodes recurse through `eval_compiled` and start fresh.
+fn eval_compiled_inner(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &CompiledExpr,
+    skip_call: bool,
+) -> Result<Value, String> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = skip_call;
     use CompiledExpr::*;
     #[cfg(test)]
     compiled_expr_tests::record_operand(e);
@@ -2325,11 +2350,17 @@ pub(super) fn eval_compiled(
         }
         FunctionCall(f, args) => {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(v) = borrowed::call(graph, row, f, args) {
-                return Ok(v);
+            if !skip_call {
+                if let Some(v) = borrowed::call(graph, row, f, args) {
+                    return Ok(v);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let as_number = takes_a_number(f, args.len());
+            let skip_args = borrowed::walks(f);
+            #[cfg(target_arch = "wasm32")]
+            let skip_args = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            let as_number = takes_a_number(f, row, args);
             eval_function_inner(graph, local, b, f, args.len(), |i| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if as_number {
@@ -2337,7 +2368,7 @@ pub(super) fn eval_compiled(
                         return Ok(Value::Num(n));
                     }
                 }
-                eval_compiled(graph, local, b, row, &args[i])
+                eval_compiled_inner(graph, local, b, row, &args[i], skip_args)
             })
         }
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
@@ -2451,6 +2482,8 @@ pub(super) enum XsdCast {
 
 impl XsdCast {
     pub(super) fn from_iri(iri: oxrdf::NamedNodeRef<'_>) -> Option<Self> {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        borrowed_tests::CAST_LOOKUPS.set(borrowed_tests::CAST_LOOKUPS.get() + 1);
         Some(match iri {
             xsd::STRING => Self::String,
             xsd::BOOLEAN => Self::Boolean,
