@@ -571,7 +571,10 @@ async fn unmapped_claims_are_rejected_and_named_graph_claims_are_bound() {
     vc["credentialSubject"]["unmappedClaim"] = "unmapped".into();
     let (status, body) = post(&app, "/credentials/issue", json!({"credential":vc})).await;
     rejected(status, &body);
-    assert_eq!(body["errors"][0]["message"], "unmapped JSON-LD property");
+    assert_eq!(
+        body["errors"][0]["message"],
+        "unmapped JSON-LD property: \"unmappedClaim\""
+    );
     let mut vc = credential();
     vc["credentialSubject"]["@graph"] = json!([{"id":"urn:graph:subject","name":"Graph claim"}]);
     let mut vc = issue(&app, vc).await;
