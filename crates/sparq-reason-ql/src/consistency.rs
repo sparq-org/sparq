@@ -95,7 +95,8 @@ pub enum QlConsistency {
     /// The KB is satisfiable. Returned ONLY when the TBox is `fully_captured()` AND every
     /// negative axiom was structurally captured (`consistency_uncaptured == 0`) AND no
     /// violation query matched AND no literal is left unchecked — the completeness argument in
-    /// the module header applies.
+    /// the module header applies. The KB must follow the rule of OWL 2 DL that classes contain
+    /// individuals only: literals that a class axiom puts in a class are compared as terms.
     Consistent,
     /// The KB is unsatisfiable: the carried negative inclusion's violation query (rewritten
     /// under the positive inclusions) matched the data. Sound at ANY capture level
@@ -128,7 +129,8 @@ pub enum QlConsistencyGap {
     },
     /// Some consistency-relevant axiom was not structurally captured into `TBox::neg_incl`
     /// (a NAMED-subject `owl:complementOf`, a disjointness / subClassOf-complement with a
-    /// non-basic operand, a datatype as a range) — its violations are not covered by the composed queries.
+    /// non-basic operand, a datatype as a range) — its violations are not covered by the
+    /// composed queries.
     UncapturedNegativeAxioms {
         /// `TBox::consistency_uncaptured`.
         uncaptured: usize,
@@ -189,13 +191,23 @@ fn literals_may_clash(tbox: &TBox, kb: &[Triple]) -> bool {
         let RdfTerm::Literal(l) = &t.object else {
             return false;
         };
-        if !plain(l) && !is_well_typed(l) {
+        let has_value = if plain(l) {
+            l.value().chars().all(is_xml_char)
+        } else {
+            is_well_typed(l)
+        };
+        if !has_value {
             return true;
         }
         let (first, all_plain) = seen.entry(&t.subject).or_insert((l, true));
         *all_plain &= plain(l);
         disjoint_roles && *first != l && !*all_plain
     })
+}
+
+/// Whether XSD allows a character in a string.
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..)
 }
 
 /// Whether a typed literal is known to have a value. Datatypes that are not listed are not

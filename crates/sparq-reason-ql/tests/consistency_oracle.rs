@@ -253,7 +253,7 @@ fn built_in_entities_keep_their_meaning() {
         ":s rdfs:subPropertyOf owl:bottomObjectProperty .",
         ":A owl:disjointWith owl:Nothing .",
         ":s owl:propertyDisjointWith :t . :a :s \"1\" ; :t \"01\", \"1\"@en . :b :t 1 .",
-        ":a :s 1, -01, 1.5, .5, 1e0, -1.5E-3, true, \"INF\"^^xsd:float .",
+        ":a :s \"\\t\\uE000\\U0001F600\", 1, -01, 1.5, .5, 1e0, -1.5E-3, true, \"INF\"^^xsd:float .",
     ] {
         let verdict = check_consistency(&ttl(&format!("{satisfied} {data}")));
         assert_eq!(verdict, QlConsistency::Consistent, "{satisfied}");
@@ -284,6 +284,8 @@ fn built_in_entities_keep_their_meaning() {
         ":a :s \"\"^^xsd:decimal .",
         ":a :s \"1e\"^^xsd:double .",
         ":a :s \"yes\"^^xsd:boolean .",
+        ":a :s \"\\u0001\" .",
+        ":a :s \"\\uFFFE\"@en .",
         ":a :s \"soon\"^^xsd:dateTime .",
     ] {
         let verdict = check_consistency(&ttl(&format!("{universal} {data}")));
