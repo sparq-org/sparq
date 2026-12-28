@@ -765,3 +765,69 @@ fn group_scan_polls_before_finishing_and_accounts_for_empty_input() {
     let q = prepare("SELECT (SUM(?x) AS ?n) WHERE { :l :q ?x }");
     assert_eq!(need(&g, &q, Cap::Bytes), 4 + 8);
 }
+
+#[cfg(not(feature = "vectorized"))]
+#[test]
+fn grouped_scan_charges_members_and_keeps_streaming_folds() {
+    let mut ttl = String::new();
+    for i in 0..32 {
+        writeln!(ttl, ":s{i} :p {i} ; :name 'v{i}' .").unwrap();
+    }
+    let g = load(ttl);
+    let limit = capped(Cap::Rows, 8);
+    for (predicate, fold, retries) in [
+        ("p", "SUM(DISTINCT ?v)", 1),
+        ("name", "MIN(?v)", 1),
+        ("name", "MAX(?v)", 1),
+        ("name", "GROUP_CONCAT(?v)", 0),
+    ] {
+        let q = prepare(&format!("SELECT ({fold} AS ?n) {{ ?s :{predicate} ?v }}"));
+        let expected = ordinary(&g, &q, &limit);
+        assert_eq!(
+            expected,
+            Err(QueryFailure::Budget(crate::BudgetExceeded::Rows))
+        );
+        assert_eq!(run(&g, &q, &limit), expected, "{fold}");
+        assert_eq!(RESTARTS.take(), retries, "{fold}");
+    }
+    for fold in ["COUNT(?v)", "SUM(?v)"] {
+        let q = prepare(&format!("SELECT ({fold} AS ?n) {{ ?s :p ?v }}"));
+        assert_eq!(
+            run(&g, &q, &limit).unwrap(),
+            run(&g, &q, &QueryBudget::unlimited()).unwrap()
+        );
+        assert_eq!(RESTARTS.take(), 0);
+    }
+}
+
+#[test]
+fn declined_plans_do_not_retry() {
+    let g = load(":a :p 1,2,3,4 ; :q 3,4,5,6 . :b :p 5 ; :q 7 .".to_owned());
+    for (q, rows, bytes) in [
+        ("SELECT * { ?a :p ?x . ?b :q ?y FILTER(?x < ?y) }", 6, 48),
+        ("SELECT * { ?a :p ?x . ?b :q ?y }", 6, 48),
+        ("SELECT * { ?a :p ?x FILTER(?x > 1) }", 2, 8),
+        ("SELECT * { ?a :p ?x } ORDER BY ?x LIMIT 1", 2, 8),
+        ("SELECT * { ?a :p ?x . ?b ?p ?y FILTER(?p = :q) }", 2, 8),
+    ] {
+        let q = prepare(q);
+        for limit in [capped(Cap::Rows, rows), capped(Cap::Bytes, bytes)] {
+            let expected = ordinary(&g, &q, &limit);
+            assert!(expected.is_err(), "{q:?}");
+            assert_eq!(run(&g, &q, &limit), expected, "{q:?}");
+            assert_eq!(RESTARTS.take(), 0, "{q:?}");
+        }
+    }
+}
+
+#[test]
+fn value_join_charges_the_last_product_before_filtering() {
+    let g = load(
+        ":a :p 1,2,3 ; :q 1,2,3 ; :r 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 ."
+            .to_owned(),
+    );
+    let q = prepare("SELECT ?x { :a :p ?x ; :q ?y ; :r ?z FILTER(?x = ?y && ?x > ?z) }");
+    assert_eq!(run(&g, &q, &QueryBudget::unlimited()).unwrap().len(), 3);
+    assert_eq!(need(&g, &q, Cap::Rows), 60);
+    assert_eq!(need(&g, &q, Cap::Bytes), 60 * 3 * size_of::<super::Id>());
+}

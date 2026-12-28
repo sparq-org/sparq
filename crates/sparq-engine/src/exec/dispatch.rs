@@ -803,9 +803,6 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             out.push(v);
             i += equal_run_len(&rows[i..], |r| r[k] <= v);
         }
-        if distinct_values_exceed_cap(out.len()) {
-            return None;
-        }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
         return Some(out);
@@ -910,9 +907,6 @@ fn skipscan_rows(
         i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
     let scanned = out.len();
-    if distinct_values_exceed_cap(scanned) {
-        return None;
-    }
     Some((out, scanned))
 }
 
@@ -3017,6 +3011,7 @@ fn eval_project_input(
 fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[Variable]) -> bool {
     if vars.len() > Row::new().inline_size()
         || !flat_dp_candidate(patterns)
+        || (budget::working_set_limited() && pattern_components(patterns, |_| false).1 != 1)
     {
         return false;
     }
@@ -3964,24 +3959,16 @@ impl AnchorSet {
 
 const DISTINCT_POLL_MASK: usize = 4095;
 
-/// Poll in batches as in the unsorted scan. The caller charges the values
-/// since the last batch with [`distinct_values_exceed_cap`].
+/// Check a row or byte cap before each distinct value. Interrupts alone can be batched.
 #[inline]
 fn distinct_scan_exhausted(rows: usize) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if rows & DISTINCT_POLL_MASK != 0 {
+    if rows & DISTINCT_POLL_MASK != 0 && !budget::working_set_limited() {
         return false;
     }
     #[cfg(all(test, not(target_arch = "wasm32")))]
     distinct_scan_tests::POLLS.set(distinct_scan_tests::POLLS.get() + 1);
     budget::exhausted(rows)
-}
-
-/// The operator might keep just a few of the values. Charge a row or byte
-/// cap as if polled ahead of every value, including the last one.
-#[inline]
-fn distinct_values_exceed_cap(values: usize) -> bool {
-    budget::working_set_limited() && budget::exhausted(values.saturating_sub(1))
 }
 
 /// Length of the first equal-key run in a nonempty sorted slice. Check
@@ -4118,12 +4105,15 @@ mod distinct_scan_tests {
 
         let graph = Graph::load_str("<urn:s> <urn:p> 1, 2, 3, 4 .", "turtle").unwrap();
         // A cap is charged ahead of each of the 4 values.
-        for (max_rows, max_bytes, cancel, fits) in [
-            (Some(2), None, None, false),
-            (Some(3), None, None, true),
-            (None, Some(2 * budget::BYTES_PER_ID), None, false),
-            (None, Some(3 * budget::BYTES_PER_ID), None, true),
-            (None, None, Some(std::sync::Arc::new(true.into())), false),
+        for (max_rows, max_bytes, cancel, fits, polls) in [
+            (Some(0), None, None, false, 2),
+            (Some(1), None, None, false, 3),
+            (None, Some(budget::BYTES_PER_ID), None, false, 3),
+            (Some(2), None, None, false, 4),
+            (Some(3), None, None, true, 4),
+            (None, Some(2 * budget::BYTES_PER_ID), None, false, 4),
+            (None, Some(3 * budget::BYTES_PER_ID), None, true, 4),
+            (None, None, Some(std::sync::Arc::new(true.into())), false, 1),
         ] {
             let limits = QueryBudget {
                 max_rows,
@@ -4141,7 +4131,7 @@ mod distinct_scan_tests {
                     } else {
                         assert_eq!(skipscan_distinct(&graph, pattern, 2).is_some(), fits);
                     }
-                    assert_eq!(POLLS.get(), 1);
+                    assert_eq!(POLLS.get(), polls);
                     assert_eq!(budget::exhausted(0), !fits);
                 });
             }

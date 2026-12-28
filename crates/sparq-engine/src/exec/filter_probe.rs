@@ -368,10 +368,12 @@ pub(super) fn try_root(
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
     // The smallest mandatory range is empty for both dictionary and index misses.
-    match prepared[goo_seed(&prepared)].est {
-        0 => return Ok(Some(Bindings::unsorted(variables.clone(), vec![]))),
-        1 => {}
-        _ => return Ok(None),
+    let n = prepared[goo_seed(&prepared)].est;
+    if n > 1 || budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
+    if n == 0 {
+        return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
     }
     let prefix = eval_bgp_binary_capped(graph, local, patterns, &[], 1, prepared)?;
     // Nonempty ranges can still be disjoint. Neither arm can add a solution.

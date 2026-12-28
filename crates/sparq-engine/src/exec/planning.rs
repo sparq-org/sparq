@@ -1220,6 +1220,7 @@ fn eval_plain_tree(
                     if let Some(out) =
                         try_project_scans(graph, prepared, tree, &[], Some(merge), None)
                     {
+                        budget::charge_intermediate(out.rows.len(), out.vars.len());
                         return Ok(out);
                     }
                 }
@@ -1247,6 +1248,26 @@ fn eval_plain_tree(
     budget::check(driver.rows.len())?;
     let (col, pos) = p.driver_key(&driver);
     if p.prefer_bind_at_cost(driver.rows.len(), probe_cost) {
+        if budget::working_set_limited() {
+            // Size a common key's matches before building them. Each pair
+            // contributes a row and only the join column is shared.
+            let width = driver.vars.len() + p.pos_vars.iter().flatten().count() - 1;
+            let admitted = budget::admitted_rows(width);
+            let mut remaining = admitted;
+            return bind_join_bounded::<true>(
+                (graph, graph.store()),
+                driver,
+                &p.id_pat,
+                &p.pos_vars,
+                (col, pos),
+                None,
+                (&mut remaining, |_| true, |_| true),
+            )?
+            .ok_or_else(|| {
+                budget::charge_intermediate(admitted + 1, width);
+                budget::check(0).expect_err("the unfiltered bind exceeds its allowance")
+            });
+        }
         return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
@@ -1275,11 +1296,48 @@ fn eval_plain_tree(
 }
 
 #[cfg(feature = "dp-planner")]
+fn large_shared_run(left: &Bindings, right: &Bindings, key: &Variable) -> bool {
+    let (lk, rk) = (left.col(key).unwrap(), right.col(key).unwrap());
+    let mut l = left.rows.chunk_by(|a, b| a[lk] == b[lk]).peekable();
+    let mut r = right.rows.chunk_by(|a, b| a[rk] == b[rk]).peekable();
+    while let (Some(a), Some(b)) = (l.peek(), r.peek()) {
+        let order = a[0][lk].cmp(&b[0][rk]);
+        if order.is_eq() && a.len().saturating_mul(b.len()) > 65_536 {
+            return true;
+        }
+        if !order.is_gt() {
+            l.next();
+        }
+        if !order.is_lt() {
+            r.next();
+        }
+    }
+    false
+}
+
+#[cfg(feature = "dp-planner")]
 fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
     budget::check(0)?;
     // Compact indexes can decline a requested scan order.
     let out = match driver.sorted_by.as_ref() {
-        Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
+        Some(key) if other.sorted_by.as_ref() == Some(key) => {
+            // Size a common key's matches before building them. Hash probing
+            // checks the limit after each probe row in a large run.
+            if budget::working_set_limited() && large_shared_run(&driver, &other, key) {
+                let width = driver.vars.len()
+                    + other
+                        .vars
+                        .iter()
+                        .filter(|v| driver.col(v).is_none())
+                        .count();
+                let previous = budget::set_width(width);
+                let joined = hash_join_with_parallelism(&driver, &other, false);
+                budget::restore_width(previous);
+                joined
+            } else {
+                merge_join_ref(&driver, &other, key)
+            }
+        }
         _ => hash_join_with_parallelism(&driver, &other, !budget::active()),
     };
     budget::charge_intermediate(out.rows.len(), out.vars.len());
@@ -1412,3 +1470,7 @@ pub(super) fn pattern_components(
     let k = label.len();
     (out, k)
 }
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[path = "planning_limits_tests.rs"]
+mod limits_tests;

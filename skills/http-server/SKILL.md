@@ -1716,8 +1716,10 @@ quota:
    aborts.
    Both caps measure the plan that runs. If a faster plan exceeds one, the query is evaluated
    once more with a more conservative plan, and only that outcome is final. The query timeout
-   spans both attempts. Queries containing SERVICE or calls to registered functions or
-   aggregates start with the conservative plan to avoid repeating external calls.
+   spans both attempts. A limited query can do its work twice, so a query that previously
+   finished close to its deadline can time out. Queries containing SERVICE or calls to
+   registered functions or aggregates start with the conservative plan to avoid
+   repeating external calls.
    A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
    default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`

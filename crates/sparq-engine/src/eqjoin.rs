@@ -193,7 +193,7 @@ pub(crate) fn component_join_plan(
             }
         }
     }
-    if edges.is_empty() {
+    if edges.is_empty() || budget::keep_ordinary_plan() {
         return None;
     }
 
@@ -805,6 +805,9 @@ pub(crate) fn literal_seed_plan<'a>(
         }
     }
     plan.ids.retain(|id| *id != NO_ID);
+    if budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
     Ok(Some(plan))
 }
 

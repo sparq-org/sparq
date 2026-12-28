@@ -590,64 +590,68 @@ fn object_filtered_seed_forces_hash_and_charges_the_whole_join() {
     check_join_budget(&g, query, 26, 3, 22, 0);
 }
 
-/// Checks the join of the ordinary plan, which runs once even beyond a cap.
+fn both_plans(run: impl Fn()) {
+    crate::with_ordinary_plans(&run);
+    run();
+}
+
 fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usize, scans: usize) {
-    let bytes = rows * width * std::mem::size_of::<Id>();
-    for query in [query, &format!("{query} LIMIT 1")] {
-        let mut limit = crate::QueryBudget {
-            max_rows: Some(rows),
-            max_bytes: Some(bytes),
-            ..crate::QueryBudget::unlimited()
-        };
-        let run = |limit: &_| {
-            crate::with_ordinary_plans(|| crate::query_with_budget(g, query, limit))
-        };
-        assert_eq!(run(&limit).unwrap().len(), 1);
-        for (max_rows, max_bytes, cause) in [
-            (Some(cap), None, "max-rows"),
-            (None, Some(cap * std::mem::size_of::<Id>()), "max-bytes"),
-            (None, Some(bytes - 1), "max-bytes"),
-        ] {
-            limit.max_rows = max_rows;
-            limit.max_bytes = max_bytes;
-            take_observed();
-            let err = run(&limit).unwrap_err();
-            assert_eq!(err, format!("query budget exceeded ({cause})"));
-            assert_eq!(take_observed().1, scans);
+    both_plans(|| {
+        let bytes = rows * width * std::mem::size_of::<Id>();
+        for query in [query, &format!("{query} LIMIT 1")] {
+            let mut limit = crate::QueryBudget {
+                max_rows: Some(rows),
+                max_bytes: Some(bytes),
+                ..crate::QueryBudget::unlimited()
+            };
+            let run = |limit: &_| crate::query_with_budget(g, query, limit);
+            assert_eq!(run(&limit).unwrap().len(), 1);
+            for (max_rows, max_bytes, cause) in [
+                (Some(cap), None, "max-rows"),
+                (None, Some(cap * std::mem::size_of::<Id>()), "max-bytes"),
+                (None, Some(bytes - 1), "max-bytes"),
+            ] {
+                limit.max_rows = max_rows;
+                limit.max_bytes = max_bytes;
+                take_observed();
+                budget::RESTARTS.set(0);
+                let err = run(&limit).unwrap_err();
+                assert_eq!(err, format!("query budget exceeded ({cause})"));
+                assert_eq!(take_observed().1, scans * (1 + budget::RESTARTS.take()));
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn sparql_join_budget_fails_instead_of_returning_a_partial_bag() {
-    let g = query_graph();
-    let limit = crate::QueryBudget {
-        max_rows: Some(40),
-        ..crate::QueryBudget::unlimited()
-    };
-    // Count the work of the ordinary plan, which does not start over.
-    let run = |g: &Graph, query: &str| {
-        crate::with_ordinary_plans(|| crate::query_with_budget(g, query, &limit)).unwrap_err()
-    };
-    let seed_sorts = usize::from(!BUILT.contains(&Perm::Pso));
-    for (query, sorts) in [(SORTED_QUERY, seed_sorts), (FILTER_QUERY, 1)] {
-        take_observed();
-        let err = run(&g, query);
-        assert_eq!(err, "query budget exceeded (max-rows)");
-        assert_eq!(take_observed(), (sorts, 21));
-        assert_eq!(
-            crate::query(&g, query).unwrap().rows.len(),
-            64,
-            "budget state must not leak"
-        );
-    }
+    both_plans(|| {
+        let g = query_graph();
+        let limit = crate::QueryBudget {
+            max_rows: Some(40),
+            ..crate::QueryBudget::unlimited()
+        };
+        let check = |g: &Graph, query: &str, sorts| {
+            take_observed();
+            budget::RESTARTS.set(0);
+            let err = crate::query_with_budget(g, query, &limit).unwrap_err();
+            assert_eq!(err, "query budget exceeded (max-rows)");
+            let attempts = 1 + budget::RESTARTS.take();
+            assert_eq!(take_observed(), (sorts * attempts, 21 * attempts));
+        };
+        let seed_sorts = usize::from(!BUILT.contains(&Perm::Pso));
+        for (query, sorts) in [(SORTED_QUERY, seed_sorts), (FILTER_QUERY, 1)] {
+            check(&g, query, sorts);
+            assert_eq!(
+                crate::query(&g, query).unwrap().rows.len(),
+                64,
+                "budget state must not leak"
+            );
+        }
 
-    // Two rows per probe. The poll after crossing 40 must stop the next probe.
-    let compressed = g.into_compressed();
-    take_observed();
-    let err = run(&compressed, FILTER_QUERY);
-    assert_eq!(err, "query budget exceeded (max-rows)");
-    assert_eq!(take_observed(), (1, 21));
+        // Two rows per probe. The poll after crossing 40 must stop the next probe.
+        check(&g.into_compressed(), FILTER_QUERY, 1);
+    });
 }
 
 // ---------------------------------------------------------------------------------
@@ -2149,8 +2153,8 @@ fn dp_variable_predicate_keeps_all_predicates() {
 }
 
 #[cfg(feature = "dp-planner")]
-fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 2]) {
-    // A cap must not change the plan of an interruptible query.
+fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 3]) {
+    // The bounded bind can share a subject range after the first probe.
     let capped = crate::QueryBudget {
         max_rows: Some(1 << 20),
         ..Default::default()
@@ -2158,7 +2162,7 @@ fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 2]
     for (budget, count) in [
         (crate::QueryBudget::unlimited(), probes[0]),
         (crate::QueryBudget::cancelled_by(Arc::default()), probes[1]),
-        (capped, probes[1]),
+        (capped, probes[2]),
     ] {
         take_observed();
         DP_JOINS.take();
@@ -2177,11 +2181,11 @@ fn dp_index_depth_only_limits_interruptible_subject_probes() {
     // then requires a separate SPO range search on both arms.
     let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :country :c0 ; :age ?a }";
     for (people, countries, probes) in [
-        (240, 24, [20, 20]),
-        (2400, 24, [200, 0]),
-        (1000, 10, [200, 0]),
-        (1000, 8, [0, 0]),
-        (1000, 1000, [2, 2]),
+        (240, 24, [20, 20, 4]),
+        (2400, 24, [200, 0, 0]),
+        (1000, 10, [200, 0, 0]),
+        (1000, 8, [0, 0, 0]),
+        (1000, 1000, [2, 2, 2]),
     ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..people {
@@ -2223,9 +2227,9 @@ fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
     let compressed = g.fork().into_compressed();
     // Raw object probes share one ordered range after the first key.
     for (anchor, rows, raw_probes, compressed_probes) in [
-        ("common", 256, [4, 0], [512, 0]),
-        ("moderate", 96, [4, 4], [192, 0]),
-        ("rare", 1, [2, 2], [2, 2]),
+        ("common", 256, [4, 0, 0], [512, 0, 0]),
+        ("moderate", 96, [4, 4, 4], [192, 0, 0]),
+        ("rare", 1, [2, 2, 2], [2, 2, 2]),
     ] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?x ?y WHERE {{

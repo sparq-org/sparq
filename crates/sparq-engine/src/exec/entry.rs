@@ -314,7 +314,10 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     if prepared[seed].est == 0 {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
-    if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
+    if goo_seed(&prepared) != seed
+        || !prepared[i].prefer_bind(prepared[seed].est)
+        || budget::keep_ordinary_plan()
+    {
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);

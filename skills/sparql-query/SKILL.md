@@ -173,8 +173,10 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
   `query budget exceeded (max-rows|max-bytes)`. If a faster plan exceeds a cap, the engine
   retries once with the ordinary plan and returns that outcome. The deadline and cancellation
-  flag span both attempts. Queries containing SERVICE or calls to registered functions or
-  aggregates use the ordinary plan from the start, even when the call is inside EXISTS.
+  flag span both attempts. A limited query can do its work twice, so a query that once
+  finished close to its deadline can time out. With the `zk` recorder armed, a limited
+  query uses the ordinary plan from the start and records a single attempt. The same
+  plan applies to SERVICE and registered functions or aggregates, even inside EXISTS.
   Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
   Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
   `with_cancel(Arc<AtomicBool>)` adds a cross-thread
@@ -1371,14 +1373,27 @@ SPARQL Update `USING` identity behavior.
   both leaves need scans.
   Other connected inputs use a merge or hash join.
 
-  A deadline, a cancellation flag or a row or byte limit allows indexed
-  joins. The executor charges each intermediate result to a row or byte
-  limit. If the query can retry, exceeding either limit starts it over on
+  A deadline, cancellation flag or row or byte limit allows indexed joins.
+  The executor checks each completed intermediate at its own width, including
+  merged scan pairs. With a row or byte cap, an indexed bind sizes the matches
+  for each key against the remaining allowance before copying them. For two
+  materialized inputs sorted on the same key, the indexed plan checks the
+  matching runs first. A large candidate product switches the join to hash
+  probing, which checks the limit for each probe row. Extra shared columns
+  still have to match. Direct join indexes and sparse maps count toward the
+  byte limit. Input charges cover the small membership bitmaps.
+
+  A grouped scan can maintain counts and inline integer sums per group.
+  When a fold lays out members it charges one ID per scanned row along
+  with its grouping storage. Under either cap, `GROUP_CONCAT` uses the
+  ordinary grouping path. For ordered strings the executor checks that
+  the range qualifies for top-k selection before choosing a capped scan.
+
+  If an eligible fast plan exceeds either cap, the executor starts over on
   the ordinary path. Updates and nested budget scopes begin there. The executor
   checks the budget before choosing a fallback and before projection.
-  Bind joins and merges of materialized rows can also poll during large
-  groups. A worker that observes cancellation during
-  parallel hash probing or JSON serialization reports it even if the flag is
+  A worker that observes cancellation during parallel hash probing or
+  JSON serialization reports it even if the flag is
   later cleared. Evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
   execution path. There, merge and bind joins check row and byte limits at

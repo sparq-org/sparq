@@ -228,6 +228,8 @@ pub(crate) fn with_query_budget<T>(
     repeatable: bool,
     mut f: impl FnMut() -> T,
 ) -> T {
+    #[cfg(feature = "zk")]
+    let repeatable = repeatable && !crate::zk::enabled();
     let mut restartable = repeatable
         && (b.max_rows.is_some() || b.max_bytes.is_some())
         && !ORDINARY_PLANS.with(Cell::get);
@@ -872,11 +874,32 @@ pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::
         || crate::algebra_walk::all_pattern(pattern, &mut Repeatable)
 }
 
+/// Avoid opening index ranges to test a projection that cannot be used.
+/// This read leaves the choice of plan to the executor.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn ordinary_plan_required() -> bool {
+    ACTIVE.with(|a| {
+        let limits = a.get();
+        limits.working_set_limited() && !limits.restartable
+    })
+}
+
 /// Must this query keep the plan whose intermediate results its row or byte
 /// cap has always measured? Ask before choosing another plan, and charge the
 /// rows that plan holds. [`with_query_budget`] repeats the query if they
 /// exceed a cap. Updates and nested evaluations under [`with_budget`] cannot
 /// start over. A path with the same rows at every check needs no permission.
+#[cfg_attr(
+    all(
+        target_arch = "wasm32",
+        not(any(
+            feature = "algebra-rewrite",
+            feature = "value-join",
+            feature = "dp-planner"
+        ))
+    ),
+    allow(dead_code)
+)]
 #[inline]
 pub(in crate::exec) fn keep_ordinary_plan() -> bool {
     ACTIVE.with(|a| {
@@ -904,10 +927,15 @@ pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
 
 /// The same for the `bytes` of a lookup structure that the ordinary plan
 /// does not build. It holds no rows, so it only counts towards the byte cap.
+/// The bitmaps in `compose` and `next_keys` are covered by their input
+/// charge, since each uses at most one row's size per input row.
 #[cfg(any(
     test,
     feature = "value-join",
-    all(not(target_arch = "wasm32"), any(not(feature = "vectorized"), all(feature = "parallel", feature = "dp-planner")))
+    all(
+        not(target_arch = "wasm32"),
+        any(not(feature = "vectorized"), feature = "parallel")
+    )
 ))]
 #[inline]
 pub(in crate::exec) fn charge_scratch(bytes: usize) {
@@ -941,6 +969,18 @@ pub(in crate::exec) fn temporal_capacity_active() -> bool {
 #[inline]
 pub(crate) fn active() -> bool {
     ACTIVE.with(|c| c.get().on)
+}
+
+/// Rows that can still fit in an intermediate at its output width.
+#[cfg(feature = "dp-planner")]
+pub(super) fn admitted_rows(width_in_ids: usize) -> usize {
+    let a = ACTIVE.with(Cell::get);
+    if a.max_bytes == usize::MAX {
+        return a.max_rows;
+    }
+    let width = width_in_ids.max(1).saturating_mul(BYTES_PER_ID);
+    a.max_rows
+        .min(a.max_bytes.saturating_sub(a.extra_bytes) / width)
 }
 
 /// Caps a speculative `Vec` pre-allocation while a budget is active, so a
@@ -1016,9 +1056,13 @@ mod nested_budget_tests {
             let mut plans = Vec::new();
             let result = with_query_budget(budget, crate::EbvSemantics::Rec2013, true, || {
                 let ordinary = keep_ordinary_plan();
+                #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+                assert_eq!(ordinary_plan_required(), ordinary);
                 plans.push(ordinary);
                 if commit {
                     commit_output();
+                    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+                    assert_eq!(ordinary_plan_required(), working_set_limited());
                     assert_eq!(keep_ordinary_plan(), working_set_limited());
                 }
                 check(if ordinary { 2 } else { fast })

@@ -1376,10 +1376,7 @@ fn try_direct_join(
     if n < PAR_THRESHOLD {
         return try_key_filter(build, probe, pk);
     }
-    if n > u32::MAX as usize
-        || budget::evaluation_capacity_active()
-        || budget::keep_ordinary_plan()
-    {
+    if n > u32::MAX as usize || budget::evaluation_capacity_active() {
         return None;
     }
     // join_layout finds the first occurrence, but the hash join keys on
@@ -1398,24 +1395,29 @@ fn try_direct_join(
     }
     let span = ((hi - lo) as usize).checked_add(1)?;
     let sparse = span > n.saturating_mul(8);
-    let interrupted = || Some(Bindings::unsorted(join_layout(build, probe).0, Vec::new()));
-    let mut by_id = FxHashMap::default();
-    let slots = if sparse {
-        // Under a deadline the partitioned hash build runs serially after
-        // tagging. For a much larger probe, hash just the ID to a row
-        // offset. Leave unbudgeted parallel builds and indexed probes alone.
-        if !budget::active() || probe.rows.len() / 2 < n {
-            return None;
-        }
-        if budget::exhausted(0) {
-            return interrupted();
-        }
-        by_id.try_reserve(n).ok()?;
-        0
-    } else {
-        span
-    };
+    // Under a deadline the partitioned hash build runs serially after
+    // tagging. For a much larger probe, hash just the ID to a row offset.
+    if sparse && (!budget::active() || probe.rows.len() / 2 < n) {
+        return None;
+    }
+    let slots = if sparse { 0 } else { span };
     let len = n.checked_add(slots)?;
+    if budget::keep_ordinary_plan() {
+        return None;
+    }
+    let interrupted = || Some(Bindings::unsorted(join_layout(build, probe).0, Vec::new()));
+    let map_bytes = if sparse { n.saturating_mul(12) } else { 0 };
+    budget::charge_scratch(
+        len.saturating_mul(size_of::<u32>())
+            .saturating_add(map_bytes),
+    );
+    if (sparse || budget::replanned()) && budget::exhausted(0) {
+        return interrupted();
+    }
+    let mut by_id = FxHashMap::default();
+    if sparse {
+        by_id.try_reserve(n).ok()?;
+    }
     let mut index = Vec::new();
     index.try_reserve_exact(len).ok()?;
     index.resize(len, u32::MAX);
@@ -1531,12 +1533,11 @@ fn try_key_filter(build: &Bindings, probe: &mut Bindings, key: usize) -> Option<
         // Keep the serial hash probe when waiting for the sole worker
         // would prevent the caller from polling its budget.
         || (budget::active() && rayon::current_num_threads() == 1)
-        || budget::keep_ordinary_plan()
     {
         return None;
     }
     let keys: FxHashSet<_> = build.rows.iter().map(|row| row[0]).collect();
-    if keys.len() != build.rows.len() {
+    if keys.len() != build.rows.len() || budget::keep_ordinary_plan() {
         return None;
     }
 
@@ -1589,7 +1590,7 @@ fn can_project_scans() -> bool {
     if crate::zk::enabled() {
         return false;
     }
-    !budget::evaluation_capacity_active() && !trace::enabled() && !budget::keep_ordinary_plan()
+    !budget::evaluation_capacity_active() && !trace::enabled() && !budget::ordinary_plan_required()
 }
 
 /// A sorted left input can discard gaps in the next subject scan. Keep
@@ -1682,6 +1683,7 @@ fn try_scan_join(
         || filters.get(i).is_some_and(Option::is_some)
         || !distinct_pattern_vars(&p.pos_vars)
         || !can_project_scans()
+        || budget::keep_ordinary_plan()
     {
         return None;
     }
@@ -2923,6 +2925,79 @@ pub(super) mod indexed_probe_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn direct_join_charges_dense_and_sparse_indexes_before_probing() {
+        use crate::{BudgetExceeded, EbvSemantics, QueryFailure};
+
+        let n = PAR_THRESHOLD;
+        let key = Variable::new("k").unwrap();
+        let side = |rows| Bindings::unsorted(vec![key.clone()], rows);
+        for (stride, bytes) in [(1, n * 8), (10, n * 16)] {
+            let build = || {
+                side(
+                    (0..n as Id)
+                        .map(|i| Row::from_slice(&[1 + i * stride]))
+                        .collect(),
+                )
+            };
+            let probe = || {
+                let mut rows = vec![Row::from_slice(&[Id::MAX]); n * 2];
+                rows[0][0] = 1;
+                side(rows)
+            };
+            let expected = hash_join_with_parallelism(&build(), &probe(), false);
+            assert_eq!(expected.rows.len(), 1);
+            for cap in [bytes - 1, bytes] {
+                let limit = QueryBudget {
+                    max_bytes: Some(cap),
+                    ..Default::default()
+                };
+                budget::RESTARTS.set(0);
+                budget::with_query_budget(&limit, EbvSemantics::Rec2013, true, || {
+                    let out = try_direct_join(&mut build(), &mut probe(), &[(0, 0)]);
+                    if budget::RESTARTS.get() > 0 {
+                        assert!(out.is_none());
+                    } else if cap == bytes {
+                        assert_eq!(out.unwrap().rows, expected.rows);
+                    } else {
+                        assert!(out.unwrap().rows.is_empty());
+                        assert_eq!(
+                            budget::failure(),
+                            Some(QueryFailure::Budget(BudgetExceeded::Bytes))
+                        );
+                    }
+                });
+                assert_eq!(budget::RESTARTS.take(), usize::from(cap < bytes));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn declined_direct_joins_leave_the_plan_unchanged() {
+        pool(2).install(|| {
+            let key = Variable::new("k").unwrap();
+            let n = PAR_THRESHOLD;
+            let limit = QueryBudget {
+                max_rows: Some(n),
+                ..Default::default()
+            };
+            let mut probe = Bindings::unsorted(vec![key.clone()], vec![Row::from_slice(&[1]); n]);
+            for (width, len) in [(1, 2), (2, n), (1, n)] {
+                let mut rows = vec![Row::from_slice(&[1, 1][..width]); len];
+                if len == n {
+                    rows[0][0] = Id::MAX;
+                }
+                let mut build = Bindings::unsorted(vec![key.clone(); width], rows);
+                budget::with_query_budget(&limit, crate::EbvSemantics::Rec2013, true, || {
+                    assert!(try_direct_join(&mut build, &mut probe, &[(0, 0)]).is_none());
+                    assert!(!budget::replanned());
+                });
+            }
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn direct_join_sparse_heads_preserve_hash_order_and_decline_limits() {
         let n = PAR_THRESHOLD;
         let live = QueryBudget::cancelled_by(Arc::default());
@@ -4063,6 +4138,9 @@ pub(super) fn try_keyed_star(
         Some(y) => Some(range(y, Perm::Pso)?),
         None => None,
     };
+    if budget::keep_ordinary_plan() {
+        return None;
+    }
     let rows = merge_keyed_star(left, right, payload, second);
     Some(Bindings::new(vars, rows, sorted_by))
 }
@@ -4353,6 +4431,9 @@ pub(super) fn try_project_scans(
                 return None;
             }
             let (scan, col) = ordered(p)?;
+            if budget::keep_ordinary_plan() {
+                return None;
+            }
             #[cfg(test)]
             wcoj_tests::PROJECTED_SCANS.set(wcoj_tests::PROJECTED_SCANS.get() + 1);
             let vars: Vec<_> = p.pos_vars.iter().flatten().cloned().collect();
@@ -4423,6 +4504,9 @@ pub(super) fn try_project_scans(
 
     let (lhs, lk) = ordered(left)?;
     let (rhs, rk) = ordered(right)?;
+    if budget::keep_ordinary_plan() {
+        return None;
+    }
     #[cfg(test)]
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());

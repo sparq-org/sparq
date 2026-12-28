@@ -755,6 +755,7 @@ fn fold_rows<R: IdRows + ?Sized>(
                     // The column is laid out alongside its group numbers,
                     // with a start row and an end offset for each group.
                     let cells = if plan.col.is_some() { rows.len() } else { 0 };
+                    budget::check_with_width(cells, 1)?;
                     let offsets = first.len() * 2 * size_of::<u32>();
                     budget::charge_scratch(number_bytes + cells * size_of::<Id>() + offsets);
                     budget::check(0)?;
@@ -853,6 +854,9 @@ pub(super) fn try_group_scan(
     let order = scan.perm.order();
     let col = |v: &Variable| position(v).and_then(|p| order.iter().position(|&c| c == p));
     let plans = plans(aggregates, col).expect("the same aggregates");
+    if budget::working_set_limited() && plans.iter().any(|p| matches!(p.fold, Fold::Concat(_))) {
+        return Ok(None);
+    }
     let keys: Vec<Option<usize>> = group_vars.iter().map(col).collect();
     if budget::keep_ordinary_plan() {
         return Ok(None);

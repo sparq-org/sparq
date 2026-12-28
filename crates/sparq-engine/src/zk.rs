@@ -587,6 +587,35 @@ mod tests {
     }
 
     #[test]
+    fn limited_query_records_one_ordinary_trace() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <http://ex/> .\n");
+        for (p, n) in [("p", 300), ("q", 300), ("r", 400), ("s", 400)] {
+            for i in 0..n {
+                writeln!(data, ":k{i} :{p} :k{i} .").unwrap();
+            }
+        }
+        let g = graph(&data);
+        let q = "PREFIX : <http://ex/> SELECT * { ?a :p ?b . ?b :q ?c . ?c :r ?d . ?d :s ?e }";
+        let budget = crate::QueryBudget {
+            max_rows: Some(350),
+            ..Default::default()
+        };
+        let run = || {
+            let _guard = install();
+            assert_eq!(
+                crate::query_with_budget(&g, q, &budget).unwrap().rows.len(),
+                300
+            );
+            take()
+        };
+        let expected = crate::with_ordinary_plans(run);
+        let actual = run();
+        assert_eq!(actual.steps.len(), 4);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn trace_is_deterministic_across_runs() {
         let q = "SELECT * WHERE { ?s <http://ex/p> ?o . ?o <http://ex/name> ?n . FILTER(?n != \"B\") }";
         let run = || {
