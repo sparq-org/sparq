@@ -42,8 +42,11 @@ const IRI_MARK = { ...TYPE_MARKS[0], color: "var(--primary)" };
 export function GraphView({
   ntriples,
   inferred,
+  moreMatch = false,
 }: {
   ntriples: string;
+  /** The result was itself cut by its query, so its size is not the number of matches. */
+  moreMatch?: boolean;
   /** Mark and explain inferred edges (absent = no affordance). */
   inferred?: InferredAffordance | null;
 }) {
@@ -104,10 +107,19 @@ export function GraphView({
         </p>
       )}
       {total > drawn && (
-        <p className="border-b bg-warning/10 px-3 py-1 text-[11px] text-muted-foreground">
-          Showing the first {drawn.toLocaleString()} of {total.toLocaleString()} triples
-          (graph-view render cap). The full graph is in the N-Triples / Turtle views and the
-          export.
+        <p className="border-b bg-warning/10 px-3 py-1 text-[11px] text-muted-foreground" data-graph-truncated>
+          {moreMatch ? (
+            <>
+              Showing the first {drawn.toLocaleString()} triples; more match. Run the query in the
+              Query tool with a higher LIMIT to read them all.
+            </>
+          ) : (
+            <>
+              Showing the first {drawn.toLocaleString()} of {total.toLocaleString()} triples
+              (graph-view render cap). The full graph is in the N-Triples / Turtle views and the
+              export.
+            </>
+          )}
         </p>
       )}
       <GraphCanvas nodes={nodes} edges={edges} positions={positions} initialFit>

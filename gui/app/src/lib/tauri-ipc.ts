@@ -60,12 +60,23 @@ export interface DiskUsage {
 /** Re-export the runtime detector so callers need only one import. */
 export { isTauriRuntime };
 
+/** One progress report of `load_path` (engine.rs `LoadProgress`): bytes of the file as stored. */
+export interface LoadProgress {
+  phase: "read" | "parse";
+  done: number;
+  total: number | null;
+}
+
 /** The IPC invoker shape `window.__TAURI__.core.invoke` exposes. */
 type TauriInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
 /** The subset of the injected `window.__TAURI__` global this module reads. */
 interface TauriGlobal {
-  core?: { invoke?: TauriInvoke };
+  core?: {
+    invoke?: TauriInvoke;
+    /** An ordered message stream from a command to the webview, passed as a command argument. */
+    Channel?: new (onmessage: (message: unknown) => void) => unknown;
+  };
 }
 
 /** Read the injected Tauri global (present only inside the desktop webview), or `null`. */
@@ -118,15 +129,25 @@ export async function pickRdfFile(): Promise<string[]> {
  * picked through the native dialog, which the Rust side recorded as approved). Any other path — and
  * any open/read/parse failure — throws the SAME generic error string (no OS detail, no path echo),
  * so this cannot be used as a filesystem existence/permission oracle.
+ *
+ * `onProgress` receives what the Rust loader has measured so far.
  */
 export async function nativeLoadPath(
   path: string,
   format: string,
   preserveGraphs: boolean,
+  onProgress?: (progress: LoadProgress) => void,
 ): Promise<LoadedDocument | null> {
   const invoke = tauriInvoke();
   if (!invoke) return null;
-  return invoke<LoadedDocument>("load_path", { path, format, preserveGraphs });
+  const Channel = tauriGlobal()?.core?.Channel;
+  return invoke<LoadedDocument>("load_path", {
+    path,
+    format,
+    preserveGraphs,
+    onProgress:
+      onProgress && Channel ? new Channel((message) => onProgress(message as LoadProgress)) : null,
+  });
 }
 
 /**
@@ -162,14 +183,14 @@ export function hasNativeFederation(): boolean {
 }
 
 /**
- * sq-ixc3.14 — evaluate a SERVICE-bearing SELECT / ASK / CONSTRUCT / DESCRIBE over the NATIVE
- * engine (`query_service`, gui/src-tauri/src/federation.rs): `dataset` is the live workspace
- * store's whole-dataset N-Quads snapshot, `allow` the per-workspace federation egress allowlist
- * passed to the engine's egress policy (a refusal carries the stable `SERVICE egress refused`
- * marker, see lib/federation.ts), and `runId` a fresh id
- * {@link cancelNativeServiceQuery} can name. Returns the answer tagged with the form the engine
- * parsed, or `null` outside the desktop shell (the web target degrades honestly in the Query
- * tool instead). Throws the native error string on refusal / parse / HTTP failure.
+ * [FABLE-5] sq-ixc3.14 — evaluate a SERVICE-bearing query over the NATIVE engine
+ * (`query_service`, gui/src-tauri/src/federation.rs): `dataset` is the live workspace store's
+ * whole-dataset N-Quads snapshot, `allow` the per-workspace federation egress allowlist the
+ * engine enforces STRICTLY (fail-closed: an endpoint off the list is refused pre-HTTP with the
+ * stable `SERVICE egress refused` marker — see lib/federation.ts). `runId` is a fresh id
+ * that {@link cancelNativeServiceQuery} can name. Returns the answer tagged with the form the
+ * engine parsed, or `null` outside the desktop shell (the web target degrades honestly
+ * instead). Throws the native error string on refusal / parse / HTTP failure.
  */
 export async function nativeServiceQuery(args: {
   runId: string;

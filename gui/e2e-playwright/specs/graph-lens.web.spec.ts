@@ -19,7 +19,7 @@ import {
   importLens,
   lensNode,
   openLensTool,
-  replaceStore,
+  importDocument,
   webExpect as expect,
   webTest as test,
   type LensFile,
@@ -105,7 +105,7 @@ test.describe("graph lenses (web persona)", () => {
   test("the built-in lens works on named graphs, plain values, blank nodes and annotations", async ({
     page,
   }) => {
-    await replaceStore(
+    await importDocument(
       page,
       `PREFIX ex: <${EX}>
 ex:g { ex:a ex:in ex:b . ex:b ex:at [ ex:street "High St" ] }
@@ -137,7 +137,7 @@ ex:x ex:p ex:y {| ex:conf 0.5 |} .`,
   test("nodes open and close by mouse and keyboard, and what is drawn stays in place", async ({
     page,
   }) => {
-    await replaceStore(page, COMPANY);
+    await importDocument(page, COMPANY);
     await importLens(page, OUT);
     // An imported lens is selected, but nothing in it runs until Start.
     await expect(page.locator("[data-lens-news]")).toContainText("have not run yet");
@@ -189,7 +189,7 @@ ex:x ex:p ex:y {| ex:conf 0.5 |} .`,
   });
 
   test("annotations: a badge, shown on hover and focus, and in the list", async ({ page }) => {
-    await replaceStore(page, COMPANY);
+    await importDocument(page, COMPANY);
     await importLens(page, OUT);
     await page.locator("[data-lens-start]").click();
 
@@ -222,7 +222,7 @@ ex:x ex:p ex:y {| ex:conf 0.5 |} .`,
   });
 
   test("a triple that is only described is drawn apart from stated ones", async ({ page }) => {
-    await replaceStore(page, COMPANY);
+    await importDocument(page, COMPANY);
     // The plain query side draws annotations with the same component.
     await page.locator('[data-graph-side="query"]').click();
     await page.locator("#graph-view-query").fill(`PREFIX ex: <${EX}>
@@ -243,7 +243,7 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
   });
 
   test("a value is put into a query as a value, whatever characters it has", async ({ page }) => {
-    await replaceStore(page, COMPANY);
+    await importDocument(page, COMPANY);
     await importLens(page, {
       ...OUT,
       start: `CONSTRUCT { ?s ?p ?o } WHERE { VALUES ?s { ${ex("acme")} } ?s ?p ?o FILTER(isLiteral(?o) && ?p = ${ex("motto")}) }`,
@@ -262,7 +262,7 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
 
   test("a large result is cut, and the view says by how much", async ({ page }) => {
     const rows = Array.from({ length: 200 }, (_, i) => `ex:hub ex:to ex:n${i} .`).join("\n");
-    await replaceStore(page, `PREFIX ex: <${EX}>\n${rows}`);
+    await importDocument(page, `PREFIX ex: <${EX}>\n${rows}`);
     await importLens(page, {
       name: "All",
       start: "CONSTRUCT WHERE { ?s ?p ?o }",
@@ -279,7 +279,7 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
     page,
   }) => {
     const rows = Array.from({ length: 250 }, (_, i) => `ex:hub ex:to ex:n${i} .`).join("\n");
-    await replaceStore(page, `PREFIX ex: <${EX}>\n${rows}`);
+    await importDocument(page, `PREFIX ex: <${EX}>\n${rows}`);
     await page.locator("[data-lens-start]").click();
     await expect(page.locator("[data-graph-edge]")).toHaveCount(40);
     await expect(page.locator("[data-lens-news]")).toContainText("starts with a sample: up to 40");
@@ -296,7 +296,7 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
   }) => {
     await page.locator("[data-lens-start]").click();
     await expect(page.locator("[data-graph-node]")).toHaveCount(5);
-    await replaceStore(page, COMPANY);
+    await importDocument(page, COMPANY);
     await expect(page.locator("[data-lens-stale]")).toBeVisible();
     await lensNode(page, ex("alice")).click();
     await expect(page.locator("[data-lens-panel]")).toBeVisible();

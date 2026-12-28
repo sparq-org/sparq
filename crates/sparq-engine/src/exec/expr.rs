@@ -523,37 +523,17 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     #[cfg(feature = "parallel")]
     let keep: Vec<bool> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // The extension-function registry and the dataset view are thread-local:
-        // snapshot them here and re-install per worker item (free when neither is
-        // installed). The view matters because a FILTER can re-enter pattern
-        // evaluation via EXISTS — without the re-install it would silently
-        // evaluate UNRESTRICTED on a rayon worker.
-        let fns = functions::snapshot();
-        let vw = view::snapshot();
-        let spx = spatial::snapshot(); // sq-mg9: keep the spatial index visible under EXISTS re-entry.
-        // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-        // a worker that missed the registry would dial the IRI instead of answering it.
-        #[cfg(feature = "service-local")]
-        let lsv = local_services::snapshot();
-        #[cfg(not(target_arch = "wasm32"))]
-        let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-        let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-        b.rows
+        let state = WorkerState::capture();
+        let keep = b
+            .rows
             .par_iter()
             .enumerate()
-            .map(|(i, row)| {
-                let _fns = functions::worker_install(&fns);
-                let _vw = view::worker_install(&vw);
-                let _spx = spatial::worker_install(&spx);
-                #[cfg(feature = "service-local")]
-                let _lsv = local_services::worker_install(&lsv);
-                #[cfg(not(target_arch = "wasm32"))]
-                let _qn = query_now::worker_install(qn);
-                let _qb = query_base_worker_install(&qb);
+            .map_init(|| state.enter(), |_, (i, row)| {
                 let _row = RowIndex::enter(i);
                 Ok(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics))
             })
-            .collect::<Result<Vec<bool>, String>>()?
+            .collect::<Result<Vec<bool>, String>>();
+        state.finish(keep)?
     } else {
         let mut keep = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {

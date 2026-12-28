@@ -80,7 +80,7 @@ import type { ToolOverride } from "@/data/tools";
 // [OPUS-4.8] sq-ixc3.10 — the Query tool contributes its operational verbs (run / EXPLAIN /
 // EXPLAIN ANALYZE / re-run a recent query) to the Cmd-K spine while it is mounted.
 import { useRegisterPaletteCommands } from "@/components/workbench/command-palette";
-import { useWorkbench } from "@/components/workbench/workbench-context";
+import { useHandoff, useWorkbench } from "@/components/workbench/workbench-context";
 import {
   pushRecentQuery,
   previewQuery,
@@ -121,7 +121,7 @@ const DEFAULT_PAGE_SIZE = 100;
 // changes — paging itself never re-extracts the table. NOTE this paginates over the rows the
 // engine ALREADY streamed into JS; demand-driven query EVALUATION up to the current page needs
 // a pull-iterator exec model the engine lacks today (gated — see results.ts / gui-design.md).
-function SelectTable({
+export function SelectTable({
   results,
   inferred,
 }: {
@@ -396,7 +396,7 @@ function RawNTriplesDocument({
               type="button"
               className="sticky right-2 shrink-0 rounded border border-transparent bg-primary/10 px-1.5 py-0 text-[10px] text-primary hover:bg-primary/20"
               onClick={() => onExplain(fact)}
-              aria-label={`Explain inferred fact: ${fact.ntriples}`}
+              aria-label={`Why? Explain inferred fact: ${fact.ntriples}`}
               title="This fact is inferred (not asserted) — see its derivation"
               data-explain-trigger
               data-ntriples-explain
@@ -647,7 +647,7 @@ function ResultBody({
 export const QUERY_TOOL_OVERRIDE: ToolOverride = {
   blurb:
     "Run SPARQL 1.1/1.2 over the live store — SELECT/ASK/CONSTRUCT/DESCRIBE/UPDATE, plus " +
-    "federated SERVICE on the desktop's native engine (with the workspace's allowlist).",
+    "federated SERVICE on the desktop's native engine (allowlist-gated, fail-closed).",
 };
 
 export function QueryWorkbench() {
@@ -695,10 +695,21 @@ export function QueryWorkbench() {
     setRecentQueries((prev) => pushRecentQuery(prev, q, Date.now()));
   }, []);
 
+  const handoff = useHandoff("query");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  const [handedQuery, setHandedQuery] = React.useState<string | null>(null);
   // Hydrate once per workspace id, preserving in-progress edits within the same workspace.
   if (workspace && loadedWorkspaceId !== workspace.id) {
     setLoadedWorkspaceId(workspace.id);
     setQuery(workspace.editor.query);
+  } else if (handoff && handoff.seq !== appliedHandoff) {
+    // A query opened from another tool replaces the editor text, which stays in Recent queries.
+    // It waits for the restore above, so the text it replaces is the saved one. A query another
+    // tool put here that nobody changed is not worth a place in that short list.
+    setAppliedHandoff(handoff.seq);
+    if (query !== handedQuery) setRecentQueries((prev) => pushRecentQuery(prev, query, handoff.at));
+    setHandedQuery(handoff.query);
+    setQuery(handoff.query);
   }
 
   // Write back only after restore has hydrated the editor, so the default cannot overwrite it.
@@ -840,8 +851,8 @@ export function QueryWorkbench() {
           {/* [OPUS-4.8] sq-tp1m — the per-workspace inference regime (queries run with the chosen
               RDFS / OWL 2 RL entailment applied by the engine). */}
           <InferenceControl className="ml-2" />
-          {/* [FABLE-5] sq-ixc3.14 — the per-workspace federation egress allowlist,
-              handed to the native engine with each SERVICE run. */}
+          {/* [FABLE-5] sq-ixc3.14 — the per-workspace federation egress allowlist (fail-closed:
+              SERVICE may dial ONLY these endpoints, enforced by the native engine). */}
           <FederationControl className="ml-1" />
           <div className="ml-auto flex items-center gap-1.5">
             <Button

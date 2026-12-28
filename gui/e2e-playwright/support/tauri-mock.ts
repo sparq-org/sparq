@@ -12,9 +12,9 @@
 //   load_text        → { nquads: "<...> .", count: 1, format: "turtle" }
 //   load_path        → same as load_text
 //   plugin:dialog|open → "/tmp/test.ttl"
-//   query_service    → sq-ixc3.14: fail-closed allowlist mirror of the Rust command — rejects
-//                      with the "SERVICE egress refused" marker unless the caller's allow[]
-//                      contains the endpoint's host; else resolves { kind, body } (joined SELECT
+//   query_service    → [FABLE-5] sq-ixc3.14: fail-closed allowlist mirror of the Rust command —
+//                      rejects with the "SERVICE egress refused" marker unless the caller's
+//                      allow[] contains the endpoint's host; else resolves { kind, body } (joined SELECT
 //                      rows, or N-Triples for a CONSTRUCT). An endpoint on slow.example.org does
 //                      not answer until the test calls window.__TAURI_RELEASE_HELD__()
 //   open_project_page → null (handed to the system browser); rejects any address that is not one
@@ -47,9 +47,9 @@ export const tauriMockScript: string = `
   // The LOG accumulates every invoke call so tests can assert the IPC contract.
   var LOG = [];
 
-  // sq-ixc3.14 — the native federated-query command (query_service). The mock
+  // [FABLE-5] sq-ixc3.14 — the native federated-query command (query_service). The mock
   // mirrors the Rust contract (gui/src-tauri/src/federation.rs): STRICT fail-closed
-  // allowlist — the endpoint's host must be ON the caller's allowlist or the call
+  // allowlist — the fixture endpoint host must be ON the caller's allowlist or the call
   // rejects with the engine's stable egress-refusal marker (a plain string, exactly like a
   // real Tauri command Err). When allowed, it resolves a SPARQL-Results-JSON doc whose row
   // JOINS a local sample-graph binding (Alice) with a remote-only binding (remote-captain).

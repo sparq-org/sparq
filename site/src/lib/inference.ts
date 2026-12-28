@@ -21,7 +21,7 @@ export interface Triple {
 }
 
 /**
- * The triples of the bundle's N-Triples output (`entailed` / `reasonN3`), read with the shared
+ * The triples of the bundle's N-Triples output (`entailed` / `reasonN3New`), read with the shared
  * `@sparq/client` parser. Terms keep their verbatim source spelling (`nt`). Lines that are not
  * a default-graph triple are dropped.
  */

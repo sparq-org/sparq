@@ -4,9 +4,10 @@
 // workspace⇄engine sync + the honest run-location badge.
 //
 // Federated SERVICE queries execute on the DESKTOP shell's native engine (the in-tab WASM
-// engine cannot dial remote SPARQL endpoints — CORS), with the engine's strict egress policy
-// set from the endpoints allowlisted here (the call sparq-server makes for `--service-allow`).
-// The allowlist is PERSISTED on the workspace (survives a restart) and pushed to the engine in
+// engine cannot dial remote SPARQL endpoints — CORS), under the engine's STRICT fail-closed
+// egress policy: ONLY the endpoints allowlisted here are reachable, everything else is refused
+// pre-HTTP (the same `--service-allow` policy the network-exposed sparq-server enforces). The
+// allowlist is PERSISTED on the workspace (survives a restart) and pushed to the engine in
 // lockstep by {@link FederationBridge}, exactly like the inference-mode bridge.
 //
 // HONESTY: on the hosted web build the control still edits the persisted setting, but says
@@ -85,6 +86,7 @@ export function RunLocationBadge({ query }: { query: string }) {
 /**
  * The compact per-workspace federation allowlist editor for the query toolbar. Entries are
  * `host`, `host:port`, or `*.suffix` (the same grammar as sparq-server's `--service-allow`).
+ * FAIL-CLOSED: an empty list refuses every SERVICE endpoint.
  */
 export function FederationControl({ className }: { className?: string }) {
   const { serviceAllowlist, setServiceAllowlist } = useWorkspace();
@@ -112,7 +114,7 @@ export function FederationControl({ className }: { className?: string }) {
         <button
           type="button"
           data-federation-control
-          title="Federation: the allowlist of SPARQL endpoints for SERVICE queries"
+          title="Federation: the SPARQL endpoints SERVICE queries may dial (fail-closed allowlist)"
           className={cn(
             "flex items-center gap-1.5 rounded-md border bg-background px-1.5 py-0.5",
             "text-[11px] text-muted-foreground hover:bg-accent/40",
@@ -139,8 +141,9 @@ export function FederationControl({ className }: { className?: string }) {
         >
           <p className="px-1 pb-1 text-xs font-medium">Federation egress allowlist</p>
           <p className="px-1 pb-2 text-[11px] leading-snug text-muted-foreground">
-            SERVICE queries run on the native engine with these endpoints as its allowlist
-            (host, host:port, or *.suffix). Add an endpoint here before you query it.
+            SERVICE queries run on the native engine and may dial ONLY these endpoints
+            (host, host:port, or *.suffix). Fail-closed: an empty list refuses every
+            SERVICE endpoint.
           </p>
           {!nativeFederationAvailable && (
             <p
@@ -154,7 +157,7 @@ export function FederationControl({ className }: { className?: string }) {
           <ul className="mb-2 space-y-1" aria-label="Allowlisted endpoints">
             {serviceAllowlist.length === 0 && (
               <li className="px-1 text-[11px] italic text-muted-foreground" data-federation-empty>
-                No endpoints allowlisted.
+                No endpoints allowlisted — all SERVICE calls refused.
               </li>
             )}
             {serviceAllowlist.map((entry) => (

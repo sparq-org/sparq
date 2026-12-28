@@ -35,7 +35,7 @@ export async function importLens(page: Page, lens: LensFile | string): Promise<v
 }
 
 /** Replace the live store with a pasted document (Turtle by default, or TriG). */
-export async function replaceStore(page: Page, document: string, format?: string): Promise<void> {
+export async function importDocument(page: Page, document: string, format?: string): Promise<void> {
   await page.locator('[data-import-trigger="rail"]').click();
   const drawer = page.locator("[data-import-drawer]");
   await drawer.locator('[data-import-tab="paste"]').click();

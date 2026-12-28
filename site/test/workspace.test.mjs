@@ -111,13 +111,14 @@ test("parseWorkspace round-trips a valid record and rejects junk", () => {
   const ws = newWorkspace("RT", "ASK {}");
   ws.dataSnapshot = "<a> <b> <c> .";
   ws.sources = [
-    { kind: "local", label: "f.ttl", format: "turtle", bytes: 12, importedAt: 5 },
+    { kind: "local", label: "f.ttl", format: "turtle", bytes: 12, importedAt: 5, fileId: "1" },
     { kind: "url", label: "remote", url: "https://x/y.ttl", format: "turtle", importedAt: 6 },
   ];
   const parsed = parseWorkspace(JSON.parse(JSON.stringify(ws)));
   assert.ok(parsed);
   assert.equal(parsed.name, "RT");
   assert.equal(parsed.sources.length, 2);
+  assert.equal(parsed.sources[0].fileId, "1");
   assert.equal(parsed.sources[1].url, "https://x/y.ttl");
   // junk / stale-schema / missing fields are rejected
   assert.equal(parseWorkspace(null), null);
@@ -306,6 +307,20 @@ test("createWorkspaceStore ignores a Tauri fs loader outside a Tauri runtime", a
   // Not in a Tauri webview → the loader is never invoked, and it degrades to memory.
   assert.equal(called, false);
   assert.equal(store.backend, "memory");
+});
+
+// --- #2700: the query builder's draft ---------------------------------------
+
+test("parseWorkspace keeps the builder draft as it was written, and does without one", () => {
+  const ws = newWorkspace("B", "SELECT 1");
+  assert.equal(parseWorkspace(JSON.parse(JSON.stringify(ws))).builderDraft, undefined);
+  // The record does not look inside the draft: a newer version of it must survive a save here.
+  ws.builderDraft = '{"version":99}';
+  assert.equal(parseWorkspace(JSON.parse(JSON.stringify(ws))).builderDraft, '{"version":99}');
+  // A draft that is not text is dropped, and the workspace still opens.
+  const odd = parseWorkspace({ ...ws, builderDraft: { version: 1 } });
+  assert.equal(odd.builderDraft, undefined);
+  assert.equal(odd.id, ws.id);
 });
 
 // --- sq-glo5r: N3 inference mode + rulesDocs --------------------------------

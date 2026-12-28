@@ -47,8 +47,8 @@ import {
   nativeServiceQuery,
   type LoadedDocument,
 } from "@/lib/tauri-ipc";
-// sq-ixc3.14 — federated SERVICE routing: the pure detector + native-result parse + abortable
-// wait + fail-closed refusal classifier (see lib/federation.ts for the design note).
+// [FABLE-5] sq-ixc3.14 — federated SERVICE routing: the pure detector + native-result parse +
+// fail-closed refusal classifier (see lib/federation.ts for the design note).
 import {
   describeServiceRefusal,
   parseServiceAnswer,
@@ -72,6 +72,14 @@ import {
   tripleKeysOfNTriples,
   type InferredFact,
 } from "@/lib/inferred-facts";
+import {
+  progressReporter,
+  type ProgressCell,
+  type ReportProgress,
+} from "@/lib/ingest-progress";
+import { isLineFormat, parseLineDocument } from "@/lib/parse-lines";
+import { newScope, scopeGeneratedNodes } from "@/lib/source-quads";
+import { nextPaint } from "@/lib/yield";
 
 /**
  * Internal sentinel thrown out of the streaming loop when the caller's {@link AbortSignal} fires,
@@ -205,6 +213,11 @@ export interface RunOptions {
    * error, never a silent wasm fallback mislabelled as native. Ignored for mode `"run"`.
    */
   native?: boolean;
+  /**
+   * Leave the status bar's last-run latency and row count alone. For a tool's own background
+   * reads (Overview, Browse), which are not a query the user ran.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -258,6 +271,12 @@ export interface ImportRequest {
   url?: string;
 }
 
+/**
+ * Bring the parsed `incoming` document into the `current` store: returns the whole store
+ * afterwards. All three are N-Quads. Throwing leaves the store as it was.
+ */
+export type CombineQuads = (current: string, incoming: string) => string;
+
 /** The outcome of a successful import — what the drawer reports + records as workspace metadata. */
 export interface ImportResult {
   /** Quads ADDED by this import (the parsed document's whole-dataset count). */
@@ -273,19 +292,23 @@ export interface ImportResult {
 }
 
 /**
- * [OPUS-4.8] sq-vw3ax (#820) — the live INGEST signal the status bar's unintrusive ingest meter
- * reads. While an import is decoding/merging, `active` is true and `label` names the source; the
- * elapsed time is MEASURED by the status bar from `startedAt` (performance.now). The native + WASM
- * loaders are SYNCHRONOUS (no byte-level progress callback exists), so this is honestly an
- * indeterminate "ingesting <file>…" with a real elapsed — never a fabricated percentage or ETA.
- * `null` when no import is in flight.
+ * The import in flight, for the ingest meter. `startedAt` and everything in `progress` are
+ * measured; a step whose end nobody knows has no percentage (see lib/ingest-progress.ts).
  */
 export interface IngestState {
   /** A human label for the source being ingested (filename / URL tail / "pasted document"). */
   label: string;
-  /** performance.now() at ingest start — the status bar derives the live elapsed from this. */
+  /** performance.now() at ingest start — the meter derives the live elapsed from this. */
   startedAt: number;
+  /** What is known about the current step. Polled by the meter. */
+  progress: ProgressCell;
 }
+
+/** Run `work` with the ingest meter showing `label`; `work` reports its steps as it goes. */
+export type TrackIngest = <T>(
+  label: string,
+  work: (report: ReportProgress) => Promise<T>,
+) => Promise<T>;
 
 /**
  * [OPUS-4.8] sq-vw3ax (#820) — the live on-device store FOOTPRINT the status bar's disk gauge
@@ -366,8 +389,15 @@ export interface EngineContextValue {
    * the in-tab WASM engine (no disk / compressed-file / HDT path — the drawer says so honestly).
    * `mode: "add"` MERGES into the current store (named-graph-preserving) instead of replacing it.
    * Resolves with the import outcome; rejects with the loader's error message on a parse failure.
+   * `combine` replaces the merge that `mode` describes. UI code calls the workspace context's
+   * `importRdf` instead, which also keeps track of files that can be read again.
    */
-  importRdf: (req: ImportRequest) => Promise<ImportResult>;
+  importRdf: (req: ImportRequest, combine?: CombineQuads) => Promise<ImportResult>;
+  /**
+   * Show work that precedes an import (reading a picked file, a download) in the ingest meter.
+   * An {@link importRdf} for the same label inside it continues the same entry.
+   */
+  trackIngest: TrackIngest;
   /** True when the native loader IPC is available (inside the Tauri desktop shell). */
   nativeLoaderAvailable: boolean;
   /**
@@ -442,8 +472,8 @@ export interface EngineContextValue {
    * [FABLE-5] sq-ixc3.14 — push the active workspace's FEDERATION egress allowlist to the
    * engine, so a SERVICE-bearing run hands the native `query_service` command exactly the
    * endpoints the user allowlisted for THIS workspace. Kept in lockstep with the persisted
-   * workspace setting by `FederationBridge` (mirrors the inference-mode bridge). Empty until
-   * pushed.
+   * workspace setting by `FederationBridge` (mirrors the inference-mode bridge). FAIL-CLOSED:
+   * until pushed (or when empty), every SERVICE endpoint is refused by the native engine.
    */
   setServiceAllowlist: (hosts: string[]) => void;
   /**
@@ -679,6 +709,8 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   const [lastRowCount, setLastRowCount] = React.useState<number | null>(null);
 
   const storeRef = React.useRef<WasmStore | null>(null);
+  // Counts the times another workspace's data took the store over.
+  const hydrationRef = React.useRef(0);
   const ctorRef = React.useRef<WasmStoreCtor | null>(null);
 
   // [FABLE-5] sq-ixc3.14 — the active workspace's FEDERATION egress allowlist, pushed by
@@ -784,6 +816,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       storeRef.current = store;
+      hydrationRef.current += 1;
       // The base store was replaced: drop any cached closure + in-flight build so an active
       // inference regime rematerialises over the RESTORED data rather than a stale prior store.
       reasonedStoreRef.current = null;
@@ -1037,7 +1070,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
 
   // [FABLE-5] sq-ixc3.14 — push the active workspace's federation egress allowlist. A plain
   // ref write: the next SERVICE-bearing run() hands exactly this list to the native engine's
-  // egress policy. Called by FederationBridge + the workspace lifecycle (switch /
+  // strict fail-closed policy. Called by FederationBridge + the workspace lifecycle (switch /
   // restore), mirroring setInferenceMode's lockstep discipline.
   const setServiceAllowlist = React.useCallback((hosts: string[]) => {
     serviceAllowRef.current = hosts;
@@ -1114,6 +1147,29 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     void applyInferenceMode(inferenceRequest);
   }, [inferenceRequest, applyInferenceMode]);
 
+  // Imports in flight, innermost last. The meter shows the innermost.
+  const ingestsRef = React.useRef<IngestState[]>([]);
+  const trackIngest = React.useCallback<TrackIngest>(async (label, work) => {
+    const outer = ingestsRef.current.at(-1);
+    const entry: IngestState =
+      outer?.label === label
+        ? { ...outer }
+        : { label, startedAt: performance.now(), progress: { current: null } };
+    // A copy, so that a new step reaches the meter before its next poll.
+    const show = () => {
+      const innermost = ingestsRef.current.at(-1);
+      setIngest(innermost ? { ...innermost } : null);
+    };
+    ingestsRef.current.push(entry);
+    show();
+    try {
+      return await work(progressReporter(entry.progress, show));
+    } finally {
+      ingestsRef.current = ingestsRef.current.filter((other) => other !== entry);
+      show();
+    }
+  }, []);
+
   // [OPUS-4.8] sq-ixc3.13 — the Import drawer's ingest. A `file` import (a disk path) goes
   // through the NATIVE loader IPC (`load_path`: compressed + native-only HDT, no wasm-tab
   // ceiling) inside the Tauri shell; `paste`/`url` documents go through native `load_text` there
@@ -1124,7 +1180,16 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // import is rejected there with a clear message (browsers cannot read an arbitrary disk path).
   // The actual ingest body (separated so `importRdf` can bracket it with the ingest signal).
   const runImport = React.useCallback(
-    async (req: ImportRequest, Store: WasmStoreCtor): Promise<ImportResult> => {
+    async (
+      req: ImportRequest,
+      Store: WasmStoreCtor,
+      report: ReportProgress,
+      combine: CombineQuads = (current, incoming) => {
+        const quads = scopeGeneratedNodes(incoming, newScope(), req);
+        return req.mode === "replace" || current === "" ? quads : `${current}\n${quads}`;
+      },
+    ): Promise<ImportResult> => {
+      const hydration = hydrationRef.current;
       // 1. Decode the incoming document to N-Quads (native loader when available, else in-tab).
       let incomingNQuads: string;
       let added: number;
@@ -1140,7 +1205,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
               "target, paste the document or load it by URL instead.",
           );
         }
-        const doc = await nativeLoadPath(req.path, req.format, req.preserveGraphs);
+        const doc = await nativeLoadPath(
+          req.path,
+          req.format,
+          req.preserveGraphs,
+          ({ phase, done, total }) => report(phase, done, total),
+        );
         if (!doc) throw new Error("The native loader is unavailable.");
         incomingNQuads = doc.nquads;
         added = doc.count;
@@ -1150,6 +1220,8 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       } else {
         // paste / url — a document body in `req.text`.
         const text = req.text ?? "";
+        report("parse");
+        await nextPaint();
         const doc: LoadedDocument | null = native
           ? await nativeLoadText(text, req.format, req.preserveGraphs)
           : null;
@@ -1160,21 +1232,29 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
           loadedNatively = true;
         } else {
           // In-tab WASM parse: build a store from the incoming doc, then serialise to N-Quads.
-          const incomingStore = req.preserveGraphs
-            ? Store.loadDataset(text, req.format)
-            : Store.load(text, req.format);
-          incomingNQuads = storeToNQuads(incomingStore);
+          const parse = (document: string) =>
+            storeToNQuads(
+              req.preserveGraphs
+                ? Store.loadDataset(document, req.format)
+                : Store.load(document, req.format),
+            );
+          incomingNQuads = isLineFormat(req.format)
+            ? await parseLineDocument(text, parse, report)
+            : parse(text);
           added = incomingNQuads === "" ? 0 : incomingNQuads.split("\n").length;
         }
       }
 
-      // 2. Merge (add) or replace, then re-load the whole dataset as N-Quads.
-      let combined = incomingNQuads;
-      if (req.mode === "add" && storeRef.current) {
-        const current = storeToNQuads(storeRef.current);
-        combined = current === "" ? incomingNQuads : `${current}\n${incomingNQuads}`;
+      // 2. Merge (add) or replace, then re-load the whole dataset as N-Quads. From here on
+      // nothing yields, so no other change to the store can fall in between.
+      report("merge");
+      await nextPaint();
+      if (hydration !== hydrationRef.current) {
+        throw new Error("Another workspace was opened during the import. Nothing was imported.");
       }
-      const merged = Store.loadDataset(combined, "nquads");
+      const current =
+        req.mode === "add" && storeRef.current ? storeToNQuads(storeRef.current) : "";
+      const merged = Store.loadDataset(combine(current, incomingNQuads), "nquads");
       storeRef.current = merged;
       // [OPUS-4.8] sq-tp1m — the base store changed: bump the epoch so an active regime rebuilds
       // its closure over the newly-imported data.
@@ -1201,26 +1281,19 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // target (no native loader), `paste`/`url` parse directly in the in-tab WASM engine; a `file`
   // import is rejected there with a clear message (browsers cannot read an arbitrary disk path).
   const importRdf = React.useCallback(
-    async (req: ImportRequest): Promise<ImportResult> => {
+    async (req: ImportRequest, combine?: CombineQuads): Promise<ImportResult> => {
       const Store = ctorRef.current;
       if (!Store) {
         throw new Error("The engine is not ready yet — wait for the store to warm.");
       }
-      // [OPUS-4.8] sq-vw3ax (#820) — mark the ingest in-flight so the status bar shows the
-      // unintrusive ingest meter (the real file label + a live measured elapsed). Cleared in the
-      // `finally` whether the import succeeds or fails. The loaders are synchronous, so this is an
-      // honest "ingesting <file>…" indicator, not a fabricated progress percentage or ETA.
-      setIngest({ label: req.label, startedAt: performance.now() });
       try {
-        return await runImport(req, Store);
+        return await trackIngest(req.label, (report) => runImport(req, Store, report, combine));
       } catch (err) {
         recordAppError("import", err);
         throw err;
-      } finally {
-        setIngest(null);
       }
     },
-    [runImport],
+    [runImport, trackIngest],
   );
 
   const run = React.useCallback(
@@ -1266,14 +1339,15 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       let outcome: QueryOutcome;
       try {
         if (mode === "run" && form !== "update" && queryUsesService(query)) {
-          // sq-ixc3.14 — FEDERATED path. The in-tab WASM engine cannot evaluate a SERVICE clause
-          // (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing query routes to
-          // the desktop shell's NATIVE engine over IPC: a whole-dataset N-Quads snapshot of the
-          // (possibly reasoned) target store + the query + the per-workspace egress allowlist,
-          // evaluated with the engine's egress policy set from that list; a refusal comes back
-          // as a typed error. On the web build this degrades
-          // HONESTLY with the native-only message instead of running. Stop returns at once and
-          // drops the late answer; the native run ends at its next engine check.
+          // [FABLE-5] sq-ixc3.14 — FEDERATED path. The in-tab WASM engine cannot evaluate a
+          // SERVICE clause (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing
+          // query routes to the desktop shell's NATIVE engine over IPC: a whole-dataset
+          // N-Quads snapshot of the (possibly reasoned) target store + the query + the
+          // per-workspace egress allowlist, evaluated under the engine's STRICT fail-closed
+          // policy (an endpoint off the list is refused pre-HTTP — a typed error, never a
+          // hang). On the web build this degrades HONESTLY with the native-only message
+          // instead of running. Stop returns at once and drops the late answer; the native run
+          // ends at its next engine check.
           if (!hasNativeFederation()) {
             outcome = { kind: "error", message: WEB_FEDERATION_MESSAGE };
           } else {
@@ -1412,14 +1486,16 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       }
       const latencyMs = performance.now() - t0;
       if (outcome.kind === "error") recordAppError("query", outcome.message);
-      setLastLatencyMs(latencyMs);
-      setLastRowCount(
-        outcome.kind === "select"
-          ? outcome.totalRows
-          : outcome.kind === "graph"
-            ? outcome.tripleCount
-            : null,
-      );
+      if (!opts.quiet) {
+        setLastLatencyMs(latencyMs);
+        setLastRowCount(
+          outcome.kind === "select"
+            ? outcome.totalRows
+            : outcome.kind === "graph"
+              ? outcome.tripleCount
+              : null,
+        );
+      }
       // An UPDATE mutated the store; refresh the datasets tree.
       if (outcome.kind === "update") refreshSummary();
       return { outcome, latencyMs };
@@ -1541,6 +1617,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       serializeStore,
       exportStore,
       importRdf,
+      trackIngest,
       nativeLoaderAvailable,
       listFormResources,
       wasmDeriveForm,
@@ -1571,6 +1648,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       serializeStore,
       exportStore,
       importRdf,
+      trackIngest,
       nativeLoaderAvailable,
       listFormResources,
       wasmDeriveForm,
