@@ -53,6 +53,15 @@ class PackageExecution(unittest.TestCase):
                     job["steps"][-1]["shell"] = "python"
                 self.assertTrue(any(f.where == "query-package" for f in gate.check_query_workflow(ROOT, doc)))
 
+    def test_bridge_runs_every_live_contract_file(self):
+        package = ROOT / "js/zk-query"
+        live = {str(path.relative_to(package)) for pattern in ("test/*.live.js", "scripts/*-live.mjs", "scripts/live-tests.mjs")
+                for path in package.glob(pattern)}
+        bridge = (ROOT / "crates/sparq-zk-query-wasm/tests/live.rs").read_text()
+        listed = re.findall(r'"((?:scripts|test)/[^"]+)"', bridge)
+        self.assertEqual(sorted(listed), sorted(live))
+        self.assertIn("for files in [&PROOFS[..], &AGREEMENT[..]]", bridge)
+
     def test_package_ledger_partitions_the_complete_inventory(self):
         trees = gate.collect(ROOT)
         self.assertEqual(trees.findings, [])

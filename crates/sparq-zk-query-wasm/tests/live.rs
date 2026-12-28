@@ -3,18 +3,21 @@
 mod support;
 
 /// The proof contracts. Each file proves on one thread, so files run side by side.
-const PROOFS: [&str; 7] = [
+const PROOFS: [&str; 8] = [
     "scripts/live-tests.mjs",
     "scripts/targets-live.mjs",
     "scripts/consumer-live.mjs",
     "test/binary.live.js",
+    "test/disclosure.live.js",
     "test/revealed.live.js",
     "test/scan.live.js",
     "test/layout.live.js",
 ];
 /// Compiler agreement runs after them, because it divides its own programs into jobs.
 const AGREEMENT: [&str; 1] = ["scripts/agreement-live.mjs"];
-const JOBS: &str = "3";
+const PROOF_JOBS: &str = "3";
+/// The largest agreement programs need several gigabytes each, so fewer run at once.
+const AGREEMENT_JOBS: &str = "2";
 
 #[test]
 fn node_split_prover_and_operator_agreement() {
@@ -31,10 +34,10 @@ fn node_split_prover_and_operator_agreement() {
     for files in [&PROOFS[..], &AGREEMENT[..]] {
         let output = support::live_tool(&gate, "node")
             .arg("--test")
-            .arg(format!("--test-concurrency={JOBS}"))
+            .arg(format!("--test-concurrency={PROOF_JOBS}"))
             .args(files.iter().map(|file| package.join(file)))
             .env("SPARQ_QUERY_TEST_DIR", &directory)
-            .env("SPARQ_QUERY_AGREEMENT_JOBS", JOBS)
+            .env("SPARQ_QUERY_AGREEMENT_JOBS", AGREEMENT_JOBS)
             .output()
             .unwrap();
         assert!(

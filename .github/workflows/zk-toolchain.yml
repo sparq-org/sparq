@@ -181,8 +181,8 @@ jobs:
     name: Noir query Node package contracts
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    # Rebuilds the whole catalogue (including the Solid targets) and runs every live
-    # Node contract, the WebAssembly proofs and compiler agreement serially.
+    # Rebuilds the whole catalogue (including the Solid targets), then runs every live
+    # Node contract and the WebAssembly proofs, then compiler agreement, a few at a time.
     timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: "3"
