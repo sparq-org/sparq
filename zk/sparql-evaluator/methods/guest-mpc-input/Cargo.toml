@@ -1,0 +1,26 @@
+# The guest image that proves `sparq-mpc-input`. Independent workspace and lock.
+[package]
+name = "sparq-mpc-input-guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+risc0-zkvm = { version = "=3.0.6", default-features = false, features = ["std"] }
+sparq-mpc-input = { path = "../../mpc-input" }
+
+[patch.crates-io]
+bls12_381 = { git = "https://github.com/risc0/zkcrypto-bls12_381", rev = "a3192e1bc58921d42d03d99957abf3be55f9d435" }
+risc0-zkvm = { path = "../../../../vendor/zk-sdk/risc0-zkvm-3.0.6" }
+risc0-zkos-v1compat = { path = "../../../../vendor/zk-sdk/risc0-zkos-v1compat-2.2.3" }
+ark-crypto-primitives = { path = "../../../../vendor/zk-sdk/ark-crypto-primitives-0.5.0" }
+# Exact upstream archives with narrowly recorded dependency/feature patches.
+ark-relations = { path = "../../../../vendor/zk-sdk/ark-relations-0.5.1" }
+spargebra = { path = "../../../../vendor/spargebra-shim" }
+
+[profile.release]
+debug = 0
+lto = "thin"

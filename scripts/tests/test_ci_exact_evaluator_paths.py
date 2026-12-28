@@ -113,7 +113,7 @@ def path_closure(seeds):
 
 def evaluator_path_closure():
     """Every local crate the evaluator workspace and guest workspaces can build."""
-    guests = ("guest", "guest-authrdf", "guest-canon")
+    guests = ("guest", "guest-authrdf", "guest-canon", "guest-mpc-input")
     return path_closure([EVALUATOR, *(EVALUATOR / "methods" / guest for guest in guests)])
 
 

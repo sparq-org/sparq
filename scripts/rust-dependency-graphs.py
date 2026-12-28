@@ -21,6 +21,7 @@ MANIFESTS = (
     Path("zk/sparql-evaluator/methods/guest/Cargo.toml"),
     Path("zk/sparql-evaluator/methods/guest-authrdf/Cargo.toml"),
     Path("zk/sparql-evaluator/methods/guest-canon/Cargo.toml"),
+    Path("zk/sparql-evaluator/methods/guest-mpc-input/Cargo.toml"),
     Path("proof-methods/Cargo.toml"),
 )
 ACTIONS = ("deny-integrity", "deny-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy")

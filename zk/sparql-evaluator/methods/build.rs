@@ -47,6 +47,15 @@ const AUTHRDF_PHASES: Guest = Guest {
     features: "phase-cycles",
 };
 
+/// The guest for the inputs of an MPC run; built only with the `mpc-input` feature.
+const MPC_INPUT: Guest = Guest {
+    dir: "guest-mpc-input",
+    package: "sparq-mpc-input-guest",
+    constants: "SPARQ_MPC_INPUT_GUEST",
+    output: "mpc_input_methods.rs",
+    features: "",
+};
+
 /// Canonicalisation regression image; never accepted as an evaluator image.
 const CANON_CHECK: Guest = Guest {
     dir: "guest-canon",
@@ -126,6 +135,11 @@ fn main() {
     if env::var_os("CARGO_FEATURE_AUTHENTICATED_RDF").is_some() {
         build.guest(&AUTHRDF);
         sources.extend(AUTHRDF_SOURCES);
+    }
+    if env::var_os("CARGO_FEATURE_MPC_INPUT").is_some() {
+        build.guest(&MPC_INPUT);
+        sources.extend(AUTHRDF_SOURCES);
+        sources.extend(["zk/sparql-evaluator/mpc-input", "zk/sparql-evaluator/methods/guest-mpc-input"]);
     }
     if env::var_os("CARGO_FEATURE_PHASE_CYCLES").is_some() {
         build.guest(&AUTHRDF_PHASES);
