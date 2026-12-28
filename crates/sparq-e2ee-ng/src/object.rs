@@ -644,6 +644,7 @@ pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
 }
 
 /// What can be rejected from the root's clear fields alone, before any work.
+// preflight-allow: guard-untested — private; tested through `open_object` and `Inbox`
 pub(crate) fn check_root(root: &BlockEnvelope, limits: &ObjectLimits) -> Result<()> {
     if root.chunk_index != ROOT_CHUNK_INDEX {
         return Err(Error::Schema("object root is not chunk 0"));
