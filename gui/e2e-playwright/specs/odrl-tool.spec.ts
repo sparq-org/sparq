@@ -147,4 +147,30 @@ test.describe("odrl tool", () => {
     await expect(query).not.toBeFocused();
     expect(await query.inputValue()).toBe(before);
   });
+
+  test("long text stays whole and editable: coloured in groups, then plain", async ({ page }) => {
+    await page.locator('[data-tool="odrl"]').click();
+    const layer = page.locator("[data-odrl-dataset]").locator("..").locator("pre");
+    const plain = page.locator("[data-highlight-off]");
+    const line = 'ex:a ex:name "A" .\n';
+
+    const coloured = line.repeat(4000);
+    await setTextareaValue(page, "[data-odrl-dataset]", coloured);
+    await expect(layer.locator(".sq-tok-string").last()).toHaveText('"A"');
+    // Placing the elements in groups is what keeps a paste fast.
+    expect(await layer.evaluate((pre) => pre.childElementCount)).toBeLessThan(200);
+    expect(await layer.textContent()).toBe(`${coloured}\n`);
+    await expect(plain).toHaveCount(0);
+
+    const long = line.repeat(20_000);
+    await setTextareaValue(page, "[data-odrl-dataset]", long);
+    await expect(plain).toBeVisible();
+    expect(await layer.evaluate((pre) => pre.childElementCount)).toBe(0);
+    expect(await layer.textContent()).toBe(`${long}\n`);
+    await expect(page.locator("[data-odrl-dataset]")).toHaveValue(long);
+
+    await setTextareaValue(page, "[data-odrl-dataset]", line);
+    await expect(plain).toHaveCount(0);
+    await expect(layer.locator(".sq-tok-string")).toHaveText('"A"');
+  });
 });

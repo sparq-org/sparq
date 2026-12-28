@@ -34,6 +34,17 @@ export function ReportProblem({ activeTool }: { activeTool: string }) {
   // Mounted with the shell, so errors from before the dialog opens are there to report.
   React.useEffect(() => watchUnhandledErrors(window), []);
 
+  // The dialog's own Escape handling starts a moment after it opens. Until then the closing
+  // command palette would take the key.
+  React.useLayoutEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing) setOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [open]);
+
   const commands = React.useMemo<PaletteCommand[]>(
     () => [
       {
@@ -136,8 +147,8 @@ function ReportForm({ activeTool }: { activeTool: string }) {
       <DialogPrimitive.Description className="text-xs text-muted-foreground">
         This is exactly what would be shared; read it first and edit it as you like. By default it
         leaves out your query, workspace name and endpoints, and cuts error messages down to common
-        words and positions. A common word from your data can remain. The app sends nothing itself. Opening the form passes this
-        text to github.com, and a submitted issue is public.
+        words and positions. A common word from your data can remain. The app sends nothing
+        itself. Opening the form passes this text to github.com, and a submitted issue is public.
       </DialogPrimitive.Description>
 
       <fieldset className="flex items-center gap-4 text-xs">

@@ -115,9 +115,10 @@ native `query_service` command (behind the crate's opt-in `federation` feature, 
 `sparq-engine/service`): the live store's N-Quads snapshot is evaluated natively, joining remote
 SPARQL endpoints. Each run sets the engine's **strict egress policy** from the per-workspace
 `Federation` control's entries (host / host:port / `*.suffix`, the same grammar as sparq-server's
-`--service-allow`; empty by default), and a refusal comes back as a typed error. **Stop** ends the wait at once (`cancel_service_query`); a request already sent
-cannot be recalled, so the native run ends when it returns or times out and the late answer is
-dropped. The browser build labels SERVICE **native-only** (CORS) instead of pretending.
+`--service-allow`; empty by default), and a refusal comes back as a typed error.
+**Stop** ends the wait at once (`cancel_service_query`); a request already sent cannot be recalled,
+so the native run ends when it returns or times out and the late answer is dropped. The browser
+build labels SERVICE **native-only** (CORS) instead of pretending.
 
 For **usage control** (`sq-ixc3.15`), the **Policies (ODRL) tool** runs its whole round-trip in
 one native command (`odrl_preview`, behind the crate's opt-in `odrl` feature, pulling the
@@ -137,8 +138,8 @@ that would be shared, for the user to edit, copy, or open as a prefilled GitHub 
 sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory only, reduced to a
 vocabulary of common words and to the position phrases the engine writes: a new error text reads as
 `[removed]` until its words are added there. Ordinary words from the user's data can be in the
-vocabulary too, so the dialog asks for the text to be read before it is shared. On desktop, `open_project_page` hands the link to the system browser and refuses
-any address but this repository's issue form and `SECURITY.md`.
+vocabulary too, so the dialog asks for the text to be read before it is shared. On desktop,
+`open_project_page` hands the link to the system browser and refuses any address but this repository's issue form and `SECURITY.md`.
 
 ## File ingest library (`lib/file-ingest.ts`, sq-vnh1v)
 
