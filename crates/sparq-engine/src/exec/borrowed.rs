@@ -350,6 +350,21 @@ pub(super) enum Declined {
     Other,
 }
 
+/// Both operands of a comparison, if each is a stored or constant plain string.
+#[inline]
+pub(super) fn plain_strings<'a>(
+    graph: &'a Graph,
+    row: &[Id],
+    a: &'a CompiledExpr,
+    c: &'a CompiledExpr,
+) -> Option<(&'a str, &'a str)> {
+    let read = |e: &'a CompiledExpr| match e {
+        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => Some(l.value()),
+        _ => graph.dict().plain_string_value(stored_operand(row, e)?),
+    };
+    Some((read(a)?, read(c)?))
+}
+
 /// Whether two operands of `=` are equal.
 pub(super) fn equal(
     graph: &Graph,
@@ -375,7 +390,10 @@ pub(super) fn equal(
             };
             Ok(iri.as_str().strip_prefix(prefix) == Some(suffix))
         }
-        _ => strings(graph, row, a, c).map(|(left, right)| left == right),
+        _ => match plain_strings(graph, row, a, c) {
+            Some((left, right)) => Ok(left == right),
+            None => strings(graph, row, a, c).map(|(left, right)| left == right),
+        },
     }
 }
 
@@ -412,13 +430,15 @@ pub(super) fn any_equal(
 
 /// Plain strings have the same lexical comparison in equality and ordering.
 /// Other literal families need the typed evaluator, including language tags.
+/// `plain_strings` has covered the operands without a call.
 pub(super) fn strings<'a>(
     graph: &'a Graph,
     row: &[Id],
     a: &'a CompiledExpr,
     c: &'a CompiledExpr,
 ) -> Result<(Cow<'a, str>, Cow<'a, str>), Declined> {
-    if !enabled() {
+    let call = |e: &CompiledExpr| matches!(e, CompiledExpr::FunctionCall(..));
+    if !enabled() || !(call(a) || call(c)) {
         return Err(Declined::Other);
     }
     let read = |e| text(graph, row, e)?.untagged();

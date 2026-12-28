@@ -2036,6 +2036,10 @@ pub(super) fn cmp_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
+    if let Some((left, right)) = borrowed::plain_strings(graph, row, a, c) {
+        return Ok(Value::Bool(f(left.cmp(right))));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     let skip_left = match borrowed::strings(graph, row, a, c) {
         Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(&right)))),
         Err(reason) => reason == borrowed::Declined::LeftRead,
