@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 pub struct ToRdfLimits {
     /// Input container depth, capped at the processor ceiling even for hand-built trees.
     pub max_depth: usize,
-    /// Context processing work: term definitions, copies of a term table, and long IRIs that
-    /// contexts build or references resolve to. A context that several nodes apply to the same
+    /// Context processing work: term definitions (four each), copies of a term table (one for
+    /// every two terms), and long IRIs that contexts build or references resolve to. A context that several nodes apply to the same
     /// active context counts once, while the conversion remembers it. A conversion that a
     /// document loader runs shares what is left of the outer call's budget.
     pub max_context_work: usize,
@@ -23,7 +23,15 @@ pub struct ToRdfLimits {
     /// Emitted quads, including list and compound-literal triples. One that the document states
     /// repeatedly can count, here and in `max_bytes`, each time.
     pub max_quads: usize,
+    /// About how many bytes of memory the input takes together with what it expands to: for a
+    /// document that is read item by item, the largest item. So it bounds what a document with
+    /// very many small values takes, of which each is some hundred bytes.
+    pub max_memory: usize,
 }
+
+/// The memory of a member that expansion adds to an object, besides its text: its key and value,
+/// and their allocations.
+const MEMBER: usize = 112;
 
 impl Default for ToRdfLimits {
     fn default() -> Self {
@@ -32,14 +40,15 @@ impl Default for ToRdfLimits {
             max_context_work: budget::WORK_BUDGET,
             max_bytes: 256 << 20,
             max_quads: 1 << 22,
+            max_memory: usize::MAX,
         }
     }
 }
 
 impl ToRdfLimits {
     /// Limits for loading a document of `len` bytes, however large, into a sink that
-    /// [interns](super::RdfSink::INTERNS) its terms. They grow with it, and no smaller document
-    /// gets less than the defaults allow. So they refuse none for its size alone, but still one
+    /// [interns](super::RdfSink::INTERNS) its terms. They grow with it, from a floor that
+    /// suits small documents with large remote contexts. So they refuse none for its size alone, but still one
     /// whose contexts expand it far beyond that, or that applies a large context, or the scoped
     /// contexts of its terms, in very many different ways. Nesting is limited only by the
     /// processor's ceiling.
@@ -47,9 +56,10 @@ impl ToRdfLimits {
         let default = Self::default();
         Self {
             max_depth: usize::MAX,
-            max_context_work: default.max_context_work.max(len.saturating_mul(4)),
+            max_context_work: (1 << 21).max(len.saturating_mul(4)),
             max_bytes: default.max_bytes.max(len.saturating_mul(64)),
             max_quads: usize::MAX,
+            max_memory: (448 << 20).max(len.saturating_mul(192)),
         }
     }
 }
@@ -95,6 +105,8 @@ struct Expansion {
     // Caller code shares the depth and context work limits, but its temporary
     // trees are outside the expanded payload of the document being loaded.
     left: Option<usize>,
+    /// What is left of [`ToRdfLimits::max_memory`].
+    memory: usize,
 }
 
 thread_local! {
@@ -126,24 +138,48 @@ pub(crate) fn check_loaded(doc: &Json) -> Result<(), JsonLdError> {
 
 // Charge new payload as it is retained. The final tree check also covers
 // structural changes such as array flattening and top-level graph reduction.
-fn meter(f: impl FnOnce(&mut usize) -> Result<(), JsonLdError>) -> Result<(), JsonLdError> {
+fn meter(
+    memory: impl FnOnce() -> usize,
+    f: impl FnOnce(&mut usize) -> Result<(), JsonLdError>,
+) -> Result<(), JsonLdError> {
     if let Some(mut state) = EXPANSION.get() {
         if let Some(left) = &mut state.left {
             f(left)?;
+            state.hold(memory())?;
             EXPANSION.set(Some(state));
         }
     }
     Ok(())
 }
 
+impl Expansion {
+    fn hold(&mut self, bytes: usize) -> Result<(), JsonLdError> {
+        self.memory = self
+            .memory
+            .checked_sub(bytes)
+            .ok_or_else(|| JsonLdError::limit(crate::rdf_text::TOO_MUCH_MEMORY))?;
+        Ok(())
+    }
+}
+
+/// Counts `input` as the only part of the document that is held, out of `limit`.
+fn hold_input(input: &Json, limit: usize) -> Result<(), JsonLdError> {
+    if let Some(mut state) = EXPANSION.get() {
+        state.memory = limit;
+        state.hold(input.held())?;
+        EXPANSION.set(Some(state));
+    }
+    Ok(())
+}
+
 pub(crate) fn materialize(bytes: usize) -> Result<(), JsonLdError> {
-    meter(|left| charge(left, bytes))
+    meter(|| MEMBER + bytes, |left| charge(left, bytes))
 }
 
 // Only for freshly generated values. Descendants returned by expand_element
 // have already been metered and must not be charged again as they move.
 pub(crate) fn materialize_value(value: &Json) -> Result<(), JsonLdError> {
-    meter(|left| check_tree(value, crate::json::MAX_DEPTH, left))
+    meter(|| value.held(), |left| check_tree(value, crate::json::MAX_DEPTH, left))
 }
 
 struct MeteredLoader<'a> {
@@ -226,6 +262,7 @@ impl ToRdfLimits {
     ) -> Result<Json, JsonLdError> {
         self.metered(options, loader, |depth, loader| {
             loader.check_input(input, depth)?;
+            hold_input(input, self.max_memory)?;
             crate::expand(input, options, loader)
         })
     }
@@ -251,6 +288,7 @@ impl ToRdfLimits {
                 let item = items.next().map_err(super::invalid_json)?;
                 if let Some(item) = &item {
                     loader.check_input(item, depth)?;
+                    hold_input(item, self.max_memory)?;
                 }
                 Ok(item)
             };
@@ -284,6 +322,7 @@ impl ToRdfLimits {
         let state = Expansion {
             depth,
             left: Some(self.max_bytes),
+            memory: self.max_memory,
         };
         with_expansion(Some(state), || {
             budget::with_work_limit(self.max_context_work, || {

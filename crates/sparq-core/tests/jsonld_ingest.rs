@@ -350,3 +350,60 @@ fn a_loader_supplies_contexts_by_url() {
     let string = Graph::load_jsonld_with_loader(r#""urn:c""#, None, &One);
     assert!(string.unwrap().is_empty());
 }
+
+#[test]
+fn a_dataset_of_more_graphs_than_its_size_allows_is_refused() {
+    // An entry of a graph container states a named graph in a few bytes.
+    let dataset = |n: usize| {
+        let entries = vec![r#"{"p":1}"#; n].join(",");
+        let context = r#"{"p":{"@id":"urn:p","@container":"@graph"}}"#;
+        Graph::load_dataset(&format!(r#"{{"@context":{context},"p":[{entries}]}}"#), "jsonld")
+    };
+    assert_eq!(dataset(1_000).unwrap().named().len(), 1_000);
+    let error = dataset(230_000).err().unwrap();
+    assert_eq!(error, sparq_jsonld::rdf_text::TOO_MUCH_MEMORY);
+    assert!(sparq_jsonld::untrusted::is_limit(&error));
+}
+
+/// The processor stops at a fixed depth, however a document reaches it, and well before the stack
+/// ends.
+#[test]
+fn nesting_ends_with_an_error() {
+    struct Chain;
+    impl DocumentLoader for Chain {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            let i: usize = url.strip_prefix("urn:c").unwrap().parse().unwrap();
+            let next = i + 1;
+            let context = format!(r#"{{"@context":{{"t{i}":{{"@id":"urn:t","@context":"urn:c{next}"}}}}}}"#);
+            Ok(RemoteDocument::new(context, url))
+        }
+    }
+    const NESTED: usize = 127;
+    let run = || {
+        let nested = |n: usize| format!("{}1{}", r#"{"urn:p":"#.repeat(n), "}".repeat(n));
+        assert_eq!(load(&nested(NESTED)).len(), NESTED);
+        for n in NESTED + 1..NESTED + 5 {
+            let error = Graph::load_str(&nested(n), "jsonld").err().unwrap();
+            assert!(sparq_jsonld::untrusted::is_limit(&error), "{n}: {error}");
+        }
+        // Each context has a term whose own context is the next one.
+        let error = Graph::load_jsonld_with_loader(r#"{"@context":"urn:c0","t0":1}"#, None, &Chain);
+        let error = error.err().unwrap();
+        assert!(sparq_jsonld::untrusted::is_limit(&error), "{error}");
+    };
+    // An unoptimised build takes several times the stack.
+    std::thread::Builder::new().stack_size(16 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// Items can each add a term of their own to a large context.
+#[test]
+fn a_large_context_that_many_items_add_to_loads() {
+    let terms: String = (0..2_000).map(|i| format!(r#""t{i}":"urn:t:{i}","#)).collect();
+    let item = |i: usize| {
+        let text = "x".repeat(250);
+        format!(r#"{{"@context":{{"own{i}":"urn:own:{i}"}},"@id":"urn:{i}","own{i}":"{text}","p":"{text}"}}"#)
+    };
+    let n = 3_000;
+    let items = (0..n).map(item).collect::<Vec<_>>().join(",");
+    assert_eq!(load(&format!(r#"{{"@context":{{{terms}"p":"urn:p"}},"@graph":[{items}]}}"#)).len(), 2 * n);
+}

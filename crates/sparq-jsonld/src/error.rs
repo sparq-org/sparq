@@ -203,13 +203,14 @@ pub(crate) const TO_RDF_QUADS: &str = "toRdf quad limit exceeded";
 pub(crate) const SINK_FULL: &str = "the sink takes no more quads";
 
 /// Every reason of [`JsonLdError::limit`].
-pub(crate) const LIMITS: [&str; 8] = [
+pub(crate) const LIMITS: [&str; 9] = [
     CONTEXT_WORK,
     DOCUMENT_TOO_DEEP,
     TOO_MANY_NULLS,
     TO_RDF_SIZE,
     TO_RDF_DEPTH,
     TO_RDF_QUADS,
+    crate::rdf_text::TOO_MUCH_MEMORY,
     SINK_FULL,
     crate::json::NESTS_TOO_DEEPLY,
 ];

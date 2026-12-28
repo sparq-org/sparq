@@ -347,8 +347,9 @@ limits that grow with the document (`ToRdfLimits::for_input_len`).
 They still refuse nesting beyond the processor's ceiling, and contexts that
 expand a document far beyond its size.
 
-The native reader holds the whole text and, except for a top-level array, which it
-reads item by item, the whole tree. `load_reader` was first left on oxjsonld to stream
+The native reader holds the whole text and the whole tree, except that it reads a
+top-level array, or the `@graph` array of an object with only a `@context` before it,
+item by item. `load_reader` was first left on oxjsonld to stream
 documents of any size. It followed once limits on expansion had to see the whole text
 before anything was parsed. The switch belongs in a minor release
 because rejection of previously accepted input is observable.

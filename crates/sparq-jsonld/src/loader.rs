@@ -134,7 +134,7 @@ pub trait DocumentLoader {
 #[derive(Clone)]
 pub struct LoadedContext {
     pub(crate) context: Arc<crate::Json>,
-    pub(crate) document_url: String,
+    pub(crate) document_url: Arc<str>,
 }
 
 /// The default, **fail-closed** loader: every load is refused. This is what a surface gets

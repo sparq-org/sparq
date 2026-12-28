@@ -10,7 +10,7 @@ use crate::context::budget;
 struct Entry {
     parent: ActiveContext,
     local: Json,
-    base_url: Option<String>,
+    base_url: Option<Arc<str>>,
     mode: ProcessingMode,
     override_protected: bool,
     propagate: bool,
@@ -339,14 +339,14 @@ mod tests {
                 let mut env = Env {
                     loader: &NoopLoader,
                     mode,
-                    base_url: base.map(str::to_owned),
+                    base_url: base.map(Arc::from),
                     remote_contexts: vec![],
                     validate_scoped: true,
                 };
                 let expected =
                     budget::with_budget(|| process_inner(active, local, over, propagate, &mut env));
                 let actual =
-                    active.process_scoped(local, base, over, propagate, &NoopLoader, &options);
+                    active.process_scoped(local, base.map(Arc::from), over, propagate, &NoopLoader, &options);
                 assert_eq!(actual, expected);
             }
         }

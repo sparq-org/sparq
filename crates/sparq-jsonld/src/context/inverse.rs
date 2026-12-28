@@ -114,8 +114,7 @@ impl ActiveContext {
         let mut terms: Vec<(&str, &TermDefinition)> = self
             .term_definitions
             .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+                        .collect();
         terms.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.cmp(b)));
 
         for &(term, term_def) in &terms {
@@ -740,7 +739,7 @@ pub(crate) fn try_compact_iri(
                 // A suffix with a colon would re-expand as an absolute or compact IRI,
                 // and one starting with `@` as a keyword, so neither maps back here
                 // (the spec's step 4 doesn't check; the full IRI is returned below).
-                if !ctx.term_definitions.contains_key(suffix)
+                if !ctx.term_definitions.contains(suffix)
                     && !suffix.contains(':')
                     && !suffix.starts_with('@')
                 {

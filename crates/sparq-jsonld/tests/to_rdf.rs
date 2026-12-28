@@ -248,7 +248,7 @@ mod limits {
         let doc = r#"{"@context":[{"old":"urn:old"},null,{"p":"urn:p"}],"p":1}"#;
         assert_eq!(convert(doc).len(), 1);
         let limits = ToRdfLimits {
-            max_context_work: 2,
+            max_context_work: 8,
             ..Default::default()
         };
         overflow(limited(doc, limits).unwrap_err(), "work budget");
@@ -269,7 +269,7 @@ mod limits {
         ]);
         let nested = (0..48).fold(doc.clone(), |v, _| Json::Arr(vec![v]));
         let limits = ToRdfLimits {
-            max_context_work: 512,
+            max_context_work: 2048,
             ..Default::default()
         };
         let call = |input: &Json| {
@@ -741,11 +741,11 @@ mod limits {
         let call = |limits| to_rdf_with_limits(&input, &opts, &loader, limits);
         // Each application applies one context and defines one term.
         let mut limits = ToRdfLimits {
-            max_context_work: 6,
+            max_context_work: 12,
             ..Default::default()
         };
         assert_eq!(call(limits).unwrap().len(), 1);
-        limits.max_context_work = 5;
+        limits.max_context_work = 11;
         overflow(call(limits).unwrap_err(), "work budget");
     }
 
@@ -1003,6 +1003,35 @@ fn items_of_an_array_share_the_limits_and_the_index_check() {
     assert!(refused(&array(r#"{"urn:p":[1]}"#, 2), limits));
 
     assert!(refused(r#"[{"@id":"urn:a","@index":"x"},{"@id":"urn:a","@index":"y"}]"#, default));
+}
+
+#[test]
+fn memory_is_limited_for_each_item() {
+    let limits = ToRdfLimits { max_memory: 3_000, ..Default::default() };
+    let refused = |doc: &str| {
+        let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
+        match to_rdf_sink_str(doc, &options, &NoopLoader, limits, &mut sink) {
+            Ok(()) => false,
+            Err(error) => {
+                assert_eq!(error.limit_message(), Some(sparq_jsonld::rdf_text::TOO_MUCH_MEMORY));
+                true
+            }
+        }
+    };
+    let node = |n| format!(r#"{{"urn:p":[{}]}}"#, vec!["1"; n].join(","));
+    assert!(!refused(&node(5)));
+    assert!(refused(&node(30)));
+    for wrap in [|items: &str| format!("[{items}]"), |items: &str| format!(r#"{{"@context":{{}},"@graph":[{items}]}}"#)] {
+        assert!(!refused(&wrap(&vec![node(5); 100].join(","))));
+        assert!(refused(&wrap(&[node(5), node(30)].join(","))));
+    }
+    // The parts that a map or a list adds count too.
+    let map = |n: usize| {
+        let entries: Vec<_> = (0..n).map(|i| format!(r#""urn:{i}":{{}}"#)).collect();
+        format!(r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@id"}}}},"p":{{{}}}}}"#, entries.join(","))
+    };
+    assert!(!refused(&map(3)));
+    assert!(refused(&map(20)));
 }
 
 #[test]

@@ -97,7 +97,7 @@ struct Entry {
     /// Keeps the allocations that identify it alive.
     parent: ActiveContext,
     local: Arc<ScopedContext>,
-    base_url: Option<String>,
+    base_url: Option<Arc<str>>,
     mode: Mode,
     result: ActiveContext,
 }
@@ -105,7 +105,7 @@ struct Entry {
 #[derive(Default)]
 struct Kept {
     entries: FxMap<u64, Entry>,
-    /// The addresses of the term tables and previous contexts that the entries keep alive.
+    /// The addresses of the term tables, defaults and previous contexts that the entries keep alive.
     /// Each counts once, however many entries share it.
     shared: FxMap<usize, ()>,
     bytes: usize,
@@ -118,7 +118,7 @@ impl Kept {
         if self.entries.contains_key(&key) {
             return;
         }
-        let own = 512 + entry.local.held() + entry.parent.defaults_size() + entry.result.defaults_size();
+        let own = 512 + entry.local.held();
         let mut shared = self.not_counted(&entry);
         let bytes = |shared: &[(usize, usize)]| own + shared.iter().map(|(_, bytes)| bytes).sum::<usize>();
         if self.bytes + bytes(&shared) > MAX_BYTES {
@@ -134,11 +134,18 @@ impl Kept {
         self.entries.insert(key, entry);
     }
 
-    /// The address and bytes of each table and previous context that only `entry` keeps alive.
+    /// The address and bytes of each table, default, previous context and base URL that only
+    /// `entry` keeps alive.
     fn not_counted(&self, entry: &Entry) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         for context in [&entry.parent, &entry.result] {
             context.shared(&|address| self.shared.contains_key(&address), &mut found);
+        }
+        if let Some(url) = &entry.base_url {
+            let address = super::address(Some(url));
+            if !self.shared.contains_key(&address) {
+                found.push((address, 64 + url.len()));
+            }
         }
         found.sort_unstable();
         found.dedup();
@@ -156,7 +163,7 @@ impl Memo {
         &self,
         parent: &ActiveContext,
         local: Local<'_>,
-        base_url: Option<&str>,
+        base_url: Option<&Arc<str>>,
         mode: Mode,
         loader: &dyn DocumentLoader,
         options: &JsonLdOptions,
@@ -172,7 +179,7 @@ impl Memo {
                             let context = Json::Arr(vec![context.clone()]);
                             result.process_scoped(
                                 &context,
-                                base_url,
+                                base_url.cloned(),
                                 mode.override_protected,
                                 mode.propagate,
                                 loader,
@@ -185,11 +192,11 @@ impl Memo {
             }
             let json = local.json();
             if matches!(local, Local::Embedded(_)) {
-                parent.process(json, base_url, loader, options)
+                parent.process_shared(json, base_url.cloned(), loader, options)
             } else {
                 parent.process_scoped(
                     json,
-                    base_url,
+                    base_url.cloned(),
                     mode.override_protected,
                     mode.propagate,
                     loader,
@@ -203,12 +210,11 @@ impl Memo {
         &self,
         parent: &ActiveContext,
         local: Local<'_>,
-        base_url: Option<&str>,
+        base_url: Option<&Arc<str>>,
         mode: Mode,
         process: impl FnOnce() -> Result<ActiveContext, JsonLdError>,
     ) -> Result<ActiveContext, JsonLdError> {
         budget::charge(1 + parent.previous_count / 8)?;
-        budget::charge_text(parent.defaults_size(), 1)?;
         let mut state = FxBuild::default().build_hasher();
         parent.hash_identity(&mut state);
         state.write_u8(
@@ -216,12 +222,12 @@ impl Memo {
                 | u8::from(mode.propagate) << 1
                 | u8::from(mode.item) << 2,
         );
-        state.write(base_url.unwrap_or_default().as_bytes());
+        state.write_usize(super::address(base_url));
         local.hash(&mut state);
         let key = state.finish();
         if let Some(entry) = self.0.borrow().entries.get(&key) {
             if entry.mode == mode
-                && entry.base_url.as_deref() == base_url
+                && super::address(entry.base_url.as_ref()) == super::address(base_url)
                 && entry.parent.is_same(parent)
                 && local.is(&entry.local)
             {
@@ -235,7 +241,7 @@ impl Memo {
                 Local::Scoped(json) => json.clone(),
                 Local::Embedded(json) => Arc::new(ScopedContext::new(json.clone())),
             },
-            base_url: base_url.map(str::to_string),
+            base_url: base_url.cloned(),
             mode,
             result: result.clone(),
         };
@@ -289,6 +295,51 @@ mod tests {
         for (a, b) in first.iter().zip(&second) {
             assert!(Arc::ptr_eq(&a.term_definitions, &b.term_definitions));
         }
+    }
+
+    #[test]
+    fn what_a_context_sets_is_shared_and_not_copied() {
+        let memo = Memo::default();
+        let long = "x".repeat(10_000);
+        let table = apply(&memo, &ActiveContext::new(None), &local(r#"{"y":"u:y"}"#));
+        let defaults = local(&format!(r#"{{"@base":"u:{long}","@vocab":"v:{long}","@language":"{long}"}}"#));
+        let (a, b) = (apply(&memo, &table, &defaults), apply(&memo, &table, &defaults));
+        assert!(a.is_same(&b));
+        assert_eq!(a.base_iri().map(str::len), Some(10_002));
+        // Another context that changes the table copies no definition of it.
+        let changed = apply(&memo, &a, &local(r#"{"z":"u:z"}"#));
+        assert!(std::ptr::eq(table.term_definition("y").unwrap(), changed.term_definition("y").unwrap()));
+        assert!(!table.has_term("z") && changed.has_term("z"));
+
+        let url: Arc<str> = "u:url".into();
+        let scopes = Json::parse(r#"{"a":{"@id":"u:a","@context":{}},"b":{"@id":"u:b","@context":{}}}"#).unwrap();
+        let (mode, options) = (Mode::new(false, true), JsonLdOptions::default());
+        let result = budget::with_budget(|| {
+            memo.apply(&table, Local::Embedded(&scopes), Some(&url), mode, &NoopLoader, &options)
+        });
+        let result = result.unwrap();
+        for term in ["a", "b"] {
+            assert!(Arc::ptr_eq(&url, result.term_definition(term).unwrap().base_url.as_ref().unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_defaults_and_base_url_of_an_entry_count() {
+        let memo = Memo::default();
+        let bytes = || memo.0.borrow().bytes;
+        let long = "x".repeat(100_000);
+        let default = local(&format!(r#"{{"@language":"{long}"}}"#));
+        let parent = apply(&memo, &ActiveContext::new(None), &default);
+        assert!(bytes() > 200_000, "{}", bytes());
+        // The next entry has the same default.
+        let before = bytes();
+        apply(&memo, &parent, &local(r#"{"y":"u:y"}"#));
+        assert!(bytes() - before < 5_000, "{}", bytes());
+        let (url, mode) = (Arc::from(long), Mode::new(false, true));
+        let context = Json::parse(r#"{"z":"u:z"}"#).unwrap();
+        let (context, options) = (Local::Embedded(&context), JsonLdOptions::default());
+        budget::with_budget(|| memo.apply(&parent, context, Some(&url), mode, &NoopLoader, &options)).unwrap();
+        assert!(bytes() - before > 100_000, "{}", bytes());
     }
 
     #[test]

@@ -58,7 +58,7 @@ impl Ctx<'_> {
         mode: Mode,
     ) -> Result<ActiveContext, JsonLdError> {
         let context = Local::Scoped(context);
-        self.memo.apply(active, context, base_url.as_deref(), mode, self.loader, self.options)
+        self.memo.apply(active, context, base_url.as_ref(), mode, self.loader, self.options)
     }
 
     fn nested(&self) -> Self {
@@ -70,7 +70,7 @@ impl Ctx<'_> {
 }
 
 /// A term's scoped context and the base URL that it is processed with.
-type Scoped = (Arc<ScopedContext>, Option<String>);
+type Scoped = (Arc<ScopedContext>, Option<Arc<str>>);
 
 /// The scoped context of `term`, if it is defined with one.
 fn scoped(active: &ActiveContext, term: &str) -> Option<Scoped> {
@@ -130,6 +130,7 @@ pub(crate) fn expand_items(
     mut each: impl FnMut(Json) -> Result<(), JsonLdError>,
 ) -> Result<(), JsonLdError> {
     let mut active_context = initial_context(options, loader, None)?;
+    let base = active_context.original_base_url.clone();
     let ctx = Ctx {
         loader,
         options,
@@ -139,8 +140,8 @@ pub(crate) fn expand_items(
     };
     let _object = context.map(|_| crate::context::budget::nest()).transpose()?;
     if let Some(local) = context {
-        let (local, mode, base) = (Local::Embedded(local), Mode::new(false, true), options.base.as_deref());
-        active_context = ctx.memo.apply(&active_context, local, base, mode, loader, options)?;
+        let (local, mode) = (Local::Embedded(local), Mode::new(false, true));
+        active_context = ctx.memo.apply(&active_context, local, base.as_ref(), mode, loader, options)?;
     }
     let _array = crate::context::budget::nest()?;
     while let Some(item) = next()? {
@@ -149,7 +150,7 @@ pub(crate) fn expand_items(
             &active_context,
             context.map(|_| "@graph"),
             &item,
-            options.base.as_deref(),
+            base.as_ref(),
             options.frame_expansion,
             false,
         )?;
@@ -189,7 +190,7 @@ fn initial_context(
             .as_deref()
             .is_some_and(|base| Some(base) != document_url)
     {
-        active_context.base_iri = options.base.clone();
+        active_context.base_iri = options.base.as_deref().map(Arc::from);
     }
 
     // §5.1 step 6: if expandContext is set, fold it in first. A map carrying an @context
@@ -211,10 +212,8 @@ fn expand_document(
     loader: &dyn DocumentLoader,
     remote: Option<&crate::loader::RemoteDocument>,
 ) -> Result<Json, JsonLdError> {
-    let document_url = remote
-        .map(|d| d.document_url.as_str())
-        .or(options.base.as_deref());
     let active_context = initial_context(options, loader, remote)?;
+    let document_url = active_context.original_base_url.clone();
     let ctx = Ctx {
         loader,
         options,
@@ -227,7 +226,7 @@ fn expand_document(
         &active_context,
         None,
         input,
-        document_url,
+        document_url.as_ref(),
         options.frame_expansion,
         false,
     )?;
@@ -253,7 +252,7 @@ fn expand_element(
     active_context: &ActiveContext,
     active_property: Option<&str>,
     element: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     from_map: bool,
 ) -> Result<Option<Json>, JsonLdError> {
@@ -341,7 +340,7 @@ fn expand_map(
     active_context: &ActiveContext,
     active_property: Option<&str>,
     element: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     from_map: bool,
     prop_scoped: Option<Scoped>,
@@ -461,7 +460,7 @@ fn expand_object(
     type_scoped_context: &ActiveContext,
     active_property: Option<&str>,
     element: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
@@ -647,7 +646,7 @@ fn expand_keyword(
     expanded_property: &str,
     dropped: &dyn Deref<Target = bool>,
     value: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
@@ -936,7 +935,7 @@ fn expand_property_value(
     active_context: &ActiveContext,
     key: &str,
     value: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     container: &[String],
 ) -> Result<Option<Json>, JsonLdError> {

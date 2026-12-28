@@ -34,8 +34,8 @@ JSON-LD document processing, RDF writing and Graph ingest are distinct surfaces:
    them a `DocumentLoader`. A string with a language and a base direction becomes an RDF 1.2
    `rdf:dirLangString`. `Graph::load_reader` reads the
    whole document first. The conversion's own limits apply to every loader: nesting and chains
-   of term definitions of about 128, context work, and the text that the quads repeat
-   (`rdf_text`). `JsonLdError::limit_message()` names the limit that a document passed.
+   of term definitions of about 128, context work, memory for very many small values, and the
+   text that the quads repeat (`rdf_text`). `JsonLdError::limit_message()` names the limit that a document passed.
 
 ## Native pipeline — the `sparq-jsonld` crate
 
@@ -75,8 +75,8 @@ TriG, N-Triples, N-Quads and N3. The check returns a `RecursionCost`; when remot
 check each and add their `total()`s, and check the document with
 `check_untrusted_jsonld_with_contexts`, which takes the context documents too.
 `json::check_nesting` / `json::NestingCheck` check nesting alone, the latter over input that
-arrives in pieces. The `sparq-core` JSON-LD loaders, the Solid/LWS server and the wasm
-`loadJsonLdWithContexts` run it on every JSON-LD document.
+arrives in pieces. The Solid/LWS server runs it on every JSON-LD document. The
+`sparq-core` loaders, and with them the wasm ones, use this crate's processor and its limits instead.
 
 ### The four operations
 
@@ -183,16 +183,18 @@ let limits = ToRdfLimits { max_quads: 4096, ..Default::default() };
 let quads = to_rdf_with_limits(&input, &options, &NoopLoader, limits)?;
 ```
 
-The defaults bound input container depth to 64, context work and emitted quads
-to `1 << 22` each, and each payload stage to `256 << 20` bytes. The processor's
+The defaults bound input container depth to 64, context work to `1 << 24`, emitted
+quads to `1 << 22`, and each payload stage to `256 << 20` bytes. The processor's
 recursion and context ceilings still apply when callers raise limits.
 `ToRdfLimits::for_input_len(len)`, which the Graph loaders use, instead grows with the
 document: it refuses none for its size alone, but still one whose contexts expand it far
 beyond that, or that applies a large context, or the scoped contexts of its terms, in very
 many different ways.
-`max_context_work` charges term definitions, copies of a term table and long IRIs that
+`max_context_work` charges term definitions (four each), copies of a term table (one for every two terms) and long IRIs that
 contexts build or references resolve to. A conversion applies a context once however many
-nodes use it on the same active context, unless it has too many to remember. `max_bytes` counts keys and scalar bytes plus one per JSON
+nodes use it on the same active context, unless it has too many to remember. `max_memory`, which only
+`for_input_len` sets, estimates what the input and its expansion take together, for the largest
+item if the document is read item by item. `max_bytes` counts keys and scalar bytes plus one per JSON
 value, with separate allowances for input (including the expansion context,
 base and loader bodies, each URL once), expansion and RDF term text. Expansion counts each
 retained property name once per object, even when aliases merge. An `@index`

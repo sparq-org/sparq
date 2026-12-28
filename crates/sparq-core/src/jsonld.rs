@@ -4,7 +4,7 @@ use crate::dict::{is_inline, Dict, Id};
 use crate::metered::SharedTerm;
 use crate::Graph;
 use oxrdf::{vocab::rdf, BaseDirection, BlankNode, Literal, NamedNode, Term};
-use sparq_jsonld::rdf_text::{TextBudget, EXPANDS_TOO_FAR};
+use sparq_jsonld::rdf_text::{TextBudget, EXPANDS_TOO_FAR, TOO_MUCH_MEMORY};
 use sparq_jsonld::to_rdf::{to_rdf_sink_str, RdfSink, ToRdfLimits};
 use sparq_jsonld::{DocumentLoader, JsonLdOptions, NoopLoader};
 use std::collections::HashMap;
@@ -223,6 +223,9 @@ pub(crate) fn parse(
     Ok((dict, quads.into_iter().map(|(_, triple)| triple).collect()))
 }
 
+/// About how many bytes a named graph of one triple takes.
+const NAMED_GRAPH: usize = 2048;
+
 /// Loads a document as a dataset. Each graph has a dictionary of its own, and the named ones
 /// are in the order in which the document first states a triple of theirs.
 pub(crate) fn load_dataset(
@@ -248,6 +251,11 @@ pub(crate) fn load_dataset(
                 named[slot].1.push(triple);
             }
         }
+    }
+    // Each named graph is a store of its own, and an entry of a graph container can be shorter than
+    // any other way to state one.
+    if named.len().saturating_mul(NAMED_GRAPH) > ToRdfLimits::for_input_len(text.len()).max_memory {
+        return Err(TOO_MUCH_MEMORY.to_owned());
     }
     let build = |mut triples: Vec<[Id; 3]>| {
         let mut own = Dict::new();

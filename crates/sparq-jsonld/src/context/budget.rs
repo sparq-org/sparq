@@ -16,9 +16,13 @@ use crate::error::JsonLdError;
 
 /// Most context-processing work units one call may spend.
 #[cfg(not(test))]
-pub(crate) const WORK_BUDGET: usize = 1 << 22;
+pub(crate) const WORK_BUDGET: usize = 1 << 24;
 #[cfg(test)]
-pub(crate) const WORK_BUDGET: usize = 1 << 19;
+pub(crate) const WORK_BUDGET: usize = 1 << 21;
+
+/// The units of a term definition that is created, or read into an inverse context. That takes
+/// about ten times as long as a copy of one, which costs half a unit.
+pub(crate) const DEFINITION: usize = 4;
 
 thread_local! {
     static LEFT: Cell<Option<usize>> = const { Cell::new(None) };

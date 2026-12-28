@@ -359,7 +359,7 @@ impl Env<'_> {
             return Ok(Rc::clone(c));
         }
         let active = build()?;
-        budget::charge(active.term_count() + 1)?;
+        budget::charge(active.term_count() * budget::DEFINITION + 1)?;
         let mut held = active.term_count() + 1;
         let mut prev = active.previous_context.as_deref();
         while let Some(p) = prev {
@@ -1385,7 +1385,7 @@ fn node_ctx(
         };
         if revert {
             owned = Some(env.derived(DerivedKey::Revert(Arc::clone(prev)), || {
-                budget::charge(prev.term_count() + 1)?;
+                budget::charge(prev.term_count() * budget::DEFINITION + 1)?;
                 Ok((**prev).clone())
             })?);
         }
@@ -1414,7 +1414,7 @@ fn node_ctx(
                 owned = Some(env.derived(key, || {
                     base.active.process_scoped(
                         local,
-                        def.base_url.as_deref(),
+                        def.base_url.clone(),
                         true, // override protected
                         true, // propagate
                         env.loader,
@@ -1478,7 +1478,7 @@ fn type_ctx(
                     owned_t = Some(env.derived(key, || {
                         base.active.process_scoped(
                             local,
-                            def.base_url.as_deref(),
+                            def.base_url.clone(),
                             false, // override protected
                             false, // propagate
                             env.loader,
@@ -2193,7 +2193,7 @@ mod tests {
     fn expansion_is_budgeted() {
         let defs: Vec<String> = (0..1024).map(|i| format!(r#""u{i}":"http://ex/u{i}""#)).collect();
         let expand_nodes = |node: &dyn Fn(usize) -> String| {
-            let nodes: Vec<String> = (0..budget::WORK_BUDGET / 1024 + 2).map(node).collect();
+            let nodes: Vec<String> = (0..budget::WORK_BUDGET / 512 + 2).map(node).collect();
             let doc = Json::parse(&format!(
                 r#"{{"@context":{{"p":{{"@id":"http://ex/p","@context":[{{{}}},null]}},{}}},"@graph":[{}]}}"#,
                 defs.join(","),
@@ -2235,7 +2235,7 @@ mod tests {
     fn direct_context_processing_is_budgeted() {
         let defs: Vec<String> = (0..1024).map(|i| format!(r#""u{i}":"http://ex/u{i}""#)).collect();
         let one = format!("{{{}}},null", defs.join(","));
-        let parts = vec![one; budget::WORK_BUDGET / 1024 + 2];
+        let parts = vec![one; budget::WORK_BUDGET / (1024 * budget::DEFINITION) + 2];
         let local = Json::parse(&format!("[{}]", parts.join(","))).unwrap();
         let err = ActiveContext::new(None)
             .process(&local, None, &NoopLoader, &JsonLdOptions::default())
@@ -2539,7 +2539,7 @@ mod tests {
         let ctx = Json::parse(&format!(r#"{{"@vocab":"http://ex/",{}}}"#, terms.join(","))).unwrap();
         // Fill the cache, then use the last type (never cached) until the budget runs out.
         let nodes: Vec<String> = (0..DERIVED_CAP)
-            .chain(std::iter::repeat_n(DERIVED_CAP, 2 * budget::WORK_BUDGET / plain))
+            .chain(std::iter::repeat_n(DERIVED_CAP, 2 * budget::WORK_BUDGET / (plain * budget::DEFINITION)))
             .enumerate()
             .map(|(n, t)| format!(r#"{{"@id":"http://ex/s{n}","@type":["http://ex/T{t}"]}}"#))
             .collect();
