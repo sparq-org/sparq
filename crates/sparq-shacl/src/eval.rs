@@ -2251,6 +2251,10 @@ impl<'a> Validator<'a> {
                 // way, so only the comparand WALK is id-level here.
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
                 for v in values {
+                    // The pairs can far outnumber the values.
+                    if self.limits.stopped(out.len()) {
+                        break;
+                    }
                     for o in &others {
                         if !matches!(cmp_terms(v, o), Some(Ordering::Less)) {
                             out.push(self.result(
@@ -2267,6 +2271,10 @@ impl<'a> Validator<'a> {
             Component::LessThanOrEquals(p) => {
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
                 for v in values {
+                    // The pairs can far outnumber the values.
+                    if self.limits.stopped(out.len()) {
+                        break;
+                    }
                     for o in &others {
                         if !matches!(cmp_terms(v, o), Some(Ordering::Less | Ordering::Equal)) {
                             out.push(self.result(

@@ -588,6 +588,7 @@ fn property_foci(
         *uses.entry(parent).or_default() += 1;
     }
     let mut found: FxHashMap<usize, Vec<Term>> = FxHashMap::default();
+    let mut walked = 0;
     for shape in order {
         let mut out = target_nodes(&view, model, shape);
         for parent_id in active(model, &parents[shape]) {
@@ -595,7 +596,7 @@ fn property_foci(
             let parent = &model.shapes[parent_id];
             if let Some(path) = &parent.path {
                 for focus in foci {
-                    if limits.stopped(0) {
+                    if limits.stopped(walked) {
                         return Err("Rule evaluation stopped".into());
                     }
                     let mut values = path.values(&view, focus);
@@ -607,6 +608,7 @@ fn property_foci(
                             values.extend(expression(data, shapes, &expr, Some(focus), 0)?);
                         }
                     }
+                    walked += values.len();
                     out.extend(values);
                 }
             } else {

@@ -124,11 +124,13 @@ impl ValidateService {
     }
 
     /// Stops validation at the deadline or cancellation of `budget`, normally the
-    /// budget of the query. Its row cap also bounds the number of results, and its
-    /// row and byte caps apply to each SPARQL query that a shape runs.
+    /// budget of the query. Its row cap also bounds the number of results, including
+    /// those of nested checks that no report shows, and its row and byte caps apply to
+    /// each SPARQL query that a shape runs.
     ///
     /// The engine does not pass its own budget to a service, so without this call
-    /// validation runs to the end. Limits are checked once per focus node and shape.
+    /// validation runs to the end. Limits are checked for each focus node, shape
+    /// and constraint.
     #[must_use]
     pub fn with_budget(mut self, budget: QueryBudget) -> Self {
         self.budget = budget;

@@ -1,5 +1,7 @@
 //! (sq-lsp7k.2.3) The query budget a validation runs under. Validation checks it
-//! once per focus node and shape, and passes it to every SPARQL query it starts.
+//! for each focus node, shape and constraint, and passes it to every SPARQL query
+//! it starts. The row cap also counts the results of nested checks, such as those
+//! under `sh:not`, which no report shows.
 //! Without `validate-service` the handle is empty and each check compiles away.
 
 use sparq_core::Graph;
@@ -263,6 +265,20 @@ mod tests {
         assert_eq!(produced, 11);
     }
 
+    #[test]
+    fn a_comparison_of_pairs_stops_at_the_row_cap() {
+        const VALUES: usize = 300;
+        let data = (0..VALUES).map(|i| format!("ex:a ex:p {i} ; ex:q -{i} . "));
+        let data = data.collect::<String>();
+        for constraint in ["sh:lessThan", "sh:lessThanOrEquals"] {
+            let shapes = format!("ex:S sh:targetNode ex:a ; sh:path ex:p ; {constraint} ex:q .");
+            let produced = capped_on(&data, &shapes, 10, |data, _, model| {
+                crate::validate_with_model(data, model).results.len()
+            });
+            assert!(produced <= VALUES, "{constraint}: {produced}");
+        }
+    }
+
     #[cfg(feature = "shacl-af")]
     #[test]
     fn a_walk_to_the_focus_nodes_of_a_rule_stops_at_a_limit() {
@@ -278,16 +294,22 @@ mod tests {
              ex:R sh:targetNode ex:n0 ; sh:rule [ a sh:TripleRule ; sh:expectedPredicate ex:q ;
                  sh:subject sh:this ; sh:predicate ex:r ; sh:object ex:o ] .",
         );
+        let model = ShapesModel::parse(&shapes);
         let start = std::time::Instant::now();
-        let budget = QueryBudget {
+        let deadline = QueryBudget {
             deadline: Some(start + std::time::Duration::from_millis(300)),
             ..QueryBudget::unlimited()
         };
-        let model = ShapesModel::parse(&shapes);
-        let ended = with_budget(&budget, || {
-            crate::validate_strict_with_model(&data, &model).is_err()
-        });
-        assert_eq!(ended.unwrap_err(), "query budget exceeded (timeout)");
+        let rows = QueryBudget {
+            max_rows: Some(10),
+            ..QueryBudget::unlimited()
+        };
+        for (budget, why) in [(deadline, "timeout"), (rows, "max-rows")] {
+            let ended = with_budget(&budget, || {
+                crate::validate_strict_with_model(&data, &model).is_err()
+            });
+            assert_eq!(ended.unwrap_err(), format!("query budget exceeded ({why})"));
+        }
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
