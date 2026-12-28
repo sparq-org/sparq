@@ -373,10 +373,11 @@ relying parties — is testable-now and binds every conformance class.
   The design has no trusted dealer: each holder deals Shamir shares of its own inputs (§4.1),
   and the parties generate masks and MAC keys jointly. The reference implementation is not
   there yet. By default one #emph[trusted dealer] in the simulation deals every input, mask
-  and MAC key and performs the shuffles, and the guarantees assume that dealer. The paths
-  without MACs can instead run with a source in which each holder shares its own inputs and
-  the parties generate masks and shuffles jointly, still inside one process. The MAC keys and
-  the transport still need the dealer (tracked as sq-yyro). The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
+  and MAC key and performs the shuffles, and the guarantees assume that dealer. Without
+  MACs, the threshold verdict, the hidden-key joins and an unsigned federated run can instead
+  use a source in which each holder shares its own inputs and the parties generate masks and
+  shuffles jointly, still inside one process. The other paths, the MAC keys and the transport
+  still need the dealer (tracked as sq-yyro). The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
   #emph[input] to the run, not a protocol output.
 - #strong[What the verifier is trusted for.] The verifier is honest-but-curious (§3.1): it
   is trusted to supply a fresh single-use nonce and to actually run the §9 checks it

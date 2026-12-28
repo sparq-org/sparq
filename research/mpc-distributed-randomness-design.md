@@ -321,7 +321,7 @@ refused. Decisions:
 - *What a refusal says.* It names the pairs in dispute; at least one party of each pair deviated.
   A party is named alone only when the broadcast messages prove it: it stayed silent, contradicted
   its own message, or is disputed by more than `t` others.
-- *No completion.* Every deviation ends the run, for every `n`.
+- *No completion.* Every detected deviation ends the run, for every `n`.
 - *The threshold matters.* If exactly `t` of `2t + 1` parties are corrupted, any `t + 1` honest
   shares lie on some polynomial of degree `t`. The check then fixes the value that the honest
   parties hold; it does not show that this value is what the holder meant.

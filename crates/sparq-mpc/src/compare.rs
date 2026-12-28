@@ -3217,6 +3217,19 @@ mod randomness_seam_tests {
                 other => panic!("n = {n}: expected a refusal, got {other:?}"),
             }
         }
+        let mut source = CoinTossRandomness::new_seeded(3, 1).unwrap();
+        let too_large = disclose_threshold_verdict_through(
+            &mut source,
+            &backend,
+            &sum,
+            RABBIT_VALUE_MAX_EXCLUSIVE,
+        );
+        match too_large {
+            Err(MpcError::Protocol(m)) => assert!(m.contains("public_threshold"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let mut twin = CoinTossRandomness::new_seeded(3, 1).unwrap();
+        assert_eq!(source.shared_mask(), twin.shared_mask(), "nothing was drawn");
         for threshold in [100_000, 100_001] {
             let mut source = CoinTossRandomness::new(3).unwrap();
             assert_eq!(

@@ -50,8 +50,8 @@
 //! `t` more masks ([`DistributedRandomness::shared_zero_2t`]).
 //!
 //! The open trusts every party to send the right share. A party that does not can change
-//! `u`, and so make a zero mask pass. It cannot make a zero mask more likely: `r` is
-//! fixed by the toss, and is zero with probability `1/p`.
+//! `u`, and so make a zero mask pass. It cannot choose `r`, which the toss fixes. It
+//! can only force up to four new tosses, so a zero mask has probability at most about `5/p`.
 //!
 //! ## The shuffle
 //!
@@ -62,7 +62,10 @@
 //! the corrupted ones. Unlike the PRSS shuffle, the number of passes is `t + 1` and not `C(n, t)`.
 //!
 //! Every wire passes through a switch, and a switch adds a freshly shared number to each of
-//! its two outputs. Nothing checks that the shared bits are bits or that a party re-shares
+//! its two outputs, with opposite signs. So the new shares of each entry are independent of the
+//! old ones, but the sum of one party's shares over the whole column does not change.
+//!
+//! Nothing checks that the shared bits are bits or that a party re-shares
 //! the right number, so a deviating party can corrupt the column without being noticed.
 //!
 //! ## Status
@@ -112,6 +115,8 @@ pub struct CoinTossRandomness {
     /// The generator of the holder that is sharing its own input. The trait does not say
     /// which party that is, so this stands in for the holder's local randomness.
     holder: Box<dyn MpcRng>,
+    /// How many control bits one sharing carries.
+    bits_at_once: usize,
 }
 
 impl std::fmt::Debug for CoinTossRandomness {
@@ -185,6 +190,8 @@ fn toss<'w>(
     wire: &mut dyn FnMut(u64) -> Box<dyn Wire + 'w>,
 ) -> Result<Vec<Vec<Share>>, MpcError> {
     let n = parties.len();
+    // Refuses a count that is too large before anything is allocated or drawn.
+    VssParams::new(n, count, None)?;
     let mut receivers: Vec<TossParty> = (1..=n as u64).map(|i| TossParty::new(i, count)).collect();
     for (contributor, rng) in (1u64..).zip(parties.iter_mut()) {
         let params = VssParams::new(n, count, Some(contributor))?;
@@ -240,11 +247,17 @@ impl CoinTossRandomness {
             t: (n - 1) / 2,
             parties: (0..n).map(&mut *make).collect(),
             holder: make(n),
+            bits_at_once: VssParams::max_values(n),
         })
     }
 
     /// `count` independent uniform secret masks from one toss. A batch takes the same three
     /// rounds as a single mask.
+    ///
+    /// # Errors
+    ///
+    /// [`MpcError::Protocol`] if `n² · count` is above `2^22`, before anything is drawn. This
+    /// bounds the memory of playing all parties in one process.
     pub fn shared_masks(&mut self, count: usize) -> Result<Vec<Vec<Share>>, MpcError> {
         toss(count, &mut self.parties, &mut |_| Box::new(IdealWire))
     }
@@ -253,28 +266,36 @@ impl CoinTossRandomness {
     ///
     /// If the check fails, all of them are rejected together with [`MpcError::Tampered`].
     /// Its text gives the disputed pairs, and its `cheaters` only those parties that are
-    /// proved corrupted, given that at most `t` are.
+    /// proved corrupted, given that at most `t` are. The number of values is limited as in
+    /// [`Self::shared_masks`].
     pub fn share_own_inputs(&mut self, secrets: &[Fp]) -> Result<Vec<Vec<Share>>, MpcError> {
         let params = VssParams::new(self.n, secrets.len(), None)?;
         let owner = Owner::new(params, secrets, self.holder.as_mut())?;
         vss::run(&owner, &mut IdealWire)
     }
 
-    /// Party `party` chooses a random permutation of `0..m` and shares its control bits.
-    fn share_control_bits(
+    /// Party `party` chooses a random permutation of `0..m`. Returns its control bits, which
+    /// only this party knows.
+    fn choose_control_bits(
         &mut self,
         party: usize,
         net: &WaksmanNetwork,
+    ) -> Result<zeroize::Zeroizing<Vec<Fp>>, MpcError> {
+        let perm = crate::prss::fisher_yates(self.parties[party - 1].as_mut(), net.width())?;
+        let bits = net.route(&perm)?.into_iter();
+        Ok(zeroize::Zeroizing::new(
+            bits.map(|b| Fp::new(u64::from(b))).collect(),
+        ))
+    }
+
+    /// Party `party` shares some of its control bits.
+    fn share_control_bits(
+        &mut self,
+        party: usize,
+        bits: &[Fp],
     ) -> Result<Vec<Vec<Share>>, MpcError> {
-        let rng = self.parties[party - 1].as_mut();
-        let perm = crate::prss::fisher_yates(rng, net.width())?;
-        let bits: Vec<Fp> = net
-            .route(&perm)?
-            .into_iter()
-            .map(|b| Fp::new(u64::from(b)))
-            .collect();
         let params = VssParams::new(self.n, bits.len(), Some(party as u64))?;
-        let owner = Owner::new(params, &bits, rng)?;
+        let owner = Owner::new(params, bits, self.parties[party - 1].as_mut())?;
         vss::run(&owner, &mut IdealWire)
     }
 }
@@ -362,17 +383,22 @@ impl DistributedRandomness for CoinTossRandomness {
         let net = WaksmanNetwork::try_new(m)?;
         let passes = self.t + 1;
         for party in 1..=passes {
-            let bits = self.share_control_bits(party, &net)?;
-            for (switch, bit) in net.switches().iter().zip(&bits) {
-                for e in 0..elements {
-                    let at = e * self.n..(e + 1) * self.n;
-                    let (a, b) = (&col[switch.a][at.clone()], &col[switch.b][at.clone()]);
-                    // d = bit·(b − a), so that (a + d, b − d) is (b, a) or (a, b).
-                    let d = mul_shares_raw(bit, &sub_shares(b, a)?)?;
-                    let d = degree_reduce_through(self, &d)?;
-                    let (a, b) = (add_shares(a, &d)?, sub_shares(b, &d)?);
-                    col[switch.a][at.clone()].copy_from_slice(&a);
-                    col[switch.b][at].copy_from_slice(&b);
+            let bits = self.choose_control_bits(party, &net)?;
+            // One sharing holds a limited number of values. Real parties run them side by side.
+            let most = self.bits_at_once;
+            for (switches, bits) in net.switches().chunks(most).zip(bits.chunks(most)) {
+                let shared = self.share_control_bits(party, bits)?;
+                for (switch, bit) in switches.iter().zip(&shared) {
+                    for e in 0..elements {
+                        let at = e * self.n..(e + 1) * self.n;
+                        let (a, b) = (&col[switch.a][at.clone()], &col[switch.b][at.clone()]);
+                        // d = bit·(b − a), so that (a + d, b − d) is (b, a) or (a, b).
+                        let d = mul_shares_raw(bit, &sub_shares(b, a)?)?;
+                        let d = degree_reduce_through(self, &d)?;
+                        let (a, b) = (add_shares(a, &d)?, sub_shares(b, &d)?);
+                        col[switch.a][at.clone()].copy_from_slice(&a);
+                        col[switch.b][at].copy_from_slice(&b);
+                    }
                 }
             }
         }
@@ -383,7 +409,8 @@ impl DistributedRandomness for CoinTossRandomness {
                 items: m,
                 switches: passes * one_pass.switches,
                 depth_rounds: passes * one_pass.depth_rounds,
-                // At t = 0 a sharing has no random coefficient, so nothing is fresh.
+                // One for each element, as in `ShuffleCost::fresh_sharings`; the module docs say
+                // in what sense they are fresh. At t = 0 a sharing has no random coefficient.
                 fresh_sharings: if self.t == 0 { 0 } else { m * elements },
             },
         ))
@@ -532,6 +559,51 @@ mod tests {
         }
     }
 
+    /// The test multiplies by a second value, and not by `r` itself: a zero second value
+    /// discards a good `r`.
+    #[test]
+    fn the_nonzero_test_multiplies_by_an_independent_value() {
+        /// Every party draws 1 for `r` and 0 for `s`, then follows its seed.
+        struct OneThenZero(u8, crate::rng::InsecureTestRng);
+        impl MpcRng for OneThenZero {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.saturating_add(1);
+                match self.0 {
+                    1 => 1,
+                    2 => 0,
+                    _ => self.1.next_u64(),
+                }
+            }
+        }
+        let source = || {
+            CoinTossRandomness::with_generators(5, &mut |i| {
+                Box::new(OneThenZero(0, crate::rng::InsecureTestRng::new(i as u64)))
+            })
+            .unwrap()
+        };
+        let first = source().shared_masks(2).unwrap();
+        assert_eq!(
+            (open(&first[0], 5), open(&first[1], 5)),
+            (Fp::new(5), Fp::zero())
+        );
+        let r = source().shared_nonzero_mask().unwrap();
+        assert_ne!(open(&r, 5), Fp::new(5), "the first r was kept");
+    }
+
+    #[test]
+    fn too_many_masks_are_refused_before_a_draw() {
+        let mut source = CoinTossRandomness::new_seeded(5, 4).unwrap();
+        let most = VssParams::max_values(5);
+        for count in [usize::MAX, most + 1] {
+            assert!(matches!(
+                source.shared_masks(count),
+                Err(MpcError::Protocol(_))
+            ));
+        }
+        let mut twin = CoinTossRandomness::new_seeded(5, 4).unwrap();
+        assert_eq!(source.shared_mask(), twin.shared_mask());
+    }
+
     /// PRSS refuses ten parties; this source does not depend on `C(n, t)`.
     #[test]
     fn it_works_past_the_prss_limit() {
@@ -658,6 +730,31 @@ mod tests {
             }
             assert_eq!(orders.len(), 6);
         }
+    }
+
+    /// Splitting the control bits over several sharings keeps each bit with its switch.
+    #[test]
+    fn the_shuffle_permutes_with_its_bits_split() {
+        for bits_at_once in 1..=4 {
+            let mut source = CoinTossRandomness::new(3).unwrap();
+            source.bits_at_once = bits_at_once;
+            let before = column(&mut source, 6);
+            let (after, _) = source.oblivious_shuffle(before.clone()).unwrap();
+            let mut values = opened(&after, 3);
+            values.sort_unstable();
+            assert_eq!(values, opened(&before, 3));
+        }
+        // Both chosen permutations are applied, so the switches got the bits they need.
+        let orders = [3, 1000].map(|bits_at_once| {
+            let mut source = CoinTossRandomness::with_generators(3, &mut |_| {
+                Box::new(Scripted(Vec::new().into_iter()))
+            })
+            .unwrap();
+            source.bits_at_once = bits_at_once;
+            let col = column(&mut source, 6);
+            opened(&source.oblivious_shuffle(col).unwrap().0, 3)
+        });
+        assert_eq!(orders[0], orders[1]);
     }
 
     /// `require_shufflable_column` refuses the first two columns, and

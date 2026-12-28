@@ -99,6 +99,9 @@ use zeroize::Zeroizing;
 /// This cap bounds that work. It is a limit of the simulation, not of the protocol.
 pub const MAX_VSS_PARTIES: usize = 64;
 
+/// Bounds the memory of one sharing: `n² · values` is at most this.
+const MAX_VSS_MESSAGES: usize = 1 << 22;
+
 /// The public parameters of one sharing. Every party knows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VssParams {
@@ -118,6 +121,12 @@ impl VssParams {
                 "verifiable sharing: {n} parties is outside 2..={MAX_VSS_PARTIES}"
             )));
         }
+        if values > Self::max_values(n) {
+            return Err(MpcError::Protocol(format!(
+                "verifiable sharing: {values} values at once is more than {} for {n} parties",
+                Self::max_values(n)
+            )));
+        }
         if owner.is_some_and(|o| o == 0 || o > n as u64) {
             return Err(MpcError::Protocol(format!(
                 "verifiable sharing: the owner is not one of the parties 1..={n}"
@@ -129,6 +138,12 @@ impl VssParams {
             values,
             owner,
         })
+    }
+
+    /// The most values that one sharing carries. Each value takes a message between each two
+    /// parties, and this process holds all of them at once.
+    pub(crate) fn max_values(n: usize) -> usize {
+        MAX_VSS_MESSAGES / (n * n)
     }
 
     fn receivers(&self) -> std::ops::RangeInclusive<u64> {
@@ -1496,6 +1511,11 @@ mod tests {
         assert!(VssParams::new(MAX_VSS_PARTIES + 1, 1, None).is_err());
         assert!(VssParams::new(MAX_VSS_PARTIES, 1, None).is_ok());
         assert!(VssParams::new(3, 1, Some(0)).is_err());
+        for n in [2, 3, MAX_VSS_PARTIES] {
+            let most = VssParams::max_values(n);
+            assert!(most >= 1024 && VssParams::new(n, most, None).is_ok());
+            assert!(VssParams::new(n, most + 1, None).is_err());
+        }
         assert!(VssParams::new(3, 1, Some(4)).is_err());
         let params = VssParams::new(3, 2, None).unwrap();
         assert!(Owner::new(params, &[Fp::one()], &mut InsecureTestRng::new(1)).is_err());
