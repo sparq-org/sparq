@@ -37,7 +37,7 @@
 //! (deny-by-default via [`NoopLoader`](crate::loader::NoopLoader)).
 
 use crate::cache::Lru;
-use crate::context::inverse::{try_compact_iri, InverseContext};
+use crate::context::inverse::{term_holds, try_compact_iri, InverseContext};
 use crate::context::{budget, ActiveContext, Direction, Override};
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::expand::{expand, expand_value};
@@ -463,6 +463,21 @@ impl Ctx {
         }
     }
 
+    /// Fails if `value` would be written under its full IRI while that is also a term, one whose
+    /// `@container` or `@json` type reads the value differently.
+    fn check_term_holds(&self, key: &str, compacted: &str, value: &Json) -> Result<(), JsonLdError> {
+        if key != compacted || value.get("@preserve").is_some() {
+            return Ok(());
+        }
+        match self.active.term_definition(key) {
+            Some(def) if !term_holds(&self.active, def, value) => Err(JsonLdError::with_detail(
+                E::InvalidSetOrListObject,
+                format!("the term {key} would change a value of its IRI"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// IRI Compaction against this context (see `context::inverse`'s `compact_iri`),
     /// memoised for the value shapes in [`Shape`].
     fn ciri(&self, iri: &str, value: Option<&Json>, vocab: bool, reverse: bool) -> String {
@@ -596,6 +611,10 @@ impl<'a> Shape<'a> {
                     _ => return None,
                 }
             }
+            // Whether a `@json` term fits depends on the literal itself.
+            if ty == Some("@json") {
+                return None;
+            }
             let lone_str = members.len() == 1 && matches!(v, Json::Str(_));
             return Some(Shape::Value { ty, lang, lone_str });
         }
@@ -701,15 +720,12 @@ fn compact_element(
     let owned = node_ctx(ctx, active_property, element, read, env)?;
     let cur: &Ctx = owned.as_deref().unwrap_or(ctx);
 
-    // step 6: value objects / node references — Value Compaction. Return the result when
-    // it is a scalar, or unconditionally for a @json-typed term (its payload is raw JSON).
+    // step 6: value objects / node references — Value Compaction. The result is a scalar, or
+    // the content of a JSON literal; expansion reads only a scalar as a value here, since the
+    // whole value of a @json term is written without coming through here (step 12.8).
     if element.get("@value").is_some() || element.get("@id").is_some() {
         if let Some(v) = value_compact(cur, active_property, element, read == Read::IndexKey) {
-            let json_mapped = active_property
-                .and_then(|p| cur.active.term_definition(p))
-                .and_then(|d| d.type_mapping())
-                == Some("@json");
-            if v.is_scalar() || json_mapped {
+            if v.is_scalar() && !v.is_null() {
                 return Ok(v);
             }
         }
@@ -718,10 +734,11 @@ fn compact_element(
     // Everything below recurses into this object's members.
     let _nested = budget::nest()?;
 
-    // step 7: a list object under a @list-container term compacts to its bare items.
-    // A bare array reverts no context, so they are read (and compacted) under the
-    // incoming one.
+    // step 7: a list object under a @list-container term compacts to its bare items, unless
+    // it has an @index. A bare array reverts no context, so they are read (and compacted)
+    // under the incoming one.
     if element.is_list_object()
+        && element.get("@index").is_none()
         && term_container(&ctx.active, active_property)
             .iter()
             .any(|c| c == "@list")
@@ -730,7 +747,7 @@ fn compact_element(
         return compact_element(ctx, active_property, list, read, env);
     }
 
-    // A list object outside a @list-container term (one nested in another list) is read
+    // Any other list object nested in a list is read
     // with its items under the enclosing active property, not under @list, so they are
     // compacted that way too (a type coercion on the property applies to them).
     if element.is_list_object() {
@@ -791,7 +808,8 @@ fn compact_element(
                 continue;
             }
             // step 12.2: @type — compact each type against the TYPE-SCOPED context;
-            // array-ness follows the alias's @set container (1.1) or compactArrays.
+            // array-ness follows the alias's @set container (1.1) or compactArrays. A
+            // value object's datatype stays a string, the only form its grammar allows.
             "@type" => {
                 let compacted = match expanded_value {
                     Json::Str(s) => Json::Str(type_term(type_scoped, before_types, s)),
@@ -814,11 +832,12 @@ fn compact_element(
                 } else {
                     "@type".to_string()
                 };
-                let as_array = (env.options.processing_mode == ProcessingMode::JsonLd11
-                    && term_container(&cur.active, Some(&alias))
-                        .iter()
-                        .any(|c| c == "@set"))
-                    || !env.options.compact_arrays;
+                let as_array = element.get("@value").is_none()
+                    && ((env.options.processing_mode == ProcessingMode::JsonLd11
+                        && term_container(&cur.active, Some(&alias))
+                            .iter()
+                            .any(|c| c == "@set"))
+                        || !env.options.compact_arrays);
                 add_value(&mut result, &alias, compacted, as_array);
                 continue;
             }
@@ -833,14 +852,19 @@ fn compact_element(
                 let same_ctx = rev.is_none();
                 let rev: &Ctx = rev.as_deref().unwrap_or(cur);
                 if let Json::Obj(rev_members) = compacted {
+                    // Expansion rejects every keyword inside @reverse, @nest included, so
+                    // nested terms are written unnested here.
+                    let rev_members = rev_members.into_iter().flat_map(|(prop, val)| match val {
+                        Json::Obj(nested) if rev.active.expand_iri(&prop, false, true).as_deref() == Some("@nest") => nested,
+                        val => vec![(prop, val)],
+                    });
                     let mut remaining: Vec<(String, Json)> = Vec::new();
                     for (prop, val) in rev_members {
                         let is_rev = same_ctx && cur.active.term_definition(&prop).is_some_and(|d| d.is_reverse());
                         if is_rev {
-                            let as_array = term_container(&cur.active, Some(&prop))
-                                .iter()
-                                .any(|c| c == "@set")
-                                || !env.options.compact_arrays;
+                            // An index map in an array would read back as a node.
+                            let has = |k: &str| term_container(&cur.active, Some(&prop)).iter().any(|c| c == k);
+                            let as_array = !has("@index") && (has("@set") || !env.options.compact_arrays);
                             add_value(&mut result, &prop, val, as_array);
                         } else if rev.active.term_definition(&prop).is_some_and(|d| d.is_reverse()) {
                             // Inside @reverse a reverse term would read as forward.
@@ -885,6 +909,7 @@ fn compact_element(
         // step 12.7: an empty-array value survives as an empty array under its term.
         if matches!(expanded_value, Json::Arr(a) if a.is_empty()) {
             let iap = cur.ciri(key, Some(expanded_value), true, inside_reverse);
+            cur.check_term_holds(key, &iap, expanded_value)?;
             let nest = nest_target(&mut result, cur, &iap)?;
             add_value(nest, &iap, Json::Arr(Vec::new()), true);
             continue;
@@ -896,9 +921,10 @@ fn compact_element(
             Json::Arr(a) => a.as_slice(),
             other => std::slice::from_ref(other),
         };
-        for item in items {
+        for item in items.iter().flat_map(preserved) {
             // 12.8.1: the item's own term selection (container/type/language aware).
             let iap = cur.ciri(key, Some(item), true, inside_reverse);
+            cur.check_term_holds(key, &iap, item)?;
             let container = term_container(&cur.active, Some(&iap));
             // 12.8.4: array-ness for this term.
             let as_array = container.iter().any(|c| c == "@set")
@@ -924,26 +950,42 @@ fn compact_element(
                 item
             };
 
-            // A @list-container term holds exactly one list. The spec overwrites an
-            // earlier list here; to keep it, a further list on the same property goes
-            // under the absolute IRI as a list object (an error when that spelling does
-            // not expand back to it). Decided before recursing, so each item is
-            // compacted once.
-            let second_list = item_is_list
-                && list_container
+            // Expansion takes the whole value under a @json term as one JSON literal, so the
+            // literal is written as it is, arrays and null included. (Term selection only
+            // offers a @list-container one for a list of one literal; a map container's
+            // entries are read one by one, below.)
+            let json_term = matches!(read, Read::Value)
+                && cur.active.term_definition(&iap).and_then(|d| d.type_mapping()) == Some("@json");
+            let literal = match inner {
+                Json::Arr(list) if item_is_list => list.first(),
+                other => Some(other),
+            };
+            let literal = literal.and_then(|l| l.get("@value")).filter(|_| json_term);
+
+            // A @list-container term holds exactly one list, and a @json term one literal.
+            // The spec overwrites the earlier list and makes one array of the literals; to
+            // keep them, a further one on the same property goes under the absolute IRI as a
+            // list or value object (an error when that spelling does not expand back to it).
+            // Decided before recursing, so each item is compacted once.
+            let second = ((item_is_list && list_container) || literal.is_some())
                 && nest_target(&mut result, cur, &iap)?.get(&iap).is_some();
-            if second_list
+            if second
                 && (cur.active.term_definition(key).is_some()
                     || cur.active.expand_iri(key, false, true).as_deref() != Some(key))
             {
                 return Err(JsonLdError::with_detail(
                     E::InvalidSetOrListObject,
-                    format!("several lists for the @list term {iap}"),
+                    format!("several values for the @list or @json term {iap}"),
                 ));
             }
+            if let (Some(literal), false) = (literal, second) {
+                env.visit()?;
+                nest_target(&mut result, cur, &iap)?.set(&iap, literal.clone());
+                continue;
+            }
             // The property the item is written under: the absolute IRI carries no scoped
-            // context, which could change how the second list's values read back.
-            let property: &str = if second_list { key } else { &iap };
+            // context, which could change how the second item's values read back.
+            let property: &str = if second { key } else { &iap };
 
             // An @id map entry does not repeat the item's @id, which keys the map. The spec
             // takes the entry named by this context's @id alias, but the item's own
@@ -984,7 +1026,7 @@ fn compact_element(
                 && (has("@id") || (has("@index") && simple && plain_index));
             let lone_node = matches!(inner, Json::Arr(a) if a.len() == 1);
             let bare_graph = item_is_graph && filled && has("@graph") && simple && read == Read::Value;
-            let wrapped = (item_is_list && (!list_container || second_list))
+            let wrapped = (item_is_list && (!list_container || second))
                 || (item_is_graph && !graph_entry && !(bare_graph && lone_node));
             let wrapper_ctx = if wrapped { node_ctx(cur, Some(property), item, read, env)? } else { None };
             let wctx: &Ctx = wrapper_ctx.as_deref().unwrap_or(cur);
@@ -1009,7 +1051,7 @@ fn compact_element(
                 if !matches!(compacted_item, Json::Arr(_)) {
                     compacted_item = Json::Arr(vec![compacted_item]);
                 }
-                if list_container && !second_list {
+                if list_container && !second {
                     nest_target(&mut result, cur, &iap)?.set(&iap, compacted_item);
                     continue;
                 }
@@ -1020,9 +1062,9 @@ fn compact_element(
                 if let Some(idx) = item.get("@index") {
                     wrapper.set(&wctx.ciri("@index", None, true, false), idx.clone());
                 }
-                if second_list {
+                if second {
                     check_read(cur, &wrapper, item)?;
-                    add_value(&mut result, key, wrapper, false);
+                    add_value(&mut result, key, wrapper, !env.options.compact_arrays);
                 } else {
                     place_wrapper(&mut result, cur, &iap, container, item, wrapper, as_array)?;
                 }
@@ -1056,6 +1098,10 @@ fn compact_element(
             }
 
             // 12.8.10: plain term entry.
+            if second {
+                add_value(&mut result, key, compacted_item, !env.options.compact_arrays);
+                continue;
+            }
             let nest = nest_target(&mut result, cur, &iap)?;
             add_value(nest, &iap, compacted_item, as_array);
         }
@@ -1270,6 +1316,15 @@ impl Read {
         } else {
             Read::Value
         }
+    }
+}
+
+/// The values that framing filled in as a default, or the item itself. Compaction selects a
+/// term for each of them, like for any other value. A `"@null"` default keeps its wrapper.
+fn preserved(item: &Json) -> &[Json] {
+    match item.get("@preserve") {
+        Some(Json::Arr(values)) if !values.is_empty() && values.iter().all(|v| matches!(v, Json::Obj(_))) => values,
+        _ => std::slice::from_ref(item),
     }
 }
 

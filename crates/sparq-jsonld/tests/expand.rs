@@ -973,3 +973,16 @@ fn relative_vocab_is_accepted_in_1_1_mode() {
              "http://example.com/deep/link": [{"@value": "value"}]}]"#,
     );
 }
+
+#[test]
+fn a_property_scoped_context_may_redefine_protected_terms_around_a_scalar() {
+    let context = r#""@context":{"@version":1.1,"q":{"@id":"http://ex/q","@protected":true},
+        "p":{"@id":"http://ex/p","@context":{"q":"http://ex/other","@language":"en"}}}"#;
+    for value in [r#""v""#, r#"{"@value":"v"}"#] {
+        exp(&format!("{{{context},\"p\":{value}}}"));
+    }
+    assert_eq!(
+        exp(&format!("{{{context},\"p\":\"v\"}}")),
+        json(r#"[{"http://ex/p":[{"@value":"v","@language":"en"}]}]"#)
+    );
+}

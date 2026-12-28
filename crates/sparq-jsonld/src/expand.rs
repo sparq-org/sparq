@@ -236,13 +236,15 @@ fn expand_element(
             if active_property.is_none() || active_property == Some("@graph") {
                 return Ok(None);
             }
-            // step 4.2: apply a property-scoped context, if any.
+            // step 4.2: apply a property-scoped context, if any. It may redefine protected
+            // terms, as in step 8. The text says so only there, but other processors allow
+            // it in both places, and compaction writes such documents.
             let processed;
             let ac = if let Some((sctx, sbase)) = &prop_scoped {
                 processed = active_context.process_scoped(
                     sctx,
                     sbase.as_deref(),
-                    false,
+                    true,
                     true,
                     ctx.loader,
                     ctx.options,

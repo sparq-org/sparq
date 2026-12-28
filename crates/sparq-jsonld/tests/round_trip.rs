@@ -67,6 +67,18 @@ fn assert_lossless(case: &str, input: &str, ctx: &str, opts: &JsonLdOptions) {
     );
 }
 
+/// The same invariant for a context that has no place for some values: an error is right too.
+/// Returns whether there is a compacted form.
+fn assert_lossless_or_error(input: &str, ctx: &str) -> bool {
+    let opts = JsonLdOptions::default();
+    let parsed = |json: &str| Json::parse(json).expect("valid JSON");
+    let ok = compact(&parsed(input), &parsed(ctx), &opts, &NoopLoader).is_ok();
+    if ok {
+        assert_lossless(&format!("{input} under {ctx}"), input, ctx, &opts);
+    }
+    ok
+}
+
 /// The same invariant with the default options.
 fn assert_lossless_default(case: &str, input: &str, ctx: &str) {
     assert_lossless(case, input, ctx, &JsonLdOptions::default());
@@ -191,6 +203,166 @@ fn json_literal_round_trips() {
             "payload":{"b":[1,2,{"c":null}],"a":true}
         }"#,
         r#"{"ex":"http://example.com/","payload":{"@id":"http://example.com/payload","@type":"@json"}}"#,
+    );
+}
+
+/// Expansion takes the whole value under a `@json` term as one literal, so each of these
+/// values either goes under the term exactly as it is, or somewhere else.
+#[test]
+fn json_term_values_round_trip() {
+    let literal = |v: &str| format!(r#"{{"@value":{v},"@type":"@json"}}"#);
+    let indexed = |v: &str| format!(r#"{{"@value":{v},"@type":"@json","@index":"x"}}"#);
+    let payloads = ["1", "null", "[]", "[1]", "[[1],null]", r#"{"@value":1}"#, r#"{"@list":[]}"#];
+
+    let mut values = vec![
+        r#"{"@list":[]}"#.to_string(),
+        format!("{},{},{}", literal("1"), literal("[2]"), literal("[]")),
+        format!(r#"{{"@list":[{},{}]}}"#, literal("1"), literal("[2]")),
+        format!(r#"{{"@list":[{}]}},{{"@list":[{}]}}"#, literal("1"), literal("2")),
+        format!(r#"{{"@list":[{}]}}"#, indexed("1")),
+        format!(r#"{{"@list":[{}],"@index":"x"}}"#, literal("1")),
+    ];
+    for payload in payloads {
+        values.push(literal(payload));
+        values.push(indexed(payload));
+        values.push(format!(r#"{{"@list":[{}]}}"#, literal(payload)));
+    }
+    for value in &values {
+        for container in ["", r#","@container":"@set""#, r#","@container":"@list""#, r#","@container":"@index""#] {
+            for compact_arrays in [true, false] {
+                let mut opts = JsonLdOptions::default();
+                opts.compact_arrays = compact_arrays;
+                assert_lossless(
+                    &format!("{value} under a @json term{container}"),
+                    &format!(r#"[{{"@id":"http://ex/s","http://ex/p":[{value}]}}]"#),
+                    &format!(r#"{{"j":{{"@id":"http://ex/p","@type":"@json"{container}}}}}"#),
+                    &opts,
+                );
+            }
+        }
+    }
+}
+
+/// Values of `http://ex/q`, and the empty array.
+const VALUES: [&str; 28] = [
+    r#"{"@value":"x"}"#,
+    r#"{"@value":1}"#,
+    r#"{"@value":1,"@index":"i"}"#,
+    r#"{"@value":"x","@index":"i"}"#,
+    r#"{"@value":"x","@language":"en"}"#,
+    r#"{"@value":"x","@language":"en","@index":"i"}"#,
+    r#"{"@value":"x","@direction":"rtl"}"#,
+    r#"{"@value":"x","@language":"en","@direction":"rtl"}"#,
+    r#"{"@value":"x","@type":"http://ex/U"}"#,
+    r#"{"@value":[1],"@type":"@json"}"#,
+    r#"{"@value":1,"@type":"@json"}"#,
+    r#"{"@value":"s","@type":"@json"}"#,
+    r#"{"@value":null,"@type":"@json"}"#,
+    r#"{"@value":1,"@type":"@json","@index":"i"}"#,
+    r#"{"@id":"http://ex/b"}"#,
+    r#"{"@id":"http://ex/b","@type":["http://ex/T"],"http://ex/p":[{"@value":1}]}"#,
+    r#"{"http://ex/p":[{"@value":1}]}"#,
+    r#"{"@id":"http://ex/b","@index":"i"}"#,
+    r#"{"http://ex/p":[{"@value":1}],"@index":"i"}"#,
+    r#"{"@list":[]}"#,
+    r#"{"@list":[{"@value":1,"@type":"@json"}]}"#,
+    r#"{"@list":[{"@value":1}]}"#,
+    r#"{"@list":[{"@value":1}],"@index":"i"}"#,
+    r#"{"@list":[{"@list":[],"@index":"i"}]}"#,
+    r#"{"@graph":[{"@id":"http://ex/b","http://ex/p":[{"@value":1}]}]}"#,
+    r#"{"@graph":[{"@id":"http://ex/b"}],"@index":"i"}"#,
+    r#"{"@graph":[{"@id":"http://ex/b"}],"@id":"http://ex/g"}"#,
+    "",
+];
+
+#[test]
+fn a_term_named_by_its_iri_changes_no_value() {
+    // For each container, which of `VALUES` a term named by its own IRI has a place for (`+`).
+    // Under some graph containers the specification's algorithm changes a graph with an @index
+    // or @id (`w`), whatever the name of the term. W3C compact/0079, 0083 and 0088 require it.
+    let all = "++++++++++++++++++++++++++++";
+    let typed = "++++++++------++++++++++++++";
+    let language = "+---+----------------------+";
+    let list = "-------------------+++-+----";
+    let json_map = "+++++++++++++++++++++++++++-";
+    let literal = "---------++++---------------";
+    let none = "----------------------------";
+    for (mapping, fits) in [
+        (r#""@container":"@index""#, all),
+        (r#""@container":"@id""#, all),
+        (r#""@container":"@set""#, all),
+        (r#""@container":"@type""#, typed),
+        (r#""@container":"@type","@type":"@id""#, typed),
+        (r#""@container":"@language""#, language),
+        (r#""@container":"@language","@language":"en""#, language),
+        (r#""@container":"@language","@direction":"rtl""#, "------++-------------------+"),
+        (r#""@container":"@list""#, list),
+        (r#""@container":"@list","@type":"@id""#, list),
+        (r#""@container":"@graph""#, "------------------------+ww+"),
+        (r#""@container":["@graph","@index"]"#, "------------------------++w+"),
+        (r#""@container":["@graph","@id"]"#, "------------------------+w++"),
+        (r#""@type":"@json""#, literal),
+        (r#""@type":"@json","@container":"@set""#, literal),
+        (r#""@type":"@json","@container":"@language""#, literal),
+        (r#""@type":"@json","@container":"@index""#, json_map),
+        (r#""@type":"@json","@container":"@id""#, json_map),
+        (r#""@type":"@json","@container":"@list""#, "--------------------+-------"),
+        (r#""@type":"@json","@container":"@graph""#, none),
+    ] {
+        let mapping = format!(r#"{{"@id":"http://ex/q",{mapping}}}"#);
+        for (value, fits) in VALUES.iter().zip(fits.chars()) {
+            if fits == 'w' {
+                continue;
+            }
+            let input = format!(r#"[{{"@id":"http://ex/a","http://ex/q":[{value}]}}]"#);
+            let own = format!(r#"{{"http://ex/q":{mapping}}}"#);
+            assert_eq!(assert_lossless_or_error(&input, &own), fits == '+', "{input} under {own}");
+            // Under another name, the IRI itself is free for any value.
+            assert_lossless_default(&input, &input, &format!(r#"{{"q":{mapping}}}"#));
+        }
+    }
+}
+
+#[test]
+fn a_term_that_its_scoped_context_makes_json_changes_no_literal() {
+    let ctx = r#"{"q":{"@id":"http://ex/q","@context":{"q":{"@id":"http://ex/q","@type":"@json"}}}}"#;
+    for v in [r#"[{"@value":"q"}]"#, "null", r#"{"a":1}"#, "1"] {
+        let input = format!(
+            r#"[{{"@id":"http://ex/a","http://ex/q":[{{"@value":{v},"@type":"@json"}}]}}]"#
+        );
+        assert_lossless_default(v, &input, ctx);
+    }
+}
+
+#[test]
+fn a_list_keeps_its_items_where_a_scoped_context_defines_its_term_again() {
+    for (outer, scoped) in [
+        ("", r#""@type":"@json""#),
+        (r#""@container":"@list","#, r#""@type":"@json""#),
+        ("", r#""@container":"@list""#),
+        (r#""@container":"@list","#, r#""@container":"@list""#),
+    ] {
+        let ctx = format!(
+            r#"{{"q":{{"@id":"http://ex/q",{outer}"@context":{{"q":{{"@id":"http://ex/q",{scoped}}}}}}}}}"#
+        );
+        for items in [
+            r#"{"@value":[1],"@type":"@json"}"#,
+            r#"{"@value":null,"@type":"@json"},{"@value":1,"@type":"@json"}"#,
+            r#"{"@list":[{"@value":1}],"@index":"i"}"#,
+            r#"{"@list":[{"@list":[],"@index":"i"},{"@value":"x"}]}"#,
+        ] {
+            let input = format!(r#"[{{"@id":"http://ex/a","http://ex/q":[{{"@list":[{items}]}}]}}]"#);
+            assert_lossless_default(&format!("{items} under {ctx}"), &input, &ctx);
+        }
+    }
+}
+
+#[test]
+fn a_reverse_term_with_a_json_type_is_not_used() {
+    assert_lossless_default(
+        "reverse @json term",
+        r#"{"@id":"http://ex/a","@reverse":{"http://ex/q":[{"@id":"http://ex/b"}]}}"#,
+        r#"{"r":{"@reverse":"http://ex/q","@type":"@json"}}"#,
     );
 }
 

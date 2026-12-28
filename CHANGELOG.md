@@ -52,6 +52,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
   operand. (#2895)
+- **sparq-jsonld:** compaction and framing keep JSON literals as they are, also
+  arrays, `null` and those that contain framing keywords, and no longer put another
+  value under a `@json` or `@list` term that would read it differently. A term named
+  by its own IRI leaves no other spelling, so a value that its `@container` or `@json`
+  type can read differently is an error there. Framing with `compactArrays` off writes a
+  missing property as `[]`, no longer as `[["@null"]]`. Value
+  objects always get a string `@type`, and index maps of reverse properties, `@nest`
+  inside `@reverse` and empty lists under reverse terms are written so that they can be
+  read back. Expansion accepts a scalar under a term whose scoped context redefines a
+  protected term.
 
 ## [0.1.10] - 2026-12-28
 
