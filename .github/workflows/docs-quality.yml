@@ -228,6 +228,11 @@ jobs:
       - name: Self-test the typos allow-list (both directions)
         run: bash scripts/tests/test_typos_allowlist.sh
 
+      # The site's unit tests only run on site changes, but renaming a skill or a crate is what
+      # breaks these links. Needs no npm install.
+      - name: Site links to files in this repository
+        run: node --test site/test/repo-links.test.mjs
+
       # ---- former job: internal-links (lychee --offline) ----
       - name: "internal-links (lychee --offline: relative links + anchors)"
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
@@ -640,6 +645,11 @@ jobs:
           python3 scripts/tests/test_release_publish_guard.py
           python3 scripts/tests/test_release_source.py
           python3 scripts/tests/test_release_gui_staging.py
+      # Also fails when a crate starts publishing without a row in the guide's crate table.
+      - name: Self-test publish-strip + published-crate documentation
+        run: |
+          python3 -m pip install --quiet --require-hashes -r .github/requirements/publish-strip.txt
+          python3 scripts/tests/test_publish_strip.py
       # sq-ur7o: every SHA-pinned `taiki-e/install-action` step MUST carry an
       # explicit `with: tool:`. install-action picks the tool from its @<tool> git ref; the
       # code-scanning=0 SHA-pin policy DROPS that selector, so without `with: tool:` the
