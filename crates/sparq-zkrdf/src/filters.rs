@@ -1,7 +1,7 @@
 //! Ordered signed terms and comparison bounds. Different lexical forms and
 //! datatypes must remain distinct as RDF terms even when their values compare equal.
 use crate::range::{Bounds, Kind};
-use crate::{Error, Result};
+use crate::{Error, Profile, Result};
 use oxrdf::{vocab::xsd, Literal, Variable};
 use oxsdatatypes::{Date, DateTime};
 use spargebra::algebra::{Expression as Expr, Function};
@@ -75,7 +75,21 @@ pub(crate) fn number(lit: &Literal) -> Option<(Kind, i64)> {
     }
 }
 
-fn bound(lit: &Literal) -> Option<(Kind, i64)> {
+fn bound(lit: &Literal, profile: Profile) -> Option<(Kind, i64)> {
+    if profile == Profile::TypedMatches
+        && matches!(lit.datatype(), xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
+    {
+        // A public comparison uses the instant, including end-of-day
+        // midnight. The request still binds the original spelling. Signed
+        // slots need the injective representation in timestamp() above.
+        let text = lit.value();
+        if text.get(10..11) != Some("T") || text.starts_with("0000") || text.contains('.') {
+            return None;
+        }
+        let instant = sparq_core::temporal::Timeline::parse_datetime(text)?;
+        let seconds = instant.secs.checked_sub(instant.tz?)?;
+        return Some((Kind::DateTime, seconds.checked_mul(TICKS)?));
+    }
     if let Some((kind, x)) = number(lit) {
         return Some((kind.family(), x));
     }
@@ -101,24 +115,38 @@ fn bound(lit: &Literal) -> Option<(Kind, i64)> {
 
 // A space after the sign can produce a separate unary operator.
 // Parse the signed lexical form as a whole, including i64::MIN.
-fn constant(expr: &Expr, legacy: bool) -> Option<(Kind, i64)> {
+fn constant(expr: &Expr, profile: Profile) -> Option<(Kind, i64)> {
+    let legacy = !profile.is_matches();
     match expr {
         Expr::Literal(lit) if legacy => {
             number(lit).filter(|(kind, _)| matches!(kind, Kind::Integer | Kind::Date))
         }
-        Expr::Literal(lit) => bound(lit),
+        Expr::Literal(lit) => bound(lit, profile),
         Expr::FunctionCall(Function::Custom(iri), args)
             if !legacy && matches!(iri.as_ref(), xsd::INTEGER | xsd::DATE_TIME | xsd::DATE) =>
         {
             let [Expr::Literal(lit)] = args.as_slice() else {
                 return None;
             };
-            if lit.datatype() != xsd::STRING {
+            if lit.datatype() == xsd::STRING {
+                return bound(
+                    &Literal::new_typed_literal(lit.value(), iri.clone()),
+                    profile,
+                );
+            }
+            if profile != Profile::TypedMatches {
                 return None;
             }
-            bound(&Literal::new_typed_literal(lit.value(), iri.clone()))
+            // Check the input facet before widening. Only casts preserving
+            // the integer or UTC instant can use the source bound unchanged.
+            let value = bound(lit, profile)?;
+            match (iri.as_ref(), value.0) {
+                (xsd::INTEGER, Kind::Integer) | (xsd::DATE_TIME, Kind::DateTime) => Some(value),
+                _ => None,
+            }
         }
-        Expr::UnaryMinus(inner) | Expr::UnaryPlus(inner) => {
+        // The first ASK method has no unary operator.
+        Expr::UnaryMinus(inner) | Expr::UnaryPlus(inner) if !profile.is_v1() => {
             let Expr::Literal(lit) = &**inner else {
                 return None;
             };
@@ -141,13 +169,13 @@ fn constant(expr: &Expr, legacy: bool) -> Option<(Kind, i64)> {
 
 pub(crate) fn filters(
     expr: &Expr,
-    legacy: bool,
+    profile: Profile,
     ranges: &mut BTreeMap<Variable, Bounds>,
 ) -> Result<()> {
     let (left, right, lower, strict) = match expr {
         Expr::And(a, b) => {
-            filters(a, legacy, ranges)?;
-            return filters(b, legacy, ranges);
+            filters(a, profile, ranges)?;
+            return filters(b, profile, ranges);
         }
         Expr::Greater(a, b) => (a, b, true, true),
         Expr::GreaterOrEqual(a, b) | Expr::Equal(a, b) => (a, b, true, false),
@@ -161,8 +189,8 @@ pub(crate) fn filters(
         (l, Expr::Variable(v)) => (v, l, !lower),
         _ => return Err(Error::UnsupportedComparison),
     };
-    let (mut kind, x) = constant(literal, legacy).ok_or(Error::UnsupportedComparison)?;
-    if legacy && kind == Kind::Integer {
+    let (mut kind, x) = constant(literal, profile).ok_or(Error::UnsupportedComparison)?;
+    if !profile.is_matches() && kind == Kind::Integer {
         kind = Kind::LegacyInteger;
     }
     let range = ranges.entry(var.clone()).or_insert(Bounds {
@@ -205,7 +233,11 @@ pub(crate) fn filters(
 
 // A type error discards only its mapping. Refuse a comparable numeric or
 // temporal domain for which we cannot prove the requested bounds.
-pub(crate) fn satisfies(lit: &Literal, bounds: Bounds) -> Result<bool> {
+pub(crate) fn satisfies(
+    lit: &Literal,
+    bounds: Bounds,
+    public: impl FnOnce() -> bool,
+) -> Result<bool> {
     if let Some((kind, value)) = number(lit) {
         if bounds.kind == Kind::LegacyInteger {
             if kind == Kind::UnsignedInt {
@@ -214,6 +246,13 @@ pub(crate) fn satisfies(lit: &Literal, bounds: Bounds) -> Result<bool> {
             return Ok(kind == Kind::Integer && (bounds.lo..=bounds.hi).contains(&value));
         }
         return Ok(kind.family() == bounds.kind && (bounds.lo..=bounds.hi).contains(&value));
+    }
+    // A typed VALUES cell or static BIND with no signed occurrence
+    // compares as a query constant. Keep its original term in the row.
+    if matches!(bounds.kind, Kind::DateTime | Kind::Integer) && public() {
+        if let Some((kind, value)) = bound(lit, Profile::TypedMatches) {
+            return Ok(kind == bounds.kind && (bounds.lo..=bounds.hi).contains(&value));
+        }
     }
     let t = lit.datatype();
     let comparable = match bounds.kind {
