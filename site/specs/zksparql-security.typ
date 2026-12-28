@@ -623,7 +623,7 @@ Opening a Pedersen commitment `BP1·m + H·s` to two messages reveals the logari
 ZR6 models each `hash_to_scalar` output as 48 uniform bytes reduced modulo r, so each value has probability at most 2/r. For qH distinct classical inputs a collision has probability at most `qH²/r`. The messages of Table 9 and the integers between two endpoints of Table 14, divided by the factor u, lie in a set of at most 2⁶⁶ scalars. A hashed term meets this set with probability at most `qH·2^67/r`.
 
 + Two accepting runs that differ in the challenge yield the message behind each response `t + m·c`. Equal responses for one label under a common mask therefore give one message. ZR1 assumes that this extraction works jointly for all views and ranges in the Fiat–Shamir proof, with error ε1. It extends the interactive BBS result of @sec-sec-groups.
-+ Extraction gives a valid signature per view under the key at its position, the disclosed scalars, one message per label, and openings of all digits and both range sides.
++ Extraction gives a valid signature per view under the key at its position, the disclosed scalars, one message per label, and openings of all digits and both range sides, or in compact matches of each committed value and its bits.
 + ZR2 bounds forgery by ε2 per key. Without forgery the issuer signed each extracted message list, which has four messages for each of 1–256 lines. Term forms are canonical and the encodings of Table 9 are disjoint, so equal messages mean equal terms outside the hash events above.
 + The digits of a range proof show that the hidden integer M equals `X + δ` and `Y − δ′` with δ and δ′ below 2⁶⁵. A disagreement between the two openings costs εDL. Since δ + δ′ is far below r, the equation `δ + δ′ = Y − X` holds over the integers and M lies between X and Y. For the factor 2, an even M encodes an `xsd:integer` and an odd M an `xsd:unsignedInt`, and the endpoints include both datatypes at the bounds.
 + Replacing placeholders by their extracted terms maps the evaluated triples into the union of the signed graphs. Triple patterns, joins and range checks survive this replacement. For ASK, @sec-sec-containment then gives the contained result `true`. For the matches methods every kept solution maps to a solution of the query on each dataset that contains the views, because the pattern has no operator that requires absence once unmatched `OPTIONAL` parts are dropped.
@@ -667,9 +667,12 @@ Each visible expression reads only IRIs and literals of one solution (F1), which
 that contains the views. An error in place of an argument's value leaves a result unchanged or makes it an error. E1 and E2 therefore only
 remove solutions, and false acceptance (Definition 7) needs the same events as for typed matches.
 
-The aggregated range proof shows two integers d, d′ in 0…2^65−1 with `d=M−X` and `d′=Y−M` modulo r. Both `d+d′` and `Y−X` are below
-`2^66<r`. They are therefore equal, and X≤M≤Y. The points N of the range keys tie each M to the response of its label. The factor β merges the two
-equations with an error of at most 1/r per challenge query.
+The aggregated range proof shows for each key that `M−X` equals, modulo r, a sum of some of its weights. The weights are not negative
+and add up to `d<2^65<r`, so the congruence holds over the integers and `X≤M≤X+d`. The powers `2^0,…,2^(w−2)` give every integer below
+`2^(w−1)`, and the last weight lies in 1…2^(w−1) when `d≥1`, so every integer in 0…d is such a sum. Clipping to the values of Table 14a
+removes only integers that are the hidden integer M of no comparable literal, so the proved literals are those of the interval.
+The points N of the range keys tie each M to the response of its label. The factor β merges the two equations with an error of at
+most 1/r per challenge query.
 
 #cite("BULLETPROOFS") proves completeness, special honest-verifier zero knowledge and witness-extended emulation under the
 discrete logarithm assumption for its interactive aggregated range proof. Its Fiat–Shamir form is simulation-extractable in the random oracle

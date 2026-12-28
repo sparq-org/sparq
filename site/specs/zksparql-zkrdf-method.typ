@@ -328,7 +328,7 @@ N denotes the request's `maxResultSize`.
   [3],[Pair comparisons between solutions with equal projections],[N(N−1)/2],[Check Multiplicity],
   [4],[Received length of MP and length of its canonical encoding, in bytes],[`maxPresentationBytes`],[Parse, `Prove`],
   [5],[SELECT rows or CONSTRUCT triples],[N],[Build Answer],
-  [6],[Range keys per proof in compact matches],[252],[Parse, `Prove`],
+  [6],[Positions W of the aggregated range proof in compact matches],[2^15],[Prove Ranges, Verify Ranges],
 )
 
 #rid("ZKRDF-11") Each component in Table 6 MUST test the limit and MUST fail when the quantity exceeds
@@ -1028,19 +1028,31 @@ digits per side and returns the transcript, lower side first.
 == Aggregated range proof <sec-zkrdf-aggregate>
 
 Compact matches replaces Init, Finish and Verify Range Proof by one #dfn[aggregated range proof] for all k range keys, after
-#cite("BULLETPROOFS") §4.3. The key at position j, from 0 to k−1, has the ends `X_j` and `Y_j`, the factor `u_j` and the hidden integer
-`M_j` of Table 14. The proof shows that `M_j−X_j` and `Y_j−M_j` lie in 0…2^65−1. The notation `⟨·,·⟩` is the dot product of two vectors.
+#cite("BULLETPROOFS") §4.3. The key at position j, from 0 to k−1, has an interval, the factor `u_j` and the hidden integer `M_j` of Table 14.
+The proof shows that `M_j−X_j` is a sum of some of the key's weights, for the span `(X_j,d_j)` of its interval. The notation `⟨·,·⟩` is the
+dot product of two vectors.
 
 #rid("ZKRDF-45") For compact matches P MUST produce the aggregated range proof by Prove Ranges, and V MUST check it by Verify Ranges.
 
-*Table 14a. Constants of the aggregated range proof*
+*Compute Span* takes an interval `(K,lo,hi)`.
+
++ Set `a=max(lo,least)` and `b=min(hi,greatest)` with the values of K in Table 14a. Fail if `a>b`.
++ Let X and Y be the ends of Table 14 for `(K,a,b)`, except that `Y=2*n(b)` if K is integer and b lies outside 0…2^32−1. Return the
+  #dfn[span] `(X,Y−X)`.
+
+Key j has `w_j` #dfn[positions], the number of binary digits of `d_j`, or 1 if `d_j=0`. Its #dfn[weights] are `2^0,…,2^(w_j−2)` and then
+`d_j−2^(w_j−1)+1`, so a key with `d_j=0` has one position of weight 0. The keys occupy `W=w_0+…+w_(k−1)` positions in order: weight t of
+key j, counted from 0, is at position `o_j+t` with `o_j=w_0+…+w_(j−1)`. The vectors have length p, the least power of two that is at least W, or 0 if k=0.
+Positions W to p−1 are #dfn[padding]. Let `q=log2(p)`.
+
+*Table 14a. Constants of the aggregated range proof.* Every comparable literal of a kind has a value from least to greatest.
 
 #compact[
 #table(columns: (1fr,2.4fr),
   table.header([Item],[Value]),
-  [Bits per value],[65, for every key and side],
-  [Positions p],[0 if k=0, otherwise the least power of two that is at least 130k],
-  [Rounds q],[`log2(p)`],
+  [Values of kind integer],[least −2^63, greatest 2^63−1],
+  [Values of kind date],[least −719162, greatest 2932896],
+  [Values of kind dateTime],[least `−62135647200*4096`, greatest `253402351199*4096+4095`],
   [Tag `gdst`],[`SPARQ_ZKRDF_MATCHES_COMPACT_V1_BULLETPROOFS_`#dbr`BLS12381G1_XMD:SHA-256_SSWU_RO_`],
   [Vector generators, i from 0 to p−1],[`Gv[i]=hash_to_curve_g1("G" ‖ I2OSP(i,4), gdst)`, `Hv[i]=hash_to_curve_g1("H" ‖ I2OSP(i,4), gdst)`],
   [Generator U],[`hash_to_curve_g1("U", gdst)`],
@@ -1062,11 +1074,11 @@ Compact matches replaces Init, Finish and Verify Range Proof by one #dfn[aggrega
 )
 ]
 
-*Compute Range Challenges* takes `public` of Compute Challenge step 1, the transcripts t_1…t_n of the signature proofs in view order, the ends
-and kinds of all range keys, the members of `range_proof` and one point `N_j` per key.
+*Compute Range Challenges* takes `public` of Compute Challenge step 1, the transcripts t_1…t_n of the signature proofs in view order, the
+kinds and spans of all range keys, the members of `range_proof` and one point `N_j` per key.
 
-+ Set `T=public ‖ frame(t_1) ‖ … ‖ frame(t_n) ‖ I2OSP(k,8) ‖ I2OSP(65,8) ‖ I2OSP(p,8)`.
-+ For each key in order append its kind byte and `ser(X_j) ‖ ser(Y_j) ‖ ser(V_j) ‖ ser(N_j)`, with the ends as scalars.
++ Set `T=public ‖ frame(t_1) ‖ … ‖ frame(t_n) ‖ frame(gdst) ‖ ser(BP1) ‖ ser(H) ‖ ser(U) ‖ I2OSP(k,8) ‖ I2OSP(p,8)`.
++ For each key in order append its kind byte and `ser(X_j) ‖ ser(d_j) ‖ ser(V_j) ‖ ser(N_j)`, with `X_j` and `d_j` as scalars.
 + If k=0, return `c=ch("C_")`.
 + Append `ser(A) ‖ ser(S)`. Set `y=ch("Y_")` and `z=ch("Z_")`.
 + Append `ser(T1) ‖ ser(T2)`. Set `x=ch("X_")`.
@@ -1074,29 +1086,32 @@ and kinds of all range keys, the members of `range_proof` and one point `N_j` pe
 + For i from 1 to q append `ser(L_i) ‖ ser(R_i)` and set `v_i=ch("U_")`.
 + Append `ser(a) ‖ ser(b)`. Set `c=ch("C_")` and `β=ch("WEIGHT_")`.
 
-Three vectors depend on these values. `λ[65m+n]=z^(2+m)*2^n` for m from 0 to 2k−1 and n from 0 to 64, and λ is 0 at the remaining
-positions, which pad the vector. `f_j=z^(2+2j)−z^(3+2j)`. `s[i]` is the product over j from 1 to q of `v_j` if the binary digit of i at
-2^(q−j) is 1, and of `v_j^−1` otherwise.
+`λ[o_j+t]` is `z^(2+j)` times weight t of key j, and λ is 0 at padding positions. `s[i]` is the
+product of the `v_j`, for j from 1 to q, at which the binary digit of i at 2^(q−j) is 1, and 1 if there is none. π is the product of
+all `v_j`.
 
 *Verify Ranges* takes the range keys with their intervals, `range_proof`, the inputs t_1…t_n and `public`, the proof challenge c and, for each
 key, the response `z_j` of its label.
 
-+ If k=0, require `range_proof` to be absent. Otherwise require k≤252, q rounds and non-identity points in all members.
++ If k=0, require `range_proof` to be absent. Otherwise compute the span of each key, apply Table 6 row 6, and require q rounds and
+  non-identity points in all members.
 + Set `N_j=BP1*(u_j*z_j)+H*h_j−V_j*c`. Run Compute Range Challenges and require its result c to equal the proof challenge. Return if k=0.
-+ Set `δ=(z−z^2)*Σ_i y^i−(2^65−1)*Σ_m z^(3+m)+Σ_j (Y_j*z^(3+2j)−X_j*z^(2+2j))`, with i from 0 to p−1, m from 0 to 2k−1 and j from 0 to k−1.
++ Set `δ=(z−z^2)*Σ_i y^i−Σ_j z^(2+j)*(X_j+z*d_j)`, with i from 0 to p−1 and j from 0 to k−1.
 + Compute the points and require `D2+D1*β` to be the identity.
   ```
-  D1 = BP1*(t-δ) + H*tau - T1*x - T2*x^2 - Σ_j V_j*f_j
-  D2 = A + S*x - H*mu + U*(g*(t-a*b)) + Σ_i (L_i*v_i^2 + R_i*v_i^-2)
-       - Σ_i Gv[i]*(z + a*s[i]) + Σ_i Hv[i]*(z + y^-i*(λ[i] - b*s[p-1-i]))
+  D1 = BP1*(t-δ) + H*tau - T1*x - T2*x^2 - Σ_j V_j*z^(2+j)
+  D2 = A + S*x - H*mu + U*(g*(t-a*b)) + Σ_i (L_i*v_i + R_i*v_i^-1)
+       - Σ_i Gv[i]*(z + a*s[i]) + Σ_i Hv[i]*(z + y^-i*(λ[i] - b*s[p-1-i]/π))
   ```
 
-*Prove Ranges* takes the hidden integers and, for each key, the mask `t_j` of its label. It requires `k≤252` and `X_j≤M_j≤Y_j`. Every scalar and vector
-that it draws is random (#rref("ZKRDF-14")). It evaluates each challenge when Compute Range Challenges defines it.
+*Prove Ranges* takes the hidden integers and, for each key, the mask `t_j` of its label. It computes the spans, applies Table 6 row 6 and
+requires `X_j≤M_j≤X_j+d_j`. Every scalar and vector entry that it draws is random (#rref("ZKRDF-14")). It evaluates each challenge when
+Compute Range Challenges defines it.
 
 + Draw `γ_j` and `η_j`. Set `V_j=BP1*M_j+H*γ_j` and `N_j=BP1*(u_j*t_j)+H*η_j`. If k=0, compute c and return.
-+ Set `aL[65m+n]` to the binary digit at 2^n of `M_j−X_j` for m=2j and of `Y_j−M_j` for m=2j+1, and to 0 at padding positions. Set
-  `aR[i]=aL[i]−1`. Draw α, σ, τ1, τ2 and the vectors sL and sR.
++ For each key let `e=M_j−X_j`, and let ℓ be 1 if `e≥2^(w_j−1)` and 0 otherwise. Set `aL[o_j+w_j−1]=ℓ`, and `aL[o_j+t]` for t below
+  `w_j−1` to the binary digit at 2^t of `e−ℓ*(d_j−2^(w_j−1)+1)`. Set aL to 0 at padding positions and `aR[i]=aL[i]−1`. Draw α, σ, τ1,
+  τ2 and the entries of sL and sR below W, and set their other entries to 0.
 + Compute the values up to `tau`, where l and r are vectors of length p.
   ```
   A   = H*α + Σ_i (Gv[i]*aL[i] + Hv[i]*aR[i])
@@ -1110,14 +1125,15 @@ that it draws is random (#rref("ZKRDF-14")). It evaluates each challenge when Co
   r   = r0 + r1*x
   t   = ⟨l,r⟩
   mu  = α + σ*x
-  tau = τ2*x^2 + τ1*x + Σ_j f_j*γ_j
+  tau = τ2*x^2 + τ1*x + Σ_j z^(2+j)*γ_j
   ```
-+ Let G be Gv and let `J[i]=Hv[i]*y^−i`. For i from 1 to q split l, r, G and J into halves with the indices 1 and 2 and compute
++ Let G be Gv and let `J[i]=Hv[i]*y^−i`. For i from 1 to q split l, r, G and J into a lower half with index 1 and an upper half with
+  index 2, and compute
   ```
   L_i = Σ G2*l1 + Σ J1*r2 + U*(g*⟨l1,r2⟩)
   R_i = Σ G1*l2 + Σ J2*r1 + U*(g*⟨l2,r1⟩)
-  l = l1*v_i + l2*v_i^-1        r = r1*v_i^-1 + r2*v_i
-  G = G1*v_i^-1 + G2*v_i        J = J1*v_i + J2*v_i^-1
+  l = l1 + l2*v_i^-1        r = r1 + r2*v_i
+  G = G1 + G2*v_i           J = J1 + J2*v_i^-1
   ```
 + Set a and b to the single entries of l and r. Obtain c and set `h_j=η_j+c*γ_j`.
 
@@ -1400,8 +1416,9 @@ The issuer uses the secret key whose 32 bytes all equal 0x07. The example line i
 The date has value 7306 and message 27670116110564334731. The literal `"2026-12-24T12:00:00Z"^^xsd:dateTime`
 has `s=1798113600`, value 7365073306440 and message 46116867549347185481.
 
-The aggregated range proof has these constants. The last row is the proof challenge for k=0 and a T that starts with 32 zero bytes and
-contains no `frame`.
+The interval `(integer,18,65)` has the span `(2^64+38,95)`, 7 positions and the weights 1, 2, 4, 8, 16, 32 and 32. The aggregated range
+proof has these constants. The last row is the proof challenge for k=0 when `public` consists of 32 zero bytes and no signature transcript
+precedes `frame(gdst)`.
 
 #compact(size: 8pt)[
 #table(columns: (auto,1fr),
@@ -1409,7 +1426,7 @@ contains no `frame`.
   [`Gv[0]`],[`a1683b7181ba881798268dec065f645b`#dbr`fcf0ae73851f03a68b849e3bbc1edce8`#dbr`f684780c6dc27fc827a06089ec566c38`],
   [`Hv[0]`],[`8fc31aa25161b9c639abf0ac6c2d3296`#dbr`f715ab806a565b67ea019f2caab27890`#dbr`543030f180a6955ff3905f1cfaa35bcb`],
   [`U`],[`a6ebf343fa66839a13a82b37567dfb5a`#dbr`ac72aa1e9e5906f19c4a1867cc8893e4`#dbr`75898f8334045b4eb43b4462547c333d`],
-  [`c`],[`38125c494af6c75d32de2656ed8a70d2`#dbr`093071de3699ad816cc6d577e75bd707`],
+  [`c`],[`09cd3d432b06a8596b726df179ea2e33`#dbr`1ebf8cf87d78cc4f5e7b089420bb1e3c`],
 )
 ]
 
