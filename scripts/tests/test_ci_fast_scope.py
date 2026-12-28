@@ -403,6 +403,18 @@ class Wiring(unittest.TestCase):
         self.assertEqual(step["env"], {"FILTERSET": "${{ steps.plan.outputs.filterset }}"})
         self.assertIn('-E "$FILTERSET"', step["run"])
 
+    def test_nothing_swallowed_runs_before_a_step_that_gates(self):
+        """A `continue-on-error` step that failed is recorded `conclusion: success`, so
+        the steps after it still run — but that is the ONLY thing standing between a
+        swallowed failure and a green check with no tests. The one swallowed step here is
+        the non-blocking formatter, and it comes after everything that gates."""
+        steps = self.gate["steps"]
+        swallowed = [i for i, s in enumerate(steps) if s.get("continue-on-error")]
+        gating = [i for i, s in enumerate(steps)
+                  if re.search(r"cargo (clippy|nextest|test|run|doc) ", str(s.get("run", "")))]
+        self.assertTrue(swallowed and gating)
+        self.assertGreater(min(swallowed), max(gating))
+
     def test_the_saml_leg_excludes_the_slow_list_from_the_same_one_table(self):
         """It has no filterset of its own, and under `--profile ci` nothing else would
         keep the real-process binaries out of a multi-threaded nextest run."""

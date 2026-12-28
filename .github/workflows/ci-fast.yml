@@ -163,15 +163,6 @@ jobs:
       - name: clippy (deny warnings, LWS server with the SAML suite)
         if: steps.plan.outputs.lws_saml == 'true'
         run: cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
-      # Informational: `cargo fmt --all -- --check` FAILS on main today (the deferred
-      # one-time workspace reformat has not landed — see rustfmt.toml and ci.yml's lint
-      # job). Flip to gating (drop continue-on-error) once that reformat merges.
-      - name: rustfmt (non-blocking until the workspace reformat lands)
-        if: steps.plan.outputs.rust == 'true'
-        continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
-        run: |
-          cargo fmt --version
-          cargo fmt --all -- --check
 
       # --- the W3C ratchet: unchanged command, unchanged floor ----------------------
       # It keys on the REVERSE CLOSURE in both tiers, so an engine change still runs it.
@@ -333,6 +324,20 @@ jobs:
           cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --features phase-cycles
           cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --all-features
           python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"
+
+      # LAST of the gate's own steps, deliberately. `cargo fmt --all -- --check` FAILS on
+      # main today (the deferred one-time workspace reformat has not landed — see
+      # rustfmt.toml and ci.yml's lint job), so this is the one swallowed step here; put
+      # before the test legs, a swallowed failure would make every later step's implicit
+      # `success()` the only thing standing between a formatting nit and a green check
+      # with no tests run. Flip to gating (drop continue-on-error) once that reformat
+      # merges, and it can move back up.
+      - name: rustfmt (non-blocking until the workspace reformat lands)
+        if: steps.plan.outputs.rust == 'true'
+        continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
+        run: |
+          cargo fmt --version
+          cargo fmt --all -- --check
 
       # --- main / merge_group / dispatch: report the per-job layout's verdict ---------
       # The complement of the `role == 'gate'` conditions above, so exactly one of the
