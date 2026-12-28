@@ -41,13 +41,14 @@
 #  C5: a job that is NOT in the registry gates, so nothing in it may discard a failure
 #      without a `swallow-ok: <reason>` comment on the same line or directly above:
 #      `continue-on-error:` with any value but `false`; in a `run:` body, a command
-#      followed by `|| true`, `|| :`, `|| echo …`, `|| printf …`, `|| exit 0`, or a
-#      `|| { … }` / `|| ( … )` group that neither exits non-zero nor sets a variable,
-#      unless every command it covers only prints, tests or cleans up (QUIET_COMMANDS);
+#      followed by `|| true`, `|| :`, `|| echo …`, `|| printf …`, `|| sleep …`, `|| exit 0`,
+#      `|| return 0`, or a `|| { … }` / `|| ( … )` group that neither exits non-zero,
+#      sets a variable nor continues a loop (quoted text does not count), unless every command it covers only prints, tests or cleans up (QUIET_COMMANDS);
 #      and `set +e` with no later read of `$?` or `PIPESTATUS`. Command substitutions
 #      are not covered: their output, not their status, is what the script goes on to use.
 #      NOT detected: `if ! cmd; then echo …; fi`; a command after `set +e` whose status
-#      is not the one read; `cmd | tee log` in a step without `pipefail`.
+#      is not the one read; `cmd | tee log` in a step without `pipefail`; a command inside
+#      `for … done || true`; `|| <any other command that succeeds>`.
 #
 #  C6: an unquoted `name:` must not contain ` #`. YAML ends the scalar there, so GitHub
 #      shows, and every by-name check sees, a truncated name.
@@ -326,10 +327,15 @@ def find_gate_scripts_in_block(block_text: str,
 
 SWALLOW_OK_RE = re.compile(r"#.*\bswallow-ok: *\S")
 CONTINUE_ON_ERROR_RE = re.compile(r"^\s*(?:- )?continue-on-error:\s*(?!false\b)\S")
-SWALLOW_RE = re.compile(r"\|\|\s*(true\b|:(?=\s|$)|echo\b|printf\b|exit 0\b|[{(].*)")
+SWALLOW_RE = re.compile(
+    r"\|\|\s*(true\b|:(?=\s|$)|echo\b|printf\b|sleep\b|(?:exit|return) 0\b"
+    r"|\{(?=\s|$).*?(?:[;\s]\}|$)|\(.*)"
+)
 # In a `|| { … }` group: fails the step, leaves the loop's item to the next, or records it.
-GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\bfalse\b|[{(;]\s*\w+=")
-SET_PLUS_E_RE = re.compile(r"set \+(?:\w*e\w*\b|o errexit)")
+GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\b(?:false|continue)\b|[{(;]\s*\w+=")
+# Message text; a string that starts with `$` stays, because `exit "$rc"` handles the failure.
+MESSAGE_RE = re.compile(r""""(?!\$)[^"]*"|'[^']*'""")
+SET_PLUS_E_RE = re.compile(r"set (?:-\w+ )*\+(?:\w*e\w*\b|o errexit)")
 # Commands whose failure loses nothing but output or cleanup, or is itself the answer.
 QUIET_COMMANDS = frozenset(
     "[ [[ cat command df done echo find grep head kill ls pkill printf read rm sed tail test tr".split()
@@ -351,7 +357,7 @@ def discards_failure(command: str) -> bool:
     if re.match(r"(?:export |local |readonly )?\w+=\"?\$\(", command):
         return False
     return any(
-        not GROUP_HANDLES_RE.search(swallow.group(1)) and not _is_quiet(command[: swallow.start()])
+        not GROUP_HANDLES_RE.search(MESSAGE_RE.sub('""', swallow.group(1))) and not _is_quiet(command[: swallow.start()])
         for swallow in SWALLOW_RE.finditer(command)
     )
 
@@ -914,6 +920,17 @@ def _swallow_cases() -> int:
         ("unclosed group", step("cargo test || {", "  echo no"), 1),
         ("group over several lines", step("cargo test || {", "  echo no", "  exit 0", "}"), 1),
         ("group that only prints", step('./fetch.sh || { echo "WARN"; }'), 1),
+        ("group whose message mentions the exit code",
+         step('cargo test || { echo "::warning::failed (exit $?)"; }'), 1),
+        ("group whose message sounds handled",
+         step("cargo test || { echo 'x returned false; rc=1'; }"), 1),
+        ("group that exits with a quoted status", step('cargo test || { echo x; exit "$rc"; }'), 0),
+        ("group that ends in false", step("cargo test || { echo x; false; }"), 0),
+        ("group that takes the next item", step("curl x || { echo retry; continue; }"), 0),
+        ("a group behind one that fails", step("a || { exit 1; }; b || { echo no; }"), 1),
+        ("|| return 0", step("cargo test || return 0"), 1),
+        ("|| sleep", step("cargo test || sleep 1"), 1),
+        ("a JavaScript default", step("node -e 'f(r.x || {})'"), 0),
         ("subshell group", step("cargo test || (echo no; exit 0)"), 1),
         ("|| printf", step("cargo test || printf no"), 1),
         ("group that fails", step("cargo test || {", '  echo "::error::x"', "  exit 1", "}"), 0),
@@ -934,6 +951,7 @@ def _swallow_cases() -> int:
         ("waiver covers one command", step("# swallow-ok: why", "a || true", "b || true"), 1),
         ("set +e, status never read", step("set +e", "cargo test", "echo done"), 1),
         ("set +eu", step("set +eu", "cargo test"), 1),
+        ("set -u +e", step("set -u +e", "cargo test"), 1),
         ("set +o errexit", step("set +o errexit", "cargo test"), 1),
         ("set +u", step("set +u", "cargo test"), 0),
         ("set +e, status read", step("set +e", "cargo test", "rc=$?"), 0),

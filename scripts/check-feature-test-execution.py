@@ -48,6 +48,8 @@
 #     on are not credited, so such a test needs its own executor.
 #   - An `#[ignore]`d test and a test for another operating system count as run by any
 #     executor that compiles their features.
+#   - A gate given through ``cfg_attr`` is not read.
+#   - A command after a waived ``set +e`` still counts as an executor.
 #
 # USAGE
 #   python3 scripts/check-feature-test-execution.py --check
@@ -355,6 +357,7 @@ def workflow_commands(workflow_dir: Path, registry: dict) -> list[tuple[str, str
                     step.get("working-directory") or dirs[0] or dirs[1] or "."
                 )
                 run = str(step.get("run") or "").replace("\\\n", " ")
+                run = re.sub(r"\|\|\s*\n\s*", "|| ", run)
                 run = re.sub(
                     r"\$\{?(\w+)\}?", lambda m: str(env.get(m.group(1), m.group(0))), run
                 )

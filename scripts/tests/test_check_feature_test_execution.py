@@ -304,6 +304,14 @@ class TestModuleTreeSurface(TreeCase):
                 self.leg("f")
                 self.assertEqual(self.findings(), [])
 
+    def test_nested_gates_must_all_hold(self):
+        self.write("crates/c/src/lib.rs",
+                   '#[cfg(feature = "f")] mod a { #[cfg(feature = "g")] mod b { #[test] fn t() {} } }')
+        for leg, findings in (("f", 1), ("g", 1), ("f,g", 0)):
+            with self.subTest(leg):
+                self.leg(leg)
+                self.assertEqual(len(self.findings()), findings)
+
     def test_a_leg_covers_what_its_features_imply(self):
         self.write("crates/c/Cargo.toml", '[package]\nname = "c"\n[features]\na = ["f"]\nf = []\n')
         self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
@@ -499,6 +507,15 @@ class TestWorkflowExecutors(TreeCase):
             '{"jobs": {"x": {"workflow": "w.yml", "job_id": "gate"}}}',
         )
         self.assertFalse(self.covered(line))
+
+    def test_a_failure_discarded_on_the_next_line(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        for tail, runs in (("", True), (" ||\n          true", False)):
+            with self.subTest(tail):
+                self.write(".github/workflows/w.yml",
+                           "on: push\njobs:\n  j:\n    steps:\n      - run: |\n"
+                           "          cargo test -p c --features f" + tail + "\n")
+                self.assertEqual(self.findings() == [], runs)
 
     def test_steps_and_jobs_that_cannot_fail_the_run(self):
         self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
