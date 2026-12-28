@@ -83,10 +83,28 @@ fn filter_string_probes_and_iri_membership_keep_term_identity() {
     assert_eq!(result.rows[2][1], None);
 }
 
+// Keep the original flat-program coverage, then check exactly which rows
+// BIND can now resolve before the program runs.
+fn bind_differential(graph: &Graph, query: &str, runs: usize, resolved: usize) -> QueryResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    borrowed::DISABLED.set(true);
+    let result = differential(graph, query, runs);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        borrowed::DISABLED.set(false);
+        let direct = differential(graph, query, runs - resolved);
+        assert_eq!(direct.vars, result.vars);
+        assert_eq!(direct.rows, result.rows);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = resolved;
+    result
+}
+
 #[test]
 fn bind_preserves_lexicals_and_exact_cached_comparisons() {
     let g = Graph::new();
-    let result = differential(
+    let result = bind_differential(
         &g,
         r#"
         PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -95,6 +113,7 @@ fn bind_preserves_lexicals_and_exact_cached_comparisons() {
         WHERE { VALUES ?x { "01"^^xsd:integer 1 9007199254740993 "NaN"^^xsd:double UNDEF } }
     "#,
         25,
+        2, // Copy and STR of the inline integer.
     );
     assert_eq!(result.rows[0][0], result.rows[0][1]);
     assert_eq!(
@@ -258,7 +277,7 @@ fn parallel_filter_and_bind_share_one_program_per_operator() {
 #[test]
 fn decline_before_evaluating_any_row() {
     let g = Graph::new();
-    differential(&g, "SELECT (STR(?x) AS ?v) WHERE { VALUES ?x { 1 2 } }", 2);
+    bind_differential(&g, "SELECT (STR(?x) AS ?v) WHERE { VALUES ?x { 1 2 } }", 2, 2);
     for expr in [
         "CONCAT(1, <urn:must-not-run>())",
         "SUBSTR(1, <urn:must-not-run>())",

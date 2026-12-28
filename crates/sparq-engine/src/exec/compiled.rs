@@ -2036,8 +2036,8 @@ pub(super) fn cmp_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((left, right)) = borrowed_strings(graph, row, a, c) {
-        return Ok(Value::Bool(f(left.cmp(right))));
+    if let Some((left, right)) = borrowed::strings(graph, row, a, c) {
+        return Ok(Value::Bool(f(left.cmp(&right))));
     }
     let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
     Ok(relational_value(&x, &y, arith, f))
@@ -2145,7 +2145,7 @@ pub(super) fn equal_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(eq) = borrowed_equality(graph, row, a, c) {
+    if let Some(eq) = borrowed::equal(graph, row, a, c) {
         return Ok(Value::Bool(eq));
     }
     let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
@@ -2153,6 +2153,53 @@ pub(super) fn equal_compiled(
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
     })
+}
+
+/// The number that a stored term or a constant stands for, read without building the term.
+/// The outer `None` is another kind of operand, the inner one not a number.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_number(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Option<Num>> {
+    if !borrowed::enabled() {
+        return None;
+    }
+    match e {
+        CompiledExpr::Var(Some(c)) if dict::is_inline(row[*c]) => {
+            Some(Some(Num::Int((row[*c] - dict::INLINE_BASE).into())))
+        }
+        CompiledExpr::Var(_) => Some(match graph.dict().term_parts(stored_operand(row, e)?) {
+            dict::TermParts::Lit { value, datatype, lang: None } => Num::of_parts(value, datatype),
+            dict::TermParts::Triple(_) => return None,
+            _ => None,
+        }),
+        CompiledExpr::Literal(l, _) => Some(numeric_capacity::operand(l)),
+        _ => None,
+    }
+}
+
+/// An operand of an arithmetic operator.
+fn number_compiled(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &CompiledExpr,
+) -> Result<Option<Num>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(number) = stored_number(graph, row, e) {
+        return Ok(number);
+    }
+    Ok(as_numeric(&eval_compiled(graph, local, b, row, e)?))
+}
+
+/// Whether the function makes no difference between a numeric term and its number.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_a_number(f: &spargebra::algebra::Function, args: usize) -> bool {
+    use spargebra::algebra::Function as F;
+    match f {
+        F::Abs | F::Ceil | F::Floor | F::Round => true,
+        F::Custom(name) => args == 1 && XsdCast::from_iri(name.as_ref()).is_some(),
+        _ => false,
+    }
 }
 
 pub(super) fn arith_compiled(
@@ -2164,8 +2211,16 @@ pub(super) fn arith_compiled(
     c: &CompiledExpr,
     op: ArithOp,
 ) -> Result<Value, String> {
-    let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
-    Ok(match (as_numeric(&x), as_numeric(&y)) {
+    // Under capacity limits, evaluate both operands before converting either.
+    // A failure on the right must precede a conversion failure on the left.
+    let (x, y) = if cfg!(target_arch = "wasm32") || budget::evaluation_capacity_active() {
+        let x = eval_compiled(graph, local, b, row, a)?;
+        let y = eval_compiled(graph, local, b, row, c)?;
+        (as_numeric(&x), as_numeric(&y))
+    } else {
+        (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?)
+    };
+    Ok(match (x, y) {
         (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
         _ => Value::Error,
     })
@@ -2234,8 +2289,8 @@ pub(super) fn eval_compiled(
         Divide(a, c) => arith_compiled(graph, local, b, row, a, c, ArithOp::Div),
         UnaryPlus(a) => Ok(unary_plus(eval_compiled(graph, local, b, row, a)?)),
         UnaryMinus(a) => {
-            let v = eval_compiled(graph, local, b, row, a)?;
-            Ok(as_numeric(&v).and_then(|n| numeric_capacity::unary(n, Num::neg)).map(Value::Num).unwrap_or(Value::Error))
+            let v = number_compiled(graph, local, b, row, a)?;
+            Ok(v.and_then(|n| numeric_capacity::unary(n, Num::neg)).map(Value::Num).unwrap_or(Value::Error))
         }
         If(cond, t, f) => match ebv3(&eval_compiled(graph, local, b, row, cond)?, local.ebv_semantics) {
             Some(true) => eval_compiled(graph, local, b, row, t),
@@ -2252,6 +2307,10 @@ pub(super) fn eval_compiled(
             Ok(Value::Unbound)
         }
         In(a, list) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(found) = borrowed::any_equal(graph, row, a, list) {
+                return Ok(Value::Bool(found));
+            }
             let x = eval_compiled(graph, local, b, row, a)?;
             let mut errored = false;
             for c in list {
@@ -2264,9 +2323,23 @@ pub(super) fn eval_compiled(
             }
             Ok(if errored { Value::Error } else { Value::Bool(false) })
         }
-        FunctionCall(f, args) => eval_function_inner(graph, local, b, f, args.len(), |i| {
-            eval_compiled(graph, local, b, row, &args[i])
-        }),
+        FunctionCall(f, args) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(v) = borrowed::call(graph, row, f, args) {
+                return Ok(v);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let as_number = takes_a_number(f, args.len());
+            eval_function_inner(graph, local, b, f, args.len(), |i| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if as_number {
+                    if let Some(Some(n)) = stored_number(graph, row, &args[i]) {
+                        return Ok(Value::Num(n));
+                    }
+                }
+                eval_compiled(graph, local, b, row, &args[i])
+            })
+        }
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
     }
 }
@@ -3067,48 +3140,10 @@ pub(super) fn value_to_id_readonly(graph: &Graph, local: &LocalVocab, v: &Value)
 
 /// Only the dictionary range can be decoded as borrowed record parts.
 #[cfg(not(target_arch = "wasm32"))]
-fn stored_operand(row: &[Id], expr: &CompiledExpr) -> Option<Id> {
+pub(super) fn stored_operand(row: &[Id], expr: &CompiledExpr) -> Option<Id> {
     let CompiledExpr::Var(Some(col)) = expr else {
         return None;
     };
     let id = row[*col];
     (id != NO_ID && !dict::is_inline(id) && !is_local(id)).then_some(id)
-}
-
-/// Plain strings have the same lexical comparison in equality and ordering.
-/// Other literal families need the typed evaluator, including language tags.
-#[cfg(not(target_arch = "wasm32"))]
-fn borrowed_strings<'a>(
-    graph: &'a Graph,
-    row: &[Id],
-    a: &'a CompiledExpr,
-    c: &'a CompiledExpr,
-) -> Option<(&'a str, &'a str)> {
-    let text = |expr: &'a CompiledExpr| match expr {
-        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => Some(l.value()),
-        _ => graph.dict().plain_string_value(stored_operand(row, expr)?),
-    };
-    Some((text(a)?, text(c)?))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn borrowed_equality(
-    graph: &Graph,
-    row: &[Id],
-    a: &CompiledExpr,
-    c: &CompiledExpr,
-) -> Option<bool> {
-    use CompiledExpr::NamedNode;
-
-    match (a, c) {
-        (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
-            // Compare both pieces without allocating a joined IRI.
-            let id = stored_operand(row, expr)?;
-            let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
-                return None;
-            };
-            Some(iri.as_str().strip_prefix(prefix) == Some(suffix))
-        }
-        _ => borrowed_strings(graph, row, a, c).map(|(left, right)| left == right),
-    }
 }

@@ -694,6 +694,11 @@ mod lazy_strkey_differential;
 mod expr;
 use self::expr::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod borrowed;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod borrowed_tests;
+
 mod compiled;
 pub(crate) use self::compiled::*;
 
