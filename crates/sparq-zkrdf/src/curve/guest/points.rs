@@ -40,11 +40,16 @@ pub(crate) fn g2(bytes: &[u8; 96]) -> Option<Vec<Line>> {
     lines_in_group(&G2 { x, y })
 }
 
-/// Whether psi(Q) = [x] Q, the test of Scott, "A note on group membership
-/// tests for G1, G2 and GT on BLS pairing-friendly curves", ePrint
-/// 2021/1130, section 4, which El Housni, Guillevic and Piellard prove
-/// complete for this curve in "Co-factor clearing and subgroup membership
-/// testing on pairing-friendly curves", ePrint 2022/352.
+/// The lines of a point with psi(Q) = [x] Q, a test for the group of prime
+/// order r of Scott, "A note on group membership tests for G1, G2 and GT on
+/// BLS pairing-friendly curves", ePrint 2021/1130, with the condition that El
+/// Housni, Guillevic and Piellard add in "Co-factor clearing and subgroup
+/// membership testing on pairing-friendly curves", ePrint 2022/352.
+///
+/// Every point of the twist satisfies psi^2 - [x + 1] psi + [p] = 0, as x + 1
+/// is the trace of Frobenius. A point that passes thus has (p - x) Q = 0, and
+/// p - x = r (x - 1)^2 / 3. The twist has r h points, r does not divide h, and
+/// (x - 1)^2 / 3 is prime to h, so the order of Q divides r.
 fn lines_in_group(q: &G2) -> Option<Vec<Line>> {
     // The walk fails only for points outside the group.
     let (lines, t) = pairing::walk(q)?;

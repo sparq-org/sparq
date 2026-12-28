@@ -6,9 +6,8 @@
 //! one, so that its constant coefficient is one.
 use super::field::{Fp, Fp12, Fp2};
 use super::raw::Limbs;
-
-/// The absolute value of the curve parameter x, which is negative.
-const X: u64 = 0xd201_0000_0001_0000;
+// The absolute value of the curve parameter x, which is negative.
+use super::super::CURVE as X;
 
 /// A point of the first group other than the identity, in affine coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -69,10 +68,6 @@ pub(crate) fn walk(q: &G2) -> Option<(Vec<Line>, G2)> {
         }
     }
     Some((lines, t))
-}
-
-pub(crate) fn lines(q: &G2) -> Option<Vec<Line>> {
-    walk(q).map(|(lines, _)| lines)
 }
 
 // The lines and the new point, with y' = constant - slope x', where the

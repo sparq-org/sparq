@@ -1,11 +1,9 @@
 //! The first group in affine coordinates, with the curve operations of the
 //! zkVM, whose results are checked to be reduced. Coordinates are therefore
 //! always reduced, and comparisons of their words are exact.
+use super::super::CURVE as X;
 use super::field::Fp;
 use super::raw::{self, Limbs};
-
-/// The absolute value of the curve parameter x, which is negative.
-const X: u64 = 0xd201_0000_0001_0000;
 
 // A cube root of unity with (beta x, y) = -[x^2] (x, y) on the group.
 #[rustfmt::skip]
@@ -93,11 +91,12 @@ impl Affine {
     }
 
     /// Whether the point is in the group of prime order: (beta x, y) =
-    /// -[x^2] P, the test of Scott, "A note on group membership tests for G1,
-    /// G2 and GT on BLS pairing-friendly curves", ePrint 2021/1130, section 6,
-    /// which El Housni, Guillevic and Piellard prove complete for this curve
-    /// in "Co-factor clearing and subgroup membership testing on
-    /// pairing-friendly curves", ePrint 2022/352.
+    /// -[x^2] P, a test of Scott, "A note on group membership tests for G1, G2
+    /// and GT on BLS pairing-friendly curves", ePrint 2021/1130.
+    ///
+    /// Every point of the curve satisfies phi^2 + phi + 1 = 0 for phi(x, y) =
+    /// (beta x, y). A point that passes thus has (x^4 - x^2 + 1) P = 0, and
+    /// that number is the order of the group.
     fn in_group(&self) -> bool {
         self.times_x().times_x() == self.times_square()
     }

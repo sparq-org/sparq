@@ -234,6 +234,10 @@ fn g2(point: &G2Affine) -> G2 {
     }
 }
 
+fn lines_of(q: &G2) -> Option<Vec<pairing::Line>> {
+    pairing::walk(q).map(|(lines, _)| lines)
+}
+
 fn gt(value: &Fp12) -> Gt {
     let mut bytes = [0; 576];
     let [[a0, a1, a2], [b0, b1, b2]] = value.0.map(|c| c.0);
@@ -249,7 +253,7 @@ fn pairings_agree() {
     for _ in 0..3 {
         let p = G1Projective::random(OsRng).to_affine();
         let q = G2Projective::random(OsRng).to_affine();
-        let lines = pairing::lines(&g2(&q)).unwrap();
+        let lines = lines_of(&g2(&q)).unwrap();
         let f = pairing::miller_loop(&[(g1(&p), &lines)]).unwrap();
         let value = gt(&pairing::final_exponentiation(&f).unwrap());
         let expected = bls12_381_plus::pairing(&p, &q);
@@ -263,7 +267,7 @@ fn products_of_pairings_are_bilinear() {
     let [p, d] = [(); 2].map(|_| G1Projective::random(OsRng));
     let q = G2Projective::random(OsRng);
     let [s, t] = [(); 2].map(|_| Scalar::random(OsRng));
-    let lines = |q: G2Projective| pairing::lines(&g2(&q.to_affine())).unwrap();
+    let lines = |q: G2Projective| lines_of(&g2(&q.to_affine())).unwrap();
     let [lq, lsq, ltq, lg] = [q, q * s, q * t, G2Projective::GENERATOR].map(lines);
     let point = |p: G1Projective| g1(&p.to_affine());
     let check = |terms: &[(G1Projective, &Vec<pairing::Line>)]| {
@@ -292,8 +296,8 @@ fn exceptional_points_are_refused() {
         x: q.x,
         y: Fp2::ZERO,
     };
-    assert!(pairing::lines(&zero).is_none());
-    let lines = pairing::lines(&q).unwrap();
+    assert!(lines_of(&zero).is_none());
+    let lines = lines_of(&q).unwrap();
     let p = g1(&G1Projective::random(OsRng).to_affine());
     let flat = G1 {
         x: p.x,
@@ -305,7 +309,7 @@ fn exceptional_points_are_refused() {
         x: Fp2::ZERO,
         y: Fp2::ONE,
     };
-    let _ = pairing::lines(&small);
+    let _ = lines_of(&small);
 }
 
 #[test]
@@ -317,7 +321,7 @@ fn keys_decode_like_bls12_381() {
         let bytes_of = own.map(|key| key.to_bytes());
         assert_eq!(bytes_of, other.map(|p| p.to_compressed()), "{bytes:02x?}");
         if let (Some(own), Some(other)) = (own, other) {
-            let lines = pairing::lines(&g2(&other)).unwrap();
+            let lines = lines_of(&g2(&other)).unwrap();
             let canonical = |lines: &[pairing::Line]| {
                 lines
                     .iter()
@@ -399,7 +403,7 @@ fn square_roots_agree() {
 
 #[test]
 fn generator_lines_are_the_computed_ones() {
-    let lines = pairing::lines(&g2(&G2Affine::generator())).unwrap();
+    let lines = lines_of(&g2(&G2Affine::generator())).unwrap();
     let constants = super::generator::GENERATOR
         .iter()
         .map(pairing::Line::canonical);
