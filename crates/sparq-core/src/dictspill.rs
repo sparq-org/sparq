@@ -1148,6 +1148,7 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
     }
 
     // Flush the dictionary blobs (leaf records + appended triple-term records).
+    crate::remove_derived_caches(dir).map_err(io_err)?;
     crate::commit_fresh(terms_w).map_err(io_err)?;
     crate::commit_fresh(offs_w).map_err(io_err)?;
     numer_w.seek(SeekFrom::Start(0)).map_err(io_err)?;

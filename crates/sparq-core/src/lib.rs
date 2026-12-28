@@ -5617,6 +5617,24 @@ fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Durably removes the caches derived from the dictionary in `dir`, before another dictionary
+/// is written over it: a save stopped in between then leaves none, which [`Graph::open`]
+/// rebuilds, and never the old dictionary's values and gates beside the new one.
+#[cfg(feature = "mmap")]
+pub(crate) fn remove_derived_caches(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut removed = false;
+    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+        let path = dir.join(name);
+        fault_point("remove-cache", &path)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if removed { fsync_dir(dir) } else { Ok(()) }
+}
+
 /// Removes a directory tree and propagates cleanup errors.
 #[cfg(feature = "mmap")]
 fn remove_tree(dir: &std::path::Path) -> std::io::Result<()> {

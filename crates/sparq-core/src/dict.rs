@@ -2212,6 +2212,7 @@ impl Dict {
     pub(crate) fn save_mmap(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
+        crate::remove_derived_caches(dir)?;
         // ALL ids — the blob/mmap'd base plus any APPENDED (delta-overlay) terms — so a
         // grown dictionary persists totally (the compaction path relies on this).
         let n = self.len();

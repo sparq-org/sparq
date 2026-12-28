@@ -279,6 +279,148 @@ fn a_cache_without_recorded_gates_is_scanned_once() {
     }
 }
 
+/// Two stores with dictionaries of the same length, so the first one's caches fit the second.
+#[cfg(feature = "mmap")]
+fn same_sized() -> (String, String) {
+    let strings = [("a", "string"), ("b", "string"), ("c", "string")];
+    let values = [UNCACHED[0], FLOATS[0], ("2024-01-01T00:00:00Z", "dateTime")];
+    (ntriples(&strings), ntriples(&values))
+}
+
+/// Overwrites a store, stopping once the new dictionary is written and before the numeric
+/// cache is, then checks that the old caches are not read beside the new dictionary.
+#[cfg(feature = "mmap")]
+fn assert_stopped_overwrite_rebuilds(
+    route: &str,
+    overwrite: impl Fn(&str, &std::path::Path) -> Result<(), String>,
+) {
+    let (old, new) = same_sized();
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("store");
+    let old = Graph::load_str(&old, "ntriples").unwrap();
+    old.save(&dir).unwrap();
+    fault::crash_at(|step, path| step == "rename" && path.ends_with("numerics-v3.bin.tmp"));
+    // The external build writes this file on another thread, where no plan is armed: a
+    // directory in the way of the temporary file stops it at the same place.
+    let blocker = dir.join("numerics-v3.bin.tmp");
+    let blocked = route == "build_external";
+    if blocked {
+        std::fs::create_dir(&blocker).unwrap();
+    }
+    let stopped = overwrite(&new, &dir);
+    let fired = fault::disarm();
+    assert!(
+        stopped.is_err() && (blocked || fired > 0),
+        "{route}: {stopped:?}"
+    );
+    if blocked {
+        std::fs::remove_dir(&blocker).unwrap();
+    }
+
+    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+        assert!(!dir.join(name).exists(), "{route}: {name}");
+    }
+    let g = Graph::open(&dir).unwrap();
+    assert_eq!(
+        g.dict.len(),
+        old.dict.len(),
+        "{route}: the old caches would fit"
+    );
+    assert_known(&g, (true, true), route);
+    let value = |n, object| g.id_of(&triple(n, object)[2]).unwrap();
+    let float = value(1, FLOATS[0]);
+    assert_eq!(g.numeric_value(float), Some(f64::from(0.1_f32)), "{route}");
+    let date = value(2, ("2024-01-01T00:00:00Z", "dateTime"));
+    assert!(g.temporal_value(date).is_some(), "{route}");
+    drop(g);
+    overwrite(&new, &dir).unwrap();
+    assert_opens_known(&dir, (true, true), route);
+}
+
+#[cfg(feature = "mmap")]
+#[test]
+fn a_stopped_overwrite_never_pairs_old_caches_with_a_new_dictionary() {
+    let load = |nt: &str| Graph::load_str(nt, "ntriples").unwrap();
+    assert_stopped_overwrite_rebuilds("save", |nt, dir| {
+        load(nt).save(dir).map_err(|e| e.to_string())
+    });
+    assert_stopped_overwrite_rebuilds("save_compressed", |nt, dir| {
+        load(nt).save_compressed(dir).map_err(|e| e.to_string())
+    });
+    assert_stopped_overwrite_rebuilds("build_external", |nt, dir| {
+        Graph::build_external(nt.as_bytes(), "ntriples", dir, 8)
+    });
+    #[cfg(feature = "dict-spill")]
+    {
+        // The spilled build has replaced only part of the dictionary by then, so the
+        // store is not opened: the old caches must be gone before its first file.
+        let (old, new) = same_sized();
+        let tmp = TempDir::new();
+        load(&old).save(&tmp.0).unwrap();
+        fault::crash_at(|step, path| step == "rename" && path.ends_with("dict-offs.bin.tmp"));
+        let cfg = dictspill::SpillConfig {
+            mem_budget: 1,
+            disk_floor: 0,
+        };
+        let stopped = Graph::build_external_spill(new.as_bytes(), "ntriples", &tmp.0, 8, &cfg);
+        assert!(fault::disarm() > 0 && stopped.is_err(), "{stopped:?}");
+        for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+            assert!(!tmp.0.join(name).exists(), "{name}");
+        }
+    }
+}
+
+/// A cache that cannot be removed stops the save before the dictionary changes.
+#[cfg(feature = "mmap")]
+#[test]
+fn a_cache_that_cannot_be_removed_fails_the_save() {
+    let (old, new) = same_sized();
+    let new = Graph::load_str(&new, "ntriples").unwrap();
+    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+        let tmp = TempDir::new();
+        Graph::load_str(&old, "ntriples")
+            .unwrap()
+            .save(&tmp.0)
+            .unwrap();
+        let terms = || std::fs::read(tmp.0.join("dict-terms.bin")).unwrap();
+        let before = terms();
+        fault::fail_when(move |step, path| step == "remove-cache" && path.ends_with(name));
+        let failed = new.save(&tmp.0);
+        assert_eq!(fault::disarm(), 1, "{name}");
+        assert!(failed.is_err(), "{name}");
+        assert_eq!(terms(), before, "{name}: the old dictionary stays");
+        assert_opens_known(&tmp.0, (false, false), name);
+    }
+}
+
+/// Mapped caches are untouched by a refused save over their own store, and survive being
+/// replaced by a compaction or a save over another store.
+#[cfg(feature = "mmap")]
+#[test]
+fn a_mapped_store_is_not_overwritten_under_itself() {
+    let (old, new) = same_sized();
+    let tmp = TempDir::new();
+    let (own, other) = (tmp.0.join("own"), tmp.0.join("other"));
+    for (nt, dir) in [(&new, &own), (&old, &other)] {
+        Graph::load_str(nt, "ntriples").unwrap().save(dir).unwrap();
+    }
+    let mut g = backing::with_threshold(0, || Graph::open(&own)).unwrap();
+    assert!(matches!(g.numerics, NumData::Mapped(..)));
+    assert!(g.save(&own).is_err());
+    assert!(g.fork().save(&own).is_err());
+    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+        assert!(own.join(name).exists(), "{name}");
+    }
+    assert_known(&g, (true, true), "refused save");
+    g.save(&other).unwrap();
+    assert_opens_known(&other, (true, true), "mapped store saved over another");
+    g.apply_delta(&[triple(9, PLAIN[0])], &[]).unwrap();
+    g.compact().unwrap();
+    assert_known(&g, (true, true), "compacted while mapped");
+    drop(g);
+    assert_opens_known(&own, (true, true), "compacted in place");
+}
+
 /// The datatype table rules a gate out without reading a term.
 #[cfg(feature = "mmap")]
 #[test]
