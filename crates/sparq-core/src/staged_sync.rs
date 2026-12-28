@@ -35,8 +35,12 @@
 //! records failed allocations for the filesystem too.
 //!
 //! `syncfs` drops the result of the journal commit on kernels before 5.17. The staging directory
-//! itself is synced after it: an aborted ext4 journal or a shut-down xfs answers that with an
-//! error.
+//! itself is synced after it, which a shut-down xfs answers with an error. An ext4 whose journal
+//! was aborted may pass both, but then refuses the first publishing rename, so the live
+//! directory stays in place there too.
+//!
+//! On xfs `syncfs` does not flush the write cache of a realtime device, as `fsync` does. A store
+//! directory whose files inherit the realtime flag needs a device without a volatile cache.
 //!
 //! # What must go through `FreshFile`
 //!
@@ -366,13 +370,15 @@ mod tests {
         std::fs::write(&path, "contents").unwrap();
         let refused = path_only(&path).unwrap();
         let file = std::fs::File::open(&path).unwrap();
+        // Outside a staging, and where `syncfs` is not enough, the file itself is synced.
+        let each = sync_contents(&refused, &path).map(|_| ());
         FORCED.set(Some(true));
         let mut staged = StagedSync::begin(&dir).unwrap();
         FORCED.set(None);
         sync_contents(&file, &path).unwrap();
         let contents = sync_contents(&refused, &path).map(|_| ());
         staged.filesystem = Some(refused);
-        for result in [contents, staged.finish()] {
+        for result in [each, contents, staged.finish()] {
             assert_eq!(
                 result
                     .expect_err("answered without the kernel")

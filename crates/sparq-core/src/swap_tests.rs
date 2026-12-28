@@ -1254,17 +1254,28 @@ fn dropping_the_graph_waits_for_the_removal_under_the_lock() {
     }
 }
 
-/// The removal itself holds the store's lock, whatever else still does.
+/// The removal itself holds the store's lock to its end, whatever else still does.
 #[cfg(not(windows))]
 #[test]
 fn a_removal_holds_the_lock_without_the_graph() {
     let root = scratch("removal-lock");
     let dir = root.join("g");
     let mut g = open_with_logged_update(&dir);
-    let release = hold_removal();
+    let (release, held) = mpsc::channel::<()>();
+    let (begin, begun) = mpsc::channel::<()>();
+    fault::for_removal(move || {
+        let mut first = Some((begin, held));
+        fault::observe(move |step, _| {
+            if let Some((begin, held)) = first.take_if(|_| step == "remove-entry") {
+                begin.send(()).ok();
+                held.recv_timeout(Duration::from_secs(10)).ok();
+            }
+        });
+    });
     g.compact().unwrap();
     let tree = Arc::clone(&g.tree);
     drop(g);
+    begun.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(would_block(&dir), "the store was let go during the removal");
     release.send(()).unwrap();
     tree.removal.wait();
