@@ -1,4 +1,4 @@
-use super::exists_join::{BATCHED, CANCEL_AT, DISABLED, HASHED, PAIRS, POLLED};
+use super::exists_join::{probe, BATCHED, CANCEL_AT, DISABLED, HASHED, LOOKUPS, PAIRS, POLLED};
 use super::*;
 
 const PREFIX: &str = "PREFIX : <http://ex/> ";
@@ -446,4 +446,51 @@ fn unbound_keys_do_not_restrict_the_inner_pattern() {
     assert_eq!(check(&g, q), 1);
     assert_eq!(rows(&g, q).len(), 2);
     restrict::ALWAYS.set(false);
+}
+
+/// The lookups of a single triple pattern stop at the query's limits, on whichever thread they run.
+#[test]
+fn lookups_stop_at_the_deadline_and_when_cancelled() {
+    use crate::{BudgetExceeded, QueryBudget, QueryFailure};
+    let mut nt = String::new();
+    // Enough triples that lookups are chosen over reading them all.
+    for i in 0..13_000 {
+        nt += &format!("<http://e/s{i}> <http://e/q> <http://e/o{i}> .\n");
+    }
+    let g = Graph::load_str(&nt, "ntriples").unwrap();
+    let pattern = TriplePattern {
+        subject: Variable::new_unchecked("s").into(),
+        predicate: oxrdf::NamedNode::new_unchecked("http://e/q").into(),
+        object: Variable::new_unchecked("o").into(),
+    };
+    let id = |i: usize| g.id_of(&oxrdf::NamedNode::new_unchecked(format!("http://e/s{i}")).into()).unwrap();
+    // The second size is shared out over threads.
+    for rows in [100, 50_000] {
+        let outer = Bindings {
+            vars: vec![Variable::new_unchecked("s")],
+            rows: (0..rows).map(|i| std::iter::once(id(i % 13_000)).collect()).collect(),
+            sorted_by: None,
+            bnode_scope: Default::default(),
+        };
+        let run = |budget: &QueryBudget| {
+            budget::with_budget(budget, || {
+                let found = probe(&g, &LocalVocab::default(), &outer, &pattern);
+                (found, budget::failure())
+            })
+        };
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let expired = QueryBudget { deadline: Some(std::time::Instant::now()), ..QueryBudget::unlimited() };
+        for (budget, cause) in [
+            (QueryBudget::cancelled_by(cancelled), BudgetExceeded::Cancelled),
+            (expired, BudgetExceeded::Deadline),
+        ] {
+            let (found, failure) = run(&budget);
+            assert!(found.is_err(), "{rows} {cause}");
+            assert_eq!(failure, Some(QueryFailure::Budget(cause)), "{rows}");
+            // Not after all the work.
+            assert_eq!(LOOKUPS.with(|n| n.load(std::sync::atomic::Ordering::Relaxed)), 0, "{rows} {cause}");
+        }
+        assert_eq!(run(&QueryBudget::unlimited()).0, Ok(Some(vec![true; rows])));
+        assert_eq!(LOOKUPS.with(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)), rows);
+    }
 }

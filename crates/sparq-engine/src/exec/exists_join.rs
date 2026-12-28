@@ -21,6 +21,8 @@ thread_local! {
     pub(super) static POLLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CANCEL_AT: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
         const { std::cell::RefCell::new(None) };
+    /// Index lookups for a single triple pattern, on all threads that work for this one.
+    pub(super) static LOOKUPS: std::sync::Arc<std::sync::atomic::AtomicUsize> = std::sync::Arc::default();
 }
 
 /// Strip negations from a conjunct that is only an EXISTS test.
@@ -261,7 +263,7 @@ fn stored(graph: &Graph, local: &LocalVocab, id: Id) -> Option<Id> {
 
 /// A single triple pattern is an index lookup per solution, unless reading
 /// the pattern once is cheaper.
-fn probe(
+pub(super) fn probe(
     graph: &Graph,
     local: &LocalVocab,
     outer: &Bindings,
@@ -279,6 +281,8 @@ fn probe(
     }
     let columns: [Option<usize>; 3] =
         std::array::from_fn(|pos| vars[pos].as_ref().and_then(|v| outer.col(v)));
+    #[cfg(test)]
+    let lookups = LOOKUPS.with(std::sync::Arc::clone);
     let test = |rows: &[Row]| -> Result<Vec<bool>, String> {
         let mut last: Option<(IdPattern, bool)> = None;
         rows.iter()
@@ -300,7 +304,13 @@ fn probe(
                 if let Some((_, found)) = last.filter(|(key, _)| *key == bound) {
                     return Ok(found);
                 }
-                let found = !graph.store().scan(&bound).rows.is_empty();
+                #[cfg(test)]
+                lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut found = false;
+                let _ = graph.store().scan_batches(&bound, None, |_| {
+                    found = true;
+                    std::ops::ControlFlow::Break(())
+                });
                 last = Some((bound, found));
                 Ok(found)
             })
@@ -309,12 +319,16 @@ fn probe(
     #[cfg(feature = "parallel")]
     if outer.rows.len() >= PAR_THRESHOLD {
         use rayon::prelude::*;
-        let chunks: Vec<Vec<bool>> = outer
+        let state = WorkerState::capture();
+        let chunks = outer
             .rows
             .par_chunks(PAR_THRESHOLD / 4)
-            .map(test)
-            .collect::<Result<_, _>>()?;
-        return Ok(Some(chunks.concat()));
+            .map(|rows| {
+                let _state = state.enter();
+                test(rows)
+            })
+            .collect::<Result<Vec<_>, String>>();
+        return Ok(Some(state.finish(chunks)?.concat()));
     }
     test(&outer.rows).map(Some)
 }
