@@ -295,10 +295,16 @@ fn only_some_literals_have_a_truth_value() {
     program.reads(&[&text("a")], Some(false));
     program.reads(&[&typed("x", "boolean")], None);
     program.reads(&[&text("\u{ffff}")], None);
+    let small = typed("0.0000000000000000001", "decimal");
+    program.reads(&[&small], Some(false));
+    // The condition of OPTIONAL reads the comparison key alone.
+    let program = Program::new(
+        "SELECT ?x ?y { <urn:s0> <urn:p> ?x OPTIONAL { <urn:s1> <urn:p> ?y FILTER(?x) } }",
+    );
     program.refuses(
-        &typed("0.0000000000000000001", "decimal"),
+        &small,
         &typed("0.000000000000000000x", "decimal"),
-        &[],
+        &[&text("y")],
         "effective Boolean value without a key",
     );
     support::complete(gate);
@@ -377,7 +383,7 @@ fn a_date_outside_the_timeline_cannot_fail_a_comparison() {
         return;
     };
     let program = Program::new(
-        "SELECT ?x ?r { ?s <urn:p> ?x BIND(?x > \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> AS ?r) }",
+        "SELECT ?r { ?s <urn:p> ?x BIND(?x > \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> AS ?r) }",
     );
     program.exact(
         &[&typed("123456-01-01", "date")],
@@ -402,18 +408,16 @@ fn a_date_outside_the_timeline_has_no_position() {
     ) else {
         return;
     };
-    let program = Program::new("SELECT ?x { ?s <urn:p> ?x } ORDER BY ?x");
+    let program = Program::new("SELECT ?x { ?s <urn:p> ?x } ORDER BY ?x LIMIT 1");
     let near = typed("2024-01-01", "date");
     let (credential, trace) = program.trace(&[&typed("-0044-03-15", "date"), &near]);
     program
         .prover
         .execute(&program.input(&credential, &trace), "honest")
         .unwrap();
-    program.refuses(
-        &typed(FAR, "date"),
-        &typed(&FAR.replace("01-01", "13-01"), "date"),
-        &[&near],
-        "calendar range",
-    );
+    // No witness exists for such a date. A core test covers the circuit's rule.
+    let far = authenticated::sign(&data(&[&typed(FAR, "date"), &near]), 0);
+    let far = evaluate(&program.plan, &[far.cells(0).unwrap()], &SuiteEncoder);
+    assert!(matches!(far, Err(sparq_zk_query::Error::Capacity(_))));
     support::complete(gate);
 }
