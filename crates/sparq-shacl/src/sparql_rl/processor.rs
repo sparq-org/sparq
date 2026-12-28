@@ -23,7 +23,7 @@ type Result<T> = std::result::Result<T, RuleError>;
 pub enum RuleErrorKind {
     /// Source syntax or lowering was rejected.
     Syntax,
-    /// Variable inScope/inUse conditions do not hold.
+    /// Variable inScope/inUse or blank node locality conditions do not hold.
     WellFormedness,
     /// A cycle contains a closed dependency.
     Stratification,
@@ -123,6 +123,7 @@ struct CompiledRule {
     head: Vec<TriplePattern>,
     head_vars: Vars,
     body: Vec<Op>,
+    localized_blanks: bool,
     base_only: bool,
     once: bool,
     volatile_filter: bool,
@@ -350,6 +351,34 @@ fn variables(text: &str) -> Result<Vars> {
         .map(|t| t.text[1..].into())
         .collect())
 }
+/// The spec's "localized blank nodes" condition: no label occurs in two triple
+/// pattern blocks, counting blocks nested in NOT and GROUP. The parser emits each
+/// maximal block as one `Element::Triples`; `seen` holds the earlier blocks' labels.
+fn localized_blank_nodes<'a>(body: &[Element<'a>], seen: &mut HashSet<&'a str>) -> Result<bool> {
+    for element in body {
+        let localized = match element {
+            Element::Triples(text) => {
+                let labels: HashSet<_> = lexer::lex(text)
+                    .map_err(syntax)?
+                    .into_iter()
+                    .filter(|t| t.kind == lexer::Kind::Blank)
+                    .map(|t| t.text)
+                    .collect();
+                let localized = labels.is_disjoint(seen);
+                seen.extend(labels);
+                localized
+            }
+            Element::Negation { body, .. } | Element::Group { body, .. } => {
+                localized_blank_nodes(body, seen)?
+            }
+            Element::Filter(_) | Element::Assignment { .. } => true,
+        };
+        if !localized {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 fn compile(source: &str, base: &str, limits: &Limits) -> Result<Program> {
     let doc = parse(source, base).map_err(|e| {
         err(
@@ -414,6 +443,7 @@ fn compile(source: &str, base: &str, limits: &Limits) -> Result<Program> {
                     head,
                     head_vars: variables(rule.head)?,
                     body,
+                    localized_blanks: localized_blank_nodes(&rule.body, &mut HashSet::new())?,
                     base_only: rule.base_only,
                     once,
                     volatile_filter,
@@ -578,11 +608,17 @@ fn well_formed(program: &Program) -> Result<()> {
                 "Head variable is not in scope",
             ));
         }
+        if !rule.localized_blanks {
+            return Err(err(
+                RuleErrorKind::WellFormedness,
+                "Blank node label occurs in more than one triple pattern block",
+            ));
+        }
     }
     Ok(())
 }
 
-/// Check the rule-set variable well-formedness conditions, without evaluating it.
+/// Check the rule-set well-formedness conditions (variables and blank nodes), without evaluating it.
 pub fn check_well_formed(source: &str, base: &str) -> Result<()> {
     let program = compile(source, base, &Limits::default())?;
     reject_imports(&program)?;
@@ -1714,7 +1750,7 @@ mod tests {
         let source = "PREFIX : <urn:test:>
             DATA { :a :reach :b. :e :reach :f }
             RULE { ?s :reach ?o } WHERE { ?s :reach ?m FILTER(?s != ?m) ?m :reach ?o }
-            RULE { ?s :reach ?o } WHERE DATA { ?s :edge ?o }";
+            RULE { ?s :reach ?o } WHERE GROUND { ?s :edge ?o }";
         let expected = triples(&graph(
             ":a :reach :b, :c. :b :reach :c. :d :reach :e, :f. :e :reach :f.
              :g :reach :h, :j, :i. :h :reach :i. :j :reach :i.",
@@ -1741,12 +1777,12 @@ mod tests {
             RULE { ?end :item ?t } WHERE {
                 ?s :item ?t. ?s :edge ?end FILTER(isTRIPLE(?t))
                 ?s :item <<(?name :rel ?v)>> FILTER(isBlank(?name))
-                NOT DATA { ?end :stop true }
+                NOT GROUND { ?end :stop true }
             }
-            RULE { ?s :item ?t } WHERE DATA { ?s :start ?t }
-            RULE { ?s :stop true } WHERE DATA { ?s :blocked true }
+            RULE { ?s :item ?t } WHERE GROUND { ?s :start ?t }
+            RULE { ?s :stop true } WHERE GROUND { ?s :blocked true }
             RULE { ?s :allData true } WHERE { ?s :initial true }
-            RULE { ?s :baseData true } WHERE DATA { ?s :initial true }
+            RULE { ?s :baseData true } WHERE GROUND { ?s :initial true }
             RULE { ?s :allowed ?t } WHERE { ?s :item ?t NOT { ?other :stop true FILTER(?other = ?s) } }
             RULE { ?s :summary ?n } WHERE { ?s :count ?n }
             RULE { ?s :unblocked ?v; :count ?n } WHERE {
