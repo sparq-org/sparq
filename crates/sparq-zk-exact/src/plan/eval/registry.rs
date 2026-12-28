@@ -18,12 +18,11 @@
 //!
 //! Whatever such words say, they say it about the rows of their own issuer.
 //! [`Database::scope`] keeps them apart from the terms of the other issuers, and
-//! a released term must match its cell in word, kind and value. The sort keys
-//! are the exception. With several credentials, ORDER BY over subjects in the
-//! numeric profile relies on each listed issuer signing sort keys that match
-//! its subjects. The import of a credential checks this for an honest holder.
-//! The keys of quantities break ties between equal values and choose between
-//! the decimal and the double form of a square, in rows of their own issuer.
+//! a released term must match its cell in word, kind and value. With several
+//! credentials the order of the rows follows from the terms, see `order::key`.
+//! The sort keys of quantities only break ties between equal values and choose
+//! between the decimal and the double form of a square, in rows of their own
+//! issuer.
 //!
 //! A computed term, such as `STR(?n)` or a sum, follows the value of its cell
 //! alone. If an issuer signs a value beside the identity of another term, joins

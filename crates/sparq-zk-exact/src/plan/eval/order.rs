@@ -84,9 +84,12 @@ impl Database {
             let r = row.merge(outer)?;
             let mut tuple = vec![];
             for (e, desc) in keys {
+                // Several issuers only share an order that follows from the
+                // terms. The key of a subject refuses more than 30 bytes.
                 let words = if let Some(all) = source
                     .subject_page(e)
                     .and_then(|p| self.subject_keys.get(&p))
+                    .filter(|_| self.powers.is_none())
                 {
                     all[i].clone()
                 } else {
@@ -301,10 +304,11 @@ pub(super) fn count_slice(rows: &mut [Row], start: usize, end: usize) -> Result<
 /// another issuer may have signed. Two tuples whose words differ by less than
 /// `2^(bits - 1)` compare correctly, whatever the other rows hold.
 ///
-/// With nested cuts, one row can still remove another at each level, each at
-/// most `2^249` away. [`CUTS`] such steps never lead around the field. Cuts
-/// side by side can add their steps too. The work limit keeps them few: each
-/// ORDER BY is charged for the square of its row bound.
+/// With several credentials [`key`] keeps every sort key in a range far below
+/// that, so all cuts agree on one order of the keys. Words after the keys only
+/// choose among equal ones. With nested cuts, one row can still remove another
+/// at each level by such words, each at most `2^249` away. [`CUTS`] such steps
+/// never lead around the field.
 pub(super) fn top(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Result<Vec<Bit>> {
     assert_eq!(live.len(), tuples.len(), "one tuple per row");
     let cs = tuples.iter().fold(live.cs(), |cs, t| cs.or(t.cs()));

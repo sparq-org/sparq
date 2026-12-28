@@ -332,11 +332,10 @@ pub(crate) struct Database {
 // Append the complete issuer projection to this page's preimage. Even
 // empty slots occupy their full number of rows and key words.
 //
-// Nothing here relates a key to the term of its row. With several credentials,
-// ORDER BY over subjects in the numeric profile relies on each listed issuer
-// signing sort keys that match its subjects. The import of a credential
-// rebuilds the keys, so an honest holder never presents others. The keys of
-// quantities break ties and choose the decimal or double form of a square.
+// Nothing here relates a key to the term of its row. With several credentials
+// no order rests on the keys of subjects, and the keys of quantities only
+// break ties and choose the decimal or double form of a square. The import of
+// a credential rebuilds the keys, so an honest holder never presents others.
 fn open_keys<const N: usize>(
     cs: &Cs,
     raw: &[[Fr; N]],
@@ -949,11 +948,19 @@ impl Database {
         }
         Ok(())
     }
+    /// The identity of a term without its scope, which breaks a tie between
+    /// different terms of several issuers. One issuer signs different words.
+    fn tie(&self, x: &Cell) -> Option<Wire> {
+        self.powers.as_ref().map(|_| self.bare(x))
+    }
     fn scan_keys(&self, key: super::ScanOrder) -> Vec<Vec<Wire>> {
         let mut rows = self.quantity_keys[&key.page].clone();
-        if key.subject {
-            for (row, subject) in rows.iter_mut().zip(&self.subject_keys[&key.page]) {
-                row.extend_from_slice(subject);
+        let terms = self.pages[&key.page].iter();
+        for (i, (row, t)) in rows.iter_mut().zip(terms).enumerate() {
+            row.extend(self.tie(&t.cells[2]));
+            if key.subject {
+                row.extend_from_slice(&self.subject_keys[&key.page][i]);
+                row.extend(self.tie(&t.cells[0]));
             }
         }
         rows
@@ -1375,14 +1382,9 @@ impl Database {
             let mut tuple = vec![self.sort_key(x, &on)?];
             if let Some(keys) = keys {
                 tuple.extend(keys[i].iter().cloned());
-            } else if !agg.encounter_ties {
-                // Equal keys have one sort, so the scopes cancel, and one
-                // value. Their kinds can still differ.
-                let mut id = x.id.clone();
-                if let Some([r, ..]) = &self.powers {
-                    id -= &x.kind * r;
-                }
-                tuple.push(on.select(&id, &constant(0))?);
+            }
+            if keys.is_none() && !agg.encounter_ties || keys.is_some() && self.powers.is_some() {
+                tuple.push(on.select(&self.bare(x), &constant(0))?);
             }
             if max {
                 tuple.iter_mut().for_each(|w| *w = constant(0) - &*w);

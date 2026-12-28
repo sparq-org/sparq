@@ -3,11 +3,19 @@
 //! An issuer may sign any columns, so a row that breaks an invariant either
 //! fails here or behaves like some row that the issuer could have signed. The
 //! relations between the three words of one cell (identity, kind and value)
-//! and the preimages of hashed terms stay the statement of the issuer. They
-//! describe its own rows only. [`Sort`] keeps them from reaching others, and
-//! `order::key` ties the identity of a sorted short string to its value. The
-//! numeric profile also signs separate sort words for quantities and subjects.
-//! There the issuer states that equal terms have equal words.
+//! and the preimages of hashed terms stay the statement of the issuer about
+//! its own rows. [`Sort`] keeps them from reaching others.
+//!
+//! A cut compares rows of several issuers, so its order must follow from the
+//! terms. `order::key` ties the identity of a sorted short string to its value
+//! and keeps every value in the range of its kind. The numeric profile also
+//! signs separate sort words for quantities and subjects. There one issuer
+//! states that different terms have different words in the right order. With
+//! several credentials these words only choose among rows with equal keys, and
+//! the identities decide what they leave open.
+//!
+//! A string whose digits are not canonical can still lie between two real
+//! ones. A real neighbor would remove the same rows of the other issuers.
 use super::*;
 use ark_ff::Field;
 use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};

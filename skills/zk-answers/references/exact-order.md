@@ -110,8 +110,9 @@ SELECT (IF(BOUND(?y),"Y","N") AS ?k) {
 Complete tie order and the resource bounds still apply and refuse many
 cuts of joins and groups, for example one that projects a quantity from a
 join. Direct subjects of a `NUMERIC4` quantity scan and their copies sort by
-the issuer's complete IRI words, up to 256 bytes. With several credentials this order
-relies on each listed issuer signing words that match its subjects. Other private IRI keys are
+the issuer's complete IRI words, up to 256 bytes, if the request allows one
+credential. With several credentials the order must follow from the terms
+alone, so the holder refuses a longer subject. Other private IRI keys are
 limited to 30 bytes. Setup decoding recompiles the query. Pin the same compiler revision
 on both sides and recheck setup loading before upgrading.
 

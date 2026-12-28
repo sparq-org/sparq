@@ -117,8 +117,10 @@ struct ScanOrder {
     refine: bool,
 }
 impl ScanOrder {
-    fn width(self) -> usize {
-        table::QUANTITY_WORDS + usize::from(self.subject) * table::IRI_WORDS
+    /// Words per row. With several credentials each term adds its identity.
+    fn width(self, slots: usize) -> usize {
+        let tie = usize::from(slots > 1);
+        table::QUANTITY_WORDS + tie + usize::from(self.subject) * (table::IRI_WORDS + tie)
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -1256,7 +1258,9 @@ impl<'a> Compiler<'a> {
         let work = match aggregate.name {
             F::Sample => 8,
             F::Min | F::Max => {
-                let words = aggregate.quantity_page.map_or(1, |_| table::QUANTITY_WORDS);
+                let words = aggregate
+                    .quantity_page
+                    .map_or(1, |_| table::QUANTITY_WORDS + usize::from(self.slots > 1));
                 self.report.comparisons(candidates, (1 + words) * 250)?;
                 16 * (1 + words)
             }
@@ -1515,8 +1519,9 @@ impl<'a> Compiler<'a> {
                 let words: usize = keys
                     .iter()
                     .map(|(e, _)| {
-                        if a.subject_page(e)
-                            .is_some_and(|p| table::ordered_subject(p, self.profile))
+                        if self.slots == 1
+                            && a.subject_page(e)
+                                .is_some_and(|p| table::ordered_subject(p, self.profile))
                         {
                             table::IRI_WORDS
                         } else {
@@ -1584,7 +1589,7 @@ impl<'a> Compiler<'a> {
                     quantity_page = a.scan_order(self.profile, template.map(|_| &dependencies));
                     // Admission requires tied rows to be interchangeable
                     // unless their encounter order is authenticated.
-                    let width = quantity_page.map_or(0, ScanOrder::width);
+                    let width = quantity_page.map_or(0, |key| key.width(self.slots));
                     let comparisons = if *start == 0 && end == 1 {
                         bound
                     } else {
@@ -2492,8 +2497,8 @@ impl Compiler<'_> {
     }
     fn charge_scan_order(&mut self, n: usize, key: ScanOrder) -> Result<()> {
         self.report
-            .comparisons(n * n.saturating_sub(1) / 2, key.width() * 250)?;
-        self.charge(n * n * (1 + key.width()))
+            .comparisons(n * n.saturating_sub(1) / 2, key.width(self.slots) * 250)?;
+        self.charge(n * n * (1 + key.width(self.slots)))
     }
     fn distinct(&mut self, c: &Context, a: Node) -> Result<Node> {
         let (schema, bound) = (a.schema.clone(), a.bound);
