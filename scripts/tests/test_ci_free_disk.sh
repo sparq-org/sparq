@@ -73,7 +73,7 @@ EOF
 cat >"${BIN}/df" <<'EOF'
 #!/usr/bin/env bash
 echo "Filesystem Size Used Avail Use% Mounted on"
-echo "stub 1G 0 1G 0% /"
+echo "stub 1 0 ${STUB_FREE_KB-1048576} 0% /"
 EOF
 
 # No docker / apt-get on PATH for the negative cases (forces the command -v guard).
@@ -82,7 +82,7 @@ chmod +x "${BIN}/sudo" "${BIN}/df"
 run_script() {  # run_script <PATH-for-run> [extra env assignments...]
   local path_for_run="$1"; shift
   set +e
-  env -u AGENT_TOOLSDIRECTORY "$@" PATH="${path_for_run}" bash "$SCRIPT" >/dev/null 2>&1
+  env -u AGENT_TOOLSDIRECTORY "$@" PATH="${path_for_run}" bash "$SCRIPT" "${SCRIPT_ARGS:-}" >/dev/null 2>&1
   local rc=$?
   set -e
   echo "$rc"
@@ -131,7 +131,27 @@ else
 fi
 
 # --------------------------------------------------------------------------- #
-# 5. STATIC: both genuinely-new #462 paths are present in the script source, so a
+# 5. Enough room already → nothing is removed; `--always`, one KB too little, or an
+#    unreadable figure → the purge still runs.
+# --------------------------------------------------------------------------- #
+enough=$((60 * 1024 * 1024))
+purges() {  # purges <description> <yes|no> <free-kb> [script args]
+  : >"$REMOVED_LOG"
+  mkdir -p "$TC"
+  rc="$(SCRIPT_ARGS="${4:-}" run_script "${BIN}:${PATH}" AGENT_TOOLSDIRECTORY="${TC}" STUB_FREE_KB="$3")"
+  check "$1: exits clean" 0 "$rc"
+  local did=no
+  if [ ! -e "$TC" ]; then did=yes; fi
+  check "$1: purged" "$2" "$did"
+  if [ "$2" = no ]; then check "$1: nothing logged" "" "$(cat "$REMOVED_LOG")"; fi
+}
+purges "enough free space" no "$enough"
+purges "one KB too little" yes "$((enough - 1))"
+purges "--always" yes "$enough" --always
+purges "unreadable free space" yes "n/a"
+
+# --------------------------------------------------------------------------- #
+# 6. STATIC: both genuinely-new #462 paths are present in the script source, so a
 #    future refactor cannot silently drop the fold.
 # --------------------------------------------------------------------------- #
 if grep -q '/usr/local/share/boost' "$SCRIPT"; then
