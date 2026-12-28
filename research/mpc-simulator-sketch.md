@@ -169,6 +169,7 @@ opens, full stop.
 scoped to the entry point above:
 
 1. Enumerate the candidate reconstruction primitives — `shamir::reconstruct_degree`,
+   `shamir::open_product` (a multiplication, a sharing of zero and `reconstruct_degree`),
    `shamir::reconstruct_at_zero`, `robust::reconstruct_robust`, `MpcBackend::reconstruct`,
    `MpcBackend::reconstruct_disclosed` — and grep their call sites under `crates/sparq-mpc/src/`.
 2. Discard sites inside `shamir.rs` / `robust.rs` themselves (the primitives) and inside
@@ -201,7 +202,7 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
 - **`hidden_distinct.rs::row_key`** — two degree-`t` opens per sort row, inside the in-process
   simulation.
 - **`batched.rs::BatchedShares::reconstruct`** — element-wise opening of a disclosed batched result.
-- **`oblivious_join.rs`** (tag open at degree `2t`, limb opens at degree `t`) and
+- **`oblivious_join.rs`** (tag and limb opens at degree `t`) and
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
@@ -225,7 +226,8 @@ and leakage. Each is stated with its precondition, because the preconditions are
 (For `secret_is_zero`, `F_zero` on `[v]` outputs `β = 1{v = 0}`.)
 
 **Protocol.** Draw `r ← Fp \ {0}` uniformly and independently; compute `[d] = [a] − [b]`;
-`[m]_{2t} = [d]·[r]`; open `m`; return `m = 0`.
+`[m]_{2t} = [d]·[r] + [0]_{2t}` with a fresh random sharing of zero (`shamir::open_product`); open
+`m`; return `m = 0`.
 
 **Lemma.** Conditioned on `β`, the opened `m` is distributed as: `m = 0` deterministically if
 `β = 1`; uniform on `Fp \ {0}` if `β = 0`. Hence the simulator `S_A(β)` — output `0` if `β = 1`,
@@ -243,6 +245,12 @@ else sample uniform nonzero — produces a distribution **identical** to the rea
    "hoist the mask out of the loop" optimisation would silently break the lemma.
 3. **`r` unknown to any party.** In the in-process code the dealer draws `r` in the clear
    (obligation O2).
+4. **The sharing of zero, fresh and of full degree `2t`.** An open publishes all `n` shares, not
+   only `m`. The lemma is about `m`, so the shares must carry nothing more. With `[0]_{2t}` uniform
+   among the sharings of zero, the opened shares are a uniform degree-`2t` sharing of `m`, given
+   the points of any `t` parties, and a simulator can sample them from `m`. The provided
+   `DistributedRandomness::shared_zero_2t` builds it from `t` masks as `Σ_k x^k·r_k(x)`; fewer
+   masks would leave it short of uniform for `t ≥ 2`. The same condition holds for §3.2.
 
 **Scope.** This is a *distribution/leakage lemma about the opened value*. It is **not** a claim
 that `secure_equal` realizes `F_eq`: that would additionally require simulating a corrupted party's
@@ -254,9 +262,10 @@ not exist (§5, O1). `sq-wj4k` §3 states the same scope limit; this record does
 **Functionality.** `F_randbit` outputs a fresh `[b]` with `b` uniform on `{0,1}`, known to nobody,
 and leaks nothing.
 
-**Protocol** (`square_protocol_random_bit`). Draw `a ← Fp \ {0}`; open `c = a²` at degree `2t`;
-compute the public root `d = c^{(p+1)/4}` (valid because `p ≡ 3 mod 4`) and check `d² = c`
-fail-closed; then `[s] = d^{-1}·[a] ∈ {+1,−1}` and `[b] = (s+1)·2^{-1}`.
+**Protocol** (`square_protocol_random_bit`). Draw `a ← Fp \ {0}`; open `c = a²` at degree
+`2t`, with a fresh sharing of zero added as in §3.1; compute the public root `d = c^{(p+1)/4}`
+(valid because `p ≡ 3 mod 4`) and check `d² = c` fail-closed; then `[s] = d^{-1}·[a] ∈ {+1,−1}`
+and `[b] = (s+1)·2^{-1}`.
 
 **Lemma.** `c` is uniform on the set `QR*` of nonzero quadratic residues and is **independent of
 `b`**. So `S_B()` — sample `a' ← Fp \ {0}`, output `a'²` — is a perfect simulation.
@@ -272,9 +281,9 @@ simulator has no retry-count distribution to reproduce, so `S_B` is a single unc
 (The branch is correct defensive coding; only its stated probability is loose.)
 
 **Why this open is the interesting one.** `c` is opened at degree `2t` and is *not* masked by a
-secret — it is a raw product open. It is safe because the *secret it derives from is itself fresh
-protocol randomness with no relation to any party input*. That is a genuinely different safety
-argument from Lemma A's, and it is the reason `deal_full_field_solved_bits` can afford 61 of them.
+secret; the sharing of zero hides the operand's polynomial, not `c`. It is safe because the
+*secret it derives from is itself fresh protocol randomness with no relation to any party input*.
+That is a genuinely different safety argument from Lemma A's, and it is the reason `deal_full_field_solved_bits` can afford 61 of them.
 
 ### 3.3 Lemma C — the Rabbit masked open is *statistically* simulatable, with `ε ≤ 2^{−61}`
 
