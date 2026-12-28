@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/risc0-authenticated-rdf-v5.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:risc0-authenticated-rdf:v5",
+  "$comment": "VCQ-DOC-8: artifactDigest is a base64url multibase string of 32 bytes, the SHA-256 digest of the guest file. ZKVM-10: verificationKey encodes the image ID of the same guest.",
+  "type": "object",
+  "required": ["backend", "artifactDigest", "cryptosuite"],
+  "additionalProperties": false,
+  "properties": {
+    "backend": {
+      "enum": ["urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct", "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:groth16"]
+    },
+    "artifactDigest": {
+      "type": "string",
+      "maxLength": 44,
+      "pattern": "^u[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "cryptosuite": {
+      "enum": ["eddsa-rdfc-2022", "eddsa-sha256-merkle-2026", "ecdsa-rdfc-2019"]
+    },
+    "inProofHash": {
+      "const": "urn:sparq:vcq:hash:sha-256"
+    },
+    "limits": {
+      "type": "object",
+      "required": [
+        "datasetBytes",
+        "datasetQuads",
+        "resultRows",
+        "canonQuads",
+        "canonInputBytes",
+        "canonHashCalls",
+        "canonPermutationSteps",
+        "canonOutputBytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "datasetBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "datasetQuads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "resultRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "canonQuads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32768
+        },
+        "canonInputBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "canonHashCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "canonPermutationSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "canonOutputBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      }
+    }
+  }
+}

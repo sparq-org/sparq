@@ -22,7 +22,7 @@ identical counts on every engine, and the run FAILS on divergence.
 
 | target | what runs | how |
 |---|---|---|
-| `node` | same wasm artifact + workload, no browser | child `node-baseline.mjs`; init decomposed as disk-read/compile/instantiate (`fetch_wasm` is a disk read — a floor, noted in-row); `init_streaming_total` skip-with-notice (no `file:` fetch in Node) |
+| `node` | same wasm artifact + workload, no browser | child `node-baseline.mjs`; init decomposed as disk-read/compile/instantiate, through `initSync` like the shipped Node path (`fetch_wasm` is a disk read — a floor, noted in-row); `init_streaming_total` skip-with-notice (no `file:` fetch in Node) |
 | `chromium` / `firefox` / `webkit` | two pages per engine, each in a **fresh browser process** (wasm compile caches are per-process — sharing one process would let the second page's compile hit a warm cache and mis-attribute) | Playwright headless; page A `?mode=streaming` times the shipped `initWasm()` path (fetch + `instantiateStreaming`, compile overlapped with download); page B `?mode=main` times the DECOMPOSED init then the full workload |
 
 A browser that cannot launch on the host **skips with an explicit notice**
