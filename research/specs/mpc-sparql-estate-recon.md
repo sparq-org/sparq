@@ -137,9 +137,9 @@ entirely on internal single-model (Opus 4.8) self-audits.
   single-proof attestation, the thesis novelty) — sq-bjl DEFERRED spike, no published
   construction known.
 
-- **Dishonest-majority (SPDZ/MASCOT/Overdrive) backend + WAN constant-round family + DP
-  output-cardinality** with epsilon budget — beads sq-j5ok/sq-38zk/sq-shk5/sq-4i39 OPEN;
-  registry FAIL-CLOSES rather than downgrading.
+- **Dishonest-majority (SPDZ/MASCOT/Overdrive) backend + WAN constant-round family** — beads
+  sq-j5ok/sq-38zk/sq-4i39 OPEN; registry FAIL-CLOSES rather than downgrading. DP
+  output-cardinality with an epsilon budget (sq-shk5) is built in `crates/sparq-mpc/src/dp.rs`.
 
 - **Fresh coZK soundness re-audit** of the collaborative path vs eprint 2025/1026 —
   `research/mpc-cozk-reaudit.md` exists (sq-9hrn) but is an adversarial risk-surfacing pass,

@@ -177,7 +177,12 @@ fn unesc_u(s: &str) -> Result<String, BadCodePoint> {
         } else {
             (hex_val(b, j + 2, 8), 10)
         };
-        out.push(char::from_u32(v).ok_or(BadCodePoint)?);
+        // an escape cannot bring in a character IRIREF excludes
+        out.push(
+            char::from_u32(v)
+                .filter(|c| *c > ' ' && !matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'))
+                .ok_or(BadCodePoint)?,
+        );
         i = j + w;
     }
     out.push_str(&s[i..]);
@@ -2425,7 +2430,7 @@ Ok(())
 
 fn p_nodeShapeBody(&mut self, n: Term) -> Result<(), PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 if self.tk != T_LIT_6 { return Err(self.perr_exp(T_LIT_6)); }
 self.next_token()?;
 while (FS_0 >> self.tk) & 1 != 0 {
@@ -2439,7 +2444,7 @@ Ok(())
 
 fn p_constraint(&mut self, n: Term) -> Result<(), PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 match self.tk {
 T_LIT_10 | T_LIT_12 | T_LIT_13 | T_LIT_14 | T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 | T_LIT_36 | T_LIT_37 | T_LIT_38 | T_LIT_39 | T_LIT_40 | T_LIT_41 | T_LIT_42 | T_LIT_43 | T_LIT_44 => {
 loop {
@@ -2715,7 +2720,7 @@ Ok(_v)
 
 fn p_propertyShape(&mut self, n: Term) -> Result<(), PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let p = self.p_pathAlternative()?;
 let ps = self.fresh_bn();
 self.emit_q(n.clone(), self.kc44.clone(), ps.clone());
@@ -2781,7 +2786,7 @@ Ok(_v)
 
 fn p_propertyOr(&mut self, ps: Term) -> Result<(), PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let p = self.p_propertyNot()?;
 let mut t: Option<Term> = None;
 if matches!(self.tk, T_LIT_9) {
@@ -2799,7 +2804,7 @@ Ok(())
 
 fn p_propOrTail(&mut self, first: (Term, Term)) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 if self.tk != T_LIT_9 { return Err(self.perr_exp(T_LIT_9)); }
 self.next_token()?;
@@ -2837,7 +2842,7 @@ Ok(_v)
 
 fn p_propertyNot(&mut self) -> Result<(Term, Term), PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: (Term, Term);
 match self.tk {
 T_ATPNAME_LN | T_ATPNAME_NS | T_IRIREF | T_LIT_15 | T_LIT_16 | T_LIT_17 | T_LIT_18 | T_LIT_19 | T_LIT_20 | T_LIT_21 | T_LIT_22 | T_LIT_23 | T_LIT_24 | T_LIT_25 | T_LIT_26 | T_LIT_27 | T_LIT_28 | T_LIT_29 | T_LIT_30 | T_LIT_31 | T_LIT_32 | T_LIT_33 | T_LIT_34 | T_LIT_35 | T_LIT_36 | T_LIT_37 | T_LIT_38 | T_LIT_39 | T_LIT_40 | T_LIT_41 | T_LIT_42 | T_LIT_43 | T_LIT_44 | T_LIT_49 | T_LIT_50 | T_LIT_51 | T_LIT_52 | T_LIT_53 | T_LIT_54 | T_LIT_55 | T_LIT_56 | T_LIT_6 | T_PNAME_LN | T_PNAME_NS => {
@@ -2861,7 +2866,7 @@ Ok(_v)
 
 fn p_propertyAtom(&mut self) -> Result<(Term, Term), PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: (Term, Term);
 match self.tk {
 T_IRIREF | T_PNAME_LN | T_PNAME_NS => {
@@ -2974,7 +2979,7 @@ Err(self.perr("PROFILE_EXCLUDED"))
 
 fn p_pathAlternative(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 let e = self.p_pathSequence()?;
 let mut t: Option<Term> = None;
@@ -2989,7 +2994,7 @@ Ok(_v)
 
 fn p_pathAltTail(&mut self, first: Term) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 if self.tk != T_LIT_9 { return Err(self.perr_exp(T_LIT_9)); }
 self.next_token()?;
@@ -3023,7 +3028,7 @@ Ok(_v)
 
 fn p_pathSequence(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 let e = self.p_pathEltOrInverse()?;
 let mut t: Option<Term> = None;
@@ -3038,7 +3043,7 @@ Ok(_v)
 
 fn p_pathSeqTail(&mut self, first: Term) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 if self.tk != T_LIT_57 { return Err(self.perr_exp(T_LIT_57)); }
 self.next_token()?;
@@ -3070,7 +3075,7 @@ Ok(_v)
 
 fn p_pathEltOrInverse(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 match self.tk {
 T_IRIREF | T_LIT_61 | T_PNAME_LN | T_PNAME_NS => {
@@ -3094,7 +3099,7 @@ Ok(_v)
 
 fn p_pathElt(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 let p = self.p_pathPrimary()?;
 match self.tk {
@@ -3136,7 +3141,7 @@ Ok(_v)
 
 fn p_pathPrimary(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 match self.tk {
 T_IRIREF | T_PNAME_LN | T_PNAME_NS => {
@@ -3232,7 +3237,7 @@ Ok(_v)
 
 fn p_tripleTerm(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 if self.tk != T_LIT_63 { return Err(self.perr_exp(T_LIT_63)); }
 self.next_token()?;
@@ -3248,7 +3253,7 @@ Ok(_v)
 
 fn p_ttObject(&mut self) -> Result<Term, PErr> {
 self.depth += 1;
-if self.depth > 8192 { return Err(self.perr("MAXDEPTH")); }
+if self.depth > 512 { return Err(self.perr("MAXDEPTH")); }
 let _v: Term;
 match self.tk {
 T_IRIREF | T_PNAME_LN | T_PNAME_NS => {
@@ -3779,22 +3784,42 @@ enum ChainElem {
     Node,
 }
 
+/// How many paths, bodies, sections, lists and triple terms the printer opens
+/// inside each other. A graph that needs more is refused.
+pub const MAX_PRINT_DEPTH: usize = 63;
+
+/// One open construct; dropping it closes the construct.
+struct Open<'p>(&'p std::cell::Cell<usize>);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
 struct RPrinter<'a> {
     all: Vec<&'a Triple>,
     used: Vec<bool>,
-    by_subj: Vec<(String, Vec<usize>)>,
-    b_ref: Vec<(String, usize)>,
+    by_subj: HashMap<String, Vec<usize>>,
+    b_ref: HashMap<String, usize>,
+    open: std::cell::Cell<usize>,
     /// longest-IRI-first (stable) prefix list for abbreviation
     prefix_list: Vec<(String, String)>,
 }
 
 impl<'a> RPrinter<'a> {
+    /// Called by every function that can call itself, directly or not, once per
+    /// blank node or triple term it prints: this alone bounds the recursion.
+    fn open(&self) -> Option<Open<'_>> {
+        if self.open.get() == MAX_PRINT_DEPTH {
+            return None;
+        }
+        self.open.set(self.open.get() + 1);
+        Some(Open(&self.open))
+    }
+
     fn on_key(&self, key: &str) -> &[usize] {
-        self.by_subj
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[])
+        self.by_subj.get(key).map_or(&[], Vec::as_slice)
     }
 
     fn on(&self, t: &Term) -> Vec<usize> {
@@ -3807,7 +3832,7 @@ impl<'a> RPrinter<'a> {
 
     fn single_ref(&self, t: &Term) -> bool {
         match bn_value(t) {
-            Some(label) => self.b_ref.iter().find(|(l, _)| l == label).map_or(0, |(_, c)| *c) == 1,
+            Some(label) => self.b_ref.get(label) == Some(&1),
             None => false,
         }
     }
@@ -3906,6 +3931,7 @@ impl<'a> RPrinter<'a> {
         if !RS_HAS_TT {
             return None;
         }
+        let _open = self.open()?;
         let s = nn_value(&t.subject)?;
         let p = nn_value(&t.predicate)?;
         let ot = match &t.object {
@@ -3960,6 +3986,7 @@ impl<'a> RPrinter<'a> {
         if bn_value(t).is_none() || !self.single_ref(t) {
             return None;
         }
+        let _open = self.open()?;
         let idxs: Vec<usize> = self.on(t).into_iter().filter(|&i| self.free(i, txn)).collect();
         let wrap = |text: String, level: u8| {
             if level < need_level {
@@ -4150,6 +4177,7 @@ impl<'a> RPrinter<'a> {
         if !self.single_ref(t) {
             return None;
         }
+        let _open = self.open()?;
         // prefer the collection form when the blank is a proper list
         let mut ltxn = txn.clone();
         if let Some(elems) = self.read_list(t, &mut ltxn) {
@@ -4164,14 +4192,17 @@ impl<'a> RPrinter<'a> {
                     }
                 }
             }
-            if ok {
-                *txn = ltxn;
-                return Some(if elems.is_empty() {
-                    format!("{K_LIST_OPEN}{K_LIST_CLOSE}")
-                } else {
-                    format!("{K_LIST_OPEN} {} {K_LIST_CLOSE}", parts.join(" "))
-                });
+            // an element that cannot be printed here cannot be printed in the
+            // section form either: no second attempt
+            if !ok {
+                return None;
             }
+            *txn = ltxn;
+            return Some(if elems.is_empty() {
+                format!("{K_LIST_OPEN}{K_LIST_CLOSE}")
+            } else {
+                format!("{K_LIST_OPEN} {} {K_LIST_CLOSE}", parts.join(" "))
+            });
         }
         // bnSection: every triple on the blank must be expressible
         let idxs: Vec<usize> = self.on(t).into_iter().filter(|&i| self.free(i, txn)).collect();
@@ -4209,6 +4240,7 @@ impl<'a> RPrinter<'a> {
 
     /* ---- nested shape bodies: all-or-nothing constraint printing ---- */
     fn body_text(&self, n: &Term, txn: &mut Txn, depth: usize) -> Option<String> {
+        let _open = self.open()?;
         let pad = "  ".repeat(depth + 1);
         let lines = self.constraint_lines(n, txn, depth + 1);
         if self.on(n).into_iter().any(|i| self.free(i, txn)) {
@@ -4371,19 +4403,12 @@ pub fn print_with_residual(
             all.push(q);
         }
     }
-    let mut by_subj: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut b_ref: Vec<(String, usize)> = Vec::new();
+    let mut by_subj: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut b_ref: HashMap<String, usize> = HashMap::new();
     for (i, q) in all.iter().enumerate() {
-        let sk = rs_term_key(&q.subject);
-        match by_subj.iter_mut().find(|(k, _)| *k == sk) {
-            Some((_, v)) => v.push(i),
-            None => by_subj.push((sk, vec![i])),
-        }
+        by_subj.entry(rs_term_key(&q.subject)).or_default().push(i);
         if let Term::BlankNode(l) = &q.object {
-            match b_ref.iter_mut().find(|(k, _)| k.as_str() == l.as_ref()) {
-                Some((_, c)) => *c += 1,
-                None => b_ref.push((l.to_string(), 1)),
-            }
+            *b_ref.entry(l.to_string()).or_default() += 1;
         }
     }
 
@@ -4410,7 +4435,7 @@ pub fn print_with_residual(
     prefix_list.sort_by_key(|e| std::cmp::Reverse(e.1.len())); // stable: ties keep insertion order
 
     let n_all = all.len();
-    let mut p = RPrinter { all, used: vec![false; n_all], by_subj, b_ref, prefix_list };
+    let mut p = RPrinter { all, used: vec![false; n_all], by_subj, b_ref, open: Default::default(), prefix_list };
 
     let mut out: Vec<String> = Vec::new();
 

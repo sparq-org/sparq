@@ -215,3 +215,60 @@ fn min_max_of_two_in_tower_decimals_whose_scales_overflow() {
         );
     }
 }
+
+/// A cyclic comparator makes `sort_by` panic, which stops a `panic = "abort"` server.
+/// Sixty-four scrambled rows are few enough that the sort compares the cyclic values
+/// directly. Covers the full sort, bounded top-k selection, computed keys and MIN/MAX.
+#[test]
+fn a_column_mixing_valid_and_ill_typed_booleans_sorts() {
+    const BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+    let lexicals = ["1", "true", "maybe", "0", "false", "TRUE", "", "2"];
+    // Equal valid booleans share a class; ill-typed ones follow in lexical order.
+    let class = |v: &str| match v {
+        "0" | "false" => (0, String::new()),
+        "1" | "true" => (1, String::new()),
+        other => (2, other.to_owned()),
+    };
+    let mut rng = Lcg(0xb001);
+    for round in 0..20 {
+        let rows: Vec<&str> = (0..64).map(|_| lexicals[rng.pick(8)]).collect();
+        let ttl: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("<http://ex/s{i}> <http://ex/v> \"{v}\"^^<{BOOLEAN}> .\n"))
+            .collect();
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let run = |select: &str, modifiers: &str| -> Vec<String> {
+            let q = format!("SELECT {select} WHERE {{ ?s <http://ex/v> ?v }} {modifiers}");
+            let rows = query(&g, &q).unwrap().rows;
+            rows.into_iter()
+                .flatten()
+                .map(|t| match t {
+                    Some(oxrdf::Term::Literal(l)) => l.value().to_owned(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let full = run("?v", "ORDER BY ?v");
+        assert_eq!(full.len(), rows.len());
+        assert!(
+            full.is_sorted_by_key(|v| class(v)),
+            "round {round}: {full:?}"
+        );
+        assert_eq!(run("?v", "ORDER BY ?v LIMIT 20"), full[..20]);
+        let computed = run("?v", "ORDER BY COALESCE(?v, 1)");
+        assert!(
+            computed.is_sorted_by_key(|v| class(v)),
+            "round {round}: {computed:?}"
+        );
+        let mut down = run("?v", "ORDER BY DESC(?v)");
+        down.reverse();
+        assert!(
+            down.is_sorted_by_key(|v| class(v)),
+            "round {round}: {down:?}"
+        );
+        let ends = run("(MIN(?v) AS ?lo) (MAX(?v) AS ?hi)", "");
+        assert_eq!(class(&ends[0]), class(&full[0]));
+        assert_eq!(class(&ends[1]), class(&full[63]));
+    }
+}
