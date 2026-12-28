@@ -366,6 +366,12 @@ crates = ["sparq-conformance"]
 pattern = "site/public/ns/**"
 crates = ["sparq-conformance"]
 
+# sparq-e2ee-ng checks its limits against the E2EE-SPARQL proposal (tests/repo.rs and
+# tests/crdt.rs). Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/specs/e2ee-sparql.typ"
+crates = ["sparq-e2ee-ng"]
+
 # sparq-crdt decodes the example envelope in the SPARQL-CRDT proposal
 # (src/envelope.rs, `the_example_in_the_proposal_decodes`), so that the text and
 # the codec agree. Matched before the site/** safe entry (first match wins).
