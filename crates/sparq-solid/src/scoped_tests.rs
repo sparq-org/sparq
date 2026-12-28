@@ -819,6 +819,71 @@ fn a_write_past_the_budget_of_the_whole_store_is_refused_with_nothing_changed() 
     }
 }
 
+/// The recorded creator of a resource is an input of its origin's slice, and goes with the
+/// resource and its own `.acr`.
+#[test]
+fn a_scoped_rebuild_follows_the_recorded_creators() {
+    let mut store = ready(true, 6, "");
+    let root = "https://pod0.ex/.acr";
+    let content = format!(
+        "<{root}> <{ACP}memberAccessControl> [ <{ACP}apply> [ <{ACP}allow> <{ACL}Read> ;\n\
+           <{ACP}anyOf> [ <{ACP}agent> <{ACP}CreatorAgent> ] ] ] ."
+    );
+    store.put_acl_acp(root, &content, "turtle").expect("puts");
+    let (resource, creator) = ("https://pod0.ex/e", agent(2));
+    let reads = |store: &PodStore| {
+        let session = Session {
+            agent: Some(&creator),
+            ..Session::default()
+        };
+        store.decide(&session, resource, Mode::Read).allow
+    };
+    assert!(!reads(&store));
+
+    // A creator recorded with a commit that changes nothing else.
+    let mut staged = store.acp_context.0.clone();
+    staged.set_creator(resource, creator.as_str());
+    store
+        .commit_update(&[], Some(staged), true, true)
+        .expect("commits");
+    assert_eq!(how(&store), (Some(1), None));
+    assert_equals_fresh(&store, true, "a recorded creator");
+    assert!(reads(&store));
+
+    // With an `.acr` of its own its facts outlive it, and go when that does.
+    let own = format!("{resource}.acr");
+    let none = format!("<{own}> <{ACP}accessControl> [ ] .");
+    store.put_acl_acp(&own, &none, "turtle").expect("puts");
+    let target = spargebra::algebra::GraphTarget::NamedNode(NamedNode::new_unchecked(resource));
+    let effects = [sparq_engine::UpdateEffect::Drop(target)];
+    let staged = store.staged_provenance(&effects).expect("stages");
+    let rebuild = store.provenance_rebuilds(&staged);
+    store
+        .commit_update(&effects, staged, true, rebuild)
+        .expect("commits");
+    assert!(store.acp_context.0.creator(resource).is_some());
+    store.delete_acl_acp(&own).expect("deletes");
+    assert_eq!(how(&store), (Some(1), None));
+    assert!(store.acp_context.0.creator(resource).is_none());
+    assert_equals_fresh(&store, true, "facts of a resource that is gone");
+}
+
+/// The check behind the token a rebuild takes may have been made for the other model: the
+/// rebuild makes it again, and replaces nothing.
+#[test]
+fn a_rebuild_for_the_model_not_in_force_is_refused() {
+    let mut store = ready(false, 6, "");
+    put(&mut store, false, 0, &agent(3), "Read").expect("puts");
+    let index = store.auth.canonical();
+    let checked = store.matching_model(false).expect("WAC is in force");
+    let refused = store.rebuild_checked(true, ReindexScope::Full, checked);
+    refused.expect_err("the view in force is WAC");
+    assert_eq!(store.auth.canonical(), index);
+    put(&mut store, false, 0, &agent(4), "Read").expect("puts");
+    assert_eq!(how(&store), (Some(1), None));
+    assert_equals_fresh(&store, false, "a write after a refused rebuild");
+}
+
 /// The candidates every pod adds are joined with the matchers of every other pod that accept
 /// a whole class: the estimate of a full run's charge must grow with both.
 #[test]
@@ -870,6 +935,40 @@ fn a_new_candidate_reaches_an_exception_matcher_of_another_origin() {
     put(&mut store, true, 2, "https://new.ex/me", "Write").expect("puts");
     assert_eq!(how(&store), (Some(1), None));
     assert_equals_fresh(&store, true, "a known candidate");
+}
+
+/// Two origins use the same policy, so the view holds the facts of its exception matcher
+/// once: the origin that stops using it must not take them from the other.
+#[test]
+fn an_exception_matcher_two_origins_use_outlives_the_one_that_drops_it() {
+    let mut store = ready(true, 6, "");
+    let lib = "https://library.ex/.acr";
+    let library = format!(
+        "<{lib}#p> <{ACP}allow> <{ACL}Read> ; <{ACP}anyOf> <{lib}#any> ; <{ACP}noneOf> <{lib}#x> .\n\
+         <{lib}#any> <{ACP}agent> <{ACP}PublicAgent> . <{lib}#x> <{ACP}agent> <{}> .",
+        agent(3)
+    );
+    store.put_acl_acp(lib, &library, "turtle").expect("puts");
+    for p in 0..2 {
+        let doc = format!("https://pod{p}.ex/.acr");
+        let uses = format!("<{doc}> <{ACP}memberAccessControl> [ <{ACP}apply> <{lib}#p> ] .");
+        store.put_acl_acp(&doc, &uses, "turtle").expect("puts");
+        assert_equals_fresh(&store, true, "a use of the library");
+    }
+    let agent = agent(3);
+    let excepted = Session {
+        agent: Some(&agent),
+        ..Session::default()
+    };
+    let readable = |store: &PodStore| store.accessible(&excepted, Mode::Read).len();
+    assert_eq!(readable(&store), 1, "its own pod only");
+    // The same candidates before and after, so nothing else calls for a full run.
+    let doc = "https://pod0.ex/.acr";
+    let none = format!("<{doc}> <{ACP}memberAccessControl> [ ] .");
+    store.put_acl_acp(doc, &none, "turtle").expect("puts");
+    assert_eq!(how(&store), (None, Some(ScopeFallback::SharedMatcher)));
+    assert_equals_fresh(&store, true, "one use fewer");
+    assert_eq!(readable(&store), 1, "still excepted");
 }
 
 #[cfg(feature = "odrl-bridge")]
@@ -930,6 +1029,39 @@ mod bridged {
     #[test]
     fn a_scoped_acp_rebuild_keeps_the_bridged_grants() {
         sequence(true);
+    }
+
+    /// The bridged grant is no part of the static view, which a scoped rebuild must neither
+    /// drop with the slice it replaces nor take into the baseline of the next refresh.
+    #[test]
+    fn a_bridged_grant_outlives_scoped_rebuilds_until_it_is_withdrawn() {
+        for acp in [false, true] {
+            let mut store = ready(acp, 5, "");
+            let (resource, who) = ("https://pod0.ex/e", agent(0));
+            let session = Session {
+                agent: Some(&who),
+                ..Session::default()
+            };
+            let request = Request::new("http://www.w3.org/ns/odrl/2/read")
+                .on(resource)
+                .by(&who);
+            store
+                .materialize_odrl_permission(&policy("permission", resource, &who), &request)
+                .expect("bridges");
+            // The static grant to the same agent goes.
+            for (n, mode) in [(5, "Read"), (6, "Write")] {
+                put(&mut store, acp, 0, &agent(n), mode).expect("puts");
+                assert_eq!(how(&store), (Some(1), None));
+                assert_equals_fresh(&store, acp, "a write below a bridged grant");
+                assert!(store.decide(&session, resource, Mode::Read).allow);
+            }
+            let other = policy("permission", resource, &agent(8));
+            store
+                .refresh_odrl_grant(&other, &request, crate::odrl_bridge::BridgeKind::Permission)
+                .expect("withdraws");
+            assert!(!store.decide(&session, resource, Mode::Read).allow);
+            assert_equals_fresh(&store, acp, "a withdrawn grant");
+        }
     }
 
     /// A refresh starts from the static view of the last rebuild, a scoped one included.

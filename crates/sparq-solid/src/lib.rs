@@ -902,11 +902,7 @@ impl PodStore {
     /// [`PodStore::existing_provenance`] after a rebuild of the origins `replaced` names for
     /// writes to the access-control documents `written`: no other origin's resources, and no
     /// other `.acr`, changed.
-    fn prune_provenance(
-        &mut self,
-        replaced: &[(String, FxHashSet<[Term; 3]>)],
-        written: &[String],
-    ) {
+    fn prune_provenance(&mut self, replaced: &[(String, Vec<[Term; 3]>)], written: &[String]) {
         let before = std::mem::take(&mut self.acr_controlled);
         let was = |r: &str| before.contains(r);
         let changed: FxHashMap<&str, bool> = written

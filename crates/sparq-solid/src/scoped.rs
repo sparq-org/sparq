@@ -83,7 +83,8 @@ type Triple = [Term; 3];
 /// global candidates.
 #[derive(Debug, Default)]
 struct Slice {
-    triples: FxHashSet<Triple>,
+    /// Each once.
+    triples: Vec<Triple>,
     /// The exception matchers its conditional grants name.
     matchers: Names,
     /// Those of [`Slice::matchers`] that accept a whole class, by dimension.
@@ -162,7 +163,7 @@ pub(crate) struct ViewDelta {
     pub(crate) inserts: Vec<Triple>,
     pub(crate) deletes: Vec<Triple>,
     /// Each origin derived again, with the triples its slice had.
-    pub(crate) replaced: Vec<(String, FxHashSet<Triple>)>,
+    pub(crate) replaced: Vec<(String, Vec<Triple>)>,
     /// Whether the group documents the access-control documents name changed.
     pub(crate) groups_changed: bool,
 }
@@ -505,10 +506,17 @@ impl Retained {
                 .map(node)
                 .collect();
             for (_, slice, _) in &mut plan.slices {
+                let known: FxHashSet<Triple> = slice
+                    .triples
+                    .iter()
+                    .filter(|t| t[1] == accepts)
+                    .cloned()
+                    .collect();
                 for m in slice.tops[d].iter().map(node) {
                     let facts = accepted
                         .iter()
-                        .map(|a| [m.clone(), accepts.clone(), a.clone()]);
+                        .map(|a| [m.clone(), accepts.clone(), a.clone()])
+                        .filter(|t| !known.contains(t));
                     slice.triples.extend(facts);
                 }
             }
@@ -673,7 +681,13 @@ impl Retained {
             let (ours, theirs) = (self.slices.get(origin), fresh.slices.get(origin));
             let ours = ours.unwrap_or_else(|| panic!("no slice of {origin} ({what})"));
             let theirs = theirs.unwrap_or_else(|| panic!("a slice of {origin} ({what})"));
-            assert_eq!(ours.triples, theirs.triples, "{origin} ({what})");
+            let set = |s: &Slice| s.triples.iter().cloned().collect::<FxHashSet<_>>();
+            assert_eq!(set(ours), set(theirs), "{origin} ({what})");
+            assert_eq!(
+                ours.triples.len(),
+                theirs.triples.len(),
+                "each once ({what})"
+            );
             assert_eq!(ours.matchers, theirs.matchers, "{origin} ({what})");
             assert_eq!(ours.tops, theirs.tops, "{origin} ({what})");
             assert_eq!(ours.seeds, theirs.seeds, "{origin} ({what})");
@@ -863,14 +877,14 @@ fn partition(view: Vec<Triple>) -> Option<FxHashMap<String, Slice>> {
                 continue;
             }
         };
-        at(&mut slices, iri_origin(iri(about)?)).triples.insert(t);
+        at(&mut slices, iri_origin(iri(about)?)).triples.push(t);
     }
     for t in nodes {
         let slice = at(&mut slices, origins.get(iri(&t[0])?)?);
         if matches!(&t[1], Term::NamedNode(p) if p.as_str() == EXCEPT_MATCHER) {
             slice.matchers.insert(iri(&t[2])?.to_owned());
         }
-        slice.triples.insert(t);
+        slice.triples.push(t);
     }
     for slice in slices.values_mut() {
         for m in &slice.matchers {
@@ -882,7 +896,7 @@ fn partition(view: Vec<Triple>) -> Option<FxHashMap<String, Slice>> {
                         slice.tops[d].insert(m.clone());
                     }
                 }
-                slice.triples.insert(t.clone());
+                slice.triples.push(t.clone());
             }
         }
     }

@@ -449,7 +449,7 @@ impl AuthIndex {
     /// matcher another origin uses).
     pub(crate) fn replace<'t>(
         &mut self,
-        replaced: &[(String, FxHashSet<[Term; 3]>)],
+        replaced: &[(String, Vec<[Term; 3]>)],
         now: impl Iterator<Item = &'t [Term; 3]> + Clone,
     ) {
         for (origin, triples) in replaced {
