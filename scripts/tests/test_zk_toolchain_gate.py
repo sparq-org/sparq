@@ -60,6 +60,8 @@ pass (`GateIsTheOnlyPath`, `AcquisitionLint`).
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import re
 import os
 import shutil
@@ -245,9 +247,19 @@ EVASIONS: dict[str, str] = {
 
 
 def run_script(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=False
-    )
+    """Run the checker's CLI entry point in this process.
+
+    Every case checks a whole copied tree that differs in one file, so sharing the
+    checker's per-text caches between cases avoids re-reading the unchanged files.
+    `RealTree.test_the_command_line_reports_the_same_result` covers the real process.
+    """
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = checker.main(list(args))
+        except SystemExit as exc:
+            code = exc.code
+    return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
 
 def copy_tree(tmp: str, full_src: bool = False) -> Path:
@@ -286,6 +298,22 @@ class RealTree(unittest.TestCase):
             0,
             f"the checker must not ship failing:\n{proc.stdout}\n{proc.stderr}",
         )
+
+    def test_the_command_line_reports_the_same_result(self):
+        """`run_script` skips the process boundary; this covers it, exit code included."""
+        missing = ("--verify-ledger", str(REPO / "no-such-ledger.txt"))
+        for args, code in ((("--check",), 0), (missing, 1)):
+            with self.subTest(args):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), *args],
+                    capture_output=True, text=True, check=False,
+                )
+                here = run_script(*args)
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertEqual(
+                    (proc.returncode, proc.stdout, proc.stderr),
+                    (here.returncode, here.stdout, here.stderr),
+                )
 
     def test_the_inventory_is_not_empty(self):
         """A grep that matched nothing would make every check vacuously green."""
