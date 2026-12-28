@@ -1,7 +1,7 @@
 //! Issuers sign arbitrary tables. Such rows may be odd terms, but they never
 //! pass for unused rows, unbound cells or terms of another credential.
 use super::*;
-use ark_ff::{BigInteger, PrimeField};
+use ark_ff::{BigInteger, Field, PrimeField};
 use oxrdf::{Literal, NamedNode};
 use sparq_merkle_suite::columns::table::{encode, Table, BLANK, IRI, STRING};
 
@@ -221,6 +221,7 @@ fn a_released_term_covers_its_value() {
         ("CONSTRUCT { <urn:r> <urn:o> ?o } WHERE { ?s :next ?o FILTER NOT EXISTS { ?o :returned true } }", 0),
     ] {
         let r = req(q, 2);
+        let plan = r.admit(r.verification_key).unwrap();
         let template = local(r.shape().unwrap());
         for flip in [false, true] {
             let wallet = |b| if flip { [b, &a] } else { [&a, b] };
@@ -238,8 +239,8 @@ fn a_released_term_covers_its_value() {
             }
             assert!(valid(&template, p), "{q}");
             // No released bag stands for the odd credential.
-            let odd = evaluate(&r, &wallet(&odd));
-            assert!(!valid(&template, odd), "{q}");
+            let odd = Relation::select(&r, &plan, &wallet(&odd), &Inputs::default());
+            assert!(!odd.is_ok_and(|p| valid(&template, p)), "{q}");
         }
     }
 }
@@ -351,4 +352,112 @@ fn two_names_with_one_value_cannot_hide_a_third_party_row() {
     let hidden =
         p.is_ok_and(|p| valid(&local(r.shape().unwrap()), p.clone()) && !p.statement.answer);
     assert!(!hidden);
+}
+
+#[test]
+fn signed_order_words_cannot_move_a_row_of_another_issuer() {
+    use sparq_merkle_suite::columns::table::{quantity_key, subject_key};
+    const AMOUNT: usize = 2;
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let issue = |i: u8, s: &str, value: &str| {
+        let fact = format!("<urn:{s}> <urn:payments:amount> {value} .\n");
+        let c = columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            &(licence(i, &[], false).document + &fact),
+            &issuer(i).method,
+            &keypair_from_seed(&[i; 32]),
+            [i; 32],
+            Default::default(),
+        );
+        Imported::import(&c.unwrap()).unwrap()
+    };
+    let integer = |n: &str| format!("\"{n}\"^^<{xsd}integer>");
+    let decimal = |n: &str| format!("\"{n}\"^^<{xsd}decimal>");
+    let words = |s: &str| subject_key(&NamedNode::new_unchecked(format!("urn:{s}"))).unwrap();
+    // The rows of the answer in both orders of the credentials, or none if
+    // the holder cannot prove one.
+    let answers = |q: &str, a: &Imported, b: &Imported| {
+        let mut r = req(q, 2);
+        for k in &mut r.issuers {
+            k.schema = columns::NUMERIC_SCHEMA;
+        }
+        let t = local(r.shape().unwrap());
+        [[a, b], [b, a]].map(|w| {
+            let plan = r.admit(r.verification_key).unwrap();
+            let p = Relation::select(&r, &plan, &w, &Default::default()).ok()?;
+            let rows = p.statement.release.select.as_ref().unwrap().rows.clone();
+            valid(&t, p).then_some(rows)
+        })
+    };
+    let honest = issue(1, "b", &integer("1"));
+    let other = issue(2, "z", &integer("1"));
+    let sorted = "SELECT ?s { ?s :amount ?x } ORDER BY ?s LIMIT 1";
+    let want = answers(sorted, &honest, &other);
+    assert!(want[0].is_some() && want[0] == want[1]);
+    for s in ["a", "b"] {
+        let odd = other.forge(&keypair_from_seed(&[2; 32]), [2; 32], |t| {
+            assert_eq!(t.subject_keys[AMOUNT][0], words("z"));
+            t.subject_keys[AMOUNT][0] = words(s);
+        });
+        assert_eq!(answers(sorted, &honest, &odd), want, "{s}");
+    }
+    // An identity beyond 30 bytes does not show the order of the term.
+    let long = issue(2, &"z".repeat(27), &integer("1"));
+    assert_eq!(answers(sorted, &honest, &long), [None, None]);
+
+    // Equal numbers of two spellings. Whatever the words say, both orders of
+    // the credentials give one answer.
+    let other = issue(2, "z", &decimal("1.0"));
+    let one = Literal::new_typed_literal("1", oxrdf::vocab::xsd::INTEGER);
+    let odd = other.forge(&keypair_from_seed(&[2; 32]), [2; 32], |t| {
+        t.quantity_keys[AMOUNT][0] = quantity_key(&one).unwrap();
+    });
+    for q in [
+        "SELECT ?x { ?s :amount ?x } ORDER BY ?x LIMIT 1",
+        "SELECT (MIN(?x) AS ?m) { ?s :amount ?x }",
+        "SELECT (MAX(?x) AS ?m) { ?s :amount ?x }",
+    ] {
+        for c in [&other, &odd] {
+            let got = answers(q, &honest, c);
+            assert!(got[0].is_some() && got[0] == got[1], "{q}");
+        }
+    }
+}
+
+#[test]
+fn no_signed_string_comes_before_the_empty_one() {
+    let name = "<https://schema.org/name>";
+    let empty = Imported::import(&credential(1, &format!("<urn:9> {name} \"\" .\n"))).unwrap();
+    let last = format!("\"{}\"", "\u{10ffff}".repeat(3));
+    let highest = Imported::import(&credential(1, &format!("<urn:9> {name} {last} .\n"))).unwrap();
+    let b = format!("<urn:1> {name} \"b\" .\n");
+    let regular = Imported::import(&credential(2, &b)).unwrap();
+    let base = Fr::from(columns::table::TEXT_BASE);
+    // Values outside the range of a string, beside the identity that fits.
+    let beyond = Fr::from(1u128 << 108);
+    let far = Fr::from(2).pow([240]);
+    for (honest, order, values) in [
+        (&empty, "?x", [-Fr::from(1), -beyond, -far * Fr::from(8)]),
+        (&highest, "DESC(?x)", [beyond, far, far * Fr::from(4)]),
+    ] {
+        let q = format!(
+            "ASK {{ <urn:9> {name} ?x MINUS {{ SELECT ?x {{ ?s {name} ?x }} ORDER BY {order} LIMIT 1 }} }}"
+        );
+        assert!(!answer(&q, &[honest, &regular]));
+        let r = req(&q, 2);
+        let plan = r.admit(r.verification_key).unwrap();
+        for value in values {
+            let odd = forge(2, &b, |t| {
+                t.pages[NAME][0][3] = base + value;
+                t.pages[NAME][0][5] = value;
+            });
+            for slots in [[honest, &odd], [&odd, honest]] {
+                let p = Relation::select(&r, &plan, &slots, &Inputs::default());
+                let removed = p.is_ok_and(|p| {
+                    p.statement.answer && valid(&local(r.shape().unwrap()), p.clone())
+                });
+                assert!(!removed, "{order} {value}");
+            }
+        }
+    }
 }
