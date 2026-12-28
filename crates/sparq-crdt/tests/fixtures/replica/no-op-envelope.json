@@ -1,0 +1,32 @@
+{
+  "id": "replica/no-op-envelope",
+  "families": ["add round-trip"],
+  "requirements": ["CRDT-WIRE-2", "CRDT-JOURNAL-1"],
+  "why": "An envelope with no adds and no removes records only that its request ran: the frontier moves and the state does not.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "noop": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "noop", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1"}, "cloud": []}
+      }
+    }
+  ]
+}
