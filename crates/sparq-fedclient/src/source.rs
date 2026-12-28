@@ -1014,7 +1014,7 @@ impl HttpFragmentTransport {
         }
         // brTPF binding block (the server's text wire). Empty → plain TPF (no `values` param).
         if !bindings.is_empty() {
-            let wire = crate::wire::encode_bindings_text(bindings);
+            let wire = crate::wire::encode_bindings_text(pattern, bindings);
             if !wire.is_empty() {
                 out.push(sep);
                 out.push_str(BRTPF_VALUES_PARAM);
@@ -1339,6 +1339,9 @@ impl BrTpfSource {
             )?;
             return Ok(rows);
         }
+        // A triple can join bindings of several blocks, but a fragment is a set: each distinct
+        // triple of the pattern is one row.
+        let mut seen = HashSet::new();
         let mut all: Vec<FragBinding> = Vec::new();
         for block in blocks {
             let (rows, _) = drain_fragment(
@@ -1348,7 +1351,7 @@ impl BrTpfSource {
                 block,
                 FRAGMENT_PAGE_CAP,
             )?;
-            all.extend(rows);
+            all.extend(rows.into_iter().filter(|row| seen.insert(row.clone())));
         }
         Ok(all)
     }

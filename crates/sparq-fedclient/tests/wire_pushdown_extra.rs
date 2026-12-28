@@ -24,8 +24,7 @@
 #![cfg(feature = "fedclient")]
 
 use sparq_fedclient::{
-    bind_block_size, common_variable_check, decode_bindings, encode_bindings, encode_bindings_text,
-    group_vars, push_group, Capability, ExclusiveGroup, Filter, FilterClass, FragTerm, WireError,
+    bind_block_size, common_variable_check, decode_bindings, encode_bindings, group_vars, push_group, Capability, ExclusiveGroup, Filter, FilterClass, FragTerm, WireError,
     BINARY_MAGIC, BINARY_VERSION,
 };
 use sparq_fedplan::{Bgp, Term, TriplePattern, Var};
@@ -137,11 +136,8 @@ fn decode_every_truncation_point_is_clean() {
 }
 
 #[test]
-fn text_wire_drops_non_position_vars_binary_keeps_them() {
-    // A binding over a non-position variable has no brTPF text slot (dropped), but the binary
-    // wire carries it losslessly.
+fn binary_wire_carries_any_variable_name() {
     let block: Vec<FragBinding> = vec![vec![("person".to_string(), iri("http://ex/dave"))]];
-    assert_eq!(encode_bindings_text(&block), "");
     assert_eq!(decode_bindings(&encode_bindings(&block)).unwrap(), block);
 }
 

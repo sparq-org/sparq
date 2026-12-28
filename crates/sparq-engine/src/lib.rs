@@ -6,6 +6,7 @@
 // wasm builds are byte-identical (no new deps).
 #[cfg(feature = "result-cache")]
 pub mod cache;
+pub mod brtpf;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure

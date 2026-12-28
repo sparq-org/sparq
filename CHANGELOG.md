@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
+  spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
+  the first was refused and every page after the first was unrestricted.
+
 ## [0.1.10] - 2026-12-28
 
 A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can

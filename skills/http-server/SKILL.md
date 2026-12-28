@@ -1235,11 +1235,12 @@ re-fetching the whole pattern once per binding.
   the request **body** of a `POST /tpf`. The wire format is one mapping per line; within a line,
   whitespace-separated `position=term` pairs where `position` is `subject`/`predicate`/`object`
   (or short `s`/`p`/`o`) and `term` is the SAME N-Triples-term grammar as the pattern parameters
-  (e.g. `s=<http://ex/alice>`). A blank line / empty payload is the no-restriction (plain-TPF)
+  (e.g. `s=<http://ex/alice>`, `o="Alice Smith"@en`). A blank line / empty payload is the no-restriction (plain-TPF)
   case; a malformed payload is a sanitized `400` (the offending input is NOT echoed).
 - The fragment is the **deduplicated union** of each mapping's specialised-pattern matches.
   `hydra:totalItems` and the paging window reflect the bindings-RESTRICTED result, not the
-  unrestricted pattern, and the `hydra:search` control advertises an extra `hydra:mapping` for the
+  unrestricted pattern. The page links of a `GET` carry the `values` parameter. A set sent as a
+  body is not in the links, so `POST` the same body to each page URL. The `hydra:search` control advertises an extra `hydra:mapping` for the
   `values` variable so a client discovers the dataset accepts a restriction.
 - A `tpf`-only build is **byte-identical** to before: the `values` parsing + the `POST` route are
   `#[cfg]`-stripped, so a stray `values` parameter is just an ignored unknown parameter (plain

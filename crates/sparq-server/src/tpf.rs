@@ -71,6 +71,8 @@ use std::str::FromStr;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 
 use sparq_core::Graph;
+#[cfg(feature = "brtpf")]
+use sparq_engine::brtpf::{split_pairs, Position};
 
 /// The default page size — the maximum number of data triples one fragment carries. A bounded
 /// page is the whole point of TPF (the per-request cost ceiling); 100 is the conventional LDF
@@ -364,8 +366,8 @@ impl From<ParseError> for BindingError {
 
 /// sq-dxhb: parses a brTPF `values` payload into the set of solution mappings.
 ///
-/// The wire format is one mapping per line; within a line, whitespace-separated
-/// `position=term` pairs, where `position` is `subject` / `predicate` / `object` (or the short
+/// The wire format ([`sparq_engine::brtpf`]) is one mapping per line; within a line,
+/// whitespace-separated `position=term` pairs, where `position` is `subject` / `predicate` / `object` (or the short
 /// `s` / `p` / `o`) and `term` is an **N-Triples term** (`<iri>`, `"lit"`, `"lit"@en`,
 /// `"lit"^^<dt>`) — the SAME term grammar as the `subject`/`predicate`/`object` query
 /// parameters, so a client encodes a binding exactly like a bound pattern position. A blank
@@ -432,21 +434,19 @@ pub fn parse_bindings_capped(
             continue;
         }
         let mut b = Binding::default();
-        for pair in line.split_whitespace() {
+        for pair in split_pairs(line) {
             let (pos, term) = pair.split_once('=').ok_or_else(|| {
                 ParseError(format!(
                     "brTPF binding pair must be 'position=term', got '{pair}'"
                 ))
             })?;
-            match pos {
-                "subject" | "s" => b.subject = parse_term(Some(term), "subject")?,
-                "predicate" | "p" => b.predicate = parse_predicate(Some(term))?,
-                "object" | "o" => b.object = parse_term(Some(term), "object")?,
-                other => {
-                    return Err(BindingError::Malformed(ParseError(format!(
-                        "brTPF binding position must be subject/predicate/object (s/p/o), got '{other}'"
-                    ))))
-                }
+            match Position::parse(pos) {
+                Some(Position::Subject) => b.subject = parse_term(Some(term), "subject")?,
+                Some(Position::Predicate) => b.predicate = parse_predicate(Some(term))?,
+                Some(Position::Object) => b.object = parse_term(Some(term), "object")?,
+                None => return Err(BindingError::Malformed(ParseError(format!(
+                    "brTPF binding position must be subject/predicate/object (s/p/o), got '{pos}'"
+                )))),
             }
         }
         // A mapping that constrains nothing (an all-blank μ₀) does not restrict the fragment;
@@ -1114,6 +1114,15 @@ mod tests {
                 b[0].object,
                 Some(Term::NamedNode(NamedNode::new("http://ex/bob").unwrap()))
             );
+        }
+
+        #[test]
+        fn parse_bindings_keeps_whitespace_inside_a_literal() {
+            let b = parse_bindings(r#"s=<http://ex/a> o="two \"  words\""@en"#).unwrap();
+            let literal = Literal::new_language_tagged_literal("two \"  words\"", "en").unwrap();
+            assert_eq!(b.len(), 1);
+            assert!(b[0].subject.is_some());
+            assert_eq!(b[0].object, Some(literal.into()));
         }
 
         #[test]
