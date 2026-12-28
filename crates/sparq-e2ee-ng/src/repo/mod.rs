@@ -10,7 +10,9 @@
 //! ## Which commits count
 //!
 //! The answer is a function of the *set* of admitted commits, never of their
-//! arrival order.
+//! arrival order. These are the main rules. The complete list is in
+//! `site/specs/e2ee-sparql.typ`: `BR-5`, `BR-6`, `ED-1` to `ED-8`, and Annex A with every
+//! limit.
 //!
 //! * A commit is signed by a publisher of its epoch. Its parents are in the same
 //!   epoch, and its clock is one more than the largest clock among them. Only
@@ -34,12 +36,22 @@
 //! * A commit is read under the secret whose digest the admin signed for its epoch:
 //!   in the transition its epoch starts with or, for epoch 0, in the grants. A copy
 //!   that opened under another secret is rejected, for its own id only.
-//! * A commit whose operation objects are the signed ones but cannot be read
-//!   counts, with its descendants, and changes nothing. Otherwise one publisher
-//!   could cut off what others built on top.
+//! * A delta commit names at most one operation object, a transition exactly one. A
+//!   delta commit whose operation object is the signed one but cannot be read counts,
+//!   with its descendants, and changes nothing. Otherwise one publisher could cut off
+//!   what others built on top.
 //!
 //! Replay goes by clock, then by [`ContentId`]. That order respects causality,
 //! and re-sealing a commit does not change it.
+//!
+//! ## Snapshots
+//!
+//! A [`Snapshot`] holds the state at a frontier and what is needed to judge later
+//! commits: the covered commits of its epoch, and the transition that closed each
+//! earlier epoch. After [`Repo::prune`] or [`Repo::restore`], commits of those epochs
+//! are not judged any more ([`Status::BeforeBase`]). A transition out of one is still
+//! compared with the one that closed it. If it wins, what was pruned does not
+//! count, and [`Repo::rebuild_required`] says so.
 //!
 //! ## What it does not do
 //!
@@ -104,14 +116,15 @@
 mod commit;
 mod dag;
 mod fetch;
+mod read;
 mod replay;
 mod snapshot;
 mod trust;
 
 pub use commit::{
     CommitDraft, CommitHeader, CommitScope, OpenedCommit, Rejection, SealedCommit, DELTA_KIND,
-    EPOCH_TRANSITION_KIND, MAX_OBJECT_BLOCKS, MAX_OPERATIONS, MAX_OPERATION_LEN, MAX_PARENTS,
-    MAX_PUBLISHERS, MAX_RECORD_LEN,
+    EPOCH_TRANSITION_KIND, MAX_OBJECT_BLOCKS, MAX_OBJECT_SIZE, MAX_OPERATIONS, MAX_OPERATION_LEN,
+    MAX_PARENTS, MAX_PUBLISHERS, MAX_RECORD_LEN,
 };
 pub use dag::{ReplayCommit, Repo, RepoLimits, Report, Status};
 pub use fetch::{Inbox, Missing};

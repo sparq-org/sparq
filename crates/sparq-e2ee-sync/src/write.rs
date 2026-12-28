@@ -404,7 +404,7 @@ impl<S: Store> Client<S> {
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
         let mut draft = repo.draft_transition(&admin, key.1, k_read, publishers, policy)?;
         if policy == HistoryPolicy::HistoryRekeyed {
-            draft.snapshot = Some(self.data.transition_snapshot()??);
+            draft.snapshot = Some(self.data.transition_snapshot(repo)??);
         }
         self.add_access(next)?;
         let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();

@@ -49,6 +49,8 @@ pub struct Materialized<S: Apply> {
     /// `None` until the first successful [`Self::update`].
     label: Option<FrontierLabel>,
     base: BTreeSet<ContentId>,
+    /// The epoch of that base.
+    base_epoch: Epoch,
     applied: Vec<(ContentId, Epoch)>,
     skipped: Vec<(CommitId, Skipped<S::Error>)>,
 }
@@ -60,6 +62,7 @@ impl<S: Apply> Materialized<S> {
             state,
             label: None,
             base: BTreeSet::new(),
+            base_epoch: Epoch(0),
             applied: Vec::new(),
             skipped: Vec::new(),
         }
@@ -74,13 +77,14 @@ impl<S: Apply> Materialized<S> {
     pub fn update(&mut self, repo: &Repo) -> core::result::Result<(), S::Error> {
         let label = repo.label();
         let (snapshot, frontier) = repo.base();
-        let has_base = self.label.as_ref().is_some_and(|old| {
-            (old.repo, old.branch) == (label.repo, label.branch)
-                && (*frontier == self.base
-                    || frontier
-                        .iter()
-                        .all(|c| self.applied.iter().any(|(a, _)| a == c)))
-        });
+        // Whether the state contains the base, and nothing older that the base does not
+        // contain. An empty base that is new is none that was applied: what the state
+        // holds then has to go.
+        let applied = |c: &ContentId| self.applied.iter().any(|(a, _)| a == c);
+        let below = |c: &ContentId| repo.is_below_base(c, self.base_epoch);
+        let moved_on =
+            !frontier.is_empty() && frontier.iter().all(applied) && self.base.iter().all(below);
+        let has_base = self.label.is_some() && (*frontier == self.base || moved_on);
         // What is applied beyond the base has to be how the replay starts.
         let mut rest = repo.replay();
         let continues = has_base
@@ -109,6 +113,7 @@ impl<S: Apply> Materialized<S> {
             self.applied.push((next.content, next.epoch));
         }
         self.base = frontier.clone();
+        self.base_epoch = snapshot.map_or(Epoch(0), |s| s.label().epoch);
         self.label = Some(label);
         Ok(())
     }
@@ -146,19 +151,20 @@ impl<S: Apply> Materialized<S> {
     /// The snapshot for a transition drafted at this frontier. Someone who joins
     /// there gets this state as the start of the next epoch, and none of the
     /// commits behind it.
-    pub fn transition_snapshot(&self) -> Result<core::result::Result<Snapshot, S::Error>> {
-        let label = self
-            .label
-            .as_ref()
-            .ok_or(Error::Schema("state has no frontier"))?;
-        let label = FrontierLabel {
-            epoch: label.epoch.next(),
-            ..label.clone()
-        };
-        Ok(self.state.save(&label).map(|state| Snapshot {
-            label,
-            covered: Default::default(),
-            state,
+    ///
+    /// The outer error is that this state is not at the frontier of `repo`, the inner
+    /// one is about saving it.
+    pub fn transition_snapshot(
+        &self,
+        repo: &Repo,
+    ) -> Result<core::result::Result<Snapshot, S::Error>> {
+        if self.label != Some(repo.label()) {
+            return Err(Error::Schema("state is not at the frontier of the repo"));
+        }
+        let mut snapshot = repo.transition_snapshot(Vec::new());
+        Ok(self.state.save(&snapshot.label).map(|state| {
+            snapshot.state = state;
+            snapshot
         }))
     }
 }

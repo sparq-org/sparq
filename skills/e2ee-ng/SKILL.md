@@ -308,12 +308,21 @@ let mut dataset = Materialized::new(CrdtDataset::new(&trust.repo, &trust.branch)
 
 // Receiving. Blocks and commits can arrive in any order.
 inbox.want(announced);
-inbox.add_block(&bytes)?;                     // fetch what inbox.missing() names
-for (sealed, commit) in inbox.take_ready() {
-    store(sealed);
-    let report = repo.admit(commit);          // see report.status, report.superseded
+loop {
+    let mut progress = false;
+    for bytes in fetch(&inbox.missing())? {   // what is to be had of it, in this order
+        progress |= inbox.add_block(&bytes)?;
+        for (sealed, commit) in inbox.take_ready() {
+            store(sealed);
+            let report = repo.admit(commit);  // see report.status, report.superseded
+            // Status::Evicted: not held. Offer it again after its parents.
+        }
+    }
+    for id in repo.missing().collect::<Vec<_>>() { inbox.want(id); }
+    if !progress && !inbox.postpone() {
+        break;                                // nobody has the rest at the moment
+    }
 }
-for id in repo.missing().collect::<Vec<_>>() { inbox.want(id); }
 dataset.update(&repo)?;                       // dataset.state().state(): the quads
 
 // Writing. If someone else supplied k_read, check it once before the first write.
@@ -335,10 +344,16 @@ let sealed = draft.seal(&k_read, &publisher)?;
 - **A transition closes its epoch.** An old-epoch commit counts only if the
   transition descends from it. The others are in `Report::superseded`, and nothing
   re-issues them for you. Ask the user before re-issuing if there are
-  `conflicting_transitions()` or if the commit had already counted.
+  `conflicting_transitions()` or if the commit had already counted. Do not re-issue
+  what is in `Report::before_base`: it is older than the base snapshot, which contains
+  it if it counts.
+- **One commit, one payload.** A delta commit names at most one operation object.
+  `seal` refuses more, and so do receivers.
 - **An odd object is not a malformed one.** A larger padding class than needed, padding that is
   not zero, and any order of positions are accepted on every replica. Do not add checks of your
-  own: they would make replicas differ. Design record §8.3 lists the ones that are made.
+  own: they would make replicas differ. Annex A of `site/specs/e2ee-sparql.typ` has all checks on
+  objects. With `BR-5`, `BR-6` and `ED-1` to `ED-8` it is the full list of what decides which
+  commits count.
 - **Skipped is not rejected.** A commit whose payload cannot be read or is refused by
   the state still counts, with its descendants, and changes nothing
   (`Materialized::skipped`).
@@ -346,7 +361,18 @@ let sealed = draft.seal(&k_read, &publisher)?;
   transition has been admitted. Report new grants with `note_grant`.
 - **Pruning is final.** `prune(&snapshot)` drops the covered commits. Persist the
   snapshot first, and prune only what is known to have reached the admin; otherwise
-  `rebuild_required()` can name a transition this replica cannot adopt.
+  `rebuild_required()` can name a transition this replica cannot adopt. A snapshot lists
+  the transitions before it, so this also works after `Repo::restore`, once the
+  transition is admitted again.
+- **`Inbox` has one size limit** for blocks, half-read commits and commits that you did
+  not take yet. Call `take_ready` after each block. 40 MiB is enough for every valid commit,
+  one at a time and without its snapshot: its commit object and its operation object have at
+  most `MAX_OBJECT_SIZE` each, counting padding.
+- **`Inbox::missing` names only what the first wanted commits need**, as many as are likely to
+  fit. If `add_block` returns `true` for nothing that arrives, call `postpone()`: it moves these
+  commits to the back, so that one that never completes does not hold up the others. Do not go by
+  whether something arrives: another block can have the id that was asked for. `forget` gives a
+  commit up.
 
 ## Gotchas
 

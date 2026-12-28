@@ -4,12 +4,13 @@
 
 use proptest::prelude::*;
 use proptest::sample::Index;
+use sparq_crdt::id::MAX_REPLICA_ID_BYTES;
 use sparq_crdt::quad::CanonicalQuad;
 use sparq_crdt::{
     Admission, CausalSummary, CrdtError, DatasetState, DeltaEnvelope, Dot, DottedAdd, Limits,
     ObservedRemove, Replica, ReplicaId,
 };
-use sparq_e2ee_ng::crdt::{dataset_id, CrdtDataset};
+use sparq_e2ee_ng::crdt::{dataset_id, CrdtDataset, DELTA_LIMITS};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, Secret32, TopicId};
 use sparq_e2ee_ng::keyschedule::read_secret_digest;
@@ -207,29 +208,22 @@ fn a_foreign_or_malformed_payload_is_skipped() {
     let mut spaced = good.clone();
     spaced.insert(1, b' ');
     type Expect = fn(&CrdtError) -> bool;
-    let cases: [(Vec<Vec<u8>>, Expect); 6] = [
-        (vec![make(&RepoId([7; 32]), 0)], |e| {
+    let cases: [(Vec<u8>, Expect); 5] = [
+        (make(&RepoId([7; 32]), 0), |e| {
             matches!(e, CrdtError::WrongDataset { .. })
         }),
-        (vec![make(&REPO, 1)], |e| {
+        (make(&REPO, 1), |e| {
             matches!(e, CrdtError::WrongEpoch { .. })
         }),
-        (vec![spaced], |e| {
-            matches!(e, CrdtError::NonCanonical { .. })
-        }),
-        (vec![b"{}".to_vec()], |e| {
-            matches!(e, CrdtError::Invalid { .. })
-        }),
-        (vec![vec![]], |e| matches!(e, CrdtError::Invalid { .. })),
-        (vec![good.clone(), good], |e| {
-            matches!(e, CrdtError::Invalid { what: "commit", .. })
-        }),
+        (spaced, |e| matches!(e, CrdtError::NonCanonical { .. })),
+        (b"{}".to_vec(), |e| matches!(e, CrdtError::Invalid { .. })),
+        (vec![], |e| matches!(e, CrdtError::Invalid { .. })),
     ];
-    for (payloads, expect) in cases {
+    for (payload, expect) in cases {
         let mut repo = new_repo();
         let dataset = CrdtDataset::new(&REPO, &BRANCH);
-        assert!(payloads.len() > 1 || dataset.decode(Epoch(0), &payloads[0]).is_err());
-        let bad = write(&mut repo, payloads);
+        assert!(dataset.decode(Epoch(0), &payload).is_err());
+        let bad = write(&mut repo, vec![payload]);
         let next = add(&repo, 1, 1, 1).encode();
         write(&mut repo, vec![next]);
         let m = materialize(&repo);
@@ -239,6 +233,27 @@ fn a_foreign_or_malformed_payload_is_skipped() {
         assert!(*id == bad.id() && expect(why), "{why}");
         assert_eq!(quads(&repo), [quad(1)]);
     }
+}
+
+/// A repo hands over at most one payload for each commit, but `apply` can be called
+/// without one.
+#[test]
+fn several_payloads_change_nothing() {
+    let repo = new_repo();
+    let payloads = [1, 2].map(|n| add(&repo, 1, n as u64, n).encode());
+    let mut dataset = CrdtDataset::new(&REPO, &BRANCH);
+    let refused = dataset.apply(&ReplayCommit {
+        id: CommitId([0; 32]),
+        epoch: Epoch(0),
+        author: sparq_e2ee_ng::ids::AuthorKeyId([0; 32]),
+        clock: 1,
+        payloads: &payloads,
+    });
+    assert!(matches!(
+        refused,
+        Err(CrdtError::Invalid { what: "commit", .. })
+    ));
+    assert!(dataset.state().is_empty());
 }
 
 #[test]
@@ -395,7 +410,12 @@ fn a_newcomer_continues_from_a_transition_snapshot() {
     let bytes = add(&old, 1, 1, 1).encode();
     write(&mut old, vec![bytes.clone()]);
     let mut draft = rotation(&old, HistoryPolicy::HistoryRekeyed);
-    draft.snapshot = Some(materialize(&old).transition_snapshot().unwrap().unwrap());
+    draft.snapshot = Some(
+        materialize(&old)
+            .transition_snapshot(&old)
+            .unwrap()
+            .unwrap(),
+    );
     let t = Commit::new(&draft, &admin());
     admit(&mut old, &t);
 
@@ -695,4 +715,33 @@ fn counts(repo: &Repo, id: &CommitId) -> bool {
     let mut m = Materialized::new(Ids(vec![]));
     m.update(repo).unwrap();
     m.state().0.contains(id)
+}
+
+/// See `the_spec_has_the_same_fixed_limits` in `repo.rs`.
+#[test]
+fn the_spec_has_the_same_delta_limits() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/specs/e2ee-sparql.typ"
+    );
+    let spec = std::fs::read_to_string(path).unwrap();
+    let spec = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    let l = DELTA_LIMITS;
+    assert_eq!(
+        (l.max_adds, l.max_envelope_bytes),
+        (l.max_removes, MAX_OPERATION_LEN)
+    );
+    for statement in [
+        format!("more than {} entries in `adds` or in `removes`", l.max_adds),
+        format!(
+            "more than {} dots in one entry of `removes`",
+            l.max_dots_per_remove
+        ),
+        format!("a quad longer than {} octets", l.max_quad_bytes),
+        format!("a replica identifier that is empty or longer than {MAX_REPLICA_ID_BYTES} octets"),
+        format!("more than {} entries in `clock`", l.max_clock_entries),
+        format!("or {} dots in `cloud`", l.max_cloud_dots),
+    ] {
+        assert!(spec.contains(&statement), "{statement}");
+    }
 }

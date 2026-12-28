@@ -4,10 +4,12 @@
 
 use proptest::prelude::*;
 use proptest::sample::Index;
+use sha2::{Digest, Sha256};
 use sparq_e2ee_ng::capability::{base_grant, Authority, PublicGrant, Validity};
 use sparq_e2ee_ng::cbor::{enc_array, enc_bytes, enc_map, enc_text, enc_uint};
 use sparq_e2ee_ng::envelope::{
     open_block, seal_block, seal_block_random, BlockContext, BlockEnvelope, Commit, ObjectKind,
+    PAD_CLASSES,
 };
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
 use sparq_e2ee_ng::ids::{
@@ -166,7 +168,8 @@ fn rotation(repo: &Repo, publishers: &[u8]) -> CommitDraft {
     let next = repo.authority().epoch.0 + 1;
     let k = k_read(Epoch(next));
     let policy = HistoryPolicy::ForwardOnly;
-    repo.draft_transition(&admin(), topic(next), &k, keys(publishers), policy)
+    let topic = TopicId::random();
+    repo.draft_transition(&admin(), topic, &k, keys(publishers), policy)
         .unwrap()
 }
 
@@ -481,23 +484,46 @@ fn an_unreadable_transition_record_invalidates_its_commit() {
 
 const ODD: ObjectId = ObjectId([0xDD; 32]);
 
-/// Seal octets as they are, as a block of [`ODD`] that declares `class`. This
-/// follows the design record, not the crate's own sealing code.
+/// Seal octets as they are, as a block of the operation object [`ODD`] that declares
+/// `class`.
 fn seal_padded(index: u64, count: u64, class: u64, padded: &[u8]) -> BlockEnvelope {
-    let (id, nonce) = (BlockId([index as u8; 32]), [index as u8; 24]);
-    let ok = object_key(&k_read(Epoch(0)), &REPO, &BRANCH, Epoch(0), &ODD);
+    let id = BlockId([index as u8; 32]);
+    seal_padded_in(
+        ObjectKind::Operation,
+        Epoch(0),
+        id,
+        index,
+        count,
+        class,
+        padded,
+    )
+}
+
+/// The same for any kind and epoch. This follows the design record, not the crate's
+/// own sealing code.
+fn seal_padded_in(
+    kind: ObjectKind,
+    epoch: Epoch,
+    id: BlockId,
+    index: u64,
+    count: u64,
+    class: u64,
+    padded: &[u8],
+) -> BlockEnvelope {
+    let nonce = [index as u8; 24];
+    let ok = object_key(&k_read(epoch), &REPO, &BRANCH, epoch, &ODD);
     let key_commitment = block_key_commitment(&ok, &id, index);
     let associated_data = enc_map(vec![
         (1, enc_uint(0)),
         (2, enc_text(SUITE_V0)),
         (3, enc_bytes(&REPO.0)),
         (4, enc_bytes(&BRANCH.0)),
-        (5, enc_uint(0)),
+        (5, enc_uint(epoch.0)),
         (6, enc_bytes(&ODD.0)),
         (7, enc_bytes(&id.0)),
         (8, enc_uint(index)),
         (9, enc_uint(count)),
-        (10, enc_uint(2)),
+        (10, enc_uint(kind as u64)),
         (11, enc_uint(class)),
         (12, enc_bytes(&key_commitment)),
     ]);
@@ -575,11 +601,8 @@ fn ignored(n: u8, value: &[u8]) -> Vec<u8> {
 }
 
 fn inner(index: u64, count: u64, plaintext: &[u8]) -> BlockEnvelope {
-    let class = if plaintext.len() + 4 <= 256 {
-        256
-    } else {
-        1024
-    };
+    let fits = |class: &&usize| plaintext.len() + 4 <= **class;
+    let class = *PAD_CLASSES.iter().find(fits).unwrap() as u64;
     seal_padded(index, count, class, &pad(plaintext, class as usize, 0))
 }
 
@@ -601,6 +624,11 @@ fn under_root(plaintext: impl Fn(Link) -> Vec<u8>) -> Vec<BlockEnvelope> {
     vec![inner(0, 2, &plaintext(link(&leaf))), leaf]
 }
 
+/// The entry `-1` with a string of `len` octets.
+fn ignored_string(len: usize) -> Vec<u8> {
+    ignored(0, &enc_bytes(&vec![0; len]))
+}
+
 /// How the operation object `blocks` is taken, in any order of arrival: its
 /// payload, or `None` if the commit is skipped.
 fn taken(what: &str, blocks: Vec<BlockEnvelope>) -> Option<Vec<u8>> {
@@ -616,10 +644,13 @@ fn taken(what: &str, blocks: Vec<BlockEnvelope>) -> Option<Vec<u8>> {
         let mut inbox = Inbox::new(REPO, BRANCH, 1 << 24);
         inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
         inbox.want(c.id());
-        arrive.iter().for_each(|b| inbox.add_block(b).unwrap());
+        arrive.iter().for_each(|b| _ = inbox.add_block(b).unwrap());
         let ready = inbox.take_ready();
         assert_eq!(ready.len(), 1, "{what}");
         assert_eq!(ready[0].1.unreadable(), c.open().unreadable(), "{what}");
+        // What was kept says the same.
+        let again = ready[0].0.open(&k_read(Epoch(0)), &c.scope).unwrap();
+        assert_eq!(again.unreadable(), c.open().unreadable(), "{what}");
         arrive.reverse();
     }
     assert_eq!(repo.admit(c.open()).status, Status::Accepted, "{what}");
@@ -659,6 +690,10 @@ fn odd_operation_objects_are_accepted() {
             "ignored value 16 deep",
             under_root(|l| node(1, &[l], 1, &[ignored(0, &nested)])),
         ),
+        (
+            "longest ignored string",
+            under_root(|l| node(1, &[l], 1, &[ignored_string(1 << 18)])),
+        ),
     ];
     for (what, blocks) in cases {
         assert_eq!(taken(what, blocks), Some(b"x".to_vec()), "{what}");
@@ -678,6 +713,20 @@ fn malformed_operation_objects_are_skipped() {
     let leaf_class = {
         let leaf = seal_padded(1, 2, 1024, &pad(b"x", 256, 0));
         vec![inner(0, 2, &node(1, &[link(&leaf)], 1, &[])), leaf]
+    };
+    let fewer = {
+        let leaf = odd_leaf(1, 3);
+        vec![inner(0, 3, &node(1, &[link(&leaf)], 1, &[])), leaf]
+    };
+    // The second child of the root is as high as the root, and empty.
+    let other_level = {
+        let leaf = odd_leaf(2, 6);
+        let first = inner(1, 6, &node(1, &[link(&leaf)], 1, &[]));
+        let empty = seal_padded(5, 6, 256, &pad(b"", 256, 0));
+        let below = inner(4, 6, &node(1, &[link(&empty)], 0, &[]));
+        let second = inner(3, 6, &node(2, &[link(&below)], 0, &[]));
+        let root = inner(0, 6, &node(2, &[link(&first), link(&second)], 1, &[]));
+        vec![root, first, leaf, second, below, empty]
     };
     // The last field: whether the root block alone shows it.
     let cases = [
@@ -700,6 +749,11 @@ fn malformed_operation_objects_are_skipped() {
             true,
         ),
         (
+            "ignored string that is too long",
+            under_root(|l| node(1, &[l], 1, &[ignored_string((1 << 18) + 1)])),
+            true,
+        ),
+        (
             "ignored value 17 deep",
             under_root(|l| node(1, &[l], 1, &[ignored(0, &nested)])),
             true,
@@ -708,6 +762,8 @@ fn malformed_operation_objects_are_skipped() {
         ("no children", two(1, &|_| vec![], 0), true),
         ("a leaf as a node", two(2, &one, 1), false),
         ("wrong length", two(1, &one, 2), false),
+        ("fewer blocks than it says", fewer, false),
+        ("inner block of another level", other_level, false),
         (
             "child at position 0",
             two(1, &|l| vec![(l.0, 0, l.2)], 1),
@@ -768,7 +824,12 @@ fn malformed_operation_objects_are_skipped() {
         let root = inner(0, 3, &node(level, &[link, absent], 2, &[]));
         (what, vec![root, block], false)
     });
-    for (what, blocks, root_alone) in cases.into_iter().chain(early) {
+    let twice = {
+        let other = (BlockId([8; 32]), 2, digest);
+        let root = inner(0, 3, &node(1, &[link(&fits), other], 2, &[]));
+        ("one block for two links", vec![root, fits], false)
+    };
+    for (what, blocks, root_alone) in cases.into_iter().chain(early).chain([twice]) {
         if root_alone {
             assert_eq!(taken(what, blocks[..1].to_vec()), None, "{what}");
         }
@@ -776,21 +837,226 @@ fn malformed_operation_objects_are_skipped() {
     }
 }
 
+/// An object of one leaf with `plaintext`, empty leaves, and a root, whose padding
+/// classes add up to `size`.
+fn of_size(kind: ObjectKind, epoch: Epoch, plaintext: &[u8], size: u64) -> SealedObject {
+    const ROOT: u64 = 4096;
+    let mut classes = Vec::new();
+    let mut rest = size - ROOT;
+    for class in PAD_CLASSES.map(|c| c as u64).into_iter().rev() {
+        classes.extend((0..rest / class).map(|_| class));
+        rest %= class;
+    }
+    assert_eq!(rest, 0);
+    let count = classes.len() as u64 + 1;
+    // Objects with another plaintext have other block ids.
+    let unique: [u8; 24] = std::array::from_fn(|i| *plaintext.iter().rev().nth(i).unwrap_or(&0));
+    let seal = |index: u64, class: u64, plaintext: &[u8]| {
+        let padded = pad(plaintext, class as usize, 0);
+        let mut id = BlockId([index as u8; 32]);
+        id.0[8..].copy_from_slice(&unique);
+        seal_padded_in(kind, epoch, id, index, count, class, &padded)
+    };
+    let leaf = |(i, class): (usize, &u64)| {
+        let plaintext = if i == 0 { plaintext } else { &[] };
+        seal(i as u64 + 1, *class, plaintext)
+    };
+    let mut blocks: Vec<BlockEnvelope> = classes.iter().enumerate().map(leaf).collect();
+    let links: Vec<Link> = blocks.iter().map(link).collect();
+    let root = node(1, &links, plaintext.len() as u64, &[]);
+    blocks.insert(0, seal(0, ROOT, &root));
+    let object = SealedObject {
+        object_id: ODD,
+        blocks,
+    };
+    assert_eq!(object.padded_len(), size);
+    object
+}
+
+/// Give the commit object or the operation object another size.
+fn resized(c: &Sealed, kind: ObjectKind, size: u64, author: &SecretSigningKey) -> Sealed {
+    let epoch = c.scope.epoch;
+    let (k, ctx) = (k_read(epoch), c.context(kind));
+    let limits = ObjectLimits::default();
+    if kind == ObjectKind::Commit {
+        let mut out = c.clone();
+        let plaintext = c.sealed.commit.open(&k, &ctx, limits).unwrap();
+        out.sealed.commit = of_size(kind, epoch, &plaintext, size);
+        out.opened = OnceCell::new();
+        return out;
+    }
+    let payload = c.sealed.operations[0].open(&k, &ctx, limits).unwrap();
+    let object = of_size(kind, epoch, &payload, size);
+    let mut out = c.edit(|commit| {
+        commit.operations = vec![ObjectRoot(object.merkle_root().unwrap())];
+        commit.sign(author);
+    });
+    out.sealed.operations = vec![object];
+    out
+}
+
+/// What an [`Inbox`] makes of a commit whose blocks arrive like this, and how many of
+/// them it took.
+fn from_inbox(c: &Sealed, blocks: &[Vec<u8>]) -> (OpenedCommit, usize) {
+    let mut inbox = inbox(40 << 20);
+    inbox.want(c.id());
+    for (i, block) in blocks.iter().enumerate() {
+        inbox.add_block(block).unwrap();
+        if let Some((sealed, opened)) = inbox.take_ready().pop() {
+            // What was kept says the same.
+            let again = sealed.open(&k_read(c.scope.epoch), &c.scope).unwrap();
+            assert_eq!(again.rejection(), opened.rejection());
+            assert_eq!(again.unreadable(), opened.unreadable());
+            return (opened, i + 1);
+        }
+    }
+    panic!("nothing was handed out");
+}
+
+/// The limit counts padding, whatever the plaintext. It has the same consequence as
+/// every other limit on the object: the commit or transition is invalid, or the
+/// operation is skipped.
 #[test]
-fn one_unreadable_operation_skips_the_whole_commit() {
+fn the_size_of_an_object_is_limited() {
+    let too_large = Error::LimitExceeded("object blocks exceed the size limit");
     let repo = new_repo();
-    let c = Sealed::new(
-        &repo.draft(vec![b"a".to_vec(), b"b".to_vec()]).unwrap(),
-        &publisher(0),
-    );
-    let bad = unreadable_objects().remove(0);
-    let mut c = c.edit(|commit| {
-        commit.operations[1] = ObjectRoot(bad.merkle_root().unwrap());
+    let write = Sealed::new(&repo.draft(vec![b"a".to_vec()]).unwrap(), &publisher(0));
+    let start = Sealed::new(&rotation(&repo, &[0]), &admin());
+    let cases = [
+        (&write, ObjectKind::Commit, publisher(0)),
+        (&write, ObjectKind::Operation, publisher(0)),
+        (&start, ObjectKind::Operation, admin()),
+    ];
+    for (c, kind, author) in cases {
+        for (size, fits) in [(MAX_OBJECT_SIZE, true), (MAX_OBJECT_SIZE + 256, false)] {
+            let c = resized(c, kind, size, &author);
+            let mut arrive = blocks(&c);
+            shuffle(&mut arrive, size);
+            let mut results = vec![c.open()];
+            // Once is enough for a valid one: unoptimized cryptography is slow.
+            if !fits || (kind, c.scope.epoch) == (ObjectKind::Operation, Epoch(0)) {
+                results.push(from_inbox(&c, &arrive).0);
+            }
+            for opened in results {
+                let is_transition = opened.transition().is_some();
+                if fits {
+                    assert_eq!((opened.rejection(), opened.unreadable()), (None, None));
+                    assert_eq!(is_transition, author.public() == admin().public());
+                } else if kind == ObjectKind::Operation && author.public() != admin().public() {
+                    assert_eq!(opened.unreadable(), Some(&too_large));
+                } else {
+                    let why = Rejection::Malformed(too_large.clone());
+                    assert_eq!(opened.rejection(), Some(&why));
+                }
+                let status = new_repo().admit(opened.clone()).status;
+                let counts = opened.rejection().is_none();
+                assert_eq!(status == Status::Accepted, counts, "{status:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_object_may_be_larger() {
+    let size = MAX_OBJECT_SIZE + 256;
+    let object = of_size(ObjectKind::Snapshot, Epoch(0), b"s", size);
+    let ctx = Sealed::new(&new_repo().draft(vec![]).unwrap(), &publisher(0));
+    let ctx = ctx.context(ObjectKind::Snapshot);
+    let opened = object.open(&k_read(Epoch(0)), &ctx, ObjectLimits::default());
+    assert_eq!(opened.unwrap(), b"s");
+}
+
+/// The verdict is there as soon as the blocks at hand are too large together, and is
+/// the same for every order.
+#[test]
+fn an_object_that_is_too_large_is_refused_before_all_of_it_is_here() {
+    let draft = new_repo().draft(vec![b"a".to_vec()]).unwrap();
+    let c = Sealed::new(&draft, &publisher(0));
+    // A root and three leaves of 4 MiB: any two of them are too much.
+    let size = (12 << 20) + 4096;
+    let c = resized(&c, ObjectKind::Operation, size, &publisher(0));
+    let first: Vec<Vec<u8>> = c.sealed.commit.blocks.iter().map(|b| b.encode()).collect();
+    let object = &c.sealed.operations[0].blocks;
+    for order in [
+        [0, 1, 2, 3],
+        [0, 3, 2, 1],
+        [0, 2, 1, 3],
+        [1, 2, 0, 3],
+        [3, 0, 1, 2],
+    ] {
+        let mut arrive = first.clone();
+        arrive.extend(order.map(|i| object[i].encode()));
+        let (opened, used) = from_inbox(&c, &arrive);
+        assert_eq!(used, first.len() + 3, "{order:?}");
+        assert!(opened.unreadable().is_some());
+        assert_eq!(opened.unreadable(), c.open().unreadable());
+    }
+}
+
+/// 40 MiB hold every valid commit twice, as the documentation of [`Inbox::new`] says.
+#[test]
+fn an_inbox_has_room_for_the_largest_commit() {
+    let repo = new_repo();
+    let payload = vec![b'x'; MAX_OPERATION_LEN];
+    let c = Sealed::new(&repo.draft(vec![payload]).unwrap(), &publisher(0));
+    let c = c.edit(|commit| {
+        commit.parents = (0..MAX_PARENTS).map(wide).collect();
         commit.sign(&publisher(0));
     });
-    // Also while another one is not here, since it changes nothing.
-    c.sealed.operations = vec![bad];
-    assert!(c.open().unreadable().is_some());
+    let c = resized(&c, ObjectKind::Operation, MAX_OBJECT_SIZE, &publisher(0));
+    let c = resized(&c, ObjectKind::Commit, MAX_OBJECT_SIZE, &publisher(0));
+
+    let waits = &sharing_an_operation(1, 0, b"y")[0];
+    let mut inbox = inbox(40 << 20);
+    for commit in [waits, &c] {
+        inbox.want(commit.id());
+        add(&mut inbox, &commit.sealed.commit);
+    }
+    add(&mut inbox, &c.sealed.operations[0]);
+    assert_eq!(dropped(&inbox), 0, "the older one is still there");
+    assert_eq!(inbox.take_ready().len(), 1);
+}
+
+/// A delta commit names at most one operation object and a transition exactly one.
+/// Everyone can tell before fetching any.
+#[test]
+fn the_number_of_operations_is_checked_before_they_are_fetched() {
+    let mut repo = new_repo();
+    let draft = repo.draft(vec![b"a".to_vec()]).unwrap();
+    let two = CommitDraft {
+        payloads: vec![b"a".to_vec(), b"b".to_vec()],
+        ..draft.clone()
+    };
+    assert!(two.seal(&k_read(Epoch(0)), &publisher(0)).is_err());
+    let delta = Sealed::new(&draft, &publisher(0));
+    let transition = Sealed::new(&rotation(&repo, &[0]), &admin());
+    let naming = |c: &Sealed, n: usize, by: &SecretSigningKey| {
+        let mut c = c.edit(|commit| {
+            commit.operations = vec![commit.operations[0]; n];
+            commit.sign(by);
+        });
+        c.sealed.operations.clear();
+        c
+    };
+    let bad = [
+        naming(&delta, 2, &publisher(0)),
+        naming(&delta, 4096, &publisher(0)),
+        naming(&transition, 0, &admin()),
+        naming(&transition, 2, &admin()),
+    ];
+    for (n, bad) in bad.iter().enumerate() {
+        let mut inbox = inbox(1 << 30);
+        inbox.want(bad.id());
+        for block in &bad.sealed.commit.blocks {
+            inbox.add_block(&block.encode()).unwrap();
+        }
+        assert_eq!(inbox.take_ready().len(), 1, "nothing else is asked for");
+        assert_rejected(&mut repo, bad, |why| match why {
+            Rejection::TooManyOperations => n < 2,
+            Rejection::BadTransition(_) => n >= 2,
+            _ => false,
+        });
+    }
 }
 
 /// A commit without an operation counts and has no effect.
@@ -907,11 +1173,7 @@ fn records_beyond_the_fixed_limits_are_rejected() {
     let header = CommitHeader::open(&k_read(Epoch(0)), &most.scope, &most.sealed.commit);
     assert!(header.unwrap().commit().is_ok());
     let more = with_operations(MAX_OPERATIONS + 1);
-    assert_rejects!(
-        &mut repo,
-        &more,
-        Rejection::Malformed(Error::LimitExceeded(_))
-    );
+    assert_rejects!(&mut repo, &more, Rejection::TooManyOperations);
 
     let huge = c.with_plaintext(&vec![0; MAX_RECORD_LEN + 1]);
     assert_rejects!(
@@ -1082,12 +1344,6 @@ fn transitions_are_checked() {
     let rekeyed = |t: &mut EpochTransition| t.history_policy = HistoryPolicy::HistoryRekeyed;
     let bad = admin_seal(with(Epoch(1), &rekeyed, &admin()));
     assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
-    let twice = vec![good.payloads[0].clone(); 2];
-    let bad = admin_seal(CommitDraft {
-        payloads: twice,
-        ..good.clone()
-    });
-    assert_rejects!(&mut repo, &bad, Rejection::BadTransition(_));
     let garbage = CommitDraft {
         payloads: vec![vec![0]],
         ..good.clone()
@@ -1118,7 +1374,7 @@ fn transitions_are_checked() {
     };
     assert!(next(&publisher(0), topic(2), 2).is_err());
     assert!(
-        next(&admin(), topic(1), 2).is_err(),
+        next(&admin(), repo.authority().topic, 2).is_err(),
         "topic of the epoch that ends"
     );
     assert!(
@@ -1192,10 +1448,7 @@ fn a_rejection_takes_the_descendants_along() {
 #[test]
 fn commit_contents_are_bound_by_digest() {
     let mut repo = new_repo();
-    let c = Sealed::new(
-        &repo.draft(vec![b"a".to_vec(), b"b".to_vec()]).unwrap(),
-        &publisher(0),
-    );
+    let c = Sealed::new(&repo.draft(vec![b"a".to_vec()]).unwrap(), &publisher(0));
     let k = k_read(Epoch(0));
     let open = |s: &SealedCommit| s.open(&k, &c.scope);
 
@@ -1206,17 +1459,11 @@ fn commit_contents_are_bound_by_digest() {
     swapped.operations[0] = seal_object(&k, &ctx, &id, b"evil").unwrap();
     assert!(matches!(open(&swapped), Err(Error::Integrity(_))));
 
-    // Their order is the commit's, not the transport's.
-    let mut reordered = c.sealed.clone();
-    reordered.operations.swap(0, 1);
-    assert_eq!(
-        repo.admit(open(&reordered).unwrap()).status,
-        Status::Accepted
-    );
-    assert_eq!(
-        repo.payloads(&c.id()).unwrap(),
-        [b"a".to_vec(), b"b".to_vec()]
-    );
+    // What the commit does not name is ignored.
+    let mut more = c.sealed.clone();
+    more.operations.insert(0, swapped.operations[0].clone());
+    assert_eq!(repo.admit(open(&more).unwrap()).status, Status::Accepted);
+    assert_eq!(repo.payloads(&c.id()).unwrap(), [b"a".to_vec()]);
     let mut short = c.sealed.clone();
     short.operations.pop();
     assert!(open(&short).is_err());
@@ -1262,6 +1509,15 @@ fn a_header_names_the_objects_to_fetch() {
 }
 
 // ----- blocks in any order -----------------------------------------------------
+
+/// An inbox that has the read secrets of the first two epochs.
+fn inbox(max_bytes: usize) -> Inbox {
+    let mut inbox = Inbox::new(REPO, BRANCH, max_bytes);
+    for epoch in [Epoch(0), Epoch(1)] {
+        inbox.add_read_secret(epoch, k_read(epoch));
+    }
+    inbox
+}
 
 fn blocks(c: &Sealed) -> Vec<Vec<u8>> {
     let SealedCommit {
@@ -1323,7 +1579,7 @@ fn blocks_arrive_in_any_order() {
             }
             repo.missing().for_each(|id| inbox.want(id));
             match blocks.next() {
-                Some(block) => inbox.add_block(block).unwrap(),
+                Some(block) => _ = inbox.add_block(block).unwrap(),
                 None if repo.label() == writer.label() => break,
                 None => assert!(!inbox.take_ready().is_empty() || repo.missing().count() > 0),
             }
@@ -1472,7 +1728,9 @@ fn an_inbox_is_bounded_and_asks_again() {
     // Everything but one block each: too much to keep.
     let parts: Vec<Vec<Vec<u8>>> = commits.iter().map(blocks).collect();
     for part in &parts {
-        part[1..].iter().for_each(|b| inbox.add_block(b).unwrap());
+        part[1..]
+            .iter()
+            .for_each(|b| _ = inbox.add_block(b).unwrap());
     }
     for part in &parts {
         inbox.add_block(&part[0]).unwrap();
@@ -1480,10 +1738,316 @@ fn an_inbox_is_bounded_and_asks_again() {
     let mut done = inbox.take_ready().len();
     assert!(done < 3);
     for part in &parts {
-        part.iter().for_each(|b| inbox.add_block(b).unwrap());
+        part.iter().for_each(|b| _ = inbox.add_block(b).unwrap());
         done += inbox.take_ready().len();
     }
     assert_eq!((done, inbox.missing().len()), (3, 0));
+}
+
+/// Commits that name one operation object, each in a commit object of its own.
+fn sharing_an_operation(n: usize, parents: usize, payload: &[u8]) -> Vec<Sealed> {
+    let draft = CommitDraft {
+        parents: (0..parents).map(wide).collect(),
+        ..new_repo().draft(vec![payload.to_vec()]).unwrap()
+    };
+    let c = Sealed::new(&draft, &publisher(0));
+    (0..n).map(|_| c.reseal()).collect()
+}
+
+/// How many commits an inbox has to start over with.
+fn dropped(inbox: &Inbox) -> usize {
+    let missing = inbox.missing().into_iter();
+    missing.filter(|m| matches!(m, Missing::Commit(_))).count()
+}
+
+fn add(inbox: &mut Inbox, object: &SealedObject) {
+    for block in &object.blocks {
+        inbox.add_block(&block.encode()).unwrap();
+    }
+}
+
+/// A commit that was dropped can be read again, even if its root block came again
+/// unasked and is newer than what was known of the commit.
+#[test]
+fn an_inbox_starts_over_with_a_root_block_it_has() {
+    let commits = sharing_an_operation(1, MAX_PARENTS, b"x");
+    let (c, root) = (&commits[0], &commits[0].sealed.commit.blocks[0]);
+    let others = sharing_an_operation(100, 0, b"y");
+    let mut inbox = inbox(300_000);
+    others.iter().for_each(|other| inbox.want(other.id()));
+    inbox.want(c.id());
+    add(&mut inbox, &c.sealed.commit);
+    for other in &others {
+        inbox.add_block(&root.encode()).unwrap();
+        add(&mut inbox, &other.sealed.commit);
+    }
+    others.iter().for_each(|other| inbox.forget(&other.id()));
+    assert_eq!(inbox.missing().len(), 1);
+    add(&mut inbox, &c.sealed.commit);
+    add(&mut inbox, &c.sealed.operations[0]);
+    assert_eq!(inbox.take_ready().len(), 1);
+}
+
+/// What a broker has, by the name under which an [`Inbox`] asks for it.
+struct Store(BTreeMap<Missing, Vec<u8>>);
+
+impl Store {
+    fn new<'a>(commits: impl IntoIterator<Item = &'a Sealed>) -> Self {
+        let mut blocks = BTreeMap::new();
+        for c in commits {
+            let (commit, operation) = (&c.sealed.commit, &c.sealed.operations[0]);
+            let root = ObjectRoot(operation.merkle_root().unwrap());
+            for (object, name) in [
+                (commit, Missing::Commit(c.id())),
+                (operation, Missing::Object(root)),
+            ] {
+                blocks.insert(name, object.blocks[0].encode());
+                for b in &object.blocks[1..] {
+                    blocks.insert(Missing::Block(b.block_id), b.encode());
+                }
+            }
+        }
+        Store(blocks)
+    }
+
+    fn size(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+}
+
+/// How the blocks that an [`Inbox`] asks for reach it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Arrival {
+    InOrder,
+    Reversed,
+    /// Ask again after each block that was of use.
+    OneAtATime,
+}
+
+/// Fetch as the documentation of [`Inbox`] says. Returns the commits in the order in
+/// which they came through, and the bytes that were sent.
+fn fetch_all(inbox: &mut Inbox, store: &Store, arrival: Arrival) -> (Vec<CommitId>, usize) {
+    let (mut done, mut sent) = (Vec::new(), 0);
+    for _ in 0..100_000 {
+        let names = inbox.missing();
+        let mut blocks: Vec<_> = names.iter().filter_map(|name| store.0.get(name)).collect();
+        if arrival == Arrival::Reversed {
+            blocks.reverse();
+        }
+        let mut progress = false;
+        for block in blocks {
+            sent += block.len();
+            progress |= inbox.add_block(block).unwrap();
+            done.extend(inbox.take_ready().iter().map(|(_, c)| c.id()));
+            if arrival == Arrival::OneAtATime && progress {
+                break;
+            }
+        }
+        if !progress && !inbox.postpone() {
+            return (done, sent);
+        }
+    }
+    panic!("this does not end: {} came through", done.len());
+}
+
+/// One publisher asks for much more than fits, and a small commit still gets through,
+/// as do all others. Nothing is sent over and over.
+#[test]
+fn an_inbox_gets_through_more_than_fits() {
+    let honest = &sharing_an_operation(1, 0, b"honest")[0];
+    let draft = new_repo().draft(vec![vec![b'x'; 100_000]]).unwrap();
+    let large: Vec<Sealed> = (0..60)
+        .map(|_| Sealed::new(&draft, &publisher(1)))
+        .collect();
+    let small: Vec<Sealed> = (0..300u32)
+        .map(|n| {
+            let draft = new_repo().draft(vec![n.to_be_bytes().to_vec()]).unwrap();
+            Sealed::new(&draft, &publisher(1))
+        })
+        .collect();
+    for (others, limit) in [(&large, 1_500_000), (&small, 200_000)] {
+        let store = Store::new(others.iter().chain([honest]));
+        for arrival in [Arrival::InOrder, Arrival::Reversed, Arrival::OneAtATime] {
+            let mut inbox = inbox(limit);
+            others.iter().for_each(|c| inbox.want(c.id()));
+            inbox.want(honest.id());
+            let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+            assert_eq!(done.len(), others.len() + 1);
+            assert_eq!(inbox.missing(), []);
+            let most = if arrival == Arrival::Reversed { 2 } else { 1 };
+            let size = store.size();
+            assert!(sent <= most * size, "{arrival:?}: {sent} of {size}");
+        }
+    }
+}
+
+/// Padding can make a block much larger than anything says before it arrives. Not many
+/// of them are fetched in vain.
+#[test]
+fn an_inbox_learns_how_much_fits() {
+    let commits: Vec<Sealed> = (0..40u8)
+        .map(|n| {
+            let draft = new_repo().draft(vec![vec![n]]).unwrap();
+            let c = Sealed::new(&draft, &publisher(1));
+            resized(&c, ObjectKind::Commit, 1 << 18, &publisher(1))
+        })
+        .collect();
+    let store = Store::new(&commits);
+    for arrival in [Arrival::InOrder, Arrival::Reversed, Arrival::OneAtATime] {
+        let mut inbox = inbox(1_500_000);
+        commits.iter().for_each(|c| inbox.want(c.id()));
+        let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+        assert_eq!(done.len(), commits.len());
+        assert!(
+            sent <= 3 * store.size(),
+            "{arrival:?}: {sent} of {}",
+            store.size()
+        );
+    }
+}
+
+/// Commits that never complete do not hold up the others for good, wherever they are in
+/// the order, and each is asked for again only when something changed.
+#[test]
+fn commits_that_never_complete_let_the_others_pass() {
+    let draft = new_repo().draft(vec![vec![b'x'; 100_000]]).unwrap();
+    let commits: Vec<Sealed> = (0..40)
+        .map(|_| Sealed::new(&draft, &publisher(1)))
+        .collect();
+    let (stuck, good) = commits.split_at(30);
+    let mut store = Store::new(&commits);
+    for (i, c) in stuck.iter().enumerate() {
+        // Everything but one block, or nothing at all, or a wrong block instead of one.
+        let last = c.sealed.operations[0].blocks.last().unwrap();
+        store.0.remove(&Missing::Block(last.block_id)).unwrap();
+        match i % 3 {
+            0 => drop(store.0.remove(&Missing::Commit(c.id())).unwrap()),
+            1 => {}
+            _ => {
+                let other = good[0].sealed.commit.blocks[0].encode();
+                store.0.insert(Missing::Block(last.block_id), other);
+            }
+        }
+    }
+    for arrival in [Arrival::InOrder, Arrival::Reversed, Arrival::OneAtATime] {
+        // Room for a few of them only.
+        let mut inbox = inbox(1_500_000);
+        commits.iter().for_each(|c| inbox.want(c.id()));
+        let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+        assert_eq!(sorted(done), sorted(good.iter().map(Sealed::id).collect()));
+        assert!(sent <= 4 * store.size(), "{arrival:?}: {sent}");
+        assert_ne!(inbox.missing(), []);
+        // Later, one of the blocks can be had after all.
+        let mut store = Store(store.0.clone());
+        let last = stuck[1].sealed.operations[0].blocks.last().unwrap();
+        store.0.insert(Missing::Block(last.block_id), last.encode());
+        let (done, _) = fetch_all(&mut inbox, &store, arrival);
+        assert_eq!(done, [stuck[1].id()]);
+    }
+}
+
+/// What arrives does not change which commits come first.
+#[test]
+fn an_inbox_asks_in_the_order_in_which_commits_were_wanted() {
+    let commits = sharing_an_operation(8, 0, b"x");
+    let mut inbox = inbox(1 << 30);
+    commits.iter().for_each(|c| inbox.want(c.id()));
+    let mut names: Vec<Missing> = commits.iter().map(|c| Missing::Commit(c.id())).collect();
+    assert_eq!(inbox.missing(), names);
+    for i in [5, 0, 7] {
+        let blocks = &commits[i].sealed.commit.blocks;
+        inbox.add_block(&blocks[0].encode()).unwrap();
+        names[i] = Missing::Block(blocks[1].block_id);
+        assert_eq!(inbox.missing(), names);
+    }
+    inbox.want(commits[0].id());
+    assert_eq!(inbox.missing(), names, "wanted already");
+    inbox.forget(&commits[0].id());
+    inbox.want(commits[0].id());
+    names.rotate_left(1);
+    assert_eq!(inbox.missing(), names, "now the last");
+}
+
+/// An object that several commits name needs room only once.
+#[test]
+fn a_shared_operation_does_not_keep_the_next_commit_waiting() {
+    let commits = sharing_an_operation(12, 0, &vec![b'x'; 200_000]);
+    let next = &sharing_an_operation(1, 0, b"next")[0];
+    let mut inbox = inbox(1_500_000);
+    commits.iter().for_each(|c| inbox.want(c.id()));
+    inbox.want(next.id());
+    commits
+        .iter()
+        .for_each(|c| add(&mut inbox, &c.sealed.commit));
+    let root = &commits[0].sealed.operations[0].blocks[0];
+    inbox.add_block(&root.encode()).unwrap();
+    let missing = inbox.missing();
+    assert!(missing.len() > 1);
+    assert_eq!(missing.last(), Some(&Missing::Commit(next.id())));
+    let names: BTreeSet<Missing> = missing.iter().copied().collect();
+    assert_eq!(names.len(), missing.len(), "each once");
+}
+
+/// Commits that are complete and wait to be taken count, too: one block can complete many.
+#[test]
+fn an_inbox_bounds_what_is_ready() {
+    let commits = sharing_an_operation(12, 0, &vec![b'x'; 200_000]);
+    let by_id: HashMap<CommitId, &Sealed> = commits.iter().map(|c| (c.id(), c)).collect();
+    let mut inbox = inbox(1_500_000);
+    for c in &commits {
+        inbox.want(c.id());
+        add(&mut inbox, &c.sealed.commit);
+    }
+    add(&mut inbox, &commits[0].sealed.operations[0]);
+    let ready: Vec<CommitId> = inbox.take_ready().iter().map(|(_, c)| c.id()).collect();
+    let mut done = ready.len();
+    assert!((1..=4).contains(&done), "{done} are ready");
+    let first: Vec<CommitId> = commits[..done].iter().map(Sealed::id).collect();
+    assert_eq!(ready, first);
+    assert!(dropped(&inbox) > 0);
+    assert!(inbox.take_ready().is_empty());
+    // The others are asked for again. Taken one by one, all get through.
+    while let Some(missing) = inbox.missing().first().copied() {
+        match missing {
+            Missing::Commit(id) => add(&mut inbox, &by_id[&id].sealed.commit),
+            _ => add(&mut inbox, &commits[0].sealed.operations[0]),
+        }
+        done += inbox.take_ready().len();
+    }
+    assert_eq!(done, commits.len());
+
+    // One alone is handed out however large it is.
+    let mut inbox = Inbox::new(REPO, BRANCH, 300_000);
+    inbox.want(commits[0].id());
+    blocks(&commits[0])
+        .iter()
+        .for_each(|b| _ = inbox.add_block(b).unwrap());
+    inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
+    while inbox.take_ready().is_empty() {
+        assert_ne!(inbox.missing(), []);
+        blocks(&commits[0])
+            .iter()
+            .for_each(|b| _ = inbox.add_block(b).unwrap());
+    }
+}
+
+/// What was taken leaves its room to others.
+#[test]
+fn a_commit_that_was_taken_no_longer_counts() {
+    let commits = sharing_an_operation(12, 0, &vec![b'x'; 200_000]);
+    let waits = &sharing_an_operation(1, 0, b"y")[0];
+    let mut inbox = inbox(1_500_000);
+    inbox.want(waits.id());
+    add(&mut inbox, &waits.sealed.commit);
+    add(&mut inbox, &commits[0].sealed.operations[0]);
+    for c in &commits {
+        inbox.want(c.id());
+        add(&mut inbox, &c.sealed.commit);
+        assert_eq!(inbox.take_ready().len(), 1);
+    }
+    assert_eq!(dropped(&inbox), 0);
+    add(&mut inbox, &waits.sealed.operations[0]);
+    assert_eq!(inbox.take_ready().len(), 1);
 }
 
 // ----- quarantine --------------------------------------------------------------
@@ -1575,6 +2139,105 @@ fn quarantine_is_bounded_in_bytes_and_against_missing_parents() {
     assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
     // In-order commits never pass through the quarantine.
     write(&mut repo, 0, &[b'y'; 50_000]);
+}
+
+/// The names in a commit take up space, too.
+#[test]
+fn quarantine_counts_parents_and_publishers() {
+    let limits = RepoLimits {
+        max_quarantined_bytes: 1 << 20,
+        ..RepoLimits::default()
+    };
+    let mut repo = new_repo_with(limits);
+    for c in sharing_an_operation(8, MAX_PARENTS, b"x") {
+        assert_eq!(repo.admit(c.open()).status, Status::Quarantined);
+    }
+    assert!(repo.quarantined() <= 4, "{} are held", repo.quarantined());
+
+    let mut repo = new_repo_with(limits);
+    let k = k_read(Epoch(1));
+    let publishers = (0..MAX_PUBLISHERS).map(|i| wide(i).0).collect();
+    let t = repo.draft_transition(
+        &admin(),
+        topic(1),
+        &k,
+        publishers,
+        HistoryPolicy::ForwardOnly,
+    );
+    let t = CommitDraft {
+        parents: vec![wide(0)],
+        ..t.unwrap()
+    };
+    let t = Sealed::new(&t, &admin());
+    for _ in 0..8 {
+        assert_eq!(repo.admit(t.reseal().open()).status, Status::Quarantined);
+    }
+    assert!(repo.quarantined() <= 4, "{} are held", repo.quarantined());
+}
+
+/// Anyone with the read secret can seal commits on parents that do not exist.
+#[test]
+fn commits_of_outsiders_do_not_wait_for_parents() {
+    let mut writer = new_repo();
+    let a = write(&mut writer, 0, b"a");
+    let by = |n| Sealed::new(&writer.draft(vec![]).unwrap(), &publisher(n));
+    let (outsider, member) = (by(7), by(1));
+    let mut repo = new_repo();
+    let report = repo.admit(outsider.open());
+    assert_eq!(report.status, Status::Evicted);
+    assert_eq!(
+        (report.evicted, report.rejected),
+        (vec![outsider.id()], vec![])
+    );
+    assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
+    assert_eq!(repo.admit(member.open()).status, Status::Quarantined);
+
+    // It is held if another commit waits for it: that one has to settle, too.
+    let child = Sealed::new(
+        &CommitDraft {
+            parents: vec![outsider.id()],
+            clock: 3,
+            ..writer.draft(vec![]).unwrap()
+        },
+        &publisher(1),
+    );
+    repo.admit(child.open());
+    assert_eq!(repo.admit(outsider.open()).status, Status::Quarantined);
+    let report = repo.admit(a.open());
+    assert_eq!(report.accepted, sorted(vec![a.id(), member.id()]));
+    let rejected: BTreeMap<_, _> = report.rejected.into_iter().collect();
+    let expected = [
+        (outsider.id(), Rejection::NotAPublisher),
+        (child.id(), Rejection::RejectedParent(outsider.id())),
+    ];
+    assert_eq!(rejected, expected.into());
+
+    // Of an epoch that is not known yet, nobody can say who its publishers are.
+    rotate(&mut writer, &[1]);
+    let draft = writer.draft(vec![]).unwrap();
+    let later = Sealed::new(&draft, &publisher(0));
+    assert_eq!(repo.admit(later.open()).status, Status::Quarantined);
+    // Nor if one with the same number is known, but has another read secret.
+    let unknown = CommitDraft {
+        parents: vec![wide(0)],
+        ..draft
+    };
+    let secret = Secret32([0x77; 32]);
+    let other = unknown.seal(&secret, &publisher(0)).unwrap();
+    let other = other.open(&secret, &unknown.scope).unwrap();
+    assert_eq!(writer.admit(other).status, Status::Quarantined);
+    let same = Sealed::new(&unknown, &publisher(0));
+    assert_eq!(writer.admit(same.open()).status, Status::Evicted);
+
+    // Of two that share a secret, it can be either.
+    let (first, [one, two]) = rivals();
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&first, &one[0], &two[0], &one[1], &two[1]]);
+    for (n, held) in [(0, false), (1, true), (2, true)] {
+        let c = Sealed::new(&unknown, &publisher(n));
+        let status = repo.admit(c.open()).status;
+        assert_eq!(status == Status::Quarantined, held, "{n}: {status:?}");
+    }
 }
 
 #[test]
@@ -1677,7 +2340,6 @@ fn an_empty_first_epoch_can_be_closed() {
     rotate(&mut repo, &[2]);
     write(&mut repo, 2, b"b");
     assert_eq!(repo.authority().epoch, Epoch(3));
-    assert_eq!(repo.authority().topic, topic(3));
     assert_eq!(log(&repo), [b"a".to_vec(), b"b".to_vec()]);
 }
 
@@ -1705,6 +2367,15 @@ fn nothing_is_written_once_a_later_epoch_is_known() {
     assert!(tiny.draft(vec![]).is_err());
     admit_all(&mut tiny, &[&a, &t]);
     assert!(tiny.draft(vec![]).is_ok());
+
+    // One into an epoch that is known already does not stop writes, only transitions.
+    let (first, [win, lose]) = rivals();
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&first, &lose[0], &lose[1], &win[1]]);
+    assert_eq!(repo.quarantined(), 1);
+    assert!(repo.draft(vec![]).is_ok());
+    let third = repo.draft_transition(&admin(), topic(2), &k_read(Epoch(2)), vec![], policy);
+    assert!(third.is_err());
 
     // One that turns out to be invalid is no reason to stop.
     let mut repo = new_repo();
@@ -2009,6 +2680,40 @@ fn writes_below_a_losing_transition_are_reported() {
     assert_eq!(repo.payloads(&lose[2].id()).unwrap().len(), 1);
 }
 
+/// Also a whole chain of commits that were late for the loser, in either order.
+#[test]
+fn late_commits_can_count_after_all() {
+    let mut base = new_repo();
+    let a = write(&mut base, 0, b"a");
+    let mut sides = [1u8, 2].map(|n| {
+        let mut repo = new_repo();
+        admit_all(&mut repo, &[&a]);
+        let writes = [0, 1, 2].map(|i| write(&mut repo, n, &[n, i]));
+        let t = rotate(&mut repo, &[n]);
+        (t, writes, repo.label())
+    });
+    sides.sort_by_key(|(t, ..)| t.open().commit().unwrap().content_id());
+    let [(win, writes, label), (lose, before, _)] = &sides;
+    for reverse in [false, true] {
+        let mut repo = new_repo();
+        admit_all(&mut repo, &[&a, &before[0], &before[1], &before[2], lose]);
+        let mut late: Vec<&Sealed> = writes.iter().collect();
+        if reverse {
+            late.reverse();
+        }
+        admit_all(&mut repo, &late);
+        for c in &late {
+            assert_eq!(repo.admit(c.open()).status, Status::Superseded);
+        }
+        repo.admit(win.open());
+        while let Some(id) = next_missing(&repo) {
+            let c = writes.iter().find(|c| c.id() == id).unwrap();
+            repo.admit(c.open());
+        }
+        assert_eq!(&repo.label(), label);
+    }
+}
+
 /// What lies below a losing transition does not compete, however small its
 /// digest: only instances are compared, not epoch numbers.
 #[test]
@@ -2058,10 +2763,14 @@ fn competing_transitions_settle_the_same_way_in_any_order() {
                 order.reverse();
             }
             let mut repo = new_repo();
-            admit_all(&mut repo, &order);
-            // The winner may need a commit that was too late for the loser.
-            while let Some(id) = next_missing(&repo) {
-                repo.admit(all.iter().find(|c| c.id() == id).unwrap().open());
+            // A commit by someone the first transition removed is not held, and has to
+            // be offered again.
+            for _ in 0..2 {
+                admit_all(&mut repo, &order);
+                // The winner may need a commit that was too late for the loser.
+                while let Some(id) = next_missing(&repo) {
+                    repo.admit(all.iter().find(|c| c.id() == id).unwrap().open());
+                }
             }
             assert_eq!(repo.label(), expected.label());
             assert_eq!(log(&repo), log(&expected));
@@ -2157,7 +2866,63 @@ fn a_state_behind_the_base_starts_over_from_the_snapshot() {
     assert_eq!(m.state(), &set(&repo));
 }
 
+/// The base of the new repo was applied here, but on top of a base that the new repo does
+/// not contain.
+#[test]
+fn a_state_with_an_older_base_of_its_own_starts_over() {
+    let mut mine = new_repo();
+    let x = write(&mut mine, 1, b"x");
+    let draft = new_repo().draft(vec![b"f".to_vec()]).unwrap();
+    let f = Sealed::new(&draft, &publisher(0));
+    mine.prune(&snapshot(&mine)).unwrap();
+    let mut m = materialize::<Set>(&mine);
+    mine.admit(f.open());
+    m.update(&mine).unwrap();
+
+    let mut other = new_repo();
+    other.admit(f.open());
+    let base = snapshot(&other);
+    let t = rotate(&mut other, &[0]);
+    let mut next = Repo::restore(trust(), first_epoch(), base, RepoLimits::default()).unwrap();
+    m.update(&next).unwrap();
+    assert_eq!(m.state(), &set(&next));
+    // The transition does not count `x`.
+    admit_all(&mut next, &[&t, &x]);
+    m.update(&next).unwrap();
+    assert_eq!(m.state(), &set(&next));
+    assert_eq!(m.state().0 .0, [b"f".to_vec()]);
+}
+
+/// The same after a rebuild: the new history has no base, and the old one is not a
+/// part of it.
+#[test]
+fn a_state_with_a_base_starts_over_without_one() {
+    let mut repo = new_repo();
+    let a = write(&mut repo, 0, b"a");
+    let mut admin_side = new_repo();
+    admit_all(&mut admin_side, &[&a]);
+    let t = rotate(&mut admin_side, &[0]);
+    let unseen = write(&mut repo, 1, b"unseen by the admin");
+    let mut m = materialize::<Set>(&repo);
+    repo.prune(&snapshot(&repo)).unwrap();
+    m.update(&repo).unwrap();
+    repo.admit(t.open());
+    assert_eq!(repo.rebuild_required(), Some(t.id()));
+
+    let mut fresh = new_repo();
+    admit_all(&mut fresh, &[&a, &t, &unseen]);
+    m.update(&fresh).unwrap();
+    assert_eq!(m.label(), Some(&fresh.label()));
+    assert_eq!(m.state().0 .0, [b"a".to_vec()]);
+}
+
 // ----- snapshots and pruning --------------------------------------------------------------
+
+/// What a replica has after a restart from a snapshot it took.
+fn restart(repo: &Repo, limits: RepoLimits) -> Repo {
+    let s = Snapshot::decode(&snapshot(repo).encode()).unwrap();
+    Repo::restore(trust(), repo.authority().clone(), s, limits).unwrap()
+}
 
 fn snapshot(repo: &Repo) -> Snapshot {
     materialize::<Set>(repo).snapshot(repo).unwrap().unwrap()
@@ -2165,6 +2930,13 @@ fn snapshot(repo: &Repo) -> Snapshot {
 
 fn set(repo: &Repo) -> Set {
     materialize::<Set>(repo).state().clone()
+}
+
+/// After one restart, and after two.
+fn restarts(repo: &Repo) -> [Repo; 2] {
+    let once = restart(repo, RepoLimits::default());
+    let twice = restart(&once, RepoLimits::default());
+    [once, twice]
 }
 
 #[test]
@@ -2204,6 +2976,153 @@ fn snapshot_encoding_round_trips_and_rejects_everything_else() {
     short.remove(at + 143);
     short[at - 1] = 143;
     assert!(matches!(Snapshot::decode(&short), Err(Error::Malformed(_))));
+}
+
+/// The content of a snapshot, put together from the rules in the spec.
+#[test]
+fn a_snapshot_lists_the_transitions_before_it() {
+    let topic_digest = |topic: TopicId| {
+        let label = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 epoch-topic v0";
+        Sha256::digest([&label[..], &topic.0].concat())
+    };
+    let mut repo = new_repo();
+    let mut closed = Vec::new();
+    let mut root = None;
+    for epoch in 0..3u64 {
+        write(&mut repo, 0, &[b'a' + epoch as u8]);
+        let topic = topic_digest(repo.authority().topic);
+        let t = rotate(&mut repo, &[0]);
+        let content = t.open().commit().unwrap().content_id();
+        closed.extend([&epoch.to_be_bytes()[..], &topic, &content.0].concat());
+        root = Some([t.id().0, content.0].concat());
+    }
+    let last = write(&mut repo, 0, b"d");
+    let content = last.open().commit().unwrap().content_id();
+    let mut covered = [
+        [&root.unwrap()[..], &6u64.to_be_bytes()].concat(),
+        [&last.id().0[..], &content.0, &7u64.to_be_bytes()].concat(),
+    ];
+    covered.sort();
+    let expected = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_bytes(&REPO.0)),
+        (3, enc_bytes(&BRANCH.0)),
+        (4, enc_uint(3)),
+        (5, enc_bytes(&content.0)),
+        (6, enc_bytes(&covered.concat())),
+        (7, enc_bytes(b"a\nb\nc\nd")),
+        (8, enc_bytes(&closed)),
+    ]);
+    let s = snapshot(&repo);
+    assert_eq!(s.encode(), expected);
+    // Neither pruning nor a restart changes it.
+    for repo in restarts(&repo) {
+        assert_eq!(snapshot(&repo), s);
+    }
+
+    // The one a transition carries covers nothing and stops one epoch earlier.
+    let m = materialize::<Set>(&repo);
+    let expected = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_bytes(&REPO.0)),
+        (3, enc_bytes(&BRANCH.0)),
+        (4, enc_uint(4)),
+        (5, enc_bytes(&content.0)),
+        (6, enc_bytes(&[])),
+        (7, enc_bytes(b"a\nb\nc\nd")),
+        (8, enc_bytes(&closed)),
+    ]);
+    let carried = m.transition_snapshot(&repo).unwrap().unwrap();
+    assert_eq!(carried.encode(), expected);
+    write(&mut repo, 0, b"e");
+    assert!(
+        m.transition_snapshot(&repo).is_err(),
+        "not current any more"
+    );
+}
+
+/// Also for the snapshot that a transition carries, whoever checks it.
+#[test]
+fn a_transitions_snapshot_lists_the_epochs_before_the_one_it_closes() {
+    let mut repo = new_repo();
+    write(&mut repo, 0, b"a");
+    rotate(&mut repo, &[0]);
+    let good = materialize::<Set>(&repo).transition_snapshot(&repo);
+    let good = good.unwrap().unwrap();
+    let bytes = good.encode();
+    let entry = &bytes[bytes.len() - 72..];
+    let second = [&1u64.to_be_bytes()[..], &entry[8..]].concat();
+    let with = |bytes: &[u8], old: usize, closed: &[u8]| {
+        let head = &bytes[..bytes.len() - 2 - old];
+        Snapshot::decode(&[head, &enc_bytes(closed)].concat()).unwrap()
+    };
+    assert_eq!(with(&bytes, 72, entry), good);
+    // It cannot cover commits either.
+    let mut later = new_repo();
+    rotate(&mut later, &[0]);
+    rotate(&mut later, &[0]);
+    let covering = with(&snapshot(&later).encode(), 144, entry);
+    let (none, two) = (
+        with(&bytes, 72, &[]),
+        with(&bytes, 72, &[entry, &second].concat()),
+    );
+    for (s, ok) in [(none, false), (two, false), (covering, false), (good, true)] {
+        let draft = CommitDraft {
+            snapshot: Some(s.clone()),
+            ..rotation(&repo, &[0])
+        };
+        let t = Sealed::new(&draft, &admin());
+        let object = t.sealed.snapshot.as_ref().unwrap();
+        let opened = t
+            .open()
+            .open_snapshot(&k_read(Epoch(2)), object, ObjectLimits::default());
+        assert_eq!(opened.is_ok(), ok);
+        let joined = Repo::join_transition(trust(), &t.open(), s, RepoLimits::default());
+        assert_eq!(joined.is_ok(), ok);
+        // Whoever joins knows what the others know, and takes the same snapshots.
+        if let Ok(joined) = joined {
+            repo.admit(t.open());
+            assert_eq!(snapshot(&joined), snapshot(&repo));
+        }
+    }
+}
+
+/// A snapshot in epoch 2 with other epochs before it.
+#[test]
+fn the_closed_epochs_have_to_lead_to_the_snapshot() {
+    let mut repo = new_repo();
+    rotate(&mut repo, &[0]);
+    rotate(&mut repo, &[0]);
+    let write = write(&mut repo, 0, b"a");
+    let bytes = snapshot(&repo).encode();
+    let (head, closed) = bytes.split_at(bytes.len() - 144);
+    let entry = |epoch: u64| [&epoch.to_be_bytes()[..], &closed[8..72]].concat();
+    let with = |epochs: &[u64]| {
+        let closed: Vec<u8> = epochs.iter().flat_map(|e| entry(*e)).collect();
+        // Without the head of the byte string: 0x58 and one octet of length.
+        Snapshot::decode(&[&head[..head.len() - 2], &enc_bytes(&closed)].concat())
+    };
+    assert!(with(&[0, 1]).is_ok());
+    // An admin can skip a number.
+    assert!(with(&[0]).is_ok());
+    for bad in [&[][..], &[1], &[0, 2], &[0, 1, 2]] {
+        assert!(matches!(with(bad), Err(Error::Schema(_))), "{bad:?}");
+    }
+    for bad in [[0, 0], [1, 0]] {
+        assert!(matches!(with(&bad), Err(Error::NonCanonical(_))));
+    }
+    let short = [&head[..head.len() - 1], &[143], &closed[..143]].concat();
+    assert!(matches!(Snapshot::decode(&short), Err(Error::Malformed(_))));
+    let mut without = head[..head.len() - 3].to_vec();
+    without[0] -= 1;
+    assert!(matches!(Snapshot::decode(&without), Err(Error::Schema(_))));
+
+    // One that follows another transition is not of this history.
+    let mut lying = bytes.clone();
+    *lying.last_mut().unwrap() ^= 1;
+    let lying = Snapshot::decode(&lying).unwrap();
+    assert!(matches!(repo.prune(&lying), Err(Error::Integrity(_))));
+    assert_eq!(repo.payloads(&write.id()).unwrap(), [b"a".to_vec()]);
 }
 
 #[test]
@@ -2316,7 +3235,7 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     let mut draft = old
         .draft_transition(&admin(), topic(1), &k, keys(&[1]), policy)
         .unwrap();
-    draft.snapshot = Some(m.transition_snapshot().unwrap().unwrap());
+    draft.snapshot = Some(m.transition_snapshot(&old).unwrap().unwrap());
     let t = Sealed::new(&draft, &admin());
     old.admit(t.open());
     let b = write(&mut old, 1, b"b");
@@ -2364,10 +3283,11 @@ fn a_newcomer_joins_at_a_transition_or_a_published_snapshot() {
     let mut new = join(&t, s).unwrap();
     assert_eq!(new.authority(), old.authority());
     assert_eq!(new.admit(t.open()).status, Status::Duplicate);
+    let report = new.admit(a.open());
+    assert_eq!(report.status, Status::BeforeBase, "its epoch is closed");
     assert_eq!(
-        new.admit(a.open()).status,
-        Status::Superseded,
-        "its epoch is closed"
+        (report.before_base, report.superseded),
+        (vec![a.id()], vec![])
     );
     assert_eq!(new.admit(b.open()).status, Status::Accepted);
     assert_eq!((new.label(), set(&new)), (old.label(), set(&old)));
@@ -2449,6 +3369,316 @@ fn a_transition_below_the_base_is_reported() {
     assert_eq!(repo.rebuild_required(), Some(win[1].id()));
 }
 
+/// A replica on the losing side finds out, also after a restart and however many
+/// epochs have passed since.
+#[test]
+fn a_late_winner_is_recognized_across_restarts_and_epochs() {
+    let (a, [win, lose]) = rivals();
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&a, &lose[0], &lose[1], &lose[2]]);
+    for epoch in 1..4 {
+        assert_eq!(repo.label().epoch, Epoch(epoch));
+        for mut repo in restarts(&repo) {
+            assert_eq!(repo.rebuild_required(), None);
+            // The loser itself is no news.
+            assert_ne!(repo.admit(lose[1].open()).status, Status::Superseded);
+            assert!(repo.conflicting_transitions().is_empty());
+            let report = repo.admit(win[1].open());
+            assert_eq!(report.superseded, [win[1].id()]);
+            assert_eq!(repo.rebuild_required(), Some(win[1].id()));
+            assert!(repo.draft(vec![]).is_err());
+        }
+        rotate(&mut repo, &[0]);
+        repo.prune(&snapshot(&repo)).unwrap();
+    }
+}
+
+/// And one on the winning side is left alone, whatever is offered to it.
+#[test]
+fn a_late_loser_or_its_descendant_asks_for_no_rebuild() {
+    let (a, [win, lose]) = rivals();
+    let mut losing = new_repo();
+    admit_all(&mut losing, &[&a, &lose[0], &lose[1]]);
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&a, &win[0], &win[1]]);
+    let rotations = |repo: &Repo, n| -> Vec<Sealed> {
+        let new = || Sealed::new(&rotation(repo, &[0]), &admin());
+        std::iter::repeat_with(new).take(n).collect()
+    };
+    let content = |c: &Sealed| c.open().commit().unwrap().content_id();
+    // The largest of a few, so that some of the others are smaller.
+    let next = rotations(&repo, 8).into_iter().max_by_key(content).unwrap();
+    assert_eq!(repo.admit(next.open()).status, Status::Accepted);
+    let below = rotations(&losing, 32);
+    assert!(below.iter().any(|c| content(c) < content(&next)));
+    for mut repo in restarts(&repo) {
+        for c in &below {
+            assert_eq!(repo.admit(c.open()).status, Status::BeforeBase);
+        }
+        assert!(repo.conflicting_transitions().is_empty());
+        for c in [&win[1], &win[0], &a] {
+            let report = repo.admit(c.open());
+            assert_eq!(report.status, Status::BeforeBase);
+            assert_eq!(
+                (report.before_base, report.superseded),
+                (vec![c.id()], vec![])
+            );
+            assert_eq!(
+                repo.admit(c.open()).status,
+                Status::BeforeBase,
+                "remembered"
+            );
+        }
+        // What builds on one is in the base's epoch, but does not count.
+        let draft = CommitDraft {
+            parents: vec![below[0].id()],
+            ..repo.draft(vec![]).unwrap()
+        };
+        let child = Sealed::new(&draft, &publisher(0));
+        assert_eq!(repo.admit(child.open()).status, Status::Superseded);
+
+        assert_eq!(repo.admit(lose[1].open()).status, Status::Superseded);
+        let conflicts = BTreeSet::from([lose[1].id()]);
+        assert_eq!(repo.conflicting_transitions(), &conflicts);
+        assert_eq!(repo.rebuild_required(), None);
+        assert!(repo.draft(vec![]).is_ok());
+    }
+}
+
+/// Whatever comes first, the rebuild is for the transition that all others follow.
+#[test]
+fn the_smallest_of_several_late_winners_is_named() {
+    let mut repo = new_repo();
+    write(&mut repo, 0, b"a");
+    let content = |c: &Sealed| c.open().commit().unwrap().content_id();
+    let rotations = |repo: &Repo| -> Vec<Sealed> {
+        let new = || Sealed::new(&rotation(repo, &[0]), &admin());
+        let mut all: Vec<Sealed> = std::iter::repeat_with(new).take(6).collect();
+        all.sort_by_key(content);
+        all
+    };
+    let mut late = rotations(&repo);
+    repo.admit(late.pop().unwrap().open());
+    for reverse in [false, true] {
+        let mut repo = restart(&repo, RepoLimits::default());
+        let mut order: Vec<&Sealed> = late.iter().collect();
+        if reverse {
+            order.reverse();
+        }
+        admit_all(&mut repo, &order);
+        assert_eq!(repo.rebuild_required(), Some(late[0].id()));
+        let ids: BTreeSet<CommitId> = late.iter().map(Sealed::id).collect();
+        assert_eq!(repo.conflicting_transitions(), &ids);
+
+        // One into the next epoch competes with none of them.
+        let mut other = restart(&repo, RepoLimits::default());
+        let next = rotations(&other).pop().unwrap();
+        for repo in [&mut other, &mut repo] {
+            assert_eq!(repo.admit(next.open()).status, Status::Accepted);
+        }
+        assert_eq!(repo.conflicting_transitions(), &ids);
+        assert_eq!(repo.rebuild_required(), Some(late[0].id()));
+    }
+}
+
+/// The adopted transition loses as soon as a smaller one is there, even if this replica
+/// cannot adopt that one.
+#[test]
+fn an_adopted_transition_can_lose_to_one_that_needs_a_rebuild() {
+    let mut repo = new_repo();
+    let rotations = |repo: &Repo| -> Vec<Sealed> {
+        let new = || Sealed::new(&rotation(repo, &[0]), &admin());
+        std::iter::repeat_with(new).take(8).collect()
+    };
+    let content = |c: &Sealed| c.open().commit().unwrap().content_id();
+    // These do not count the write that is pruned next.
+    let early = rotations(&repo);
+    let small = early.iter().min_by_key(|c| content(c)).unwrap();
+    write(&mut repo, 0, b"a");
+    let mut repo = restart(&repo, RepoLimits::default());
+    let adopted = rotations(&repo).into_iter().max_by_key(content).unwrap();
+    assert!(content(small) < content(&adopted));
+    assert_eq!(repo.admit(adopted.open()).status, Status::Accepted);
+    assert!(repo.conflicting_transitions().is_empty());
+    assert_eq!(repo.admit(small.open()).status, Status::Superseded);
+    assert_eq!(repo.rebuild_required(), Some(small.id()));
+    let lost = BTreeSet::from([adopted.id()]);
+    assert_eq!(repo.conflicting_transitions(), &lost);
+}
+
+/// Topics should be fresh, but an admin could go back to an old one. The epoch number
+/// then says which transition a late one is compared with.
+#[test]
+fn a_topic_that_returns_does_not_confuse_the_epochs() {
+    let mut repo = new_repo();
+    let all: Vec<Sealed> = [1, 0, 1, 0]
+        .into_iter()
+        .map(|n| {
+            let k = k_read(repo.authority().epoch.next());
+            let policy = HistoryPolicy::ForwardOnly;
+            let draft = repo.draft_transition(&admin(), topic(n), &k, keys(&[0]), policy);
+            let c = Sealed::new(&draft.unwrap(), &admin());
+            assert_eq!(repo.admit(c.open()).status, Status::Accepted);
+            c
+        })
+        .collect();
+    let mut repo = restart(&repo, RepoLimits::default());
+    for c in &all[..3] {
+        assert_eq!(repo.admit(c.open()).status, Status::BeforeBase);
+    }
+}
+
+/// Anyone who can read a transition can seal it again and again.
+#[test]
+fn copies_of_a_losing_transition_are_one_conflict() {
+    let (a, [win, lose]) = rivals();
+    let mut full = new_repo();
+    admit_all(&mut full, &[&a, &win[0], &win[1], &lose[0]]);
+    let limits = RepoLimits {
+        max_remembered: 2,
+        ..RepoLimits::default()
+    };
+    for mut repo in [restart(&full, limits), full] {
+        for _ in 0..5 {
+            // The write below it counts after all if the transition wins, so it is
+            // needed again.
+            admit_all(&mut repo, &[&lose[1].reseal(), &lose[0]]);
+        }
+        assert_eq!(repo.conflicting_transitions().len(), 1);
+    }
+}
+
+/// An invalid transition that the admin signed by mistake: only a replica with the full
+/// history can tell. The others are asked to start again each time, as documented.
+#[test]
+fn an_invalid_transition_from_before_the_base_asks_again() {
+    let mut full = new_repo();
+    write(&mut full, 0, b"a");
+    let content = |c: &Sealed| c.open().commit().unwrap().content_id();
+    let rotations = |clock: Option<u64>| -> Vec<Sealed> {
+        let new = || {
+            let mut draft = rotation(&full, &[0]);
+            draft.clock = clock.unwrap_or(draft.clock);
+            Sealed::new(&draft, &admin())
+        };
+        std::iter::repeat_with(new).take(6).collect()
+    };
+    let bad = rotations(Some(9)).into_iter().min_by_key(content).unwrap();
+    let good = rotations(None).into_iter().max_by_key(content).unwrap();
+    assert!(content(&bad) < content(&good));
+    admit_all(&mut full, &[&good]);
+    assert_rejects!(&mut full, &bad, Rejection::BadClock);
+    assert!(full.draft(vec![]).is_ok());
+    for _ in 0..2 {
+        let mut next = restart(&full, RepoLimits::default());
+        next.admit(bad.open());
+        assert_eq!(next.rebuild_required(), Some(bad.id()));
+        assert!(next.draft(vec![]).is_err());
+    }
+}
+
+/// Several transitions that lost for good do not make each other news. Otherwise a
+/// replica with little room would judge them, and what builds on them, for ever.
+#[test]
+fn transitions_that_lost_stay_known() {
+    let mut repo = new_repo();
+    write(&mut repo, 0, b"a");
+    let mut rivals: Vec<Sealed> = (0..3)
+        .map(|_| Sealed::new(&rotation(&repo, &[0]), &admin()))
+        .collect();
+    rivals.sort_by_key(|c| c.open().commit().unwrap().content_id());
+    assert_eq!(repo.admit(rivals[0].open()).status, Status::Accepted);
+    let mut repo = restart(&repo, RepoLimits::default());
+    let below = CommitDraft {
+        parents: vec![rivals[1].id()],
+        ..repo.draft(vec![]).unwrap()
+    };
+    let below = Sealed::new(&below, &publisher(0));
+    for round in 0..3 {
+        for c in [&rivals[1], &below, &rivals[2]] {
+            let report = repo.admit(c.open());
+            assert_eq!(report.status, Status::Superseded);
+            assert_eq!(report.superseded.len(), usize::from(round == 0));
+        }
+    }
+}
+
+/// A transition that wins while it waits for its ancestors is not lost by pruning,
+/// whatever arrived first.
+#[test]
+fn pruning_reports_a_winner_in_quarantine() {
+    let mut base = new_repo();
+    let a = write(&mut base, 0, b"a");
+    let mut sides = [1u8, 2].map(|n| {
+        let mut repo = new_repo();
+        admit_all(&mut repo, &[&a]);
+        let writes = [0, 1, 2].map(|i| write(&mut repo, n, &[n, i]));
+        (rotate(&mut repo, &[n]), writes)
+    });
+    sides.sort_by_key(|(t, _)| t.open().commit().unwrap().content_id());
+    let [(win, [first, second, third]), (lose, before)] = &sides;
+    for turn in 0..3 {
+        for reverse in [false, true] {
+            let mut repo = new_repo();
+            admit_all(&mut repo, &[&a, &before[0], &before[1], &before[2], lose]);
+            // `first` is still on its way.
+            let mut held = [win, second, third];
+            held.rotate_left(turn);
+            if reverse {
+                held.reverse();
+            }
+            admit_all(&mut repo, &held);
+            assert_eq!(repo.quarantined(), 3);
+            let report = repo.prune(&snapshot(&repo)).unwrap();
+            assert_eq!(report.superseded, [win.id()]);
+            // In the order they arrived.
+            let writes = held.iter().map(|c| c.id()).filter(|id| *id != win.id());
+            assert_eq!(report.before_base, writes.collect::<Vec<_>>());
+            assert_eq!(repo.rebuild_required(), Some(win.id()));
+            assert_eq!(repo.conflicting_transitions(), &BTreeSet::from([win.id()]));
+            admit_all(&mut repo, &[first, second, third, win]);
+            assert_eq!(repo.heads(), [lose.id()]);
+            assert!(repo.draft(vec![]).is_err());
+        }
+    }
+}
+
+/// Of several transitions out of the base's epoch, the ones that cannot be adopted
+/// take part, too: whether to rebuild depends on the winner alone.
+#[test]
+fn a_rebuild_is_needed_exactly_if_the_winner_cannot_be_adopted() {
+    let mut full = new_repo();
+    let a = write(&mut full, 0, b"a");
+    let without: Vec<Sealed> = (0..5)
+        .map(|_| Sealed::new(&rotation(&full, &[0]), &admin()))
+        .collect();
+    write(&mut full, 1, b"unseen by the admin");
+    let with: Vec<Sealed> = (0..5)
+        .map(|_| Sealed::new(&rotation(&full, &[0]), &admin()))
+        .collect();
+    let content = |c: &&Sealed| c.open().commit().unwrap().content_id();
+    full.prune(&snapshot(&full)).unwrap();
+    for turn in [0, 3, 5, 8] {
+        let mut order: Vec<&Sealed> = without.iter().chain(&with).collect();
+        order.rotate_left(turn);
+        for n in 1..=order.len() {
+            let mut repo = restart(&full, RepoLimits::default());
+            admit_all(&mut repo, &order[..n]);
+            let winner = order[..n].iter().min_by_key(|c| content(c)).unwrap();
+            if with.iter().any(|c| c.id() == winner.id()) {
+                assert_eq!(repo.rebuild_required(), None);
+                assert_eq!(repo.heads(), [winner.id()]);
+            } else {
+                assert_eq!(repo.rebuild_required(), Some(winner.id()));
+            }
+            let losers = order[..n].iter().map(|c| c.id());
+            let losers = losers.filter(|id| *id != winner.id()).collect();
+            assert_eq!(repo.conflicting_transitions(), &losers);
+        }
+    }
+    assert_eq!(full.payloads(&a.id()), None);
+}
+
 #[test]
 fn pruning_settles_quarantined_commits_of_closed_epochs() {
     let mut writer = new_repo();
@@ -2460,7 +3690,8 @@ fn pruning_settles_quarantined_commits_of_closed_epochs() {
     rotate(&mut writer, &[0]);
     assert_eq!(writer.admit(orphan.open()).status, Status::Quarantined);
     let report = writer.prune(&snapshot(&writer)).unwrap();
-    assert_eq!(report.superseded, vec![orphan.id()]);
+    assert_eq!(report.before_base, vec![orphan.id()]);
+    assert_eq!(report.superseded, vec![]);
     assert_eq!((writer.quarantined(), writer.missing().count()), (0, 0));
 }
 
@@ -2529,7 +3760,8 @@ impl World {
                         .publishers
                         .contains(&key.public().to_bytes())
                     {
-                        let n = w.all.len() as u8;
+                        // Never the line feed that separates payloads in a snapshot.
+                        let n = w.all.len() as u8 | 0x80;
                         // Some payloads are refused by the state.
                         let payload = if n % 7 == 3 {
                             vec![b'!', n]
@@ -2575,7 +3807,7 @@ impl World {
 
     /// Which signed commits count, straight from the rules and without any
     /// notion of arrival. Every generated commit is valid.
-    fn oracle(&self) -> (BTreeSet<ContentId>, Vec<Vec<u8>>) {
+    fn oracle(&self) -> Oracle {
         struct C {
             parents: BTreeSet<ContentId>,
             closes: Option<Epoch>,
@@ -2657,8 +3889,18 @@ impl World {
         order.sort_by_key(|c| c.key);
         let log = order.iter().filter_map(|c| c.payload.clone());
         let log = log.filter(|p| !p.starts_with(b"!")).collect();
-        (counts.difference(&inner).copied().collect(), log)
+        Oracle {
+            frontier: counts.difference(&inner).copied().collect(),
+            log,
+            counts,
+        }
     }
+}
+
+struct Oracle {
+    counts: BTreeSet<ContentId>,
+    frontier: BTreeSet<ContentId>,
+    log: Vec<Vec<u8>>,
 }
 
 /// Fisher-Yates with a small deterministic generator.
@@ -2693,7 +3935,7 @@ proptest! {
         seeds in prop::collection::vec(any::<u64>(), 3),
     ) {
         let w = World::run(&ops);
-        let (frontier, expected) = w.oracle();
+        let Oracle { frontier, log: expected, .. } = w.oracle();
         for (n, seed) in seeds.into_iter().enumerate() {
             let mut arrivals: Vec<usize> = (0..w.all.len()).chain(0..w.all.len()).collect();
             shuffle(&mut arrivals, seed);
@@ -2719,5 +3961,110 @@ proptest! {
             prop_assert_eq!(&along.state().0, &expected);
             prop_assert_eq!(repo.quarantined(), 0);
         }
+    }
+}
+
+/// What a replica does between two arrivals.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Upkeep {
+    Nothing,
+    Prune,
+    /// Continue from a snapshot, without anything that arrived since or did not count.
+    Restart,
+}
+
+fn upkeep() -> impl Strategy<Value = Upkeep> {
+    prop_oneof![
+        8 => Just(Upkeep::Nothing),
+        1 => Just(Upkeep::Prune),
+        1 => Just(Upkeep::Restart),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 40, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// A replica that prunes and restarts at any time ends with the history the rules
+    /// describe or, exactly if it pruned something that does not count, asks to be
+    /// built again and names a transition that does count.
+    #[test]
+    fn pruning_and_restarts_lose_nothing_unnoticed(
+        ops in prop::collection::vec(op(), 1..40),
+        upkeep in prop::collection::vec(upkeep(), 80),
+        seed in any::<u64>(),
+        max_quarantined in prop::sample::select(vec![1, 4096]),
+    ) {
+        let w = World::run(&ops);
+        let oracle = w.oracle();
+        let limits = RepoLimits { max_quarantined, ..RepoLimits::default() };
+        let mut arrivals: Vec<usize> = (0..w.all.len()).chain(0..w.all.len()).collect();
+        shuffle(&mut arrivals, seed);
+        let mut repo = new_repo_with(limits);
+        let mut along = Materialized::new(Set::default());
+        // The heads of everything that was ever dropped.
+        let mut pruned = BTreeSet::new();
+        for (i, upkeep) in arrivals.into_iter().zip(upkeep.into_iter().cycle()) {
+            repo.admit(w.all[i].open());
+            if upkeep != Upkeep::Nothing && !repo.label().frontier.is_empty() {
+                pruned.extend(repo.label().frontier);
+                if upkeep == Upkeep::Prune {
+                    repo.prune(&snapshot(&repo)).unwrap();
+                } else {
+                    repo = restart(&repo, limits);
+                }
+            }
+            along.update(&repo).unwrap();
+            prop_assert_eq!(along.state(), &set(&repo));
+        }
+        // Whatever a restart forgot or a full quarantine dropped is offered again.
+        for _ in 0..w.all.len() {
+            repair(&mut repo, &w.all, &w.by_id);
+            for c in &w.all {
+                repo.admit(c.open());
+            }
+        }
+        repair(&mut repo, &w.all, &w.by_id);
+        prop_assert_eq!(repo.quarantined(), 0);
+        let content = |c: &Sealed| c.open().commit().unwrap().content_id();
+        if pruned.is_subset(&oracle.counts) {
+            prop_assert_eq!(repo.rebuild_required(), None);
+            prop_assert_eq!(&repo.label().frontier, &oracle.frontier);
+            let mut expected = oracle.log;
+            expected.sort();
+            prop_assert_eq!(set(&repo).0.0, expected);
+            for c in &w.all {
+                let counts = oracle.counts.contains(&content(c));
+                let status = repo.admit(c.open()).status;
+                prop_assert_eq!(counts && status == Status::Superseded, false);
+            }
+        } else {
+            let winner = repo.rebuild_required().expect("the replica is on the wrong side");
+            prop_assert!(oracle.counts.contains(&content(&w.all[w.by_id[&winner]])));
+            prop_assert!(repo.draft(vec![]).is_err());
+        }
+    }
+}
+
+/// The spec is the one list of what decides which commits count, so its numbers
+/// and labels are compared with the ones the crate uses.
+#[test]
+fn the_spec_has_the_same_fixed_limits() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../site/specs/e2ee-sparql.typ"
+    );
+    let spec = std::fs::read_to_string(path).unwrap();
+    let spec = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    for statement in [
+        format!("invalid if it is longer than {MAX_RECORD_LEN} octets"),
+        format!("names more than {MAX_PARENTS} parents"),
+        format!("{MAX_OPERATIONS} operation object or {MAX_PUBLISHERS} publishers"),
+        format!("skipped (`ED-5`) if it is longer than {MAX_OPERATION_LEN} octets"),
+        format!("has at most {MAX_OBJECT_BLOCKS} blocks"),
+        format!("add up to at most {MAX_OBJECT_SIZE} octets"),
+        format!("The content token is `{DELTA_KIND}`, or `{EPOCH_TRANSITION_KIND}`"),
+        "`urn:jeswr:w3id:e2ee-ng:draft:2026-07 epoch-topic v0` followed by the topic".into(),
+    ] {
+        assert!(spec.contains(&statement), "{statement}");
     }
 }

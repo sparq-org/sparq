@@ -196,7 +196,7 @@ ciphertext, no external audit — all of it sq-qhy4-gated, all of it designed-no
 
 | Bead | Surface | What this reconciliation binds it to |
 |---|---|---|
-| **sq-tag1q.5** | `site/specs/e2ee-sparql.typ` — the E2EE-SPARQL spec draft (gated by the survey; **not yet written**) | Specify **one** optional profile, **Profile BR**, alongside the survey's mandatory Profile CS. Carry #2005 BR-1…BR-9 as the normative clauses, **amended by** ledger rows 2–8, 10, 13 and §4 A1–A3. Use #2001 §8 as the v0 binding annex. Keep the ZK/MPC composition informative-only with the sq-qhy4 caveat verbatim. Reference `sparq-crdt-delta/1` for the CRDT — do not restate the algebra. |
+| **sq-tag1q.5** | `site/specs/e2ee-sparql.typ` — the E2EE-SPARQL spec draft (gated by the survey; written, unofficial draft) | Specify **one** optional profile, **Profile BR**, alongside the survey's mandatory Profile CS. Carry #2005 BR-1…BR-9 as the normative clauses, **amended by** ledger rows 2–8, 10, 13 and §4 A1–A3. Use #2001 §8 as the v0 binding annex. Keep the ZK/MPC composition informative-only with the sq-qhy4 caveat verbatim. Reference `sparq-crdt-delta/1` for the CRDT — do not restate the algebra. |
 | **sq-tag1q.4** *(landed)* | `site/specs/sparql-crdt.typ` | Unchanged and authoritative for the CRDT. Ledger row 18 records that its `CRDT-SCOPE` supersedes #2002 §5.2 on `COPY`/`MOVE`/`ADD`. |
 | **sq-tag1q.9** *(landed)* | `crates/sparq-e2ee-ng` | Corroborates rows 2, 3, 6, 8. No change required. When its sync layer lands it inherits B1–B8. |
 | **sq-tag1q.7.x** *(partly landed)* | `crates/sparq-crdt` | The single CRDT artifact (B1). Its epoch field is the epoch of B3; its JCS bytes are the opaque payload of B4. |

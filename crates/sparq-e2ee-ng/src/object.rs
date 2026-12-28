@@ -146,6 +146,10 @@ impl ObjectLayout {
 pub struct ObjectLimits {
     /// Largest accepted `chunk_count` (total blocks in one object).
     pub max_blocks: u64,
+    /// Largest accepted sum of the padding classes of all blocks, in bytes. This is
+    /// what an object takes up, however little plaintext it has. Checked with each
+    /// block that is reached, not only at the end. By default there is no such limit.
+    pub max_padded_len: u64,
     /// Largest accepted reassembled plaintext, in bytes.
     pub max_plaintext_len: usize,
     /// Largest accepted root node level, which bounds traversal depth (each
@@ -159,6 +163,7 @@ impl Default for ObjectLimits {
     fn default() -> Self {
         ObjectLimits {
             max_blocks: 1 << 16,
+            max_padded_len: u64::MAX,
             max_plaintext_len: 64 << 20,
             max_level: 64,
             cbor: Limits::default(),
@@ -191,6 +196,12 @@ impl SealedObject {
     /// Total number of blocks (leaves plus internal Merkle nodes).
     pub fn block_count(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// The sum of the padding classes of all blocks: what
+    /// [`ObjectLimits::max_padded_len`] bounds.
+    pub fn padded_len(&self) -> u64 {
+        self.blocks.iter().fold(0, |sum: u64, b| sum.saturating_add(b.pad_class))
     }
 
     /// The Merkle root of the object: `SHA-256` of the canonical **encrypted**
@@ -636,9 +647,7 @@ pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
     opener.visit(node, None)?;
 
     // Completeness: exactly the declared number of blocks was reachable.
-    if opener.links.visited.len() as u64 != root.chunk_count {
-        return Err(Error::Schema("object block count does not match chunk count"));
-    }
+    opener.links.check_complete()?;
     opener.sink.flush().map_err(|e| Error::Sink(e.kind()))?;
     Ok(opener.sink)
 }
@@ -655,14 +664,22 @@ pub(crate) fn check_root(root: &BlockEnvelope, limits: &ObjectLimits) -> Result<
     if root.chunk_count > limits.max_blocks {
         return Err(Error::LimitExceeded("object block count exceeds limit"));
     }
+    check_padded_len(root.pad_class, limits)
+}
+
+fn check_padded_len(len: u64, limits: &ObjectLimits) -> Result<()> {
+    if len > limits.max_padded_len {
+        return Err(Error::LimitExceeded("object blocks exceed the size limit"));
+    }
     Ok(())
 }
 
 /// The links followed so far in one object, which must name every block and every
-/// position at most once.
+/// position at most once, and the size of the blocks they led to.
 pub(crate) struct Links {
     object: ObjectId,
     chunk_count: u64,
+    padded_len: u64,
     visited: BTreeSet<BlockId>,
     positions: BTreeSet<u64>,
 }
@@ -672,6 +689,7 @@ impl Links {
         Links {
             object: root.object_id,
             chunk_count: root.chunk_count,
+            padded_len: root.pad_class,
             visited: BTreeSet::from([root.block_id]),
             positions: BTreeSet::from([root.chunk_index]),
         }
@@ -679,6 +697,8 @@ impl Links {
 
     /// Check a link against the root and the links before it.
     pub(crate) fn follow(&mut self, link: &ChildLink) -> Result<()> {
+        #[cfg(test)]
+        crate::envelope::work::FOLLOWED.set(crate::envelope::work::FOLLOWED.get() + 1);
         if link.chunk_index == ROOT_CHUNK_INDEX {
             return Err(Error::Schema("only the root may occupy chunk 0"));
         }
@@ -707,6 +727,22 @@ impl Links {
             return Err(Error::Integrity("child block does not match its merkle link"));
         }
         Ok(())
+    }
+
+    /// Check, once all links were followed, that there are as many blocks as declared.
+    // preflight-allow: guard-untested — private; tested through `open_object` and `Inbox`
+    pub(crate) fn check_complete(&self) -> Result<()> {
+        if self.visited.len() as u64 != self.chunk_count {
+            return Err(Error::Schema("object block count does not match chunk count"));
+        }
+        Ok(())
+    }
+
+    /// Count a block that is the one its link names. The sum only grows, so an object
+    /// that is too large is refused whichever of its blocks come first.
+    pub(crate) fn count(&mut self, child: &BlockEnvelope, limits: &ObjectLimits) -> Result<()> {
+        self.padded_len = self.padded_len.saturating_add(child.pad_class);
+        check_padded_len(self.padded_len, limits)
     }
 }
 
@@ -738,6 +774,7 @@ impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
         if child.digest() != link.digest {
             return Err(Error::Integrity("merkle child digest mismatch"));
         }
+        self.links.count(&child, &self.limits)?;
         Ok(child)
     }
 
@@ -812,14 +849,9 @@ pub(crate) struct NodeLinks {
     pub(crate) children: Vec<ChildLink>,
 }
 
-/// Decrypt one Merkle node.
-pub(crate) fn node_links(
-    k_read: &Secret32,
-    ctx: &BlockContext,
-    env: &BlockEnvelope,
-    limits: Limits,
-) -> Result<NodeLinks> {
-    let node = Node::decode(&open_block(k_read, ctx, env)?, limits)?;
+/// Decode the plaintext of one Merkle node.
+pub(crate) fn node_links(plaintext: &[u8], limits: Limits) -> Result<NodeLinks> {
+    let node = Node::decode(plaintext, limits)?;
     Ok(NodeLinks {
         level: node.level,
         plaintext_len: node.subtree_len,

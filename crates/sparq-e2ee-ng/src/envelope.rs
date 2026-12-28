@@ -262,6 +262,8 @@ impl BlockEnvelope {
     /// children (see [`crate::object`]), and it is exactly the byte string
     /// [`Self::commit_id`] wraps for a root block.
     pub fn digest(&self) -> [u8; 32] {
+        #[cfg(test)]
+        work::HASHED.set(work::HASHED.get() + 1);
         let mut h = Sha256::new();
         h.update(self.encode());
         h.finalize().into()
@@ -346,6 +348,8 @@ pub fn open_block(
         env.pad_class,
         &env.key_commitment,
     );
+    #[cfg(test)]
+    work::DECRYPTED.set(work::DECRYPTED.get() + 1);
     let padded = aead_open(&bk, &env.nonce, &aad, &env.ciphertext)?;
     unpad(&padded, env.pad_class)
 }
@@ -585,6 +589,19 @@ impl Commit {
             snapshot,
             author_sig: sig,
         })
+    }
+}
+
+/// How often this thread did something that takes time in proportion to a block.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static HASHED: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static DECRYPTED: Cell<usize> = const { Cell::new(0) };
+        /// Links in inner blocks that were looked at.
+        pub(crate) static FOLLOWED: Cell<usize> = const { Cell::new(0) };
     }
 }
 

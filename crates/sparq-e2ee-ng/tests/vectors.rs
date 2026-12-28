@@ -17,7 +17,7 @@ use sha2::{Digest, Sha512};
 use sparq_e2ee_ng::capability::{
     base_grant, unwrap_capability, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
 };
-use sparq_e2ee_ng::cbor::Limits;
+use sparq_e2ee_ng::cbor::{enc_bytes, enc_map, enc_uint, Limits};
 use sparq_e2ee_ng::envelope::{
     open_block, seal_block, BlockContext, BlockEnvelope, Commit, ObjectKind,
 };
@@ -28,6 +28,7 @@ use sparq_e2ee_ng::ids::{
 };
 use sparq_e2ee_ng::keyschedule::{block_key, block_key_commitment, object_key, read_secret_digest};
 use sparq_e2ee_ng::object::{seal_object_deterministic, ObjectLayout, ObjectLimits, SealedObject};
+use sparq_e2ee_ng::repo::Snapshot;
 use sparq_e2ee_ng::sign::{PublicVerifyingKey, SecretSigningKey};
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey, WrappedSecret};
@@ -52,21 +53,35 @@ const COMMIT_PLAINTEXT: &str = concat!(
     "aa010002582001010101010101010101010101010101010101010101010101010101010101010358",
     "20020202020202020202020202020202020202020202020202020202020202020204070581582008",
     "08080808080808080808080808080808080808080808080808080808080808065820ed4928c628d1",
-    "c2c6eae90338905995612959273a5c63f93636c14614ac8737d107182a086f6f722d7365742d7175",
-    "6164732d763009815820050505050505050505050505050505050505050505050505050505050505",
-    "05050b5840ecefce82f0a018b360f6921f05b9a4a7372bccc7f7a95c165ecfb66d05853aaf9ac6f8",
-    "2427592c8cac73ca525f92f361d851e4ab68ce01599d6efbcd7df6a201",
+    "c2c6eae90338905995612959273a5c63f93636c14614ac8737d107182a087273706172712d637264",
+    "742d64656c74612f3109815820050505050505050505050505050505050505050505050505050505",
+    "05050505050b58404815478d50159ddf14c4da333957055ff74fc61e978e4fa5ca3f53c6e255da55",
+    "446b0e1095faae2c34f02ee2cf2655ff0db6147704e848c2e2f3ed2143db2d05",
 );
+const SNAPSHOT: &str = concat!(
+    "a8010002582001010101010101010101010101010101010101010101010101010101010101010358",
+    "20020202020202020202020202020202020202020202020202020202020202020204020558200909",
+    "09090909090909090909090909090909090909090909090909090909090906584808080808080808",
+    "08080808080808080808080808080808080808080808080808090909090909090909090909090909",
+    "0909090909090909090909090909090909000000000000002a074573746174650858900000000000",
+    "000000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0",
+    "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00000000000000001a1a1a1a1a1",
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+);
+// Decides the replay order and which of two competing transitions counts.
+const COMMIT_CONTENT_ID: &str =
+    "684401e06486f394e1eb39774e9514af2e362c7c8576d6e9eefbc1094aa83145";
 // Two signatures of the commit above by its author that must be refused, although
 // other checks of Ed25519 signatures accept them: `R` is the identity point, and
 // `R` has a component of order eight, which the equation times the cofactor hides.
 const SIGNATURE_R_IDENTITY: &str = concat!(
-    "0100000000000000000000000000000000000000000000000000000000000000f83650bb65bf188c",
-    "c814ab6c6540e76d2ac14ebf9f50db8eeaacf3b60b3a3c08",
+    "01000000000000000000000000000000000000000000000000000000000000006e98b28b10588228",
+    "065dcc63445d27babedb6728692313bb870e9f980a2fd60e",
 );
 const SIGNATURE_R_MIXED_ORDER: &str = concat!(
-    "d0424b701d60255de5df705071059ccd22b8349bb4138202ebbd65e9e0ad211b14b59548293ae010",
-    "06d97f15bdd656c6c605d89a90773a7e9011dc2424dae004",
+    "d0424b701d60255de5df705071059ccd22b8349bb4138202ebbd65e9e0ad211bc18c42ff6cb62dad",
+    "e70639c426aa9300ded3635d11cf1441ccc0bb5a89c4570e",
 );
 const COMMIT_ID_OF_BLOCK: &str =
     "d554488aeee6ec58ebb4ec6a432babbcc458ff9eb2aa799e6ee71f4b1c07ca5a";
@@ -380,7 +395,7 @@ fn vector_commit_plaintext_verifies() {
         parents: vec![CommitId::from_bytes([8u8; 32])],
         author: AuthorKeyId::from_bytes([0u8; 32]),
         clock: 42,
-        crdt_kind: "or-set-quads-v0".to_string(),
+        crdt_kind: "sparq-crdt-delta/1".to_string(),
         operations: vec![ObjectRoot::from_bytes(*object.as_bytes())],
         snapshot: None,
         author_sig: None,
@@ -388,10 +403,37 @@ fn vector_commit_plaintext_verifies() {
     commit.sign(&author);
     let bytes = commit.encode();
     assert_eq!(hex::encode(&bytes), COMMIT_PLAINTEXT);
+    assert_eq!(hex::encode(commit.content_id().as_bytes()), COMMIT_CONTENT_ID);
     // Round-trips byte-for-byte and re-verifies.
     let decoded = Commit::decode(&bytes, Limits::default()).unwrap();
     assert_eq!(decoded.encode(), bytes);
     decoded.verify().unwrap();
+}
+
+/// A snapshot in epoch 2 that covers one commit and lists the two epochs before it.
+/// Its state is opaque here.
+#[test]
+fn vector_snapshot() {
+    let (_k, repo, branch, _object, _admin) = common();
+    let covered = [&[8; 32][..], &[9; 32], &42u64.to_be_bytes()].concat();
+    let closed = [
+        [&0u64.to_be_bytes()[..], &[0xa0; 32], &[0xb0; 32]].concat(),
+        [&1u64.to_be_bytes()[..], &[0xa1; 32], &[0xb1; 32]].concat(),
+    ];
+    let bytes = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_bytes(repo.as_bytes())),
+        (3, enc_bytes(branch.as_bytes())),
+        (4, enc_uint(2)),
+        (5, enc_bytes(&[9; 32])),
+        (6, enc_bytes(&covered)),
+        (7, enc_bytes(b"state")),
+        (8, enc_bytes(&closed.concat())),
+    ]);
+    assert_eq!(hex::encode(&bytes), SNAPSHOT);
+    let snapshot = Snapshot::decode(&bytes).unwrap();
+    assert_eq!(snapshot.encode(), bytes);
+    assert_eq!((snapshot.label().epoch, snapshot.state()), (Epoch(2), &b"state"[..]));
 }
 
 /// All members have to take the same signatures as valid, so the ones that common

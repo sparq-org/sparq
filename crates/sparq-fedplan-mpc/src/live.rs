@@ -80,7 +80,8 @@ impl LiveRouting {
 /// patterns it reads: with the selection for `bgp` alone, the policy of a source that matters
 /// only for the other patterns would be ignored. This function refuses an operator that names a
 /// predicate which `bgp` cannot bind. It cannot see an operator that reads another pattern with
-/// a predicate that `bgp` has too, or any predicate if `bgp` has a variable one.
+/// a predicate that `bgp` has too, with any predicate if `bgp` has a variable one, or through a
+/// [`GlobalIri`](crate::Operand::GlobalIri) operand that names no predicate.
 ///
 /// `max_combinations` bounds the list, whose length can grow exponentially with the number of
 /// patterns.

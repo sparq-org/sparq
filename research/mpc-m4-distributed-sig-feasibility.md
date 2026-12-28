@@ -23,7 +23,7 @@ architecture §5.2/§5.3). Sources are cited inline and listed at the end.
 > parts that span holders, and to handle provers that misbehave. No cryptographer has
 > reviewed this argument, so read this record as "we know of no published construction".
 
-**No published construction exists, and it is genuinely novel/unsolved.** The
+**We know of no published construction.** The
 specific join sparq M4 wants — verify a digital signature whose *signed message
 (the graph commitment) is itself secret-shared across N mutually-distrusting
 provers*, under a *hidden* issuer key in a set `K`, emitting one ordinary
@@ -116,7 +116,7 @@ backend + a fresh coZK audit).
 **When to pursue the full in-circuit version (the thesis novelty):** only *after*
 (a) RQ1 remediation lands, (b) the in-circuit single-prover Schnorr+set-membership
 upgrade lands (`sig.rs:23-27` — currently unbuilt), and (c) M3 backend exists. It is
-the genuine research contribution precisely because it is unsolved (§1) — but it is
+the genuine research contribution because no construction is published (§1) — but it is
 audit-gated and two steps out, not the M4 starting point.
 
 ---

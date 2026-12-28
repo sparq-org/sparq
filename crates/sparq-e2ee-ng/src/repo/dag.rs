@@ -1,7 +1,7 @@
 //! The commit DAG of one branch.
 
 use super::commit::{Body, CommitDraft, CommitScope, OpenedCommit, Rejection};
-use super::snapshot::Covered;
+use super::snapshot::{epoch_topic, Closed, Covered};
 use super::{BranchTrust, EpochAuthority, FrontierLabel, Snapshot};
 use super::{DELTA_KIND, EPOCH_TRANSITION_KIND, MAX_PARENTS};
 use crate::capability::PublicGrant;
@@ -43,12 +43,19 @@ pub enum Status {
     Duplicate,
     /// Held until its missing parents arrive; see [`Repo::missing`].
     Quarantined,
-    /// Not held: the quarantine is full. Admit its parents first, then retry.
+    /// Not held: the quarantine is full, or its author is no publisher of its epoch
+    /// as far as this replica knows. Admit its parents first, then retry.
     Evicted,
-    /// Valid, but it does not count: the transition that closed its epoch does
-    /// not descend from it, or it lies below a transition that lost to a
-    /// competing one. Its author can issue the change again.
+    /// Valid as far as it was checked, but it does not count: the transition that
+    /// closed its epoch does not descend from it, or it lies below a transition that
+    /// lost to a competing one. Its author can issue the change again.
+    ///
+    /// Also a transition that wins, but that this replica cannot adopt any more: see
+    /// [`Repo::rebuild_required`].
     Superseded,
+    /// It is from an epoch before the base snapshot's and was not judged. The
+    /// snapshot already contains it if it counts, so there is nothing to issue again.
+    BeforeBase,
     /// It can never be part of the branch.
     Rejected(Rejection),
 }
@@ -59,13 +66,17 @@ pub enum Status {
 pub struct Report {
     /// The outcome for the commit passed in.
     pub status: Status,
-    /// Commits that now count.
+    /// Commits that now count. Some may have counted before: one transition can take
+    /// them out and the next one bring them back.
     pub accepted: Vec<CommitId>,
     /// Commits that were rejected.
     pub rejected: Vec<(CommitId, Rejection)>,
     /// Commits that do not count (any more).
     pub superseded: Vec<CommitId>,
-    /// Commits dropped from a full quarantine.
+    /// Commits from before the base snapshot, which were not judged
+    /// ([`Status::BeforeBase`]).
+    pub before_base: Vec<CommitId>,
+    /// Commits that are not held, or not any more ([`Status::Evicted`]).
     pub evicted: Vec<CommitId>,
 }
 
@@ -76,13 +87,13 @@ impl Report {
             accepted: Vec::new(),
             rejected: Vec::new(),
             superseded: Vec::new(),
+            before_base: Vec::new(),
             evicted: Vec::new(),
         }
     }
 }
 
-/// The transition commit an epoch starts with; `None` for the first epoch this
-/// replica knows, unless it joined at a transition.
+/// The transition commit an epoch starts with; `None` for epoch 0.
 type Root = Option<ContentId>;
 
 struct Node {
@@ -96,8 +107,6 @@ struct Node {
 
 struct EpochInfo {
     authority: EpochAuthority,
-    /// The epoch its root transition closed.
-    closed: Option<Epoch>,
     /// Admitted transitions out of this epoch. The smallest one wins.
     successors: BTreeSet<ContentId>,
 }
@@ -109,6 +118,8 @@ struct Base {
     /// Clock and id of each covered commit of the snapshot's epoch.
     covered: HashMap<ContentId, (u64, CommitId)>,
     frontier: BTreeSet<ContentId>,
+    /// The epochs before the snapshot's.
+    closed: Vec<Closed>,
     snapshot: Option<Snapshot>,
 }
 
@@ -116,7 +127,7 @@ struct Base {
 struct Entry {
     body: Box<Body>,
     /// Parents that are known, but not by the id this commit uses for them.
-    aliases: HashMap<CommitId, ContentId>,
+    aliases: BTreeMap<CommitId, ContentId>,
 }
 
 struct Waiting {
@@ -127,9 +138,16 @@ struct Waiting {
 }
 
 enum Settled {
-    Known { content: ContentId, status: Status },
+    Known {
+        content: ContentId,
+        status: Status,
+    },
     Rejected(Rejection),
+    /// For good: it, or what it builds on, lost to a transition.
     Superseded,
+    /// Superseded unless another transition counts it after all.
+    Late,
+    BeforeBase,
 }
 
 enum Placed {
@@ -142,16 +160,23 @@ enum Step {
     Settle(CommitId, Settled),
 }
 
-/// Bounded memory of commits that do not count: why they were rejected, or
-/// `None` if they are superseded.
+/// Why a commit is not in the history.
+enum Verdict {
+    Rejected(Rejection),
+    Superseded,
+    Late,
+    BeforeBase,
+}
+
+/// Bounded memory of commits that are not in the history.
 #[derive(Default)]
 struct Verdicts {
-    map: HashMap<CommitId, Option<Rejection>>,
+    map: HashMap<CommitId, Verdict>,
     age: VecDeque<CommitId>,
 }
 
 impl Verdicts {
-    fn insert(&mut self, id: CommitId, verdict: Option<Rejection>, max: usize) {
+    fn insert(&mut self, id: CommitId, verdict: Verdict, max: usize) {
         if self.map.insert(id, verdict).is_none() {
             self.age.push_back(id);
         }
@@ -163,8 +188,8 @@ impl Verdicts {
     }
 
     /// A new transition may count commits that an earlier one did not.
-    fn forget_superseded(&mut self) {
-        self.map.retain(|_, v| v.is_some());
+    fn forget_late(&mut self) {
+        self.map.retain(|_, v| !matches!(v, Verdict::Late));
         self.age.retain(|id| self.map.contains_key(id));
     }
 }
@@ -196,7 +221,11 @@ pub struct Repo {
     quarantined_bytes: usize,
     verdicts: Verdicts,
     conflicts: BTreeSet<CommitId>,
-    rebuild: Option<CommitId>,
+    /// The signed contents of those, which anyone can seal again under other ids.
+    conflicting: BTreeSet<ContentId>,
+    /// The winning transition that cannot be adopted, with the epoch it closes. Of
+    /// several the one that all replicas follow: the oldest epoch, then the smallest.
+    rebuild: Option<(Epoch, ContentId, CommitId)>,
     /// Authentic transitions seen but not settled, with the epoch they start.
     /// The admin signs each, so this stays small.
     unsettled: BTreeMap<ContentId, Epoch>,
@@ -211,11 +240,12 @@ impl Repo {
         if first.epoch != Epoch::ZERO {
             return Err(Error::Schema("a branch starts in epoch 0"));
         }
-        Ok(Self::with_base(trust, first, None, Base::default(), limits))
+        Ok(Self::with_base(trust, first, Base::default(), limits))
     }
 
     /// Continue from a snapshot this replica made itself, with the
-    /// [`authority`](Self::authority) of the snapshot's epoch.
+    /// [`authority`](Self::authority) of the snapshot's epoch. Then admit again what
+    /// was stored since.
     pub fn restore(
         trust: BranchTrust,
         authority: EpochAuthority,
@@ -239,12 +269,13 @@ impl Repo {
             .map(|(id, c)| (*id, c.content))
             .collect();
         let base = Base {
-            root: None,
+            root: snapshot.closed.last().map(|c| c.transition),
             covered: index_covered(&snapshot.covered),
             frontier: label.frontier.clone(),
+            closed: snapshot.closed.clone(),
             snapshot: Some(snapshot),
         };
-        let mut repo = Self::with_base(trust, authority, None, base, limits);
+        let mut repo = Self::with_base(trust, authority, base, limits);
         repo.ids = ids;
         Ok(repo)
     }
@@ -252,6 +283,10 @@ impl Repo {
     /// Start at an epoch transition that carries a snapshot, without its
     /// history. This trusts the admin for the snapshot; the transition's clock
     /// and parents cannot be checked.
+    ///
+    /// `snapshot` has to come from [`OpenedCommit::open_snapshot`] or
+    /// [`super::Inbox::snapshot`] for this transition. Only they check that it is the
+    /// one the admin signed.
     pub fn join_transition(
         trust: BranchTrust,
         transition: &OpenedCommit,
@@ -273,15 +308,23 @@ impl Repo {
         {
             return Err(Error::Schema("snapshot does not belong to the transition"));
         }
+        snapshot.check_closed(record.old_epoch)?;
         let content = body.content;
+        let mut closed = snapshot.closed.clone();
+        closed.push(Closed {
+            epoch: record.old_epoch,
+            topic: epoch_topic(&record.old_topic),
+            transition: content,
+        });
         let base = Base {
             root: Some(content),
             covered: HashMap::from([(content, (body.commit.clock, transition.id))]),
             frontier: BTreeSet::from([content]),
+            closed,
             snapshot: Some(snapshot),
         };
         let authority = EpochAuthority::from(record);
-        let mut repo = Self::with_base(trust, authority, Some(record.old_epoch), base, limits);
+        let mut repo = Self::with_base(trust, authority, base, limits);
         repo.ids.insert(transition.id, content);
         Ok(repo)
     }
@@ -289,6 +332,10 @@ impl Repo {
     /// Start at a snapshot that a publisher of `authority`'s epoch published
     /// with `commit`. This trusts that publisher for the snapshot, so prefer one
     /// by the admin.
+    ///
+    /// `snapshot` has to come from [`OpenedCommit::open_snapshot`] or
+    /// [`super::Inbox::snapshot`] for this commit. Only they check that it is the one
+    /// the publisher signed.
     ///
     /// The commit itself has to count. If a transition learnt later says that it
     /// does not, [`Self::rebuild_required`] is set.
@@ -311,13 +358,11 @@ impl Repo {
     fn with_base(
         trust: BranchTrust,
         authority: EpochAuthority,
-        closed: Option<Epoch>,
         base: Base,
         limits: RepoLimits,
     ) -> Self {
         let info = EpochInfo {
             authority,
-            closed,
             successors: BTreeSet::new(),
         };
         Repo {
@@ -337,6 +382,7 @@ impl Repo {
             quarantined_bytes: 0,
             verdicts: Verdicts::default(),
             conflicts: BTreeSet::new(),
+            conflicting: BTreeSet::new(),
             rebuild: None,
             unsettled: BTreeMap::new(),
             granted: Epoch::ZERO,
@@ -419,23 +465,35 @@ impl Repo {
         self.nodes.get(self.ids.get(id)?)?.payloads.as_deref().ok()
     }
 
-    /// Transitions that did not take effect because a competing one out of the
-    /// same epoch did, or that arrived after their epoch was pruned.
+    /// Transitions that lose to another one out of the same epoch. One that wins over a
+    /// pruned transition is here too, since the id of the pruned one is not kept. Copies
+    /// of one transition under several ids count once.
     ///
     /// The members such a transition meant to remove may still be members, so
     /// the admin should start another epoch. Replicas agree on the winner only
     /// if they can open the same transitions, and competing ones normally have
     /// different read secrets: a member with only one of them follows that one.
+    ///
+    /// This is not part of a [`Snapshot`]. After [`Self::restore`], a transition
+    /// shows up again once it is admitted again.
     pub fn conflicting_transitions(&self) -> &BTreeSet<CommitId> {
         &self.conflicts
     }
 
-    /// The transition this replica could not adopt because it already pruned
-    /// commits that the transition does not count. The replica stays at its old
+    /// The transition that wins, but that this replica cannot adopt because it already
+    /// pruned commits that the transition does not count. The replica stays at its old
     /// state and must be built again, from full history or from a snapshot at
     /// or after that transition.
+    ///
+    /// Like [`Self::conflicting_transitions`], this is known again after
+    /// [`Self::restore`] once the transition is admitted again. The parents of a
+    /// transition out of an epoch before the base are not here to check it against, so
+    /// an invalid one that the admin signed by mistake can ask for a rebuild, too. A
+    /// replica that starts again from a snapshot is then asked again whenever it gets
+    /// that transition, and cannot write. Only one that has the full history rejects
+    /// the transition.
     pub fn rebuild_required(&self) -> Option<CommitId> {
-        self.rebuild
+        self.rebuild.map(|(_, _, id)| id)
     }
 
     // ----- authoring -------------------------------------------------------
@@ -519,6 +577,11 @@ impl Repo {
     /// the draft can only be sealed as `admin` under it. It and `new_topic` must be
     /// fresh. Fails while another transition is in quarantine or cannot be adopted.
     ///
+    /// If the ancestors of such a transition never arrive, the admin can build a repo
+    /// again from its stored commits without that transition, and start another epoch
+    /// there. The two transitions then compete, so this is for a transition that no
+    /// other member can complete either.
+    ///
     /// [`HistoryPolicy::HistoryRekeyed`] also needs `snapshot` set, to
     /// [`super::Materialized::transition_snapshot`].
     pub fn draft_transition(
@@ -577,7 +640,7 @@ impl Repo {
     /// Take in one commit, in any order relative to others.
     ///
     /// Once two replicas have admitted the same commits (again those that
-    /// [`missing`](Self::missing) asks for), they have the same history,
+    /// [`missing`](Self::missing) asks for or that were evicted), they have the same history,
     /// whatever the order and duplication of arrival.
     pub fn admit(&mut self, opened: OpenedCommit) -> Report {
         let OpenedCommit { id, body } = opened;
@@ -588,8 +651,11 @@ impl Repo {
             return Report::new(Status::Quarantined);
         }
         match self.verdicts.map.get(&id) {
-            Some(Some(why)) => return Report::new(Status::Rejected(why.clone())),
-            Some(None) => return Report::new(Status::Superseded),
+            Some(Verdict::Rejected(why)) => {
+                return Report::new(Status::Rejected(why.clone()));
+            }
+            Some(Verdict::Superseded | Verdict::Late) => return Report::new(Status::Superseded),
+            Some(Verdict::BeforeBase) => return Report::new(Status::BeforeBase),
             None => {}
         }
         let first = match body.and_then(|b| check_trust(&self.trust, &b).map(|()| b)) {
@@ -601,14 +667,14 @@ impl Repo {
                     .as_ref()
                     .filter(|_| self.fact(&body.content).is_none());
                 if let Some(t) = news {
-                    self.verdicts.forget_superseded();
+                    self.verdicts.forget_late();
                     self.unsettled.insert(body.content, t.new_epoch);
                 }
                 Step::Place(
                     id,
                     Entry {
                         body: Box::new(body),
-                        aliases: HashMap::new(),
+                        aliases: BTreeMap::new(),
                     },
                 )
             }
@@ -653,7 +719,11 @@ impl Repo {
                             (id, settled)
                         }
                         Placed::Waiting(entry, missing) => {
-                            self.hold(id, entry, missing, &mut report.evicted);
+                            if self.waiters.contains_key(&id) || !self.is_foreign(&entry.body) {
+                                self.hold(id, entry, missing, &mut report.evicted);
+                            } else {
+                                report.evicted.push(id);
+                            }
                             if id == admitted {
                                 report.status = if self.quarantine.contains_key(&id) {
                                     Status::Quarantined
@@ -680,7 +750,7 @@ impl Repo {
                             work.extend(self.release(&child).map(|e| Step::Place(child, e)));
                         }
                     }
-                    Settled::Rejected(_) | Settled::Superseded => {
+                    _ => {
                         let Some(entry) = self.release(&child) else {
                             continue;
                         };
@@ -689,6 +759,7 @@ impl Repo {
                             Settled::Rejected(_) => {
                                 Settled::Rejected(Rejection::RejectedParent(id))
                             }
+                            Settled::Late => Settled::Late,
                             _ => Settled::Superseded,
                         };
                         work.push(Step::Settle(child, verdict));
@@ -699,19 +770,85 @@ impl Repo {
             let status = match settled {
                 Settled::Known { status, .. } => status,
                 Settled::Rejected(why) => {
-                    self.verdicts.insert(id, Some(why.clone()), max);
+                    self.verdicts
+                        .insert(id, Verdict::Rejected(why.clone()), max);
                     report.rejected.push((id, why.clone()));
                     Status::Rejected(why)
                 }
-                Settled::Superseded => {
-                    self.verdicts.insert(id, None, max);
+                Settled::Superseded | Settled::Late => {
+                    let verdict = match settled {
+                        Settled::Late => Verdict::Late,
+                        _ => Verdict::Superseded,
+                    };
+                    self.verdicts.insert(id, verdict, max);
                     report.superseded.push(id);
                     Status::Superseded
+                }
+                Settled::BeforeBase => {
+                    self.verdicts.insert(id, Verdict::BeforeBase, max);
+                    report.before_base.push(id);
+                    Status::BeforeBase
                 }
             };
             if id == admitted {
                 report.status = status;
             }
+        }
+    }
+
+    /// Whether the author of a delta commit is no publisher of any epoch that this
+    /// commit can belong to, as far as they are known. That is no verdict: competing
+    /// transitions should not share a read secret, but they could.
+    fn is_foreign(&self, body: &Body) -> bool {
+        let epochs = self.epochs.values().map(|info| &info.authority);
+        let mut own = epochs
+            .filter(|a| (a.epoch, a.read_secret_digest) == (body.commit.epoch, body.read_secret));
+        let author = body.commit.author.as_bytes();
+        body.transition.is_none()
+            && own.next().is_some_and(|first| {
+                !first.publishers.contains(author) && own.all(|a| !a.publishers.contains(author))
+            })
+    }
+
+    /// Settle a commit whose parents are in an epoch before the base's.
+    ///
+    /// Its parents are not here to check it against. So a transition the admin should
+    /// not have signed is taken for a valid one if it competes.
+    fn settle_before_base(&mut self, id: CommitId, body: &Body) -> Settled {
+        let Some(t) = &body.transition else {
+            return Settled::BeforeBase;
+        };
+        // Below a losing transition the topic is another one.
+        let closed = self.base.closed.iter();
+        let winner = closed
+            .filter(|c| (c.epoch, c.topic) == (t.old_epoch, epoch_topic(&t.old_topic)))
+            .map(|c| c.transition)
+            .next();
+        match winner {
+            Some(winner) if winner != body.content => {
+                if body.content < winner {
+                    self.require_rebuild(t.old_epoch, body.content, id);
+                }
+                self.conflict(body.content, id);
+                Settled::Superseded
+            }
+            _ => Settled::BeforeBase,
+        }
+    }
+
+    fn require_rebuild(&mut self, closes: Epoch, content: ContentId, id: CommitId) {
+        let new = (closes, content, id);
+        let old = self.rebuild.unwrap_or(new);
+        self.rebuild = Some(old.min(new));
+        if old != new {
+            let (_, content, id) = old.max(new);
+            self.conflict(content, id);
+        }
+    }
+
+    fn conflict(&mut self, content: ContentId, id: CommitId) {
+        if self.conflicting.insert(content) {
+            self.conflicts.insert(id);
         }
     }
 
@@ -734,38 +871,35 @@ impl Repo {
                 status: Status::Duplicate,
             });
         }
-        let from = body.parent_epoch();
-        let base = &self.epochs[&self.base.root];
-        if from < base.authority.epoch {
-            if body.transition.is_some() {
-                self.conflicts.insert(id);
-                if base.closed == Some(from) && Some(content) < self.base.root {
-                    self.rebuild = Some(id);
-                }
-            }
-            return Placed::Settled(Settled::Superseded);
+        if body.parent_epoch() < self.epochs[&self.base.root].authority.epoch {
+            return Placed::Settled(self.settle_before_base(id, body));
         }
 
         let mut parents = Vec::with_capacity(commit.parents.len());
         let mut missing = BTreeSet::new();
-        let mut superseded = false;
+        let mut lost = None;
         for p in &commit.parents {
             if let Some(content) = self.ids.get(p).or_else(|| aliases.get(p)) {
                 parents.push(*content);
                 continue;
             }
             match self.verdicts.map.get(p) {
-                Some(Some(_)) => {
+                Some(Verdict::Rejected(_)) => {
                     return Placed::Settled(Settled::Rejected(Rejection::RejectedParent(*p)))
                 }
-                Some(None) => superseded = true,
+                Some(Verdict::Superseded | Verdict::BeforeBase) => {
+                    lost = Some(Settled::Superseded);
+                }
+                Some(Verdict::Late) => {
+                    lost.get_or_insert(Settled::Late);
+                }
                 None => {
                     missing.insert(*p);
                 }
             }
         }
-        if superseded {
-            return Placed::Settled(Settled::Superseded);
+        if let Some(settled) = lost {
+            return Placed::Settled(settled);
         }
         if !missing.is_empty() {
             return Placed::Waiting(entry, missing);
@@ -834,7 +968,7 @@ impl Repo {
         // end, so they are stored only while a transition is not settled: it
         // may win over the current one and count them after all.
         if root != self.tip && self.unsettled.is_empty() {
-            return Err(Settled::Superseded);
+            return Err(Settled::Late);
         }
         Ok(root)
     }
@@ -860,20 +994,31 @@ impl Repo {
             let rival = self.epochs[&root].successors.first().copied();
             let wins = rival.is_none_or(|r| content < r);
             if wins && root == self.base.root {
+                // One that could not be adopted still takes part.
+                let closes = |r: &(Epoch, ContentId, CommitId)| r.0 == t.old_epoch;
+                if self.rebuild.filter(closes).is_some_and(|r| r.1 < content) {
+                    self.conflict(content, id);
+                    return Settled::Superseded;
+                }
                 let (_, touched) = self.ancestors(&parents);
                 if !self.base.frontier.is_subset(&touched) {
-                    self.rebuild = Some(id);
+                    self.require_rebuild(t.old_epoch, content, id);
+                    if let Some(rival) = rival {
+                        self.conflict(rival, self.id_of(&rival));
+                    }
                     return Settled::Superseded;
+                }
+                if let Some((_, rival, id)) = self.rebuild.take_if(|r| closes(r)) {
+                    self.conflict(rival, id);
                 }
             }
             if !wins {
-                self.conflicts.insert(id);
+                self.conflict(content, id);
             } else if let Some(rival) = rival {
-                self.conflicts.insert(self.id_of(&rival));
+                self.conflict(rival, self.id_of(&rival));
             }
             let info = EpochInfo {
                 authority: EpochAuthority::from(t),
-                closed: Some(t.old_epoch),
                 successors: BTreeSet::new(),
             };
             self.epochs.insert(Some(content), info);
@@ -996,9 +1141,8 @@ impl Repo {
         missing: BTreeSet<CommitId>,
         evicted: &mut Vec<CommitId>,
     ) {
-        // A parent id is kept in the commit, in `missing` and in `waiters`.
-        let payloads: usize = entry.body.payloads.iter().flatten().map(Vec::len).sum();
-        let cost = 1024 + 256 * entry.body.commit.parents.len() + payloads;
+        // A parent id is also kept in `missing` or `aliases`, and in `waiters`.
+        let cost = entry.body.size() + 256 * entry.body.commit.parents.len();
         for p in &missing {
             self.waiters.entry(*p).or_default().insert(id);
         }
@@ -1053,12 +1197,49 @@ impl Repo {
 
     /// The snapshot of `state` at `label`, whose frontier must count here.
     pub(super) fn snapshot_at(&self, label: &FrontierLabel, state: Vec<u8>) -> Result<Snapshot> {
-        let covered = self.cover(label)?.covered;
+        let cover = self.cover(label)?;
         Ok(Snapshot {
             label: label.clone(),
-            covered,
+            covered: cover.covered,
+            closed: self.closed_before(cover.root),
             state,
         })
+    }
+
+    /// The snapshot that a transition drafted now carries.
+    pub(super) fn transition_snapshot(&self, state: Vec<u8>) -> Snapshot {
+        let label = self.label();
+        Snapshot {
+            label: FrontierLabel {
+                epoch: label.epoch.next(),
+                ..label
+            },
+            covered: BTreeMap::new(),
+            closed: self.closed_before(self.tip),
+            state,
+        }
+    }
+
+    /// The closed epochs below one that counts.
+    fn closed_before(&self, root: Root) -> Vec<Closed> {
+        let mut closed = self.base.closed.clone();
+        let mut at = self.base.root;
+        while at != root {
+            let EpochInfo {
+                authority,
+                successors,
+            } = &self.epochs[&at];
+            let Some(transition) = successors.first().copied() else {
+                break;
+            };
+            closed.push(Closed {
+                epoch: authority.epoch,
+                topic: epoch_topic(&authority.topic),
+                transition,
+            });
+            at = Some(transition);
+        }
+        closed
     }
 
     fn cover(&self, label: &FrontierLabel) -> Result<Cover> {
@@ -1111,6 +1292,8 @@ impl Repo {
     /// here: a transition learnt later that does not count one of them cannot be
     /// adopted any more ([`Self::rebuild_required`]). So prune at commits known
     /// to have reached the admin.
+    ///
+    /// The report says what became of quarantined commits whose epoch is closed now.
     pub fn prune(&mut self, snapshot: &Snapshot) -> Result<Report> {
         let Cover {
             root,
@@ -1123,6 +1306,12 @@ impl Repo {
         if contents(&covered) != contents(&snapshot.covered) {
             return Err(Error::Integrity(
                 "snapshot covers other commits than this history",
+            ));
+        }
+        let closed = self.closed_before(root);
+        if closed != snapshot.closed {
+            return Err(Error::Integrity(
+                "snapshot follows other transitions than this history",
             ));
         }
         // The epochs that can still be reached from the new base.
@@ -1140,22 +1329,26 @@ impl Repo {
             root,
             covered: index_covered(&covered),
             frontier: snapshot.label.frontier.clone(),
+            closed,
             snapshot: Some(snapshot.clone()),
         };
         let (nodes, base) = (&self.nodes, &self.base);
         self.ids
             .retain(|_, c| nodes.contains_key(c) || base.covered.contains_key(c));
 
-        // Quarantined commits of the closed epochs can no longer count.
+        // Quarantined commits of the closed epochs can no longer count. All are taken
+        // out first, so that each is judged by itself and not by one of the others.
         let mut report = Report::new(Status::Accepted);
-        let stale = self
-            .quarantine
-            .iter()
-            .filter(|(_, w)| w.entry.body.parent_epoch() < snapshot.label.epoch);
-        for id in stale.map(|(id, _)| *id).collect::<Vec<_>>() {
-            if let Some(entry) = self.release(&id) {
-                self.run(Step::Place(id, entry), id, &mut report);
-            }
+        let quarantined = self.by_age.values().copied();
+        let stale = quarantined
+            .filter(|id| self.quarantine[id].entry.body.parent_epoch() < snapshot.label.epoch);
+        let stale: Vec<CommitId> = stale.collect();
+        let released: Vec<_> = stale
+            .into_iter()
+            .filter_map(|id| Some((id, self.release(&id)?)))
+            .collect();
+        for (id, entry) in released {
+            self.run(Step::Place(id, entry), id, &mut report);
         }
         report.status = Status::Accepted;
         Ok(report)

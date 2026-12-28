@@ -77,6 +77,8 @@ impl std::error::Error for ScsError {}
 /// the no-`BASE` convention.
 ///
 /// A document-level `BASE` directive overrides `base` for subsequent IRIs.
+///
+/// `base` must hold only characters allowed in an `IRIREF`. More than 64 nested brackets is an error.
 pub fn parse_to_graph(text: &str, base: &str) -> Result<Graph, ScsError> {
     Ok(graph_from_triples(parse(text, base)?))
 }
@@ -85,7 +87,30 @@ pub fn parse_to_graph(text: &str, base: &str) -> Result<Graph, ScsError> {
 /// relative IRIs against `base`). The lower-level seam behind [`parse_to_graph`].
 pub fn parse(text: &str, base: &str) -> Result<Vec<Triple>, ScsError> {
     let tokens = lex(text)?;
+    check_nesting(&tokens)?;
+    if base.chars().any(|c| iri_char(c, 1).is_err()) {
+        return Err(err(1, "character not allowed in the base IRI"));
+    }
     Parser::new(tokens, base).document()
+}
+
+/// The brackets `{` and `(` that may be open at one point: the parser recurses
+/// into both.
+const MAX_NESTING: usize = 64;
+
+fn check_nesting(tokens: &[Spanned]) -> Result<(), ScsError> {
+    let mut open = 0usize;
+    for t in tokens {
+        match t.tok {
+            Tok::LBrace | Tok::LParen => open += 1,
+            Tok::RBrace | Tok::RParen => open = open.saturating_sub(1),
+            _ => {}
+        }
+        if open > MAX_NESTING {
+            return Err(err(t.line, "brackets are nested too deeply"));
+        }
+    }
+    Ok(())
 }
 
 // ───────────────────────────── lexer ─────────────────────────────
@@ -299,18 +324,32 @@ fn lex_iriref(chars: &[char], start: usize, line: usize) -> Result<(String, usiz
             let hex: String = chars[i + 2..(i + 2 + hexlen).min(chars.len())]
                 .iter()
                 .collect();
-            let cp = u32::from_str_radix(&hex, 16)
-                .ok()
-                .and_then(char::from_u32)
-                .ok_or_else(|| err(line, "invalid \\u escape in IRI"))?;
-            s.push(cp);
+            let cp =
+                hex_char(&hex, hexlen).ok_or_else(|| err(line, "invalid \\u escape in IRI"))?;
+            s.push(iri_char(cp, line)?);
             i += 2 + hexlen;
             continue;
         }
-        s.push(c);
+        s.push(iri_char(c, line)?);
         i += 1;
     }
     Err(err(line, "unterminated <IRI>"))
+}
+
+/// The character a `\u` or `\U` escape with `len` hexadecimal digits denotes.
+fn hex_char(hex: &str, len: usize) -> Option<char> {
+    if hex.len() != len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    char::from_u32(u32::from_str_radix(hex, 16).ok()?)
+}
+
+/// A character of an IRIREF, written directly or as an escape.
+fn iri_char(c: char, line: usize) -> Result<char, ScsError> {
+    if c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\') {
+        return Err(err(line, "character not allowed in an IRI"));
+    }
+    Ok(c)
 }
 
 fn lex_string(chars: &[char], start: usize, line: usize) -> Result<(String, usize), ScsError> {
@@ -337,9 +376,7 @@ fn lex_string(chars: &[char], start: usize, line: usize) -> Result<(String, usiz
                     let hex: String = chars[i + 2..(i + 2 + hexlen).min(chars.len())]
                         .iter()
                         .collect();
-                    let cp = u32::from_str_radix(&hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
+                    let cp = hex_char(&hex, hexlen)
                         .ok_or_else(|| err(line, "invalid \\u escape in string"))?;
                     s.push(cp);
                     i += 2 + hexlen;
@@ -504,8 +541,14 @@ fn lex_name_or_word(chars: &[char], start: usize, line: usize) -> Result<(Tok, u
             if chars[i] == '.' && !(i + 1 < n && is_local_char(chars[i + 1])) {
                 break;
             }
-            // PN_LOCAL_ESC: a backslash escapes the next char into the local part.
-            if chars[i] == '\\' && i + 1 < n {
+            if chars[i] == '\\' {
+                // PN_LOCAL_ESC; every other character stays out of the IRI.
+                if !chars
+                    .get(i + 1)
+                    .is_some_and(|c| "_~.-!$&'()*+,;=/?#@%".contains(*c))
+                {
+                    return Err(err(line, "invalid escape in a prefixed name"));
+                }
                 i += 2;
                 continue;
             }
@@ -778,6 +821,7 @@ impl Parser {
         let mut branches: Vec<NamedOrBlankNode> = Vec::new();
         let first = self.fresh_bnode();
         let first_s = NamedOrBlankNode::BlankNode(first);
+        let start = self.triples.len();
         self.node_not(&first_s)?;
         branches.push(first_s);
         while self.peek() == Some(&Tok::Pipe) {
@@ -789,7 +833,7 @@ impl Parser {
         }
         if branches.len() == 1 {
             // Splice the singleton branch's triples onto `subj` directly.
-            self.rehome(&branches[0], subj);
+            self.rehome(start, &branches[0], subj);
         } else {
             let list = self.make_list(branches.into_iter().map(blank_or_named_to_term).collect());
             self.add(subj.clone(), &format!("{}{}", SH, "or"), list);
@@ -907,6 +951,7 @@ impl Parser {
         let mut branches: Vec<NamedOrBlankNode> = Vec::new();
         let first = self.fresh_bnode();
         let first_s = NamedOrBlankNode::BlankNode(first);
+        let start = self.triples.len();
         self.property_not(&first_s)?;
         branches.push(first_s);
         while self.peek() == Some(&Tok::Pipe) {
@@ -917,7 +962,7 @@ impl Parser {
             branches.push(bs);
         }
         if branches.len() == 1 {
-            self.rehome(&branches[0], prop);
+            self.rehome(start, &branches[0], prop);
         } else {
             let list = self.make_list(branches.into_iter().map(blank_or_named_to_term).collect());
             self.add(prop.clone(), &format!("{}{}", SH, "or"), list);
@@ -1249,11 +1294,11 @@ impl Parser {
     /// blank node) onto `to`, so a `nodeOr`/`propertyOr` of one branch attaches
     /// its constraints directly to the shape (no spurious blank node). Triples
     /// where `from` appears as an object (lists, nested shapes) are untouched —
-    /// the moved subject triples still reference them correctly.
-    fn rehome(&mut self, from: &NamedOrBlankNode, to: &NamedOrBlankNode) {
-        let from_term = blank_or_named_to_term(from.clone());
-        for t in &mut self.triples {
-            if blank_or_named_to_term(t.subject.clone()) == from_term {
+    /// the moved subject triples still reference them correctly. `start` is the
+    /// number of triples before the first one about `from`.
+    fn rehome(&mut self, start: usize, from: &NamedOrBlankNode, to: &NamedOrBlankNode) {
+        for t in &mut self.triples[start..] {
+            if t.subject == *from {
                 t.subject = to.clone();
             }
         }
@@ -1545,6 +1590,42 @@ mod tests {
             NamedOrBlankNode::NamedNode(n) => assert_eq!(n.as_str(), DEFAULT_BASE),
             other => panic!("expected named ontology subject, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let body = |n| format!("shape <s> {}{}", "{ <p> ".repeat(n), ". }".repeat(n));
+        let path = |n| format!("shape <s> {{ {}<p>{} . }}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&body(MAX_NESTING), DEFAULT_BASE).is_ok());
+        assert!(parse(&path(MAX_NESTING - 1), DEFAULT_BASE).is_ok());
+        for n in [MAX_NESTING + 1, 100_000] {
+            assert!(parse(&body(n), DEFAULT_BASE).is_err());
+            assert!(parse(&path(n), DEFAULT_BASE).is_err());
+        }
+    }
+
+    #[test]
+    fn an_iri_holds_no_character_iriref_excludes() {
+        let accepts = |doc: &str| parse(doc, DEFAULT_BASE).is_ok();
+        for c in (0..0x3000).filter_map(char::from_u32) {
+            let excluded = c <= ' ' || r#"<>"{}|^`\"#.contains(c);
+            // written directly, `>` ends the IRI and `\` begins an escape
+            assert_eq!(accepts(&format!("BASE <http://e/{c}>")), !excluded, "{c:?}");
+            let escape = format!(r"BASE <http://e/\u{:04X}>", c as u32);
+            assert_eq!(accepts(&escape), !excluded, "{escape}");
+            let escapable = "_~.-!$&'()*+,;=/?#@%".contains(c);
+            for name in [
+                format!(r"shape ex:a\{c}b {{}}"),
+                format!(r"shape <s> {{ <p> @ex:\{c} . }}"),
+                format!(r"shape <s> {{ in='a'^^ex:\{c} . }}"),
+            ] {
+                let doc = format!("PREFIX ex: <http://e/>\n{name}");
+                assert_eq!(accepts(&doc), escapable, "{name}");
+            }
+        }
+        assert!(!accepts(r"BASE <http://e/\u+0E9>"));
+        assert!(!accepts("PREFIX ex: <http://e/> shape ex:a\\"));
+        assert!(parse("", "http://e/> <x").is_err());
     }
 
     #[test]
