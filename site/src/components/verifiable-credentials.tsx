@@ -462,7 +462,8 @@ function ImportPanel({
             </div>
             {/* [FABLE-5] sq-mcsbp — the sr-only file input is a real focusable form
                 element, so axe's `label` rule (critical) requires it to carry its own
-                accessible name; the visible dropzone button does not name this input. Give the input an explicit aria-label. */}
+                accessible name; the visible dropzone button does not name this input.
+                Give the input an explicit aria-label. */}
             <input
               ref={fileInputRef}
               type="file"

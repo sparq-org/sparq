@@ -504,7 +504,7 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
-  :is(.spec-prose, .paper-prose) :is(p, li, dd) code {
+  :is(.spec-prose, .paper-prose) :is(p, li, dd) :is(code, a) {
     overflow-wrap: anywhere;
   }
 

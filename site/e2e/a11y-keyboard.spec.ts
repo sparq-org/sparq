@@ -16,8 +16,8 @@
 //   (c) The ⌘K/Ctrl-K COMMAND PALETTE (a GLOBAL app-shell affordance, driven here from the home
 //       page): focus lands in the combobox input on open with exactly one active option, which
 //       aria-activedescendant names at once, after typing and after an arrow key, while DOM focus
-//       never leaves the input (the APG combobox/listbox mechanism); Tab cannot escape the dialog while open; ESC closes it AND RESTORES focus
-//       to the invoker.
+//       never leaves the input (the APG combobox/listbox mechanism); Tab cannot escape the dialog
+//       while open; ESC closes it AND RESTORES focus to the invoker.
 //
 // NON-VACUITY. a11y suites rot silently: assertions that keep passing on broken markup are
 // worse than none. The last test strips the load-bearing ARIA attributes (aria-selected, the
