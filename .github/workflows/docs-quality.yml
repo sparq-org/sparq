@@ -186,11 +186,11 @@ jobs:
         # Consumers here: skill-frontmatter + the ci-scripts selection-wiring inspection.
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Install typos
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: typos@1.47.2
       - name: Install lychee (for the site-links self-test)
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: lychee@0.23.0
 
@@ -359,6 +359,14 @@ jobs:
         run: python3 scripts/check-raw-commitment-signers.py
       - name: Self-test raw commitment signer inventory
         run: python3 scripts/tests/test_raw_commitment_signers.py
+
+      # Machine-readable data of the ZK SPARQL specifications (site/public/ns/vcq). The
+      # requirement list and the proof method declarations must match the Typst sources.
+      # Standard library only, no Typst, no network.
+      - name: vcq requirement list is current — GATING
+        run: python3 site/scripts/gen-vcq-requirements.py --check
+      - name: vcq proof method declarations match the specifications — GATING
+        run: python3 site/scripts/check-vcq-methods.py
 
       # ---- former job: readme-template (template) ----
       # sq-8ic6 (deferred half): PROMOTED to a HARD gate. The README-overhaul epic
@@ -822,9 +830,9 @@ jobs:
       # sq-gum8.13 (epic sq-gum8, paper factory F1): the fail-closed EVIDENCE-BINDING
       # verifier (scripts/verify-paper-evidence.py) upgrades every paper-evidence number's
       # source-trace from ASSERTED to MACHINE-VERIFIED — a canonical record's value must still
-      # MATCH its committed source (json-pointer / rust-anchor / doc-anchor) or sit on the
-      # shrink-only allowlist, else the paper build aborts (a ratchet rise or a rename can no
-      # longer silently republish a stale headline). The verifier is also wired into the paper
+      # MATCH its committed source through its `binding` (this self-test also requires the
+      # shrink-only allowlist to be empty), else the paper build aborts (a ratchet rise or a rename can no longer
+      # silently republish a stale headline). The verifier is also wired into the paper
       # build boundary (site/scripts/build-papers.mjs). Its --self-test is NON-VACUOUS: a
       # value-DRIFT fixture and a MISSING/renamed-anchor fixture each exit non-zero while the real
       # evidence file passes; it also proves the shrink-only ratchet (allowlist-grew / stale-entry)
@@ -1212,7 +1220,7 @@ jobs:
         # this advisory job. Swallowing
         # at the step makes the job conclude success while the findings still print.
         continue-on-error: true
-        uses: vale-cli/vale-action@518a9136acc6e6668ce7c00d367051e0941e87ff # v3.0.0
+        uses: vale-cli/vale-action@c8d0903ea2284a85b26b152d5527817dab41f796 # v3.0.1
         with:
           version: 3.9.1
           files: '["README.md","AGENTS.md","CONTRIBUTING.md","SECURITY.md","skills","docs","crates"]'
