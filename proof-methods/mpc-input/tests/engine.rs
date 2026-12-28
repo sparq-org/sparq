@@ -7,10 +7,10 @@ use sha2::{Digest, Sha256};
 use sparq_core::Graph;
 use sparq_mpc::three_party::sparql::{Limits, SumQuery};
 use sparq_mpc::three_party::{
-    FactRow, HolderRows, JoinKey, Plan, RegisterRow, connect_holder, share_rows_with_openings,
+    FactRow, HolderRows, JoinKey, Layout, Link, Plan, RegisterRow, share_rows_with_openings,
 };
 use sparq_mpc_input::{Opening, Own, Shape, Witness, check_journal, check_openings, evaluate};
-use sparq_mpc_proved_input::statement;
+use sparq_mpc_proved_input::{opening, statement};
 use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use support::{INTEGER, issue, nquads, request};
 
@@ -41,6 +41,11 @@ fn limits(rows: usize, groups: &[&str]) -> Limits {
         fact_rows: vec![rows; 4],
         register_rows: vec![vec![rows; 4]],
         max_value: 1_000_000,
+        layout: if groups.is_empty() {
+            Layout::Cheapest
+        } else {
+            Layout::Columns
+        },
         groups: groups
             .iter()
             .map(|g| format!("<urn:{g}>").parse().unwrap())
@@ -48,7 +53,7 @@ fn limits(rows: usize, groups: &[&str]) -> Limits {
     }
 }
 
-/// The witness of holder 1, with the commitments that the parties agreed on.
+/// The witness of holder 1, with the commitments the engine sends to the parties.
 fn witness(case: &Case) -> (Witness, Vec<[[u64; 4]; 3]>) {
     let query = SumQuery::parse(&case.query).unwrap();
     let plan = query.plan(&case.limits, [42; 32]).unwrap();
@@ -86,42 +91,21 @@ fn witness(case: &Case) -> (Witness, Vec<[[u64; 4]; 3]>) {
 
 type Shared = (Vec<[[u64; 4]; 3]>, Vec<Opening>);
 
-/// Runs the holder against three sinks that read and forget.
+/// Keep the three receivers alive while the engine shares the holder's rows.
 fn share(plan: &Plan, holder: usize, rows: &HolderRows) -> Shared {
-    let sinks: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let at: Vec<String> = sinks
-        .iter()
-        .map(|s| s.local_addr().unwrap().to_string())
-        .collect();
-    let readers: Vec<_> = sinks
-        .into_iter()
-        .map(|sink| {
-            std::thread::spawn(move || {
-                let (mut stream, _) = sink.accept().unwrap();
-                std::io::copy(&mut stream, &mut std::io::sink()).unwrap()
-            })
-        })
-        .collect();
-    let mut links = connect_holder(
-        holder,
-        [&at[0], &at[1], &at[2]],
-        std::time::Duration::from_secs(60),
-    )
-    .unwrap();
+    let [(a, _ra), (b, _rb), (c, _rc)] = std::array::from_fn(|_| Link::pair());
+    let mut links = [a, b, c];
     let (commitments, openings) = share_rows_with_openings(plan, holder, rows, &mut links).unwrap();
     for link in links {
+        assert!(link.sent_bytes() > 0);
         link.finish().unwrap();
     }
-    for reader in readers {
-        assert!(reader.join().unwrap() > 0);
-    }
-    let openings = openings.into_iter().map(|o| Opening {
-        salts: o.salts,
-        parts: o.parts,
-    });
-    (commitments, openings.collect())
+    let openings = openings
+        .into_iter()
+        .map(opening)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (commitments, openings)
 }
 
 fn cases() -> Vec<Case> {
@@ -162,6 +146,17 @@ fn cases() -> Vec<Case> {
             claims: with_groups.clone(),
         });
     }
+    // Exercise a high group index, including presence and local sums.
+    let mut many_groups = limits(9, &["x"]);
+    many_groups
+        .groups
+        .extend((1..40).map(|g| format!("<urn:g{g}>").parse::<oxrdf::Term>().unwrap()));
+    many_groups.groups.push("<urn:y>".parse().unwrap());
+    out.push(Case {
+        query: format!("SELECT ?g (SUM(?v) AS ?t) WHERE {{ {APPLIES} {grouped} }} GROUP BY ?g"),
+        limits: many_groups,
+        claims: with_groups.clone(),
+    });
     // The plan of a list with one group has two.
     out.push(Case {
         query: format!("SELECT ?g (SUM(?v) AS ?t) WHERE {{ {once} {grouped} }} GROUP BY ?g"),
@@ -276,6 +271,140 @@ fn pairs() -> Case {
     }
 }
 
+/// Choose limits that give both bucket sizes and leave a third bucket for negative cases.
+fn placement_limits(bucket: u32) -> Limits {
+    let mut limits = limits(if bucket == 4 { 4 } else { 20 }, &[]);
+    if bucket == 4 {
+        limits.register_rows[0].fill(64);
+    }
+    limits
+}
+
+#[test]
+fn placement_is_checked_even_for_zero_rows() {
+    for width in [4, 8] {
+        // Both keys match locally and contribute zero. The words alone cannot
+        // distinguish a collision, a missing key or a change of bucket.
+        let case = Case {
+            query: format!(
+                "SELECT (SUM(?v) AS ?t) WHERE {{ {{ SELECT DISTINCT ?p WHERE {{ {APPLIES} }} }} {PAY} }}"
+            ),
+            limits: placement_limits(width),
+            claims: vec![
+                applies("ann") + &applies("cat"),
+                pay("ann", "0") + &pay("cat", "0"),
+            ],
+        };
+        let (mut w, commitments) = witness(&case);
+        let journal = evaluate(&w).unwrap();
+        assert_eq!(journal.commitments, commitments);
+        assert_eq!(journal.version, 1);
+        let Shape::Fact {
+            bins,
+            bucket,
+            own: Some(Own::ZeroRows),
+            ..
+        } = w.statement.tables[1].shape
+        else {
+            unreachable!()
+        };
+        assert_eq!(bucket, width);
+        let m = (bins / bucket) as usize;
+        let mut keys = ["<urn:ann>", "<urn:cat>"].map(JoinKey::of_term);
+        keys.sort();
+        let candidates = keys.map(|k| k.store_rows(&w.statement.run, 0, m).buckets);
+        let common = candidates[0]
+            .into_iter()
+            .find(|u| candidates[1].contains(u))
+            .unwrap();
+        let outside = (0..m).find(|u| !candidates[0].contains(u)).unwrap();
+        let b = common as u32 * bucket;
+        // Moving both keys to distinct bins in their common bucket changes
+        // neither the opened words nor anything in the journal.
+        w.openings[1].placement = vec![b + 1, b + 2];
+        assert_eq!(evaluate(&w).unwrap(), journal);
+        for invalid in [
+            vec![b, b],
+            vec![outside as u32 * bucket, b],
+            vec![bins, b + 1],
+            vec![bins + b + 1, b],
+            vec![u32::MAX, b],
+            vec![b],
+            vec![b, b + 1, b + 2],
+        ] {
+            w.openings[1].placement = invalid;
+            assert_eq!(evaluate(&w).unwrap_err().0, "invalid table opening");
+        }
+        w.openings[1].placement = vec![b, b + 1];
+        evaluate(&w).unwrap();
+        w.openings[0].placement.push(0);
+        assert_eq!(evaluate(&w).unwrap_err().0, "invalid table opening");
+    }
+}
+
+#[test]
+fn placement_selects_both_the_row_and_the_values() {
+    for width in [4, 8] {
+        let case = Case {
+            limits: placement_limits(width),
+            ..pairs()
+        };
+        let (mut w, commitments) = witness(&case);
+        assert_eq!(evaluate(&w).unwrap().commitments, commitments);
+        let Shape::Fact {
+            bins,
+            bucket,
+            own: Some(Own::Sums),
+            ..
+        } = w.statement.tables[1].shape
+        else {
+            unreachable!()
+        };
+        assert_eq!(bucket, width);
+        let (bins, bucket) = (bins as usize, bucket as usize);
+        let key = JoinKey::of_term("<urn:ann>").store_rows(&w.statement.run, 0, bins / bucket);
+        let from = w.openings[1].placement[0] as usize;
+        let i = key
+            .buckets
+            .iter()
+            .position(|&u| u == from / bucket)
+            .unwrap();
+        let to = key.buckets[1 - i] * bucket + bucket - 1;
+        let wrong_row = "the bins do not encode the fact keys";
+        // Moving just the private entry disagrees with the committed words.
+        w.openings[1].placement[0] = to as u32;
+        assert_eq!(evaluate(&w).unwrap_err().0, wrong_row);
+
+        // Move the words and value together, but keep the other bucket's row.
+        for part in &mut w.openings[1].parts {
+            part.swap(2 * from, 2 * to);
+            part.swap(2 * from + 1, 2 * to + 1);
+            part.swap(2 * bins + from, 2 * bins + to);
+        }
+        assert_eq!(evaluate(&w).unwrap_err().0, wrong_row);
+
+        // Replace the XOR row with the one for the destination bucket.
+        let delta = key.rows[0] ^ key.rows[1];
+        w.openings[1].parts[0][2 * to] ^= delta as u64;
+        w.openings[1].parts[0][2 * to + 1] ^= (delta >> 64) as u64;
+        let journal = evaluate(&w).unwrap();
+        assert_eq!(journal.commitments[0], commitments[0]);
+        assert_ne!(journal.commitments[1], commitments[1]);
+        assert!(
+            check_journal(&journal, &w.credentials.request, &w.statement, &commitments).is_err()
+        );
+
+        // The row is correct, but the value is back in the original bin.
+        for part in &mut w.openings[1].parts {
+            part.swap(2 * bins + from, 2 * bins + to);
+        }
+        assert_eq!(
+            evaluate(&w).unwrap_err().0,
+            "the values are not the sums of the rows"
+        );
+    }
+}
+
 #[test]
 fn a_zero_row_is_required_exactly_for_a_local_match() {
     let mut case = cases().remove(0);
@@ -357,7 +486,7 @@ fn a_store_for_a_subset_or_superset_is_refused() {
     evaluate(&one).unwrap();
     evaluate(&two).unwrap();
     // Both openings came from the engine. The superset still satisfies
-    // all four equations for Ann, the only key in the first credential.
+    // both equations for Ann, the only key in the first credential.
     std::mem::swap(&mut one.openings[0], &mut two.openings[0]);
     for changed in [one, two] {
         assert_eq!(
@@ -407,10 +536,10 @@ fn free_columns_and_the_public_stream_are_fixed_even_without_keys() {
 fn amounts_are_checked_before_and_after_packing() {
     let (original, _) = witness(&pairs());
     evaluate(&original).unwrap();
-    let Shape::Register { bins, step, .. } = original.statement.tables[0].shape else {
+    let Shape::Register { buckets, step, .. } = original.statement.tables[0].shape else {
         unreachable!()
     };
-    let start = (4 * ((bins - 1) * step / 64) + 128) as usize;
+    let start = (4 * ((buckets - 1) * step / 64) + 128) as usize;
     // Each packed entry is 3 bits for a limit of 4. The first entry
     // here is zero or one, so toggling its low bit changes it by one.
     for (at, bit) in [(start, 1), (start, 1 << 63)] {
@@ -450,8 +579,8 @@ fn cancelling_changes_still_change_the_commitments() {
 }
 
 #[test]
-fn the_largest_documented_row_and_group_limits_fit() {
-    let names: Vec<String> = (0..32).map(|i| format!("g{i}")).collect();
+fn the_word_limit_applies_to_both_tables_together() {
+    let names: Vec<String> = (0..38).map(|i| format!("g{i}")).collect();
     let names: Vec<_> = names.iter().map(String::as_str).collect();
     let query = SumQuery::parse(
         "SELECT ?g (COUNT(*) AS ?t) WHERE {
@@ -464,10 +593,10 @@ fn the_largest_documented_row_and_group_limits_fit() {
     let s = statement(&query, &limits, &plan, 1).unwrap();
     assert_eq!(
         s.tables[1].shape.words().unwrap(),
-        66 * plan.sizes()[0].bins + 64
+        (2 + 2 * names.len()) * plan.sizes()[0].bins + 2 * names.len()
     );
 
-    // Pairs with that many values and the largest register are too much for one proof.
+    // Both tables fit separately, but exceed the combined word limit.
     let mut large = limits.clone();
     large.register_rows[0] = vec![20_000; 4];
     let sum = SumQuery::parse(&format!(
@@ -480,16 +609,48 @@ fn the_largest_documented_row_and_group_limits_fit() {
         statement(&sum, &large, &plan, 1).unwrap_err().0,
         "the tables are too large for this proof"
     );
+}
 
-    // Even a register-only holder needs a statement for a supported query.
-    let mut over = limits;
-    over.fact_rows[1] = 0;
-    over.groups.push("<urn:extra>".parse().unwrap());
-    let plan = query.plan(&over, [42; 32]).unwrap();
-    assert_eq!(
-        statement(&query, &over, &plan, 1).unwrap_err().0,
-        "the query has more groups than this proof covers"
-    );
+#[test]
+fn grouped_queries_require_explicit_columns_even_for_a_register_holder() {
+    let query = SumQuery::parse(
+        "SELECT ?g (COUNT(*) AS ?t) WHERE { GRAPH ?m { ?p <urn:a> <urn:b> }
+        GRAPH ?w { ?p <urn:group> ?g } } GROUP BY ?g",
+    )
+    .unwrap();
+    // A single supplied group also has a padding group in the plan.
+    for groups in [&["x"][..], &["x", "y"]] {
+        let mut limits = limits(4, groups);
+        limits.fact_rows[1] = 0;
+        for layout in [Layout::Cheapest, Layout::Rows, Layout::Columns] {
+            limits.layout = layout;
+            let plan = query.plan(&limits, [42; 32]).unwrap();
+            for holder in [0, 1] {
+                let result = statement(&query, &limits, &plan, holder);
+                if layout == Layout::Columns {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().0,
+                        "set Limits::layout to Layout::Columns for grouped queries"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn placement_round_trips_in_the_witness_and_stays_out_of_the_journal() {
+    let (witness, commitments) = witness(&pairs());
+    let private = serde_json::to_vec(&witness).unwrap();
+    let decoded: Witness = serde_json::from_slice(&private).unwrap();
+    assert!(decoded.openings[0].placement.is_empty());
+    assert_eq!(decoded.openings[1].placement.len(), 1);
+    let journal = evaluate(&decoded).unwrap();
+    assert_eq!(journal.commitments, commitments);
+    let public = serde_json::to_string(&journal).unwrap();
+    assert!(!public.contains("\"placement\""));
 }
 
 #[test]
@@ -546,8 +707,8 @@ fn each_way_to_cheat_is_refused() {
     // An encoding of other rows: the application is left out, or the pay credential.
     let without = |n: usize| why(|w| drop(w.credentials.dataset.credentials.remove(n)));
     assert_eq!(without(0), "the register store does not encode the keys");
-    // Ann matches locally, so the row is already zero even with her pay.
-    assert_eq!(without(1), "the values are not the sums of the rows");
+    // The fact opening still has a bin for Ann even though her local match has a zero row.
+    assert_eq!(without(1), "invalid table opening");
     // Another run puts keys elsewhere.
     let other_query = why(|w| w.credentials.request.query += " ");
     assert_eq!(
@@ -647,14 +808,6 @@ fn statements_say_what_is_not_covered() {
         let plan = query.plan(&limits, [42; 32]).unwrap();
         statement(&query, &limits, &plan, 1).unwrap_err().0
     };
-    let names: Vec<String> = (0..33).map(|i| format!("g{i}")).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let grouped = "SELECT ?g (COUNT(*) AS ?t) WHERE { GRAPH ?m { ?p <urn:a> <urn:b> }
-        GRAPH ?w { ?p <urn:group> ?g } } GROUP BY ?g";
-    assert_eq!(
-        refused(grouped, limits(4, &names)),
-        "the query has more groups than this proof covers"
-    );
     let pairs = format!("SELECT (SUM(?v) AS ?t) WHERE {{ {APPLIES} {PAY} }}");
     assert_eq!(
         refused(&pairs, limits(20_000, &[])),
@@ -766,6 +919,11 @@ fn random_tables_are_encoded_as_the_engine_does_it() {
             register_rows: vec![size(&[0, 1, 2, 30, 1000, 4096])],
             max_value: 1_000_000,
             groups: vec![],
+            layout: if grouped {
+                Layout::Columns
+            } else {
+                Layout::Cheapest
+            },
         };
         // Every table needs a holder, and this one needs a part of some table.
         limits.fact_rows[holder] = limits.fact_rows[holder].max(1);

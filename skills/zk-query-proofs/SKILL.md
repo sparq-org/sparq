@@ -176,10 +176,13 @@ only their recorded images. The VCQ [parameter digest](references/vcq-authentica
 binds `Cryptosuite::max_witness_bytes()`. Only selective suites use
 `MAX_SD_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
-The host feature [`mpc-input`](../../zk/sparql-evaluator/mpc-input/README.md) uses its own guest to
-check a holder's committed binary stores and fact bins against its credentials, including
-zero rows or sums derived from its own register. Use a version 3 statement built from the plan,
-openings for shared tables only and an approved matching guest image.
+The host feature [`mpc-input`](../../zk/sparql-evaluator/mpc-input/README.md) uses a separate guest.
+It checks a holder's committed stores, fact bins and local zero rows or sums against signed
+credentials. Use an approved image for version 1 and plan digest `/5`. The proof covers one
+join with the columns layout. Set `Limits::layout` to `Layout::Columns` for grouped queries.
+Build the statement with `sparq_mpc_proved_input::statement`. Convert each shared table's
+opening with `sparq_mpc_proved_input::opening`. Keep the openings private. The guest checks
+each distinct fact key's bin against its two buckets. The journal omits the placement.
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
 SELECT release encoding and ORDER BY are outside that fragment.

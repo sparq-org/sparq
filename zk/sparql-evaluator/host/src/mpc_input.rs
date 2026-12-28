@@ -8,7 +8,7 @@
 
 use crate::{AcceptedGuest, ArtifactPin, Error, Presentation, prove_with_limit, verify_receipt};
 use sha2::{Digest, Sha256};
-use sparq_mpc_input::{MAX_WITNESS_BYTES, Journal, Statement, Witness, check_journal, evaluate};
+use sparq_mpc_input::{Journal, MAX_WITNESS_BYTES, Statement, Witness, check_journal, evaluate};
 use sparq_proved_evaluator_methods::{SPARQ_MPC_INPUT_GUEST_ELF, SPARQ_MPC_INPUT_GUEST_ID};
 use sparq_proved_evaluator_model::authenticated_rdf::Request;
 use std::path::Path;

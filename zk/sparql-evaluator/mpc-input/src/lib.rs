@@ -9,15 +9,15 @@
 //! 3. The parts encode exactly these rows, including the effect of a register used locally.
 //! 4. The commitments open to the three parts.
 //!
-//! The rows, the credentials and the parts stay private. The [`Journal`] has only the commitments, the
-//! [`Statement`] that the verifier can build itself, and a salted commitment to the credentials.
+//! The rows, credentials, parts and fact placement stay private. The [`Journal`] includes the
+//! commitments, the verifier's [`Statement`], the request digest and a salted credential commitment.
 //!
 //! The request has one query, a union that returns the rows of every table with the number of their
 //! table in the first column. The dataset of the credential relation also has a graph that names the
 //! issuers. It is no credential, so the query leaves it out.
 //!
-//! The encoding is the relation `Enc` in `research/mpc-three-party-engine.md`. This version covers one
-//! join with at most 32 groups. It refuses a query whose rows need a hidden reordering.
+//! The encoding is the relation `Enc` in `research/mpc-three-party-engine.md` for plan digest
+//! `/5`. It covers one join with the columns layout.
 //!
 //! # Not established
 //!
@@ -36,7 +36,7 @@ use sparq_proved_evaluator_model::v3::CanonicalResult;
 use std::fmt;
 
 /// Version of the witness and the journal.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 /// The largest witness that the guest reads.
 pub const MAX_WITNESS_BYTES: usize =
     auth::MAX_WITNESS_BYTES + 3 * 8 * encoding::MAX_WORDS + (1 << 18);

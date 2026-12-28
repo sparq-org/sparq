@@ -36,18 +36,20 @@ fn engine_store_vector() {
     let digest =
         std::array::from_fn(|i| u64::from_le_bytes(digest[8 * i..][..8].try_into().unwrap()));
     let number = |prefix| field(plan, prefix).parse::<u32>().unwrap();
-    let (holder, join, bins, step) = (
+    let (holder, join, buckets, step) = (
         number("holder "),
         number("join "),
-        number("B "),
+        number("M "),
         number("q "),
     );
+    let bucket = number("bucket ");
+    assert_eq!(buckets * bucket, number("B "));
     let seed = store_key(&digest, holder, join);
     assert_eq!(seed, bytes(field(plan, "stream_key ")));
     let mut register = field(plan, "register pairs:").split_whitespace();
     let max_amount = register.next().unwrap().parse().unwrap();
     let max_rows = register.nth(holder as usize).unwrap().parse().unwrap();
-    let layout = StoreLayout::new(bins, step, max_rows, Some(max_amount)).unwrap();
+    let layout = StoreLayout::new(buckets, step, max_rows, Some(max_amount)).unwrap();
     let bits = layout.bits.unwrap();
     assert_eq!(bits, number("l ") as usize);
 
@@ -57,10 +59,13 @@ fn engine_store_vector() {
             key.0.map(u64::to_le_bytes).concat(),
             bytes(field(section, "key_hash "))
         );
-        let rows = key.store_rows(&run, join, bins as usize);
-        for (i, (bin, row)) in rows.iter().enumerate() {
+        let rows = key.store_rows(&run, join, buckets as usize);
+        for (i, (u, row)) in rows.iter().enumerate() {
             let prefix = format!("candidate {i} ");
-            assert_eq!(field(section, &prefix), format!("bin {bin} row {row:032x}"));
+            assert_eq!(
+                field(section, &prefix),
+                format!("bucket {u} row {row:032x}")
+            );
         }
         (key, rows)
     };
@@ -68,7 +73,7 @@ fn engine_store_vector() {
     for section in sections.by_ref().take(max_rows as usize) {
         let amount: u64 = field(section, "register amount ").parse().unwrap();
         let (_, rows) = key_and_rows(section);
-        equations.extend(rows.map(|(bin, row)| (bin, row, amount)));
+        equations.extend(rows.map(|(u, row)| (u, row, amount)));
     }
     let (s, t) = layout.encode(equations.clone(), seed).unwrap();
     let t = t.unwrap();
@@ -78,32 +83,30 @@ fn engine_store_vector() {
         pack(&t, bits).collect::<Vec<_>>(),
         words(sections.next().unwrap(), "T_packed")
     );
-    let dot = |store: &[u64], bin: usize, row: u128| {
-        let start = 4 * (bin * step as usize / 64);
+    let dot = |store: &[u64], u: usize, row: u128| {
+        let start = 4 * (u * step as usize / 64);
         (0..128)
             .filter(|i| row >> i & 1 == 1)
             .fold(0, |sum, i| sum ^ store[start + i])
     };
-    for (bin, row, amount) in equations {
-        assert_eq!((dot(&s, bin, row), dot(&t, bin, row)), (0, amount));
+    for (u, row, amount) in equations {
+        assert_eq!((dot(&s, u, row), dot(&t, u, row)), (0, amount));
     }
 
-    let mut facts: Vec<_> = sections
+    let facts: Vec<_> = sections
         .take_while(|s| s.starts_with("fact holder "))
-        .map(|section| (key_and_rows(section), section))
         .collect();
     assert_eq!(facts.len(), 2);
-    facts.sort_by_key(|((key, _), _)| *key);
-    let candidates: Vec<_> = facts.iter().map(|((_, rows), _)| *rows).collect();
-    let places = place_keys(&candidates, bins as usize).unwrap();
-    for (((_, rows), section), bin) in facts.into_iter().zip(places) {
-        let i = rows.iter().position(|&(b, _)| bin == b).unwrap();
+    for section in facts {
+        let (_, rows) = key_and_rows(section);
+        let chosen = field(section, "chosen ");
+        let bin: u32 = chosen.split_whitespace().nth(4).unwrap().parse().unwrap();
+        assert!(bin < number("B "));
+        let u = (bin / bucket) as usize;
+        let i = rows.iter().position(|&(b, _)| u == b).unwrap();
         let row = rows[i].1;
-        assert_eq!(
-            field(section, "chosen "),
-            format!("{i} bin {bin} row {row:032x}")
-        );
-        let (test, amount) = (dot(&s, bin, row), dot(&t, bin, row));
+        assert_eq!(chosen, format!("{i} bucket {u} bin {bin} row {row:032x}"));
+        let (test, amount) = (dot(&s, u, row), dot(&t, u, row));
         let matched = u64::from(test == 0);
         let weight = matched * amount;
         assert_eq!(
@@ -121,6 +124,7 @@ fn opening(words: Vec<u64>) -> Opening {
     let len = words.len();
     Opening {
         salts: [[0; 4]; 3],
+        placement: vec![],
         parts: [words, vec![0; len], vec![0; len]],
     }
 }
@@ -132,20 +136,32 @@ fn integer_cell(n: u64) -> Option<String> {
 fn holder_zero(own: Own) -> (Statement, Vec<Row>, Opening) {
     let pairs = own == Own::Sums;
     let section = if pairs { "pairs:15" } else { "once" };
-    let (_, bins) = VECTOR
+    let (plan, example) = VECTOR
         .split_once(&format!("{section} holder 0 groups 2 output total\n"))
         .unwrap();
+    let bins = field(plan, "B ").parse::<u32>().unwrap();
+    let bucket = field(plan, "bucket ").parse().unwrap();
+    let mut placement = BTreeMap::new();
     let mut words = vec![];
-    for bin in 0..4 {
-        let line = field(bins, &format!("bin {bin} "));
+    let mut values = vec![0; 4 * bins as usize];
+    for bin in 0..bins {
+        let line = field(example, &format!("bin {bin} "));
         let row = u128::from_str_radix(line.split_whitespace().last().unwrap(), 16).unwrap();
         words.extend([row as u64, (row >> 64) as u64]);
+        if let Some(entry) = line.strip_prefix("key ") {
+            let key = entry.split_whitespace().next().unwrap();
+            placement.insert(JoinKey::of_term(key), bin);
+            let group = entry.split_once(" group ").unwrap().1;
+            let (group, rest) = group.split_once(" value ").unwrap();
+            let at = group.parse::<usize>().unwrap() * bins as usize + bin as usize;
+            values[at] = rest.split_whitespace().next().unwrap().parse().unwrap();
+            values[2 * bins as usize + at] = 1;
+        }
     }
-    words.extend([13, 0, 0, 6, 0, 0, 11, 0]);
-    words.extend([1, 0, 0, 1, 0, 0, 1, 0]);
+    words.extend(values);
     if pairs {
         words.extend(
-            field(bins, "own_sums ")
+            field(example, "own_sums ")
                 .split_whitespace()
                 .map(|n| n.parse::<u64>().unwrap()),
         );
@@ -174,7 +190,8 @@ fn holder_zero(own: Own) -> (Statement, Vec<Row>, Opening) {
         ]);
     }
     let fact = Shape::Fact {
-        bins: 4,
+        bins,
+        bucket,
         max_rows: 3,
         max_value: 1000,
         key: vec![1],
@@ -202,7 +219,9 @@ fn holder_zero(own: Own) -> (Statement, Vec<Row>, Opening) {
             },
         ],
     };
-    (statement, rows, opening(words))
+    let mut fact = opening(words);
+    fact.placement = placement.into_values().collect();
+    (statement, rows, fact)
 }
 
 #[test]
@@ -222,13 +241,33 @@ fn holder_zero_shares_only_the_fact_table() {
 }
 
 #[test]
+fn a_local_zero_row_keeps_its_value_and_presence_when_moved() {
+    let (statement, rows, mut fact) = holder_zero(Own::ZeroRows);
+    let check_fact = |fact: &Opening| check(&statement, &rows, std::slice::from_ref(fact), sha256);
+    let original = check_fact(&fact).unwrap();
+    // The example has two buckets. Move the local match in bin zero
+    // to the last bin of the other bucket. Both binary rows stay zero.
+    let key = fact.placement.iter().position(|&b| b == 0).unwrap();
+    fact.placement[key] = 7;
+    let wrong_values = Err(Rejected("the values are not the sums of the rows"));
+    assert_eq!(check_fact(&fact), wrong_values);
+    let bins = 8;
+    let group_one = 3 * bins;
+    fact.parts[0].swap(group_one, group_one + 7);
+    assert_eq!(check_fact(&fact), wrong_values);
+    let presence = group_one + 2 * bins;
+    fact.parts[0].swap(presence, presence + 7);
+    assert_ne!(check_fact(&fact).unwrap(), original);
+}
+
+#[test]
 fn local_matches_and_each_local_sum_follow_from_the_register() {
     let (once, rows, fact) = holder_zero(Own::ZeroRows);
     let (pairs, _, sums) = holder_zero(Own::Sums);
-    for bin in [0, 2, 3] {
+    for bin in [0, 1, 4] {
         let mut changed = fact.clone();
         let row = 2 * bin..2 * bin + 2;
-        if bin == 0 {
+        if bin == 4 {
             changed.parts[0][row].fill(0);
         } else {
             changed.parts[0][row.clone()].copy_from_slice(&sums.parts[0][row]);
@@ -238,7 +277,8 @@ fn local_matches_and_each_local_sum_follow_from_the_register() {
             Err(Rejected("the bins do not encode the fact keys"))
         );
     }
-    for at in 24..28 {
+    let end = sums.parts[0].len();
+    for at in end - 4..end {
         let mut changed = sums.clone();
         changed.parts[0][at] += 1;
         assert_eq!(
@@ -247,7 +287,7 @@ fn local_matches_and_each_local_sum_follow_from_the_register() {
         );
     }
     let mut invalid = sums;
-    invalid.parts[1][27] = P;
+    invalid.parts[1][end - 1] = P;
     assert_eq!(
         check(&pairs, &rows, &[invalid], sha256),
         Err(Rejected("a word is not a field element"))
@@ -264,19 +304,19 @@ fn local_computation_requires_the_matching_register() {
         let shared = Table {
             number: 0,
             shape: Shape::Register {
-                bins: 4,
+                buckets: 2,
                 step: 1,
                 max_rows: 9,
                 max_amount: limit,
                 key: vec![1],
             },
         };
-        let layout = StoreLayout::new(4, 1, 9, limit).unwrap();
+        let layout = StoreLayout::new(2, 1, 9, limit).unwrap();
         let mut equations = vec![];
         for (id, amount) in [(1, 4), (2, 5)] {
             let key = JoinKey::of_term(&format!("<https://example.org/0/{id}>"));
-            let candidates = key.store_rows(&statement.run, 0, 4);
-            equations.extend(candidates.map(|(bin, row)| (bin, row, amount)));
+            let candidates = key.store_rows(&statement.run, 0, 2);
+            equations.extend(candidates.map(|(u, row)| (u, row, amount)));
         }
         let (mut store, amounts) = layout
             .encode(equations, store_key(&statement.plan, 0, 0))
@@ -368,9 +408,11 @@ fn local_products_use_the_full_width_before_reduction() {
     *max_rows = 14;
     rows[10][3] = integer_cell(P - 1);
     rows.extend(std::iter::repeat_n(rows[4].clone(), 5));
-    fact.parts[0][14] = P - 1;
-    fact.parts[0][25] = P - 10;
-    fact.parts[0][27] = 10;
+    // Group one, bin zero, then its weighted value and presence sums.
+    let end = fact.parts[0].len();
+    fact.parts[0][24] = P - 1;
+    fact.parts[0][end - 3] = P - 10;
+    fact.parts[0][end - 1] = 10;
     check(&statement, &rows, &[fact], sha256).unwrap();
 }
 
@@ -387,8 +429,8 @@ fn a_dependent_equation_stops_encoding_even_when_consistent() {
 
 #[test]
 fn invalid_sizes_are_rejected_before_allocating() {
-    for (bins, step) in [(3, 1), (4, 0), (u32::MAX, u32::MAX)] {
-        assert!(StoreLayout::new(bins, step, 1, None).is_err());
+    for (buckets, step) in [(1, 1), (2, 0), (u32::MAX, u32::MAX)] {
+        assert!(StoreLayout::new(buckets, step, 1, None).is_err());
     }
     for amount in [P, u64::MAX] {
         assert!(StoreLayout::new(4, 1, 2, Some(amount)).is_err());
@@ -399,14 +441,26 @@ fn invalid_sizes_are_rejected_before_allocating() {
 }
 
 #[test]
-fn placement_moves_an_earlier_key_or_refuses_if_there_is_no_space() {
-    let first = [(0, 1), (4, 2), (1, 3), (2, 4)];
-    let rest = [(0, 1), (1, 2), (2, 3), (3, 4)];
-    assert_eq!(
-        place_keys(&[first, rest, rest, rest, rest], 5).unwrap(),
-        [4, 1, 2, 3, 0]
-    );
-    assert!(place_keys(&[rest; 5], 5).is_err());
+fn fact_sizes_are_bounded_before_narrowing_to_guest_words() {
+    for (bins, bucket, groups) in [
+        (8, 0, 1),
+        (9, 4, 1),
+        (4, 4, 1),
+        (0, 1, 1),
+        (8, 4, 0),
+        (8194, 1, 1),
+        (8, 4, u32::MAX),
+        (8, 4, 1 << 28),
+        (u32::MAX, 1, u32::MAX),
+    ] {
+        assert!(FactLayout::new(bins, bucket, groups, true, None).is_err());
+    }
+    // A 32-bit product of eight bins and twice 2^28 groups wraps to zero.
+    assert!(FactLayout::new(8, 4, 1 << 28, true, Some(Own::Sums)).is_err());
+    let at_limit = FactLayout::new(2, 1, 99_999, true, None).unwrap();
+    assert_eq!(at_limit.words, MAX_WORDS);
+    assert!(FactLayout::new(2, 1, 99_999, true, Some(Own::Sums)).is_err());
+    assert!(FactLayout::new(2, 1, 100_000, true, None).is_err());
 }
 
 #[test]
@@ -415,6 +469,7 @@ fn empty_bins_need_zero_rows_values_and_indicators() {
         number: 1,
         shape: Shape::Fact {
             bins: 4,
+            bucket: 2,
             max_rows: 1,
             max_value: 1,
             key: vec![1],
@@ -430,6 +485,7 @@ fn empty_bins_need_zero_rows_values_and_indicators() {
     // Eight full-width XOR words, then eight sums and eight indicators.
     let mut opening = Opening {
         salts: [[0; 4]; 3],
+        placement: vec![],
         parts: [vec![0; 24], vec![1; 24], vec![P - 1; 24]],
     };
     opening.parts[1][..8].fill(u64::MAX);

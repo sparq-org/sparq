@@ -13,16 +13,15 @@ use crate::{Rejected, Sha256Fn, Statement, Table};
 
 /// The field of the engine, 2^61 − 1.
 const P: u64 = (1 << 61) - 1;
-/// How many bins a key can go to.
-const CHOICES: usize = 4;
-/// Above this the engine reorders rows, which this relation does not cover.
-const MAX_COLUMN_GROUPS: usize = 32;
+/// Number of candidate buckets per key.
+const CHOICES: usize = 2;
 /// Bound the placement arrays even for a query with just one value column.
 const MAX_FACT_BINS: usize = 2 * sparq_proved_evaluator_model::MAX_ROWS as usize;
 const MAX_REGISTER_WORDS: usize = 1 << 17;
-/// The most words of one part of all tables together. Hashing and reading them then takes about half
-/// of the cycles that the host allows, and the credentials and the query have the rest.
+/// The most words of one part of all tables together.
 pub(crate) const MAX_WORDS: usize = 400_000;
+const TOO_LARGE: Rejected = Rejected("the table is too large for this proof");
+const INVALID_OPENING: Rejected = Rejected("invalid table opening");
 const COMMITMENT_TAG: &[u8] = b"sparq-mpc/three-party-commitment/1\0";
 const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
@@ -42,8 +41,8 @@ pub enum Own {
 #[serde(deny_unknown_fields)]
 pub enum Shape {
     Register {
-        /// Bins of one fact holder.
-        bins: u32,
+        /// Number of buckets in this join.
+        buckets: u32,
         /// The step of this holder's binary store.
         step: u32,
         max_rows: u32,
@@ -60,7 +59,10 @@ pub enum Shape {
     },
     /// The fact table of a query with one join.
     Fact {
+        /// Total number of bins for this holder.
         bins: u32,
+        /// Consecutive bins in each bucket.
+        bucket: u32,
         max_rows: u32,
         max_value: u64,
         key: Vec<u32>,
@@ -89,12 +91,12 @@ impl Shape {
     pub fn words(&self) -> Result<usize, Rejected> {
         match *self {
             Shape::Register {
-                bins,
+                buckets,
                 step,
                 max_rows,
                 max_amount,
                 ..
-            } => Ok(StoreLayout::new(bins, step, max_rows, max_amount)?.words()),
+            } => Ok(StoreLayout::new(buckets, step, max_rows, max_amount)?.words),
             Shape::OwnRegister {
                 max_rows,
                 max_amount,
@@ -105,30 +107,54 @@ impl Shape {
             }
             Shape::Fact {
                 bins,
+                bucket,
                 plan_groups,
                 shows_groups,
                 own,
                 ..
-            } => {
-                if (bins as usize) < CHOICES || plan_groups == 0 {
-                    return reject("a fact table needs four bins and at least one group");
-                }
-                if plan_groups as usize > MAX_COLUMN_GROUPS {
-                    return reject("the query has more groups than this proof covers");
-                }
-                if bins as usize > MAX_FACT_BINS {
-                    return reject("the table is too large for this proof");
-                }
-                let columns = value_columns(plan_groups, shows_groups);
-                let sums = if own == Some(Own::Sums) { columns } else { 0 };
-                Ok((bins as usize) * (2 + columns) + sums)
-            }
+            } => Ok(FactLayout::new(bins, bucket, plan_groups, shows_groups, own)?.words),
         }
     }
 }
 
-fn value_columns(groups: u32, shows_groups: bool) -> usize {
-    groups as usize * (1 + usize::from(shows_groups))
+/// Lengths in words. Bound the entire part before narrowing to the guest's usize.
+struct FactLayout {
+    binary: usize,
+    values: usize,
+    words: usize,
+}
+
+impl FactLayout {
+    fn new(
+        bins: u32,
+        bucket: u32,
+        groups: u32,
+        shows_groups: bool,
+        own: Option<Own>,
+    ) -> Result<Self, Rejected> {
+        if bucket == 0 || !bins.is_multiple_of(bucket) || bins / bucket < 2 || groups == 0 {
+            return reject("a fact table needs two or more full buckets and at least one group");
+        }
+        if bins as usize > MAX_FACT_BINS {
+            return Err(TOO_LARGE);
+        }
+        let binary = u64::from(bins).checked_mul(2).ok_or(TOO_LARGE)?;
+        let columns = u64::from(groups)
+            .checked_mul(1 + u64::from(shows_groups))
+            .ok_or(TOO_LARGE)?;
+        let values = u64::from(bins).checked_mul(columns).ok_or(TOO_LARGE)?;
+        let sums = if own == Some(Own::Sums) { columns } else { 0 };
+        let words = binary
+            .checked_add(values)
+            .and_then(|n| n.checked_add(sums))
+            .filter(|&n| n <= MAX_WORDS as u64)
+            .ok_or(TOO_LARGE)?;
+        Ok(Self {
+            binary: binary as usize,
+            values: values as usize,
+            words: words as usize,
+        })
+    }
 }
 
 /// What the commitments of one table hide.
@@ -138,6 +164,8 @@ pub struct Opening {
     pub salts: [[u64; 4]; 3],
     /// The words of all columns of the table, for each of the three parts.
     pub parts: [Vec<u64>; 3],
+    /// Private bin per distinct fact key in increasing JoinKey order. Empty for registers.
+    pub placement: Vec<u32>,
 }
 
 fn reject<T>(why: &'static str) -> Result<T, Rejected> {
@@ -176,12 +204,12 @@ fn commitments(
 /// # Errors
 /// Rejects a table that this relation does not cover, and tables that are too large together.
 pub fn check_sizes(tables: &[Table]) -> Result<(), Rejected> {
-    let mut words = 0;
+    let mut words = 0u64;
     for table in tables {
-        words += table.shape.words()?;
-        if words > MAX_WORDS {
-            return reject("the tables are too large for this proof");
-        }
+        words = words
+            .checked_add(table.shape.words()? as u64)
+            .filter(|&n| n <= MAX_WORDS as u64)
+            .ok_or(Rejected("the tables are too large for this proof"))?;
     }
     Ok(())
 }
@@ -325,7 +353,7 @@ fn check_table(
     opening: &Opening,
 ) -> Result<(), Rejected> {
     let Shape::Register {
-        bins,
+        buckets,
         step,
         max_rows,
         max_amount,
@@ -334,12 +362,18 @@ fn check_table(
     else {
         return check_fact(&statement.run, table, rows, amounts, opening);
     };
-    let layout = StoreLayout::new(bins, step, max_rows, max_amount)?;
-    opening.check_len(layout.words())?;
+    let layout = StoreLayout::new(buckets, step, max_rows, max_amount)?;
+    opening.check_len(layout.words)?;
+    if !opening.placement.is_empty() {
+        return Err(INVALID_OPENING);
+    }
+    if amounts.len() > layout.len / CHOICES {
+        return reject("dependent rows in a register store");
+    }
     let mut equations = Vec::with_capacity(CHOICES * amounts.len());
     for (k, &amount) in amounts {
-        let candidates = k.store_rows(&statement.run, table.number, layout.bins);
-        equations.extend(candidates.map(|(bin, row)| (bin, row, amount)));
+        let candidates = k.store_rows(&statement.run, table.number, buckets as usize);
+        equations.extend(candidates.map(|(bucket, row)| (bucket, row, amount)));
     }
     let seed = store_key(&statement.plan, statement.holder, table.number);
     let (s, t) = layout.encode(equations, seed)?;
@@ -368,41 +402,44 @@ fn amount_bits(max_rows: u32, max_amount: Option<u64>) -> Result<Option<usize>, 
 
 /// Public parameters for the match store and the optional packed amount store.
 struct StoreLayout {
-    bins: usize,
     step: usize,
     len: usize,
     bits: Option<usize>,
+    words: usize,
 }
 
 impl StoreLayout {
-    fn new(bins: u32, step: u32, max_rows: u32, max_amount: Option<u64>) -> Result<Self, Rejected> {
-        if (bins as usize) < CHOICES || step == 0 {
-            return reject("a register needs four bins and a positive step");
+    fn new(
+        buckets: u32,
+        step: u32,
+        max_rows: u32,
+        max_amount: Option<u64>,
+    ) -> Result<Self, Rejected> {
+        if buckets < 2 || step == 0 {
+            return reject("a register needs at least two buckets and a positive step");
         }
         // Widen before multiplying. Bounding the last window here also makes
-        // bin * step fit in usize on the 32-bit guest during elimination.
-        let len = 4 * (u64::from(bins - 1) * u64::from(step) / 64) + 128;
-        if len > MAX_REGISTER_WORDS as u64 {
-            return reject("the table is too large for this proof");
-        }
+        // bucket * step fit in usize on the 32-bit guest during elimination.
+        let len = u64::from(buckets - 1)
+            .checked_mul(u64::from(step))
+            .and_then(|n| (n / 64).checked_mul(4))
+            .and_then(|n| n.checked_add(128))
+            .ok_or(TOO_LARGE)?;
         let bits = amount_bits(max_rows, max_amount)?;
-        let layout = Self {
-            bins: bins as usize,
+        let packed = bits.map_or(0, |bits| len.div_ceil(64 / bits as u64));
+        let words = len
+            .checked_add(packed)
+            .filter(|&n| n <= MAX_REGISTER_WORDS as u64)
+            .ok_or(TOO_LARGE)?;
+        Ok(Self {
             step: step as usize,
             len: len as usize,
             bits,
-        };
-        if layout.words() > MAX_REGISTER_WORDS {
-            return reject("the table is too large for this proof");
-        }
-        Ok(layout)
+            words: words as usize,
+        })
     }
 
-    fn words(&self) -> usize {
-        self.len + self.bits.map_or(0, |bits| self.len.div_ceil(64 / bits))
-    }
-
-    /// Solve all four equations per distinct key, returning unpacked amounts.
+    /// Solve both equations per distinct key, returning unpacked amounts.
     /// A solution of just the membership equations would leave the free columns
     /// under the holder's control.
     fn encode(
@@ -414,13 +451,13 @@ impl StoreLayout {
         if equations.len() > self.len {
             return Err(dependent);
         }
-        equations.sort_by_key(|&(bin, _, _)| bin);
+        equations.sort_by_key(|&(bucket, _, _)| bucket);
         let mut pivots = vec![0u128; self.len];
         let mut t = self.bits.map(|_| vec![0; self.len]);
-        for (bin, mut row, mut amount) in equations {
+        for (bucket, mut row, mut amount) in equations {
             // Earlier windows end no later than this one. Normalising each
             // pivot to bit zero keeps the remaining row within 128 bits.
-            let mut col = 4 * (bin * self.step / 64);
+            let mut col = 4 * (bucket * self.step / 64);
             loop {
                 if row == 0 {
                     return Err(dependent);
@@ -502,6 +539,7 @@ fn check_fact(
 ) -> Result<(), Rejected> {
     let &Shape::Fact {
         bins,
+        bucket,
         max_rows,
         max_value,
         ref key,
@@ -516,6 +554,8 @@ fn check_fact(
     else {
         return reject("not a fact table");
     };
+    let layout = FactLayout::new(bins, bucket, plan_groups, shows_groups, own)?;
+    opening.check_len(layout.words)?;
     let group_count = plan_groups as usize;
     if group.is_some() == groups.is_empty() || groups.len().max(1) > group_count {
         return reject("the list of groups does not fit the query");
@@ -526,9 +566,8 @@ fn check_fact(
     if rows.len() > max_rows as usize {
         return reject("the holder has more rows than the plan allows");
     }
-    let words = table.shape.words()?;
-    opening.check_len(words)?;
     let bins = bins as usize;
+    let bucket = bucket as usize;
     let mut facts = Vec::with_capacity(rows.len());
     let mut keys = BTreeMap::new();
     for row in rows {
@@ -555,28 +594,37 @@ fn check_fact(
         facts.push((k, group, number));
     }
 
-    // The holder places distinct keys in JoinKey order, independent of the
-    // order of the SELECT results. Unused bins keep both zero words.
-    let candidates: Vec<_> = keys.keys().map(|k| k.store_rows(run, 0, bins)).collect();
-    let places = place_keys(&candidates, bins)?;
-    let mut binary = vec![0; 2 * bins];
-    for (((key, place), candidates), bin) in keys.iter_mut().zip(candidates).zip(places) {
+    // Any valid placement works. A key found in either bucket counts once,
+    // and we check the committed words and values against the same placement.
+    if opening.placement.len() != keys.len() {
+        return Err(INVALID_OPENING);
+    }
+    let mut occupied = vec![false; bins];
+    let mut binary = vec![0; layout.binary];
+    for ((key, place), &bin) in keys.iter_mut().zip(&opening.placement) {
+        let bin = bin as usize;
+        let used = occupied.get_mut(bin).ok_or(INVALID_OPENING)?;
+        if *used {
+            return Err(INVALID_OPENING);
+        }
+        *used = true;
+        let (_, row) = key
+            .store_rows(run, 0, bins / bucket)
+            .into_iter()
+            .find(|&(u, _)| u == bin / bucket)
+            .ok_or(INVALID_OPENING)?;
         *place = bin;
         if own == Some(Own::ZeroRows) && amounts.contains_key(key) {
             continue;
         }
-        let (_, row) = candidates
-            .into_iter()
-            .find(|&(b, _)| b == bin)
-            .expect("placed in a candidate");
         binary[2 * bin] = row as u64;
         binary[2 * bin + 1] = (row >> 64) as u64;
     }
-    if !opening.xor_words().take(2 * bins).eq(binary) {
+    if !opening.xor_words().take(layout.binary).eq(binary) {
         return reject("the bins do not encode the fact keys");
     }
 
-    let mut expected = vec![0; words - 2 * bins];
+    let mut expected = vec![0; layout.words - layout.binary];
     for (k, group, number) in facts {
         let at = group * bins + keys[&k];
         expected[at] = add(expected[at], number);
@@ -585,7 +633,7 @@ fn check_fact(
         }
     }
     if own == Some(Own::Sums) {
-        let (values, sums) = expected.split_at_mut(bins * value_columns(plan_groups, shows_groups));
+        let (values, sums) = expected.split_at_mut(layout.values);
         for (key, bin) in keys {
             if let Some(&amount) = amounts.get(&key) {
                 for (column, sum) in values.chunks_exact(bins).zip(sums.iter_mut()) {
@@ -595,46 +643,7 @@ fn check_fact(
             }
         }
     }
-    opening.check_values(2 * bins, &expected)
-}
-
-/// Find an augmenting path by breadth-first search, visiting candidates
-/// in hash order. Move the displaced keys back along that path.
-fn place_keys(keys: &[Candidates], bins: usize) -> Result<Vec<usize>, Rejected> {
-    let mut owner = vec![None; bins];
-    let mut place = vec![usize::MAX; keys.len()];
-    let mut seen = vec![usize::MAX; bins];
-    let mut reached_by = vec![0; bins];
-    let mut queue = std::collections::VecDeque::new();
-    for start in 0..keys.len() {
-        queue.clear();
-        queue.push_back(start);
-        let mut free = 'search: loop {
-            let key = queue
-                .pop_front()
-                .ok_or(Rejected("the keys do not fit in the bins"))?;
-            for &(bin, _) in &keys[key] {
-                if seen[bin] == start {
-                    continue;
-                }
-                seen[bin] = start;
-                reached_by[bin] = key;
-                match owner[bin] {
-                    None => break 'search bin,
-                    Some(other) => queue.push_back(other),
-                }
-            }
-        };
-        loop {
-            let key = reached_by[free];
-            owner[free] = Some(key);
-            free = std::mem::replace(&mut place[key], free);
-            if key == start {
-                break;
-            }
-        }
-    }
-    Ok(place)
+    opening.check_values(layout.binary, &expected)
 }
 
 /// A term of a row as the engine writes it, or `None` if the variable is not bound.
@@ -697,30 +706,33 @@ impl JoinKey {
         }))
     }
 
-    /// The shape has already checked that there are at least four bins.
-    fn store_rows(&self, run: &[u8; 32], join: u32, bins: usize) -> Candidates {
+    /// The shape guarantees at least two buckets.
+    fn store_rows(&self, run: &[u8; 32], join: u32, buckets: usize) -> Candidates {
         let mut hash = Sha512::new();
-        hash.update(b"sparq-mpc/three-party-run-key/2\0");
+        hash.update(b"sparq-mpc/three-party-run-key/3\0");
         hash.update(run);
         hash.update(u64::from(join).to_le_bytes());
         for word in self.0 {
             hash.update(word.to_le_bytes());
         }
-        let choices = hash.clone().chain_update([0]).finalize();
-        let rows = hash.chain_update([1]).finalize();
-        let mut taken = [0; CHOICES];
-        std::array::from_fn(|i| {
-            let word = u64::from_le_bytes(choices[8 * i..][..8].try_into().expect("8 bytes"));
-            let mut bin = ((u128::from(word) * (bins - i) as u128) >> 64) as usize;
-            // Select from the increasing list of bins that are still available.
-            taken[..i].sort_unstable();
-            for &t in &taken[..i] {
-                bin += usize::from(bin >= t);
-            }
-            taken[i] = bin;
-            let row = u128::from_le_bytes(rows[16 * i..][..16].try_into().expect("16 bytes"));
-            (bin, row)
-        })
+        let digest = hash.finalize();
+        let pick = |i: usize, count: usize| {
+            let word = u64::from_le_bytes(digest[8 * i..][..8].try_into().expect("8 bytes"));
+            ((u128::from(word) * count as u128) >> 64) as usize
+        };
+        let first = pick(0, buckets);
+        // Skip the first bucket in the increasing list for the second draw.
+        let second = pick(1, buckets - 1);
+        [
+            (
+                first,
+                u128::from_le_bytes(digest[16..32].try_into().expect("16 bytes")),
+            ),
+            (
+                second + usize::from(second >= first),
+                u128::from_le_bytes(digest[32..48].try_into().expect("16 bytes")),
+            ),
+        ]
     }
 }
 

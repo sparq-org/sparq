@@ -16,10 +16,11 @@ mod support;
 use sparq_core::Graph;
 use sparq_mpc::three_party::sparql::{Limits, SumQuery};
 use sparq_mpc::three_party::{
-    Opening, Outcome, Party, Plan, connect_holder, connect_party, run, share_rows_with_openings,
+    Layout, Opening, Outcome, Party, Plan, connect_holder, connect_party, run,
+    share_rows_with_openings,
 };
 use sparq_mpc_input::Witness;
-use sparq_mpc_proved_input::statement;
+use sparq_mpc_proved_input::{opening, statement};
 use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use std::error::Error;
 use std::net::TcpListener;
@@ -54,6 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         register_rows: vec![vec![4; 2]],
         max_value: 1_000_000,
         groups: vec![],
+        layout: Layout::Cheapest,
     };
     // In a real run the identifier comes from random numbers of all programs, see `Plan::new`.
     let id = random()?;
@@ -75,11 +77,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             statement,
             openings: openings
                 .into_iter()
-                .map(|o| sparq_mpc_input::Opening {
-                    salts: o.salts,
-                    parts: o.parts,
-                })
-                .collect(),
+                .map(opening)
+                .collect::<Result<_, _>>()?,
         };
         let file = std::fs::File::create_new(folder.join(format!("holder-{holder}.json")))?;
         serde_json::to_writer(file, &(&outcomes[0].commitments[holder], &witness))?;

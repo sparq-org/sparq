@@ -9,17 +9,39 @@ use spargebra::algebra::{Expression, GraphPattern};
 use spargebra::term::NamedNodePattern;
 use spargebra::{Query, SparqlParser};
 use sparq_mpc::three_party::sparql::{self, Limits, SumQuery};
-use sparq_mpc::three_party::{MAX_COLUMN_GROUPS, Output, Plan, Weight};
-use sparq_mpc_input::{Own, Rejected, Shape, Statement, Table, check_sizes};
+use sparq_mpc::three_party::{Layout, Opening as EngineOpening, Output, Plan, Weight};
+use sparq_mpc_input::{Opening, Own, Rejected, Shape, Statement, Table, check_sizes};
 use sparq_proved_evaluator_model::{DatasetAuthority, ProofContract, v3};
 
 /// The graph that the credential relation adds to name the issuers.
 const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 
+/// Converts one private opening from [`sparq_mpc::three_party::share_rows_with_openings`].
+/// For the fact table, keep just the bins of join zero in the engine's key order.
+///
+/// # Errors
+/// Rejects openings outside the single-join format and sizes that do not fit the guest.
+pub fn opening(engine: EngineOpening) -> Result<Opening, Rejected> {
+    let placement = match (engine.table, engine.placement.as_slice()) {
+        (0, []) => vec![],
+        (1, [entries]) if entries.windows(2).all(|w| w[0].0 < w[1].0) => entries
+            .iter()
+            .map(|&(_, bin)| small(bin))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(Rejected("invalid table opening")),
+    };
+    Ok(Opening {
+        salts: engine.salts,
+        parts: engine.parts,
+        placement,
+    })
+}
+
 /// What `holder` has to prove about its commitments, with the query for all its tables.
 ///
 /// The holder and the verifier both call this with the same query, limits and plan, and get the same
-/// statement. A holder should call it before the run.
+/// statement. A holder should call it before the run. For grouped queries set
+/// [`Limits::layout`] to [`Layout::Columns`] before building the plan.
 ///
 /// # Errors
 /// Rejects a holder without a part of any table, and a query or limits that this proof does not cover.
@@ -41,8 +63,11 @@ pub fn statement(
     if plan.query().joins.len() != 1 {
         return Err(Rejected("only a query with one join is covered"));
     }
-    if plan.query().groups > MAX_COLUMN_GROUPS {
-        return Err(Rejected("the query has more groups than this proof covers"));
+    // The public query exposes the request, but hides the result of automatic selection.
+    if plan.query().groups > 1 && plan.query().layout != Layout::Columns {
+        return Err(Rejected(
+            "set Limits::layout to Layout::Columns for grouped queries",
+        ));
     }
     let texts: Vec<String> = (0..)
         .map_while(|n| query.table(n))
@@ -246,7 +271,7 @@ fn shape(
             .find(|&&(h, _)| h == holder)
             .ok_or(Rejected("a shared register needs a step"))?;
         return Ok(Some(Shape::Register {
-            bins: small(sizes.bins)?,
+            buckets: small(sizes.bins / sizes.bucket)?,
             step: small(step)?,
             max_rows,
             max_amount,
@@ -265,6 +290,7 @@ fn shape(
         });
     Ok(Some(Shape::Fact {
         bins: small(sizes.bins)?,
+        bucket: small(sizes.bucket)?,
         max_rows: small(max_rows)?,
         max_value: inner.max_value,
         key,
@@ -280,4 +306,39 @@ fn shape(
 
 fn small(n: usize) -> Result<u32, Rejected> {
     u32::try_from(n).map_err(|_| Rejected("a size is too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparq_mpc::three_party::JoinKey;
+
+    #[test]
+    fn opening_keeps_join_zero_in_key_order() {
+        let convert = |table, placement| {
+            opening(EngineOpening {
+                table,
+                placement,
+                salts: [[1; 4]; 3],
+                parts: [vec![2], vec![3], vec![4]],
+            })
+        };
+        let mut keys = ["<urn:a>", "<urn:b>"].map(JoinKey::of_term);
+        keys.sort();
+        let [a, b] = keys;
+        let fact = convert(1, vec![vec![(a, 7), (b, 2)]]).unwrap();
+        assert_eq!(fact.placement, [7, 2]);
+        assert_eq!(fact.salts, [[1; 4]; 3]);
+        assert_eq!(fact.parts, [vec![2], vec![3], vec![4]]);
+        assert!(convert(0, vec![]).unwrap().placement.is_empty());
+        assert!(convert(1, vec![vec![]]).unwrap().placement.is_empty());
+        assert!(convert(0, vec![vec![(a, 1)]]).is_err());
+        assert!(convert(1, vec![]).is_err());
+        assert!(convert(1, vec![vec![], vec![]]).is_err());
+        assert!(convert(1, vec![vec![(b, 1), (a, 2)]]).is_err());
+        assert!(convert(1, vec![vec![(a, 1), (a, 2)]]).is_err());
+        if let Ok(bin) = usize::try_from(1u64 << 32) {
+            assert!(convert(1, vec![vec![(a, bin)]]).is_err());
+        }
+    }
 }
