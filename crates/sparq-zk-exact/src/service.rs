@@ -419,7 +419,8 @@ impl ReleaseSlot<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Acceptance {
     pub session: Digest,
-    /// Scoped value consumed in the same transaction as the challenge.
+    /// Scoped value consumed in the same transaction as the challenge, also
+    /// when the answer is false. Read `answer` before granting anything.
     pub pseudonym: Option<Digest>,
     pub answer: bool,
     pub select: Option<crate::Select>,
@@ -800,6 +801,7 @@ impl DirectoryStore<'_> {
         pseudonym: Option<Digest>,
     ) -> Result<()> {
         use std::fs::{File, OpenOptions};
+        use std::io::Write;
         let dir = File::open(self.path).map_err(|_| Error::Store)?;
         rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|_| Error::Store)?;
@@ -821,15 +823,20 @@ impl DirectoryStore<'_> {
             if challenge.try_exists().map_err(|_| Error::Store)? {
                 return Err(Error::Replay);
             }
-            // One name is an uncommitted reservation, reusable after a
-            // crash. Persist it before creating the second name. The one
-            // atomic link publishes both the challenge and nlink == 2.
+            // One name and no content is an uncommitted reservation, which
+            // is reusable after a crash. Persist it before creating the
+            // second name. The one atomic link publishes both the challenge
+            // and nlink == 2. The byte written after it keeps the pair spent
+            // if one of the two names is lost later.
             let reservation = self.path.join(format!("nym-{}", mb(&n)));
-            let marker = match create.open(&reservation) {
+            let mut marker = match create.open(&reservation) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let file = File::open(&reservation).map_err(|_| Error::Store)?;
-                    if file.metadata().map_err(|_| Error::Store)?.nlink() != 1 {
+                    let mut options = OpenOptions::new();
+                    let file = options.write(true).open(&reservation);
+                    let file = file.map_err(|_| Error::Store)?;
+                    let state = file.metadata().map_err(|_| Error::Store)?;
+                    if state.nlink() != 1 || state.len() != 0 {
                         return Err(Error::Replay);
                     }
                     file
@@ -841,7 +848,10 @@ impl DirectoryStore<'_> {
                 .and_then(|_| dir.sync_all())
                 .map_err(|_| Error::Store)?;
             std::fs::hard_link(&reservation, &challenge).map_err(conflict)?;
-            marker.sync_all().map_err(|_| Error::Store)?;
+            dir.sync_all()
+                .and_then(|_| marker.write_all(&[1]))
+                .and_then(|_| marker.sync_all())
+                .map_err(|_| Error::Store)?;
         } else {
             create
                 .open(challenge)

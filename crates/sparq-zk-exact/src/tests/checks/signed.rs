@@ -839,6 +839,38 @@ fn signed_subject_with_pinned_issuers_and_holder() {
 }
 
 #[test]
+fn signed_subject_with_a_pseudonym() {
+    let (rev, a) = list(1, URL, Revocation, MIN, &[0]);
+    let trees = [rev];
+    let keys = [keypair_from_seed(&[9; 32])];
+    let inputs = Inputs {
+        keys: &keys,
+        snapshots: &trees,
+        choose_use: Some(&|_, _| Some(0)),
+        ..Default::default()
+    };
+    let lists = signed(1, &[(0, &a)]).checks.signed_status.unwrap();
+    let mut req = request([1; 32]);
+    req.issuers.truncate(1);
+    req.checks.pseudonym = Some(Pseudonym {
+        label: "vote".into(),
+        uses: 1,
+    });
+    let req = req
+        .subject_age_signed("2009-05-23", INSTANT, lists)
+        .unwrap();
+    assert!(req.checks.holder_binding.is_none() && req.checks.pseudonym.is_some());
+    let shape = local(req.shape().unwrap());
+    for (index, valid_entry) in [(2, true), (0, false)] {
+        let doc = single(1, URL, index, "1990-01-01").document + &binding(9);
+        let c = Imported::import(&issue(1, &doc, times())).unwrap();
+        let plan = req.admit(req.verification_key).unwrap();
+        let p = Relation::select(&req, &plan, &[&c], &inputs);
+        assert_eq!(p.is_ok_and(|p| valid(&shape, p)), valid_entry, "{index}");
+    }
+}
+
+#[test]
 fn signed_status_with_a_compiled_query() {
     let (rev, _) = list(1, URL, Revocation, MIN, &[0]);
     let (susp, _) = list(1, URL, Suspension, MIN, &[4]);

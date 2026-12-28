@@ -244,8 +244,9 @@ impl Relation {
                 let index = choose(&req.domain, policy)
                     .filter(|i| *i < policy.uses)
                     .ok_or(Error::Refused)?;
+                let secret = zeroize::Zeroizing::new(key.0.into_bigint());
                 crate::pseudonym::Opening {
-                    secret: Fr::from_bigint(key.0.into_bigint()).ok_or(Error::Credential)?,
+                    secret: Fr::from_bigint(*secret).ok_or(Error::Credential)?,
                     index: index.into(),
                 }
             }

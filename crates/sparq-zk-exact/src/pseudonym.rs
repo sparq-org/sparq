@@ -12,6 +12,7 @@ use ark_relations::gr1cs::Result as Synthesis;
 use sha2::{Digest as _, Sha256};
 use sparq_merkle_suite::columns::limbs;
 use sparq_zk::poseidon2::hash;
+use zeroize::Zeroizing;
 
 const TAG: u64 = u64::from_be_bytes(*b"EXACTNY1");
 
@@ -52,6 +53,8 @@ impl Pseudonym {
     }
 }
 
+// Cleared on drop. The bits and the sponge state that the gadgets allocate
+// from it are not, beyond the assignment that the prover clears.
 #[derive(Clone, Default)]
 pub(crate) struct Opening {
     pub secret: Fr,
@@ -68,7 +71,8 @@ impl Drop for Opening {
 
 impl Opening {
     pub(crate) fn value(&self, [hi, lo]: [Fr; 2]) -> Fr {
-        hash(&[TAG.into(), self.secret, hi, lo, self.index])
+        let words = Zeroizing::new([TAG.into(), self.secret, hi, lo, self.index]);
+        hash(&*words)
     }
 
     // The same bits determine the integer hashed and the signed point. The

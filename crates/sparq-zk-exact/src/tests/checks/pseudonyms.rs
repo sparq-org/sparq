@@ -13,6 +13,10 @@ use serde_json::{json, Value};
 use sparq_merkle_suite::poseidon::field_bytes;
 use sparq_zk::sig::SecretKey;
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn scoped() -> Request {
     let mut r = request([1; 32]);
     r.checks.pseudonym = Some(Pseudonym {
@@ -51,6 +55,15 @@ fn policy_limits_and_scope_framing() {
             Fr::from(0xd243f6a5e8b6906b4800103f32c367dc_u128),
             Fr::from(0xf62f87807b15445185b7eae8ac64b6a0_u128),
         ]
+    );
+    // Another tag or word order would reset every pseudonym.
+    let opening = Opening {
+        secret: Fr::from(7),
+        index: Fr::from(1),
+    };
+    assert_eq!(
+        hex(&field_bytes(opening.value(policy.scope(&r.domain)))),
+        "2ede99029e33e488518c663fbbcef3d313059fd73d5b2c8432a137a3b087a379"
     );
     let mut changed = policy.clone();
     changed.label = policy.label[1..].into();
@@ -503,6 +516,20 @@ fn exchange_disclosure_and_differential() {
     let second = next.verify(&v, &last, &r.domain, &store).unwrap();
     assert_ne!(first.pseudonym, second.pseudonym);
     assert_eq!(second.session, [5; 32]);
+    // A false answer spends its pseudonym as well.
+    let temp = tempfile::tempdir().unwrap();
+    let store = DirectoryStore {
+        path: temp.path(),
+        clock: &|| 50,
+    };
+    let young = show(&incoming, &[4], 0).unwrap();
+    let refused = stored.verify(&v, &young, &r.domain, &store).unwrap();
+    assert!(!refused.answer && refused.pseudonym == first.pseudonym);
+    let retry = show(&next, &[0], 0).unwrap();
+    assert_eq!(
+        next.verify(&v, &retry, &r.domain, &store),
+        Err(Error::Replay)
+    );
 }
 
 #[test]
@@ -539,4 +566,13 @@ fn atomic_pair_and_ordinary_challenges_share_one_store() {
     });
     assert!(results.contains(&Ok(())) && results.contains(&Err(Error::Replay)));
     pair(if results[0].is_err() { 7 } else { 8 }, 6).unwrap();
+    // A pair stays spent if either of its names is lost.
+    let file = |prefix: &str, b: u8| {
+        let name = URL_SAFE_NO_PAD.encode([b; 32]);
+        temp.path().join(format!("{prefix}u{name}"))
+    };
+    std::fs::remove_file(file("", 1)).unwrap();
+    assert_eq!(pair(9, 2), Err(Error::Replay));
+    std::fs::remove_file(file("nym-", 3)).unwrap();
+    assert_eq!(pair(4, 10), Err(Error::Replay));
 }
