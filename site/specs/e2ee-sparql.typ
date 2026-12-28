@@ -42,6 +42,7 @@
 #let should = strong[SHOULD]
 #let may = strong[MAY]
 #let ng = "sparq-e2ee-ng"
+#let broker = "sparq-e2ee-ng-broker"
 
 #spec-head()
 
@@ -89,8 +90,9 @@ deterministic, order-revealing or homomorphic encryption, or sealed literals in 
 The key words #strong[MUST], #strong[MUST NOT], #strong[SHOULD] and #strong[MAY] are to be
 interpreted as described in #cite("RFC2119") and #cite("RFC8174") when, and only when, they appear
 in all capitals. Requirements are the numbered boxes and Annex A. A box marked #emph[Proposal]
-has no implementation in this repository; other boxes name the crate that implements them. These labels
-are the implementation status of this document.
+is not implemented in this repository, or only in part; other boxes name the crate that implements them.
+`sparq-e2ee-ng` is a library, so what such a box asks of an administrator or a user interface is left to
+the application. These labels are the implementation status of this document.
 
 #table(
   columns: 2,
@@ -150,7 +152,7 @@ encodings, labels and associated data.
   requires.
 ]
 
-#req("CORE-4", "proposal")[
+#req("CORE-4", ng)[
   @sec-annex-a fixes the limits that decide whether a record is valid. A decoder #must also enforce
   limits of its own on sizes before it allocates memory. Data that exceeds a local limit #must be
   treated as not processed yet and reported. It #mustnot be treated as invalid, because other clients
@@ -423,7 +425,7 @@ client seals with it.
 There is no capability for part of a branch. To share a part of a dataset, a client creates another
 branch.
 
-#req("BR-5", "proposal")[
+#req("BR-5", ng)[
   #strong[Authority.] Reading, publishing and administration #must use separate keys, and one
   capability #mustnot hold both a publishing key and an administration key. Every commit #must be
   signed by its author. A client #must reject a commit whose signature fails or whose author key is
@@ -432,7 +434,7 @@ branch.
   snapshot object by its root digest.
 ]
 
-#req("BR-6", "proposal")[
+#req("BR-6", ng)[
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's parents
   and all blocks of its operation object, unless `ED-5` skips that object. A commit whose root block
   opens under none of the read secrets that the client holds is unread, not rejected: the client #must
@@ -520,7 +522,7 @@ answer anyone who knows a topic, so a topic identifier is shared only with membe
   operation or snapshot object by the root digest that its commit names.
 ]
 
-#req("RL-2", "proposal")[
+#req("RL-2", broker)[
   A relay #must accept an announcement only if it is signed by a publisher key that the topic's
   administrator admitted. The three records #mustnot contain a repository or branch identifier.
   Clients #mustnot send a relay in clear anything beyond these records, the connection and peer
@@ -529,13 +531,13 @@ answer anyone who knows a topic, so a topic identifier is shared only with membe
   read secrets, so they stay in ciphertext.
 ]
 
-#req("RL-3", "proposal")[
+#req("RL-3", broker)[
   When a relay processes an epoch advance, it #must stop accepting announcements on the old topic and
   #must tell its subscribers that the topic is retired and which commit is the transition commit. It
   #mustnot name the new topic to them, because a removed member may be among them.
 ]
 
-#req("RL-4", "proposal")[
+#req("RL-4", broker)[
   A relay #mustnot offer a message that asks for a read secret, a private key or a query. It
   #mustnot claim that its answer to a synchronisation request is complete.
 ]
@@ -548,13 +550,13 @@ SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks ins
 
 == Boundary <sec-boundary>
 
-#req("ED-1", "proposal")[
+#req("ED-1", ng)[
   The plaintext of an operation object (kind 2) #must be the exact canonical octets of one
   `sparq-crdt-delta/1` envelope. A client #mustnot re-encode, reorder or normalise them, and #must
   pass the decrypted octets unchanged to the SPARQL-CRDT validation. It #mustnot use another merge rule.
 ]
 
-#req("ED-2", "proposal")[
+#req("ED-2", ng)[
   Field 8 of a commit that is not a transition commit #must be `sparq-crdt-delta/1`. The commit #must name
   one operation object, or none if it only merges its parents, publishes a snapshot or is the first commit
   of the branch. The `dataset` of every envelope and snapshot #must be the IRI formed from
@@ -563,7 +565,7 @@ SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks ins
   in clear in a message to a relay.
 ]
 
-#req("ED-3", "proposal")[
+#req("ED-3", ng)[
   The epoch of the branch and the membership epoch of SPARQL-CRDT are one counter. The `epoch` of an
   envelope or snapshot #must equal the epoch of the commit that names it. For the epoch check of
   `CRDT-WIRE-4`, the current membership epoch #must be the epoch of the commit being replayed.
@@ -591,13 +593,13 @@ This table shows what protects each part of Alice's delta:
 
 == Replay and admission <sec-admission>
 
-#req("ED-4", "proposal")[
+#req("ED-4", ng)[
   The dataset #must be a function of the set of valid commits received. Duplicates, delivery order and
   replays #mustnot change it. Valid commits with the same content digest (@sec-annex-a) are one commit,
   and the same envelope named by two commits is one envelope.
 ]
 
-#req("ED-5", "proposal")[
+#req("ED-5", ng)[
   A client #must skip an envelope that `CRDT-WIRE-4` or `CRDT-UPD-RETRY-1` requires to be rejected, that
   breaks `ED-2` or `ED-3`, or that exceeds a limit of @sec-annex-a. If it has no room for a valid
   envelope, `CORE-4` applies: it #must stop the replay there and report it, and #mustnot skip the
@@ -631,7 +633,7 @@ A new epoch begins with a transition commit. The administrator signs it. It carr
 transition record, belongs to the new epoch and is sealed under the new read secret. Its parents belong
 to the old epoch and mark the point at which that epoch is closed.
 
-#req("ED-6", "proposal")[
+#req("ED-6", ng)[
   All parents of a commit #must have the same epoch root, or all have none, and a commit that is not a
   transition commit #must belong to the epoch of its parents. Only commits of epoch 0, and a transition out
   of an empty epoch 0, #may have no parents. Once a client holds a transition commit that counts,
@@ -640,7 +642,7 @@ to the old epoch and mark the point at which that epoch is closed.
   epoch root.
 ]
 
-#req("ED-7", "proposal")[
+#req("ED-7", ng)[
   Two valid transition commits compete exactly if their parents have the same epoch root, or if neither
   has a parent with an epoch root. Of competing transition commits, the one with the smallest content
   digest counts; the others and all their descendants do not. A client #must decide this for the oldest
@@ -653,7 +655,7 @@ A member who holds only the read secret of the other transition cannot open the 
 it. The administrator should also start another epoch, because the other transition may have been meant to
 remove someone.
 
-#req("ED-8", "proposal")[
+#req("ED-8", ng)[
   When commits that a client has counted no longer count, the client #must compute the dataset again from
   those that do. If it has deleted data that it needs for this, it #must rebuild the branch from a
   snapshot or the full history, and report that.
@@ -896,8 +898,8 @@ member's topics through the connection, account, administrator key and publisher
 = E2EE-NG wire binding <sec-annex-a>
 
 This annex is normative for the core and for Profile BR. Its encodings are those of version 0 of
-`sparq-e2ee-ng`, whose golden vectors are in `crates/sparq-e2ee-ng/tests/vectors.rs`. The content digest, the
-snapshot record, the fixed limits, and every rule that needs more than one record are proposals.
+`sparq-e2ee-ng`, whose golden vectors are in `crates/sparq-e2ee-ng/tests/vectors.rs`. The crate implements
+the annex; the limits on an envelope need its feature `crdt`.
 
 == Encoding
 
@@ -1009,7 +1011,8 @@ SHA-256 digest of the child's canonical block. The root digest is that digest fo
 
 Octets count as a `block` only if they satisfy the CDDL above, the rules of encoding and the fixed limits on
 maps, arrays and levels, name the suite of this annex, and contain no string longer than 4194320 octets. Any
-other octets match no digest, so that block has not been received (`BR-6`).
+other octets match no digest, so that block has not been received (`BR-6`). A sender #mustnot put negative
+keys into a block. A receiver ignores them, but a relay may refuse the block.
 
 An object is a tree of blocks. The root is an inner block, and the leaves, taken in the order in which
 the nodes list them, hold consecutive parts of the plaintext. A receiver #must check that

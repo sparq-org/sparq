@@ -33,10 +33,13 @@ test("requirement ids are unique, and every id the text mentions is defined", ()
 });
 
 test("an implemented requirement names an existing crate", () => {
-  assert.match(e2ee, /#let ng = "sparq-e2ee-ng"/);
-  assert.ok(existsSync(join(SITE, "..", "crates", "sparq-e2ee-ng", "Cargo.toml")));
+  const crates = { ng: "sparq-e2ee-ng", broker: "sparq-e2ee-ng-broker" };
+  for (const [name, crate] of Object.entries(crates)) {
+    assert.ok(e2ee.includes(`#let ${name} = "${crate}"`));
+    assert.ok(existsSync(join(SITE, "..", "crates", crate, "Cargo.toml")));
+  }
   const states = [...e2ee.matchAll(/#req\("[A-Z0-9-]+", ([^)]+)\)\[/g)].map((m) => m[1]);
-  for (const s of states) assert.ok(s === '"proposal"' || s === "ng", `unknown state ${s}`);
+  for (const s of states) assert.ok(s === '"proposal"' || s in crates, `unknown state ${s}`);
 });
 
 test("the encryption spec states its limits", () => {

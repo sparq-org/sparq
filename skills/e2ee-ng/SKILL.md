@@ -301,7 +301,7 @@ let sealed = draft.seal(&k_read, &publisher)?;
   `conflicting_transitions()` or if the commit had already counted.
 - **An odd object is not a malformed one.** A larger padding class than needed, padding that is
   not zero, and any order of positions are accepted on every replica. Do not add checks of your
-  own: they would make replicas differ. Design record §8.3 lists the ones that are made.
+  own: they would make replicas differ. Annex A of `site/specs/e2ee-sparql.typ` is the full list.
 - **Skipped is not rejected.** A commit whose payload cannot be read or is refused by
   the state still counts, with its descendants, and changes nothing
   (`Materialized::skipped`).

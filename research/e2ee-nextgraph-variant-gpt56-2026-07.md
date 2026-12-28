@@ -4,8 +4,8 @@
 
 **Status:** design and embedded specification draft, partly implemented as an opt-in,
 research-grade crate, `crates/sparq-e2ee-ng`: the `capability`, `envelope`, `object`,
-`epoch` and `broker_protocol` modules (§4, §8.2–§8.4), with the broker itself in
-`crates/sparq-e2ee-ng-broker`. None of it has been externally reviewed (`sq-qhy4`).
+`epoch`, `broker_protocol`, `repo` and `crdt` modules (§4, §6, §8.2–§8.4), with the broker
+itself in `crates/sparq-e2ee-ng-broker`. None of it has been externally reviewed (`sq-qhy4`).
 **Date:** 2026-07-11.
 **Program:** `sq-tag1q`. This is a complementary design to the client-only survey in
 [`e2ee-queryable-options.md`](./e2ee-queryable-options.md), not a claim about shipped
@@ -14,7 +14,9 @@ sparq or NextGraph compatibility.
 > **Reconciled 2026-07-26 (sq-1vbdy).** The "NG profile" below is **not a rival profile**:
 > it is the **v0 wire binding** of the canonical **Profile BR** framed in
 > [`e2ee-queryable-nextgraph-variant-2026-07.md`](./e2ee-queryable-nextgraph-variant-2026-07.md).
-> §4, §5, §6 and §8 are canonical as that binding; §8.3's `"or-set-quads-v0"` CRDT token is
+> §4, §5, §6 and §8 are canonical as that binding, except that
+> [`e2ee-sparql.typ`](../site/specs/e2ee-sparql.typ) is now the specification of the records in
+> §8.2 and §8.3. §8.3's first CRDT token, `"or-set-quads-v0"`, was
 > **superseded** by the frozen `sparq-crdt-delta/1` format of
 > [`sparql-crdt-gpt56-2026-07.md`](./sparql-crdt-gpt56-2026-07.md) / `site/specs/sparql-crdt.typ`
 > — the E2EE layer defines no CRDT of its own. See the contradiction ledger and the
@@ -289,8 +291,9 @@ unsigned unless stated; byte strings have the exact lengths below. Unknown manda
 fields cause rejection; extension keys are negative integers and are ignored unless a
 negotiated extension says otherwise. A decoder compares the full 64-bit value of each declared
 length and count with its limit, so the outcome does not depend on the platform's
-integer width. Maximum message/block sizes are deployment limits
-advertised by `HelloAck`, never assumed from NextGraph's limits.
+integer width. Maximum message sizes are deployment limits advertised by `HelloAck`, never
+assumed from NextGraph's limits. The limits on commits and operations are not: they decide
+which commits count and what they change, so they are fixed (§8.3).
 
 Implementations MUST provide algorithm agility. v0 suite names are placeholders pending
 external review: `AEAD-256`, `KDF-256`, `SIG-256`, and `WRAP-256`. A deployment MUST bind
@@ -482,17 +485,18 @@ The decrypted root object is:
   1: 0, 2: h'<repo id>', 3: h'<branch id>', 4: uint,
   5: [h'<parent commit id>', ...],
   6: h'<author public-key id>', 7: uint, / logical clock /
-  8: "or-set-quads-v0",
+  8: "sparq-crdt-delta/1",      / or the token of an epoch transition /
   9: [h'<operation-object root>', ...],
   10: h'<snapshot root>' / optional /,
   11: h'<author signature over fields 1..10>'
 }
 ```
 
-`CommitId = SHA-256(canonical encrypted root envelope)`. Signatures bind the plaintext commit
-fields and the root block ID. Implementations reject nonce reuse, duplicate `(object, chunk)`
-positions, a chunk index not below the chunk count, a key commitment that is not the reader's,
-wrong associated data, invalid signatures, unknown epochs, or missing causal parents after repair.
+`CommitId = SHA-256(canonical encrypted root envelope)`. The author's signature binds the
+plaintext fields 1 to 10, and so not the commit's own root block. Implementations reject nonce
+reuse, duplicate `(object, chunk)` positions, a chunk index not below the chunk count, a key
+commitment that is not the reader's, wrong associated data, invalid signatures, unknown epochs, or
+missing causal parents after repair.
 
 An epoch-transition commit additionally carries this record, for members only:
 
@@ -514,33 +518,29 @@ not in the record. The admin MUST compute field 11 from the secret it will distr
 check it before signing: members refuse any other secret. A member that receives it MUST
 check the record's admin signature and this digest before using it.
 
-As built (`sparq_e2ee_ng::repo`, #2685):
+**Which commits count, and what they change.** `sparq_e2ee_ng::repo` (#2685) decides this, and
+all replicas must decide it alike. So there is one list of the rules, and it is not here:
+**Annex A of [`e2ee-sparql.typ`](../site/specs/e2ee-sparql.typ)**, with `BR-5`, `BR-6` and `ED-1`
+to `ED-8` of the same document. It has every size limit, the checks on objects and signatures, the
+clock rule, the content tokens and the digest that decides between competing transitions. This
+record only keeps the reasons:
 
-- Field 8 names what field 9 holds: `sparq-crdt-delta/1` for at most one CRDT delta
-  envelope, or `urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for one
-  transition record. Any other token is invalid.
-- An operation object that cannot be read, or that the CRDT refuses, does not
-  invalidate its commit. The commit counts and changes nothing, on every replica, so
-  that a publisher cannot cut off the commits others built on top. An unreadable
-  transition record does invalidate its commit.
-- A transition is a commit of the new epoch, signed by the admin, whose parents close
-  the old epoch. Of competing transitions the smallest digest of the signed fields wins.
-- A commit and the objects it names are read under the secret whose digest is in the
-  transition record its epoch starts with or, for epoch 0, in the grants. Anyone who can
-  read a commit can seal its commit object again, which gives a new `CommitId`. A copy
-  that opens under another secret is rejected, for its own id only.
-- Whether an object can be read decides what its commit changes, so all receivers make the
-  same checks. The declared padding class must match and be one of the eight. The root has
-  position 0, and an object has 2 to 512 blocks. Its tree has at most 64 levels, and each node
-  is one level below its parent and has at least one child. Every position is below the block
-  count, and every block and position is used once. A link matches the child's block ID, object
-  ID, position, count and digest, and field 4 of a node is the length of the plaintext below
-  it. Nodes and both records have at most 64 entries in a map, 4096 elements in an array, and
-  ignored values nested 16 deep. Receivers accept everything else: a larger padding class than
-  needed, any content of the padding, and any order of positions are the sender's choice.
-- RFC 8032 leaves open which unusual signatures are valid. Here `S` MUST be below the group
-  order, neither `R` nor the public key may have small order, and `[S]B - [k]A` MUST encode to
-  `R`, without a cofactor. The golden vectors have two signatures that this refuses.
+- **An operation that cannot be read does not invalidate its commit.** The commit counts and
+  changes nothing, so a publisher cannot cut off the commits others built on top. An unreadable
+  transition record does invalidate its commit, because nothing else defines the new epoch.
+- **A transition closes the old epoch at its parents.** A removed publisher's key is then useless
+  for new history. Of competing transitions the smallest digest of the signed fields wins. This
+  needs no clock and no relay.
+- **A commit is read under the secret that the admin signed for its epoch.** Anyone who can read
+  a commit can seal its commit object again, under any secret, which gives a new `CommitId`. So a
+  copy under another secret is rejected for its own id only.
+- **The checks on an object are a closed list.** Whether an object can be read decides what its
+  commit changes. If one receiver refused an odd padding class that another accepts, their
+  datasets would differ for good, and nothing would report it.
+- **The limits in the list are part of the format**, for the same reason. Any other limit is local
+  and means "not processed yet".
+- **The signature check is exact**, because RFC 8032 leaves open which unusual signatures are
+  valid. The golden vectors have two that must be refused.
 
 ### 8.4 Client/broker messages
 

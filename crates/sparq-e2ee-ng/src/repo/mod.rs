@@ -10,7 +10,8 @@
 //! ## Which commits count
 //!
 //! The answer is a function of the *set* of admitted commits, never of their
-//! arrival order.
+//! arrival order. These are the main rules. The complete list, with every limit,
+//! is Annex A of `site/specs/e2ee-sparql.typ`.
 //!
 //! * A commit is signed by a publisher of its epoch. Its parents are in the same
 //!   epoch, and its clock is one more than the largest clock among them. Only
