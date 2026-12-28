@@ -424,10 +424,10 @@ impl Program {
         )
         .expect("empty bag")
     }
-    /// The result of a query that reads no signed input. The factor only has
-    /// to differ from zero then.
+    /// The result of a query that reads no signed input. Any factor does that
+    /// keeps the identities of different terms apart.
     pub fn evaluate_public(&self) -> Result<(bool, Release)> {
-        self.evaluate(&[], Fr::from(1))
+        self.evaluate(&[], crate::statement::dataset(&[], 0))
     }
     /// `factor` is the dataset digest, as in [`Self::enforce`].
     pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
@@ -687,7 +687,7 @@ impl Program {
                                 kinds += Wire::from(cell.is(BLANK)?) * digit(column);
                             }
                             let iri = Wire::from(cell.is(IRI)?);
-                            ids.push(&cell.id - &iri * db.iri_scope());
+                            ids.push(db.unscoped(&cell, &iri));
                             kinds += iri * (digit(column) + digit(column));
                         }
                     }

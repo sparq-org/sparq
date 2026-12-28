@@ -11,15 +11,17 @@ use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};
 
 const KEY: &str = "https://w3id.org/security#publicKeyMultibase";
 
-/// Which kind of resource a signed cell names, as a multiple of the scope
-/// factor that [`Database::scope`] adds to its identity.
+/// Which kind of resource a signed cell names. It decides what
+/// [`Database::scope`] adds to the identity of the cell.
 pub(super) enum Sort {
     /// Literals keep the signed identity.
     Literal,
     /// An IRI in every used row.
     Iri,
-    /// Decided by the signed kind. The multiple of an unused row is zero.
-    Mixed(Wire),
+    /// An IRI or a blank node in every used row, by the signed kind.
+    Resource { iri: Wire, blank: Wire },
+    /// Any term. Both words are zero for a literal and in an unused row.
+    Mixed { iri: Wire, blank: Wire },
 }
 
 fn require(when: &Bit, valid: Bit) -> Result<()> {
@@ -58,7 +60,7 @@ pub(super) fn row(
     page: usize,
     w: &[Wire],
     on: &Bit,
-    (index, slots): (usize, usize),
+    slots: usize,
     values: bool,
 ) -> Result<[Sort; 2]> {
     let used = Wire::from(on.clone());
@@ -68,9 +70,6 @@ pub(super) fn row(
     let name = named(page);
     let iris = name.is_some_and(ground) || ordered_subject(page, profile);
     let quantities = name.is_some_and(|name| quantity(name, profile));
-    let mixed = |iri: Bit, blank: Wire| {
-        Sort::Mixed(Wire::from(iri) * Fr::from(IRI_SCOPE) + blank * Fr::from(index as u64 + 1))
-    };
 
     // Each equation below also clears the field of an unused row.
     let subject = if iris {
@@ -80,7 +79,8 @@ pub(super) fn row(
         let iri = w[1].is_eq(&constant(IRI))?;
         let blank = &used - Wire::from(iri.clone());
         (&w[1] - &used * Fr::from(IRI) - &blank * Fr::from(BLANK - IRI)).require_zero()?;
-        mixed(iri, blank)
+        let iri = iri.into();
+        Sort::Resource { iri, blank }
     };
     if let Some(name) = name {
         (&w[2] - &used * iri(name).id.value()?).require_zero()?;
@@ -156,7 +156,13 @@ pub(super) fn row(
             } else {
                 kind(BLANK)?.into()
             };
-            mixed(kind(IRI)?, blank)
+            // Several credentials tell an IRI by its kind alone.
+            let iri = if slots > 1 {
+                constant(0)
+            } else {
+                kind(IRI)?.into()
+            };
+            Sort::Mixed { iri, blank }
         }
     };
     Ok([subject, object])
@@ -169,7 +175,7 @@ mod tests {
     use sparq_merkle_suite::columns::{NUMERIC_SCHEMA, WIDE_SCHEMA};
 
     fn accepts(profile: u64, page: usize, raw: [Fr; 6]) -> bool {
-        let run = |w: &[Wire], on: &Bit| row(profile, page, w, on, (0, 4), true).is_ok();
+        let run = |w: &[Wire], on: &Bit| row(profile, page, w, on, 4, true).is_ok();
         let cs = ConstraintSystem::new_ref();
         let w = raw
             .into_iter()

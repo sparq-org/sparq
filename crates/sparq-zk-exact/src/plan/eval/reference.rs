@@ -10,6 +10,11 @@ pub(in crate::plan) struct Reference {
 }
 
 impl Reference {
+    /// Words that fix the two signed ones.
+    pub(super) fn words(&self) -> Vec<Wire> {
+        let suffix = std::iter::once(&self.suffix);
+        self.selectors.iter().chain(suffix).cloned().collect()
+    }
     pub(in crate::plan) fn matches(&self, candidates: &[Wire]) -> Result<Bit> {
         let expected = self
             .selectors

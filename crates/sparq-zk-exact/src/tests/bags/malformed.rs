@@ -1,6 +1,7 @@
 //! Issuers sign arbitrary tables. Such rows may be odd terms, but they never
 //! pass for unused rows, unbound cells or terms of another credential.
 use super::*;
+use ark_ff::{BigInteger, PrimeField};
 use oxrdf::{Literal, NamedNode};
 use sparq_merkle_suite::columns::table::{encode, Table, BLANK, IRI, STRING};
 
@@ -30,6 +31,7 @@ fn answer(q: &str, wallet: &[&Imported]) -> bool {
 
 const CATEGORY: usize = 4;
 const ACCOUNT: usize = 1;
+const NAME: usize = 5;
 
 #[test]
 fn an_unused_row_never_joins_a_group() {
@@ -109,6 +111,71 @@ fn a_blank_node_stays_inside_its_credential() {
         "ASK { ?x :amount ?v . ?x :category ?c }",
         &[&regular, &c]
     ));
+}
+
+#[test]
+fn an_identity_covers_the_value() {
+    let fact = |s: &str, v: u32| {
+        format!("<urn:{s}> <urn:payments:amount> \"{v}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+    };
+    const AMOUNT: usize = 2;
+    let regular = Imported::import(&credential(1, &fact("x", 50))).unwrap();
+    let fifty = regular.table().pages[AMOUNT][0][3];
+    let sum = |distinct: &str, n: u32| {
+        format!("ASK {{ {{ SELECT (SUM(?v) AS ?t) {{ {{ SELECT {distinct} {{ ?s :amount ?v }} }} }} }} FILTER(?t = {n}) }}")
+    };
+    for (subject, what) in [("x", "?s ?v"), ("y", "DISTINCT ?v")] {
+        let c = forge(2, &fact(subject, 7), |t| {
+            t.pages[AMOUNT][0][3] = fifty;
+            t.pages[AMOUNT][0][5] = 0.into();
+        });
+        for wallet in [[&regular, &c], [&c, &regular]] {
+            assert!(answer(&sum(what, 50), &wallet));
+        }
+        let joined = "ASK { ?s :amount ?v . ?t :amount ?w FILTER(sameTerm(?v, ?w) && ?v != ?w) }";
+        assert!(!answer(joined, &[&regular, &c]));
+    }
+}
+
+// Names of one issuer that climb once around the field. Each sorts a little
+// after the one before, and the last one is a regular early name.
+#[test]
+fn a_climb_does_not_hide_the_last_name() {
+    // A full page. The licence has one name of its own. An unused row would
+    // stop the climb, because its key is zero.
+    const EACH: u64 = 16;
+    let name = |s: &str| encode(&Literal::new_simple_literal(s).into()).unwrap();
+    let (late, early) = (name("t"), name("c"));
+    let fact = |s: u64, n: &str| format!("<urn:s{s}> <https://schema.org/name> \"{n}\" .\n");
+    let regular = Imported::import(&credential(1, &fact(0, "t"))).unwrap();
+    // The size of the field over the number of steps, rounded down.
+    let steps = Fr::from(2 * EACH);
+    let step = (1..2 * EACH)
+        .map(|rest| -Fr::from(rest) / steps)
+        .find(|step| step.into_bigint().num_bits() <= 249)
+        .unwrap();
+    let [first, second] = [0, EACH].map(|start| {
+        let facts = (1..EACH).map(|s| fact(start + s, "d")).collect::<String>();
+        forge(2, &facts, |t| {
+            for (k, row) in (start + 1..=start + EACH).zip(&mut t.pages[NAME]) {
+                row[5] = late[2] + step * Fr::from(k);
+                if k == 2 * EACH {
+                    row[3..6].copy_from_slice(&early);
+                }
+            }
+        })
+    });
+    let q = |n: &str| {
+        format!("ASK {{ {{ SELECT (?n AS ?m) {{ ?s <https://schema.org/name> ?n }} ORDER BY DESC(?n) LIMIT 1 }} FILTER(?m = \"{n}\") }}")
+    };
+    let honest = Imported::import(&credential(2, &fact(1, "c"))).unwrap();
+    assert!(answer(&q("t"), &[&regular, &honest]));
+    let r = req(&q("c"), 3);
+    let plan = r.admit(r.verification_key).unwrap();
+    let wallet = [&regular, &first, &second];
+    let hidden = Relation::select(&r, &plan, &wallet, &Inputs::default())
+        .is_ok_and(|p| valid(&local(r.shape().unwrap()), p.clone()) && p.statement.answer);
+    assert!(!hidden);
 }
 
 #[test]

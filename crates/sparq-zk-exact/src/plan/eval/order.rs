@@ -44,8 +44,22 @@ pub(super) fn key(x: &Cell, live: &Bit, scope: &Wire) -> Result<Wire> {
     live.select(&v, &constant(0))
 }
 impl Database {
+    /// Bound the comparison value of a row that can become an extreme. The row
+    /// checks bound the signed values of numbers only. A running extreme passes
+    /// on by less than 2^249 at a time, so it takes 25 steps to go once around
+    /// the field and past the value of another issuer. Up to 25 rows, one of
+    /// them honest, allow 24 steps. More rows need this check. Without scopes
+    /// there is no other issuer. A full rank needs no check: a cycle of three
+    /// rows would have to add up to the field size.
+    pub(super) fn extreme(&self, x: &Cell, live: &Bit, rows: usize) -> Result<()> {
+        if self.powers.is_some() && rows > 25 {
+            let value = live.select(&x.value, &constant(0))?;
+            let _ = (value + Fr::from(1u128 << 125)).bounded_bits(126)?;
+        }
+        Ok(())
+    }
     /// The sort tuple of every row. Descending keys are negated, so smaller
-    /// tuples always come first.
+    /// tuples always come first. Only a `first` row is an extreme.
     fn tuples(
         &self,
         rows: &[Row],
@@ -53,6 +67,7 @@ impl Database {
         source: &Node,
         outer: &Row,
         graph: Option<usize>,
+        first: bool,
     ) -> Result<Vec<Vec<Wire>>> {
         let mut data = vec![];
         for (i, row) in rows.iter().enumerate() {
@@ -65,7 +80,11 @@ impl Database {
                 {
                     all[i].clone()
                 } else {
-                    vec![key(&self.expr(e, &r, graph)?, &r.live, &self.iri_scope())?]
+                    let x = self.expr(e, &r, graph)?;
+                    if first {
+                        self.extreme(&x, &r.live, rows.len())?;
+                    }
+                    vec![key(&x, &r.live, &self.iri_scope())?]
                 };
                 tuple.extend(
                     words
@@ -85,7 +104,7 @@ impl Database {
         outer: &Row,
         graph: Option<usize>,
     ) -> Result<()> {
-        let data = self.tuples(rows, keys, source, outer, graph)?;
+        let data = self.tuples(rows, keys, source, outer, graph, false)?;
         // VALUES has a public encounter order. In an equal-key pair j
         // precedes i, including when a hidden key is later projected away.
         let shared = (!source.inline_order()).then_some(data.first().map_or(0, Vec::len));
@@ -115,7 +134,7 @@ impl Database {
             _ => return Ok(None),
         };
         let mut rows = self.eval(source, outer, graph)?;
-        let mut data = self.tuples(&rows, keys, source, outer, graph)?;
+        let mut data = self.tuples(&rows, keys, source, outer, graph, false)?;
         let shared =
             (!refine && !source.inline_order()).then_some(data.first().map_or(0, Vec::len));
         for (tuple, scan) in data.iter_mut().zip(self.scan_keys(scan)) {
@@ -147,7 +166,7 @@ impl Database {
         for row in &mut rows {
             row.order = constant(0);
         }
-        let mut data = self.tuples(&rows, keys, source, outer, graph)?;
+        let mut data = self.tuples(&rows, keys, source, outer, graph, true)?;
         if let Some(scan) = scan {
             for (tuple, scan) in data.iter_mut().zip(self.scan_keys(scan)) {
                 tuple.extend(scan);
@@ -360,6 +379,26 @@ pub(super) fn ranks(
 mod tests {
     use super::*;
     use ark_relations::gr1cs::ConstraintSystem;
+
+    #[test]
+    fn a_long_running_extreme_is_in_range() {
+        let accepts = |rows: usize, power: u64| {
+            let cs = ConstraintSystem::<Fr>::new_ref();
+            let db = Database {
+                powers: Some([constant(3), constant(9), constant(27)]),
+                ..Default::default()
+            };
+            let value = alloc(&cs, Fr::from(2).pow([power])).unwrap();
+            let x = Cell {
+                value,
+                ..Cell::empty()
+            };
+            db.extreme(&x, &Bit::TRUE, rows).unwrap();
+            cs.is_satisfied().unwrap()
+        };
+        assert!(accepts(25, 200) && accepts(26, 124));
+        assert!(!accepts(26, 125) && !accepts(26, 200));
+    }
 
     #[test]
     fn the_first_difference_decides_and_is_unique() {

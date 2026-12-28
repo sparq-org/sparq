@@ -501,8 +501,8 @@ fn ordered_program_matrices_match_the_profile() {
             4,
             64,
             [
-                209, 119, 254, 111, 165, 134, 238, 67, 142, 16, 121, 115, 179, 20, 172, 236, 50,
-                240, 39, 18, 136, 56, 70, 164, 104, 179, 211, 79, 220, 59, 212, 253,
+                84, 40, 141, 90, 197, 5, 18, 101, 217, 248, 123, 125, 231, 201, 231, 162, 74, 143,
+                108, 42, 6, 20, 112, 172, 93, 226, 205, 249, 208, 148, 2, 111,
             ],
         ),
     ] {
@@ -516,6 +516,20 @@ fn ordered_program_matrices_match_the_profile() {
         want.push(digest);
     }
     assert_eq!(got, want);
+}
+
+// The matrices of a template with a minted node as object.
+#[test]
+fn a_minted_object_keeps_its_matrices() {
+    let r = req("CONSTRUCT { ?s :of _:b } WHERE { ?s :amount ?v }", 1);
+    let digest = crate::artifacts::raw_matrix_digest(r.shape().unwrap());
+    assert_eq!(
+        digest,
+        [
+            130, 224, 1, 163, 98, 145, 170, 157, 16, 132, 69, 71, 169, 116, 49, 106, 150, 89, 124,
+            59, 251, 208, 140, 200, 8, 69, 108, 202, 76, 188, 19, 254
+        ]
+    );
 }
 
 #[test]
