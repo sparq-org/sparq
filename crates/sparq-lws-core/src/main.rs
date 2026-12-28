@@ -1000,7 +1000,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = stopping.send(());
                 });
                 // axum waits without limit for connections that are still busy, so apply the TLS
-                // path's limit here. The connections left behind end with the process.
+                // path's limit here. It runs each connection in its own task, which dropping
+                // `serve` does not stop: an abandoned request runs on, also during the final
+                // compaction, until the process exits.
                 tokio::select! {
                     served = async { serve.await } => served?,
                     () = async {

@@ -333,8 +333,8 @@ With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, 
 
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
-and wait for exit status zero: shutdown has drained requests and completed
-compaction. Then archive the **whole** data directory, including `format.json`,
+and wait for exit status zero: requests have drained or were abandoned after ten
+seconds, and shutdown compaction has completed. Then archive the **whole** data directory, including `format.json`,
 `index/`, `blobs/` and the advisory lock files (harmless to copy).
 
 Restore by unpacking into an **empty** directory and starting the server with

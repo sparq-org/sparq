@@ -125,13 +125,14 @@ journals stay in use. After each skipped or failed attempt in a row the server w
 twice as long before the next check, up to one hour. A platform that cannot report
 free space relies on that cleanup and delay alone.
 
-SIGTERM or Ctrl-C stops accepting and gives open requests ten seconds to finish. A
-connection still busy then, such as a client that has stopped reading its response, is
-abandoned so that it cannot hold up the steps below. Allow more than that, plus time for
-compaction, in an orchestrator's stop timeout. The server stops WAL
-monitoring and the periodic reconciler and ends re-encryption before its next body or
-blob cleanup, before `EmbeddedSparqClient::compact()` runs on the embedded
-actor for a directory-backed index. Successful compaction empties its journals;
+SIGTERM or Ctrl-C stops accepting and gives open TCP requests ten seconds to finish.
+HTTP/3 connections close at once. A TCP connection still busy after that time, such as a
+client that has stopped reading its response, is abandoned so that it cannot hold up the
+steps below. Allow more than that, plus time for compaction, in an orchestrator's stop
+timeout. The server stops WAL monitoring and the periodic reconciler and ends
+re-encryption before its next body or blob cleanup, before
+`EmbeddedSparqClient::compact()` runs on the embedded actor for a directory-backed
+index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
 
@@ -272,8 +273,9 @@ The format upgrade preserves an object backend's recorded backend and URL.
 ### Make an offline backup
 
 1. Send SIGTERM to the server and **wait for the process to exit successfully**.
-   Exit status zero means requests have drained, the reconciler has stopped and
-   shutdown compaction has completed. Sending the signal alone is insufficient.
+   Exit status zero means requests have drained or were abandoned after ten seconds,
+   the reconciler has stopped and shutdown compaction has completed. Sending the
+   signal alone is insufficient.
    Run `wait` in the shell that owns the server process, or use the service
    manager's stop-and-wait operation and inspect the exit status.
 2. With the server stopped, archive the **whole data directory**, including
