@@ -95,12 +95,14 @@ pub(super) fn large_sum(points: &[Point], scalars: &[Scalar]) -> Option<Point> {
     Some(fork(g1::sum(&terms)))
 }
 
-/// An issuer key in the second source group, never the identity, with its
-/// encoding, which is the only one of the point.
+/// An issuer key in the second source group, never the identity, as its
+/// encoding, which is the only one of the point, and the lines of its Miller
+/// loop. The guest never frees memory, so the lines are leaked to keep the
+/// key a copy type.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Key {
     bytes: [u8; 96],
-    point: pairing::G2,
+    lines: &'static [pairing::Line],
 }
 
 impl PartialEq for Key {
@@ -118,10 +120,10 @@ impl Key {
     }
 
     pub(crate) fn from_bytes(bytes: &[u8; 96]) -> Option<Self> {
-        let point = points::g2(bytes)?;
+        let lines = points::g2(bytes)?;
         Some(Self {
             bytes: *bytes,
-            point,
+            lines: lines.leak(),
         })
     }
 
@@ -132,17 +134,10 @@ impl Key {
 
 /// Whether the product of e(a, key) over all pairs equals e(b, generator).
 pub(crate) fn pairings(pairs: &[(Key, Point)], b: &Point) -> bool {
-    let keys: Option<Vec<_>> = pairs
-        .iter()
-        .map(|(key, _)| pairing::lines(&key.point))
-        .collect();
-    let Some(keys) = keys else {
-        return false;
-    };
     let points: Vec<_> = pairs.iter().map(|(_, a)| *a).chain([-b]).collect();
-    let lines = keys
+    let lines = pairs
         .iter()
-        .map(Vec::as_slice)
+        .map(|(key, _)| key.lines)
         .chain([generator::GENERATOR.as_slice()]);
     // The identity pairs to one.
     let terms: Vec<_> = normalize(&points)

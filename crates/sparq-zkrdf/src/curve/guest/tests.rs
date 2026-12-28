@@ -311,10 +311,21 @@ fn exceptional_points_are_refused() {
 #[test]
 fn keys_decode_like_bls12_381() {
     let key = |bytes: &[u8; 96]| {
-        let own = super::Key::from_bytes(bytes).map(|key| key.to_bytes());
+        let own = super::Key::from_bytes(bytes);
         let other = Option::<G2Affine>::from(G2Affine::from_compressed(bytes));
         let other = other.filter(|p| !bool::from(p.is_identity()));
-        assert_eq!(own, other.map(|p| p.to_compressed()), "{bytes:02x?}");
+        let bytes_of = own.map(|key| key.to_bytes());
+        assert_eq!(bytes_of, other.map(|p| p.to_compressed()), "{bytes:02x?}");
+        if let (Some(own), Some(other)) = (own, other) {
+            let lines = pairing::lines(&g2(&other)).unwrap();
+            let canonical = |lines: &[pairing::Line]| {
+                lines
+                    .iter()
+                    .map(pairing::Line::canonical)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(canonical(own.lines), canonical(&lines));
+        }
         own.is_some()
     };
     for _ in 0..4 {

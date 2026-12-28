@@ -1,6 +1,6 @@
 //! Decoding of compressed points, with the checks of `bls12_381`.
 use super::field::{Fp, Fp2};
-use super::pairing::{self, G2};
+use super::pairing::{self, Line, G2};
 
 // The coefficient 4 (u + 1) of the twist.
 const B2: Fp2 = {
@@ -22,8 +22,9 @@ const PSI: [Fp2; 2] = [
 ];
 
 /// A compressed point of the second group other than the identity: x with
-/// the flags of compression and of the larger y, and a subgroup check.
-pub(crate) fn g2(bytes: &[u8; 96]) -> Option<G2> {
+/// the flags of compression and of the larger y, and a subgroup check. The
+/// lines of its Miller loop come out of the check.
+pub(crate) fn g2(bytes: &[u8; 96]) -> Option<Vec<Line>> {
     let flags = bytes[0] >> 5;
     if flags & 0b110 != 0b100 {
         return None;
@@ -36,8 +37,7 @@ pub(crate) fn g2(bytes: &[u8; 96]) -> Option<G2> {
     if y.is_large() != (flags & 1 == 1) {
         y = y.neg();
     }
-    let point = G2 { x, y };
-    in_group(&point).then_some(point)
+    lines_in_group(&G2 { x, y })
 }
 
 /// Whether psi(Q) = [x] Q, the test of Scott, "A note on group membership
@@ -45,13 +45,12 @@ pub(crate) fn g2(bytes: &[u8; 96]) -> Option<G2> {
 /// 2021/1130, section 4, which El Housni, Guillevic and Piellard prove
 /// complete for this curve in "Co-factor clearing and subgroup membership
 /// testing on pairing-friendly curves", ePrint 2022/352.
-fn in_group(q: &G2) -> bool {
+fn lines_in_group(q: &G2) -> Option<Vec<Line>> {
     // The walk fails only for points outside the group.
-    let Some((_, t)) = pairing::walk(q) else {
-        return false;
-    };
+    let (lines, t) = pairing::walk(q)?;
     // x is negative, so [x] Q = (t.x, -t.y).
     let x = q.x.conjugate().mul(&PSI[0]);
     let y = q.y.conjugate().mul(&PSI[1]);
-    x.canonical() == t.x.canonical() && y.canonical() == t.y.neg().canonical()
+    let in_group = x.canonical() == t.x.canonical() && y.canonical() == t.y.neg().canonical();
+    in_group.then_some(lines)
 }
