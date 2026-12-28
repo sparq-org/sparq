@@ -178,6 +178,21 @@ pinning     = "generator deterministic (fixed xorshift seed); pin nodes/avg_degr
 records_to  = "stdout (metric_us lines); not a committed regression number"
 status      = "ok"
 
+# The opt-in sparq-crdt replication surface.
+[[benchmark]]
+id          = "sparq-crdt"
+name        = "Replicated RDF dataset: commit, receive, join and recovery"
+category    = "scaling"
+measures    = "min-of-3 microseconds for committing SPARQL Update requests, receiving their envelopes, applying and joining the state in memory, one DELETE/INSERT WHERE, and reopening a replica (metric_us lines)"
+invoke      = "cargo run -p sparq-crdt --release --features origin-update --example bench_crdt -- 20000"
+source      = "crates/sparq-crdt/examples/bench_crdt.rs"
+dataset     = "synthetic quads generated in-process (deterministic, one thousand per envelope); args = [quads=20000]"
+quiet_box_sensitive = true
+featured    = false  # in-crate micro-bench for an opt-in capability crate; not a dashboard series
+pinning     = "generator deterministic; pin quads and the disk under TMPDIR for comparable numbers (each envelope is one fdatasync)"
+records_to  = "stdout (metric_us lines); not a committed regression number"
+status      = "ok"
+
 # [FABLE-5] sq-tonhr.6: the opt-in sparq-shaclc SHACL Compact Syntax surface
 # (rdf-shuttle-generated strict/extended parsers + the residual printer).
 [[benchmark]]

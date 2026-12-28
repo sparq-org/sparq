@@ -175,7 +175,20 @@ Materialize the authorization view from the access-control documents, then enfor
   only its own nodes (subject a blank node or an IRI in the document), name no minted
   `urn:skolem:`/`urn:sparq:` IRI anywhere, name no reserved principal (`auth:`/`solidx:`, or
   an IRI containing `&client=`) as agent, member, origin, client or issuer, and use no
-  `auth:`/`solidx:` predicate or class. Under ACP, an `.acr` that uses (as an access
+  `auth:`/`solidx:` predicate or class. An `.acr` may also use only
+  the ACP terms the rules evaluate: ACP's authorization-graph properties; an attribute
+  value that is an IRI and, if an `acp:` individual, one implemented for that attribute
+  (`PublicAgent`, `AuthenticatedAgent`, `CreatorAgent`, `OwnerAgent`; `PublicClient`;
+  `PublicIssuer`), so not `AuthenticatedClient`, `AuthenticatedIssuer` or the WAC classes
+  `acl:AuthenticatedAgent`/`foaf:Agent`; and, in the `acl:`/`acp:` namespaces, the modes
+  `acl:Read`, `Write`, `Append`, `Control`. It may not declare a sub-property of an `acp:`
+  term. On a matcher (a node with an attribute or the type `acp:Matcher`, or used by
+  `allOf`/`anyOf`/`noneOf`, in any document) a predicate of another vocabulary counts as
+  an ACP §4.5 condition and is not accepted either, except `rdf:type` and annotations
+  (`rdfs:`, `dcterms:`, `dc:`, `skos:`, `prov:`); on any other node it is ignored.
+  `acp:access`, with which some clients state a policy for the `.acr` itself, is accepted
+  while that policy is in a loaded document and has no `acp:deny`; it grants nothing here.
+  Under ACP, an `.acr` that uses (as an access
   control, policy or matcher) a node of a rejected `.acr`, **or a node no loaded document
   defines**, is withheld with it, to a fixpoint (see
   [Unresolved references](#unresolved-references-and-cross-pod-policy-links)). `put_acl*` and
@@ -355,8 +368,9 @@ Materialize the authorization view from the access-control documents, then enfor
   request-size cap does not cover all of them: `INSERT`/`DELETE DATA` carry their triples
   inline (a text cap *does* bound those; `CREATE` adds one empty-graph entry), but
   `CLEAR`/`DROP` cost whatever
-  the targeted graphs already hold — their bound is authorization, since `NAMED`/`ALL`
-  escalates to the all-graphs wildcard and a targeted `CLEAR GRAPH <g>` needs write on `g` —
+  the targeted graphs already hold — their bound is authorization, since `NAMED`
+  escalates to the all-graphs wildcard, a targeted `CLEAR GRAPH <g>` needs write on `g` and
+  `ALL` is refused —
   and `LOAD` reads a file whose size is independent of the update text (refused entirely
   unless an allowlisted base is installed via `sparq_engine::with_load_base`). A caller
   wanting a hard ceiling on those must add it itself. A budget can only add a failure mode,
@@ -612,7 +626,8 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   The existing aggregate decision-work allowance still bounds all closures.
 - `store.refresh_odrl_grant(&ValidatedPolicy, &Request, BridgeKind)` / `refresh_odrl_grants()` —
   **opt-in** (`odrl-bridge`; sq-dpk4): re-evaluate **bridged** ODRL grants when
-  the policy changes and **retract** the ones that no longer hold (a withdrawn permission, a
+  the policy changes (pass the new version under the same policy IRI; entries are tracked per
+  policy and `(kind, action, target, party)`) and **retract** the ones that no longer hold (a withdrawn permission, a
   lapsed time window, a re-evaluation that now Denies) while preserving static WAC/ACP grants
   and still-valid bridged grants. Bridged triples are tracked in a ledger and mirrored into a
   provenance graph `<urn:sparq:auth-bridged>` (`AUTH_BRIDGED_GRAPH`) so they are structurally

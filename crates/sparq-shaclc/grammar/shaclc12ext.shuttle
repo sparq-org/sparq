@@ -100,6 +100,11 @@
  * the ext fallback layers do not exist, so their graphs residualize
  * by construction (examples/shacl-compact.md shows all three).
  *
+ * NESTING: every production that can contain itself carries
+ * @maxdepth(512). The counter is shared by all of them and one bracket
+ * costs at most seven entries, so 64 nested brackets always parse and
+ * deeper input ends in a MAXDEPTH error.
+ *
  * Meta-notation: spec/SHUTTLE.md §4 (v0.1 surface), grammar/shuttle.ebnf.
  * =================================================================== */
 
@@ -318,11 +323,11 @@ shapeBodyTail(n: subjT) : graph
   ;
 
 nodeShapeBody(n: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '{' constraint(n)* '}' ;
 
 constraint(n: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= ( nodeOrEmit(n) )+ '.'
     | propertyShape(n) '.'
   ;
@@ -414,7 +419,7 @@ paramName : term
 /* ---- property shapes ------------------------------------------------ */
 
 propertyShape(n: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=pathAlternative
       { fresh ps ; emit n sh:property ps ; emit ps sh:path p }
       ( propertyCount(ps) | propertyOr(ps) )*
@@ -438,13 +443,13 @@ propertyMaxCount : string
   ;
 
 propertyOr(ps: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=propertyNot t=propOrTail(p)?
       { emit ps fst(p) snd(p) when t == none ;
         emit ps sh:or t when t != none } ;
 
 propOrTail(first: pair) : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '|' q=propertyNot
       { fresh b1 ; emit b1 fst(first) snd(first) ;
         fresh h  ; emit h rdf:first b1 ;
@@ -460,13 +465,13 @@ propOrTail(first: pair) : term!
   ;
 
 propertyNot : pair
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=propertyAtom { value = p }
     | '!' q=propertyAtom { fresh b ; emit b fst(q) snd(q) ; value = (sh:not, b) }
   ;
 
 propertyAtom : pair
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= dt=iri
       { oracle xsdDatatype(dt) -> value = (sh:datatype, dt) ;
         otherwise              -> value = (sh:class, dt) }
@@ -509,11 +514,11 @@ pcSection(ps: subjT) : graph
  * =================================================================== */
 
 pathAlternative : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= e=pathSequence t=pathAltTail(e)? { value = t ?? e } ;
 
 pathAltTail(first: term) : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '|' e2=pathSequence
       { fresh h  ; emit h rdf:first first ;
         fresh c1 ; emit h rdf:rest c1 ; emit c1 rdf:first e2 }
@@ -527,11 +532,11 @@ pathAltTail(first: term) : term!
   ;
 
 pathSequence : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= e=pathEltOrInverse t=pathSeqTail(e)? { value = t ?? e } ;
 
 pathSeqTail(first: term) : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '/' e2=pathEltOrInverse
       { fresh h  ; emit h rdf:first first ;
         fresh c1 ; emit h rdf:rest c1 ; emit c1 rdf:first e2 }
@@ -544,13 +549,13 @@ pathSeqTail(first: term) : term!
   ;
 
 pathEltOrInverse : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= e=pathElt { value = e }
     | '^' e=pathElt { fresh b ; emit b sh:inversePath e ; value = b }
   ;
 
 pathElt : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=pathPrimary
       ( m=pathMod { fresh b ; emit b m p ; value = b }
       |           { value = p }
@@ -564,7 +569,7 @@ pathMod : term
   ;
 
 pathPrimary : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= i=iri { value = i }
     | '(' p=pathAlternative ')' { value = p }
   ;
@@ -604,11 +609,11 @@ iriOrLiteral : term!
 /* ---- RDF 1.2 triple terms (R1): object-only nesting --------------- */
 
 tripleTerm : term
-  [gen, reads env.base, reads env.prefixes]
+  [gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '<<(' s=iri p=iri o=ttObject ')>>' { value = tt(s, p, o) } ;
 
 ttObject : term!
-  [gen, reads env.base, reads env.prefixes]
+  [gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= i=iri        { value = i }
     | l=literal    { value = l }
     | t=tripleTerm { value = t }
@@ -682,15 +687,15 @@ annotation(n: subjT) : graph
   ::= ( ';' predicate(n) )+ ;
 
 predicate(s: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=iri objectList(s, p) ;
 
 objectList(s: subjT, p: iri) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= ( o=object { emit s p o } ) % ',' ;
 
 object : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= v=iriOrLiteral { value = v }
     | b=bnSection    { value = b }
     | l=ttlList      { value = l }
@@ -699,16 +704,16 @@ object : term!
 /* '[ p o ; p2 o2 ]' — a fresh focus node (jison's LB/RB stack, as a
  * typed parameter instead of mutable parser state). */
 bnSection : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '[' { fresh b } predicate(b) ( ';' predicate(b) )* ']' { value = b } ;
 
 /* '( o1 o2 … )' — a turtle collection; empty is rdf:nil. */
 ttlList : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '(' inner=ttlListBody? ')' { value = inner ?? rdf:nil } ;
 
 ttlListBody : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= o=object { fresh h ; emit h rdf:first o }
       thread prev : subjT = h in
       ( o2=object
