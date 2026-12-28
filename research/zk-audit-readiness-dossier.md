@@ -236,7 +236,7 @@ register lists as "explicitly NOT a gap".
   not FIPS-approved primitives; no CMVP claim.
 - **CR-G5 — no instrumented constant-time / side-channel measurement.** Source-level review
   only (`side-channel-analysis.md`); several hygiene hardenings landed (zeroize/subtle,
-  branchless nonce guard, owned ChaCha CSPRNG). Residual: arkworks BN254 / Baby-JubJub scalar
+  branchless nonce guard, ChaCha20 CSPRNG scrubbed on drop). Residual: arkworks BN254 / Baby-JubJub scalar
   ops not asserted constant-time. Present exposure LOW by architectural placement (signing is
   issuance-side; verify carries no secret), NOT by constant-time primitives.
 - **CR-G6 — residual ZK privacy deferrals (NOT soundness breaks).** In-circuit salt binding not

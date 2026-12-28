@@ -7,12 +7,28 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "aws-kms")]
+pub mod aws_kms;
+#[cfg(feature = "azure-kv")]
+pub mod azure_kv;
 mod envelope;
+#[cfg(feature = "cloud")]
+pub mod http;
 mod key;
 mod local;
 mod wire;
 
+#[cfg(feature = "aws-kms")]
+pub use aws_kms::{
+    AwsCredentialSource, AwsCredentials, AwsKmsKeyProvider, AwsKmsOptions, ContainerToken,
+};
+#[cfg(feature = "azure-kv")]
+pub use azure_kv::{
+    AzureIdentitySource, AzureKeyVaultKeyProvider, AzureKeyVaultOptions, WrapAlgorithm,
+};
 pub use envelope::{is_envelope, open, parse_header, seal, Dek, Header, MAX_SEALS_PER_DEK};
+#[cfg(feature = "cloud")]
+pub use http::{HttpRequest, HttpResponse, HttpTransport, ReqwestTransport};
 pub use key::{KeyContext, KeyProvider, SecretKey, WrappedKey};
 pub use local::LocalKeyProvider;
 
@@ -25,12 +41,18 @@ pub enum Error {
     UnsupportedVersion,
     /// The wrapped key names another provider.
     WrongProvider,
-    /// The wrapped key names a different KEK; decryption was not attempted.
+    /// The wrapped key names a different KEK, or the key service reports that
+    /// another key wrapped it. Nothing was decrypted.
     WrongKek,
     /// Authentication failed, including a different DEK or context.
     AuthenticationFailed,
-    /// Key-file I/O, random generation, or cryptographic setup failed.
+    /// Key-file I/O, random generation, cryptographic setup, or a key-service
+    /// request failed.
     ProviderUnavailable,
+    /// The workload identity's credentials are missing or could not be fetched.
+    CredentialsUnavailable,
+    /// A key-service endpoint is not a bare HTTPS (or loopback HTTP) origin.
+    InvalidEndpoint,
     /// A Unix KEK file grants permissions to group or other users.
     InsecureKeyFilePermissions,
     /// The DEK has exhausted its seal-attempt budget.
@@ -48,6 +70,10 @@ impl std::fmt::Display for Error {
             Self::WrongKek => "wrong KEK",
             Self::AuthenticationFailed => "encryption authentication failed",
             Self::ProviderUnavailable => "key provider unavailable",
+            Self::CredentialsUnavailable => "workload credentials unavailable",
+            Self::InvalidEndpoint => {
+                "key service endpoint must be an https origin with no path (http only for loopback)"
+            }
             Self::InsecureKeyFilePermissions => "KEK file must grant no group or other permissions",
             Self::SealLimitReached => "DEK seal limit reached; rotate the data key",
             Self::InputTooLong => "input exceeds encryption format length limit",

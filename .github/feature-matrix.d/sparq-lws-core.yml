@@ -155,3 +155,16 @@
   crate: "sparq-lws-core"
   features: "crdt-sync,odrl-authz"
   test: true
+
+# The server-side provider selection: the runtime reads each provider's own settings and
+# refuses a key reference it cannot resolve. `crypt-aws-kms`/`crypt-azure-kv` each imply
+# `crypt`, so these legs also keep the decorator generic over the shared provider type.
+- name: "sparq-lws-core (crypt-aws-kms)"
+  crate: "sparq-lws-core"
+  features: "crypt-aws-kms"
+  test: true
+
+- name: "sparq-lws-core (crypt-azure-kv)"
+  crate: "sparq-lws-core"
+  features: "crypt-azure-kv"
+  test: true
