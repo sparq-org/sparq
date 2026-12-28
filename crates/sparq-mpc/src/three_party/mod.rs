@@ -7,9 +7,15 @@
 //! groups they also open which groups have a row that counts. Each fact row belongs to one holder.
 //! Duplicate copies at different holders count separately.
 //!
-//! Each key has four candidate bins. A register holder encodes all four rows in a binary store.
-//! A fact holder shares just the row for the chosen bin. Parties evaluate the store locally and
-//! test for zero in three rounds. [`store_bound`] describes the failure model.
+//! Each key has four candidate bins. The parties test all fact and register holder pairs
+//! except a holder against itself when the join has several register holders. A sole
+//! register holder is always tested. [`Plan::tested`] lists these pairs.
+//! [`Plan::shares_register`] says which holders send binary stores.
+//! Each fact holder shares its chosen row per key. For [`Weight::Once`] it substitutes
+//! zero for a local match when the parties skip that pair. For [`Weight::Pairs`] it
+//! shares the skipped amounts per bin or their contributions to the totals.
+//! The parties evaluate stores locally and test for zero in three rounds.
+//! [`store_bound`] describes the failure model.
 //!
 //! A SPARQL plan binds the original query bytes and the ordered list of group terms
 //! through [`Plan::source`]. Holders check it before sharing. Recipients check it before
@@ -34,7 +40,8 @@
 //! authenticated, and [`Link`] does not provide that. There has been no external review.
 //!
 //! A holder sends each party two parts. The missing seed hides the original
-//! column, and a secret salt hides the missing part in the commitment list.
+//! column, including zero rows and local amounts. The plan alone determines
+//! which columns are present. A secret salt hides the missing part in the commitment list.
 //! Each party knows only two of the three map stages. The missing permutation
 //! or selection leaves the map hidden. Parties compare only a hash of the
 //! commitments they already have.
@@ -75,8 +82,8 @@ pub use holder::{
 pub use net::{connect_holder, connect_party, Link, PartyLinks};
 pub use party::{Party, Traffic};
 pub use plan::{
-    placement_bound, store_bound, Join, Output, Plan, Query, Sizes, Weight, FAILURE_BITS,
-    MAX_COLUMN_GROUPS, MAX_TESTS,
+    digest_hex, placement_bound, store_bound, Join, Output, Plan, Query, Sizes, Weight,
+    FAILURE_BITS, MAX_COLUMN_GROUPS, MAX_TESTS,
 };
 pub use query::{run, Answer, Outcome, Phase};
 pub use store::{encode_store, store_key, StoreKey};

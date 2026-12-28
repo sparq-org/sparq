@@ -192,6 +192,25 @@ fn sums_over_several_joins_agree_with_the_clear_sum() {
 }
 
 #[test]
+fn five_joins_use_two_row_product_rounds() {
+    let weights = [Weight::Once, PAIRS, Weight::Once, PAIRS, PAIRS];
+    for groups in [1, 3] {
+        let tables = Tables {
+            fact: vec![
+                vec![(vec![1; 5], 0, 7), (vec![1, 1, 1, 1, 9], 0, 13)],
+                vec![(vec![2; 5], groups - 1, 11)],
+                vec![],
+            ],
+            registers: vec![vec![vec![(1, 2), (2, 3)], vec![(1, 1)], vec![(2, 1)]]; 5],
+        };
+        for outcome in check(&tables, &weights, groups, 18) {
+            // Two maps and two product rounds, then markers for groups.
+            assert_eq!(outcome.phases[2].traffic.rounds, 4 + u64::from(groups > 1));
+        }
+    }
+}
+
+#[test]
 fn many_different_keys_are_found() {
     // More rows than one word of bits and more than one chunk of random numbers.
     let mut stream = Stream::for_test(4);
@@ -459,11 +478,11 @@ fn what_a_party_receives_looks_random() {
         Ok(())
     });
 
-    // Check actual holder inputs and product messages on both paths.
-    let rows = vec![vec![(vec![1], 0, 0); 400]; 2];
+    // Three overlapping holders leave two factors in each binary product.
+    let rows = vec![vec![(vec![1], 0, 0); 400]; 3];
     let tables = Tables {
         fact: rows,
-        registers: vec![vec![vec![(1, 1); 300]; 2]],
+        registers: vec![vec![vec![(1, 1); 300]; 3]],
     };
     for (groups, weight) in [
         (1, PAIRS),
@@ -949,7 +968,7 @@ fn check_products(counts: &[usize], rounds: u64) {
 
 #[test]
 fn both_sum_paths_use_the_planned_rounds() {
-    // Each third has exactly one fact holder. The register sizes vary.
+    // A reduced pair batch may split a holder between two thirds.
     let mut stream = Stream::for_test(15);
     for register in [[5, 0, 0], [4, 5, 13]] {
         let tables = random_tables(&mut stream, &[12, 11, 9], &[&register], 6, 9);
@@ -957,6 +976,7 @@ fn both_sum_paths_use_the_planned_rounds() {
             for (limit, together) in [(12, true), (3200, false)] {
                 let mut q = tables.query(&[weight], 9, Output::Total);
                 q.fact_rows.fill(limit);
+                check_links(&tables, q.clone());
                 let expected = Answer::Totals(tables.totals(&q));
                 let plan = Plan::new(q, [65; 32]).unwrap();
                 assert_eq!(plan.sums_with_tests(), together);
@@ -969,18 +989,42 @@ fn both_sum_paths_use_the_planned_rounds() {
                     assert_eq!(rounds, [0, 3 + products + u64::from(!together), 0, 3]);
                     o.phases.iter().map(|p| p.traffic.sent_bytes).sum::<u64>()
                 });
-                assert_eq!(traffic, [traffic[0]; 3]);
+                let (rounds, _) = expected_links(&plan);
+                for (p, bytes) in traffic.into_iter().enumerate() {
+                    let words: usize = rounds
+                        .iter()
+                        .flat_map(|r| r[p])
+                        .filter(|&w| w != 0)
+                        .map(|w| w + 1)
+                        .sum();
+                    assert_eq!(bytes, 8 * words as u64);
+                }
             }
         }
     }
 }
 
 #[test]
+fn skipping_four_pairs_changes_when_the_parties_sum() {
+    let mut rng = Stream::for_test(35);
+    let tables = random_tables(&mut rng, &[3; 4], &[&[3; 4]], 5, 1);
+    let mut query = tables.query(&[PAIRS], 1, Output::Total);
+    query.fact_rows.fill(4096);
+    let plan = Plan::new(query.clone(), [11; 32]).unwrap();
+    let bins = plan.sizes[0].bins;
+    let reshare = 12 * bins + plan::ROUND;
+    // Three words per tested pair and bin for one value column.
+    assert!(3 * 16 * bins > reshare && 3 * 12 * bins <= reshare);
+    assert!(plan.sums_with_tests());
+    check_links(&tables, query);
+}
+
+#[test]
 fn the_planner_counts_every_level_of_a_product() {
     let mut stream = Stream::for_test(16);
-    let mut fact = [0; 17];
+    let mut fact = [0; 18];
     fact[..3].fill(12);
-    let tables = random_tables(&mut stream, &fact, &[&[4; 17]], 6, 9);
+    let tables = random_tables(&mut stream, &fact, &[&[4; 18]], 6, 9);
     let q = tables.query(&[Weight::Once], 9, Output::Total);
     let plan = Plan::new(q, [66; 32]).unwrap();
     let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
@@ -1000,11 +1044,17 @@ fn check_wire_cost(plan: &Plan, outcomes: &[Outcome; 3], products: u64) {
     // a header, one message per column and the commitment list
     // to each party. The parties send six headers per test or
     // product round, three for resharing and six hashes once.
-    let (cost, _) = plan::cost(&plan.sizes()[0], &plan.query.joins[0], 3, 18, 0);
+    let (cost, _) = plan::cost(
+        &plan.sizes()[0],
+        &plan.query.joins[0],
+        &plan.tests[0],
+        18,
+        0,
+    );
     let registers = plan.sizes()[0].steps.len();
     let headers = 3
         * (plan.holders() * (14 + 1)
-            + 3 * (2 + 12)
+            + 3 * (2 + 12 + usize::from(weight != Weight::Once && registers > 1))
             + registers * (13 + usize::from(weight != Weight::Once)));
     let fixed = headers + 6 * (3 + products as usize + 4) + 3 * usize::from(!together);
     let sent = outcomes
@@ -1022,7 +1072,7 @@ fn rounds_for_rows_products_and_openings() {
     for (joins, groups, holders, output, rounds) in [
         (1, 1, 1, Output::Total, 4),
         (1, 1, 4, Output::Above(1), 7),
-        (1, 1, 5, Output::Total, 6),
+        (1, 1, 5, Output::Total, 5),
         (1, 33, 1, Output::Total, 10),
         (2, 1, 1, Output::Total, 7),
         (3, 2, 1, Output::Above(5), 10),
@@ -1203,120 +1253,283 @@ fn map_words(out: &mut Links, [a, b, c]: [usize; 3], len: usize) {
     out[b][a] += len;
 }
 
-/// One register holder per join. The output is one total or three
-/// group totals with presence bits. The middle join counts pairs.
-fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
-    let facts = plan.fact_holders.len();
-    let joins = plan.sizes.len();
-    let groups = plan.query.groups;
-    let grouped = groups > 1;
-    let wide = plan.rows + if grouped { groups } else { 0 };
-    let sums = if grouped { 2 } else { 1 };
-    let mut rounds = vec![[[0; 3]; 3]; if grouped { 10 } else { 7 }];
-    // Header and commitments including lengths. Only holder zero has registers.
-    let mut inputs = vec![[14 + 13; 3]; facts];
-    let column = |out: &mut [usize; 3], n: usize| {
-        for (i, len) in out.iter_mut().enumerate() {
-            *len += 1 + n - ((i + 1) * n / 3 - i * n / 3);
+fn third(n: usize, i: usize) -> usize {
+    (i + 1) * n / 3 - i * n / 3
+}
+
+fn column_words(out: &mut [usize; 3], n: usize) {
+    for (i, len) in out.iter_mut().enumerate() {
+        *len += 1 + n - third(n, i);
+    }
+}
+
+fn product_words(rounds: &mut Vec<Links>, mut count: usize, bins: usize) {
+    let mut level = 0;
+    while count > 1 {
+        if rounds.len() == level {
+            rounds.push([[0; 3]; 3]);
         }
+        let groups = count.div_ceil(4);
+        for i in 0..groups {
+            let k = (i + 1) * count / groups - i * count / groups;
+            for c in 0..3 {
+                let (p, q, n) = ((c + 1) % 3, (c + 2) % 3, third(bins, c));
+                rounds[level][c][p] += n * ((1 << k) - 1);
+                rounds[level][p][q] += n * k;
+                rounds[level][q][p] += n * k;
+            }
+        }
+        count = groups;
+        level += 1;
+    }
+}
+
+fn test_words(rounds: &mut [Links; 3], c: usize, n: usize, bits: Option<usize>, columns: usize) {
+    let (p, q) = ((c + 1) % 3, (c + 2) % 3);
+    let mut side = [n, n.div_ceil(10), n.div_ceil(64)];
+    let dealer = if let Some(l) = bits {
+        side[0] += n.div_ceil(64 / l);
+        side[1] += n.div_ceil(64);
+        side[2] += n;
+        2 + (l * (l + 3)).div_ceil(128) + 3 * columns
+    } else {
+        columns
     };
-    for (p, q) in [(0, 1), (1, 2), (2, 0), (0, 2), (1, 0), (2, 1)] {
-        rounds[0][p][q] = 4; // commitment hash
-        if grouped {
-            // One group per dealer. Each direction carries a summand,
-            // a packed count and two shares of public bits.
-            rounds[7][p][q] = 3 + 1 + 8 * usize::from(q == (p + 1) % 3);
-            rounds[8][p][q] = 1;
-            rounds[9][p][q] = 2;
-        } else {
-            rounds[6][p][q] = 1;
+    rounds[0][c][p] += n * (8 + dealer);
+    for (r, w) in rounds.iter_mut().zip(side) {
+        r[p][q] += w;
+        r[q][p] += w;
+    }
+}
+
+const LINKS: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (0, 2), (1, 0), (2, 1)];
+
+fn open_words(rounds: &mut Vec<Links>, groups: usize, output: Output) {
+    let total = output == Output::Total;
+    let mut open = [[[0; 3]; 3]; 3];
+    if total {
+        for (p, q) in LINKS {
+            open[0][p][q] = groups;
+        }
+        if groups == 1 {
+            rounds.push(open[0]);
+            return;
         }
     }
-    let mut blocks = [0usize; 3];
-    for (f, input) in inputs.iter_mut().enumerate() {
-        let t = 3 * f / facts;
-        blocks[t] += 1;
-        column(input, sums * wide);
-        let p = (t + 1) % 3;
-        let q = (t + 2) % 3;
+    for c in 0..3 {
+        let (p, q, n) = ((c + 1) % 3, (c + 2) % 3, third(groups, c));
+        open[0][c][p] += if total { 8 * n } else { 94 * n };
+        for (i, j) in [(p, q), (q, p)] {
+            open[0][i][j] += n;
+            open[1][i][j] += if total { n.div_ceil(10) } else { 14 * n };
+            open[2][i][j] += n.div_ceil(64);
+            open[2][i][c] += n.div_ceil(64);
+        }
+    }
+    rounds.extend(open);
+}
+
+/// Derive the six directed messages from the public limits and selected
+/// sizes, independently of the planner's classes and range functions.
+fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
+    let (joins, groups) = (plan.sizes.len(), plan.query.groups);
+    let rows = joins > 1 || groups > MAX_COLUMN_GROUPS;
+    let sums = 1 + usize::from(groups > 1 && plan.query.output == Output::Total);
+    let wide = plan.rows + if groups > 1 { groups } else { 0 };
+    let columns = if plan.sums_with_tests() {
+        sums * groups
+    } else {
+        0
+    };
+    let facts: Vec<_> = (0..plan.holders())
+        .filter(|&h| plan.query.fact_rows[h] > 0)
+        .collect();
+    let mut products = vec![];
+    let mut tests = [[[0; 3]; 3]; 3];
+    let mut inputs = vec![[15; 3]; plan.holders()]; // header and two lengths
+    let mut spread_round = [[0; 3]; 3];
+    let mut last_round = [[0; 3]; 3];
+    let payload = |products: &[Links], tests: &[Links]| {
+        products
+            .iter()
+            .chain(tests)
+            .flatten()
+            .flatten()
+            .sum::<usize>()
+    };
+    for (j, size) in plan.sizes.iter().enumerate() {
+        let before = payload(&products, &tests);
+        let spec = &plan.query.joins[j];
+        let b = size.bins;
+        let spread = (b + plan.rows).max(wide);
+        let mut variable = facts.len()
+            * (4 * b
+                + if rows {
+                    2 * spread.div_ceil(2) + 6 * spread
+                } else {
+                    2 * b * sums * groups
+                });
+        let registers: Vec<_> = (0..plan.holders())
+            .filter(|&h| spec.register_rows[h] > 0)
+            .collect();
+        let local = |h| registers.len() > 1 && registers.contains(&h);
+        let mut tested = vec![];
+        for &f in &facts {
+            for &h in &registers {
+                if f != h || registers.len() == 1 {
+                    tested.push((f, h));
+                }
+            }
+        }
+        assert_eq!(plan.tested(j), tested);
+        let once = spec.weight == Weight::Once;
+        let mut batch = |skip: Option<usize>, bits| {
+            let mut counts = [0; 3];
+            for (f, &h) in facts.iter().enumerate() {
+                if Some(h) != skip {
+                    counts[(3 * f / facts.len() + j) % 3] += b;
+                }
+            }
+            let total = counts.iter().sum();
+            for (c, n) in counts.into_iter().enumerate() {
+                test_words(
+                    &mut tests,
+                    c,
+                    if rows { n } else { third(total, c) },
+                    bits,
+                    columns,
+                );
+            }
+        };
+        if once {
+            for d in 1..=registers.len() {
+                let count = facts
+                    .iter()
+                    .filter(|&&h| registers.len() - usize::from(local(h)) == d)
+                    .count();
+                if count > 0 {
+                    product_words(&mut products, d, b * count);
+                }
+            }
+            batch(None, None);
+        }
+        for &h in &registers {
+            let skip = local(h).then_some(h);
+            let step = size.steps.iter().find(|e| e.0 == h);
+            let shared = facts.iter().any(|&f| Some(f) != skip);
+            assert_eq!(plan.shares_register(j, h), shared);
+            if !shared {
+                assert!(step.is_none());
+                continue;
+            }
+            let len = 4 * ((b - 1) * step.unwrap().1 / 64) + 128;
+            for w in &mut inputs[h] {
+                *w += 12;
+            }
+            variable += 2 * len;
+            column_words(&mut inputs[h], len);
+            if let Weight::Pairs { max_amount } = spec.weight {
+                let l = (max_amount * spec.register_rows[h] as u64).max(1).ilog2() as usize + 1;
+                variable += 2 * len.div_ceil(64 / l);
+                column_words(&mut inputs[h], len.div_ceil(64 / l));
+                batch(skip, Some(l));
+            }
+        }
+        for (f, &h) in facts.iter().enumerate() {
+            let input = &mut inputs[h];
+            column_words(input, 2 * b);
+            if local(h) && !once {
+                variable += 2 * if rows { b } else { groups * sums };
+                column_words(input, if rows { b } else { groups * sums });
+            }
+            if rows {
+                let t = 3 * f / facts.len();
+                let (p, q) = ((t + 1) % 3, (t + 2) % 3);
+                let (first, last) = match j % 3 {
+                    0 => ([p, q, t], [p, t, q]),
+                    1 => ([t, q, p], [p, t, q]),
+                    _ => ([t, p, q], [q, t, p]),
+                };
+                map_words(&mut spread_round, first, spread);
+                map_words(&mut last_round, last, spread);
+                for (roles, count) in [(first, spread), (last, wide)] {
+                    for end in [roles[0], roles[2]] {
+                        input[end] += 1 + count.div_ceil(2);
+                    }
+                }
+            }
+        }
+        variable += payload(&products, &tests) - before;
+        if !rows && columns == 0 {
+            variable += 3 * facts.len() * b + plan::ROUND;
+        }
+        assert_eq!(
+            plan::cost(
+                size,
+                spec,
+                &plan.tests[j],
+                if rows { 0 } else { groups * sums },
+                spread
+            ),
+            (variable, columns != 0)
+        );
+    }
+    let mut rounds = products;
+    rounds.extend(tests);
+    for (p, q) in LINKS {
+        rounds[0][p][q] += 4;
+    } // comparison
+    let mut markers = [[0; 3]; 3];
+    let mut final_products = [[0; 3]; 3];
+    let mut blocks = [false; 3];
+    for (f, &h) in facts.iter().enumerate() {
+        let input = &mut inputs[h];
+        for w in &mut *input {
+            *w += 12;
+        }
+        if !rows {
+            column_words(input, groups * sums * plan.sizes[0].bins);
+            continue;
+        }
+        column_words(input, sums * wide);
+        let t = 3 * f / facts.len();
+        let (p, q) = ((t + 1) % 3, (t + 2) % 3);
+        blocks[t] = true;
         let shared = (1 << joins) - 1 - joins;
         let per_value = (1 << joins) - 1;
-        rounds[5][p][q] += (joins + sums) * wide;
-        rounds[5][q][p] += (joins + sums) * wide;
-        rounds[5][t][q] += (shared + sums * per_value - usize::from(!grouped)) * wide;
-        if grouped {
-            map_words(&mut rounds[6], [p, q, t], sums * wide);
+        final_products[p][q] += (joins + sums) * wide;
+        final_products[q][p] += (joins + sums) * wide;
+        final_products[t][q] += (shared + sums * per_value - usize::from(groups == 1)) * wide;
+        if groups > 1 {
+            map_words(&mut markers, [p, q, t], sums * wide);
             input[p] += 1 + groups.div_ceil(2);
             input[t] += 1 + groups.div_ceil(2);
         }
     }
-    if !grouped {
-        for (t, &holders) in blocks.iter().enumerate() {
-            rounds[5][t][(t + 2) % 3] += usize::from(holders > 0);
-        }
-    }
-    for (j, size) in plan.sizes.iter().enumerate() {
-        let b = size.bins;
-        let spread = (b + plan.rows).max(wide);
-        let len = 4 * ((b - 1) * size.steps[0].1 / 64) + 128;
-        for w in &mut inputs[0] {
-            *w += 12;
-        }
-        column(&mut inputs[0], len);
-        let bits = plan.query.joins[j].bits(0);
-        let mut variable = 2 * len + facts * (4 * b + 2 * spread.div_ceil(2) + 6 * spread);
-        if let Some(l) = bits {
-            let packed = len.div_ceil(64 / l);
-            column(&mut inputs[0], packed);
-            variable += 2 * packed;
-        }
-        for (t, &holders) in blocks.iter().enumerate() {
-            let c = (t + j) % 3;
-            let p = (c + 1) % 3;
-            let q = (c + 2) % 3;
-            let n = holders * b;
-            let dealer = n * (8 + bits.map_or(0, |l| 2 + (l * (l + 3)).div_ceil(128)));
-            rounds[0][c][p] += dealer;
-            variable += dealer;
-            let side = [
-                n + bits.map_or(0, |l| n.div_ceil(64 / l)),
-                n.div_ceil(10) + if bits.is_some() { n.div_ceil(64) } else { 0 },
-                n.div_ceil(64) + if bits.is_some() { n } else { 0 },
-            ];
-            for (round, words) in rounds.iter_mut().zip(side) {
-                round[p][q] += words;
-                round[q][p] += words;
-                variable += 2 * words;
+    if rows {
+        assert!(joins <= 3);
+        if groups == 1 {
+            for (t, used) in blocks.into_iter().enumerate() {
+                final_products[t][(t + 2) % 3] += usize::from(used);
             }
         }
-        assert_eq!(
-            plan::cost(size, &plan.query.joins[j], facts, 0, spread),
-            (variable, false)
-        );
-        for (f, input) in inputs.iter_mut().enumerate() {
-            column(input, 2 * b);
-            let t = 3 * f / facts;
-            let p = (t + 1) % 3;
-            let q = (t + 2) % 3;
-            let (first, last) = match j {
-                0 => ([p, q, t], [p, t, q]),
-                1 => ([t, q, p], [p, t, q]),
-                _ => ([t, p, q], [q, t, p]),
-            };
-            for (r, roles, count) in [(3, first, spread), (4, last, wide)] {
-                map_words(&mut rounds[r], roles, spread);
-                for end in [roles[0], roles[2]] {
-                    input[end] += 1 + count.div_ceil(2);
-                }
-            }
+        rounds.extend([spread_round, last_round, final_products]);
+        if groups > 1 {
+            rounds.push(markers);
         }
+    } else if columns == 0 {
+        let mut reshare = [[0; 3]; 3];
+        for (p, link) in reshare.iter_mut().enumerate() {
+            link[(p + 2) % 3] = plan.sizes[0].bins * facts.len();
+        }
+        rounds.push(reshare);
     }
+    open_words(&mut rounds, groups, plan.query.output);
     (rounds, inputs)
 }
 
 #[test]
 fn row_plans_match_every_link() {
-    use std::sync::Mutex;
     let mut rng = Stream::for_test(73);
     for facts in [1, 2, 3, 4, 7] {
         for joins in [2, 3] {
@@ -1335,40 +1548,190 @@ fn row_plans_match_every_link() {
                     groups,
                     Output::Total,
                 );
-                let answer = Answer::Totals(tables.totals(&query));
-                let plan = Plan::new(query, [82; 32]).unwrap();
-                let (rounds, inputs) = expected_links(&plan);
-                let actual = Mutex::new(vec![[vec![], vec![], vec![]]; facts + 3]);
-                let results = run_with_changes(&plan, &tables.rows(), &|(from, to), index, m| {
-                    if from >= 3 || index > 0 {
-                        actual.lock().unwrap()[from][to].push(1 + m.len());
-                    }
-                });
-                let actual = actual.into_inner().unwrap();
-                for (p, result) in results.into_iter().enumerate() {
-                    let outcome = result.unwrap();
-                    assert_eq!(outcome.answer, answer);
-                    assert_eq!(
-                        outcome.phases.iter().map(|p| p.traffic.rounds).sum::<u64>(),
-                        rounds.len() as u64
-                    );
-                    for q in 0..3 {
-                        let expected: Vec<_> = rounds
-                            .iter()
-                            .map(|r| r[p][q])
-                            .filter(|&n| n != 0)
-                            .map(|n| n + 1)
-                            .collect();
-                        assert_eq!(
-                            actual[p][q], expected,
-                            "{facts} holders, {joins} joins, {groups} groups, {p} to {q}"
-                        );
-                    }
-                    for (f, input) in inputs.iter().enumerate() {
-                        assert_eq!(actual[3 + f][p].iter().sum::<usize>(), input[p]);
+                check_links(&tables, query);
+            }
+        }
+    }
+}
+
+fn check_links(tables: &Tables, query: Query) {
+    let totals = tables.totals(&query);
+    let answer = match query.output {
+        Output::Total => Answer::Totals(totals),
+        Output::Above(limit) => {
+            Answer::Above(totals.into_iter().map(|v| v.unwrap_or(0) > limit).collect())
+        }
+    };
+    let plan = Plan::new(query, [82; 32]).unwrap();
+    let (facts, joins, groups) = (plan.holders(), plan.sizes.len(), plan.query.groups);
+    use std::sync::Mutex;
+    let (rounds, inputs) = expected_links(&plan);
+    let actual = Mutex::new(vec![[vec![], vec![], vec![]]; facts + 3]);
+    let results = run_with_changes(&plan, &tables.rows(), &|(from, to), index, m| {
+        if from >= 3 || index > 0 {
+            actual.lock().unwrap()[from][to].push(1 + m.len());
+        }
+    });
+    let actual = actual.into_inner().unwrap();
+    for (p, result) in results.into_iter().enumerate() {
+        let outcome = result.unwrap();
+        assert_eq!(outcome.answer, answer);
+        assert_eq!(
+            outcome.phases.iter().map(|p| p.traffic.rounds).sum::<u64>(),
+            rounds.len() as u64
+        );
+        for q in 0..3 {
+            let expected: Vec<_> = rounds
+                .iter()
+                .map(|r| r[p][q])
+                .filter(|&n| n != 0)
+                .map(|n| n + 1)
+                .collect();
+            assert_eq!(
+                actual[p][q], expected,
+                "{facts} holders, {joins} joins, {groups} groups, {p} to {q}"
+            );
+        }
+        for (f, input) in inputs.iter().enumerate() {
+            assert_eq!(actual[3 + f][p].iter().sum::<usize>(), input[p]);
+        }
+    }
+}
+
+#[test]
+fn overlap_plans_match_clear_answers_and_every_link() {
+    let mut rng = Stream::for_test(57);
+    for n in 1..=7 {
+        let all: Vec<_> = (0..n).map(|_| 3 + (rng.bits(1)[0] % 6) as usize).collect();
+        let mut one = vec![0; n];
+        one[n / 2] = 7;
+        let mut rest = all.clone();
+        rest[n / 2] = 0;
+        let mut shapes = vec![(&all, &all), (&all, &one)];
+        if n > 1 {
+            shapes.extend([(&one, &rest), (&all, &rest), (&one, &all), (&rest, &all)]);
+        }
+        for (facts, register) in shapes {
+            for joins in 1..=3 {
+                for groups in [1, 3] {
+                    let parts = vec![register.as_slice(); joins];
+                    let tables = random_tables(&mut rng, facts, &parts, 5, groups);
+                    for weight in [Weight::Once, PAIRS] {
+                        for output in [Output::Total, Output::Above(200)] {
+                            let query = tables.query(&vec![weight; joins], groups, output);
+                            check_links(&tables, query);
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn local_foreign_both_and_neither() {
+    // The first key is local, the second is foreign, the third is in
+    // both registers, and the last one has no match.
+    let rows = vec![
+        (vec![1], 0, 2),
+        (vec![2], 1, 3),
+        (vec![3], 2, 5),
+        (vec![4], 3, 7),
+    ];
+    let tables = Tables {
+        fact: vec![rows, vec![]],
+        registers: vec![vec![vec![(1, 2), (1, 3), (3, 4)], vec![(2, 3), (3, 2)]]],
+    };
+    for (weight, sums) in [(Weight::Once, [2, 3, 5]), (PAIRS, [10, 9, 30])] {
+        for groups in [4, 33] {
+            let query = tables.query(&[weight], groups, Output::Total);
+            let plan = Plan::new(query.clone(), [61; 32]).unwrap();
+            assert_eq!(
+                plan.sizes[0].steps.iter().map(|s| s.0).collect::<Vec<_>>(),
+                [1]
+            );
+            let rows = tables.rows();
+            let outcomes = run_in_process(&plan, &rows).unwrap();
+            let mut expected = vec![None; groups];
+            expected[..3].copy_from_slice(&sums.map(Some));
+            assert_eq!(outcomes[0].answer, Answer::Totals(expected));
+            assert_eq!(outcomes[0].commitments[0].len(), 1);
+            check_links(&tables, query.clone());
+
+            // The same answer when both stores are needed. The second
+            // fact table has room for a row but is empty in this run.
+            let mut both = query;
+            both.fact_rows[1] = 1;
+            check_links(&tables, both);
+        }
+    }
+}
+
+#[test]
+fn a_local_only_register_still_checks_its_limits() {
+    let tables = Tables {
+        fact: vec![vec![], vec![(vec![2], 0, 5)]],
+        registers: vec![vec![vec![(1, 1)], vec![(2, 5)]]],
+    };
+    let plan = Plan::new(tables.query(&[PAIRS], 1, Output::Total), [13; 32]).unwrap();
+    assert_eq!(plan.sizes[0].steps.len(), 1);
+    assert_eq!(plan.sizes[0].steps[0].0, 0);
+    let mut holder = tables.rows().pop().unwrap();
+    holder.registers[0][0].amount = 6;
+    assert!(refused_without_sending(&plan, 1, &holder).contains("amount above"));
+    holder.registers[0][0].amount = 5;
+    holder.registers[0].push(RegisterRow {
+        key: key(0, 3),
+        amount: 1,
+    });
+    assert!(refused_without_sending(&plan, 1, &holder).contains("too many rows"));
+}
+
+#[test]
+fn classes_and_batches_keep_fact_positions() {
+    // Fact holders 0,2,4,5,6. Register holders 0 through 4.
+    // The two classes take a different number of product rounds.
+    let mut rng = Stream::for_test(5);
+    let tables = random_tables(
+        &mut rng,
+        &[4, 0, 4, 0, 4, 4, 4],
+        &[&[3, 3, 3, 3, 3, 0, 0], &[0, 4, 1, 0, 3, 2, 4]],
+        4,
+        3,
+    );
+    let query = tables.query(&[Weight::Once, PAIRS], 3, Output::Total);
+    let plan = Plan::new(query.clone(), [82; 32]).unwrap();
+    let classes = &plan.tests[0].classes;
+    assert_eq!(classes.len(), 2);
+    assert_eq!(
+        (classes[0].factors, classes[0].facts.as_slice()),
+        (4, &[0, 1, 2][..])
+    );
+    assert_eq!(
+        (classes[1].factors, classes[1].facts.as_slice()),
+        (5, &[3, 4][..])
+    );
+    let batch = plan.tests[1].batch(2);
+    assert_eq!(
+        (0..batch.len()).map(|i| batch.fact(i)).collect::<Vec<_>>(),
+        [0, 2, 3, 4]
+    );
+    assert_eq!(batch.ranges(5, true, 1), [15..20, 0..5, 5..15]);
+    check_links(&tables, query);
+}
+
+#[test]
+fn a_single_register_keeps_the_self_test() {
+    let tables = Tables {
+        fact: vec![vec![(vec![1], 0, 7)]],
+        registers: vec![vec![vec![(1, 5)]]],
+    };
+    for weight in [Weight::Once, PAIRS] {
+        let query = tables.query(&[weight], 1, Output::Total);
+        let plan = Plan::new(query.clone(), [4; 32]).unwrap();
+        assert_eq!(plan.tests[0].batch(0).len(), 1);
+        assert!(!plan.tests[0].local(0));
+        assert_eq!(plan.sizes[0].steps.len(), 1);
+        check_links(&tables, query);
     }
 }

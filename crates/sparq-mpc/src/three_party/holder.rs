@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256, Sha512};
 
-use super::math::{add, sub, Stream, CHUNK};
+use super::math::{add, mul, sub, Stream, CHUNK};
 use super::net::Link;
 use super::party::{random_seed, thirds};
 use super::plan::{stage_parts, words, Plan, Weight, CHOICES};
@@ -225,7 +225,7 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 /// probability at most `2^-45` for each register table, and for each join of a fact table, see
 /// [`super::store_bound`] and [`super::placement_bound`]. Nothing is sent before all checks are done.
 ///
-/// Returns the holder's commitments: one for each register table it has a part of, then one for the
+/// Returns one commitment triple for each register store the holder sends, then one for the
 /// fact table if it has a part of that. The parties check them and put them in the record of the
 /// run.
 pub fn share_rows(
@@ -410,16 +410,19 @@ fn prepare(
         return refuse("a holder needs one register table for each join, which may be empty");
     }
     let mut tables = vec![];
+    let mut local = vec![];
     for (join, (spec, sizes)) in query.joins.iter().zip(&plan.sizes).enumerate() {
         let register = &rows.registers[join];
         if register.len() > spec.register_rows[holder] {
             return refuse(format!("too many rows for register table {join}"));
         }
-        if let Some(&(_, step)) = sizes.steps.iter().find(|&&(h, _)| h == holder) {
+        let amounts = merge_register(spec.weight, register)?;
+        if let Some(step) = sizes.step(holder) {
             let mut items = vec![];
-            prepare_register(plan, holder, join, register, step, &mut items)?;
+            prepare_register(plan, holder, join, &amounts, step, &mut items)?;
             tables.push((join, items));
         }
+        local.push(plan.tests[join].local(holder).then_some(amounts));
     }
     if rows.fact.len() > query.fact_rows[holder] {
         return refuse("too many rows for the fact table");
@@ -430,23 +433,14 @@ fn prepare(
             .fact_holders
             .binary_search(&holder)
             .expect("positive limit");
-        prepare_fact(plan, f, &rows.fact, &mut items)?;
+        prepare_fact(plan, f, &rows.fact, &local, &mut items)?;
         tables.push((query.joins.len(), items));
     }
     Ok(tables)
 }
 
-fn prepare_register(
-    plan: &Plan,
-    holder: usize,
-    join: usize,
-    rows: &[RegisterRow],
-    step: usize,
-    items: &mut Vec<Item>,
-) -> Result<(), MpcError> {
-    let spec = &plan.query.joins[join];
-    let weight = spec.weight;
-    let bins = plan.sizes[join].bins;
+// Check and merge even a register used only by its own fact table.
+fn merge_register(weight: Weight, rows: &[RegisterRow]) -> Result<HashMap<JoinKey, u64>, MpcError> {
     let mut amounts: HashMap<JoinKey, u64> = HashMap::with_capacity(rows.len());
     for row in rows {
         if matches!(weight, Weight::Pairs { max_amount } if row.amount > max_amount) {
@@ -460,10 +454,22 @@ fn prepare_register(
         };
         *amounts.entry(row.key).or_default() += amount;
     }
-    let amounts: Vec<(JoinKey, u64)> = amounts.into_iter().collect();
+    Ok(amounts)
+}
+
+fn prepare_register(
+    plan: &Plan,
+    holder: usize,
+    join: usize,
+    amounts: &HashMap<JoinKey, u64>,
+    step: usize,
+    items: &mut Vec<Item>,
+) -> Result<(), MpcError> {
+    let spec = &plan.query.joins[join];
+    let bins = plan.sizes[join].bins;
     let keys: Vec<_> = amounts
-        .into_par_iter()
-        .map(|(k, amount)| {
+        .par_iter()
+        .map(|(k, &amount)| {
             let mut key = k.store_rows(&plan.run, join, bins);
             key.amount = amount;
             key
@@ -487,6 +493,7 @@ fn prepare_fact(
     plan: &Plan,
     f: usize,
     rows: &[FactRow],
+    local: &[Option<HashMap<JoinKey, u64>>],
     items: &mut Vec<Item>,
 ) -> Result<(), MpcError> {
     let query = plan.query();
@@ -510,6 +517,7 @@ fn prepare_fact(
 
     // For each join: the different keys, the bin of each, and which one each row has.
     let mut placed = vec![];
+    let mut own = vec![];
     for (join, sizes) in plan.sizes.iter().enumerate() {
         let mut keys: Vec<JoinKey> = rows.iter().map(|r| r.keys[join]).collect();
         keys.sort_unstable();
@@ -528,7 +536,18 @@ fn prepare_fact(
             keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
         let key_of_row: Vec<usize> = rows.iter().map(|r| number[&r.keys[join]]).collect();
         let mut words = vec![0; 2 * sizes.bins];
-        for (key, &bin) in hashed.iter().zip(&bins) {
+        let mut amounts = plan
+            .own_amounts(plan.fact_holders[f], join)
+            .then(|| vec![0; sizes.bins]);
+        for ((k, key), &bin) in keys.iter().zip(&hashed).zip(&bins) {
+            if let Some(&a) = local[join].as_ref().and_then(|table| table.get(k)) {
+                if let Some(values) = &mut amounts {
+                    values[bin] = a;
+                } else {
+                    // A local match counted once leaves the row zero.
+                    continue;
+                }
+            }
             let i = key
                 .bins
                 .iter()
@@ -538,6 +557,7 @@ fn prepare_fact(
             words[2 * bin + 1] = (key.rows[i] >> 64) as u64;
         }
         items.push(Item::Xor(words));
+        own.extend(amounts);
         placed.push((bins, key_of_row));
     }
 
@@ -551,10 +571,24 @@ fn prepare_fact(
                 values[query.groups * bins + at] = 1;
             }
         }
+        let totals = own.first().map(|amounts| {
+            values
+                .chunks_exact(bins)
+                .map(|column| {
+                    column
+                        .iter()
+                        .zip(amounts)
+                        .fold(0, |sum, (&v, &a)| add(sum, mul(v, a)))
+                })
+                .collect()
+        });
         items.push(Item::Column(values));
+        if let Some(totals) = totals {
+            items.push(Item::Column(totals));
+        }
         return Ok(());
     }
-    reorder_rows(plan, f, &rows, &placed, items);
+    reorder_rows(plan, f, &rows, &placed, own, items);
     Ok(())
 }
 
@@ -572,6 +606,7 @@ fn reorder_rows(
     f: usize,
     rows: &[Fact],
     placed: &[(Vec<usize>, Vec<usize>)],
+    own: Vec<Vec<u64>>,
     items: &mut Vec<Item>,
 ) {
     // The last order: with groups, the rows of each group and then one marker row for it. After
@@ -601,6 +636,7 @@ fn reorder_rows(
         values.extend(last.iter().map(|r| u64::from(r.is_some())));
     }
     items.push(Item::Column(values));
+    items.extend(own.into_iter().map(Item::Column));
 
     for (join, (bins, key_of_row)) in placed.iter().enumerate() {
         let from = plan.spread(join);

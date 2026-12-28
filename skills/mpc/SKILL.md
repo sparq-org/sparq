@@ -352,8 +352,7 @@ assert!(matches!(refused, Err(MpcError::NoBackendSatisfies { .. })));
 ### 5b. A private join and sum with three separate programs (`three_party`)
 
 Give each fact row to exactly one holder. A row shared by two holders counts twice.
-A register may have the same key at several holders. `Weight::Once` counts a matching
-fact row once across those holders. `Weight::Pairs` adds their matching amounts.
+Several holders may have the same register key. `Weight::Once` counts a matching fact row once. `Weight::Pairs` adds the matching amounts.
 
 Pass identical query bytes to `SumQuery::parse`, including white space. Keep the same order of `group` terms in every limits file. `query.source(&limits)` hashes the text and those terms.
 Fix each holder's `query.rows(&graph, &limits)?` before agreeing on the run identifier. Then call `query.plan(&limits, run)?`. `share_rows` checks `HolderRows::source` before sharing.
@@ -361,15 +360,16 @@ Interpret an opened answer with `query.solutions(&plan, &answer, &limits)?`, whi
 
 `Plan::to_text()` writes the optional last line `source <64 hex digits>` after `run`. `Plan::from_text` accepts it once anywhere. The digest covers it.
 `Plan::new` starts without a source. Use `plan.with_source(hash)` to set one and `plan.source()` to read it.
+`digest_hex(&outcome.plan)` gives the lowercase hex in hash order used by the example's JSON `plan` field.
 Rows supplied directly must have the same source, including `None`. The example copies the plan source for hand-written tables without checking a query.
 
-The engine shares binary stores and the chosen 128-bit row of each fact key by XOR.
-It evaluates them locally. A zero test takes three rounds, including any conversion of
-a pair amount to the prime field. When weights must reach individual rows, two one-round maps align them.
-Up to three joins then take one product round. Groups add one marker round. `Plan::sizes()` gives `Sizes { bins, steps }` per join,
-with `(holder, step)` for each register holder. `store_bound(keys, bins, step, fact_holders)`
-returns a base-two logarithm under the random model in the design record.
-The sum of fact holders times bins times register holders across joins must fit `MAX_TESTS` (2^31). A wrong match can affect the answer without an error.
+The parties test every pair except a holder against itself when the join has several register holders. For a skipped pair the holder shares a zero row on a local `Once` match. For `Pairs` it shares local totals or per-bin amounts.
+The parties evaluate XOR shares locally. Zero tests take three rounds including amount conversion. Individual rows use two one-round maps, then one product round for up to three joins. Groups add one marker round.
+`Plan::sizes()` gives `Sizes { bins, steps }` per join. Only tested registers have a `(holder, step)`.
+`plan.tested(join)` lists pairs of plan numbers in fact holder order, then register holder order.
+`plan.shares_register(join, holder)` says whether that holder sends a register store and commitment for the join.
+Use the number of fact holders tested against that register in `store_bound(keys, bins, step, fact_holders)`. It returns a base-two logarithm.
+Sum bins times tested pairs across joins for `MAX_TESTS` (2^31). A wrong match can affect the answer without an error.
 
 For a proof program, merge the register rows by key first. This example encodes one distinct key for a pair-counting join. The stored amounts are unpacked here.
 

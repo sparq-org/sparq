@@ -25,6 +25,7 @@
 //! each holder.
 //!
 //! A party prints one line of JSON with the answer and the cost of each phase.
+//! The `plan` field gives the plan digest in hash byte order as lowercase hex.
 //!
 //! For `sparql`, `QUERY` is a file with a query of the class in `sparq_mpc::three_party::sparql`,
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
@@ -42,8 +43,8 @@ use std::time::{Duration, Instant};
 use sparq_core::Graph;
 use sparq_mpc::three_party::sparql::{Limits, SumQuery};
 use sparq_mpc::three_party::{
-    connect_holder, connect_party, run, run_in_process, share_rows, Answer, FactRow, HolderRows,
-    JoinKey, Outcome, Party, Plan, RegisterRow,
+    connect_holder, connect_party, digest_hex, run, run_in_process, share_rows, Answer, FactRow,
+    HolderRows, JoinKey, Outcome, Party, Plan, RegisterRow,
 };
 
 /// How long a program waits for the others to start. A holder first reads and checks its data.
@@ -144,7 +145,7 @@ fn json(id: usize, outcome: &Outcome, seconds: f64) -> String {
         .collect();
     let phases = phases.join(",");
     let peak = peak_memory().map_or("null".into(), |bytes| bytes.to_string());
-    let plan: String = outcome.plan.iter().map(|w| format!("{w:016x}")).collect();
+    let plan = digest_hex(&outcome.plan);
     format!(
         "{{\"party\":{id},\"plan\":\"{plan}\",\"answer\":{answer},\"seconds\":{seconds:.6},\"peak_memory_bytes\":{peak},\"phases\":[{phases}]}}"
     )
@@ -358,4 +359,25 @@ fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
         println!("{}", cells.collect::<Vec<_>>().join("\t"));
     }
     Ok(())
+}
+
+#[test]
+fn json_prints_the_plan_digest_in_hash_order() {
+    let fixture = include_str!("../tests/data/three-party-store.txt");
+    let (text, rest) = fixture
+        .strip_prefix("plan\n")
+        .unwrap()
+        .split_once("end_plan\n")
+        .unwrap();
+    let expected = rest
+        .lines()
+        .find_map(|l| l.strip_prefix("digest "))
+        .unwrap();
+    let outcome = Outcome {
+        plan: Plan::from_text(text).unwrap().digest(),
+        answer: Answer::Totals(vec![Some(0)]),
+        commitments: vec![],
+        phases: vec![],
+    };
+    assert!(json(0, &outcome, 0.0).contains(&format!(r#""plan":"{expected}""#)));
 }

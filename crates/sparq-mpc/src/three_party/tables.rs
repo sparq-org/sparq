@@ -34,7 +34,7 @@ use rayon::prelude::*;
 
 use super::math::{add, binary_mul, mul, reduce, sub, Stream, CHUNK, MASK, P};
 use super::party::{thirds, Heard, Party, Roles, Round};
-use super::plan::{factors, share_words};
+use super::plan::{factors, share_words, Batch};
 use super::store;
 use crate::partial::MpcError;
 
@@ -1293,13 +1293,31 @@ impl Amounts {
         add(mul(amount, common), local)
     }
 
-    pub(crate) fn add_weights(&self, tests: &ZeroTests, weights: &mut [u64]) {
+    /// The tests skip at most one holder. Leave its bins untouched in
+    /// the full vector, even when the skipped block splits a side in two.
+    pub(crate) fn add_weights(
+        &self,
+        tests: &ZeroTests,
+        weights: &mut [u64],
+        batch: Batch,
+        bins: usize,
+    ) {
+        let gap = batch.skip.map_or(weights.len(), |f| f * bins);
         for (side, s) in tests.sides.iter().enumerate() {
-            weights[s.range.clone()]
-                .par_iter_mut()
-                .with_min_len(CHUNK)
-                .enumerate()
-                .for_each(|(i, w)| *w = add(*w, self.chosen(tests, side, i, 0, (0, 0))));
+            let cut = gap.clamp(s.range.start, s.range.end);
+            for (range, offset) in [(s.range.start..cut, 0), (cut..s.range.end, bins)] {
+                if range.is_empty() {
+                    continue;
+                }
+                let first = range.start - s.range.start;
+                weights[range.start + offset..range.end + offset]
+                    .par_iter_mut()
+                    .with_min_len(CHUNK)
+                    .enumerate()
+                    .for_each(|(i, w)| {
+                        *w = add(*w, self.chosen(tests, side, first + i, 0, (0, 0)))
+                    });
+            }
         }
     }
 

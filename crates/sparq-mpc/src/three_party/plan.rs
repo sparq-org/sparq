@@ -14,7 +14,8 @@ use crate::partial::MpcError;
 /// Each of the two failure probabilities of a table is at most `2^-FAILURE_BITS`.
 pub const FAILURE_BITS: u32 = 45;
 
-/// Maximum number of bin and register holder comparisons across all joins.
+/// Maximum sum over joins of bins per fact holder times tested holder pairs.
+/// A holder skips its own register only if the join has another register holder.
 /// With 63-bit match words this bounds accidental matches outside the span by `2^-32`.
 /// This is not a memory limit. A plan below it can need more memory than one machine has.
 pub const MAX_TESTS: u64 = 1 << 31;
@@ -84,8 +85,108 @@ pub struct Query {
 pub struct Sizes {
     /// Bins of one fact holder.
     pub bins: usize,
-    /// Each register holder and the step of its store.
+    /// Each tested register holder and the step of its store.
     pub steps: Vec<(usize, usize)>,
+}
+
+impl Sizes {
+    pub(crate) fn step(&self, holder: usize) -> Option<usize> {
+        self.steps
+            .iter()
+            .find_map(|&(h, step)| (h == holder).then_some(step))
+    }
+}
+
+/// A test vector in fact holder order, possibly leaving out one holder.
+/// Positions in the full list determine the dealers even after an omission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Batch {
+    facts: usize,
+    pub(crate) skip: Option<usize>,
+}
+
+impl Batch {
+    pub(crate) fn len(self) -> usize {
+        self.facts - usize::from(self.skip.is_some())
+    }
+
+    /// Whether the holder at position `f` in the full list takes part.
+    pub(crate) fn includes(self, f: usize) -> bool {
+        self.skip != Some(f)
+    }
+
+    /// The position in the full list of a holder in this batch.
+    pub(crate) fn fact(self, index: usize) -> usize {
+        index + usize::from(self.skip.is_some_and(|f| index >= f))
+    }
+
+    pub(crate) fn ranges(self, bins: usize, rows: bool, join: usize) -> [Range<usize>; 3] {
+        if !rows {
+            return super::party::thirds(self.len() * bins);
+        }
+        let start = |t: usize| {
+            let end = (t * self.facts).div_ceil(3);
+            (end - usize::from(self.skip.is_some_and(|f| f < end))) * bins
+        };
+        let mut ranges = std::array::from_fn(|t| start(t)..start(t + 1));
+        ranges.rotate_right(join % 3);
+        ranges
+    }
+}
+
+/// Fact holders with the same number of factors in a binary product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Class {
+    pub(crate) factors: usize,
+    pub(crate) facts: Vec<usize>,
+}
+
+/// Which pairs of one join the parties test. A holder can use its own
+/// register locally if another register still supplies a test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tests {
+    pub(crate) all: Batch,
+    /// For each holder number, the position of its omitted fact table.
+    own: Vec<Option<usize>>,
+    pub(crate) classes: Vec<Class>,
+}
+
+impl Tests {
+    fn new(join: &Join, facts: &[usize]) -> Tests {
+        let count = join.register_rows.iter().filter(|&&n| n > 0).count();
+        let all = Batch {
+            facts: facts.len(),
+            skip: None,
+        };
+        let mut own = vec![None; join.register_rows.len()];
+        let mut classes = [count - 1, count].map(|factors| Class {
+            factors,
+            facts: vec![],
+        });
+        for (f, &h) in facts.iter().enumerate() {
+            let local = count > 1 && join.register_rows[h] > 0;
+            if local {
+                own[h] = Some(f);
+            }
+            classes[usize::from(!local)].facts.push(f);
+        }
+        let classes = classes
+            .into_iter()
+            .filter(|c| !c.facts.is_empty())
+            .collect();
+        Tests { all, own, classes }
+    }
+
+    pub(crate) fn local(&self, holder: usize) -> bool {
+        self.own[holder].is_some()
+    }
+
+    pub(crate) fn batch(&self, holder: usize) -> Batch {
+        Batch {
+            skip: self.own[holder],
+            ..self.all
+        }
+    }
 }
 
 impl Join {
@@ -122,6 +223,7 @@ impl Query {
 pub struct Plan {
     pub(crate) query: Query,
     pub(crate) sizes: Vec<Sizes>,
+    pub(crate) tests: Vec<Tests>,
     /// The holders with fact rows.
     pub(crate) fact_holders: Vec<usize>,
     /// The largest row limit of a fact holder. All of them send this many rows.
@@ -178,24 +280,27 @@ impl Plan {
             return refuse("the threshold is too large");
         }
         let fact_holders: Vec<usize> = (0..holders).filter(|&h| query.fact_rows[h] > 0).collect();
+        let tests: Vec<_> = query
+            .joins
+            .iter()
+            .map(|j| Tests::new(j, &fact_holders))
+            .collect();
         let sizes: Vec<_> = query
             .joins
             .iter()
-            .map(|join| {
-                join_sizes(
-                    join,
-                    rows,
-                    fact_holders.len(),
-                    query.columns(),
-                    query.groups,
-                )
-            })
+            .zip(&tests)
+            .map(|(join, tests)| join_sizes(join, rows, tests, query.columns(), query.groups))
             .collect();
-        let tests = sizes.iter().try_fold(0u64, |total, size| {
-            let bins = (fact_holders.len() as u64).checked_mul(size.bins as u64)?;
-            total.checked_add(bins.checked_mul(size.steps.len() as u64)?)
-        });
-        if tests.is_none_or(|n| n > MAX_TESTS) {
+        let comparisons = sizes
+            .iter()
+            .zip(&tests)
+            .try_fold(0u64, |total, (size, tests)| {
+                let pairs = size.steps.iter().try_fold(0u64, |pairs, &(h, _)| {
+                    pairs.checked_add(tests.batch(h).len() as u64)
+                })?;
+                total.checked_add(pairs.checked_mul(size.bins as u64)?)
+            });
+        if comparisons.is_none_or(|n| n > MAX_TESTS) {
             return refuse(format!(
                 "the plan exceeds MAX_TESTS ({MAX_TESTS} bin and register holder comparisons)"
             ));
@@ -203,6 +308,7 @@ impl Plan {
         Ok(Plan {
             query,
             sizes,
+            tests,
             fact_holders,
             rows,
             run,
@@ -238,6 +344,32 @@ impl Plan {
         &self.sizes
     }
 
+    /// The tested `(fact holder, register holder)` pairs for a zero-based join.
+    /// Uses plan numbers in fact holder order, then register holder order.
+    /// An unknown join gives an empty list.
+    pub fn tested(&self, join: usize) -> Vec<(usize, usize)> {
+        let mut pairs = vec![];
+        if let Some(size) = self.sizes.get(join) {
+            for (f, &fact) in self.fact_holders.iter().enumerate() {
+                for &(holder, _) in &size.steps {
+                    if self.tests[join].batch(holder).includes(f) {
+                        pairs.push((fact, holder));
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Whether `holder` sends a register store and commitment for `join`.
+    /// Both numbers start at zero. Unknown joins and holders give `false`.
+    pub fn shares_register(&self, join: usize, holder: usize) -> bool {
+        self.sizes
+            .get(join)
+            .and_then(|size| size.step(holder))
+            .is_some()
+    }
+
     /// The run identifier.
     pub fn run(&self) -> &[u8; 32] {
         &self.run
@@ -259,7 +391,7 @@ impl Plan {
             && cost(
                 &self.sizes[0],
                 &self.query.joins[0],
-                self.fact_holders.len(),
+                &self.tests[0],
                 self.query.columns(),
                 0,
             )
@@ -303,7 +435,7 @@ impl Plan {
     /// The roles A, B, C for spreading and then bringing the rows into their last order.
     pub(crate) fn maps(&self, f: usize, join: usize) -> [[usize; 3]; 2] {
         let t = self.block(f);
-        let c = (t + join) % 3;
+        let c = self.dealer(f, join);
         let (first, second) = ((c + 1) % 3, (c + 2) % 3);
         match (t + 3 - c) % 3 {
             0 => [[first, second, c], [first, c, second]],
@@ -317,22 +449,20 @@ impl Plan {
         [(t + 1) % 3, (t + 2) % 3, t]
     }
 
-    pub(crate) fn test_ranges(&self, join: usize) -> [Range<usize>; 3] {
-        let bins = self.sizes[join].bins;
-        let facts = self.fact_holders.len();
-        if !self.needs_rows() {
-            return super::party::thirds(bins * facts);
-        }
-        let mut ranges = blocks(facts, bins);
-        ranges.rotate_right(join % 3);
-        ranges
+    pub(crate) fn dealer(&self, f: usize, join: usize) -> usize {
+        (self.block(f) + join) % 3
+    }
+
+    pub(crate) fn own_amounts(&self, holder: usize, join: usize) -> bool {
+        self.tests[join].local(holder) && self.query.joins[join].weight != Weight::Once
     }
 
     /// Programs compare this SHA-256 digest before they start. It covers the version tag,
     /// [`Plan::to_text`] including the run and any source, and one line per join with
-    /// the bin count and register holders and their steps.
+    /// the bin count and the tested register holders and their steps.
+    /// Use [`digest_hex`] for the bytes in hash order.
     pub fn digest(&self) -> [u64; 4] {
-        let mut text = format!("sparq-mpc/three-party-plan/3\0{}", self.to_text());
+        let mut text = format!("sparq-mpc/three-party-plan/4\0{}", self.to_text());
         for sizes in &self.sizes {
             text += &format!("sizes {}", sizes.bins);
             for (holder, step) in &sizes.steps {
@@ -459,6 +589,15 @@ impl Plan {
     }
 }
 
+/// Formats a [`Plan::digest`] or [`super::Outcome::plan`] as lowercase hex in SHA-256 byte order.
+pub fn digest_hex(digest: &[u64; 4]) -> String {
+    digest
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The first four words of a digest.
 pub(crate) fn words(digest: &[u8]) -> [u64; 4] {
     std::array::from_fn(|i| u64::from_le_bytes(digest[8 * i..8 * i + 8].try_into().expect("8")))
@@ -500,12 +639,6 @@ fn spread_len(rows: usize, groups: usize, bins: usize) -> usize {
     rows + bins.max(groups)
 }
 
-/// Invert floor(3f/F) to find each block of whole fact holders.
-fn blocks(facts: usize, bins: usize) -> [Range<usize>; 3] {
-    let start = |t: usize| (t * facts).div_ceil(3) * bins;
-    std::array::from_fn(|t| start(t)..start(t + 1))
-}
-
 /// Each stage belongs to the part shared by the two parties that know it.
 /// The party missing part j is j+1.
 pub(crate) fn stage_parts([a, b, c]: [usize; 3]) -> [usize; 3] {
@@ -517,23 +650,21 @@ pub(crate) fn stage_parts([a, b, c]: [usize; 3]) -> [usize; 3] {
 pub(super) fn cost(
     sizes: &Sizes,
     join: &Join,
-    facts: usize,
+    tests: &Tests,
     columns: usize,
     spread: usize,
 ) -> (usize, bool) {
+    let facts = tests.all.len();
     let n = sizes.bins * facts;
-    // Rotating the three ranges does not change the total cost.
-    let ranges = if columns == 0 {
-        blocks(facts, sizes.bins)
-    } else {
-        super::party::thirds(n)
-    };
-    let packed = |per: usize| {
-        ranges
+    // Rotation by the join number leaves the sum of the packed lengths unchanged.
+    let packed = |batch: Batch, per: usize| {
+        batch
+            .ranges(sizes.bins, columns == 0, 0)
             .iter()
             .map(|r| 2 * r.len().div_ceil(per))
             .sum::<usize>()
     };
+    let zero = |batch: Batch| 10 * batch.len() * sizes.bins + packed(batch, 10) + packed(batch, 64);
     let mut words = n * (4 + 2 * columns);
     if columns == 0 {
         // Two copies of the packed spread map and two full reorderings.
@@ -545,28 +676,34 @@ pub(super) fn cost(
         let len = super::store::length(sizes.bins, step);
         words += 2 * len;
         if let Some(bits) = join.bits(holder) {
+            let batch = tests.batch(holder);
+            let rows = batch.len() * sizes.bins;
             let per = 64 / bits;
-            words += 2 * len.div_ceil(per);
-            // Bit shares, rho product, kappa times mu, two masked field
-            // summands, packed XOR summands and masked top bits.
-            words += n * (share_words(bits) + 4) + packed(per) + packed(64);
-            with += n * 3 * columns;
+            words += 2 * len.div_ceil(per) + zero(batch);
+            words += rows * (share_words(bits) + 4) + packed(batch, per) + packed(batch, 64);
+            with += rows * 3 * columns;
         }
     }
-    let mut count = sizes.steps.len();
     if join.weight == Weight::Once {
-        while count > 1 {
-            for k in factors(count) {
-                if k > 1 {
-                    words += n * ((1 << k) - 1 + 2 * k);
+        for class in &tests.classes {
+            let rows = class.facts.len() * sizes.bins;
+            let mut count = class.factors;
+            while count > 1 {
+                for k in factors(count) {
+                    if k > 1 {
+                        words += rows * ((1 << k) - 1 + 2 * k);
+                    }
                 }
+                count = count.div_ceil(4);
             }
-            count = count.div_ceil(4);
         }
+        words += zero(tests.all);
         with = n * columns;
+    } else {
+        // Count the local columns even for a holder with no store.
+        let local = tests.own.iter().flatten().count();
+        words += 2 * local * if columns == 0 { sizes.bins } else { columns };
     }
-    // Seven table words, kappa, two summands, counts and hidden bits.
-    words += count * (10 * n + packed(10) + packed(64));
     if columns == 0 {
         return (words, false);
     }
@@ -575,7 +712,13 @@ pub(super) fn cost(
     (words + if together { with } else { without }, together)
 }
 
-fn join_sizes(join: &Join, fact_rows: usize, facts: usize, columns: usize, groups: usize) -> Sizes {
+fn join_sizes(
+    join: &Join,
+    fact_rows: usize,
+    tests: &Tests,
+    columns: usize,
+    groups: usize,
+) -> Sizes {
     let mut bins = bins_for(fact_rows);
     let mut best = None;
     let mut least = usize::MAX;
@@ -584,13 +727,13 @@ fn join_sizes(join: &Join, fact_rows: usize, facts: usize, columns: usize, group
             .register_rows
             .iter()
             .enumerate()
-            .filter(|&(_, &keys)| keys != 0)
-            .map(|(holder, &keys)| Some((holder, step_for(keys, bins, facts)?)))
+            .filter(|&(h, &keys)| keys != 0 && tests.batch(h).len() > 0)
+            .map(|(h, &keys)| Some((h, step_for(keys, bins, tests.batch(h).len())?)))
             .collect();
         if let Some(steps) = steps {
             let sizes = Sizes { bins, steps };
             let spread = spread_len(fact_rows, groups, bins);
-            let words = cost(&sizes, join, facts, columns, spread).0;
+            let words = cost(&sizes, join, tests, columns, spread).0;
             if words >= least {
                 return best.expect("the previous size fit");
             }
@@ -696,7 +839,9 @@ pub fn placement_bound(keys: usize, bins: usize) -> f64 {
 
 /// Log base two of a bound on dependent register rows or a placed row of a
 /// nonmember in their span. Assume uniform distinct candidates and independent
-/// random rows. Placement uses only the candidates.
+/// random rows. Placement uses only the candidates. Count only the fact
+/// holders tested against this store. A row set to zero for a local match
+/// needs no nonmember bound.
 ///
 /// Cut a nonempty zero sum at every gap in its windows. The sides share no
 /// columns, so each connected part sums to zero. For a dependence involving
@@ -803,6 +948,52 @@ mod tests {
             max_value: 1000,
             output: Output::Above(99),
         }
+    }
+
+    #[test]
+    fn tested_pairs_use_plan_numbers_in_fact_order() {
+        let plan = Plan::new(query(), [0; 32]).unwrap();
+        assert_eq!(plan.tested(0), [(0, 1), (2, 0), (2, 1)]);
+        assert_eq!(plan.tested(1), [(0, 2), (2, 2)]);
+        for (join, shares) in [[true, true, false], [false, false, true]]
+            .iter()
+            .enumerate()
+        {
+            for (holder, &expected) in shares.iter().enumerate() {
+                assert_eq!(plan.shares_register(join, holder), expected);
+            }
+        }
+        assert!(plan.tested(2).is_empty());
+        assert!(!plan.shares_register(2, 0));
+        assert!(!plan.shares_register(0, 3));
+    }
+
+    #[test]
+    fn untested_register_limits_stay_in_the_digest() {
+        let mut q = query();
+        q.fact_rows[2] = 0;
+        let first = Plan::new(q.clone(), [0; 32]).unwrap();
+        q.joins[0].register_rows[0] += 1;
+        let second = Plan::new(q, [0; 32]).unwrap();
+        assert!(!first.shares_register(0, 0));
+        assert_eq!(first.tested(0), [(0, 1)]);
+        assert_eq!(first.sizes(), second.sizes());
+        assert!(first.to_text().contains("register once 10 20 0\n"));
+        assert!(second.to_text().contains("register once 11 20 0\n"));
+        assert_ne!(first.digest(), second.digest());
+    }
+
+    #[test]
+    fn spread_has_room_for_more_groups_than_bins() {
+        let mut q = query();
+        q.joins.truncate(1);
+        q.fact_rows = vec![3, 0, 0];
+        q.groups = MAX_COLUMN_GROUPS + 1;
+        let plan = Plan::new(q, [1; 32]).unwrap();
+        assert!(plan.needs_rows());
+        assert!(plan.query.groups > plan.sizes()[0].bins);
+        assert_eq!(plan.spread(0), 3 + plan.query.groups);
+        assert_eq!(plan.spread(0), plan.wide_rows());
     }
 
     #[test]
@@ -925,14 +1116,14 @@ mod tests {
 
     #[test]
     fn match_limit_counts_all_joins_and_only_participating_holders() {
-        // Two joins, two fact holders, four register holders and 2^27 bins.
+        // Each of two fact holders skips its own register. Four tests
+        // each in two joins with 2^27 bins exactly reach the limit.
         let rows = (1 << 27) * 20 / 23;
         let mut q = query();
         q.fact_rows = vec![rows; 5];
         q.fact_rows[2..].fill(0);
         for join in &mut q.joins {
             join.register_rows = vec![1; 5];
-            join.register_rows[4] = 0;
         }
         let plan = Plan::new(q.clone(), [0; 32]).unwrap();
         assert!(plan.sizes().iter().all(|s| s.bins == 1 << 27));
@@ -940,6 +1131,20 @@ mod tests {
         q.fact_rows[0] += 1;
         let error = Plan::new(q, [0; 32]).unwrap_err().to_string();
         assert!(error.contains("MAX_TESTS") && error.contains(&MAX_TESTS.to_string()));
+    }
+
+    #[test]
+    fn each_store_uses_its_own_number_of_tested_holders() {
+        let mut q = query();
+        q.joins.truncate(1);
+        q.fact_rows = vec![1, 1, 0];
+        q.joins[0].register_rows = vec![3, 0, 3];
+        let plan = Plan::new(q, [1; 32]).unwrap();
+        let size = &plan.sizes[0];
+        let local = step_for(3, size.bins, 1).unwrap();
+        let other = step_for(3, size.bins, 2).unwrap();
+        assert!(local < other);
+        assert_eq!(size.steps, [(0, local), (2, other)]);
     }
 
     #[test]
@@ -969,7 +1174,7 @@ mod tests {
                 register_rows: vec![register, 0, 1],
                 weight: Weight::Once,
             };
-            join_sizes(&join, fact, 1, 1, 1)
+            join_sizes(&join, fact, &Tests::new(&join, &[1]), 1, 1)
         };
         let (same, large) = (sizes(5000, 5000), sizes(10, 1 << 20));
         assert_eq!(same.bins, bins_for(5000));
