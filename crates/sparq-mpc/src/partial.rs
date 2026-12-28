@@ -327,4 +327,58 @@ mod tests {
         p.rows.clear();
         assert_eq!(p.check_shape(), Ok(()));
     }
+
+    #[test]
+    fn accessors_report_the_label_and_the_row_count() {
+        let mut p = partial("alice");
+        assert_eq!(p.holder.as_str(), "alice");
+        for rows in 0..3 {
+            p.rows = vec![vec![None]; rows];
+            assert_eq!((p.len(), p.is_empty()), (rows, rows == 0));
+        }
+    }
+
+    #[test]
+    fn term_slot_kind_names_the_kind_only() {
+        let iri = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/secret"));
+        let blank = Term::BlankNode(oxrdf::BlankNode::new_unchecked("secret"));
+        let literal = Term::Literal(Literal::new_simple_literal("secret"));
+        assert_eq!(term_slot_kind(None), "an unbound binding");
+        assert_eq!(term_slot_kind(Some(&iri)), "an IRI");
+        assert_eq!(term_slot_kind(Some(&blank)), "a blank node");
+        assert_eq!(term_slot_kind(Some(&literal)), "a literal");
+    }
+
+    /// A refusal must say what was refused, whichever variant carries it.
+    #[test]
+    fn errors_render_their_details() {
+        let holder = HolderId::new("alice");
+        let message = "bad query".to_string();
+        let detail = "the detail".to_string();
+        for (error, parts) in [
+            (MpcError::LocalEval { holder, message }, ["alice", "bad query"]),
+            (MpcError::Protocol("a precondition".into()), ["protocol", "a precondition"]),
+            (MpcError::not_yet("a thing", "a gate"), ["a thing", "a gate"]),
+            (
+                MpcError::Tampered {
+                    detail: detail.clone(),
+                    cheaters: vec![3, 5],
+                },
+                ["the detail", "[3, 5]"],
+            ),
+            (
+                MpcError::NoBackendSatisfies {
+                    requirement: "a floor".into(),
+                    considered: 4,
+                },
+                ["[a floor]", "4 backend(s)"],
+            ),
+            (MpcError::MacCheckFailed { detail }, ["the detail", "refusing"]),
+        ] {
+            let rendered = error.to_string();
+            for part in parts {
+                assert!(rendered.contains(part), "{part:?} missing from {rendered:?}");
+            }
+        }
+    }
 }

@@ -22,7 +22,7 @@ from urllib.parse import urlencode
 HISTORY_LIMIT = 10
 JOB_PAGE_SIZE = 100
 JOB_PAGE_LIMIT = 2
-MUTATION_JOBS = 51  # Pinned to the live matrix by test_ci_nightly_freshness.py.
+MUTATION_JOBS = 60  # Pinned to the live matrix by test_ci_nightly_freshness.py.
 COVERAGE = "coverage (nightly, full incl. heavy vectors)"
 COVERAGE_STEP = "Measure + enforce per-crate coverage (FULL tier, max-remeasure gate)"
 MUTATION = "mutation ratchet (cargo-mutants, advisory)"

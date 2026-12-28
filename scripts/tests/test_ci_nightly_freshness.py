@@ -534,8 +534,24 @@ class ProductionWiring(unittest.TestCase):
         self.assertEqual(coverage["name"], freshness.COVERAGE)
         self.assertEqual(sum(s.get("name") == freshness.COVERAGE_STEP for s in coverage["steps"]), 1)
 
+    def test_every_sub_sharded_crate_has_its_complete_shard_set(self):
+        # A missing slice would be a part of the crate that nobody measures.
+        shards = {}
+        for include in self.mutation["strategy"]["matrix"]["include"]:
+            if "shard" in include:
+                shards.setdefault(include["crate"], []).append(include["shard"])
+        self.assertIn("sparq-mpc", shards)
+        for crate, found in shards.items():
+            self.assertEqual(found, [f"{k + 1}/{len(found)}" for k in range(len(found))], crate)
+
+    def test_mutants_run_under_a_memory_limit(self):
+        # Without the limit, a mutant that allocates without end takes the runner down and the
+        # crate's artifact with it (#5892).
+        limit, mutants = (self.producer["run"].index(c) for c in ("\nulimit -d ", "\ncargo mutants "))
+        self.assertLess(limit, mutants)
+
     def test_full_workflow_inventory_fits_bounded_job_reads_with_headroom(self):
-        # Unlike the 51-heavy-leg assertion, includes every job and every matrix.
+        # Unlike the mutation-leg assertion, includes every job and every matrix.
         assert_job_capacity(self.workflow)
 
     def test_inventory_guard_catches_growth_outside_the_heavy_matrix(self):
