@@ -223,20 +223,19 @@ pub(crate) fn conforms_node(
 }
 
 /// The keys of the checks in which the node violates one of the shapes, with the shapes
-/// graph as the data graph.
+/// graph as the data graph. The shapes have nothing but value checks, and the first
+/// violation settles a key.
 pub(crate) fn violating<'m, K, I: IntoIterator<Item = usize>>(
     shapes: &'m ShapesModel,
     checks: impl Iterator<Item = (K, &'m Term, I)>,
 ) -> Vec<K> {
     let mut v = Validator::new(&shapes.source, shapes, SeverityPolicy::Shacl12);
-    let mut results = Vec::new();
     checks
         .filter_map(|(key, node, sids)| {
-            results.clear();
-            for sid in sids {
-                v.validate_shape_at(sid, node, None, &mut results);
-            }
-            (!results.is_empty()).then_some(key)
+            let violated = sids
+                .into_iter()
+                .any(|sid| v.violates_a_value_check(sid, node));
+            violated.then_some(key)
         })
         .collect()
 }
@@ -379,6 +378,15 @@ impl ValueNodes<'_> {
         #[cfg(test)]
         IDFAST_WALKS.with(|c| c.set(c.get() + 1));
         Self::Ids(path.values_ids(ranges, id))
+    }
+
+    /// Each value on its own.
+    fn split(&self) -> Vec<Self> {
+        match self {
+            Self::Focus(f) => vec![Self::Focus(f)],
+            Self::Terms(terms) => terms.iter().map(|t| Self::Terms(vec![t.clone()])).collect(),
+            Self::Ids(ids) => ids.iter().map(|&id| Self::Ids(vec![id])).collect(),
+        }
     }
 
     /// The Term form, converting from ids on first use (then cached in place).
@@ -1414,6 +1422,33 @@ impl<'a> Validator<'a> {
         // (see the take() above): the composite arm that recursed into this
         // frame reads it in `result()` after we return.
         self.active_meta = caller_meta;
+    }
+
+    /// Whether a value of `focus` violates shape `sid`, whose constraints each look at one
+    /// value at a time, except `sh:hasValue`.
+    fn violates_a_value_check(&mut self, sid: usize, focus: &Term) -> bool {
+        let shapes: &'a ShapesModel = self.shapes;
+        let Some((fid, mut values)) = self.value_nodes(sid, focus, None) else {
+            return false;
+        };
+        let mut single = values.split();
+        let mut results = Vec::new();
+        let components = shapes.shapes[sid].components.iter().enumerate();
+        for (i, component) in components {
+            let together = matches!(component, Component::HasValue(_));
+            let groups = if together {
+                std::slice::from_mut(&mut values)
+            } else {
+                &mut single[..]
+            };
+            for group in groups {
+                self.eval_occurrence(sid, focus, fid, i, group, &mut results);
+                if !results.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The id of `focus` in the data and the value nodes of shape `sid`, or `None`

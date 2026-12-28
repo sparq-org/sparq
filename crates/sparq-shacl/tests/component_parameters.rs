@@ -532,3 +532,88 @@ fn label_templates_are_strings_and_not_messages() {
     }
     assert_eq!(lenient(&with("1")).results.len(), 1);
 }
+
+/// A `sh:hasValue` needs one of the values, and any other constraint all of them.
+#[test]
+fn each_of_several_values_meets_the_constraints_of_the_declaration() {
+    let several = |values: &str| {
+        component(
+            "sh:parameter [ sh:path ex:not ; sh:hasValue 3 ; sh:minInclusive 1 ] ;",
+            "ASK { FILTER ($value != $not) }",
+            &format!("ex:not {values}"),
+        )
+    };
+    assert_well_formed(&several("1, 2, 3"));
+    assert_ill_formed(&several("1, 2"), "violates the constraints");
+    assert_ill_formed(&several("3, 2, 0"), "violates the constraints");
+}
+
+/// Components that share a parameter each get a constraint per value, up to a limit that
+/// is reported.
+#[test]
+fn many_values_of_a_shared_parameter_are_limited() {
+    let shapes = |n: usize| {
+        let components: String = (0..n)
+            .map(|i| {
+                format!(
+                    r#"ex:C{i} a sh:ConstraintComponent ; sh:parameter [ sh:path ex:not ] ;
+                         sh:validator [ sh:ask "ASK {{ FILTER ($value != $not) }}" ] ."#
+                )
+            })
+            .collect();
+        let values: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let values = values.join(", ");
+        graph(&format!(
+            "{components} ex:S a sh:NodeShape ; ex:not {values} ."
+        ))
+    };
+    let small = shapes(20);
+    assert!(validate_strict(&small, &small).is_ok());
+    let large = shapes(400);
+    let failure = validate_strict(&large, &large).expect_err("too many constraints");
+    assert!(failure.ill_formed[0].message.contains("too many values"));
+    assert!(!validate(&large, &large).diagnostics.is_empty());
+}
+
+/// Declarations that share one `sh:in` list are checked up to a limit that is reported.
+#[test]
+fn many_uses_of_a_shared_list_are_limited() {
+    let shapes = |n: usize| {
+        let parameters: String = (0..n)
+            .map(|i| {
+                format!(
+                    "sh:parameter [ sh:path ex:p{i} ; sh:in _:list ; sh:optional {} ] ;",
+                    i > 0
+                )
+            })
+            .collect();
+        let members: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let mut list = String::new();
+        for (i, member) in members.iter().enumerate() {
+            let (this, next) = (
+                if i == 0 {
+                    "_:list".to_string()
+                } else {
+                    format!("_:l{i}")
+                },
+                if i + 1 == n {
+                    "rdf:nil".to_string()
+                } else {
+                    format!("_:l{}", i + 1)
+                },
+            );
+            list += &format!("{this} rdf:first {member} ; rdf:rest {next} .\n");
+        }
+        graph(&format!(
+            "{list} {}",
+            component(&parameters, "ASK {}", "ex:p0 0")
+        ))
+    };
+    let small = shapes(20);
+    assert!(validate_strict(&small, &small).is_ok());
+    let large = shapes(400);
+    let failure = validate_strict(&large, &large).expect_err("too many members");
+    assert!(failure.ill_formed[0]
+        .message
+        .contains("too many values to check"));
+}

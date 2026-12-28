@@ -871,7 +871,7 @@ impl ShapesModel {
             .collect();
         // One shape per constrained declaration node, with nothing but its value checks.
         let mut declarations = Self::new(self.source.fork());
-        for component in &self.components {
+        'components: for component in &self.components {
             for parameter in &component.parameters {
                 // Built-in parameters have their own syntax rules, and vocabularies that
                 // declare them can be stricter.
@@ -893,6 +893,19 @@ impl ShapesModel {
                     declarations.parse_value_ranges(g, node, &mut shape.components);
                     declarations.parse_value_sets(g, node, &mut shape.components);
                     shape.components.retain(is_value_check);
+                    // Declarations can share one `sh:in` list, and each gets a copy.
+                    let members = shape.components.iter().map(|c| match c {
+                        Component::In(list) => list.len(),
+                        _ => 0,
+                    });
+                    if !crate::expansion::take(members.sum()) {
+                        declarations.record_ill_formed(
+                            node,
+                            "in",
+                            "the declarations list too many values to check".to_string(),
+                        );
+                        break 'components;
+                    }
                     self.attach_component_meta(g, node, &mut shape);
                     let id = declarations.shapes.len();
                     declarations.by_node.insert(node.clone(), id);
@@ -2090,16 +2103,19 @@ impl ShapesModel {
         // property-shape component activations (computed once).
         let path_pp = shape_path.as_ref().and_then(Path::to_sparql_property_path);
         // The values of the parameters in use, per component.
-        let mut used: BTreeMap<usize, BTreeMap<usize, Vec<Term>>> = BTreeMap::new();
+        let mut used: BTreeMap<usize, BTreeMap<usize, Arc<[Term]>>> = BTreeMap::new();
         if !self.parameter_index.is_empty() {
             for predicate in g.predicate_ids(node) {
+                let mut values: Option<Arc<[Term]>> = None;
                 for &(c, p) in self.parameter_index.get(&predicate).into_iter().flatten() {
-                    let values = g.objects(node, &self.components[c].parameters[p].predicate);
-                    used.entry(c).or_default().insert(p, values);
+                    let predicate = &self.components[c].parameters[p].predicate;
+                    let values = values.get_or_insert_with(|| g.objects(node, predicate).into());
+                    used.entry(c).or_default().insert(p, values.clone());
                 }
             }
         }
         let mut repeated: Vec<IllFormedConstruct> = Vec::new();
+        let mut left_out: Vec<IllFormedConstruct> = Vec::new();
         for (component, used) in used {
             let comp = &self.components[component];
             let sole = comp.parameters.len() == 1;
@@ -2135,24 +2151,38 @@ impl ShapesModel {
                     self.path_validators.push(v);
                     self.path_validators.len() - 1
                 });
-            // Each value of a sole parameter declares its own constraint.
-            let occurrences: Vec<Vec<(usize, Term)>> = if sole {
-                let values = used.into_values().flatten();
-                values.map(|v| vec![(0, v)]).collect()
-            } else {
-                let first = |(p, values): (usize, Vec<Term>)| Some((p, values.into_iter().next()?));
-                vec![used.into_iter().filter_map(first).collect()]
-            };
-            for args in occurrences {
+            let mut occurrence = |args: Vec<(usize, Term)>| {
                 shape.components.push(Component::CustomSparql {
                     component,
                     args,
                     path_validator,
                 });
+            };
+            if sole {
+                // Each value of a sole parameter declares its own constraint. Many components
+                // can share the parameter, so the further ones count against the limits.
+                let values = &used[&0];
+                let further = values.len() - 1;
+                let all =
+                    further == 0 || crate::expansion::shared(g, || crate::expansion::take(further));
+                if !all {
+                    left_out.push(IllFormedConstruct {
+                        node: node.clone(),
+                        predicate: comp.parameters[0].predicate.clone(),
+                        message: format!("too many values for the parameter of {}", comp.node),
+                    });
+                }
+                for value in &values[..if all { values.len() } else { 1 }] {
+                    occurrence(vec![(0, value.clone())]);
+                }
+            } else {
+                let first = |(p, values): (usize, Arc<[Term]>)| Some((p, values.first()?.clone()));
+                occurrence(used.into_iter().filter_map(first).collect());
             }
         }
         self.ill_formed_parameters += repeated.len();
         self.ill_formed.extend(repeated);
+        self.ill_formed.extend(left_out);
 
         shape
     }
