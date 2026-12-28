@@ -87,6 +87,17 @@ test("a query the canvas cannot hold is refused with the reason, never shown in 
   for (const [text, reason] of cases) assert.match(reasonFor(text), reason, text);
 });
 
+test("text of any length is answered quickly", () => {
+  const statements = (n: number) => Array.from({ length: n }, (_, i) => `?a${i} ?b${i} ?c${i} .`).join("\n");
+  assert.equal(parseQuery(`SELECT * { ${statements(200)} }`).ok, true);
+  for (const text of [`SELECT * { ${statements(5000)} }`, `SELECT * { ?s ${"a.".repeat(100_000)}`]) {
+    const start = performance.now();
+    const read = parseQuery(text);
+    assert.match(read.ok ? "" : read.reason, /too long/);
+    assert.ok(performance.now() - start < 2000);
+  }
+});
+
 test("spelling may differ: prefixes, lists, quotes, case and comments", () => {
   const read = parseQuery(`prefix e: <${EX}> # people
     select distinct ?s where { ?s a e:P ; e:q 'it\\'s', "\\u0041" ; . optional { ?s e:r ?r } filter bound(?r) } order by asc(?s) limit 3`);

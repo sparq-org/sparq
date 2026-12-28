@@ -36,6 +36,12 @@ type Token =
 
 class Refusal extends Error {}
 
+/**
+ * Longer queries stay text. A canvas of several hundred parts helps nobody, and the text is read
+ * again at every key press.
+ */
+const MAX_TOKENS = 1000;
+
 // ── Tokens ──────────────────────────────────────────────────────────────────────────────────
 
 const ESCAPES: Record<string, string> = {
@@ -73,7 +79,10 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
     }
     return j;
   };
+  // Where the run of name characters around `i` ends. Kept, so that a long run is read once.
+  let runEnd = 0;
   while (i < text.length) {
+    if (tokens.length > MAX_TOKENS) throw new Refusal("The query is too long to show on the canvas.");
     const start = i;
     const at = { line };
     const space = match(/[ \t\r\n]+/y);
@@ -121,7 +130,8 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
       i = end;
       continue;
     }
-    const prefixEnd = nameEnd(i, ".-");
+    if (i >= runEnd) runEnd = nameEnd(i, ".-");
+    const prefixEnd = runEnd;
     if (text[prefixEnd] === ":") {
       if (text.slice(i, prefixEnd) === "_") {
         throw new Refusal(`The blank node on line ${line} cannot be shown on the canvas. Use a variable.`);
