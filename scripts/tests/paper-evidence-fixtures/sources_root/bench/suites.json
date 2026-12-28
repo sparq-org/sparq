@@ -1,0 +1,9 @@
+{
+  "suites": [
+    { "label": "Alpha", "floor": 12, "gated": true },
+    { "label": "Beta", "floor": 12, "gated": false },
+    { "label": "Gamma", "floor": 40, "gated": true },
+    { "label": "Gamma", "floor": 41, "gated": 1 }
+  ],
+  "members": { "scan_a": 1, "scan_b": 2, "result_a": 3 }
+}
