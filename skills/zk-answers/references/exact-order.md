@@ -290,7 +290,8 @@ production parser. Use `\u` and `\U` codepoint escapes in strings and
 IRI references only. They refuse outside those tokens, including in
 comments. An escaped backslash inside a literal remains literal data.
 Both source nesting and algebra depth, including expressions and paths,
-are limited to 96. A data read goes to ordinary lowering.
+are limited to 96, and LIMIT, OFFSET, MIN and MAX to 16 nested levels in total.
+A data read goes to ordinary lowering.
 
 The structural preview has its own narrower grammar. For example, the
 exact planner can use bounded table operations over VALUES, including

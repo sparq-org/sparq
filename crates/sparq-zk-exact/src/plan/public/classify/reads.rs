@@ -24,16 +24,35 @@ pub(super) fn access_for(pattern: &G, profile: u64) -> Access {
     walk(pattern, Some(profile))
 }
 
+// Whether a pattern keeps rows by comparing them.
+fn cut(pattern: &G) -> bool {
+    use spargebra::algebra::AggregateFunction::{Max, Min};
+    match pattern {
+        G::Slice { .. } => true,
+        G::Group { aggregates, .. } => aggregates.iter().any(|(_, a)| {
+            matches!(
+                a,
+                A::FunctionCall {
+                    name: Min | Max,
+                    ..
+                }
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn walk(pattern: &G, profile: Option<u64>) -> Access {
     let mut result = Access::default();
-    let mut nodes = vec![(pattern, 1)];
-    let mut expressions: Vec<(&E, usize)> = Vec::new();
+    // Each entry has its depth and the number of cuts around it.
+    let mut nodes = vec![(pattern, (1, 0))];
+    let mut expressions: Vec<(&E, (usize, usize))> = Vec::new();
     // Inspect calls even after seeing a read. Enabling the complete
     // Function enum must not admit ADJUST in a skipped branch.
     while !nodes.is_empty() || !expressions.is_empty() {
-        if let Some((node, depth)) = nodes.pop() {
-            result.too_deep |= depth > DEPTH;
-            let next = depth + 1;
+        if let Some((node, (depth, cuts))) = nodes.pop() {
+            result.too_deep |= depth > DEPTH || cuts > CUTS;
+            let next = (depth + 1, cuts + usize::from(cut(node)));
             match node {
                 G::Bgp { patterns } => {
                     if !patterns.is_empty() {
@@ -43,7 +62,7 @@ fn walk(pattern: &G, profile: Option<u64>) -> Access {
                 G::Values { .. } => (),
                 G::Path { path, .. } => {
                     result.reads = true;
-                    result.too_deep |= deep_path(path, next);
+                    result.too_deep |= deep_path(path, next.0);
                 }
                 G::Graph { inner, .. } | G::Service { inner, .. } => {
                     result.reads = true;
@@ -128,9 +147,9 @@ fn walk(pattern: &G, profile: Option<u64>) -> Access {
                     nodes.push((inner, next));
                 }
             }
-        } else if let Some((e, depth)) = expressions.pop() {
+        } else if let Some((e, (depth, cuts))) = expressions.pop() {
             result.too_deep |= depth > DEPTH;
-            let next = depth + 1;
+            let next = (depth + 1, cuts);
             use E::*;
             match e {
                 NamedNode(_) | Literal(_) | Variable(_) | Bound(_) => (),

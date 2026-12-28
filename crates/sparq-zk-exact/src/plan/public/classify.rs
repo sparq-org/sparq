@@ -11,6 +11,8 @@ mod tests;
 mod v11;
 
 const DEPTH: usize = 96;
+/// Nested LIMIT, OFFSET, MIN and MAX. See `eval::order::top`.
+pub(in crate::plan) const CUTS: usize = 16;
 const MAX_ROWS: usize = 256;
 const MAX_COLUMNS: usize = 16;
 
