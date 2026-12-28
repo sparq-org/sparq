@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Keep one open issue per scheduled workflow that has failed on main.
+
+Run by .github/workflows/nightly-alerts.yml after each scheduled run completes.
+
+The description is status only and is rewritten each time: the jobs that failed and have not
+passed since, with the latest error text. A job leaves that list only by passing; one that
+was skipped stays, marked as not run since. Comments are for news:
+
+  * every finding of a fuzz lane (scripts/ci_report_finding.py), once per finding. Nothing
+    overwrites it: those lanes try new inputs each night, so a later pass proves nothing
+    about it, and their issue never claims a recovery;
+  * a job that had not failed before in this episode, or a failure after a recorded pass.
+    An episode ends when every listed job has passed. The numbered shards of one job count
+    as that job here: which shard draws the failing test changes from night to night. A job
+    that passes and fails again while others stay red is silent by design.
+
+Runs can finish out of order (the weekly sweep outlasts the next nightly runs). A job that a
+newer completed run also ran is judged by that run, not by this one.
+
+GitHub reports a job timeout as `cancelled`, so the job's annotations tell a timeout from a
+run that was superseded or stopped by a person, which is not a failure.
+
+Comments carry a hidden marker and are posted before the description that records them, so a
+retry posts what is missing and nothing twice. Any API error is fatal.
+
+    GITHUB_REPOSITORY=owner/repo scripts/nightly_alert.py <run id> [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+
+from lib.bot_issues import BOT, api, api_pages, fence, open_bot_issues
+
+# Lanes that try new inputs every night.
+MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.yml"}
+STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
+MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
+FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
+# Annotation wording, from runs of this repository.
+TIMED_OUT = "exceeded the maximum execution time"
+STOPPED = ("Canceling since a higher priority", "The run was canceled by")
+NOISE = re.compile(r"Process completed with exit code \d+\.?|The operation was canceled\.?")
+VERDICTS = ("success", "failure", "timed_out", "startup_failure")
+SHARD = re.compile(r"\d+/\d+|\bg\d+\b")  # "shard 7/24", and feature-matrix's "g12"
+WHOLE_RUN = "(the run itself)"
+# GitHub rejects bodies over 65536 characters.
+BODY_CHARS, DETAIL_CHARS, MAX_JOBS = 60000, 3600, 50
+
+
+def lane_of(run: dict) -> str:
+    """The workflow's file name: it survives a change of the display name."""
+    return run["path"].split("@")[0].rsplit("/", 1)[-1]
+
+
+def code(text: str) -> str:
+    return "`" + text.replace("`", "'") + "`"
+
+
+def link(run: dict) -> str:
+    return f"[{run['created_at'][:10]}]({run['html_url']})"
+
+
+def read_run(run: dict) -> tuple[dict, dict]:
+    """What the run says about each job it ran, and the error text of the failed ones."""
+    verdicts, errors = {}, {}
+    for job in api_pages(f"actions/runs/{run['id']}/jobs", "jobs"):
+        name, outcome = job["name"], job["conclusion"]
+        entry = {"state": "failed", "run": run["id"], "day": run["created_at"][:10],
+                 "url": job["html_url"]}
+        if outcome == "success":
+            verdicts.setdefault(name, {"state": "passed", "run": run["id"]})
+        if outcome not in ("failure", "timed_out", "cancelled"):
+            continue
+        if run["conclusion"] == "success":  # only `continue-on-error` lets a run survive it
+            verdicts[name] = {**entry, "state": "advisory"}
+            continue
+        notes = [a["message"] for a in api_pages(f"check-runs/{job['id']}/annotations")
+                 if a["annotation_level"] == "failure"]
+        timed_out = outcome == "timed_out" or any(TIMED_OUT in n for n in notes)
+        if timed_out or (outcome == "failure" and not any(n.startswith(STOPPED) for n in notes)):
+            verdicts[name] = entry
+            steps = [s["name"] for s in job.get("steps") or [] if s["conclusion"] == "failure"]
+            errors.setdefault(name, []).extend(
+                [n for n in notes if not NOISE.fullmatch(n.strip())]
+                or [f"Failed step: {step}" for step in steps])
+    if run["conclusion"] != "cancelled":
+        verdicts[WHOLE_RUN] = {"state": "passed", "run": run["id"]}
+        if run["conclusion"] != "success" and not errors:
+            verdicts[WHOLE_RUN].update(state="failed", day=run["created_at"][:10],
+                                       url=run["html_url"])
+    return verdicts, errors
+
+
+def newer_runs(run: dict) -> list[dict]:
+    """Completed scheduled runs of the same workflow that started after this one."""
+    runs = api_pages(f"actions/workflows/{run['workflow_id']}/runs?event=schedule&branch=main"
+                     f"&status=completed&created=%3E%3D{run['created_at']}", "workflow_runs")
+    return sorted((r for r in runs if r["id"] > run["id"] and r["conclusion"] in VERDICTS),
+                  key=lambda r: r["id"])
+
+
+def find_issue(lane: str) -> tuple[dict | None, dict]:
+    """The lane's open issue and the state recorded in its description. Only the first
+    match counts: job names and error text further down are not ours."""
+    for issue in open_bot_issues():
+        found = STATE_RE.search(issue["body"] or "")
+        try:
+            state = json.loads(found[1]) if found else {}
+        except ValueError:
+            state = {}
+        if state.get("lane") == lane:
+            return issue, state
+        if not state and issue["title"].startswith(f"[nightly] {lane} "):
+            print(f"::warning::#{issue['number']} has no readable record; starting a new one")
+            return issue, {}
+    return None, {}
+
+
+def open_jobs(jobs: dict) -> dict:
+    return {name: job for name, job in jobs.items() if job["state"] == "failed"}
+
+
+def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) -> str:
+    failing = open_jobs(state["jobs"])
+    if failing and latest["conclusion"] == "success":
+        status = (f"The latest scheduled run of `{lane}` on `main` passed, but without every "
+                  f"job that had failed.")
+    elif failing:
+        status = f"The scheduled run of `{lane}` on `main` is failing."
+    elif lane in MOVING:
+        status = f"`{lane}`: a later window passed" + (
+            "; the findings below still need a replay." if findings else ".")
+    else:
+        status = f"The scheduled run of `{lane}` on `main` passes again."
+    # `>` is escaped so that no job name can end the HTML comment early.
+    packed = json.dumps(state, ensure_ascii=False).replace(">", "\\u003e")
+    lines = [
+        "> 🤖 Kept current by `.github/workflows/nightly-alerts.yml`, which overwrites this "
+        "description. Close the issue when the lane is healthy and its findings are settled.",
+        f"<!-- nightly-alert {packed} -->", "", status, "",
+        f"- **Latest run:** {link(latest)}, `{latest['conclusion']}`, commit {latest['head_sha']}",
+        f"- **Failing since:** {state['since']}",
+    ]
+    if findings:
+        lines.append(f"- **Findings:** {findings}, each in a comment below")
+    if failing:
+        lines += ["", "### Failing jobs", ""]
+    for name, job in sorted(failing.items())[:MAX_JOBS]:
+        since = "" if job["run"] == latest["id"] else f" on {job['day']}, not run since"
+        lines.append(f"- [{code(name)}]({job['url']}) failed{since}")
+    if len(failing) > MAX_JOBS:
+        lines.append(f"- and {len(failing) - MAX_JOBS} more, on {link(latest)}")
+
+    details, left_out = [], 0
+    room = BODY_CHARS - len("\n".join(lines))
+    for name, job in sorted(failing.items()):
+        text = "\n".join(e for e in errors.get(name, []) if not FINDING_RE.match(e))
+        block = f"\n{code(name)}\n\n{fence(text[:DETAIL_CHARS])}"
+        shown = bool(text) and len(block) < room
+        if shown:
+            details.append(block)
+            room -= len(block)
+        left_out += name not in errors or len(text) > (DETAIL_CHARS if shown else 0)
+    if details:
+        lines += ["", "### Errors", *details]
+    if left_out:
+        lines += ["", f"Error text missing or cut here for {left_out} job(s): follow the job "
+                      f"links above, or {link(latest)}."]
+    return "\n".join(lines) + "\n"
+
+
+def handle(run: dict, dry_run: bool = False) -> str:
+    """Bring the lane's issue up to date with one completed run; returns what was done."""
+    lane = lane_of(run)
+    if run["conclusion"] not in (*VERDICTS, "cancelled"):
+        return f"{lane}: conclusion {run['conclusion']}, nothing to record"
+    issue, old = find_issue(lane)
+    if issue is None and run["conclusion"] == "success":
+        return f"{lane}: passing, no open issue"
+    verdicts, errors = read_run(run)
+    if run["conclusion"] == "cancelled" and not errors:
+        return f"{lane}: superseded or stopped, not a failure"
+    newer = newer_runs(run)
+    for other in newer:
+        verdicts.pop(WHOLE_RUN, None)
+        for job in api_pages(f"actions/runs/{other['id']}/jobs", "jobs"):
+            if job["conclusion"] in VERDICTS:
+                verdicts.pop(job["name"], None)
+    latest = newer[-1] if newer else run
+
+    jobs, since, again = dict(old.get("jobs", {})), old.get("since", link(run)), False
+    if old and open_jobs(verdicts) and not open_jobs(jobs):
+        jobs, since, again = {}, link(run), True
+    new, known = [], {SHARD.sub("", name) for name in jobs}
+    for name, job in verdicts.items():
+        before = jobs.get(name)
+        if before is None:
+            if job["state"] == "passed":
+                continue
+            if job["state"] == "failed" and SHARD.sub("", name) not in known:
+                new.append(name)
+        elif before["run"] > run["id"] or (before["state"], job["state"]) == ("advisory", "failed"):
+            continue
+        jobs[name] = job
+
+    comments = {}
+    for name, texts in errors.items():
+        for text in texts:
+            if key := FINDING_RE.match(text):
+                comments[f"finding {key[1]}"] = f"{code(name)}, {link(run)}:\n\n{fence(text)}"
+                new = [n for n in new if n != name]
+    if issue is None and not open_jobs(jobs) and not comments:
+        return f"{lane}: a newer run has judged every job that failed"
+    if old and new:
+        more = f" and {len(new) - 20} more" if len(new) > 20 else ""
+        comments[f"run {run['id']}.{run['run_attempt']}"] = (
+            f"{'Failing again' if again else 'Newly failing'} in {link(run)}: "
+            f"{', '.join(code(n) for n in sorted(new)[:20])}{more}.")
+    posted = {m[1] for c in (api_pages(f"issues/{issue['number']}/comments") if issue else [])
+              if c["user"]["login"] == BOT and (m := MARK_RE.match(c["body"]))}
+    findings = sum(mark.startswith("finding") for mark in posted | set(comments))
+    body = render(lane, latest, {"lane": lane, "since": since, "jobs": jobs}, errors, findings)
+    todo = [f"<!-- nightly-alert {mark} -->\n{text}" for mark, text in comments.items()
+            if mark not in posted]
+    if dry_run:
+        return "\n\n=== comment ===\n".join([body, *todo])
+
+    action = "updated"
+    if issue is None:
+        issue = api("issues", "POST", title=f"[nightly] {lane} failures on main", body=body)
+        action = "opened"
+    for text in todo:
+        api(f"issues/{issue['number']}/comments", "POST", body=text)
+    if action == "updated":
+        api(f"issues/{issue['number']}", "PATCH", body=body)
+    return f"{lane}: {action} #{issue['number']}, {len(todo)} comment(s)"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("run_id", type=int)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the description and comments; write nothing")
+    args = ap.parse_args()
+    print(handle(api(f"actions/runs/{args.run_id}"), args.dry_run))
+
+
+if __name__ == "__main__":
+    main()
