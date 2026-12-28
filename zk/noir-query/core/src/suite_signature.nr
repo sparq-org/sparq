@@ -108,15 +108,15 @@ pub(crate) fn verify_if(on: bool, pk: Point, r: Point, s: Field, e: Field, e_k: 
     let e = field(e);
     let e_k = field(e_k);
     assert_on_curve(pk);
-    assert_on_curve(r);
     assert_in_prime_order_subgroup(pk);
-    assert_in_prime_order_subgroup(r);
     assert((pk.x != 0) | (pk.y != 1), "identity issuer key rejected");
     assert_lt_l(s);
     let base = Poseidon2::hash([COMMITMENT_DOMAIN, r.x, r.y, pk.x, pk.y, m], 6);
     reduction_range_bind(e, e_k);
     assert(!on | (e + e_k * ORDER == base), "challenge reduction not bound to its preimage");
     // s * G == R + e * pk, rearranged. The negative of (x, y) is (-x, y).
+    // The sum combines points of the prime-order subgroup, so the equality
+    // also places R in it.
     let sum = combination(s, e, Point { x: -pk.x, y: pk.y });
     assert(!on | ((sum.x == r.x) & (sum.y == r.y)), "schnorr verification equation failed");
 }
@@ -237,9 +237,22 @@ fn signature_rejects_a_key_off_the_curve() {
     altered(|v: Vector| { let mut w = v; w.pk = Point { x: 1, y: 1 }; w });
 }
 
-#[test(should_fail_with = "point is not on Baby-JubJub")]
+// Bind the challenge to an altered commitment, so that only the equation is left.
+fn rechallenged(v: Vector, r: Point) -> Vector {
+    let base = Poseidon2::hash([COMMITMENT_DOMAIN, r.x, r.y, v.pk.x, v.pk.y, v.m], 6);
+    let mut w = v;
+    w.r = r;
+    w.e = base;
+    w.e_k = 0;
+    for _ in 0..7 {
+        if !w.e.lt(ORDER) { w.e = w.e - ORDER; w.e_k = w.e_k + 1; }
+    }
+    w
+}
+
+#[test(should_fail_with = "schnorr verification equation failed")]
 fn signature_rejects_a_commitment_off_the_curve() {
-    altered(|v: Vector| { let mut w = v; w.r = Point { x: v.r.x + 1, y: v.r.y }; w });
+    altered(|v: Vector| rechallenged(v, Point { x: v.r.x + 1, y: v.r.y }));
 }
 
 #[test(should_fail_with = "public key not in prime-order subgroup")]
@@ -247,9 +260,9 @@ fn signature_rejects_a_key_with_torsion() {
     altered(|v: Vector| { let mut w = v; w.pk = add(v.pk, torsion()); w });
 }
 
-#[test(should_fail_with = "public key not in prime-order subgroup")]
+#[test(should_fail_with = "schnorr verification equation failed")]
 fn signature_rejects_a_commitment_with_torsion() {
-    altered(|v: Vector| { let mut w = v; w.r = add(v.r, torsion()); w });
+    altered(|v: Vector| rechallenged(v, add(v.r, torsion())));
 }
 
 #[test(should_fail_with = "identity issuer key rejected")]
