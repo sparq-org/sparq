@@ -399,7 +399,7 @@ fn verify_signature_and_range_after_outer_digest_checks() {
 fn proof_initializations_require_exact_response_and_bit_counts() {
     let (req, p) = present("urn:alice", 21, Answer::Ask(true));
     let layout = p.view[0]
-        .layout(req.profile, req.trusted_issuers[0].key)
+        .layout(req.profile, req.trusted_issuers[0].key, None)
         .unwrap();
     let mut proof = p.signatures[0].clone();
     let check = |proof: &Proof| {
@@ -3152,6 +3152,17 @@ fn an_oversized_join_is_a_capacity_refusal() {
 }
 
 #[test]
+fn a_wrong_number_of_responses_fails_with_the_layout() {
+    let (req, p) = present("urn:alice", 21, Answer::Ask(true));
+    let (key, count) = (req.trusted_issuers[0].key, p.signatures[0].hidden.len());
+    for (responses, valid) in [(count - 1, false), (count, true), (count + 1, false)] {
+        let layout = p.view[0].layout(req.profile, key, Some(responses));
+        let expected = valid.then_some(()).ok_or(Error::InvalidProof);
+        assert_eq!(layout.map(|_| ()), expected);
+    }
+}
+
+#[test]
 fn only_the_original_ask_can_prove_a_directional_literal() {
     let key = SecretKey::generate();
     let word = Literal::new_directional_language_tagged_literal_unchecked(
@@ -3164,6 +3175,7 @@ fn only_the_original_ask_can_prove_a_directional_literal() {
         Profile::AskV3,
         Profile::Matches,
         Profile::TypedMatches,
+        Profile::CompactMatches,
     ] {
         let view = View {
             issuer: 0,
@@ -3173,7 +3185,7 @@ fn only_the_original_ask_can_prove_a_directional_literal() {
                 word.clone().into(),
             ])],
         };
-        let layout = view.layout(profile, key.public_key()).map(|_| ());
+        let layout = view.layout(profile, key.public_key(), None).map(|_| ());
         let expected = if profile == Profile::Ask {
             Ok(())
         } else {

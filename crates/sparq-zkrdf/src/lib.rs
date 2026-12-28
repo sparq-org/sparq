@@ -1884,7 +1884,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     let mut pairings = bbs::Pairings::new();
     for (graph, proof) in p.view.iter().zip(&p.signatures) {
         let key = request.view_key(graph.issuer, &mut issuers)?;
-        let layout = graph.layout(request.profile, key.key)?;
+        let layout = graph.layout(request.profile, key.key, Some(proof.hidden.len()))?;
         let params = &layout.params;
         let input = params.verify_init(proof, &layout.disclosed, p.challenge, &mut pairings)?;
         graph.check_issuer(&key.issuer)?;
