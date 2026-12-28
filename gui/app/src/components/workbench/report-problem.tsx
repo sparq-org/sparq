@@ -134,9 +134,9 @@ function ReportForm({ activeTool }: { activeTool: string }) {
         Report a problem
       </DialogPrimitive.Title>
       <DialogPrimitive.Description className="text-xs text-muted-foreground">
-        This is exactly what would be shared; edit it as you like. By default it leaves out your
-        data, query, workspace name and endpoints, and removes every word the app does not
-        recognise from error messages. The app sends nothing itself. Opening the form passes this
+        This is exactly what would be shared; read it first and edit it as you like. By default it
+        leaves out your query, workspace name and endpoints, and cuts error messages down to common
+        words and positions. A common word from your data can remain. The app sends nothing itself. Opening the form passes this
         text to github.com, and a submitted issue is public.
       </DialogPrimitive.Description>
 
@@ -174,10 +174,7 @@ function ReportForm({ activeTool }: { activeTool: string }) {
         <input
           type="checkbox"
           checked={includeQuery}
-          onChange={(e) => {
-            setIncludeQuery(e.target.checked);
-            setEditedQuery(null);
-          }}
+          onChange={(e) => setIncludeQuery(e.target.checked)}
           data-report-include-query
         />
         Also share the current query. It can contain private data, so check it first.

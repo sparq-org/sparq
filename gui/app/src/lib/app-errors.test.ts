@@ -1,5 +1,5 @@
-// Unit tests for app-errors.ts: nothing of the user's may survive redaction, and the buffer
-// keeps redacted text only. Run via `npm run test:unit` (gui/app).
+// Unit tests for app-errors.ts: what redaction removes and keeps, and that the buffer holds
+// redacted text only. Run via `npm run test:unit` (gui/app).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -11,8 +11,8 @@ import {
   watchUnhandledErrors,
 } from "./app-errors.js";
 
-/** [what could leak, a message carrying it]. */
-const LEAKS: [string, string][] = [
+/** [what must go, a message carrying it]. */
+const REMOVED_TEXT: [string, string][] = [
   ["acme", "Cannot load <https://data.acme.example/patients?id=7>"],
   ["acme", "SERVICE: endpoint https://sparql.acme.example:8890/sparql returned HTTP 500"],
   ["acme", "request to data.acme.example failed"],
@@ -44,10 +44,20 @@ const LEAKS: [string, string][] = [
   ["secretVar", 'subject: Variable(Variable { name: "secretVar" })'],
   ["Quarterly", "Workspace Quarterly layoffs could not be saved"],
   ["Smith", "unexpected token\nat line 3:\n  ex:a ex:name Smith"],
+  ["4821", "Objects with @value cannot contain properties, http://e.org/Door code 4821 found"],
+  ["4821", "@list must be the only key of an object, Door code 4821 found"],
+  ["4821", "@list must be the only key of an object, Door at line 4821 found"],
+  ["5551234", "Status 5551234 is not valid"],
+  ["5551234", "unexpected value at 5551234"],
+  ["5551234", "Alice returned HTTP 5551234"],
+  ["7654321", "line 3 and 1234567 and 7654321"],
+  ["7654321", "error between columns 3 and 4 and 7654321"],
+  ["10:45", "Alice at 10:45"],
+  ["name", 'unterminated string literal "first name \\'],
 ];
 
-test("redactMessage – nothing of the user's survives", () => {
-  for (const [secret, message] of LEAKS) {
+test("redactMessage – names, addresses, literals and loose numbers go", () => {
+  for (const [secret, message] of REMOVED_TEXT) {
     assert.ok(message.includes(secret), `the case must carry its secret: ${message}`);
     const out = redactMessage(message);
     assert.ok(!out.toLowerCase().includes(secret.toLowerCase()), `${message} -> ${out}`);
@@ -61,6 +71,14 @@ test("redactMessage – the engine's own words, positions and status codes stay"
     [
       "Parser error at line 1 between columns 27 and 32: Alice is not a valid RDF object",
       "Parser error at line 1 between columns 27 and 32: [removed] is not a valid RDF object",
+    ],
+    [
+      "Parser error at line 4 column 9: unexpected end of file",
+      "Parser error at line 4 column 9: unexpected end of file",
+    ],
+    [
+      "Parser error between line 4 column 9 and line 5 column 2: unexpected token",
+      "Parser error between line 4 column 9 and line 5 column 2: unexpected token",
     ],
     ["Turtle: unterminated string literal at byte 30", "Turtle: unterminated string literal at byte 30"],
     [
@@ -81,8 +99,23 @@ test("redactMessage – a run of unknown words is one marker, so its length does
   assert.equal(redactMessage("found Alice Mary Smith here"), "found [removed]");
 });
 
-test("redactMessage – long messages are cut", () => {
+test("redactMessage – long messages are cut, before the work grows with them", () => {
   assert.ok(redactMessage("unexpected token ".repeat(500)).length <= 301);
+  const huge = 10_000_000;
+  assert.equal(redactMessage(`unexpected "${"a".repeat(huge)}"`), "unexpected [removed]…");
+  assert.equal(redactMessage(`unexpected ${".".repeat(huge)}`), "unexpected [removed]…");
+  // The cut must not turn the start of an unknown word into a known one.
+  assert.match(redactMessage(`${"x ".repeat(1999)}atacama`), /^\[removed\]…$/);
+});
+
+test("recordAppError – never throws, whatever was thrown", () => {
+  const unprintable = Object.create(null) as object;
+  const unreadable = new Error("x");
+  Object.defineProperty(unreadable, "message", { get: () => assert.fail("must be caught") });
+  for (const thrown of [unprintable, unreadable, undefined, Symbol("a"), { toString: () => 1n }]) {
+    recordAppError("import", thrown);
+    assert.equal(recentAppErrors().at(-1)?.source, "import");
+  }
 });
 
 test("the buffer holds the newest errors, redacted on the way in", () => {
