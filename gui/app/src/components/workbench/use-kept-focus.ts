@@ -18,14 +18,9 @@ export function useKeptFocus(container: React.RefObject<HTMLElement | null>): vo
       const element = event.target as Element;
       last = { element, field: element.closest("[data-form-field]") };
     };
-    // Focus that moved on by itself, such as a click elsewhere, is not brought back.
-    const onBlur = (event: FocusEvent) => {
-      const element = event.target as Element;
-      if (element.isConnected && !element.matches(":disabled")) last = null;
-    };
     const restore = () => {
       if (!last || (last.element.isConnected && !last.element.matches(":disabled"))) return;
-      const active = document.activeElement;
+      const active = document.activeElement; // focus that has moved elsewhere stays there
       if (active && active !== document.body && active !== last.element) return;
       const { field } = last;
       const control = field?.isConnected
@@ -39,11 +34,9 @@ export function useKeptFocus(container: React.RefObject<HTMLElement | null>): vo
       subtree: true, childList: true, attributes: true, attributeFilter: ["disabled"],
     });
     root.addEventListener("focusin", onFocus);
-    root.addEventListener("focusout", onBlur);
     return () => {
       observer.disconnect();
       root.removeEventListener("focusin", onFocus);
-      root.removeEventListener("focusout", onBlur);
     };
   }, [container]);
 }
