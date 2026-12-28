@@ -7,6 +7,7 @@ const POOL: &str = r#"
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
     <urn:p> <urn:q> 0, 3, 17, 18, "3"^^xsd:int, "+3"^^xsd:integer, "-4"^^xsd:integer, "-5"^^xsd:integer,
     9223372036854775807, 9007199254740993, 9007199254740992, 99999999999999999999999999999999999999999999,
+    1701411834604692317316873037158841057.27, 1701411834604692352734621658681180161,
     1.5, 1.50, 3.0, -0.25, 0.10000000000000000000000000000000001, 0.1, "0.1"^^xsd:float, "0.1"^^xsd:double,
     1e30, -1e30, -0.0e0, 0.0e0, 5e-324, "NaN"^^xsd:double, "NaN"^^xsd:float, "INF"^^xsd:float, "-INF"^^xsd:double,
     "x"^^xsd:integer, "", "a", "ab", "abcdefgh1", "abcdefgh2", "abcdefg", "b", "é", "z", "\u0000",

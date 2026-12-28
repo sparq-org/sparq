@@ -517,6 +517,9 @@ pub(super) fn try_order_ids(
     limit: Option<usize>,
 ) -> Result<bool, String> {
     let n = b.rows.len();
+    // The parallel reads evaluate no expressions, so they install no worker state. Dates and strict
+    // numbers do look at the reading thread's own capacity limits. That gives this query's answer
+    // because the query has none here, and no other parallel loop runs with them.
     if n < MIN_ROWS || limit == Some(0) || u32::try_from(n).is_err() || budget::evaluation_capacity_active() {
         return Ok(false);
     }
