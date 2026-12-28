@@ -84,7 +84,7 @@ fn lift_auth_caps(store: &mut PodStore) {
 /// The control document `case` writes in run `i`, or, for `None`, the root document of pod `p`
 /// it starts from.
 fn document(case: &str, p: usize, i: Option<usize>) -> (String, String) {
-    let mode = if i.unwrap_or(0) % 2 == 0 {
+    let mode = if i.unwrap_or(0).is_multiple_of(2) {
         "Read"
     } else {
         "Write"
