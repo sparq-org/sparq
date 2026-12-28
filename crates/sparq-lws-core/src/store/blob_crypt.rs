@@ -897,7 +897,7 @@ impl<S: SparqClient + 'static, B: BlobStore> CompositeStore<S, B> {
 }
 
 mod maintenance;
-pub use maintenance::{CryptAdmin, KeyAdmin};
+pub use maintenance::{CryptAdmin, KeyAdmin, Proceed};
 
 #[cfg(test)]
 mod tests;

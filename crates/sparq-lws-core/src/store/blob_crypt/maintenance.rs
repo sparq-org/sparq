@@ -11,6 +11,9 @@ use crate::store::{
     APPEND_ROOT, HELD_CONTAINER, READ_RACE_RETRIES,
 };
 
+/// Whether a long operation may go on.
+pub type Proceed<'a> = &'a (dyn Fn() -> Result<(), BlobError> + Sync);
+
 /// Operations requiring the decorator's key slots and authenticated envelope information.
 #[async_trait]
 pub trait KeyAdmin: Send + Sync {
@@ -18,8 +21,9 @@ pub trait KeyAdmin: Send + Sync {
     async fn rotate_dek(&self, scope: &BlobScope) -> Result<(), BlobError>;
     /// Whether a data key of `scope`, current or retired, exists.
     async fn has_dek(&self, scope: &BlobScope) -> Result<bool, BlobError>;
-    /// Rewrap current and retired DEKs without accessing resource bytes.
-    async fn rewrap(&self) -> Result<(), BlobError>;
+    /// Rewrap current and retired DEKs without accessing resource bytes. `proceed` is asked
+    /// before each one, and its error ends the operation there.
+    async fn rewrap(&self, proceed: Proceed<'_>) -> Result<(), BlobError>;
     /// Read through the decoder, returning whether the body uses a current DEK.
     async fn read_for_reseal(
         &self,
@@ -59,8 +63,9 @@ impl<B: BlobStore, K: KeyProvider> KeyAdmin for EncryptingBlobStore<B, K> {
         Ok(records.iter().any(|record| record.pod == scope.0))
     }
 
-    async fn rewrap(&self) -> Result<(), BlobError> {
+    async fn rewrap(&self, proceed: Proceed<'_>) -> Result<(), BlobError> {
         for record in self.records.all().await? {
+            proceed()?;
             let id = record.id()?;
             let result = self.rewrap_record(id, &record.pod).await;
             self.release_empty(Some(id), Some(&record.pod)).await;
@@ -350,7 +355,11 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
     }
 
     async fn rewrap(&self) -> ServerResult<()> {
-        self.keys()?.rewrap().await.map_err(storage)
+        let proceed = || match self.lifecycle.check_stop() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(BlobError::Backend(error.to_string())),
+        };
+        self.keys()?.rewrap(&proceed).await.map_err(storage)
     }
 
     async fn reencrypt(&self, scope: &BlobScope) -> ServerResult<()> {

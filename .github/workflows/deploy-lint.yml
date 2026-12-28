@@ -37,33 +37,25 @@ jobs:
       - name: Key-provider policies grant only what the server calls
         run: |
           set -euo pipefail
-          # The policy's `Allow` statements must be exactly those with the given actions, so
-          # a wildcard or `NotAction` statement beside them is refused as well.
-          # `ForAllValues` alone also matches a request with no encryption context.
+          # A digest of each whole policy, whatever its layout, so that no grant can widen as
+          # a side effect. On a mismatch, check that the server's identity can still only make
+          # and unwrap data keys (and move them, in the key-change policy), only with an
+          # encryption context, and that the key's administrators cannot use it. Then update
+          # the digest.
           check_policy() {
-            jq -e --argjson actions "$2" --arg admin "${3-}" '
-              [.Statement[] | select(.Effect == "Allow")]
-              | map(select(.Sid == $admin)) as $administration
-              | . - $administration
-              | map(.Action) == $actions
-              and (map(.Resource) | length == (unique | length))
-              and all(.[];
-                .Condition["ForAllValues:StringEquals"]["kms:EncryptionContextKeys"] == ["pod", "scheme"]
-                and .Condition.Null["kms:EncryptionContextKeys"] == "false")
-              # Key administrators must not use the key, not through a wildcard either.
-              and ($administration | length) == (if $admin == "" then 0 else 1 end)
-              and all($administration[].Action[];
-                ("^" + gsub("[*]"; ".*") + "$") as $pattern
-                | all("Decrypt", "Encrypt", "GenerateDataKey", "ReEncryptFrom", "ReEncryptTo";
-                    "kms:" + . | test($pattern; "i") | not))
-            ' "$1" >/dev/null || { echo "ERROR: $1 has unexpected grants." >&2; return 1; }
+            local digest
+            digest=$(jq -Sc . "$1" | sha256sum | cut -d' ' -f1)
+            [ "${digest}" = "$2" ] || {
+              echo "ERROR: $1 changed. Review its grants, then record ${digest}." >&2
+              return 1
+            }
           }
-          use='[["kms:GenerateDataKey", "kms:Decrypt"]]'
-          check_policy deploy/aws/crypt-kms-task-policy.json "${use}"
-          check_policy deploy/aws/crypt-kms-key-policy.json "${use}" KeyAdministrationOnly
-          # Moving to another key needs re-encryption, for as long as the move takes.
+          check_policy deploy/aws/crypt-kms-task-policy.json \
+            7f3bee395a7081fcbeb82f96b492200bcfb5cb185745b41d68a776559a73d812
+          check_policy deploy/aws/crypt-kms-key-policy.json \
+            09ce0f3f9ab280838032a5e312fda0b83e2e4224a6c695b3b96d20ac7ff50ff4
           check_policy deploy/aws/crypt-kms-key-change-policy.json \
-            '[["kms:Decrypt", "kms:ReEncryptFrom"], ["kms:ReEncryptTo"]]'
+            21b2b56924a752ffcd472cbc9d3c7e47f1dc6617782e59708b7fce947988f580
           # Key Vault Crypto Service Encryption User, not the broader Crypto User.
           bicep=deploy/azure/crypt-key-vault-access.bicep
           grep -q 'e147488a-f6f5-4113-8e2d-b22465e65bf6' "${bicep}"

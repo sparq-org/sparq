@@ -53,7 +53,22 @@ pub(crate) async fn serve<S: Store + 'static>(
         if query.is_some_and(|q| !q.is_empty()) {
             return StatusCode::BAD_REQUEST;
         }
-        admin.rewrap().await
+        tracing::info!("key rewrap started");
+        // A job of its own: with a cloud provider it can outlast the request, and one that
+        // ended with the request would leave the same last records behind on every repeat.
+        let job = tokio::spawn(async move {
+            let _guard = guard;
+            let result = admin.rewrap().await;
+            match &result {
+                Ok(()) => tracing::info!("key rewrap complete"),
+                Err(error) => tracing::warn!(%error, "key rewrap incomplete"),
+            }
+            result.is_ok()
+        });
+        return match job.await {
+            Ok(true) => StatusCode::NO_CONTENT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
     } else {
         let mut fields = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes());
         let Some((name, value)) = fields.next() else {

@@ -505,6 +505,14 @@ mod durable {
             } else {
                 assert!(lines[1].contains("INFO"), "{lines:?}");
                 assert!(lines[1].contains("blob re-encryption complete"));
+                // An operator whose request ended first learns the outcome here too.
+                let req = request("POST", "/admin/crypt/rewrap", b"", &issuer, &key);
+                let response = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                let lines = log.take();
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                assert!(lines[0].contains("key rewrap started"));
+                assert!(lines[1].contains("key rewrap complete"));
             }
             assert!(index
                 .get_meta(&iri)

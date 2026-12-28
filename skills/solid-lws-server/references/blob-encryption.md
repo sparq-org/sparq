@@ -139,7 +139,7 @@ maintenance requests return 409 while one job is in progress.
 | POST path | Effect |
 | --- | --- |
 | `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old bodies stay readable. Repeating rotation creates another key. |
-| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. A 500 means it stopped at a record it could not move: the log names the cause, that record is unchanged, and a repeat continues. |
+| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. A 500 means it stopped at a record it could not move: the log names the cause, that record is unchanged, and a repeat continues. If the request ends first, by the request timeout or a closed connection, the work goes on: see step 2 below. |
 | `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. The server log says when it starts and whether it ended complete or incomplete. |
 
 Supply exactly one `pod` field for the two per-pod operations. Use the first
@@ -176,8 +176,12 @@ Whether a KEK change needs a rewrap depends on the provider:
    keep both KEKs configured and repeat. Already current wraps are authenticated
    and left unchanged. A cloud provider replaces a record only after unwrapping its
    replacement. Work scales with the number of stored DEKs, including
-   retired keys, with one or more service calls for each under a cloud provider.
-3. After 204, unset the previous key and restart. Retain the necessary KEKs
+   retired keys, with one or more service calls for each under a cloud provider. With
+   many keys that can take longer than `SOLID_SERVER_REQUEST_TIMEOUT_SECS`, which answers
+   504 but does not stop the work. The server log then has the result: `key rewrap
+   complete` stands for the 204, and after `key rewrap incomplete` repeat the request. A
+   repeat answers 409 while the work goes on. Shutdown ends it before the next key.
+3. After 204 or `key rewrap complete`, unset the previous key and restart. Retain the necessary KEKs
    for each backup and each retained [online snapshot](native-storage.md#online-snapshots).
    A rewrap changes only the live index. A snapshot taken before it keeps the old
    wraps, so restoring that snapshot needs the previous KEK, and one taken midway

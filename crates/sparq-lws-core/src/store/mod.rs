@@ -96,14 +96,14 @@ impl Drop for BlobReservation<'_> {
 }
 
 impl Lifecycle {
-    /// Wait for any accepted re-encryption job to finish.
+    /// Wait for any running key maintenance to finish.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub async fn wait_for_crypt(&self) {
         drop(self.crypt_job.lock().await);
     }
 
-    /// After draining listeners, end re-encryption before its next body or reclaim
-    /// and wait for it. The next pass picks up the rest.
+    /// After draining listeners, end re-encryption before its next body or reclaim, or a
+    /// rewrap before its next key, and wait for it. The next pass picks up the rest.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub async fn stop_crypt(&self) {
         self.crypt_stop

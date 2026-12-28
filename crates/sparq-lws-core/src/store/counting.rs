@@ -49,7 +49,7 @@ use bytes::Bytes;
 
 use super::blob::{BlobEntry, BlobError, BlobStore};
 #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
-use super::blob_crypt::KeyAdmin;
+use super::blob_crypt::{KeyAdmin, Proceed};
 use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqError};
 
 /// Shared, lock-free counters for the backend seams. Cheap to clone via `Arc`; a test holds the
@@ -914,8 +914,8 @@ impl<B: BlobStore> KeyAdmin for CountingBlobStore<B> {
         self.inner_admin()?.has_dek(scope).await
     }
 
-    async fn rewrap(&self) -> Result<(), BlobError> {
-        self.inner_admin()?.rewrap().await
+    async fn rewrap(&self, proceed: Proceed<'_>) -> Result<(), BlobError> {
+        self.inner_admin()?.rewrap(proceed).await
     }
 
     async fn read_for_reseal(

@@ -622,6 +622,82 @@ async fn rewrap_updates_current_and_retired_records_without_reinserting_children
     }
 }
 
+/// A store with the keys of two pods under the old KEK, opened to move them, and a rewrap
+/// request held at its first key.
+async fn held_rewrap(
+    f: &Fixture,
+) -> (
+    Encrypted,
+    Provider,
+    tokio::task::JoinHandle<axum::http::StatusCode>,
+) {
+    let open = |provider| {
+        CompositeStore::new((*f.index).clone(), f.backend.clone()).encrypt_blobs(
+            provider,
+            CryptScheme::Solid,
+            f.options(),
+        )
+    };
+    let store = open(provider(1)).await.unwrap();
+    for iri in [ALICE, BOB] {
+        store
+            .write(iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    drop(store);
+    let provider = transition_provider();
+    let store = open(provider.clone()).await.unwrap();
+    provider.pause.store(true, Ordering::SeqCst);
+    let served = store.clone();
+    let request = tokio::spawn(async move {
+        let root = "https://pod.example/";
+        crate::crypt_http::serve(&served, root, "/admin/crypt/rewrap", None).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
+        .await
+        .unwrap();
+    (store, provider, request)
+}
+
+async fn keys_under(store: &Encrypted, provider: &Provider) -> usize {
+    let records = store.blob.records.all().await.unwrap();
+    records
+        .iter()
+        .filter(|record| {
+            let wrapped = WrappedKey::from_bytes(&record.wrapped).unwrap();
+            provider.check_kek(&wrapped).is_ok()
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_rewrap_outlives_the_request_that_started_it() {
+    let f = Fixture::new();
+    let (store, held, request) = held_rewrap(&f).await;
+    // What a request timeout or a closed connection does.
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    held.release.notify_one();
+    store.lifecycle().wait_for_crypt().await;
+    assert_eq!(keys_under(&store, &provider(2)).await, 2);
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_rewrap_between_keys() {
+    let f = Fixture::new();
+    let (store, held, request) = held_rewrap(&f).await;
+    let lifecycle = store.lifecycle();
+    let stop = lifecycle.stop_crypt();
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    held.release.notify_one();
+    stop.await;
+    let status = request.await.unwrap();
+    assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(keys_under(&store, &provider(2)).await, 1);
+}
+
 #[tokio::test]
 async fn rewrap_keeps_seal_reservations_raised_by_concurrent_writes() {
     let f = Fixture::new();
