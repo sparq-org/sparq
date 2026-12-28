@@ -1062,17 +1062,14 @@ impl Graph {
             "ntriples" | "n-triples" | "nt" | "application/n-triples" => {
                 // N-Triples is one statement per line, so the input can be split at
                 // newline boundaries and parsed + interned in parallel (each thread
-                // builds a partial dictionary, then the partials are merged).
+                // builds a partial dictionary, then the partials are merged). An input
+                // that would be a single range is parsed here instead: the hand-over
+                // costs more than it saves, and the first one starts the whole pool.
                 #[cfg(feature = "parallel")]
-                {
+                if bytes.len() >= PARALLEL_NT_RANGE {
                     return parse_ntriples_parallel(input);
                 }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    let mut d = Dict::new();
-                    let t = nt::parse_chunk(bytes, &mut d)?;
-                    return Ok((d, t));
-                }
+                triples = nt::parse_chunk(bytes, &mut dict)?;
             }
             "nquads" | "n-quads" | "nq" | "application/n-quads" => {
                 for q in NQuadsParser::new().for_slice(bytes) {
@@ -10965,12 +10962,16 @@ fn nt_partial_capacity(bytes: usize) -> usize {
     rows.min((rows / 2).max(32 * 1024))
 }
 
+/// The least input per range when N-Triples are parsed in parallel.
+#[cfg(feature = "parallel")]
+const PARALLEL_NT_RANGE: usize = 4096;
+
 /// Parses one (complete-line) N-Triples byte block in parallel into per-chunk partial
 /// dictionaries + local-id triples (no shared state) — the parallelizable half of ingest.
 #[cfg(feature = "parallel")]
 fn parse_block(bytes: &[u8]) -> Result<ChunkPartials, String> {
     use rayon::prelude::*;
-    let target = (rayon::current_num_threads().max(1) * 4).min(bytes.len() / 4096 + 1);
+    let target = (rayon::current_num_threads().max(1) * 4).min(bytes.len() / PARALLEL_NT_RANGE + 1);
     let bounds = newline_chunk_bounds(bytes, target);
     // (review 1357) Only timestamp this phase when timing is enabled — one env read
     // per ~16-64 MiB block (not per triple) and no clock/atomic on the common unset path.
@@ -19715,6 +19716,25 @@ mod tests {
         let on = cells_of(PARALLEL_CELLS - 1, |_| std::thread::current().id());
         assert!(on.iter().all(|&id| id == me));
         assert!(cells_of(PARALLEL_CELLS, |i| i).into_iter().eq(0..PARALLEL_CELLS));
+    }
+
+    /// A small N-Triples document is parsed where it is loaded: its terms keep the order of the
+    /// document, where the pool's merge would number them shard by shard.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_small_ntriples_document_is_not_handed_to_the_pool() {
+        let line = |i: usize| format!("<http://ex/s{i}> <http://ex/p{i}> <http://ex/o{i}> .\n");
+        let text: String = (0..8).map(line).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let (dict, triples) = pool
+            .install(|| Graph::parse_to_triples(&text, "nt"))
+            .unwrap();
+        let ids: Vec<Id> = triples.into_iter().flatten().collect();
+        assert_eq!(ids, (1..=24).collect::<Vec<Id>>());
+        assert_eq!(dict.len(), 24);
     }
 
     /// (sq-7d3dj.6) The borrowed-path `numerics_of` must produce the SAME f64 cache
