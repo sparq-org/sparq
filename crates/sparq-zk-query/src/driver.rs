@@ -589,7 +589,12 @@ impl Compiler {
         let plan = self.holder_plan(request)?;
         let compiled = self.checked_key(request, &plan)?;
         freshness(request, now())?;
-        let data = crate::ecdsa::open(&plan, &request.ecdsa_members, credentials, salt)?;
+        let leaves = request
+            .ecdsa_members
+            .iter()
+            .map(crate::ecdsa::TrustMember::digest)
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = crate::ecdsa::open(&plan, &leaves, credentials, salt)?;
         let revealed_signatures = match request.signature_mode() {
             request::SignatureMode::Hidden => vec![],
             request::SignatureMode::Revealed => {
@@ -671,12 +676,13 @@ impl Compiler {
             proof: Vec::new(),
         };
         let revealed = S::revealed(request, &presentation)?;
-        let statement = Statement {
-            request_digest: request.digest(),
+        let statement = Statement::for_answer(
+            plan,
+            request.digest(),
             input_commitment,
-            signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode_for_plan(plan)?,
-        };
+            request.signature_mode().word(),
+            &presentation.result,
+        )?;
         let public = public_input_bytes(&Layout::new(plan).reconstruct_authenticated_mode(
             plan,
             &statement,
@@ -809,12 +815,14 @@ impl Compiler {
         let revealed = S::revealed(request, presentation)?;
         let plan = request.plan()?;
         let compiled = self.checked_key(request, &plan)?;
-        let statement = Statement {
-            request_digest: request.digest(),
-            input_commitment: presentation.input_commitment,
-            signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode_for_plan(&plan)?,
-        };
+        // The rows and the result digest come from the presented RDF result.
+        let statement = Statement::for_answer(
+            &plan,
+            request.digest(),
+            presentation.input_commitment,
+            request.signature_mode().word(),
+            &presentation.result,
+        )?;
         let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
             &plan,
             &statement,
@@ -1000,7 +1008,10 @@ mod tests {
             .unwrap();
             let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
             let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
-            assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result);
+            assert_eq!(
+                answer.encode_for_plan(&plan).unwrap(),
+                trace.witness_result(&plan).unwrap()
+            );
         }
     }
 }
