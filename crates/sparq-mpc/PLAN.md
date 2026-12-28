@@ -138,8 +138,9 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     no-redundancy `t+1` boundary → the disclosed integer; the verifier recomputes
     `> £100k` OUTSIDE the crypto, M5).
   - Secret-shared **equality test** (`secure_equal`): `d=a-b`, mask by fresh
-    nonzero `r`, one Shamir multiplication (`mul_shares_raw`, degree 2t), open
-    `m=d·r`; `m==0 ⇔ a==b`, leaking ONLY the match bit. Keys never reconstructed.
+    nonzero `r`, one Shamir multiplication (degree 2t), add a random sharing of
+    zero (`open_product`), open `m=d·r`; `m==0 ⇔ a==b`, leaking ONLY the match
+    bit. Keys never reconstructed.
   - `HiddenValueJoin`: all-pairs oblivious join on a PRIVATE key driven by the
     equality test, disclosing only the matching payload columns.
 - **Tested (`cargo test -p sparq-mpc`):** DIFFERENTIAL —

@@ -296,6 +296,7 @@ impl PodStore {
         // The rollback path stays a full clear (conservative).
         let scope = crate::ReindexScope::Origin;
         if let Err(e) = self.rebuild_checked(acp, scope, checked) {
+            let e = crate::loader::write_admission_refusal(e);
             return Err(self.restore_named_slot(&term, prior, acp, e));
         }
         Ok(AclWriteOutcome {
@@ -330,6 +331,7 @@ impl PodStore {
         // AuthIndex per-origin and invalidates exactly the origins whose buckets changed.
         let scope = crate::ReindexScope::Origin;
         if let Err(e) = self.rebuild_checked(acp, scope, checked) {
+            let e = crate::loader::write_admission_refusal(e);
             return Err(self.restore_named_slot(&term, prior, acp, e));
         }
         Ok(AclWriteOutcome {

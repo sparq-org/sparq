@@ -527,6 +527,29 @@ fn step(run: &mut Run, rng: &mut Rng) {
             };
             run.insert(&doc, &statement, true);
         }
+        // A document another uses comes to state something of its matcher or policy that the
+        // rules do not read, or stops stating it: the documents using that node are withheld
+        // or return, wherever they are.
+        14 if run.acp => {
+            let lib = [
+                "https://library.ex/.acr".to_owned(),
+                format!("https://pod{}.ex/lib.acr", p % 5),
+                doc.clone(),
+            ];
+            let lib = &lib[rng.below(3)];
+            let n = rng.below(2);
+            let statement = match rng.below(4) {
+                0 => format!("<{lib}#p{n}> <{ACP}deny> <{ACL}Append>"),
+                1 => format!("<{lib}> <{ACP}access> <https://library.ex/.acr#p{n}>"),
+                _ => format!("<{lib}#m{n}> <https://ex.dev/hours> \"9-17\""),
+            };
+            if rng.one_in(3) {
+                let delete = format!("DELETE DATA {{ GRAPH <{lib}> {{ {statement} }} }}");
+                run.data(&delete, true);
+            } else {
+                run.insert(lib, &statement, true);
+            }
+        }
         // Resources begin and end, alone or with a rule change in the same update.
         14..=16 => run.insert(
             &target,
@@ -971,6 +994,55 @@ fn an_exception_matcher_two_origins_use_outlives_the_one_that_drops_it() {
     assert_eq!(how(&store), (None, Some(ScopeFallback::SharedMatcher)));
     assert_equals_fresh(&store, true, "one use fewer");
     assert_eq!(readable(&store), 1, "still excepted");
+}
+
+/// A document that comes to state a condition the rules do not read on its own matcher
+/// withholds the pod of another origin that uses the matcher, and returns it when the
+/// statement goes; a deny on a policy used through `acp:access` does the same.
+#[test]
+fn an_unread_statement_in_another_document_withholds_the_pod_that_uses_its_node() {
+    for (uses, statement) in [
+        (
+            "<{doc}> <{ACP}memberAccessControl> [ <{ACP}apply> [ <{ACP}allow> <{ACL}Read> ;\n\
+             <{ACP}anyOf> <{lib}#m> ] ] .",
+            "<{lib}#m> <https://ex.dev/hours> \"9-17\"",
+        ),
+        (
+            "<{doc}> <{ACP}memberAccessControl> [ <{ACP}apply> [ <{ACP}allow> <{ACL}Read> ;\n\
+             <{ACP}anyOf> [ <{ACP}agent> <https://agent0.ex/me> ] ] ] ; <{ACP}access> <{lib}#p> .",
+            "<{lib}#p> <{ACP}deny> <{ACL}Read>",
+        ),
+    ] {
+        let (doc, lib) = ("https://pod0.ex/.acr", "https://library.ex/.acr");
+        let fill = |text: &str| {
+            text.replace("{doc}", doc)
+                .replace("{lib}", lib)
+                .replace("{ACP}", ACP)
+                .replace("{ACL}", ACL)
+        };
+        let mut store = ready(true, 9, "");
+        let library = fill("<{lib}#m> <{ACP}agent> <https://agent0.ex/me> . <{lib}#p> a <{ACP}Policy> .");
+        store.put_acl_acp(lib, &library, "turtle").expect("puts");
+        store.put_acl_acp(doc, &fill(uses), "turtle").expect("puts");
+        let agent = agent(0);
+        let session = Session {
+            agent: Some(&agent),
+            ..Session::default()
+        };
+        let mut readable = |sparql: Option<&str>| {
+            if let Some(change) = sparql {
+                let data = format!("{change} DATA {{ GRAPH <{lib}> {{ {} }} }}", fill(statement));
+                change_rules(&mut store, true, &data);
+                assert_eq!(how(&store).1, None, "{change} runs scoped");
+            }
+            assert_equals_fresh(&store, true, statement);
+            let reads = store.accessible(&session, Mode::Read).len();
+            (reads, store.auth.is_withheld("https://pod0.ex/e"))
+        };
+        assert_eq!(readable(None), (1, false));
+        assert_eq!(readable(Some("INSERT")), (0, true), "{statement}");
+        assert_eq!(readable(Some("DELETE")), (1, false), "{statement}");
+    }
 }
 
 #[cfg(feature = "odrl-bridge")]

@@ -79,8 +79,5 @@ impl Drop for WorkerGuard {
 
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn worker_install(snap: Option<i64>) -> WorkerGuard {
-    match snap {
-        None => WorkerGuard(None),
-        Some(s) => WorkerGuard(Some(NOW.with(|c| c.replace(Some(s))))),
-    }
+    WorkerGuard(Some(NOW.with(|c| c.replace(snap))))
 }
