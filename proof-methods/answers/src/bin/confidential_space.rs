@@ -20,6 +20,10 @@
 //! The driver's verifier accepts the image digest that its own first token
 //! states, and reports it. Compare that digest with the image you launched.
 //!
+//! For measurement only. At start-up the driver requests one token over fixed
+//! inputs to learn that digest, so its image is not a conforming enclave
+//! program. Never add its digest to a verifier's approved images.
+//!
 //! Environment, set only in the image config. The launch policy lets the
 //! operator set no variable, and the verifier refuses a token that lists one:
 //! - `REPS`: repetitions per query and credential count (default 21).
