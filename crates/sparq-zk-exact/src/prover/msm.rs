@@ -9,40 +9,14 @@ use ark_ec::{
 use ark_ff::{Field, PrimeField, Zero};
 use rayon::prelude::*;
 
+// A scalar as two signed halves, k = v[0] + LAMBDA v[1]. Every sum of one
+// proof reads the same halves.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Scalar([u64; 4]);
+pub(super) struct Scalar([i128; 2]);
 impl zeroize::DefaultIsZeroes for Scalar {}
 impl Scalar {
-    #[inline]
-    fn unit(self) -> i8 {
-        const MINUS_ONE: [u64; 4] = {
-            let mut limbs = Fr::MODULUS.0;
-            limbs[0] -= 1;
-            limbs
-        };
-        if self.0 == [1, 0, 0, 0] {
-            1
-        } else if self.0 == MINUS_ONE {
-            -1
-        } else {
-            0
-        }
-    }
-    pub(super) fn from_fr(x: Fr) -> Self {
-        Self(x.into_bigint().0)
-    }
-    #[inline(always)]
-    fn digit(&self, off: usize, w: usize) -> i32 {
-        let n = off.saturating_sub(1);
-        let i = n / 64;
-        let mut word = self.0[i] >> (n % 64);
-        if off == 0 {
-            word <<= 1;
-        } else if (n % 64) + w >= 64 && i < 3 {
-            word |= self.0[i + 1] << (64 - n % 64)
-        }
-        let v = (word & ((2 << w) - 1)) as i32;
-        ((v + 1) >> 1) - ((v >> w) << w)
+    pub(super) fn from_fr(x: Fr) -> Result<Self> {
+        glv::split(x.into_bigint().0).map(Self)
     }
 }
 #[path = "glv.rs"]
@@ -79,11 +53,49 @@ struct Pair<P: SWCurveConfig> {
     right: Affine<P>,
     id: usize,
 }
-const BATCH: usize = 512;
+const BATCH: usize = 1024;
+
+// 1/x for nonzero x as x^(p-2). The exponent is public, so the sequence of
+// operations is fixed. Five-bit windows over odd powers save products.
+fn invert(x: Fq) -> Fq {
+    const EXPONENT: [u64; 4] = {
+        let mut p = Fq::MODULUS.0;
+        p[0] -= 2;
+        p
+    };
+    let bit = |i: usize| (EXPONENT[i / 64] >> (i % 64)) & 1 == 1;
+    let square = x.square();
+    let mut odd = [x; 16];
+    for i in 1..16 {
+        odd[i] = odd[i - 1] * square;
+    }
+    let mut out = Fq::ONE;
+    let mut end = 256;
+    while end > 0 {
+        if !bit(end - 1) {
+            out.square_in_place();
+            end -= 1;
+            continue;
+        }
+        let mut start = end.saturating_sub(5);
+        while !bit(start) {
+            start += 1;
+        }
+        let value = (start..end).rev().fold(0, |v, i| 2 * v + bit(i) as usize);
+        for _ in start..end {
+            out.square_in_place();
+        }
+        out *= odd[value / 2];
+        end = start;
+    }
+    out
+}
+
 struct Buckets<P: SWCurveConfig> {
     values: Vec<Affine<P>>,
     work: Vec<Pair<P>>,
     next: Vec<Pair<P>>,
+    prefix: Vec<(Fq, Fq, P::BaseField)>,
 }
 impl<P: SWCurveConfig> Buckets<P>
 where
@@ -94,6 +106,7 @@ where
             values: vec![Affine::<P>::zero(); n],
             work: Vec::with_capacity(BATCH),
             next: Vec::with_capacity(BATCH),
+            prefix: Vec::with_capacity(BATCH),
         }
     }
     #[inline(always)]
@@ -122,7 +135,7 @@ where
     #[inline(never)]
     fn flush(&mut self) {
         let mut acc = Fq::ONE;
-        let mut prefix = Vec::with_capacity(self.work.len());
+        self.prefix.clear();
         for t in &self.work {
             let denominator = if t.left.x == t.right.x {
                 t.left.y.double()
@@ -130,16 +143,11 @@ where
                 t.right.x - t.left.x
             };
             let (norm, conjugate) = denominator.norm_and_conjugate();
-            prefix.push((acc, norm, conjugate));
+            self.prefix.push((acc, norm, conjugate));
             acc *= norm;
         }
-        const EXPONENT: [u64; 4] = {
-            let mut p = Fq::MODULUS.0;
-            p[0] -= 2;
-            p
-        };
-        acc = acc.pow(EXPONENT);
-        for (t, (pre, norm, conjugate)) in self.work.iter().zip(prefix).rev() {
+        acc = invert(acc);
+        for (t, &(pre, norm, conjugate)) in self.work.iter().zip(&self.prefix).rev() {
             let inv = conjugate.scale(acc * pre);
             acc *= norm;
             let numerator = if t.left.x == t.right.x {
@@ -225,15 +233,14 @@ where
         sum
     }
 }
-fn width(n: usize) -> usize {
-    match n {
-        0..=1400 => 8,
-        1401..=6000 => 10,
-        6001..=15000 => 11,
-        15001..=36000 => 12,
-        36001..=85000 => 13,
-        _ => 14,
-    }
+const WIDTHS: std::ops::RangeInclusive<usize> = 8..=16;
+
+// Affine additions for this many half-size terms, plus the two sums of
+// each bucket in `weighted`. Size from public counts only.
+fn width(terms: usize) -> usize {
+    WIDTHS
+        .min_by_key(|&w| 128usize.div_ceil(w) * (5 * terms + (11 << (w - 1))))
+        .expect("range")
 }
 fn combine<P: SWCurveConfig>(wins: &[Projective<P>], w: usize) -> Projective<P> {
     let mut total = Projective::<P>::zero();
@@ -245,9 +252,8 @@ fn combine<P: SWCurveConfig>(wins: &[Projective<P>], w: usize) -> Projective<P> 
     }
     total
 }
-fn ordinary_window<P: SWCurveConfig>(
-    points: &[Affine<P>],
-    s: &[Scalar],
+fn window<P: SWCurveConfig>(
+    terms: impl Iterator<Item = (Affine<P>, i128)>,
     w: usize,
     off: usize,
 ) -> Projective<P>
@@ -255,12 +261,12 @@ where
     P::BaseField: Denominator,
 {
     let mut b = Buckets::<P>::new(1 << (w - 1));
-    for (p, z) in points.iter().zip(s) {
-        let d = z.digit(off, w);
+    for (p, v) in terms {
+        let d = glv::digit(v, off, w);
         if d == 0 {
             continue;
         }
-        let q = if d < 0 { -*p } else { *p };
+        let q = if d < 0 { -p } else { p };
         Buckets::queue(&mut b.values, &mut b.work, d.unsigned_abs() as usize - 1, q);
         while b.work.len() >= BATCH {
             b.flush()
@@ -273,24 +279,25 @@ thread_local! {
     static LAST_WINDOW: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
-fn msm<P: SWCurveConfig>(points: &[Affine<P>], s: &[Scalar], w: usize) -> Result<Projective<P>>
+fn msm<P: SWCurveConfig>(points: &[Affine<P>], s: &[i128], w: usize) -> Result<Projective<P>>
 where
     P::BaseField: Denominator,
 {
-    if points.len() != s.len() || !(8..=14).contains(&w) {
+    if points.len() != s.len() || !WIDTHS.contains(&w) {
         return Err(Error::Plan);
     }
     #[cfg(test)]
     LAST_WINDOW.set(Some((points.len(), w)));
-    let wins = (0..255usize.div_ceil(w))
+    let wins = (0..128usize.div_ceil(w))
         .into_par_iter()
-        .map(|k| ordinary_window(points, s, w, k * w))
+        .map(|k| window(points.iter().copied().zip(s.iter().copied()), w, k * w))
         .collect::<Vec<_>>();
     Ok(combine(&wins, w))
 }
 
 // Public sparsity only. For each proof, group zero and signed unit scalars
-// as arkworks does. All other scalars use ordinary signed windows. No table
+// as arkworks does. All other scalars use signed windows over the point and
+// its image under the endomorphism, omitting a zero half. No table
 // keyed by private scalars, no probes for equality across witness entries.
 pub(super) struct Query {
     indices: Box<[usize]>,
@@ -307,7 +314,8 @@ impl Query {
             .collect();
         // Size the buckets once from public bases, before wallet access.
         Self {
-            w: width(indices.len()),
+            // Many wires hold bits, so expect fewer than two full halves.
+            w: width(indices.len() * 5 / 4),
             len: bases.len(),
             indices,
         }
@@ -317,7 +325,7 @@ impl Query {
         std::mem::size_of_val(&*self.indices)
     }
 
-    pub(super) fn run<P: SWCurveConfig>(
+    pub(super) fn run<P: glv::Endomorphism>(
         &self,
         bases: &[Affine<P>],
         scalars: &[Scalar],
@@ -329,19 +337,22 @@ impl Query {
             return Err(Error::Plan);
         }
         let mut units = Projective::<P>::zero();
-        let mut points = Vec::with_capacity(self.indices.len());
-        let mut digits = zeroize::Zeroizing::new(Vec::with_capacity(self.indices.len()));
+        let mut points = Vec::with_capacity(2 * self.indices.len());
+        let mut digits = zeroize::Zeroizing::new(Vec::with_capacity(2 * self.indices.len()));
         for &i in &self.indices {
-            let z = scalars[i];
-            if z.0 == [0; 4] {
-                continue;
-            }
-            match z.unit() {
-                1 => units += bases[i],
-                -1 => units -= bases[i],
-                _ => {
-                    points.push(bases[i]);
-                    digits.push(z);
+            match scalars[i].0 {
+                [0, 0] => {}
+                [1, 0] => units += bases[i],
+                [-1, 0] => units -= bases[i],
+                [a, b] => {
+                    if a != 0 {
+                        points.push(bases[i]);
+                        digits.push(a);
+                    }
+                    if b != 0 {
+                        points.push(P::image(&bases[i]));
+                        digits.push(b);
+                    }
                 }
             }
         }
@@ -361,21 +372,32 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
+    fn inverse_with_a_public_exponent() {
+        let mut rng = StdRng::seed_from_u64(9);
+        for x in [Fq::ONE, -Fq::ONE, Fq::from(2), Fq::from(u128::MAX)]
+            .into_iter()
+            .chain((0..64).map(|_| Fq::rand(&mut rng)))
+        {
+            assert_eq!(Some(invert(x)), x.inverse());
+        }
+    }
+
+    #[test]
     fn public_width_and_batched_doublings() {
         let g = G1Projective::generator().into_affine();
-        let mut bases = vec![g; 85_001];
-        for (end, w, next) in [
-            (1400, 8, 10),
-            (6000, 10, 11),
-            (15000, 11, 12),
-            (36000, 12, 13),
-            (85000, 13, 14),
-        ] {
-            assert_eq!(Query::new(&bases[..end]).w, w);
-            assert_eq!(Query::new(&bases[..=end]).w, next);
+        // Wider windows only for more terms, across every size in use.
+        let mut last = *WIDTHS.start();
+        for k in 0..20 {
+            let w = width(1 << k);
+            assert!(w >= last && WIDTHS.contains(&w), "{k}");
+            last = w;
         }
-        bases[1400] = Affine::zero();
-        assert_eq!(Query::new(&bases[..1401]).w, 8);
+        assert!(width(1 << 6) < width(1 << 19));
+        // Points at infinity do not count.
+        let mut bases = vec![g; 1 << 13];
+        assert_eq!(Query::new(&bases).w, width(bases.len() * 5 / 4));
+        bases[64..].fill(Affine::zero());
+        assert_eq!(Query::new(&bases).w, width(80));
 
         macro_rules! doubles {
             ($group:ty) => {{
@@ -390,14 +412,15 @@ mod tests {
                 b.flush();
                 assert_eq!(b.finish(0), g * Fr::from((2 * BATCH) as u64));
                 for count in [1400, 1401, points.len()] {
-                    let mut digits = vec![Scalar([0; 4]); points.len()];
-                    digits[..count].fill(Scalar::from_fr(Fr::from(512)));
+                    let mut digits = vec![Scalar([0; 2]); points.len()];
+                    digits[..count].fill(Scalar::from_fr(Fr::from(512)).unwrap());
                     LAST_WINDOW.set(None);
                     assert_eq!(
                         query.run(&points, &digits).unwrap(),
                         g * Fr::from((count * 512) as u64)
                     );
-                    assert_eq!(LAST_WINDOW.take(), Some((count, 10)));
+                    // The width never follows the private count.
+                    assert_eq!(LAST_WINDOW.take(), Some((count, query.w)));
                 }
                 let mut single = [g];
                 let mut jobs = Vec::new();
@@ -410,35 +433,62 @@ mod tests {
     }
 
     #[test]
-    fn signed_windows_cover_every_limb_and_carry() {
-        let mut rng = StdRng::seed_from_u64(170);
-        let samples = [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(u128::MAX)];
-        for x in samples
-            .into_iter()
-            .chain((0..128).map(|_| Fr::rand(&mut rng)))
-        {
-            for w in 8..=14 {
+    fn signed_windows_cover_every_bit_and_carry() {
+        use glv::digit;
+        let mut samples = vec![0, 1, -1, i128::MAX, -i128::MAX];
+        for k in 0..127 {
+            let x = 1i128 << k;
+            samples.extend([x, -x, x - 1, 1 - x, x + 1, -x - 1]);
+        }
+        for w in WIDTHS {
+            for &x in &samples {
                 let mut y = Fr::ZERO;
-                for k in (0..255usize.div_ceil(w)).rev() {
-                    let d = Scalar::from_fr(x).digit(k * w, w);
+                for k in (0..128usize.div_ceil(w)).rev() {
+                    let d = digit(x, k * w, w);
                     assert!(d.unsigned_abs() <= 1 << (w - 1));
                     y *= Fr::from(1u64 << w);
                     y += Fr::from(d);
                 }
-                assert_eq!(x, y);
+                assert_eq!(y, Fr::from(x), "{x} {w}");
             }
-        }
-        for w in 8..=14 {
             // A set sign bit alone encodes the negative half-window. All
             // lower bits set (including the overlap) encode positive half.
-            for k in 0..(254 / w) {
+            for k in 0..(127 / w) {
                 let off = k * w;
-                let sign = Fr::from(2).pow([(off + w - 1) as u64]);
-                assert_eq!(Scalar::from_fr(sign).digit(off, w), -(1 << (w - 1)));
+                let sign = 1i128 << (off + w - 1);
+                assert_eq!(digit(sign, off, w), -(1 << (w - 1)));
                 if off != 0 {
-                    assert_eq!(Scalar::from_fr(sign - Fr::ONE).digit(off, w), 1 << (w - 1));
+                    assert_eq!(digit(sign - 1, off, w), 1 << (w - 1));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn both_images_multiply_by_the_same_root() {
+        use ark_bn254::{g1, g2};
+        fn check<P: glv::Endomorphism>() {
+            let g = Affine::<P>::generator();
+            for p in [g, -g, (g * Fr::from(77)).into_affine(), Affine::zero()] {
+                let q = P::image(&p);
+                assert!(q.is_on_curve());
+                assert_eq!(
+                    q,
+                    p * <g1::Config as ark_ec::scalar_mul::glv::GLVConfig>::LAMBDA
+                );
+            }
+        }
+        check::<g1::Config>();
+        check::<g2::Config>();
+        // A unit keeps the short path, and a zero half adds no term.
+        for (x, halves) in [
+            (Fr::ZERO, [0, 0]),
+            (Fr::ONE, [1, 0]),
+            (-Fr::ONE, [-1, 0]),
+            (Fr::from(u64::MAX), [u64::MAX as i128, 0]),
+            (-Fr::from(u64::MAX), [-(u64::MAX as i128), 0]),
+        ] {
+            assert_eq!(Scalar::from_fr(x).unwrap().0, halves);
         }
     }
 
@@ -454,7 +504,10 @@ mod tests {
                 _ => Fr::rand(&mut rng),
             })
             .collect::<Vec<_>>();
-        let digits = x.iter().copied().map(Scalar::from_fr).collect::<Vec<_>>();
+        let digits = x
+            .iter()
+            .map(|&v| Scalar::from_fr(v).unwrap())
+            .collect::<Vec<_>>();
         macro_rules! check {
             ($group:ty) => {{
                 let g = <$group>::generator();
@@ -477,14 +530,27 @@ mod tests {
                 assert_eq!(q.run(&bases, &digits).unwrap(), expected);
                 assert_eq!(q.run(&bases, &digits[1..]), Err(Error::Plan));
                 assert_eq!(q.run(&bases[1..], &digits[1..]), Err(Error::Plan));
-                assert_eq!(msm(&bases, &digits[1..], 8), Err(Error::Plan));
-                assert_eq!(msm(&bases, &digits, 0), Err(Error::Plan));
+                // Short terms directly, with every width.
+                let short = (0..x.len() as i128)
+                    .map(|i| (i - 900) << (i % 100))
+                    .collect::<Vec<_>>();
+                let sum = <$group>::msm(
+                    &bases,
+                    &short.iter().map(|&v| Fr::from(v)).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                assert_eq!(msm(&bases, &short[1..], 8), Err(Error::Plan));
+                assert_eq!(msm(&bases, &short, 7), Err(Error::Plan));
+                assert_eq!(msm(&bases, &short, 17), Err(Error::Plan));
                 assert_eq!(
-                    q.run(&bases, &vec![Scalar([0; 4]); x.len()]).unwrap(),
+                    q.run(&bases, &vec![Scalar([0; 2]); x.len()]).unwrap(),
                     <$group>::ZERO
                 );
-                for w in [8, 10, 11, 12, 13, 14] {
-                    assert_eq!(msm(&bases, &digits, w).unwrap(), expected);
+                for w in WIDTHS {
+                    assert_eq!(msm(&bases, &short, w).unwrap(), sum);
+                    let mut query = Query::new(&bases);
+                    query.w = w;
+                    assert_eq!(query.run(&bases, &digits).unwrap(), expected);
                 }
                 bases
             }};
