@@ -23,6 +23,7 @@ const PRE: &str = r#"
     @prefix owl: <http://www.w3.org/2002/07/owl#> .
     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 "#;
 
 /// Parse one Turtle document.
@@ -1002,23 +1003,57 @@ fn entailment_out_of_fragment_inputs_fail_closed() {
     }
 }
 
+/// #7691: Structural Specification 5.8.1 (puns) and 2.4 (reserved vocabulary), and graphs the
+/// RDF mapping does not read.
+const NOT_OWL_2_DL: &[&str] = &[
+    ":A a owl:Class , rdfs:Datatype .",
+    ":A a owl:Class , rdfs:Datatype . :A rdfs:subClassOf :B .",
+    ":A a owl:Class , rdfs:Datatype . :x a :A . :A a :B .",
+    ":A a rdfs:Datatype . :A rdfs:subClassOf :B .",
+    ":p a owl:ObjectProperty , owl:DatatypeProperty . :a a :A .",
+    ":p a owl:ObjectProperty , owl:AnnotationProperty . :a a :A .",
+    ":p a owl:DatatypeProperty , owl:AnnotationProperty . :a a :A .",
+    ":d a owl:DatatypeProperty . :A rdfs:subClassOf \
+     [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom :B ] . :B a owl:Class .",
+    "owl:Thing a :A .",
+    ":a a rdf:Statement .",
+    ":A rdfs:subClassOf rdfs:Resource .",
+    "rdf:type rdfs:domain :A .",
+    "rdf:type a :A . :A a :B . :x a :A .",
+    "owl:imports a owl:ObjectProperty . :a owl:imports :b .",
+    ":p a owl:ObjectProperty . :a :p rdf:nil .",
+    "xsd:date a rdfs:Datatype .",
+    "rdfs:Class owl:equivalentClass owl:Class .",
+    ":a a rdf:List ; rdf:first :b .",
+    ":a a rdf:List ; rdf:rest rdf:nil .",
+    ":l rdf:first :b ; rdf:rest rdf:nil .",
+    "_:x a owl:Class .",
+    ":l rdf:first :b .",
+    ":r owl:onProperty :p .",
+    "_:x a rdfs:Class .",
+    "_:x a owl:ObjectProperty .",
+    // Not OWL 2 at all, whatever else the graph says.
+    ":a rdfs:label <<( :a :b :c )>> . :x a :A .",
+    ":a rdfs:label <<( :a :b :c )>> . :A a owl:Class , rdfs:Datatype . :x a :A .",
+];
+
 #[test]
-fn what_owl_2_dl_forbids_is_not_decided_behind_a_legal_pun() {
-    // `:A` and `:B` are also individuals, so the RL branch withholds its verdict. The L1
-    // mapping reads each of these without complaint.
-    for body in [
-        ":A a owl:Class , rdfs:Datatype . :x a :A . :A a :B .",
-        "rdf:type a :A . :A a :B . :x a :A .",
-    ] {
+fn what_owl_2_dl_forbids_is_not_decided() {
+    for body in NOT_OWL_2_DL {
         let (v, b) = check(body);
-        assert!(
-            matches!(
-                v,
-                ConsistencyVerdict::Unknown(UnknownReason::RlPr1Preconditions(_))
-            ),
-            "{body}: {v:?}"
-        );
-        assert_eq!(b, Branch::RlMaterialization);
+        assert!(v.is_unknown(), "{body}: {v:?}");
+        assert_eq!(b, Branch::Extraction, "{body}");
+        for (premise, conclusion) in [
+            (*body, ":a a :Z ."),
+            (*body, ":a a owl:Thing ."),
+            (*body, ""),
+            (":a a :A .", *body),
+            (":a a owl:Nothing .", *body),
+        ] {
+            let (v, b) = entail(premise, conclusion);
+            assert!(v.is_unknown(), "{premise} |= {conclusion}: {v:?}");
+            assert_eq!(b, Branch::Extraction, "{premise} |= {conclusion}");
+        }
     }
     // Nor by the OWL 2 DL reasoner, for input outside ALCH.
     let (v, _) = check(
@@ -1026,6 +1061,126 @@ fn what_owl_2_dl_forbids_is_not_decided_behind_a_legal_pun() {
          owl:Thing a :A . :a :p :b .",
     );
     assert!(v.is_unknown(), "{v:?}");
+}
+
+#[test]
+fn an_illegal_pun_may_be_split_between_premise_and_conclusion() {
+    for (premise, conclusion) in [
+        (":A a rdfs:Datatype .", ":A a owl:Class ."),
+        (":x a :A .", ":A a rdfs:Datatype ."),
+        (":A a owl:Class .", ":A a rdfs:Datatype ."),
+        (":p a owl:ObjectProperty .", ":p a owl:DatatypeProperty ."),
+        (":p a owl:AnnotationProperty .", ":p a owl:ObjectProperty ."),
+        (":p a owl:AnnotationProperty . :a :p :b .", ":p a owl:ObjectProperty . :a :p :b ."),
+        (":p a owl:ObjectProperty . :a a :A .", ":p a owl:AnnotationProperty . :a :p :b ."),
+        // The premise makes `:p` an object property only by using it as one.
+        (
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .",
+            ":p a owl:DatatypeProperty .",
+        ),
+    ] {
+        let (v, _) = entail(premise, conclusion);
+        assert!(v.is_unknown(), "{premise} |= {conclusion}: {v:?}");
+    }
+}
+
+/// The W3C case `WebOnt-miscellaneous-301`: no declaration makes `:n` an annotation property.
+#[test]
+fn an_undeclared_property_is_not_taken_for_an_annotation() {
+    let (v, _) = entail(":a a owl:Thing ; :n \"foo\" .", ":a a owl:Thing ; :n \"bar\" .");
+    assert_ne!(v, EntailmentVerdict::Entailed);
+}
+
+#[test]
+fn what_owl_2_dl_allows_is_still_decided_by_the_alch_layers() {
+    for body in [
+        // A class or a property may be an individual, and a class a property.
+        ":x a :A . :A a :B .",
+        ":p a owl:ObjectProperty , :B . :a :p :b .",
+        ":p a owl:ObjectProperty . :a :p :b . :x a :p .",
+        // Annotations go on anything.
+        ":n a owl:AnnotationProperty . \
+         :D a rdfs:Datatype ; :n :D ; rdfs:label \"a\" . :x a :B .",
+        "owl:Thing rdfs:label \"thing\" . rdf:type rdfs:comment \"type\" . :x a :B .",
+        // Built-in entities may be declared as what they are.
+        "owl:Thing a owl:Class . owl:Nothing a owl:Class . xsd:integer a rdfs:Datatype . \
+         rdfs:label a owl:AnnotationProperty . owl:topObjectProperty a owl:ObjectProperty . \
+         :x a owl:Thing .",
+        // The older typings beside the OWL ones.
+        ":A a rdfs:Class , owl:Class . :D a rdfs:Class , rdfs:Datatype . \
+         :p a rdf:Property , owl:ObjectProperty . :a :p :b ; a :A .",
+        "<http://o> a owl:Ontology ; owl:versionInfo \"1\" ; owl:versionIRI <http://o/1> . \
+         :x a owl:NamedIndividual , :A .",
+        // Undeclared names, where only the ALCH mapping settles what they are.
+        ":p rdfs:domain :A .",
+        ":p rdfs:subPropertyOf :q .",
+        ":A a rdfs:Class .",
+        ":A a rdfs:Class . :A rdfs:subClassOf :B .",
+        ":A a rdfs:Class , owl:Class . \
+         :x a [ a rdfs:Class , owl:Class ; owl:unionOf ( :A [ a owl:Class ; owl:complementOf :A ] ) ] .",
+        ":A a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B . :x a :A .",
+        ":A owl:onProperty :p ; owl:someValuesFrom :B .",
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .",
+        ":p a owl:ObjectProperty . :A rdfs:subClassOf [ owl:onProperty :p ; owl:allValuesFrom :B ] .",
+        ":p a owl:ObjectProperty . :x a :p .",
+        // Two ontologies in one graph.
+        "<http://o> a owl:Ontology . <http://o2> a owl:Ontology . :x a :A .",
+        "<http://o> a owl:Ontology . <http://o2> a owl:Ontology ; owl:versionIRI <http://o2/1> . \
+         :x a :A .",
+        // Annotations on parts of an axiom.
+        ":p a owl:ObjectProperty . :x a [ a owl:Restriction ; rdfs:label \"r\" ; \
+         owl:onProperty :p ; owl:someValuesFrom [ owl:unionOf ( :A :B ) ; rdfs:comment \"u\" ] ] .",
+    ] {
+        let (v, b) = check(body);
+        assert_eq!(v, ConsistencyVerdict::Consistent, "{body}");
+        assert_ne!(b, Branch::OwlDlHypertableau, "{body}");
+        for (premise, conclusion) in [(body, body), ("", body)] {
+            let (v, b) = entail(premise, conclusion);
+            assert!(!v.is_unknown(), "{premise} |= {conclusion}");
+            assert_ne!(b, Branch::OwlDlHypertableau, "{premise} |= {conclusion}");
+        }
+        let (v, b) = entail(body, ":a a :Z .");
+        assert_eq!((v, b), (EntailmentVerdict::NotEntailed, Branch::AlchTableau), "{body}");
+    }
+    // The approved W3C case `owl2-rl-anonymous-individual`.
+    let (v, b) = check("_:x a owl:NamedIndividual , :A .");
+    assert_eq!(v, ConsistencyVerdict::Consistent);
+    assert_ne!(b, Branch::OwlDlHypertableau);
+}
+
+/// Nesting past the limit of the full OWL 2 mapping, not of the ALCH one.
+#[test]
+fn a_graph_too_deep_for_the_owl_dl_mapping_is_still_checked() {
+    let nested = |inner: &str| {
+        let mut class = inner.to_string();
+        for _ in 0..40 {
+            class = format!(
+                "[ a owl:Class ; owl:unionOf ( :C [ a owl:Restriction ; owl:onProperty :p ;
+                   owl:someValuesFrom [ a owl:Class ; owl:complementOf {class} ] ] ) ]"
+            );
+        }
+        format!(":p a owl:ObjectProperty . :A rdfs:subClassOf {class} . :x a :A .")
+    };
+    let (v, b) = check(&nested(":B"));
+    assert_eq!(v, ConsistencyVerdict::Consistent);
+    assert_ne!(b, Branch::Extraction);
+    let unions = "[ a owl:Class ; owl:unionOf ( :C ".repeat(80) + ":B" + &" ) ]".repeat(80);
+    let (v, _) = check(&format!(":A rdfs:subClassOf {unions} . :x a :A ."));
+    assert_eq!(v, ConsistencyVerdict::Consistent);
+    for (body, more) in [
+        (nested(":B"), ":A a owl:Class , rdfs:Datatype ."),
+        (nested(":B"), ":B a rdfs:Datatype ."),
+        (nested(":B"), ":p a owl:DatatypeProperty ."),
+        (nested(":B"), ":l rdf:first :b ."),
+        (nested("rdfs:Resource"), ""),
+        (nested("[ a owl:Restriction ; owl:onProperty rdf:type ; owl:allValuesFrom :B ]"), ""),
+    ] {
+        let (v, b) = check(&format!("{body} {more}"));
+        assert!(v.is_unknown(), "{more}: {v:?}");
+        assert_eq!(b, Branch::Extraction, "{more}");
+        let (v, _) = entail(&body, more);
+        assert!(v.is_unknown(), "|= {more}: {v:?}");
+    }
 }
 
 #[test]

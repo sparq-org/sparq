@@ -327,6 +327,13 @@ witnesses, since a key could merge named ones (`owl2dl/entail.rs`). The reductio
 against every interpretation over a two-element domain, exactly in both directions for premises
 that fix the domain (`tests/owl2dl_entail.rs`).
 
+*A graph outside OWL 2 DL gets no verdict (#7691).* The L1 mapping does not notice the puns
+§5.8.1 forbids or reserved vocabulary used as an entity, and it ignores some typings and list
+cells no mapping rule reads. Every ALCH layer therefore gets its input from one function, which
+refuses the graph when the full mapping or its profile check does (`check.rs`, "Graphs that are
+not OWL 2 DL ontologies"). The public `extract` and the profile checker are unchanged: they
+describe the fragment, not legality.
+
 **Entailment by refutation** (`PositiveEntailmentTest`): `O ⊨ α` is checked per
 conclusion-axiom, each with an explicit sound encoding into a consistency question —
 `SubClassOf(C,D)` → `O ∪ {(C ⊓ ¬D)(x_fresh)}` inconsistent; `ClassAssertion(C,a)` →
