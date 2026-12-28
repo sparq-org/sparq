@@ -1,16 +1,16 @@
 # sparq-lws-crypt
 
-Native, unpublished workspace crate for key providers and the `e1` encrypted blob
-format (P1-1 of [#7189](https://github.com/sparq-org/sparq/issues/7189)), consumed by the default-off
-native `sparq-lws-core/crypt` decorator and its server environment configuration.
-Its API and dependencies are absent on wasm32. Runtime dependencies are the existing
-`aws-lc-rs`, `zeroize` and `async-trait` crates; no cloud SDK is included.
+Native, unpublished workspace crate for key providers and the `e1` encrypted blob format
+([#7189](https://github.com/sparq-org/sparq/issues/7189)), consumed by the default-off native
+`sparq-lws-core/crypt` decorator and its server environment configuration. Its API and dependencies
+are absent on wasm32. The default build runs on the existing `aws-lc-rs`, `zeroize` and
+`async-trait`; the cloud providers below add HTTP/JSON edges already in the workspace tree, and no vendor cloud SDK.
 
 ## 🚀 Quickstart
 
-Use a path dependency from a native consumer. Load a raw, exactly 32-byte KEK
-with `LocalKeyProvider::from_file(path)`; on Unix the opened regular file must have
-no group/other permissions (for example `0600` or `0400`). File errors omit the path.
+Use a path dependency from a native consumer. Load a raw, exactly 32-byte KEK with
+`LocalKeyProvider::from_file(path)`; on Unix the opened regular file must have no group/other
+permissions (for example `0600`). File errors omit the path.
 
 ```rust,ignore
 use sparq_lws_crypt::{Dek, KeyContext, KeyProvider, LocalKeyProvider, open, seal};
@@ -29,8 +29,8 @@ assert_eq!(open(&dek, "b1/blob-key", &envelope)?, b"body");
 ```
 
 `seal` returns `Result<Vec<u8>>`: randomness, length limits and exhausted budgets can fail.
-`SecretKey` owns zeroizing storage, has no `Clone`, and exposes bytes only via explicit provider borrows.
-Key diagnostics are redacted. Returned plaintext buffers belong to the caller.
+`SecretKey` owns zeroizing storage, has no `Clone`, and exposes bytes only via explicit provider
+borrows. Key diagnostics are redacted; returned plaintext buffers belong to the caller.
 
 ## ✨ Features
 
@@ -47,73 +47,73 @@ All offsets and lengths below count bytes. AES-256-GCM uses a 16-byte tag.
 | 33 | plaintext length | ciphertext |
 | end minus 16 | 16 | authentication tag |
 
-AAD is exactly `"e1" || dek_id || u32BE(blob_key byte length) || blob_key UTF-8`.
-No URI or Unicode normalization occurs. Each DEK belongs to exactly one pod and
-unwraps only under that pod's `KeyContext`. Including its unique `dek_id` in AAD
-therefore binds the envelope to that pod's key identity as well as the blob key.
-The caller must preserve this ownership and never reuse DEK material across pods.
+AAD is exactly `"e1" || dek_id || u32BE(blob_key byte length) || blob_key UTF-8`, with no URI or
+Unicode normalization. Each DEK belongs to exactly one pod and unwraps only under that pod's
+`KeyContext`, so its unique `dek_id` in AAD binds the envelope to that pod's key identity as well as
+the blob key. The caller must never reuse DEK material across pods.
 
-`parse_header` reads a complete header without authenticating it. `open` also
-requires a tag, checks the expected id and authenticates before returning plaintext.
-`is_envelope` reserves every `SQLB` prefix, even truncated or unknown versions:
-a matching blob must go through `open`, with errors propagated. Other prefixes can
-remain legacy plaintext `b1` blobs. A new version changes the magic/version prefix's
-version byte, retaining reserved `SQLB`; old readers refuse unknown versions.
+`parse_header` reads a complete header without authenticating it; `open` also requires a tag,
+checks the expected id and authenticates first. `is_envelope` reserves every `SQLB` prefix, even
+truncated or unknown versions: a matching blob must go through `open`, with errors propagated; other
+prefixes can remain legacy plaintext `b1` blobs. A new version bumps the version byte after the reserved `SQLB`, and old readers refuse unknown versions.
 
 ### Context and wrapped-key formats
 
 `KeyContext::to_bytes()` has exactly one canonical encoding:
-`SQLC || 01 || u32BE(pod length) || pod || u32BE(scheme length) || scheme`.
-Both strings are exact UTF-8. This is the wrapping AAD and the canonical context
-representation for provider integrations; length prefixes prevent field ambiguity.
+`SQLC || 01 || u32BE(pod length) || pod || u32BE(scheme length) || scheme`. Both strings are exact
+UTF-8. It is the local wrapping AAD and the canonical context every provider binds to; length
+prefixes prevent field ambiguity.
 
-`WrappedKey::to_bytes()` is
-`SQLK || 01 || LP(provider_id) || LP(kek_id) || LP(payload)`, where `LP` is
-`u32BE(byte length) || bytes`. Identifiers are UTF-8; payload is opaque. Parsing
-rejects invalid UTF-8, truncated/oversized fields, unknown versions and trailing bytes.
-Local `provider_id` is `local`; its payload is `nonce(12) || encrypted DEK(32) || tag(16)`.
-Wrapping uses AES-256-GCM, a fresh random nonce and canonical context AAD.
-Local `kek_id` is lowercase hex of the first 16 bytes of
-`SHA-256("sparq-lws-crypt/local-kek-id/v1\0" || KEK)` (`\0` is one zero byte).
-The provider rejects a different KEK id before any unwrap attempt. A matching id
-with an invalid tag/context returns `AuthenticationFailed`.
+`WrappedKey::to_bytes()` is `SQLK || 01 || LP(provider_id) || LP(kek_id) || LP(payload)`, where
+`LP` is `u32BE(byte length) || bytes`. Identifiers are UTF-8 and the payload is opaque; parsing
+rejects invalid UTF-8, truncated/oversized fields, unknown versions and trailing bytes. Local
+`provider_id` is `local`, its payload is `nonce(12) || encrypted DEK(32) || tag(16)` under
+AES-256-GCM with a fresh random nonce and canonical context AAD, and its `kek_id` is lowercase hex of the first 16 bytes of `SHA-256("sparq-lws-crypt/local-kek-id/v1\0" || KEK)` (`\0` is one zero byte). Every provider rejects a wrapped key naming another KEK before attempting an unwrap; a matching id with an invalid tag or context returns `AuthenticationFailed`.
+
+### Cloud key providers (default-off)
+
+`--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4 from the workload identity's credentials.
+`--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM `wrapKey`/`unwrapKey` over a managed identity. Those operations take no additional authenticated data, so the provider wraps an unkeyed commitment to the `KeyContext` with the data key and compares it after unwrapping. A wrapped key it issued fails closed under any other pod or scheme, but only `A256KW` also shows who made one (see the threat model).
+
+Each provider's `kek_id`, payload framing and refusal rules are on its type. Requests go through the `HttpTransport` seam; the default client follows no redirects and caps response bodies. A refused request logs its status and the service's error code through `tracing`, never its message, URL, credentials or key. Throttling, request timeouts, server errors and lost connections are tried again a few times after short jittered waits. The whole operation ends within twice the per-request `timeout`, and any other answer is final. These calls need a Tokio runtime with its timer enabled.
+
+**What is erased on drop:** `SecretKey`, the buffers these providers allocate for a data key (bodies, decoded blocks, parsed JSON strings), and their copies of the AWS secret access key.
+**What is not:** the HTTP and TLS client's own buffers, which hold the Azure `wrapKey` request and every response in plaintext; base64 and JSON scratch space; bearer and session tokens and the headers carrying them; memory the operating system has swapped or dumped.
 
 ### Key lifecycle
 
 The hard limit is **2^32 seal attempts per DEK**, using random 96-bit nonces; rotate early.
-`Dek::seal_count()` includes failed attempts after reservation. Its atomic counter cannot wrap
+`Dek::seal_count()` includes failed attempts after reservation, and its atomic counter cannot wrap
 past the limit across callers sharing a `Dek`. Import a conservative lifetime count with `Dek::new`;
-persist reservations before use or rotate on restart. Independently imported copies/processes
-have separate counters. Exhausted keys remain readable. KEK wrapping uses a separate random
-nonce space; operators must also rotate a heavily used KEK.
+persist reservations before use or rotate on restart. Independently imported copies have separate counters, exhausted keys stay readable, and a heavily used KEK must be rotated too.
 
 ### How P1-2 uses this
 
 The native `sparq-lws-core/crypt` decorator stores wrapped DEKs in reserved index records
 outside HTTP and blob GC: `WrappedKey::to_bytes()`, random `dek_id`, pod, scheme (`lws`/`solid`),
 creation time, current flag and `reserved_seals`. It durably reserves `2^16` attempts before use;
-restart/expiry skips unused attempts, and rotation starts a fresh key at `2^31`.
-Per-pod reservations and per-id unwraps share one TTL policy. Back up index, blobs and KEK together.
-The native server activates this with `--features crypt`, `SOLID_SERVER_CRYPT_PROVIDER=local` and `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE`; boot validates keys and upgrades blobs to major 2, which provider `none` cannot reopen.
+restart/expiry skips unused attempts, rotation starts a fresh key at `2^31`, and per-pod reservations
+and per-id unwraps share one TTL policy. Boot validates keys (a cloud provider with no key records yet must first wrap and unwrap a throwaway key), then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together.
 
 ### Threat model
 
-This layer protects blob bytes on lost/stolen volumes and snapshots,
-from cloud/backup operators with byte-plane access and no KMS grant, and from storage
-admins without the KEK. It does **not** protect against a root admin dumping process
-memory or reading the mmap'd index on the running host (P3 scope). **The sparq index
-directory holds the RDF graph in plaintext on disk; P1 requires it to sit on a
-CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index
-encryption is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567).
-ETags derive from plaintext, so equal bodies get equal ETags across pods.
+This layer protects blob bytes on lost/stolen volumes and snapshots, from cloud/backup operators
+with byte-plane access and no KMS grant, and from storage admins without the KEK. It does **not**
+protect against a root admin dumping process memory or reading the mmap'd index on the running host
+(P3 scope). Someone who can **write** the index can replace a wrapped-key record. `local`, `aws-kms` and
+`A256KW` refuse one made without the KEK or KMS access. `RSA-OAEP-256`, the `azure-kv` default, gives
+confidentiality and binding of genuine records but **not** authenticity: an index writer who also holds
+the RSA public key can choose the key that protects a pod's new bodies. **The sparq index directory holds the RDF graph in plaintext on
+disk; P1 requires it to sit on a CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index encryption
+is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567). ETags derive from
+plaintext, so equal bodies get equal ETags across pods.
 
 ## 📚 Learn more
 
 [Solid/LWS server skill](../../skills/solid-lws-server/SKILL.md): server integration status.
-Run `cargo test -p sparq-lws-crypt` for vectors, tampering, parser properties,
-nonce uniqueness and key-file permissions. `tests/vectors/e1.json` holds public test-only keys
-and deterministic vectors checked through private nonce hooks and cross-checked with an
-independent AES-GCM implementation. Deterministic nonces are absent from the public API.
+Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv` for the provider contract
+tests) for vectors, tampering, parser properties, nonce uniqueness and key-file permissions.
+`tests/vectors/e1.json` holds public test-only keys and deterministic vectors checked through private nonce hooks and cross-checked with an independent AES-GCM implementation.
 
 ## License
 

@@ -5,7 +5,7 @@
 //! correctness AND attestation AND freshness), §4.4 (reuse of the RQ1 ZK
 //! estate), §5.1 (the HARD DEPENDENCY — gating, not optional), and the
 //! principal RESEARCH RISK **§5.2 Q1** (distributed signature/commitment-opening
-//! inside the collaborative proof — "the join nobody has built").
+//! inside the collaborative proof).
 //!
 //! ## The two halves of the guarantee (§4.3 step 5)
 //!
@@ -44,9 +44,14 @@
 //!
 //! ## Q1 — THE RESEARCH-RISK MILESTONE (§5.2 Q1)
 //!
-//! Verifying a holder's BBS+/EdDSA signature over a *secret-shared* witness in
-//! an MPC-friendly way is UNSOLVED in the literature; the ~4.2K-constraint
-//! EdDSA-Poseidon figure is single-prover. Composing collaborative proving
+//! We know of no published construction that verifies a holder's BBS+/EdDSA
+//! signature inside a collaborative proof; the ~4.2K-constraint
+//! EdDSA-Poseidon figure is single-prover. It may be less hard than it sounds:
+//! each holder knows its own data and signature in full, so it can compute its own
+//! part of the witness locally, the signature check included, and secret-share the
+//! result. Tying that witness to the values shared for the evaluation, the parts of
+//! the witness that span holders, and misbehaving provers remain. No cryptographer
+//! has reviewed this argument (#7380). Composing collaborative proving
 //! (Ozdemir–Boneh, and note the 2025/1026 soundness pitfalls — patched
 //! constructions + a fresh audit are mandatory, §5.2 Q4) with authenticated-
 //! input MPC (Dutta, honest-majority only) over global-IRI joins has ZERO
@@ -58,7 +63,7 @@
 //!
 //! ## The buildable M4-v1 interim vs the Q1 spike
 //!
-//! `research/mpc-m4-distributed-sig-feasibility.md` §2 separates the *unsolved*
+//! `research/mpc-m4-distributed-sig-feasibility.md` §2 separates the open
 //! Q1 join above from an honestly BUILDABLE interim — verifier-side attestation
 //! (Artemis commit-and-prove anchor + Dutta authenticated input), where the
 //! issuer signature is checked OUTSIDE the circuit over each already-public
