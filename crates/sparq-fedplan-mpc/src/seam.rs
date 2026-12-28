@@ -137,7 +137,7 @@ pub enum SeamError {
     /// empty. Returned by [`accept_plan`](crate::accept_plan).
     PlanDiverged(Vec<PlanDivergence>),
     /// The run has another number of operators than the plan, or its operator at `index` has
-    /// another label, route or class. Returned by [`plan_query`](crate::plan_query) and
+    /// another label, route or class, or does not read the private input as the plan says. Returned by [`plan_query`](crate::plan_query) and
     /// [`accept_plan`](crate::accept_plan).
     RunRoutedDifferently {
         /// The first position at which the two differ.
@@ -190,8 +190,8 @@ impl std::fmt::Display for SeamError {
             ),
             SeamError::RunRoutedDifferently { index } => write!(
                 f,
-                "sparq-fedplan-mpc: operator {index} of the run is not the one in the plan, or \
-                 is routed differently"
+                "sparq-fedplan-mpc: operator {index} of the run is not the one in the plan, is \
+                 routed differently or reads something else"
             ),
             SeamError::PlanNotRatified(outcome) => {
                 let detail = match outcome {

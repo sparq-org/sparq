@@ -21,7 +21,8 @@
 //! | A descriptor is missing, extra or repeated for the roster | Every holder: [`SeamError::DescriptorMismatch`] | Before it commits |
 //! | A holder's own descriptor was changed | That holder: [`SeamError::DescriptorMismatch`] | Before it commits |
 //! | The run routes an operator in another way than the plan, for example discloses what the plan hides | Every holder: [`SeamError::RunRoutedDifferently`] | Before it commits |
-//! | A holder on the roster is not on the plan, for example because it declared that it does not participate | Every holder: [`SeamError::DescriptorMismatch`] | Before it commits |
+//! | A hidden operator of the plan reads something else than the private input of the run, or a disclosed one reads it | Every holder: [`SeamError::RunRoutedDifferently`] | Before it commits |
+//! | The plan gives a holder on the roster no part in the private input, for example because it declared that it does not participate | Every holder: [`SeamError::DescriptorMismatch`] | Before it commits |
 //! | The plan discloses a predicate that a holder keeps private | Every holder: [`SeamError::PlanNotRatified`] | Before it commits |
 //! | Holders have different plans, descriptors or policies | [`accept_commitments`](sparq_mpc::accept_commitments): `BadSignature` | Before anything is shared |
 //! | The verifier has another plan, descriptor or policy | [`verify_signed_response`](sparq_mpc::verify_signed_response): `BadSignature` | After the run |
@@ -31,8 +32,9 @@
 //! - The signatures show that the holders **accepted** the plan, not that they **followed** it.
 //!   They are evidence for an audit, not a proof. In particular
 //!   [`run_federated_signed`](sparq_mpc::run_federated_signed) takes no plan. The parties
-//!   compare the plan with [`PlanInputs::run_routing`], which says how the run routes its
-//!   operators. That it says so truly is up to the caller.
+//!   compare the plan with [`PlanInputs::run_routing`] and [`PlanInputs::run_private_input`],
+//!   which say how the run routes its operators and what it sums. That they say so truly is up to
+//!   the caller.
 //! - The run evaluates the `disclosed_fragment` of each holder as it is. Nothing here compares a
 //!   fragment with the operands that the plan discloses; each holder checks its own.
 //! - A **false descriptor** is not detected if its holder stands by it, and neither is a holder
@@ -62,12 +64,12 @@
 //! use sparq_mpc::{
 //!     federated_routing, run_federated_signed, signed_run_terms, verify_signed_response,
 //!     FederatedQuery, Flatmate, Holder, HolderSigningKey, InMemorySeenChallenges, OperatorClass,
-//!     ShamirBackend, VerifierChallenge,
+//!     ShamirBackend, VerifierChallenge, FEDERATED_PRIVATE_INPUT,
 //! };
 //!
 //! let names = ["alice", "bob", "carol"];
 //! let facts = ["http://ex/rent", "http://ex/city", "http://ex/landlord"];
-//! let salary = "http://ex/salary";
+//! let salary = FEDERATED_PRIVATE_INPUT;
 //! let pattern = |s: &str, p: &str, o: &str| {
 //!     let var = |name| Term::Var(Var::new(name));
 //!     TriplePattern::new(var(s), Term::Iri(p.into()), var(o))
@@ -128,6 +130,7 @@
 //!     bgp: &bgp,
 //!     operators: &operators,
 //!     run_routing: &run_routing,
+//!     run_private_input: FEDERATED_PRIVATE_INPUT,
 //!     sources: &sources,
 //!     privacy: &privacy,
 //!     policy: RoutingPolicy::Default,
@@ -190,15 +193,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sparq_fedplan::{
     Bgp, CharSet, ClassPartition, PredPartition, RetrievalCapability, SourceDescriptor, SourceId,
+    Term,
 };
-use sparq_mpc::{FieldWord, HolderId, HolderPublicKey, OperatorRouting};
+use sparq_mpc::{FieldWord, HolderId, HolderPublicKey, OperatorRouting, Routing};
 
 use crate::binding::{
     arity, commit_plan, digest_parts, revalidate_plan, PlanCommitment, PlanRevalidation,
 };
 use crate::envelope::{assemble_leakage_envelope, ratify_envelope};
 use crate::live::require_operands_in;
-use crate::routing::{route_operators, QueryOperator, RoutingPolicy};
+use crate::routing::{route_operators, Operand, QueryOperator, RoutingPolicy};
 use crate::seam::{LeakageEnvelope, PrivateRouting, RatificationOutcome, SeamError, SeamPhase};
 use crate::selection::{select_private_sources, SelectedPrivateSources};
 use crate::SourcePrivacyDescriptor;
@@ -218,6 +222,11 @@ pub struct PlanInputs<'a> {
     /// [`run_federated_signed`](sparq_mpc::run_federated_signed) this is
     /// [`federated_routing`](sparq_mpc::federated_routing) with the threshold of the query.
     pub run_routing: &'a [OperatorRouting],
+    /// The one predicate that the run reads as a private input, from **every** holder on the
+    /// roster, and that all its hidden operators work on. For
+    /// [`run_federated_signed`](sparq_mpc::run_federated_signed) this is
+    /// [`FEDERATED_PRIVATE_INPUT`](sparq_mpc::FEDERATED_PRIVATE_INPUT).
+    pub run_private_input: &'a str,
     /// The published source descriptors, one for each holder on the roster, in any order.
     pub sources: &'a [SourceDescriptor],
     /// The published privacy descriptors, one for each holder on the roster, in any order.
@@ -250,10 +259,12 @@ pub struct QueryPlan {
 /// # Errors
 ///
 /// - [`SeamError::DescriptorMismatch`] if the source descriptors or the privacy descriptors do
-///   not match the holders on the roster one to one, if a holder on the roster is not on the
-///   plan, or from a phase. The run reads the input of every holder on the roster, so a holder
-///   that is not on the plan has to leave the roster as well.
-/// - [`SeamError::RunRoutedDifferently`] if the plan does not route the operators as the run does.
+///   not match the holders on the roster one to one, if a holder on the roster is not a candidate
+///   for a pattern with the private input, or from a phase. The run reads that input from every
+///   holder on the roster, so a holder without it has to leave the roster.
+/// - [`SeamError::RunRoutedDifferently`] if the plan does not route the operators as the run
+///   does, if a hidden operator does not read the private input of the run and nothing else, or
+///   if a disclosed operator reads it.
 /// - [`SeamError::OperandOutsideBgp`] if an operator names a predicate that the BGP cannot bind:
 ///   the policy of a source that holds it might not have been asked.
 pub fn plan_query(inputs: &PlanInputs<'_>) -> Result<QueryPlan, SeamError> {
@@ -262,6 +273,7 @@ pub fn plan_query(inputs: &PlanInputs<'_>) -> Result<QueryPlan, SeamError> {
         bgp,
         operators,
         run_routing,
+        run_private_input,
         sources,
         privacy,
         policy,
@@ -269,24 +281,44 @@ pub fn plan_query(inputs: &PlanInputs<'_>) -> Result<QueryPlan, SeamError> {
     } = *inputs;
     require_operands_in(bgp, operators)?;
     let selected = select_private_sources(bgp, sources, privacy)?;
-    let on_plan: BTreeSet<&str> = selected
-        .participating_sources()
-        .into_iter()
-        .map(|id| id.0.as_str())
+    let with_input: BTreeSet<&str> = selected
+        .per_pattern
+        .iter()
+        .filter(|p| {
+            matches!(&bgp.patterns[p.pattern].predicate,
+                Term::Iri(iri) if iri.as_str() == run_private_input)
+        })
+        .flat_map(|p| p.candidates.iter().map(|c| c.source_id.0.as_str()))
         .collect();
-    if let Some((holder, _)) = roster.iter().find(|(h, _)| !on_plan.contains(h.as_str())) {
+    if let Some((holder, _)) = roster
+        .iter()
+        .find(|(h, _)| !with_input.contains(h.as_str()))
+    {
         return Err(mismatch(
             &SourceId::new(holder.as_str()),
-            "this holder is on the roster but not on the plan",
+            "the run reads a private input of this holder, but the plan does not",
         ));
     }
     let routing = route_operators(&selected, privacy, operators, policy)?;
+    // `route_operators` keeps the number and the order of the operators.
     let planned = &routing.routing;
-    if planned.as_slice() != run_routing {
-        let same = planned.iter().zip(run_routing).take_while(|(p, r)| p == r);
-        return Err(SeamError::RunRoutedDifferently {
-            index: same.count(),
-        });
+    let same = planned
+        .iter()
+        .zip(operators)
+        .zip(run_routing)
+        .take_while(|((planned, operator), run)| {
+            let mut reads = operator.operands.iter().map(Operand::predicate);
+            let reads_as_run = match planned.routing {
+                Routing::Hidden(_) => {
+                    !operator.operands.is_empty() && reads.all(|p| p == run_private_input)
+                }
+                Routing::Disclosed => reads.all(|p| p != run_private_input),
+            };
+            planned == run && reads_as_run
+        })
+        .count();
+    if same != planned.len().max(run_routing.len()) {
+        return Err(SeamError::RunRoutedDifferently { index: same });
     }
     let envelope = assemble_leakage_envelope(&routing, operators, &selected)?;
     let commitment = commit_plan(&selected, operators, &routing, &envelope)?;
@@ -323,8 +355,9 @@ pub enum PlanParty<'a> {
 /// the response.** Each builds the run terms from what its own call returned.
 ///
 /// It checks, in this order: the descriptors match the roster one to one; a holder's own
-/// descriptors are the published ones; every holder on the roster is on the plan; the run routes
-/// the operators as the plan does; [`revalidate_plan`] finds the claimed plan
+/// descriptors are the published ones; the plan reads the private input of every holder on the
+/// roster; the run routes the operators as the plan does and they read the same;
+/// [`revalidate_plan`] finds the claimed plan
 /// [`Bound`](PlanRevalidation::Bound) to the recomputed one; and [`ratify_envelope`] accepts what
 /// the plan discloses, for every holder and for the verifier's limit.
 ///
@@ -600,6 +633,7 @@ mod tests {
             bgp: &Bgp::default(),
             operators: &[],
             run_routing: &[],
+            run_private_input: "",
             sources,
             privacy,
             policy,

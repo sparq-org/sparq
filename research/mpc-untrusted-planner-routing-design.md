@@ -525,9 +525,8 @@ so neither word is meaningful without the other.
 1. *Each holder, before it commits to an input.* It computes the plan from the query text, the
    published descriptors and the policy. It requires `revalidate_plan` to return `Bound` against the
    planner's claim and applies its own disclosure policy (`ratify_envelope`). It checks that there
-   is one descriptor for each holder on the roster and none for anyone else. So a holder that the
-   plan leaves out is one whose own descriptor gives no candidate. It builds the run terms from
-   **its own** digests.
+   is one descriptor for each holder on the roster and none for anyone else, and that the plan
+   reads the private input of each of them. It builds the run terms from **its own** digests.
 2. *Holders against each other.* If the planner gave them different plans, their terms differ, and
    `accept_commitments` refuses the other commitments (`BadSignature`). This happens before
    anything is shared.
@@ -567,8 +566,9 @@ words stay in the statement for the disclosure check.
   an outsider could test guesses against it.
 - *The run.* The pipeline takes no plan and routes its operators in a fixed way,
   `sparq_mpc::federated_routing`. The parties pass it as `PlanInputs::run_routing`, and a plan that
-  routes an operator differently is refused. The pipeline reads the input of every holder on the
-  roster, so a plan that leaves one of them out is refused too.
+  routes an operator differently is refused. The pipeline sums one fixed predicate,
+  `sparq_mpc::FEDERATED_PRIVATE_INPUT`, over all holders on the roster. A plan is refused if a hidden
+  operator reads something else, or if a holder on the roster is no candidate for that predicate.
 - *Limits.* The patterns and operators are derived from the query text by
   the caller, and nothing compares them with it.
 - The combinations that `route_live_combinations` selects are not in the commitment. The pipeline

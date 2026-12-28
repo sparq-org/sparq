@@ -13,11 +13,12 @@ use sparq_mpc::{
     verify_signed_response, BindingError, FederatedQuery, Flatmate, Holder, HolderId,
     HolderPublicKey, HolderSigningKey, InMemorySeenChallenges, MpcError, OperatorClass,
     OperatorRouting, Routing, RunTerms, ShamirBackend, SignedFederatedResponse, VerifierChallenge,
+    FEDERATED_PRIVATE_INPUT,
 };
 
 const NAMES: [&str; 3] = ["alice", "bob", "carol"];
 const FACTS: [&str; 3] = ["http://ex/rent", "http://ex/city", "http://ex/landlord"];
-const SALARY: &str = "http://ex/salary";
+const SALARY: &str = FEDERATED_PRIVATE_INPUT;
 const BONUS: &str = "http://ex/bonus";
 
 fn partition(predicate: &str) -> PredPartition {
@@ -122,6 +123,7 @@ impl View {
             bgp: &self.bgp,
             operators: &self.operators,
             run_routing: &self.run_routing,
+            run_private_input: FEDERATED_PRIVATE_INPUT,
             sources: &self.sources,
             privacy: &self.privacy,
             policy: self.policy,
@@ -347,11 +349,13 @@ fn a_claimed_plan_that_is_not_the_recomputed_one_is_refused() {
 #[test]
 fn holders_with_different_plans_refuse_each_other_before_sharing() {
     let agreed = View::agreed();
-    // Carol's published source descriptor says that she has no salary, so the plan drops her.
-    let mut without_carol = agreed.clone();
-    without_carol.sources[2] = SourceDescriptor::builder(SourceId::new("carol"))
-        .total_triples(1)
+    // Carol's published source descriptor says that she has no bonus, so the plan does not ask
+    // her for it.
+    let mut without_bonus = agreed.clone();
+    without_bonus.sources[2] = SourceDescriptor::builder(SourceId::new("carol"))
+        .total_triples(2)
         .predicate(partition(FACTS[2]))
+        .predicate(partition(SALARY))
         .build();
     // Only a count changed, so both plans are the same and only the descriptor digest differs.
     let mut other_count = agreed.clone();
@@ -363,7 +367,7 @@ fn holders_with_different_plans_refuse_each_other_before_sharing() {
     let plan = agreed.plan().commitment;
     let accepted = agreed.accept_as_holder(0, &plan).unwrap();
     for (other, same_plan) in [
-        (&without_carol, false),
+        (&without_bonus, false),
         (&other_count, true),
         (&strict, true),
     ] {
@@ -388,7 +392,7 @@ fn holders_with_different_plans_refuse_each_other_before_sharing() {
     }
 
     // Carol has the descriptor that was replaced, so she refuses at once.
-    for changed in [&without_carol, &other_count] {
+    for changed in [&without_bonus, &other_count] {
         let refused = changed.accept_as_holder(2, &changed.plan().commitment);
         assert!(
             matches!(&refused, Err(SeamError::DescriptorMismatch { source_id, detail, .. })
@@ -543,10 +547,6 @@ fn a_plan_that_a_disclosure_policy_forbids_is_refused() {
     ] {
         assert_eq!(refusal, Err(SeamError::RunRoutedDifferently { index: 0 }));
     }
-    // A run that hid the join would fit.
-    view.run_routing[0].routing = Routing::Hidden(OperatorClass::EqualityJoin);
-    let claimed = view.plan().commitment;
-    assert!(accept_plan(&view.inputs(), &claimed, as_bob).is_ok());
 
     let view = View::agreed();
     let claimed = view.plan().commitment;
@@ -573,7 +573,7 @@ fn a_plan_that_a_disclosure_policy_forbids_is_refused() {
 #[test]
 fn a_plan_that_does_not_describe_the_run_is_refused() {
     type Change = fn(&mut View);
-    let changes: [(Change, usize); 5] = [
+    let changes: [(Change, usize); 9] = [
         (|v| v.run_routing[1].routing = Routing::Disclosed, 1),
         (
             |v| v.run_routing[1].routing = Routing::Hidden(OperatorClass::Comparison),
@@ -583,6 +583,32 @@ fn a_plan_that_does_not_describe_the_run_is_refused() {
         (|v| v.run_routing = federated_routing(100_001), 2),
         (|v| drop(v.run_routing.pop()), 2),
         (|v| drop(v.operators.pop()), 2),
+        // The run sums the salaries, whatever the operators say.
+        (
+            |v| {
+                for hidden in &mut v.operators[1..] {
+                    hidden.operands = vec![Operand::Predicate(BONUS.into())];
+                }
+            },
+            1,
+        ),
+        (
+            |v| {
+                let bonus = Operand::Predicate(BONUS.into());
+                v.operators[2].operands.push(bonus);
+            },
+            2,
+        ),
+        (|v| v.operators[1].operands.clear(), 1),
+        // The run does not disclose a salary, whatever the holders allow.
+        (
+            |v| {
+                v.operators[0].operands.push(Operand::GlobalIri {
+                    predicate: SALARY.into(),
+                });
+            },
+            0,
+        ),
     ];
     let claimed = View::agreed().plan().commitment;
     for (n, (change, index)) in changes.into_iter().enumerate() {
@@ -598,6 +624,35 @@ fn a_plan_that_does_not_describe_the_run_is_refused() {
                 "change {n}"
             );
         }
+    }
+}
+
+/// The run sums the salary of every holder on the roster. Carol is on the plan for another
+/// pattern, but her descriptor lists no salary, so the plan is about two salaries only.
+#[test]
+fn a_holder_whose_private_input_is_not_on_the_plan_is_refused() {
+    let mut view = View::agreed();
+    let own = SourceDescriptor::builder(SourceId::new("carol"))
+        .total_triples(1)
+        .predicate(partition(FACTS[2]))
+        .build();
+    view.sources[2] = own.clone();
+    let claimed = View::agreed().plan().commitment;
+    let as_carol = PlanParty::Holder {
+        source: &own,
+        privacy: &privacy("carol"),
+    };
+    for refusal in [
+        plan_query(&view.inputs()).map(drop),
+        accept_plan(&view.inputs(), &claimed, as_carol).map(drop),
+        view.accept_as_holder(0, &claimed).map(drop),
+        view.accept_as_verifier(&claimed).map(drop),
+    ] {
+        assert!(
+            matches!(&refusal, Err(SeamError::DescriptorMismatch { source_id, detail, .. })
+                if source_id == "carol" && detail.contains("the plan does not")),
+            "{refusal:?}"
+        );
     }
 }
 
@@ -625,7 +680,7 @@ fn a_holder_on_the_roster_that_the_plan_leaves_out_is_refused() {
     ] {
         assert!(
             matches!(&refusal, Err(SeamError::DescriptorMismatch { source_id, detail, .. })
-                if source_id == "bob" && detail.contains("not on the plan")),
+                if source_id == "bob" && detail.contains("the plan does not")),
             "{refusal:?}"
         );
     }
@@ -661,7 +716,7 @@ fn a_verifier_with_another_view_rejects_the_response() {
     let mut other_descriptor = agreed.clone();
     other_descriptor.sources[0].total_triples += 1;
     let mut other_operand = agreed.clone();
-    other_operand.operators[1].operands = vec![Operand::Predicate(BONUS.into())];
+    other_operand.operators[0].operands.pop();
     for (n, view) in [strict, other_descriptor, other_operand].iter().enumerate() {
         let parameters = view.accept_as_verifier(&view.plan().commitment).unwrap();
         let verified = verify(view, &parameters, &signed);

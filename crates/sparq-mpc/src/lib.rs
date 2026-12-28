@@ -455,7 +455,7 @@ pub use pipeline::{
     audit_signed_response, federated_routing, federation_holder_id, run_federated,
     run_federated_signed, run_federated_through, run_federated_with, signed_run_terms,
     verify_signed_response, FederatedQuery, FederatedResponse, Flatmate, OperatorRouting, Routing,
-    SignedFederatedResponse,
+    SignedFederatedResponse, FEDERATED_PRIVATE_INPUT,
 };
 // #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
 pub use signed_outcome::{

@@ -123,6 +123,10 @@ pub struct OperatorRouting {
     pub routing: Routing,
 }
 
+/// The predicate that every run of this module sums: each holder's value of it is a private
+/// input. [`federated_routing`] hides the two operators that read it.
+pub const FEDERATED_PRIVATE_INPUT: &str = "http://ex/salary";
+
 /// How every run of this module routes its operators: it discloses the results of the holders'
 /// fragments and joins them in the clear, and it sums the private inputs of **all** holders and
 /// compares the sum with `threshold` inside the MPC.
@@ -963,6 +967,14 @@ mod tests {
             !resp.over_threshold,
             "100k is NOT strictly greater than 100k ⇒ false"
         );
+    }
+
+    #[test]
+    fn a_run_sums_the_named_private_input() {
+        let backend = ShamirBackend::new_seeded(3, 0x7380).unwrap();
+        let data = format!("<http://ex/me> <{FEDERATED_PRIVATE_INPUT}> 41 ; <http://ex/bonus> 7 .");
+        let holder = Holder::from_rdf("alice", &data, "turtle").unwrap();
+        assert_eq!(backend.private_input_value(&holder).unwrap(), 41);
     }
 
     /// The low-round families need a dealer that knows the masks, so only an explicit choice may

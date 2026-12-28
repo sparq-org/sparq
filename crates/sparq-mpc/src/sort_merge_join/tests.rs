@@ -327,6 +327,31 @@ fn unsuitable_calls_are_refused_before_any_step() {
     assert_eq!(c.steps().len(), steps);
 }
 
+/// Each table and the output fit the memory budget, but not all rows at the output's width.
+#[test]
+fn a_join_that_outgrows_the_budget_on_the_way_is_refused_before_any_step() {
+    const N: usize = 15;
+    const ROWS: usize = 4096;
+    const WIDE: usize = 120;
+    let mut d = dealer(N, 1);
+    let mut c = TableCircuit::new(&mut d).unwrap();
+    let mut table = from_holder(&mut c, &[row(1, &[1; WIDE])], WIDE);
+    // Only the number of rows matters here.
+    table.lanes.resize(ROWS, Vec::new());
+    c.check_size(1, 1 + 2 * WIDE).unwrap();
+    c.check_size(2 * ROWS, WIDE).unwrap();
+    let steps = c.steps().len();
+    let refused = [
+        c.join_on_unique_key(&table, &table, 1),
+        c.outer_join_on_unique_key(&table, &table, 1),
+    ];
+    for refusal in refused {
+        let refusal = refusal.unwrap_err().to_string();
+        assert!(refusal.contains("memory budget"), "{refusal}");
+    }
+    assert_eq!(c.steps().len(), steps);
+}
+
 #[test]
 fn steps_and_openings_depend_on_public_sizes_only() {
     let keyed = |keys: &[u64]| -> Vec<Row> { keys.iter().map(|&k| row(k, &[k % 97])).collect() };

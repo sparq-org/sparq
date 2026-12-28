@@ -31,7 +31,7 @@ match sparq_fedplan_mpc::ratify_envelope(&envelope, &holders, Some(budget)) {
     RatificationOutcome::Ratified => { /* cleared for execution */ }
     rejected => { /* a holder policy missing or extra, a holder vetoed a private-term disclosure, or the verifier rejected an over-leak */ }
 }
-// Phase 5 — a signed run. `inputs`: PlanInputs with the BGP, operators, `sparq_mpc::federated_routing(threshold)`, descriptors, policy and roster, from each party's OWN values.
+// Phase 5 — a signed run. `inputs`: PlanInputs with the BGP, operators, `sparq_mpc::federated_routing(threshold)` and `FEDERATED_PRIVATE_INPUT`, descriptors, policy and roster, from each party's OWN values.
 let claimed = sparq_fedplan_mpc::plan_query(&inputs)?.commitment; // the planner, not trusted
 // each holder, before it commits to an input: recomputes the plan and refuses any other
 let accepted = sparq_fedplan_mpc::accept_plan(&inputs, &claimed, PlanParty::Holder { source, privacy })?;
@@ -83,7 +83,7 @@ let query = sparq_mpc::FederatedQuery { public_parameters: &parameters, ..query 
   *recomputed* one and names the **dropped source** / **re-routed operator** via `PlanDivergence`; a digest mismatch is never `Bound`.
 - **`plan_query` + `accept_plan`** (Phase 5b, #4853) — the **signed binding**. Every holder, before it commits to an input, and the verifier recompute the plan
   from their own values. `accept_plan` refuses another plan, descriptors that do not match the roster one to one, a changed own descriptor, a plan that
-  routes an operator in another way than the run or leaves out a holder on the roster, and a plan that a disclosure policy forbids. It returns the public parameters for the run terms of `sparq-mpc`: the plan digest and a digest of the descriptors and policy.
+  does not describe the run (another route or operand, or a holder on the roster without a private input), and a plan that a disclosure policy forbids. It returns the public parameters for the run terms of `sparq-mpc`: the plan digest and a digest of the descriptors and policy.
   Parties with different plans then refuse each other's signatures, holders before anything is shared. **Evidence for an audit, not a proof**: holders *accepted*
   the plan, which does not show that they *followed* it, and a false descriptor that its holder stands by is not detected.
 - **`bind_plan_to_proof`** (Phase 5c) is **DEFERRED**: it returns `SeamError::Deferred` naming its gates, because no collaborative proof exists

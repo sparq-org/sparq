@@ -153,7 +153,7 @@ impl TableCircuit<'_> {
         keep_unmatched: bool,
     ) -> Result<SharedTable, MpcError> {
         let width = 1 + right.cells() + usize::from(keep_unmatched) + left.cells();
-        self.check_size(bound, width)?;
+        self.check_join_size(left, right, bound, width)?;
         let merged = self.merge_tables(left, right)?;
         let matches = self.sum_left(&merged, left.cells())?;
 
@@ -278,7 +278,7 @@ impl TableCircuit<'_> {
         keep_matched: bool,
     ) -> Result<SharedTable, MpcError> {
         let width = 1 + right.cells();
-        self.check_size(bound, width)?;
+        self.check_join_size(left, right, bound, width)?;
         let merged = self.merge_tables(&left.with_cells(&[])?, right)?;
 
         // Restart at the first row of a key and at every valid left row, so the running
@@ -325,6 +325,19 @@ impl TableCircuit<'_> {
             .map(|(lane, valid)| right_row(lane, valid, right.cells()))
             .collect::<Result<Vec<_>, _>>()?;
         self.finish(lanes, width, right.max_valid, bound)
+    }
+
+    /// Before any step: the largest table of a join has all rows, or `bound` rows if that is
+    /// more, at the width of the output.
+    fn check_join_size(
+        &self,
+        left: &KeyedTable,
+        right: &KeyedTable,
+        bound: usize,
+        width: usize,
+    ) -> Result<(), MpcError> {
+        let rows = left.rows().saturating_add(right.rows());
+        self.check_size(rows.max(bound), width)
     }
 
     fn finish(
