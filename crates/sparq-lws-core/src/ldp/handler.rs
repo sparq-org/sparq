@@ -150,6 +150,10 @@ pub struct LdpState<S: Store> {
     #[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
     pub crdt_limits: sparq_lws_ysync::Limits,
     pub store: S,
+    /// The process lifecycle, when served behind [`crate::drain::Drain::wrap`]: background store
+    /// maintenance stops once a drain or shutdown begins, before the final checkpoint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub drain: Option<crate::drain::Drain>,
     /// Every change to a resource holds the gate from its precondition check to its commit.
     pub(crate) writes: WriteGate,
     /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
@@ -263,6 +267,7 @@ impl<S: Store> LdpState<S> {
             #[cfg(feature = "crdt-sync")]
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             store,
+            drain: None,
             writes: WriteGate::default(),
             #[cfg(feature = "sparql-endpoint")]
             sparql_limits: Default::default(),
