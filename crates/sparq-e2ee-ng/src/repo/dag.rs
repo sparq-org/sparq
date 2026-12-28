@@ -459,6 +459,12 @@ impl Repo {
         self.order.is_empty()
     }
 
+    /// Whether a commit is part of the history under this id, also if a transition
+    /// superseded it. If so, a transition learnt later may count it.
+    pub fn contains(&self, id: &CommitId) -> bool {
+        self.ids.contains_key(id)
+    }
+
     /// The payloads of an unpruned commit, if they can be read, also of one that a transition
     /// superseded, so that its author can issue the change again.
     pub fn payloads(&self, id: &CommitId) -> Option<&[Vec<u8>]> {
@@ -839,11 +845,14 @@ impl Repo {
     fn require_rebuild(&mut self, closes: Epoch, content: ContentId, id: CommitId) {
         let new = (closes, content, id);
         let old = self.rebuild.unwrap_or(new);
-        self.rebuild = Some(old.min(new));
-        if old != new {
-            let (_, content, id) = old.max(new);
-            self.conflict(content, id);
+        if (old.0, old.1) == (closes, content) {
+            // The first one, or a copy of the one that is known.
+            self.rebuild = Some(old);
+            return;
         }
+        self.rebuild = Some(old.min(new));
+        let (_, content, id) = old.max(new);
+        self.conflict(content, id);
     }
 
     fn conflict(&mut self, content: ContentId, id: CommitId) {

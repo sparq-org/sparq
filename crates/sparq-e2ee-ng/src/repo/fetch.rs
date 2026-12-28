@@ -38,6 +38,8 @@ type OperationKey = (Digest, SecretKey);
 struct Wanted {
     /// Its place in the order.
     turn: u64,
+    /// Whether it had its turn, and waits for [`Inbox::retry`].
+    postponed: bool,
     /// The secret that opens it.
     secret: Option<SecretKey>,
     header: Option<CommitHeader>,
@@ -113,6 +115,7 @@ impl Wanted {
     fn new(turn: u64, id: CommitId) -> Self {
         Wanted {
             turn,
+            postponed: false,
             secret: None,
             header: None,
             object: Part::Root(id.0, Missing::Commit(id)),
@@ -160,8 +163,9 @@ struct Block {
 /// So a commit of which a block cannot be had would hold up the others. If
 /// [`Self::add_block`] returns `false` for everything that arrives, or nothing does,
 /// call [`Self::postpone`], which moves the commits that `missing` is about to the back,
-/// and ask again. It returns `false` once all had their turn. A commit that is not worth
-/// looking for any more is given up with [`Self::forget`].
+/// and ask again. It returns `false` once all had their turn. They get another one from
+/// [`Self::retry`], for example before the loop below runs on a new connection. A commit
+/// that is not worth looking for any more is given up with [`Self::forget`].
 ///
 /// ```no_run
 /// # use sparq_e2ee_ng::repo::{Inbox, Missing};
@@ -202,8 +206,8 @@ pub struct Inbox {
     ready_cost: usize,
     /// For the ages of blocks and the turns of commits.
     next: u64,
-    /// Commits with an earlier turn were not postponed since something changed.
-    round: u64,
+    /// The commits that `missing` last was about.
+    named: BTreeSet<CommitId>,
     /// How many of the first commits fit together, as far as was seen.
     fitting: usize,
 }
@@ -233,7 +237,7 @@ impl Inbox {
             ready: Vec::new(),
             ready_cost: 0,
             next: 0,
-            round: 0,
+            named: BTreeSet::new(),
             fitting: usize::MAX,
         }
     }
@@ -246,7 +250,6 @@ impl Inbox {
         for id in std::mem::take(&mut self.locked) {
             self.advance(id);
         }
-        self.round = self.next;
         self.shrink();
     }
 
@@ -266,7 +269,6 @@ impl Inbox {
         }
         let turn = self.count();
         self.insert(id, Wanted::new(turn, id));
-        self.round = self.next;
         self.advance(id);
         self.shrink();
     }
@@ -279,31 +281,37 @@ impl Inbox {
     /// Move the commits whose blocks [`Self::missing`] names behind all others. What is
     /// known of them is kept as long as there is room.
     ///
-    /// Returns whether another commit is first now, one that was not postponed since a
-    /// commit was last completed or added. If not, every one had its turn, and it is
-    /// time to stop asking until there is reason to think that more can be had.
+    /// Returns whether another commit has its turn now. Each has one until [`Self::retry`],
+    /// or commits that never complete would be fetched over and over.
     pub fn postpone(&mut self) -> bool {
         for id in self.first() {
             let turn = self.count();
             if let Some(wanted) = self.wanted.get_mut(&id) {
                 self.order.remove(&wanted.turn);
                 wanted.turn = turn;
+                wanted.postponed = true;
                 self.order.insert(turn, id);
             }
         }
-        let next = self.order.first_key_value();
-        let more = next.is_some_and(|(turn, _)| *turn < self.round);
-        if !more {
-            self.round = self.next;
+        self.order.values().any(|id| !self.wanted[id].postponed)
+    }
+
+    /// Give each postponed commit another turn, because there is reason to think that more
+    /// can be had now, such as a new connection or some time that passed. A commit that
+    /// had many turns can be given up with [`Self::forget`].
+    pub fn retry(&mut self) {
+        for wanted in self.wanted.values_mut() {
+            wanted.postponed = false;
         }
-        more
     }
 
     /// Take in the encoding of one block. An error means it is not a block.
     ///
-    /// Returns whether a wanted commit was waiting for exactly this block. Authors choose
-    /// the ids of blocks, so what arrives for a [`Missing::Block`] can be another block
-    /// with that id. Blocks of snapshots return `false`.
+    /// Returns whether a commit that [`Self::missing`] was about when it was last called
+    /// waited for exactly this block. Authors choose the ids of blocks, so what arrives for a
+    /// [`Missing::Block`] can be another block with that id. Blocks of snapshots, and of
+    /// commits whose turn it is not, return `false`, or a relay could keep the loop above
+    /// going without end.
     pub fn add_block(&mut self, bytes: &[u8]) -> Result<bool> {
         // Whatever an author can seal has to be readable: the largest padding
         // class and an authentication tag.
@@ -330,7 +338,7 @@ impl Inbox {
         let waiting = self.waiting.range(first..);
         let waiting = waiting.take_while(|(d, _)| *d == digest);
         let waiting: Vec<Waiting> = waiting.map(|(_, w)| *w).collect();
-        let awaited = !waiting.is_empty();
+        let awaited = waiting.iter().any(|w| self.is_named(w));
         for waiting in waiting {
             if !self.resume(waiting, &digest) {
                 match waiting {
@@ -343,23 +351,35 @@ impl Inbox {
         Ok(awaited)
     }
 
+    fn is_named(&self, waiting: &Waiting) -> bool {
+        match waiting {
+            Waiting::Commit(id) => self.named.contains(id),
+            Waiting::Operation(key) => {
+                let operation = self.operations.get(key);
+                operation.is_some_and(|o| o.commits.iter().any(|id| self.named.contains(id)))
+            }
+        }
+    }
+
     /// What to fetch next, each once: blocks of the first wanted commits, as many as are
     /// likely to fit together and at least one, in the order in which the commits were
     /// wanted. Then the commits for which a read secret is missing.
     ///
     /// Blocks that arrive do not change this order. Fetching in the same order needs the
-    /// least room.
-    pub fn missing(&self) -> Vec<Missing> {
+    /// least room. Commits that were [postponed](Self::postpone) are left out.
+    pub fn missing(&mut self) -> Vec<Missing> {
         let mut seen = BTreeSet::new();
         let mut names = Vec::new();
-        for id in self.first() {
-            let wanted = &self.wanted[&id];
+        let first = self.first();
+        for id in &first {
+            let wanted = &self.wanted[id];
             let operation = wanted.operation.and_then(|key| self.operations.get(&key));
             let part = operation.map_or(&wanted.object, |o| &o.object);
             let missing = part.missing().into_iter().map(|(_, name)| name);
             names.extend(missing.filter(|name| seen.insert(*name)));
         }
         names.extend(self.locked.iter().map(|id| Missing::ReadSecret(*id)));
+        self.named = first.into_iter().collect();
         names
     }
 
@@ -368,7 +388,7 @@ impl Inbox {
         let mut first = Vec::new();
         let mut operations = BTreeSet::new();
         let mut total = 0;
-        for id in self.order.values() {
+        for id in self.order.values().filter(|id| !self.wanted[id].postponed) {
             let wanted = &self.wanted[id];
             let mut size = wanted.cost() + self.size_of(&wanted.object) + wanted.object.left();
             if let Some(key) = wanted.operation.filter(|key| operations.insert(*key)) {
@@ -618,7 +638,7 @@ impl Inbox {
         let payload = operation.map_or(0, |o| o.0.as_ref().map_or(0, Vec::len));
         let cost = wanted.cost() + blocks.sum::<usize>() + OVERHEAD + payload;
         if !self.ready.is_empty() && self.bytes + cost > self.max_bytes {
-            return self.restart(id, wanted.turn);
+            return self.restart(id, wanted);
         }
         let opened = header.with_operation(operation.map(|o| o.0.clone()));
         let sealed = SealedCommit {
@@ -630,7 +650,6 @@ impl Inbox {
         self.ready_cost += cost;
         self.bytes += cost;
         self.fitting = self.fitting.saturating_add(1);
-        self.round = self.next;
     }
 
     // ----- what is kept -----------------------------------------------------
@@ -687,10 +706,13 @@ impl Inbox {
 
     /// Wait for a commit's root block, also if it is here: nothing else is known of
     /// the commit any more, so it has to be the next block that says something.
-    fn restart(&mut self, id: CommitId, turn: u64) {
-        self.remove(&id);
+    fn restart(&mut self, id: CommitId, wanted: Wanted) {
         self.drop_block(&id.0);
-        self.insert(id, Wanted::new(turn, id));
+        let wanted = Wanted {
+            postponed: wanted.postponed,
+            ..Wanted::new(wanted.turn, id)
+        };
+        self.insert(id, wanted);
     }
 
     fn drop_block(&mut self, digest: &Digest) {
@@ -728,7 +750,7 @@ impl Inbox {
         let mut operations = BTreeSet::new();
         let mut fitting = 0;
         let mut dropped = Vec::new();
-        for (turn, id) in &self.order {
+        for id in self.order.values() {
             let wanted = &self.wanted[id];
             let mut cost = wanted.cost();
             let mut parts = vec![&wanted.object];
@@ -752,14 +774,16 @@ impl Inbox {
                 keep.extend(new);
                 operations.extend(wanted.operation);
             } else {
-                dropped.push((*id, *turn));
+                dropped.push(*id);
             }
         }
         if !dropped.is_empty() {
             self.fitting = self.fitting.min(fitting).max(1);
         }
-        for (id, turn) in dropped {
-            self.restart(id, turn);
+        for id in dropped {
+            if let Some(wanted) = self.remove(&id) {
+                self.restart(id, wanted);
+            }
         }
         let others = self.blocks.iter().filter(|(d, _)| !keep.contains(*d));
         let mut others: Vec<(u64, Digest)> = others.map(|(d, block)| (block.age, *d)).collect();
@@ -1035,7 +1059,9 @@ mod tests {
                     0..=3 => inbox.want(ids[random(ids.len())]),
                     4 => inbox.forget(&ids[random(ids.len())]),
                     5 => {
-                        inbox.postpone();
+                        if !inbox.postpone() {
+                            inbox.retry();
+                        }
                     }
                     6 | 7 => drop(inbox.take_ready()),
                     8 if step > 500 => inbox.add_read_secret(SCOPE.epoch, K_READ),
@@ -1048,6 +1074,7 @@ mod tests {
             let mut left: BTreeSet<CommitId> = ids.iter().copied().collect();
             ids.iter().for_each(|id| inbox.want(*id));
             inbox.add_read_secret(SCOPE.epoch, K_READ);
+            inbox.retry();
             for _ in 0..400 {
                 for (_, commit) in inbox.take_ready() {
                     left.remove(&commit.id());
@@ -1070,7 +1097,7 @@ mod tests {
         }
     }
 
-    /// Each commit has one turn, and another one once a commit was completed.
+    /// Each commit has one turn, and another one after `retry`.
     #[test]
     fn postponed_commits_take_turns() {
         let operation = seal(ObjectKind::Operation, b"x", 4096);
@@ -1081,18 +1108,21 @@ mod tests {
         [a, b, c].iter().for_each(|id| inbox.want(*id));
         assert_eq!(inbox.missing(), [Missing::Commit(a)]);
         assert!(!inbox.add_block(&operation.blocks[1].encode()).unwrap());
-        for (more, next) in [(true, b), (true, c), (false, a), (true, b)] {
+        for (more, next) in [(true, vec![b]), (true, vec![c]), (false, vec![])] {
             assert_eq!(inbox.postpone(), more);
-            assert_eq!(inbox.missing(), [Missing::Commit(next)]);
+            let next: Vec<Missing> = next.into_iter().map(Missing::Commit).collect();
+            assert_eq!(inbox.missing(), next);
         }
+        inbox.retry();
+        assert_eq!(inbox.missing(), [Missing::Commit(a)]);
+        assert!(inbox.postpone());
+        assert_eq!(inbox.missing(), [Missing::Commit(b)]);
         for block in encoded(commits[1].blocks.iter().chain(&operation.blocks)) {
-            inbox.add_block(&block).unwrap();
+            assert!(inbox.add_block(&block).unwrap());
         }
         assert_eq!(inbox.take_ready().len(), 1);
-        for (more, next) in [(true, a), (false, c)] {
-            assert_eq!(inbox.postpone(), more);
-            assert_eq!(inbox.missing(), [Missing::Commit(next)]);
-        }
+        assert_eq!(inbox.missing(), [Missing::Commit(c)]);
+        assert!(!inbox.postpone());
     }
 
     /// Nothing is kept of a try with a wrong secret, so it costs nothing.

@@ -1013,7 +1013,7 @@ fn an_inbox_has_room_for_the_largest_commit() {
         add(&mut inbox, &commit.sealed.commit);
     }
     add(&mut inbox, &c.sealed.operations[0]);
-    assert_eq!(dropped(&inbox), 0, "the older one is still there");
+    assert_eq!(dropped(&mut inbox), 0, "the older one is still there");
     assert_eq!(inbox.take_ready().len(), 1);
 }
 
@@ -1755,7 +1755,7 @@ fn sharing_an_operation(n: usize, parents: usize, payload: &[u8]) -> Vec<Sealed>
 }
 
 /// How many commits an inbox has to start over with.
-fn dropped(inbox: &Inbox) -> usize {
+fn dropped(inbox: &mut Inbox) -> usize {
     let missing = inbox.missing().into_iter();
     missing.filter(|m| matches!(m, Missing::Commit(_))).count()
 }
@@ -1907,7 +1907,7 @@ fn an_inbox_learns_how_much_fits() {
 }
 
 /// Commits that never complete do not hold up the others for good, wherever they are in
-/// the order, and each is asked for again only when something changed.
+/// the order, and each is asked for again only when the caller says so.
 #[test]
 fn commits_that_never_complete_let_the_others_pass() {
     let draft = new_repo().draft(vec![vec![b'x'; 100_000]]).unwrap();
@@ -1935,7 +1935,24 @@ fn commits_that_never_complete_let_the_others_pass() {
         commits.iter().for_each(|c| inbox.want(c.id()));
         let (done, sent) = fetch_all(&mut inbox, &store, arrival);
         assert_eq!(sorted(done), sorted(good.iter().map(Sealed::id).collect()));
-        assert!(sent <= 4 * store.size(), "{arrival:?}: {sent}");
+        assert!(sent <= 2 * store.size(), "{arrival:?}: {sent}");
+        // More commits do not give them another turn.
+        for n in 0..5 {
+            let new = &sharing_an_operation(1, 0, &[n])[0];
+            inbox.want(new.id());
+            let store = Store(
+                store
+                    .0
+                    .clone()
+                    .into_iter()
+                    .chain(Store::new([new]).0)
+                    .collect(),
+            );
+            let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+            assert_eq!((done, sent), (vec![new.id()], Store::new([new]).size()));
+        }
+        assert_eq!(inbox.missing(), []);
+        inbox.retry();
         assert_ne!(inbox.missing(), []);
         // Later, one of the blocks can be had after all.
         let mut store = Store(store.0.clone());
@@ -1944,6 +1961,96 @@ fn commits_that_never_complete_let_the_others_pass() {
         let (done, _) = fetch_all(&mut inbox, &store, arrival);
         assert_eq!(done, [stuck[1].id()]);
     }
+}
+
+/// The first commit is not to be had, and a relay answers with blocks of other wanted
+/// commits instead. This is not taken for progress, so the honest one has its turn.
+#[test]
+fn blocks_that_were_not_asked_for_are_no_progress() {
+    let draft = new_repo().draft(vec![vec![b'x'; 100_000]]).unwrap();
+    let commits: Vec<Sealed> = (0..120)
+        .map(|_| Sealed::new(&draft, &publisher(1)))
+        .collect();
+    let honest = &sharing_an_operation(1, 0, b"honest")[0];
+    let store = Store::new([honest]);
+    let mut inbox = inbox(750_000);
+    let all = commits.iter().chain([honest]);
+    all.clone().for_each(|c| inbox.want(c.id()));
+    let mut others = commits[60..].iter().cycle();
+    let mut done = Vec::new();
+    for _ in 0..2 * all.count() {
+        let mut progress = false;
+        let names = inbox.missing();
+        let mut answer: Vec<Vec<u8>> = names
+            .iter()
+            .filter_map(|name| store.0.get(name).cloned())
+            .collect();
+        // All but the last block of each: they never complete.
+        for other in others.by_ref().take(4) {
+            answer.extend(blocks(other));
+            answer.pop();
+        }
+        for block in answer {
+            progress |= inbox.add_block(&block).unwrap();
+            done.extend(inbox.take_ready().iter().map(|(_, c)| c.id()));
+        }
+        if !progress && !inbox.postpone() {
+            assert_eq!(done, [honest.id()]);
+            return;
+        }
+    }
+    panic!("this does not end");
+}
+
+/// Large commits make an inbox careful. Small ones after them do not suffer for long.
+#[test]
+fn an_inbox_asks_for_more_again() {
+    let large: Vec<Sealed> = (0..6u8)
+        .map(|n| {
+            let c = &sharing_an_operation(1, 0, &[n])[0];
+            resized(c, ObjectKind::Commit, 1 << 18, &publisher(0))
+        })
+        .collect();
+    let small = sharing_an_operation(40, 0, b"y");
+    let mut inbox = inbox(700_000);
+    large.iter().for_each(|c| inbox.want(c.id()));
+    let (done, _) = fetch_all(&mut inbox, &Store::new(&large), Arrival::InOrder);
+    assert_eq!(done.len(), large.len());
+    small.iter().for_each(|c| inbox.want(c.id()));
+    let mut named = Vec::new();
+    for c in &small {
+        named.push(inbox.missing().len());
+        add(&mut inbox, &c.sealed.commit);
+        add(&mut inbox, &c.sealed.operations[0]);
+        assert_eq!(inbox.take_ready().len(), 1);
+    }
+    let most = named.iter().max().unwrap();
+    assert!(*most > large.len(), "{named:?}");
+}
+
+/// What is dropped are the last ones, also if a small one among them would still fit:
+/// the room is for those that come before it.
+#[test]
+fn an_inbox_drops_from_the_back() {
+    let part = |c: &Sealed| -> Vec<Vec<u8>> {
+        let mut blocks = blocks(c);
+        blocks.pop();
+        blocks
+    };
+    let [a, b] = [80_000, 300_000].map(|len| {
+        let draft = new_repo().draft(vec![vec![b'x'; len]]).unwrap();
+        Sealed::new(&draft, &publisher(1))
+    });
+    let c = &sharing_an_operation(1, 0, b"c")[0];
+    let mut inbox = inbox(500_000);
+    [&a, &b, c].iter().for_each(|c| inbox.want(c.id()));
+    for block in [c, &a, &b].into_iter().flat_map(part) {
+        inbox.add_block(&block).unwrap();
+    }
+    inbox.forget(&a.id());
+    assert_eq!(inbox.missing(), [Missing::Commit(b.id())]);
+    inbox.forget(&b.id());
+    assert_eq!(inbox.missing(), [Missing::Commit(c.id())]);
 }
 
 /// What arrives does not change which commits come first.
@@ -2004,7 +2111,7 @@ fn an_inbox_bounds_what_is_ready() {
     assert!((1..=4).contains(&done), "{done} are ready");
     let first: Vec<CommitId> = commits[..done].iter().map(Sealed::id).collect();
     assert_eq!(ready, first);
-    assert!(dropped(&inbox) > 0);
+    assert!(dropped(&mut inbox) > 0);
     assert!(inbox.take_ready().is_empty());
     // The others are asked for again. Taken one by one, all get through.
     while let Some(missing) = inbox.missing().first().copied() {
@@ -2045,7 +2152,7 @@ fn a_commit_that_was_taken_no_longer_counts() {
         add(&mut inbox, &c.sealed.commit);
         assert_eq!(inbox.take_ready().len(), 1);
     }
-    assert_eq!(dropped(&inbox), 0);
+    assert_eq!(dropped(&mut inbox), 0);
     add(&mut inbox, &waits.sealed.operations[0]);
     assert_eq!(inbox.take_ready().len(), 1);
 }
@@ -2893,6 +3000,24 @@ fn a_state_with_an_older_base_of_its_own_starts_over() {
     assert_eq!(m.state().0 .0, [b"f".to_vec()]);
 }
 
+/// The same in a later epoch: a base is only older than the new one if its epoch is.
+#[test]
+fn a_base_of_the_same_epoch_is_not_taken_for_an_older_one() {
+    let mut mine = new_repo();
+    let t = rotate(&mut mine, &[0, 1]);
+    write(&mut mine, 1, b"x");
+    mine.prune(&snapshot(&mine)).unwrap();
+    let mut m = materialize::<Set>(&mine);
+
+    let mut other = new_repo();
+    admit_all(&mut other, &[&t]);
+    let f = write(&mut other, 0, b"f");
+    mine.admit(f.open());
+    m.update(&mine).unwrap();
+    m.update(&restart(&other, RepoLimits::default())).unwrap();
+    assert_eq!(m.state(), &set(&other));
+}
+
 /// The same after a rebuild: the new history has no base, and the old one is not a
 /// part of it.
 #[test]
@@ -3545,6 +3670,20 @@ fn copies_of_a_losing_transition_are_one_conflict() {
             admit_all(&mut repo, &[&lose[1].reseal(), &lose[0]]);
         }
         assert_eq!(repo.conflicting_transitions().len(), 1);
+    }
+}
+
+/// The same for one that wins but cannot be adopted: it is no rival of itself.
+#[test]
+fn a_copy_of_a_late_winner_is_no_conflict() {
+    let mut repo = new_repo();
+    let t = Sealed::new(&rotation(&repo, &[0]), &admin());
+    write(&mut repo, 1, b"not counted by the transition");
+    repo.prune(&snapshot(&repo)).unwrap();
+    for c in [t.clone(), t.reseal(), t.reseal()] {
+        repo.admit(c.open());
+        assert_eq!(repo.rebuild_required(), Some(t.id()));
+        assert!(repo.conflicting_transitions().is_empty());
     }
 }
 

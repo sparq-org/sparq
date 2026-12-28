@@ -307,6 +307,7 @@ inbox.add_read_secret(epoch, k_read.clone());
 let mut dataset = Materialized::new(CrdtDataset::new(&trust.repo, &trust.branch));
 
 // Receiving. Blocks and commits can arrive in any order.
+inbox.retry();                                // what an earlier loop did not get
 inbox.want(announced);
 loop {
     let mut progress = false;
@@ -371,8 +372,9 @@ let sealed = draft.seal(&k_read, &publisher)?;
 - **`Inbox::missing` names only what the first wanted commits need**, as many as are likely to
   fit. If `add_block` returns `true` for nothing that arrives, call `postpone()`: it moves these
   commits to the back, so that one that never completes does not hold up the others. Do not go by
-  whether something arrives: another block can have the id that was asked for. `forget` gives a
-  commit up.
+  whether something arrives: another block can have the id that was asked for. Postponed commits
+  are left out until you call `retry()`, for example on a new connection. `forget` gives a commit
+  up.
 
 ## Gotchas
 
