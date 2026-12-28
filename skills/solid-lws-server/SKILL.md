@@ -813,6 +813,15 @@ curl -H 'Accept: application/ld+json' https://solid.example/alice/profile/card
 curl -H 'Accept: application/n-triples' https://solid.example/alice/profile/card
 ```
 
+A JSON-LD body whose arrays and objects nest more than 128 levels deep, or whose
+`@context` chains term definitions more than 128 long (or holds an array of more than 128
+entries), is a `400`, on every write path and in the wasm build alike. So is a body in any RDF
+format that would expand to far more text than was sent (one long prefix, base, `@vocab` or subject used
+many times), or that nests RDF 1.2 triple terms more than 128 deep. An N3 or SPARQL Update `PATCH` that does either is refused like any other invalid patch. So
+(`422`) is one whose `solid:where` takes too much searching for the size of the document and the
+patch, or whose variables copy far more text than the document holds. On a SPARQL Update `PATCH`, a
+`PREFIX` or `BASE` line holds nothing else.
+
 N-Triples and N-Quads are read formats only. A PUT or POST body sent with
 either media type is stored as an opaque non-RDF resource, not parsed as RDF,
 and PATCH refuses them with 415. A resource is one default graph, so its

@@ -173,7 +173,8 @@ pub trait DistributedRandomness {
     /// The number of parties `n` this source deals sharings to.
     fn parties(&self) -> usize;
 
-    /// The privacy threshold `t`: every sharing this source returns has degree `t`.
+    /// The privacy threshold `t`: every sharing this source returns has degree `t`, except the
+    /// sharing of zero of degree `2t` ([`shared_zero_2t`](Self::shared_zero_2t)).
     fn threshold(&self) -> usize;
 
     /// Fail-closed refusal gate: `Err(`[`MpcError::NoBackendSatisfies`]`)` unless
@@ -242,6 +243,32 @@ pub trait DistributedRandomness {
     /// bead) — an IT-MAC on the open alone does not prove `r ≠ 0`. The current
     /// single-dealer impl is honest because the one dealer draws `r` nonzero.
     fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError>;
+
+    /// A sharing of **zero** of degree `2t`, uniform among all such sharings.
+    ///
+    /// A protocol adds one to a product sharing before it opens the product
+    /// ([`crate::shamir::open_product`]), so that the opened polynomial shows the product and
+    /// nothing else.
+    ///
+    /// The provided implementation needs no new kind of randomness and no message. It takes `t`
+    /// masks `r_1, …, r_t` and lets each party compute `Σ_k x^k · r_k(x)` at its own point. One
+    /// mask is enough only for `t ≤ 1`: `t` parties already hold `t` points of each `r_k`, which
+    /// leaves one unknown coefficient per mask, and `t` coefficients of the sum are open. As with
+    /// [`shared_mask`](Self::shared_mask), who knows the masks depends on the source.
+    fn shared_zero_2t(&mut self) -> Result<Vec<Share>, MpcError> {
+        let n = self.parties();
+        let mut zero: Vec<Share> = (1..=n as u64).map(|x| Share { x, y: Fp::zero() }).collect();
+        let mut powers = vec![Fp::one(); n];
+        for _ in 0..self.threshold() {
+            let mask = self.shared_mask()?;
+            require_canonical_sharing(&mask, n)?;
+            for ((z, r), power) in zero.iter_mut().zip(&mask).zip(&mut powers) {
+                *power = power.mul(Fp::new(z.x));
+                z.y = z.y.add(power.mul(r.y));
+            }
+        }
+        Ok(zero)
+    }
 
     /// A degree-`t` sharing of a holder's **own** `secret`.
     ///
@@ -376,6 +403,11 @@ impl DistributedRandomness for ShamirDealer {
         Ok(self.share(r))
     }
 
+    fn shared_zero_2t(&mut self) -> Result<Vec<Share>, MpcError> {
+        // The dealer deals this as one sharing instead of `t`.
+        Ok(self.share_with_degree(Fp::zero(), 2 * self.threshold()))
+    }
+
     fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
         // Simulation: the dealer shares on the holder's behalf. Dealer-less VSS
         // would have the holder share its own input with a distributed
@@ -473,6 +505,18 @@ pub(crate) fn checked_shared_nonzero_mask(
     Ok(shares)
 }
 
+/// [`DistributedRandomness::shared_zero_2t`] followed by [`require_canonical_sharing`]
+/// against the caller's (already validated) party count `n`. It does not check that the
+/// shared value is zero.
+pub(crate) fn checked_shared_zero_2t(
+    source: &mut dyn DistributedRandomness,
+    n: usize,
+) -> Result<Vec<Share>, MpcError> {
+    let shares = source.shared_zero_2t()?;
+    require_canonical_sharing(&shares, n)?;
+    Ok(shares)
+}
+
 /// [`DistributedRandomness::oblivious_shuffle`] followed by a **SHAPE** check on
 /// the returned column: the same number of entries as the input, and the same
 /// multiset of entry widths.
@@ -536,6 +580,7 @@ pub(crate) mod test_sources {
     pub(crate) enum SeamMethod {
         SharedMask,
         SharedNonzeroMask,
+        SharedZero2t,
         VssOwnInput,
         ObliviousShuffle,
     }
@@ -545,6 +590,7 @@ pub(crate) mod test_sources {
             match self {
                 SeamMethod::SharedMask => "shared_mask",
                 SeamMethod::SharedNonzeroMask => "shared_nonzero_mask",
+                SeamMethod::SharedZero2t => "shared_zero_2t",
                 SeamMethod::VssOwnInput => "vss_own_input",
                 SeamMethod::ObliviousShuffle => "oblivious_shuffle",
             }
@@ -559,6 +605,23 @@ pub(crate) mod test_sources {
         Permuted,
         DuplicateX,
         WrongX,
+    }
+
+    impl Malformation {
+        pub(crate) fn apply(self, shares: &mut Vec<Share>) {
+            match self {
+                Malformation::Short => {
+                    shares.pop();
+                }
+                Malformation::Long => {
+                    let x = shares.len() as u64 + 1;
+                    shares.push(Share { x, y: Fp::zero() });
+                }
+                Malformation::Permuted => shares.swap(0, 1),
+                Malformation::DuplicateX => shares[1].x = shares[0].x,
+                Malformation::WrongX => shares[0].x = 0,
+            }
+        }
     }
 
     /// Every [`Malformation`], for tests that sweep them all.
@@ -625,18 +688,7 @@ pub(crate) mod test_sources {
                 return Ok(shares);
             }
             self.fired = true;
-            match self.how {
-                Malformation::Short => {
-                    shares.pop();
-                }
-                Malformation::Long => {
-                    let x = shares.len() as u64 + 1;
-                    shares.push(Share { x, y: Fp::zero() });
-                }
-                Malformation::Permuted => shares.swap(0, 1),
-                Malformation::DuplicateX => shares[1].x = shares[0].x,
-                Malformation::WrongX => shares[0].x = 0,
-            }
+            self.how.apply(&mut shares);
             Ok(shares)
         }
     }
@@ -658,6 +710,10 @@ pub(crate) mod test_sources {
         fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
             let drawn = self.inner.shared_nonzero_mask();
             self.maybe_corrupt(SeamMethod::SharedNonzeroMask, drawn)
+        }
+        fn shared_zero_2t(&mut self) -> Result<Vec<Share>, MpcError> {
+            let drawn = self.inner.shared_zero_2t();
+            self.maybe_corrupt(SeamMethod::SharedZero2t, drawn)
         }
         fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
             let drawn = self.inner.vss_own_input(secret);
@@ -950,6 +1006,10 @@ pub(crate) mod test_sources {
             self.draws += 1;
             self.inner.shared_nonzero_mask()
         }
+        fn shared_zero_2t(&mut self) -> Result<Vec<Share>, MpcError> {
+            self.draws += 1;
+            self.inner.shared_zero_2t()
+        }
         fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
             self.draws += 1;
             self.inner.vss_own_input(secret)
@@ -1010,6 +1070,10 @@ pub(crate) mod test_sources {
         fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
             let drawn = self.inner.shared_nonzero_mask();
             self.record(SeamMethod::SharedNonzeroMask, drawn)
+        }
+        fn shared_zero_2t(&mut self) -> Result<Vec<Share>, MpcError> {
+            let drawn = self.inner.shared_zero_2t();
+            self.record(SeamMethod::SharedZero2t, drawn)
         }
         fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
             let drawn = self.inner.vss_own_input(secret);
@@ -1093,6 +1157,156 @@ mod tests {
         // NOT deployable to a real federation — labelled honestly, not silently.
         assert!(!model.is_dealer_less());
         assert!(!model.deployable());
+    }
+
+    /// The coefficients `[c_0, …, c_{k−1}]` of the polynomial through `k` shares.
+    fn coefficients(shares: &[Share]) -> Vec<Fp> {
+        let mut sum = vec![Fp::zero(); shares.len()];
+        for (i, si) in shares.iter().enumerate() {
+            // The Lagrange basis polynomial of point i, times y_i.
+            let mut basis = vec![si.y];
+            for (j, sj) in shares.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let scale = Fp::new(si.x).sub(Fp::new(sj.x)).inv();
+                let mut next = vec![Fp::zero(); basis.len() + 1];
+                for (k, c) in basis.iter().enumerate() {
+                    let c = c.mul(scale);
+                    next[k] = next[k].sub(c.mul(Fp::new(sj.x)));
+                    next[k + 1] = next[k + 1].add(c);
+                }
+                basis = next;
+            }
+            for (total, c) in sum.iter_mut().zip(&basis) {
+                *total = total.add(*c);
+            }
+        }
+        sum
+    }
+
+    /// Hands out prepared masks, so that a test can see what each one contributes.
+    struct PreparedMasks {
+        n: usize,
+        t: usize,
+        masks: std::collections::VecDeque<Vec<Share>>,
+    }
+
+    impl DistributedRandomness for PreparedMasks {
+        fn randomness_model(&self) -> RandomnessModel {
+            RandomnessModel::TrustedDealerSim
+        }
+        fn parties(&self) -> usize {
+            self.n
+        }
+        fn threshold(&self) -> usize {
+            self.t
+        }
+        fn shared_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+            Ok(self.masks.pop_front().expect("one mask for each of t"))
+        }
+        fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+            unreachable!()
+        }
+        fn vss_own_input(&mut self, _: Fp) -> Result<Vec<Share>, MpcError> {
+            unreachable!()
+        }
+        fn oblivious_shuffle(
+            &mut self,
+            _: SecretColumn,
+        ) -> Result<(SecretColumn, ShuffleCost), MpcError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_sharing_of_zero_refuses_a_malformed_mask() {
+        use test_sources::{ALL_MALFORMATIONS, SHAPE_REFUSAL};
+        for how in ALL_MALFORMATIONS {
+            let mut mask: Vec<Share> = (1..=5u64).map(|x| Share { x, y: Fp::one() }).collect();
+            let good = mask.clone();
+            how.apply(&mut mask);
+            let masks = [good, mask].into_iter().collect();
+            let refused = PreparedMasks { n: 5, t: 2, masks }.shared_zero_2t();
+            let err = refused.unwrap_err().to_string();
+            assert!(err.contains(SHAPE_REFUSAL), "{how:?}: {err}");
+        }
+    }
+
+    /// The first `t` parties know their shares of every mask, so what they do not know of
+    /// `r_k` is a multiple of the polynomial `V` that is zero at their points. The sharing of
+    /// zero is a linear function of the masks. This feeds it `V` in one position at a time: the
+    /// `t` answers must be linearly independent, because only then is the sum, given all that
+    /// the `t` parties know, uniform over the `t` coefficients that are open to them.
+    #[test]
+    fn the_sharing_of_zero_is_uniform_for_t_parties() {
+        for n in 3usize..=9 {
+            let t = (n - 1) / 2;
+            let known =
+                |x: u64| (1..=t as u64).fold(Fp::one(), |v, j| v.mul(Fp::new(x).sub(Fp::new(j))));
+            let sharing = |f: &dyn Fn(u64) -> Fp| -> Vec<Share> {
+                (1..=n as u64).map(|x| Share { x, y: f(x) }).collect()
+            };
+            let mut rows: Vec<Vec<Fp>> = (0..t)
+                .map(|k| {
+                    let masks = (0..t)
+                        .map(|i| {
+                            if i == k {
+                                sharing(&known)
+                            } else {
+                                sharing(&|_| Fp::zero())
+                            }
+                        })
+                        .collect();
+                    let zero = PreparedMasks { n, t, masks }.shared_zero_2t().unwrap();
+                    let c = coefficients(&zero);
+                    assert_eq!(c[0], Fp::zero(), "n={n}: the value is zero");
+                    assert!(c[2 * t + 1..].iter().all(|c| *c == Fp::zero()));
+                    assert!(zero[..t].iter().all(|s| s.y == Fp::zero()));
+                    c
+                })
+                .collect();
+            // Gaussian elimination.
+            let mut rank = 0;
+            for column in 0..n {
+                let Some(pivot) = (rank..rows.len()).find(|&r| rows[r][column] != Fp::zero())
+                else {
+                    continue;
+                };
+                rows.swap(rank, pivot);
+                let row = rows[rank].clone();
+                for other in rows.iter_mut().skip(rank + 1) {
+                    let factor = other[column].mul(row[column].inv());
+                    for (o, r) in other.iter_mut().zip(&row) {
+                        *o = o.sub(factor.mul(*r));
+                    }
+                }
+                rank += 1;
+            }
+            assert_eq!(rank, t, "n={n}");
+        }
+    }
+
+    /// The dealer's own version and the provided one both give a degree-`2t` polynomial with
+    /// the value zero and no other coefficient fixed.
+    #[test]
+    fn a_sharing_of_zero_has_every_other_coefficient_random() {
+        for n in [3usize, 5, 7] {
+            let t = (n - 1) / 2;
+            let mut dealer = ShamirBackend::new_seeded(n, 0x2E20).unwrap().dealer();
+            let mut prss = crate::prss::PrssRandomness::with_simulated_setup(n).unwrap();
+            let sources: [&mut dyn DistributedRandomness; 2] = [&mut dealer, &mut prss];
+            for source in sources {
+                let first = coefficients(&source.shared_zero_2t().unwrap());
+                let second = coefficients(&source.shared_zero_2t().unwrap());
+                assert_eq!((first[0], second[0]), (Fp::zero(), Fp::zero()));
+                for k in 1..=2 * t {
+                    assert_ne!(first[k], Fp::zero(), "n={n}, coefficient {k}");
+                    assert_ne!(first[k], second[k], "n={n}, coefficient {k}");
+                }
+                assert!(first[2 * t + 1..].iter().all(|c| *c == Fp::zero()));
+            }
+        }
     }
 
     #[test]
@@ -1240,6 +1454,11 @@ mod tests {
                 Err(MpcError::Protocol(m)) => assert!(m.contains(SHAPE_REFUSAL), "{how:?}: {m}"),
                 other => panic!("{how:?}: shared_nonzero_mask must be refused, got {other:?}"),
             }
+            let mut src = MalformedSource::new(seeded_dealer(), SeamMethod::SharedZero2t, 0, how);
+            match checked_shared_zero_2t(&mut src, 5) {
+                Err(MpcError::Protocol(m)) => assert!(m.contains(SHAPE_REFUSAL), "{how:?}: {m}"),
+                other => panic!("{how:?}: shared_zero_2t must be refused, got {other:?}"),
+            }
         }
         // The checked draws are otherwise transparent: same sharing as the raw draw.
         let mut a = seeded_dealer();
@@ -1251,6 +1470,10 @@ mod tests {
         assert_eq!(
             checked_shared_nonzero_mask(&mut a, 5).unwrap(),
             b.shared_nonzero_mask().unwrap()
+        );
+        assert_eq!(
+            checked_shared_zero_2t(&mut a, 5).unwrap(),
+            b.shared_zero_2t().unwrap()
         );
         // A canonical sharing for the wrong party count is refused too.
         assert!(checked_vss_own_input(&mut a, 4, Fp::new(3)).is_err());

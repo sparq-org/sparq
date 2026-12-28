@@ -626,4 +626,31 @@ async fn vc_v1_adds_the_data_integrity_context() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// A long vocabulary is written out for every key, by the service's own expansion too.
+#[tokio::test]
+async fn a_context_that_expands_too_far_is_refused_before_expansion() {
+    let app = app();
+    let grow = |mut vc: Value, length: usize| {
+        let vocabulary = format!("http://x.example/{}/", "a".repeat(length));
+        vc["@context"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"@vocab": vocabulary}));
+        for i in 0..5_000 {
+            vc["credentialSubject"][format!("k{i}")] = 1.into();
+        }
+        vc
+    };
+    let limit = "the terms in the RDF document expand to too much text for its size";
+    let vc = json!({"credential": grow(credential(), 30_000)});
+    let (status, body) = post(&app, "/credentials/issue", vc).await;
+    rejected(status, &body);
+    assert_eq!(body["detail"], limit);
+    let vc = json!({"verifiableCredential": grow(issue(&app, credential()).await, 30_000)});
+    let (status, body) = post(&app, "/credentials/verify", vc).await;
+    rejected(status, &body);
+    assert_eq!(body["detail"], limit);
+    issue(&app, grow(credential(), 10)).await;
+}
+
 mod api_cases;

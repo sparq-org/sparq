@@ -120,7 +120,7 @@ jobs:
       # the load-aware test lane. Same in-repo, SHA-pin-free, best-effort step (absent paths
       # no-op). See scripts/ci-free-disk.sh.
       - name: Free runner disk before build
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       # ASan via -Zsanitizer ships ONLY on nightly. Pin the nightly channel by DATE so the
       # lane is reproducible and a future nightly regression cannot silently break it; bump
       # the date deliberately (same pinned dtolnay action + nightly date as miri.yml /
