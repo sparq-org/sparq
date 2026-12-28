@@ -241,9 +241,23 @@ pub mod stream_pipeline_testing {
         previous
     }
 
+    /// Sets the number of rows from which a step may use the worker pool. Returns the
+    /// previous value.
+    pub fn set_parallel_rows(rows: usize) -> usize {
+        let mut config = CONFIG.get();
+        let previous = std::mem::replace(&mut config.parallel_rows, rows);
+        CONFIG.set(config);
+        previous
+    }
+
     /// Clears the counters.
     pub fn reset_stats() {
         STATS.take();
+    }
+
+    /// Steps that ran on the worker pool since the last [`reset_stats`].
+    pub fn parallel_steps() -> usize {
+        STATS.get().parallel
     }
 
     /// `(queries streamed, blocks finished, index rows pulled by seed scans, probed patterns

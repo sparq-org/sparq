@@ -325,3 +325,46 @@ fn duplicate_heavy_distinct_needs_no_pool_even_without_a_budget() {
     release();
     assert_eq!(result.unwrap(), expected);
 }
+
+/// The joined blocks of a stream may use the pool, but must not depend on it.
+#[test]
+fn a_streamed_join_finishes_while_the_pool_is_busy() {
+    use sparq_engine::stream_pipeline_testing as streaming;
+    let _pool = POOL.lock().unwrap();
+    let mut nt = String::new();
+    for i in 0..12_000 {
+        nt.push_str(&format!("<urn:t{i}> <urn:in> <urn:f> .\n"));
+        for d in 0..10 {
+            nt.push_str(&format!("<urn:d{i}-{d}> <urn:topic> <urn:t{i}> .\n"));
+        }
+    }
+    let query = "SELECT ?t ?d WHERE { ?t <urn:in> ?f . ?d <urn:topic> ?t }";
+    let raw = Graph::load_str(&nt, "ntriples").unwrap();
+    let compressed = Graph::load_str_compressed(&nt, "ntriples").unwrap();
+    for graph in [raw, compressed] {
+        let run = |budget: &QueryBudget, busy_from: usize| {
+            streaming::reset_stats();
+            let mut body = String::new();
+            let mut chunks = 0;
+            let mut release = (busy_from == 0).then(|| occupy_pool_after(0));
+            let result = query_json_stream_with_budget(&graph, query, budget, |chunk| {
+                body.push_str(&chunk);
+                chunks += 1;
+                if chunks == busy_from {
+                    release = Some(occupy_pool_after(0));
+                }
+                ControlFlow::Continue(())
+            });
+            release.expect("the pool was busy")();
+            result.unwrap();
+            assert_eq!(streaming::stats().0, 1, "not streamed");
+            (body, streaming::parallel_steps())
+        };
+        let (expected, steps) = run(&QueryBudget::unlimited(), 0);
+        assert_eq!(expected.matches("\"t\":").count(), 120_000);
+        assert_eq!(steps, 0, "used a busy pool");
+        for busy_from in [0, 1, 4] {
+            assert!(run(&live_budget(), busy_from).0 == expected);
+        }
+    }
+}

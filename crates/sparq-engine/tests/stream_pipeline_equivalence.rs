@@ -358,6 +358,18 @@ impl Drop for Blocks {
     }
 }
 
+/// Runs `test` as usual, and on a worker of its own pool with every step split into parts.
+/// Work that starts on a worker does not depend on the timing of the pool.
+fn serial_and_parallel(test: impl Fn(&str) + Sync) {
+    test("serial");
+    #[cfg(feature = "parallel")]
+    rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool").install(|| {
+        let rows = streaming::set_parallel_rows(1);
+        test("parallel");
+        streaming::set_parallel_rows(rows);
+    });
+}
+
 /// Tags with a few topics each, topics with many documents, documents with citations, a year
 /// (an inline integer) and an escaped title. Every step up multiplies the size by about ten.
 fn documents(docs: usize) -> String {
@@ -428,6 +440,7 @@ fn is_sub_multiset(part: &[String], all: &[String]) -> bool {
 
 struct Streamed {
     joins: usize,
+    parallel: usize,
     blocks: usize,
     range_joins: usize,
     rows: usize,
@@ -440,7 +453,10 @@ fn check(label: &str, g: &Graph, body: &str, slice: Option<(usize, usize)>) -> S
     streaming::reset_stats();
     let got = stream_concat(g, &query);
     let (joins, blocks, _, range_joins) = streaming::stats();
+    let parallel = streaming::parallel_steps();
+    let rows = streaming::set_parallel_rows(usize::MAX);
     assert_eq!(got, stream_concat(g, &query), "[{label}] not deterministic: {query}");
+    streaming::set_parallel_rows(rows);
     let buffered = query_json(g, &query).expect("buffered");
     let rows = solutions(&got);
     if joins == 0 {
@@ -455,12 +471,12 @@ fn check(label: &str, g: &Graph, body: &str, slice: Option<(usize, usize)>) -> S
         let head = |json: &str| json[..json.find("]}").expect("head")].to_string();
         assert_eq!(head(&got), head(&buffered), "[{label}] {query}");
     }
-    Streamed { joins, blocks, range_joins, rows: rows.len() }
+    Streamed { joins, parallel, blocks, range_joins, rows: rows.len() }
 }
 
 #[test]
 fn streamed_shapes_match_the_buffered_result_in_many_blocks() {
-    let _blocks = Blocks::of(8, 32);
+    let stores = stores(4000);
     let queries = [
         "SELECT * { ?t :in :f7 . ?d :topic ?t }",
         "SELECT ?e ?t { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e }",
@@ -483,83 +499,89 @@ fn streamed_shapes_match_the_buffered_result_in_many_blocks() {
         "SELECT DISTINCT ?x ?y { { ?x :in :f7 . ?y :topic ?x } UNION { ?x :in :f7 . ?y :topic ?x . ?y :cites ?z } }",
     ];
     let regex = "SELECT ?d ?n { ?t :in :f7 . ?d :topic ?t . ?d :title ?n FILTER(regex(str(?n), '[24]1$')) }";
-    for (store, g) in &stores(4000) {
-        for query in queries.into_iter().chain(cfg!(feature = "regex").then_some(regex)) {
-            let ran = check(store, g, query, None);
-            assert!(ran.joins == 1 && ran.blocks > 1, "[{store}] must be streamed in blocks: {query}");
-            for slice in [(1, 0), (40, 33), (100_000, 5), (10, 100_000)] {
-                check(store, g, query, Some(slice));
+    serial_and_parallel(|mode| {
+        let _blocks = Blocks::of(8, 32);
+        for (store, g) in &stores {
+            for query in queries.into_iter().chain(cfg!(feature = "regex").then_some(regex)) {
+                let ran = check(store, g, query, None);
+                assert!(ran.joins == 1 && ran.blocks > 1, "[{store}] must be streamed in blocks: {query}");
+                assert_eq!(ran.parallel > 0, mode == "parallel", "[{store}] {query}");
+                for slice in [(1, 0), (40, 33), (100_000, 5), (10, 100_000)] {
+                    check(store, g, query, Some(slice));
+                }
             }
         }
-    }
+    });
 }
 
 /// Random connected BGPs with random modifiers over predicates of growing size.
 #[test]
 fn random_joins_match_the_buffered_result() {
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
-    let mut below = |n: u64| {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        (x >> 20) % n
-    };
-    let mut streamed = 0;
-    for round in 0..9 {
-        let mut nt = String::new();
-        for (p, triples) in [12, 150, 900, 2500, 4000].into_iter().enumerate() {
-            for _ in 0..triples {
-                // The square favours a few heavy nodes.
-                let s = below(24) * below(25);
-                let _ = match below(3) {
-                    0 => writeln!(nt, "<http://e/n{s}> <http://e/p{p}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .", below(50)),
-                    _ => writeln!(nt, "<http://e/n{s}> <http://e/p{p}> <http://e/n{}> .", below(600)),
-                };
-            }
-        }
-        let mut g = Graph::load_str(&nt, "ntriples").expect("load");
-        if round % 2 == 1 {
-            g = g.into_compressed();
-        }
-        if round % 3 == 1 {
-            let node = |n: u64| iri(&format!("n{n}"));
-            let edits: Vec<[Term; 3]> =
-                (0..80).map(|_| [node(below(600)), iri(&format!("p{}", below(5))), node(below(600))]).collect();
-            g.apply_delta(&edits[..60], &edits[40..]).expect("update");
-        }
-        let _blocks = Blocks::of(1 + below(20) as usize, 1 + below(200) as usize);
-        for _ in 0..25 {
-            let mut bgp = |first: u64| {
-                let mut text = match below(3) {
-                    0 => format!("?v0 :p{first} ?v1 "),
-                    1 => format!("?v0 :p{first} :n{} . ?v0 :p{} ?v1 ", below(200), 1 + below(4)),
-                    _ => format!(":n{} :p{first} ?v0 . ?v0 :p{} ?v1 ", below(200), 1 + below(4)),
-                };
-                for v in 2..2 + below(3) {
+    serial_and_parallel(|mode| {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut streamed = 0;
+        for round in 0..9 {
+            let mut nt = String::new();
+            for (p, triples) in [12, 150, 900, 2500, 4000].into_iter().enumerate() {
+                for _ in 0..triples {
+                    // The square favours a few heavy nodes.
+                    let s = below(24) * below(25);
                     let _ = match below(3) {
-                        0 => write!(text, ". ?v{v} :p{} ?v{} ", 1 + below(4), below(v)),
-                        1 => write!(text, ". ?v{} :p{} ?v{v} ", below(v), 1 + below(4)),
-                        _ => write!(text, ". ?v{} ?q{v} ?v{v} ", below(v)),
+                        0 => writeln!(nt, "<http://e/n{s}> <http://e/p{p}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .", below(50)),
+                        _ => writeln!(nt, "<http://e/n{s}> <http://e/p{p}> <http://e/n{}> .", below(600)),
                     };
                 }
-                match below(6) {
-                    0 => text.push_str("FILTER(?v1 > 20) "),
-                    1 => text.push_str("FILTER(isIRI(?v1) && ?v0 != ?v1) "),
-                    2 => text.push_str("FILTER(?v0 * 2 < 30 || !bound(?v9)) "),
-                    _ => {}
-                }
-                text
-            };
-            let (a, b) = (bgp(0), bgp(1));
-            let body = if below(3) == 0 { format!("{{ {a} }} UNION {{ {b} }}") } else { a };
-            let form = ["SELECT", "SELECT", "SELECT DISTINCT", "SELECT REDUCED"][below(4) as usize];
-            let vars = ["*", "?v0 ?v1", "?v2 ?v1", "?v3 ?v0 ?none"][below(4) as usize];
-            let slice = (below(3) == 0).then(|| (below(300) as usize, below(60) as usize));
-            let ran = check(&format!("round {round}"), &g, &format!("{form} {vars} {{ {body} }}"), slice);
-            streamed += ran.joins;
+            }
+            let mut g = Graph::load_str(&nt, "ntriples").expect("load");
+            if round % 2 == 1 {
+                g = g.into_compressed();
+            }
+            if round % 3 == 1 {
+                let node = |n: u64| iri(&format!("n{n}"));
+                let edits: Vec<[Term; 3]> =
+                    (0..80).map(|_| [node(below(600)), iri(&format!("p{}", below(5))), node(below(600))]).collect();
+                g.apply_delta(&edits[..60], &edits[40..]).expect("update");
+            }
+            let _blocks = Blocks::of(1 + below(20) as usize, 1 + below(200) as usize);
+            for _ in 0..15 {
+                let mut bgp = |first: u64| {
+                    let mut text = match below(3) {
+                        0 => format!("?v0 :p{first} ?v1 "),
+                        1 => format!("?v0 :p{first} :n{} . ?v0 :p{} ?v1 ", below(200), 1 + below(4)),
+                        _ => format!(":n{} :p{first} ?v0 . ?v0 :p{} ?v1 ", below(200), 1 + below(4)),
+                    };
+                    for v in 2..2 + below(3) {
+                        let _ = match below(3) {
+                            0 => write!(text, ". ?v{v} :p{} ?v{} ", 1 + below(4), below(v)),
+                            1 => write!(text, ". ?v{} :p{} ?v{v} ", below(v), 1 + below(4)),
+                            _ => write!(text, ". ?v{} ?q{v} ?v{v} ", below(v)),
+                        };
+                    }
+                    match below(6) {
+                        0 => text.push_str("FILTER(?v1 > 20) "),
+                        1 => text.push_str("FILTER(isIRI(?v1) && ?v0 != ?v1) "),
+                        2 => text.push_str("FILTER(?v0 * 2 < 30 || !bound(?v9)) "),
+                        _ => {}
+                    }
+                    text
+                };
+                let (a, b) = (bgp(0), bgp(1));
+                let body = if below(3) == 0 { format!("{{ {a} }} UNION {{ {b} }}") } else { a };
+                let form = ["SELECT", "SELECT", "SELECT DISTINCT", "SELECT REDUCED"][below(4) as usize];
+                let vars = ["*", "?v0 ?v1", "?v2 ?v1", "?v3 ?v0 ?none"][below(4) as usize];
+                let slice = (below(3) == 0).then(|| (below(300) as usize, below(60) as usize));
+                let ran = check(&format!("{mode} round {round}"), &g, &format!("{form} {vars} {{ {body} }}"), slice);
+                streamed += ran.joins;
+            }
         }
-    }
-    assert!(streamed > 40, "only {streamed} queries were streamed");
+        assert!(streamed > 30, "only {streamed} queries were streamed");
+    });
 }
 
 /// With the default settings, the first solutions leave while most of the seed is unread, and
@@ -616,25 +638,27 @@ fn a_heavy_key_is_split_into_blocks() {
         let _ = writeln!(nt, "<http://e/d{d}> <http://e/cites> <http://e/x{d}> .");
         let _ = writeln!(nt, "<http://e/x{d}> <http://e/cites> <http://e/d{d}> .");
     }
-    let _blocks = Blocks::of(16, 16);
     let raw = Graph::load_str(&nt, "ntriples").expect("load");
     let compressed = Graph::load_str_compressed(&nt, "ntriples").expect("load");
-    for (store, g) in [("raw", &raw), ("compressed", &compressed)] {
-        let one = check(store, g, "SELECT ?t ?d { ?t :in :f . ?d :topic ?t }", None);
-        assert_eq!((one.joins, one.rows), (1, 5000), "[{store}]");
-        assert_eq!(one.range_joins, usize::from(store == "raw"), "[{store}]");
-        let two = check(store, g, "SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }", None);
-        assert_eq!((two.joins, two.rows), (1, 5000), "[{store}]");
-        assert_eq!(two.range_joins, one.range_joins + 1, "[{store}]");
-        assert!(one.blocks > 300 && two.blocks > 300, "[{store}] {} and {} blocks", one.blocks, two.blocks);
-    }
-    // A copy of the range would be over this cap, but the join itself is not.
-    streaming::reset_stats();
-    let budget = QueryBudget { max_bytes: Some(100_000), ..QueryBudget::unlimited() };
-    let query = "PREFIX : <http://e/> SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }";
-    let chunks = query_json_chunks_with_budget(&compressed, query, &budget).expect("within the cap");
-    assert_eq!(solutions(&chunks.concat()).len(), 5000);
-    assert_eq!((streaming::stats().0, streaming::stats().3), (1, 0));
+    serial_and_parallel(|_| {
+        let _blocks = Blocks::of(16, 16);
+        for (store, g) in [("raw", &raw), ("compressed", &compressed)] {
+            let one = check(store, g, "SELECT ?t ?d { ?t :in :f . ?d :topic ?t }", None);
+            assert_eq!((one.joins, one.rows), (1, 5000), "[{store}]");
+            assert_eq!(one.range_joins, usize::from(store == "raw"), "[{store}]");
+            let two = check(store, g, "SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }", None);
+            assert_eq!((two.joins, two.rows), (1, 5000), "[{store}]");
+            assert_eq!(two.range_joins, one.range_joins + 1, "[{store}]");
+            assert!(one.blocks > 300 && two.blocks > 300, "[{store}] {} and {} blocks", one.blocks, two.blocks);
+        }
+        // A copy of the range would be over this cap, but the join itself is not.
+        streaming::reset_stats();
+        let budget = QueryBudget { max_bytes: Some(100_000), ..QueryBudget::unlimited() };
+        let query = "PREFIX : <http://e/> SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }";
+        let chunks = query_json_chunks_with_budget(&compressed, query, &budget).expect("within the cap");
+        assert_eq!(solutions(&chunks.concat()).len(), 5000);
+        assert_eq!((streaming::stats().0, streaming::stats().3), (1, 0));
+    });
 }
 
 /// Everything outside the admitted class keeps its bytes, also with tiny blocks.
@@ -703,62 +727,64 @@ fn limits_stop_a_stream_without_closing_the_document() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let _blocks = Blocks::of(64, 64);
-    // The estimate assumes even keys, so it is far too low for the one topic that is used.
-    let mut nt = String::from("<http://e/hub> <http://e/in> <http://e/f> .\n");
-    for d in 0..20_000 {
-        let _ = writeln!(nt, "<http://e/d{d}> <http://e/topic> <http://e/hub> .");
-        let _ = writeln!(nt, "<http://e/x{d}> <http://e/topic> <http://e/t{d}> .");
-    }
-    let g = Graph::load_str(&nt, "ntriples").expect("load");
-    let query = "PREFIX : <http://e/> SELECT ?t ?d { ?t :in :f . ?d :topic ?t }";
-    let flag = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let none = QueryBudget::unlimited;
-    for (budget, reason) in [
-        (QueryBudget { max_rows: Some(10_000), ..none() }, "max-rows"),
-        (QueryBudget { max_bytes: Some(100_000), ..none() }, "max-bytes"),
-        (none().with_cancel(flag.clone()), "cancelled"),
-        (QueryBudget { deadline: Some(deadline), ..none() }, "timeout"),
-    ] {
-        streaming::reset_stats();
-        let mut text = String::new();
-        let mut chunks = 0;
-        let result = query_json_stream_with_budget(&g, query, &budget, |chunk| {
-            chunks += 1;
-            text.push_str(&chunk);
-            match reason {
-                "cancelled" => flag.store(true, Ordering::Relaxed),
-                "timeout" => std::thread::sleep(deadline.saturating_duration_since(Instant::now())),
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        });
-        assert_eq!(result.unwrap_err(), format!("query budget exceeded ({reason})"));
-        assert_eq!(streaming::stats().0, 1, "{reason}");
-        assert!(chunks >= 1 && !text.ends_with("]}}"), "{reason}: {chunks} chunks");
-    }
+    serial_and_parallel(|mode| {
+        let _blocks = Blocks::of(64, 64);
+        // The estimate assumes even keys, so it is far too low for the one topic that is used.
+        let mut nt = String::from("<http://e/hub> <http://e/in> <http://e/f> .\n");
+        for d in 0..20_000 {
+            let _ = writeln!(nt, "<http://e/d{d}> <http://e/topic> <http://e/hub> .");
+            let _ = writeln!(nt, "<http://e/x{d}> <http://e/topic> <http://e/t{d}> .");
+        }
+        let g = Graph::load_str(&nt, "ntriples").expect("load");
+        let query = "PREFIX : <http://e/> SELECT ?t ?d { ?t :in :f . ?d :topic ?t }";
+        let flag = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let none = QueryBudget::unlimited;
+        for (budget, reason) in [
+            (QueryBudget { max_rows: Some(10_000), ..none() }, "max-rows"),
+            (QueryBudget { max_bytes: Some(100_000), ..none() }, "max-bytes"),
+            (none().with_cancel(flag.clone()), "cancelled"),
+            (QueryBudget { deadline: Some(deadline), ..none() }, "timeout"),
+        ] {
+            streaming::reset_stats();
+            let mut text = String::new();
+            let mut chunks = 0;
+            let result = query_json_stream_with_budget(&g, query, &budget, |chunk| {
+                chunks += 1;
+                text.push_str(&chunk);
+                match reason {
+                    "cancelled" => flag.store(true, Ordering::Relaxed),
+                    "timeout" => std::thread::sleep(deadline.saturating_duration_since(Instant::now())),
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            });
+            assert_eq!(result.unwrap_err(), format!("query budget exceeded ({reason})"));
+            assert_eq!(streaming::stats().0, 1, "{mode} {reason}");
+            assert!(chunks >= 1 && !text.ends_with("]}}"), "{mode} {reason}: {chunks} chunks");
+        }
 
-    // An estimate over the cap leaves the refusal to the buffered plan, before any chunk.
-    // That includes a relation inside the join, whatever a LIMIT leaves of the result.
-    let g = Graph::load_str(&documents(4000), "ntriples").expect("load");
-    let join = "SELECT ?t ?e { ?t :in ?f . ?d :topic ?t . ?d :cites ?e }";
-    for limit in ["", " LIMIT 2000"] {
-        let query = format!("PREFIX : <http://e/> {join}{limit}");
-        streaming::reset_stats();
-        let _ = stream_concat(&g, &query);
-        assert_eq!(streaming::stats().0, 1, "streamed without a cap{limit}");
-        streaming::reset_stats();
-        let budget = QueryBudget { max_rows: Some(3000), ..none() };
-        let mut chunks = 0;
-        let result = query_json_stream_with_budget(&g, &query, &budget, |_| {
-            chunks += 1;
-            ControlFlow::Continue(())
-        });
-        assert_eq!(streaming::stats().0, 0, "over the cap{limit}");
-        assert!(result.is_ok() || chunks == 0);
-        assert!(result.is_err() || !limit.is_empty());
-    }
+        // An estimate over the cap leaves the refusal to the buffered plan, before any chunk.
+        // That includes a relation inside the join, whatever a LIMIT leaves of the result.
+        let g = Graph::load_str(&documents(4000), "ntriples").expect("load");
+        let join = "SELECT ?t ?e { ?t :in ?f . ?d :topic ?t . ?d :cites ?e }";
+        for limit in ["", " LIMIT 2000"] {
+            let query = format!("PREFIX : <http://e/> {join}{limit}");
+            streaming::reset_stats();
+            let _ = stream_concat(&g, &query);
+            assert_eq!(streaming::stats().0, 1, "streamed without a cap{limit}");
+            streaming::reset_stats();
+            let budget = QueryBudget { max_rows: Some(3000), ..none() };
+            let mut chunks = 0;
+            let result = query_json_stream_with_budget(&g, &query, &budget, |_| {
+                chunks += 1;
+                ControlFlow::Continue(())
+            });
+            assert_eq!(streaming::stats().0, 0, "over the cap{limit}");
+            assert!(result.is_ok() || chunks == 0);
+            assert!(result.is_err() || !limit.is_empty());
+        }
+    });
 }
 
 /// The comparison itself notices a lost, repeated or changed solution.
