@@ -497,6 +497,8 @@ export interface EngineContextValue {
    * monotone within a session; carries no content itself — pair with {@link snapshotStore}.
    */
   storeEpoch: number;
+  /** Changes whenever a query could see other data: the store, the inference mode or the active rules. */
+  dataKey: string;
   /**
    * [OPUS-4.8] sq-lcd6e — REPLACE the live store with a restored workspace's persisted SNAPSHOT
    * (its whole-dataset N-Quads). This is the fix for the silent data-loss-on-relaunch: the warm
@@ -762,6 +764,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     () => ({ mode: inferenceMode, storeEpoch, rulesEpoch: activeRulesEpoch }),
     [inferenceMode, storeEpoch, activeRulesEpoch],
   );
+  const dataKey = `${inferenceMode}:${storeEpoch}:${activeRulesEpoch}`;
   const [inferenceResult, setInferenceResult] = React.useState<{
     request: typeof inferenceRequest;
     status: InferenceStatus;
@@ -1623,6 +1626,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       wasmDeriveForm,
       snapshotStore,
       storeEpoch,
+      dataKey,
       hydrateFromSnapshot,
       inferenceMode,
       inferenceStatus,
@@ -1654,6 +1658,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       wasmDeriveForm,
       snapshotStore,
       storeEpoch,
+      dataKey,
       hydrateFromSnapshot,
       inferenceMode,
       inferenceStatus,

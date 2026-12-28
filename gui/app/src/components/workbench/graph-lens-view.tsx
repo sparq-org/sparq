@@ -52,6 +52,7 @@ import {
 } from "@/lib/graph-lens";
 import {
   collapseNode,
+  describeOpening,
   expandNode,
   isDrawn,
   isExpanded,
@@ -129,7 +130,7 @@ function answerProblem(outcome: QueryOutcome, wanted: "graph" | "select"): strin
 }
 
 export function GraphLensView({ inferred }: { inferred: InferredAffordance | null }) {
-  const { run, status, storeEpoch, inferenceMode } = useEngine();
+  const { run, status, dataKey: data } = useEngine();
   const { graphLenses, setGraphLenses } = useWorkspace();
   const stored = React.useMemo(() => parseStoredLenses(graphLenses), [graphLenses]);
   const lenses = [DEFAULT_LENS, ...stored.lenses];
@@ -166,7 +167,6 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     openRef.current = next;
     setOpen(next);
   };
-  const data = `${storeEpoch} ${inferenceMode}`;
   const stale = open !== null && open.data !== data;
 
   // Every query runs as a named task. A new task of the same name, a new graph, Stop, or
@@ -181,6 +181,14 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     }
     setBusy(new Set(tasks.current.keys()));
   }, []);
+  // Changed data ends every task as well: its answer would mix two states of the data.
+  const dataRef = React.useRef(data);
+  React.useLayoutEffect(() => {
+    if (dataRef.current === data) return;
+    dataRef.current = data;
+    if (tasks.current.has(START)) setNews("Stopped, because the data changed. Press Start again.");
+    cancel();
+  }, [data, cancel]);
   React.useEffect(() => {
     const running = tasks.current;
     return () => running.forEach((controller) => controller.abort());
@@ -194,6 +202,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     terms: readonly RdfTerm[] = [],
   ): Promise<QueryOutcome | null> => {
     cancel(task);
+    if (task !== START && openRef.current?.data !== dataRef.current) return null;
     const controller = new AbortController();
     tasks.current.set(task, controller);
     setBusy(new Set(tasks.current.keys()));
@@ -295,13 +304,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     }
     const graph = expandNode(now.graph, key, readAnswer(outcome.ntriples));
     show({ ...now, graph });
-    const nodes = graph.model.nodes.length - now.graph.model.nodes.length;
-    const links = graph.model.edges.length - now.graph.model.edges.length;
-    setNews(
-      nodes === 0 && links === 0
-        ? `Opening ${label} added nothing new.`
-        : `Opened ${label}: ${plural(nodes, "new node")} and ${plural(links, "new link")}.`,
-    );
+    setNews(describeOpening(label, now.graph, graph));
     await style(now.lens, graph);
   };
 
@@ -673,6 +676,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
             nodes={nodes}
             edges={edges}
             positions={open.graph.positions}
+            partial={unread > 0}
             onNodeActivate={activate}
           >
             <ul className="flex flex-wrap items-center gap-x-3" aria-label="Node types" data-lens-legend>
@@ -690,7 +694,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
             {edges.some((e) => e.onExplain) && (
               <span className="text-primary">Dashed links are inferred.</span>
             )}
-            <EdgeLegend edges={edges} />
+            <EdgeLegend edges={edges} partial={unread > 0} />
           </GraphCanvas>
         ) : (
           <p className="flex-1 p-4 text-sm text-muted-foreground">
@@ -756,7 +760,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
               </li>
             ))}
           </ul>
-          <GraphLinkList edges={edges} />
+          <GraphLinkList edges={edges} partial={unread > 0} />
         </details>
       )}
       <p

@@ -87,6 +87,8 @@ export function GraphView({
     [model, inferred],
   );
 
+  const partial = moreMatch || total > drawn;
+
   if (total === 0) {
     return (
       <p className="p-3 text-sm text-muted-foreground" data-result-view="graph">
@@ -122,14 +124,14 @@ export function GraphView({
           )}
         </p>
       )}
-      <GraphCanvas nodes={nodes} edges={edges} positions={positions} initialFit>
-        <EdgeLegend edges={edges} />
+      <GraphCanvas nodes={nodes} edges={edges} positions={positions} partial={partial} initialFit>
+        <EdgeLegend edges={edges} partial={partial} />
       </GraphCanvas>
       <details className="max-h-40 shrink-0 overflow-auto border-t px-3 py-1 text-xs">
         <summary className="cursor-pointer text-muted-foreground">
           List of {edges.length} links
         </summary>
-        <GraphLinkList edges={edges} />
+        <GraphLinkList edges={edges} partial={partial} />
       </details>
     </div>
   );

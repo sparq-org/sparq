@@ -5,7 +5,7 @@
 import { parseNTriples, type RdfStatement } from "@sparq/client";
 
 import { placeNodes, type Point } from "./graph-layout.js";
-import { buildGraphModel, type GraphModel } from "./graph-model.js";
+import { buildGraphModel, countAnnotationFacts, RDF_REIFIES, type GraphModel } from "./graph-model.js";
 
 /** Bounds on what is drawn. The view says so when they are reached. */
 export const MAX_LENS_NODES = 150;
@@ -45,24 +45,45 @@ export function readAnswer(ntriples: string): LensAnswer {
   return { statements, unread: unread + passthrough.length };
 }
 
-function drawn(start: LensAnswer, expansions: LensGraph["expansions"]): GraphModel {
+type Expansions = LensGraph["expansions"];
+
+/** The picture after the last expansion, given the one before it: nothing drawn goes away. */
+function drawNext(start: LensAnswer, expansions: Expansions, before?: GraphModel): GraphModel {
   return buildGraphModel(
     [start, ...expansions.map((e) => e.answer)].flatMap((a) => a.statements),
     { maxNodes: MAX_LENS_NODES, maxEdges: MAX_LENS_EDGES },
+    before && {
+      nodes: [...before.nodes.map((n) => n.key), ...expansions.map((e) => e.node)],
+      edges: before.edges.map((e) => e.key),
+    },
   );
 }
 
-function build(
+/** The picture after opening the same nodes again in the same order. */
+function redraw(start: LensAnswer, expansions: Expansions): GraphModel {
+  // Only a reifier can be drawn in two ways, so without any the last step gives the same.
+  const describes = [start, ...expansions.map((e) => e.answer)].some((a) =>
+    a.statements.some((st) => st.p.kind === "iri" && st.p.value === RDF_REIFIES),
+  );
+  if (!describes) return drawNext(start, expansions);
+  let model = drawNext(start, []);
+  for (let i = 1; i <= expansions.length; i += 1) {
+    model = drawNext(start, expansions.slice(0, i), model);
+  }
+  return model;
+}
+
+function withPositions(
   start: LensAnswer,
-  expansions: LensGraph["expansions"],
+  expansions: Expansions,
+  model: GraphModel,
   placed?: ReadonlyMap<string, Point>,
 ): LensGraph {
-  const model = drawn(start, expansions);
   return { start, expansions, model, positions: placeNodes(model.nodes, model.edges, placed) };
 }
 
 export function openGraph(start: LensAnswer): LensGraph {
-  return build(start, []);
+  return withPositions(start, [], drawNext(start, []));
 }
 
 export function isDrawn(graph: LensGraph, node: string): boolean {
@@ -76,23 +97,52 @@ export function isExpanded(graph: LensGraph, node: string): boolean {
 /** Add what opening `node` returned. A node that is gone by now is left alone. */
 export function expandNode(graph: LensGraph, node: string, answer: LensAnswer): LensGraph {
   if (!isDrawn(graph, node) || isExpanded(graph, node)) return graph;
-  return build(graph.start, [...graph.expansions, { node, answer }], graph.positions);
+  const expansions = [...graph.expansions, { node, answer }];
+  const model = drawNext(graph.start, expansions, graph.model);
+  return withPositions(graph.start, expansions, model, graph.positions);
 }
 
 /** Take away what opening `node` added, and close any open node that is then out of reach. */
 export function collapseNode(graph: LensGraph, node: string): LensGraph {
   if (!isExpanded(graph, node)) return graph;
   let waiting = graph.expansions.filter((e) => e.node !== node);
-  let kept: LensGraph["expansions"] = [];
+  let kept: Expansions = [];
+  let model = redraw(graph.start, kept);
   for (;;) {
-    const reachable = new Set(drawn(graph.start, kept).nodes.map((n) => n.key));
+    const reachable = new Set(model.nodes.map((n) => n.key));
     const next = waiting.filter((e) => reachable.has(e.node));
     if (next.length === 0) break;
     // Keep the order in which the nodes were opened.
     kept = graph.expansions.filter((e) => kept.includes(e) || next.includes(e));
     waiting = waiting.filter((e) => !next.includes(e));
+    model = redraw(graph.start, kept);
   }
-  return build(graph.start, kept, graph.positions);
+  return withPositions(graph.start, kept, model, graph.positions);
+}
+
+function plural(n: number, one: string): string {
+  return `${n.toLocaleString("en")} ${one}${n === 1 ? "" : "s"}`;
+}
+
+const annotationFacts = (graph: LensGraph) =>
+  new Map(graph.model.edges.map((e) => [e.key, countAnnotationFacts(e.annotations)]));
+
+/** What opening a node did to the picture, in words. */
+export function describeOpening(label: string, before: LensGraph, after: LensGraph): string {
+  const nodes = after.model.nodes.filter((n) => !before.positions.has(n.key)).length;
+  const facts = annotationFacts(before);
+  const links = after.model.edges.filter((e) => !facts.has(e.key)).length;
+  const hiddenNodes = Math.max(0, after.model.hiddenNodes - before.model.hiddenNodes);
+  const hiddenLinks = Math.max(0, after.model.hiddenEdges - before.model.hiddenEdges);
+  const more = `${plural(hiddenNodes, "more node")} and ${plural(hiddenLinks, "more link")}`;
+  if (nodes > 0 || links > 0) {
+    const added = `Opened ${label}: ${plural(nodes, "new node")} and ${plural(links, "new link")}.`;
+    return hiddenLinks > 0 ? `${added} The drawing is full: ${more} are not drawn.` : added;
+  }
+  if (hiddenLinks > 0) return `Opened ${label}, but the drawing is full: ${more} are not drawn.`;
+  const annotated = [...annotationFacts(after)].some(([key, n]) => n !== facts.get(key));
+  if (annotated) return `Opened ${label}: new annotations on links that were there already.`;
+  return `Opening ${label} added nothing new.`;
 }
 
 export function unreadTriples(graph: LensGraph): number {

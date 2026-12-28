@@ -74,6 +74,21 @@ test("each query must have its form and use its variable", () => {
     ["nodes", "SELECT DISTINCT * { ?node a ?type }", null],
     ["edges", "SELECT ?edge ?label { ?edge <http://ex/l> ?label }", null],
     ["panel", "SELECT ?p ?o { ?node ?p ?o }", null],
+    ["nodes", "SELECT (COUNT(?node) AS ?rank) { ?node ?p ?o }", /SELECT clause/],
+    ["nodes", "SELECT (?x AS ?node) ?rank { ?x ?p ?node }", null],
+    // A subquery is worked out for every node, unless it hands ?node out to be matched.
+    ["panel", "SELECT ?o { { SELECT ?o { ?node ?p ?o } } }", /subquery/],
+    ["panel", "SELECT ?o { { SELECT (COUNT(?node) AS ?n) { ?node ?p ?o } } }", /subquery/],
+    ["panel", "SELECT ?o { ?node ?p ?o { SELECT ?node { { SELECT ?p { ?node ?p ?o } } } } }", /subquery/],
+    ["panel", "SELECT ?o { SELECT ?o { ?node ?p ?o } }", /subquery/],
+    ["panel", "SELECT ?o { { SELECT ?node ?o { ?node ?p ?o } } }", null],
+    ["panel", "SELECT ?o { { SELECT DISTINCT * { ?node ?p ?o } } }", null],
+    ["panel", "SELECT ?o { ?node ?p ?o { SELECT ?p { ?p ?q ?o } } }", null],
+    // Look-alikes in names and comments.
+    ["expand", "PREFIX e:<http://ex/add/> CONSTRUCT { ?node e:it\\'s ?o } WHERE { ?node e:it\\'s ?o }", null],
+    ["expand", "PREFIX e: <http://ex/> CONSTRUCT { ?node e:x\\#y ?o } WHERE { ?node e:x\\#y ?o }", null],
+    ["expand", "PREFIX select: <http://ex/> CONSTRUCT { ?node ?p ?o } WHERE { ?node ?p ?o }", null],
+    ["panel", "# note\rSELECT ?o { ?node ?p ?o }", null],
     ["panel", `SELECT ?p { ?node ?p "${"x".repeat(20_000)}" }`, /longer/],
   ];
   for (const [slot, query, expected] of cases) {
@@ -92,12 +107,28 @@ test("terms go to the start of the outermost WHERE group, past look-alikes", () 
     `CONSTRUCT { ?node ?p [ ?q ?o ] } WHERE ${v} { ?node ?p ?o } UNION { ?o ?q ?node } }`,
   );
   assert.equal(
-    bound("# { SELECT {\nPREFIX x: <http://ex/{> SELECT (IF(?a < 3, '{', \"}\") AS ?b) { ?node ?p ?a FILTER(?a > 1) }"),
-    `# { SELECT {\nPREFIX x: <http://ex/{> SELECT (IF(?a < 3, '{', "}") AS ?b) ${v} ?node ?p ?a FILTER(?a > 1) }`,
+    bound("# { SELECT {\nPREFIX x: <http://ex/SELECT> SELECT (IF(?a < 3, '{', \"}\") AS ?b) { ?node ?p ?a FILTER(?a > 1) }"),
+    `# { SELECT {\nPREFIX x: <http://ex/SELECT> SELECT (IF(?a < 3, '{', "}") AS ?b) ${v} ?node ?p ?a FILTER(?a > 1) }`,
   );
   assert.equal(
     bound("SELECT (EXISTS { ?x ?y ?z } AS ?e) ?node WHERE { ?node ?p ?o }"),
     `SELECT (EXISTS { ?x ?y ?z } AS ?e) ?node WHERE ${v} ?node ?p ?o }`,
+  );
+});
+
+test("terms go around a subquery that is the whole WHERE group, and past look-alikes", () => {
+  const a = object("<http://ex/a>");
+  assert.equal(
+    bindTerms("CONSTRUCT { ?node ?p ?o } WHERE { # all }\n SELECT ?node ?p ?o { ?node ?p ?o } } LIMIT 3", "node", [a]),
+    "CONSTRUCT { ?node ?p ?o } WHERE { VALUES ?node { <http://ex/a> } { # all }\n SELECT ?node ?p ?o { ?node ?p ?o } }} LIMIT 3",
+  );
+  assert.equal(
+    bindTerms("PREFIX select: <http://ex/> CONSTRUCT { ?node select:p ?o } WHERE { ?node ?p ?o }", "node", [a]),
+    "PREFIX select: <http://ex/> CONSTRUCT { ?node select:p ?o } WHERE { VALUES ?node { <http://ex/a> }  ?node ?p ?o }",
+  );
+  assert.equal(
+    bindTerms("PREFIX e: <http://ex/> SELECT * { ?node e:it\\'s ?o } # '", "node", [a]),
+    "PREFIX e: <http://ex/> SELECT * { VALUES ?node { <http://ex/a> }  ?node e:it\\'s ?o } # '",
   );
 });
 

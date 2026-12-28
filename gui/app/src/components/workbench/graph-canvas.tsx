@@ -127,14 +127,25 @@ function CutNote({ edge }: { edge: GraphEdge }) {
   return <p className="text-muted-foreground">Some annotations are not shown here.</p>;
 }
 
+/** Only what was read is known: in a result that was cut, the statement can be in the rest. */
+function notStated(partial: boolean): string {
+  return partial ? " (described, not stated in the part shown)" : " (described, not stated)";
+}
+
+interface EdgesProps {
+  edges: readonly CanvasEdge[];
+  /** The edges come from a part of the result. */
+  partial?: boolean;
+}
+
 /** The same graph as text: every link with its annotations. The alternative to the picture. */
-export function GraphLinkList({ edges }: { edges: readonly CanvasEdge[] }) {
+export function GraphLinkList({ edges, partial = false }: EdgesProps) {
   return (
     <ul className="space-y-1 text-xs" data-graph-links>
       {edges.map(({ edge, onExplain }) => (
         <li key={edge.key}>
           {edgeCaption(edge)}
-          {!edge.asserted && <span className="text-muted-foreground"> (described, not stated)</span>}
+          {!edge.asserted && <span className="text-muted-foreground">{notStated(partial)}</span>}
           {onExplain && <span className="text-muted-foreground"> (inferred)</span>}
           {edge.annotations.length > 0 && (
             <div className="ml-4 border-l pl-2">
@@ -166,6 +177,8 @@ export interface GraphCanvasProps {
   nodes: readonly CanvasNode[];
   edges: readonly CanvasEdge[];
   positions: ReadonlyMap<string, Point>;
+  /** The graph is a part of the result. */
+  partial?: boolean;
   /** Makes the nodes buttons. */
   onNodeActivate?: (key: string) => void;
   /** Start scaled down to the available width instead of at actual size. */
@@ -178,6 +191,7 @@ export function GraphCanvas({
   nodes,
   edges,
   positions,
+  partial = false,
   onNodeActivate,
   initialFit = false,
   children,
@@ -371,7 +385,7 @@ export function GraphCanvas({
                   <title>
                     {onExplain
                       ? "Inferred, not asserted. Click to see the derivation."
-                      : `${edgeCaption(edge)}${edge.asserted ? "" : " (described, not stated)"}`}
+                      : `${edgeCaption(edge)}${edge.asserted ? "" : notStated(partial)}`}
                   </title>
                   {onExplain && (
                     <path
@@ -511,6 +525,7 @@ export function GraphCanvas({
                   onPointerEnter={(e) => showPopover(edge.key, e.currentTarget)}
                   onPointerLeave={hidePopover}
                   onClick={(e) => showPopover(edge.key, e.currentTarget)}
+                  onKeyDown={(e) => activateOnKey(() => showPopover(edge.key, e.currentTarget))(e)}
                   onFocus={(e) => {
                     setActiveId(`badge ${edge.key}`);
                     showPopover(edge.key, e.currentTarget);
@@ -575,7 +590,7 @@ export function GraphCanvas({
 }
 
 /** Legend entries for what the drawing itself uses, shown only when present. */
-export function EdgeLegend({ edges }: { edges: readonly CanvasEdge[] }) {
+export function EdgeLegend({ edges, partial = false }: EdgesProps) {
   return (
     <>
       {edges.some((e) => e.edge.annotations.length > 0) && (
@@ -583,7 +598,8 @@ export function EdgeLegend({ edges }: { edges: readonly CanvasEdge[] }) {
       )}
       {edges.some((e) => !e.edge.asserted) && (
         <span data-graph-unasserted-legend>
-          Dotted links are described by an annotation, but not stated as facts in this result.
+          Dotted links are described by an annotation, but not stated as facts in{" "}
+          {partial ? "the part of the result that was read" : "this result"}.
         </span>
       )}
     </>

@@ -16,9 +16,9 @@ import {
   type SparqlAtomicTerm,
 } from "@sparq/client";
 
-import { blankLiteralsCommentsAndIris, queryUsesService } from "./federation.js";
+import { queryUsesService } from "./federation.js";
 import { unescapeNT } from "./inferred-facts.js";
-import { classifyQuery } from "./query-form.js";
+import { blankLiteralsCommentsAndIris, classifyQuery, prologueEnd } from "./query-form.js";
 
 export type LensSlot = "start" | "expand" | "nodes" | "edges" | "panel";
 export type LensQueries = Record<LensSlot, string>;
@@ -87,9 +87,11 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 /** How the built-in lens starts: a sample that is easy to take in, not the whole store. */
 const START_LINKS = 40;
 const START_PLAIN = 10;
+const START_DESCRIBED = 20;
 export const DEFAULT_LENS_NOTE =
   `This lens starts with a sample: up to ${START_LINKS} links from the default graph, ${START_LINKS} from ` +
-  `named graphs, and ${START_PLAIN} plain values. Open a node for all of its links.`;
+  `named graphs, ${START_PLAIN} plain values, and ${START_DESCRIBED} triples that are described but not stated. ` +
+  "Open a node for all of its links.";
 
 /**
  * The built-in lens. It assumes nothing about the data: it looks at the default graph and every
@@ -104,19 +106,29 @@ WHERE {
   {
     { SELECT ?s ?p ?o WHERE {
         ?s ?p ?o FILTER(!isLiteral(?o) && ?p != rdf:reifies)
+        MINUS { ?s rdf:reifies ?described }
       } LIMIT ${START_LINKS} }
     UNION
     { SELECT ?s ?p ?o WHERE {
         GRAPH ?g { ?s ?p ?o } FILTER(!isLiteral(?o) && ?p != rdf:reifies)
+        MINUS { GRAPH ?dg { ?s rdf:reifies ?described } }
       } LIMIT ${START_LINKS} }
     UNION
     # Things that have only plain values.
     { SELECT ?s ?p ?o WHERE {
         ?s ?p ?o MINUS { ?s ?q ?link FILTER(!isLiteral(?link)) }
       } LIMIT ${START_PLAIN} }
+    UNION
+    # Triples that are described, but not stated.
+    { SELECT DISTINCT ?described WHERE {
+        { ?x rdf:reifies ?described } UNION { GRAPH ?xg { ?x rdf:reifies ?described } }
+        BIND(SUBJECT(?described) AS ?ds) BIND(PREDICATE(?described) AS ?dp) BIND(OBJECT(?described) AS ?do)
+        MINUS { ?ds ?dp ?do }
+        MINUS { GRAPH ?dg { ?ds ?dp ?do } }
+      } LIMIT ${START_DESCRIBED} }
   }
-  # What is said about each link.
-  BIND(TRIPLE(?s, ?p, ?o) AS ?t)
+  # What is said about each of these triples.
+  BIND(COALESCE(?described, TRIPLE(?s, ?p, ?o)) AS ?t)
   OPTIONAL {
     { ?r rdf:reifies ?t ; ?rp ?ro } UNION { GRAPH ?rg { ?r rdf:reifies ?t ; ?rp ?ro } }
   }
@@ -126,18 +138,26 @@ WHERE {
   { ?node ?p ?o } UNION { GRAPH ?g { ?node ?p ?o } }
   UNION
   { ?s ?q ?node } UNION { GRAPH ?g { ?s ?q ?node } }
-  # What is said about each link.
-  BIND(COALESCE(TRIPLE(?node, ?p, ?o), TRIPLE(?s, ?q, ?node)) AS ?t)
+  UNION
+  # Triples about the node that are described, but perhaps not stated.
+  { ?x rdf:reifies <<( ?node ?dp ?do )>> } UNION { GRAPH ?g { ?x rdf:reifies <<( ?node ?dp ?do )>> } }
+  UNION
+  { ?x rdf:reifies <<( ?ds ?dq ?node )>> } UNION { GRAPH ?g { ?x rdf:reifies <<( ?ds ?dq ?node )>> } }
+  # What is said about each of these triples.
+  BIND(COALESCE(
+    TRIPLE(?node, ?p, ?o), TRIPLE(?s, ?q, ?node), TRIPLE(?node, ?dp, ?do), TRIPLE(?ds, ?dq, ?node)
+  ) AS ?t)
   OPTIONAL {
     { ?r rdf:reifies ?t ; ?rp ?ro } UNION { GRAPH ?rg { ?r rdf:reifies ?t ; ?rp ?ro } }
   }
   # A blank node cannot be opened on its own, so show what it holds.
-  BIND(COALESCE(IF(isBlank(?o), ?o, ""), "") AS ?blank)
+  BIND(COALESCE(?o, ?s, ?do, ?ds) AS ?other)
+  BIND(IF(isBlank(?other), ?other, "") AS ?blank)
   OPTIONAL {
     { ?blank ?bp ?bo } UNION { GRAPH ?bg { ?blank ?bp ?bo } }
   }
   # Plain values are in the side panel, unless they are annotated.
-  FILTER(COALESCE(!isLiteral(?o) || BOUND(?r), ?q != rdf:reifies))
+  FILTER(COALESCE(!isLiteral(?o) || BOUND(?r), ?q != rdf:reifies, true))
 }`,
   nodes: `${PREFIXES}PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 PREFIX schema: <http://schema.org/>
@@ -171,27 +191,38 @@ WHERE {
 
 const GRAPH_FORMS = ["construct", "describe"];
 
+/** The offset of the `}` that closes the `{` at `open`, or the end of the text. */
+function closingBrace(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    if (text[i] === "{") depth += 1;
+    else if (text[i] === "}") depth -= 1;
+    if (depth === 0) return i;
+  }
+  return text.length;
+}
+
 /**
  * The offset just after the `{` of the query's outermost WHERE group, or -1. For a CONSTRUCT
  * that is the group after the template; the short form `CONSTRUCT WHERE { … }` has none, because
- * its group may hold triple patterns only.
+ * its group may hold triple patterns only. Takes and returns offsets of the blanked-out text.
  */
-function whereGroupStart(query: string): number {
-  const text = blankLiteralsCommentsAndIris(query);
-  const verb = /\b(SELECT|CONSTRUCT)\b/i.exec(text);
+function whereGroupStart(text: string): number {
+  const head = prologueEnd(text);
+  const verb = /^(SELECT|CONSTRUCT)\b/i.exec(text.slice(head));
   if (!verb) return -1;
-  let from = verb.index + verb[0].length;
+  let from = head + verb[0].length;
   if (verb[1].toUpperCase() === "CONSTRUCT") {
     const template = /^\s*\{/.exec(text.slice(from));
     if (!template) return -1;
-    let depth = 0;
-    for (from += template[0].length - 1; from < text.length; from += 1) {
-      if (text[from] === "{") depth += 1;
-      else if (text[from] === "}") depth -= 1;
-      if (depth === 0) break;
-    }
+    from = closingBrace(text, from + template[0].length - 1);
   }
-  // Skip parentheses: an expression in the SELECT clause can hold an EXISTS { … } group.
+  return groupStart(text, from);
+}
+
+/** The offset just after the first `{` from `from` that is not inside parentheses, or -1. */
+function groupStart(text: string, from: number): number {
+  // An expression in the SELECT clause can hold an EXISTS { … } group.
   let depth = 0;
   for (let i = from; i < text.length; i += 1) {
     if (text[i] === "(") depth += 1;
@@ -203,6 +234,34 @@ function whereGroupStart(query: string): number {
 
 function mentions(text: string, variable: string): boolean {
   return new RegExp(`[?$]${variable}(?![\\w\\u00B7-\\uFFFF])`).test(text);
+}
+
+/** Whether a SELECT clause returns `variable`: by name, as `… AS ?variable`, or with `*`. */
+function selects(clause: string, variable: string): boolean {
+  let outside = "";
+  let depth = 0;
+  for (let i = 0; i < clause.length; i += 1) {
+    if (clause[i] === "(") depth += 1;
+    else if (clause[i] === ")") depth -= 1;
+    else if (depth === 0) outside += clause[i];
+  }
+  return (
+    /^\s*((DISTINCT|REDUCED)\s*)?\*/i.test(outside) ||
+    mentions(outside, variable) ||
+    new RegExp(`\\bAS\\s+[?$]${variable}\\s*\\)`, "i").test(clause)
+  );
+}
+
+/** Whether a subquery uses `variable` and does not return it, so that nothing can set it. */
+function hidesVariable(text: string, variable: string): boolean {
+  for (const { index, 0: opening } of text.matchAll(/\{\s*SELECT\b/gi)) {
+    const clause = index + opening.length;
+    const group = groupStart(text, clause);
+    if (group < 0) continue;
+    if (selects(text.slice(clause, group - 1), variable)) continue;
+    if (mentions(text.slice(clause, closingBrace(text, index)), variable)) return true;
+  }
+  return false;
 }
 
 /** What is wrong with one query of a lens, or null. Syntax errors are for the engine to find. */
@@ -224,7 +283,7 @@ export function lensQueryProblem(slot: LensSlot, query: string): string | null {
   } else if (form !== "select") return "Use a SELECT query.";
 
   const variable = info.binds as string;
-  const start = whereGroupStart(query);
+  const start = whereGroupStart(text);
   if (start < 0) {
     return form === "construct"
       ? "Write the query as CONSTRUCT { … } WHERE { … }, so that ?node can be set."
@@ -234,10 +293,13 @@ export function lensQueryProblem(slot: LensSlot, query: string): string | null {
     return `Use ?${variable} in the WHERE group: it is the ${variable === "node" ? "node" : "property"} the query is about.`;
   }
   if (slot === "nodes" || slot === "edges") {
-    const projection = text.slice(0, start);
-    if (!mentions(projection, variable) && !/\bSELECT\s+((DISTINCT|REDUCED)\s+)?\*/i.test(projection)) {
+    const clause = text.slice(prologueEnd(text) + "SELECT".length, start - 1);
+    if (!selects(clause, variable)) {
       return `Add ?${variable} to the SELECT clause: results are matched by it.`;
     }
+  }
+  if (hidesVariable(text.slice(start - 1), variable)) {
+    return `A subquery uses ?${variable} without returning it, so it would answer for everything and not only for the ${variable === "node" ? "selected node" : "property"}. Add ?${variable} to its SELECT clause.`;
   }
   return null;
 }
@@ -307,7 +369,10 @@ export function termRefusal(t: RdfTerm): string | null {
 
 /**
  * `query` with `?variable` set to `terms`: a `VALUES` block at the start of its WHERE group.
- * There (and not after the query) the binding is visible to OPTIONAL, FILTER and UNION parts.
+ * There (and not after the query) the parts of that group itself can use it: an OPTIONAL, and a
+ * FILTER or BIND. A group nested in it, such as a UNION part or a subquery, is worked out without
+ * it and then matched, so it must bind the variable in a pattern of its own. A subquery that is
+ * the whole group gets braces of its own, because nothing can stand beside it.
  * Throws when a term cannot be written or the query has no such group.
  */
 export function bindTerms(
@@ -315,13 +380,17 @@ export function bindTerms(
   variable: "node" | "edge",
   terms: readonly RdfTerm[],
 ): string {
-  const at = whereGroupStart(query);
+  const text = blankLiteralsCommentsAndIris(query);
+  const at = whereGroupStart(text);
   if (at < 0) throw new Error(`The query has no WHERE group for ?${variable}.`);
   const values = terms.map((t) => {
     if (hasBlankNode(t)) throw new Error("A blank node cannot be used in a query.");
     return termToNTriples(toSparqlTerm(t));
   });
-  return `${query.slice(0, at)} VALUES ?${variable} { ${values.join(" ")} } ${query.slice(at)}`;
+  const block = ` VALUES ?${variable} { ${values.join(" ")} } `;
+  if (!/^\s*SELECT\b/i.test(text.slice(at))) return query.slice(0, at) + block + query.slice(at);
+  const end = closingBrace(text, at - 1);
+  return `${query.slice(0, at)}${block}{${query.slice(at, end)}}${query.slice(end)}`;
 }
 
 /**
@@ -342,6 +411,13 @@ export function lensQueryText(
   }
   return text;
 }
+
+/** A node to check a query with, before there is a real one. */
+export const SAMPLE_TERM: RdfTerm = {
+  kind: "iri",
+  value: "http://example.org/",
+  nt: "<http://example.org/>",
+};
 
 // ---------------------------------------------------------------------------
 // Names, storage, import and export.

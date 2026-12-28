@@ -15,8 +15,10 @@ import {
   cleanLensName,
   LENS_SLOTS,
   lensProblems,
+  lensQueryText,
   lensUsesService,
   MAX_LENS_NAME_CHARS,
+  SAMPLE_TERM,
   type LensQueries,
   type LensSlot,
 } from "@/lib/graph-lens";
@@ -48,11 +50,20 @@ export function GraphLensEditor({
   const save = async () => {
     const found = lensProblems(queries);
     setChecking(true);
-    for (const { slot } of LENS_SLOTS) {
+    for (const { slot, binds } of LENS_SLOTS) {
       // Planning a query parses it without running it. The in-tab engine cannot plan SERVICE.
       if (found[slot] || queries[slot].trim() === "" || queryUsesService(queries[slot])) continue;
       const { outcome } = await run(queries[slot], { mode: "explain" });
-      if (outcome.kind === "error") found[slot] = outcome.message;
+      if (outcome.kind === "error") {
+        // As written first, so that the position in the message is one the person can find.
+        found[slot] = outcome.message;
+        continue;
+      }
+      if (binds === null) continue;
+      const bound = await run(lensQueryText(queries, slot, [SAMPLE_TERM]), { mode: "explain" });
+      if (bound.outcome.kind === "error") {
+        found[slot] = `The query cannot run with ?${binds} set: ${bound.outcome.message}`;
+      }
     }
     // Cancelled while the engine was still checking.
     if (!formRef.current) return;
@@ -95,6 +106,12 @@ export function GraphLensEditor({
             {SERVICE_NOTE}
           </p>
         )}
+        <p className="max-w-prose text-xs text-muted-foreground" data-lens-binding-note>
+          The app sets ?node and ?edge at the start of the query&apos;s own WHERE group. A group
+          inside it, such as a UNION part or a subquery, is worked out first and then matched with
+          that value. So use the variable in a triple pattern there, and not only in a FILTER or
+          BIND, and let a subquery return it.
+        </p>
         {LENS_SLOTS.map(({ slot, title: slotTitle, help, required }) => {
           const problem = problems[slot];
           return (

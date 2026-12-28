@@ -41,7 +41,7 @@ export async function importDocument(page: Page, document: string, format?: stri
   await drawer.locator('[data-import-tab="paste"]').click();
   if (format) await drawer.locator("select").first().selectOption(format);
   await drawer.locator("textarea").first().fill(document);
-  await drawer.getByRole("button", { name: "Replace store" }).click();
+  await drawer.getByRole("button", { name: "Replace store", exact: true }).click();
   await drawer.getByRole("button", { name: /Import \(replace store\)/ }).click();
   await expect(drawer.locator('[data-import-feedback="ok"]')).toBeVisible();
   await page.keyboard.press("Escape");

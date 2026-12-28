@@ -21,6 +21,19 @@ test("classifyQuery: forms, past PREFIX/BASE and comments", () => {
   assert.equal(classifyQuery("CLEAR ALL"), "update");
 });
 
+test("classifyQuery: keywords in IRIs, prefixes, escaped names, strings and comments do not count", () => {
+  for (const [query, form] of [
+    ["PREFIX e:<http://ex/add/>SELECT * { ?s e:p ?o }", "select"],
+    ["PREFIX select: <http://ex/>\nCONSTRUCT WHERE { ?s select:p ?o }", "construct"],
+    ["PREFIX add: <http://ex/> ASK { add:a ?p ?o }", "ask"],
+    ["# drop\rDESCRIBE <http://ex/a>", "describe"],
+    ["BASE <http://ex/clear/>PREFIX drop:<load> SELECT ?x { ?x a drop:ask }", "select"],
+    ["PREFIX select: <http://ex/> INSERT DATA { select:a select:b select:c }", "update"],
+  ]) {
+    assert.equal(classifyQuery(query), form, query);
+  }
+});
+
 test("graphViewRefusal: CONSTRUCT and DESCRIBE may run", () => {
   assert.equal(graphViewRefusal("CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100"), null);
   assert.equal(graphViewRefusal("DESCRIBE <http://ex/a>"), null);

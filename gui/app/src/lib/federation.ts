@@ -19,7 +19,7 @@ import {
   type SparqlResults,
 } from "@sparq/client";
 
-import { graphOutcome, type GraphOutcome } from "./query-form.js";
+import { blankLiteralsCommentsAndIris, graphOutcome, type GraphOutcome } from "./query-form.js";
 
 /**
  * The stable marker substring every engine SERVICE egress-refusal error carries — byte-for-byte
@@ -38,64 +38,6 @@ export const WEB_FEDERATION_MESSAGE =
   "endpoints (cross-origin HTTP is blocked by CORS, and the in-tab WASM engine ships no " +
   "federation client). Run this query in the sparq desktop app, where it executes on the " +
   "native engine under the workspace's federation allowlist.";
-
-/**
- * Blank out SPARQL string literals (single/double/long), `#` comments, and IRI refs in a query,
- * so keyword detection cannot be fooled by `"SERVICE"` inside a literal, a comment, or an IRI
- * like `<http://example.org/service>`. A `<` is treated as an IRI opener only when a
- * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched). Each is
- * replaced by as many spaces, so an offset in the result is an offset in the query.
- */
-export function blankLiteralsCommentsAndIris(sparql: string): string {
-  let out = "";
-  let i = 0;
-  const n = sparql.length;
-  while (i < n) {
-    const c = sparql[i];
-    if (c === "#") {
-      // Comment: skip to end of line.
-      const start = i;
-      while (i < n && sparql[i] !== "\n") i++;
-      out += " ".repeat(i - start);
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      // String literal: honour long (triple-quoted) forms and backslash escapes.
-      const start = i;
-      const quote = c;
-      const long = sparql.startsWith(quote.repeat(3), i);
-      const close = long ? quote.repeat(3) : quote;
-      i += close.length;
-      while (i < n) {
-        if (sparql[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (sparql.startsWith(close, i)) {
-          i += close.length;
-          break;
-        }
-        i++;
-      }
-      i = Math.min(i, n);
-      out += " ".repeat(i - start);
-      continue;
-    }
-    if (c === "<") {
-      // IRI ref: skip only a whitespace-free <...> body (IRIs cannot contain whitespace),
-      // leaving comparison operators like `?x < 5` alone.
-      const m = /^<[^<>"{}|^`\\\s]*>/.exec(sparql.slice(i));
-      if (m) {
-        i += m[0].length;
-        out += " ".repeat(m[0].length);
-        continue;
-      }
-    }
-    out += c;
-    i++;
-  }
-  return out;
-}
 
 /**
  * Whether a query uses the SPARQL 1.1 `SERVICE` keyword (outside strings/comments/IRIs) and

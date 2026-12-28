@@ -91,9 +91,17 @@ function isReification(st: RdfStatement): boolean {
   return st.p.kind === "iri" && st.p.value === RDF_REIFIES && st.o.kind === "triple";
 }
 
+/** What is on screen already, and so stays there. */
+export interface KeptGraph {
+  nodes: Iterable<string>;
+  /** Drawn first, so that the limits cannot push them out. */
+  edges: readonly string[];
+}
+
 export function buildGraphModel(
   statements: readonly RdfStatement[],
   limits: GraphLimits = { maxNodes: Infinity, maxEdges: Infinity },
+  kept: KeptGraph = { nodes: [], edges: [] },
 ): GraphModel {
   const byKey = new Map<string, RdfStatement>();
   for (const st of statements) {
@@ -121,11 +129,12 @@ export function buildGraphModel(
     } else add(outgoing, subject, st);
   }
 
-  // Facts about a reifier live on the badge, unless something drawn points at the reifier: then
-  // it is an entity in its own right (a marriage, a claim) and its links are drawn as well.
+  // Facts about a reifier live on the badge, unless it is drawn already or something drawn points
+  // at it: then it is an entity in its own right (a marriage, a claim) with links of its own.
   const drawnReifiers = new Set<string>();
+  for (const key of kept.nodes) if (reifiers.has(key)) drawnReifiers.add(key);
   const queue = [...outgoing].flatMap(([subject, facts]) =>
-    reifiers.has(subject) ? [] : facts,
+    reifiers.has(subject) && !drawnReifiers.has(subject) ? [] : facts,
   );
   for (let st = queue.pop(); st; st = queue.pop()) {
     const object = keyOfRdfTerm(st.o);
@@ -173,7 +182,10 @@ export function buildGraphModel(
   const hiddenNodes = new Set<string>();
   const edges: GraphEdge[] = [];
   let hiddenEdges = 0;
+  const handled = new Set<string>();
   const draw = (key: string, { s, p, o }: RdfStatement, asserted: boolean) => {
+    if (handled.has(key)) return;
+    handled.add(key);
     const ends = [s, o].map((term) => ({ key: keyOfRdfTerm(term), term }));
     const fresh = new Set(ends.filter((end) => !nodes.has(end.key)).map((end) => end.key));
     const nodesFit = nodes.size + fresh.size <= limits.maxNodes;
@@ -189,6 +201,11 @@ export function buildGraphModel(
     edges.push({ key, from: ends[0].key, to: ends[1].key, s, p, o, asserted, ...annotate(key) });
   };
 
+  for (const key of kept.edges) {
+    const stated = byKey.get(key);
+    const st = stated ?? described.get(key);
+    if (st) draw(key, st, stated !== undefined);
+  }
   for (const [key, st] of byKey) {
     const subject = keyOfRdfTerm(st.s);
     if (!isReification(st)) {
@@ -199,9 +216,28 @@ export function buildGraphModel(
     // when the answer does not state it.
     const target = st.o.kind === "triple" ? tripleKeyOfTerms(st.o.s, st.o.p, st.o.o) : "";
     const triple = described.get(target);
-    if (!triple || byKey.has(target)) continue;
-    described.delete(target);
-    draw(target, triple, false);
+    if (triple && !byKey.has(target)) draw(target, triple, false);
+  }
+
+  // Reifiers that describe themselves or each other can leave a triple that is neither a link nor
+  // on a badge of one. Follow the badges from every link, and draw what they do not lead to.
+  const onBadges = new Set<string>();
+  const follow = (edgeKey: string) => {
+    const keys = [edgeKey];
+    for (let key = keys.pop(); key !== undefined; key = keys.pop()) {
+      for (const reifier of reifiersOf.get(key) ?? []) {
+        const id = keyOfRdfTerm(reifier);
+        if (onBadges.has(id)) continue;
+        onBadges.add(id);
+        for (const st of outgoing.get(id) ?? []) keys.push(tripleKeyOfTerms(st.s, st.p, st.o));
+      }
+    }
+  };
+  for (const key of handled) follow(key);
+  for (const [key, st] of byKey) {
+    if (isReification(st) || handled.has(key) || onBadges.has(keyOfRdfTerm(st.s))) continue;
+    draw(key, st, true);
+    follow(key);
   }
 
   return { nodes: [...nodes.values()], edges, hiddenNodes: hiddenNodes.size, hiddenEdges };

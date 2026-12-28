@@ -11,6 +11,7 @@ import {
   lensNode,
   openLensTool,
   readIpcLog,
+  runInQueryTool,
   test,
 } from "../support/index.ts";
 
@@ -20,6 +21,8 @@ const REMOTE = {
   expand:
     "CONSTRUCT { ?node ?p ?o } WHERE { SERVICE <http://slow.example.org/sparql> { ?node ?p ?o } }",
 };
+const REMOTE_START =
+  "CONSTRUCT { ?s ?p ?o } WHERE { SERVICE <http://slow.example.org/sparql> { ?s ?p ?o } }";
 const KNOWS = `${ex("alice")} <http://xmlns.com/foaf/0.1/knows> ${ex("bob")}`;
 const ROLE = `${ex("alice")} ${ex("fedRole")} "remote-captain"`;
 
@@ -82,5 +85,29 @@ test.describe("graph lenses with SERVICE (desktop persona)", () => {
       `VALUES ?node { ${ex("alice")} }`,
     );
     expect(log.filter((e) => e.cmd === "cancel_service_query")).toHaveLength(3);
+
+    // Changed data ends what was running: its answer belongs to the old data.
+    const bob = lensNode(page, ex("bob"));
+    const drawn = [ex("alice"), ex("bob"), '"remote-captain"'];
+    await bob.click();
+    await expect(bob).toHaveAttribute("aria-busy", "true");
+    await runInQueryTool(page, "DELETE WHERE { ?s ?p ?o }", "update");
+    await page.locator('[data-tool="graph-view"]').click();
+    await expect(page.locator("[data-lens-stale]")).toBeVisible();
+    await release();
+    await expect(bob).not.toHaveAttribute("aria-busy");
+    await expect(bob).toHaveAttribute("aria-expanded", "false");
+    await expectGraph(page, drawn, [KNOWS, ROLE]);
+
+    // The same for a graph that was still being started.
+    await importLens(page, { ...REMOTE, name: "Remote start", start: REMOTE_START });
+    await start.click();
+    await runInQueryTool(page, `INSERT DATA { ${KNOWS} }`, "update");
+    await page.locator('[data-tool="graph-view"]').click();
+    await release();
+    await expect(page.locator("[data-lens-news]")).toHaveText(
+      "Stopped, because the data changed. Press Start again.",
+    );
+    await expectGraph(page, [], []);
   });
 });

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 
 import {
   collapseNode,
+  describeOpening,
   expandNode,
   isExpanded,
   MAX_LENS_NODES,
@@ -74,4 +75,53 @@ test("a huge answer is read up to the limit, and the rest is counted", () => {
   // A line that cannot be read is counted as well, not dropped in silence.
   const odd = readAnswer(`${link("a", "b")}\n<http://ex/a> <http://ex/p> <<( broken .\n`);
   assert.deepEqual([odd.statements.length, odd.unread], [1, 1]);
+});
+
+const REIFIES = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+const claim = (r: string, s: string, o: string) =>
+  `<http://ex/${r}> ${REIFIES} <<( <http://ex/${s}> <http://ex/p> <http://ex/${o}> )>> .`;
+
+test("a drawn node stays a node when a later answer says that it describes a triple", () => {
+  const g0 = openGraph(answer(["r", "doc"]));
+  const g1 = expandNode(g0, key(g0, "r"), readAnswer(`${link("r", "doc")}\n${link("r", "who")}\n${claim("r", "a", "c")}`));
+  assert.deepEqual(g1.model.nodes.map((n) => graphTermLabel(n.term)), ["r", "doc", "who", "a", "c"]);
+  for (const [k, at] of g0.positions) assert.deepEqual(g1.positions.get(k), at);
+  assert.equal(describeOpening("r", g0, g1), "Opened r: 3 new nodes and 2 new links.");
+  // It is open, so it can be closed, and that gives the first graph back.
+  assert.deepEqual(collapseNode(g1, key(g1, "r")).model, g0.model);
+  // The same when another node brings the news, and after that node's own neighbours close.
+  let g = expandNode(g0, key(g0, "doc"), readAnswer(`${claim("r", "a", "c")}\n${link("doc", "z")}`));
+  assert.ok(key(g, "r"));
+  g = expandNode(g, key(g, "z"), answer(["z", "y"]));
+  g = collapseNode(g, key(g, "z"));
+  assert.ok(key(g, "r"));
+});
+
+test("everything drawn stays, also at the size limit", () => {
+  // On its own the start would show r's facts as an annotation. Pointing at r makes them links,
+  // which come early in the answers and must not push out what is drawn already.
+  const facts = Array.from({ length: 100 }, (_, i) => link("r", `f${i}`)).join("\n");
+  const g0 = openGraph(readAnswer(`${claim("r", "a", "c")}\n${facts}\n${link("a", "b")}`));
+  assert.equal(names(g0), "abc");
+  const g1 = expandNode(g0, key(g0, "b"), answer(...Array.from({ length: 140 }, (_, i) => ["b", `n${i}`] as [string, string])));
+  const g2 = expandNode(g1, key(g1, "a"), answer(["a", "r"]));
+  for (const k of g1.positions.keys()) assert.ok(g2.positions.has(k), k);
+  assert.equal(g2.model.nodes.length, MAX_LENS_NODES);
+});
+
+test("the message about an opened node says what happened", () => {
+  const g = openGraph(answer(["a", "b"]));
+  const open = (text: string, from = g, node = "a") =>
+    describeOpening(node, from, expandNode(from, key(from, node), readAnswer(text)));
+  assert.equal(open(link("a", "b")), "Opening a added nothing new.");
+  assert.equal(open(link("b", "a")), "Opened a: 0 new nodes and 1 new link.");
+  assert.equal(
+    open(`${claim("r", "a", "b")}\n<http://ex/r> <http://ex/p> "1" .`),
+    "Opened a: new annotations on links that were there already.",
+  );
+  const full = expandNode(g, key(g, "b"), answer(...Array.from({ length: 200 }, (_, i) => ["b", `n${i}`] as [string, string])));
+  assert.equal(
+    open(link("a", "far"), full),
+    "Opened a, but the drawing is full: 1 more node and 1 more link are not drawn.",
+  );
 });

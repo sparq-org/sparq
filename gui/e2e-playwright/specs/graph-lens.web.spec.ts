@@ -12,6 +12,8 @@
 //
 // Determinism rules: NO fixed waits; web-first assertions only.
 
+import type { Page } from "@playwright/test";
+
 import {
   ex,
   EX,
@@ -61,6 +63,17 @@ SELECT ?node ?type ?label ?rank WHERE {
 const ALICE_BOB = `${ex("alice")} ${ex("knows")} ${ex("bob")}`;
 const BOB_ACME = `${ex("bob")} ${ex("worksAt")} ${ex("acme")}`;
 const ACME_SHOP = `${ex("acme")} ${ex("owns")} ${ex("shop")}`;
+
+/** A copy of the built-in lens with another start, to see what its other queries do. */
+async function copyOfBuiltIn(page: Page, start: string): Promise<void> {
+  const view = page.locator("[data-lens-view]");
+  await view.getByRole("button", { name: "Duplicate" }).click();
+  await view.getByRole("button", { name: "Edit" }).click();
+  const editor = page.locator("[data-lens-editor]");
+  await editor.locator("#lens-query-start").fill(start);
+  await editor.getByRole("button", { name: "Save lens" }).click();
+  await expect(editor).toHaveCount(0);
+}
 
 test.describe("graph lenses (web persona)", () => {
   test.beforeEach(async ({ page }) => {
@@ -218,6 +231,13 @@ ex:x ex:p ex:y {| ex:conf 0.5 |} .`,
     await expect(badge).toHaveAccessibleDescription(/ex:since "2020"/);
     await page.keyboard.press("Escape");
     await expect(popover).toHaveCount(0);
+    // The badge is a button, so its keys bring the facts back.
+    for (const key of ["Enter", "Space"]) {
+      await page.keyboard.press(key);
+      await expect(popover).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(popover).toHaveCount(0);
+    }
 
     await page.locator("[data-lens-list] summary").click();
     await expect(page.locator("[data-graph-links] > li")).toHaveCount(1);
@@ -242,7 +262,84 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
     );
     await expect(result.locator("[data-graph-node]")).toHaveCount(3);
     await expect(result.locator("[data-annotation-badge]")).toHaveCount(1);
-    await expect(result.locator("[data-graph-unasserted-legend]")).toBeVisible();
+    const legend = result.locator("[data-graph-unasserted-legend]");
+    await expect(legend).toContainText("not stated as facts in this result");
+
+    // In a result that was cut, the statement can be in the rest, so it claims less.
+    const rows = Array.from({ length: 250 }, (_, i) => `ex:hub ex:to ex:n${i} .`).join("\n");
+    await importDocument(page, `${COMPANY}\n${rows}`);
+    await page.locator("#graph-view-query").fill(`PREFIX ex: <${EX}>
+CONSTRUCT { ?r <${RDF}reifies> ?t . ?s ex:to ?o } WHERE {
+  { ?r ex:source ex:gossip ; <${RDF}reifies> ?t } UNION { ?s ex:to ?o }
+}`);
+    await page.locator("[data-graph-view-run]").click();
+    await expect(trusts).toHaveAttribute("data-asserted", "false");
+    await expect(legend).toContainText("not stated as facts in the part of the result that was read");
+    await expect(trusts.locator("title")).toContainText("not stated in the part shown");
+  });
+
+  test("the built-in lens finds triples that are described but not stated", async ({ page }) => {
+    await importDocument(
+      page,
+      `PREFIX ex: <${EX}>
+<< ex:a ex:b ex:c >> ex:certainty 0.9 ; ex:source ex:doc .
+ex:a ex:k ex:z .`,
+    );
+    const described = page.locator(
+      `[data-lens-view] [data-graph-edge='${ex("a")} ${ex("b")} ${ex("c")}']`,
+    );
+    await page.locator("[data-lens-start]").click();
+    await expect(described).toHaveAttribute("data-asserted", "false");
+    await expect(page.locator("[data-annotation-badge]")).toHaveAccessibleName(/: 2$/);
+
+    // Opening a node finds them too, for a lens that did not start with them.
+    const links = [`${ex("a")} ${ex("k")} ${ex("z")}`, `${ex("a")} ${ex("b")} ${ex("c")}`];
+    await copyOfBuiltIn(page, `CONSTRUCT { ?s ${ex("k")} ?o } WHERE { ?s ${ex("k")} ?o }`);
+    await page.locator("[data-lens-start]").click();
+    await expectGraph(page, ["a", "z"].map(ex), [links[0]]);
+    await lensNode(page, ex("a")).click();
+    await expectGraph(page, ["a", "z", "c"].map(ex), links);
+    await expect(described).toHaveAttribute("data-asserted", "false");
+  });
+
+  test("opening a node shows what the blank nodes that point at it hold", async ({ page }) => {
+    await importDocument(
+      page,
+      `PREFIX ex: <${EX}>
+_:b ex:likes ex:x ; ex:name "Anon" ; ex:lives ex:paris .`,
+    );
+    await copyOfBuiltIn(page, `CONSTRUCT { ${ex("x")} ${ex("is")} ${ex("here")} } WHERE {}`);
+    await page.locator("[data-lens-start]").click();
+    await expectGraph(page, ["x", "here"].map(ex), [`${ex("x")} ${ex("is")} ${ex("here")}`]);
+    await lensNode(page, ex("x")).click();
+    await expect(page.locator("[data-graph-edge]")).toHaveCount(4);
+    await expect(page.locator('[data-graph-node=\'"Anon"\']')).toBeVisible();
+    await expect(lensNode(page, ex("paris"))).toBeVisible();
+  });
+
+  test("a node that turns out to describe a triple stays, with the focus on it", async ({
+    page,
+  }) => {
+    await importDocument(
+      page,
+      `PREFIX ex: <${EX}>
+<< ex:a ex:b ex:c ~ ex:r >> ex:source ex:doc .`,
+    );
+    const source = `${ex("r")} ${ex("source")} ${ex("doc")}`;
+    const described = `${ex("a")} ${ex("b")} ${ex("c")}`;
+    await copyOfBuiltIn(page, `CONSTRUCT { ?r ${ex("source")} ?o } WHERE { ?r ${ex("source")} ?o }`);
+    await page.locator("[data-lens-start]").click();
+    await expectGraph(page, ["r", "doc"].map(ex), [source]);
+    const r = lensNode(page, ex("r"));
+    await r.focus();
+    await page.keyboard.press("Enter");
+    await expectGraph(page, ["r", "doc", "a", "c"].map(ex), [source, described]);
+    await expect(r).toBeFocused();
+    await expect(page.locator("[data-lens-news]")).toHaveText(
+      "Opened ex:r: 2 new nodes and 1 new link.",
+    );
+    await page.locator("[data-lens-panel]").getByRole("button", { name: "Close node" }).click();
+    await expectGraph(page, ["r", "doc"].map(ex), [source]);
   });
 
   test("a value is put into a query as a value, whatever characters it has", async ({ page }) => {
@@ -292,6 +389,9 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
       "101 nodes and 101 links are not drawn",
     );
     await expect(page.locator("[data-lens-panel]")).toContainText("the first 200 of 250 rows");
+    await expect(page.locator("[data-lens-news]")).toContainText(
+      "The drawing is full: 101 more nodes and 101 more links are not drawn.",
+    );
   });
 
   test("changed data is announced, and an old graph is not mixed with new answers", async ({
@@ -308,6 +408,78 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
     await page.locator("[data-lens-start]").click();
     await expect(page.locator("[data-lens-stale]")).toHaveCount(0);
     await expect(lensNode(page, ex("acme"))).toBeVisible();
+  });
+
+  test("changed rules are changed data too", async ({ page }) => {
+    await importDocument(page, `PREFIX ex: <${EX}>\nex:x a ex:A .`);
+    await page.locator('[data-tool="inference"]').click();
+    const inference = page.locator('[data-tab="inference"]');
+    await inference.locator('[data-inference-mode="n3"]').click();
+    await inference.getByRole("button", { name: /Author a rule/i }).click();
+    await inference.locator("[data-n3-author-name]").fill("a-is-b");
+    await inference
+      .locator("#n3-author-textarea")
+      .fill(`@prefix ex: <${EX}> . { ?s a ex:A } => { ?s a ex:B . }`);
+    await inference.locator("[data-n3-add-rule]").click();
+    await expect(inference.locator('[data-inference-status="ready"]')).toBeVisible();
+
+    await page.locator('[data-tool="graph-view"]').click();
+    await page.locator("[data-lens-start]").click();
+    const links = ["A", "B"].map((type) => `${ex("x")} ${TYPE} ${ex(type)}`);
+    await expectGraph(page, ["x", "A", "B"].map(ex), links);
+    await expect(page.locator("[data-lens-stale]")).toHaveCount(0);
+
+    await page.locator('[data-tool="inference"]').click();
+    await inference.locator("[data-n3-rule-toggle]").uncheck();
+    await page.locator('[data-tool="graph-view"]').click();
+    await expect(page.locator("[data-lens-stale]")).toBeVisible();
+    await page.locator("[data-lens-start]").click();
+    await expectGraph(page, ["x", "A"].map(ex), [links[0]]);
+  });
+
+  test("a query that cannot keep to the chosen node is refused, with the reason", async ({
+    page,
+  }) => {
+    await page.locator("[data-lens-view]").getByRole("button", { name: "Duplicate" }).click();
+    await page.locator("[data-lens-view]").getByRole("button", { name: "Edit" }).click();
+    const editor = page.locator("[data-lens-editor]");
+    const save = editor.getByRole("button", { name: "Save lens" });
+    await expect(editor.locator("[data-lens-binding-note]")).toContainText("in a triple pattern");
+    // Both are valid SPARQL on their own.
+    await editor
+      .locator("#lens-query-panel")
+      .fill("SELECT ?v WHERE { { SELECT ?v WHERE { ?node ?p ?v } } }");
+    await editor
+      .locator("#lens-query-nodes")
+      .fill(`SELECT ?node ?label WHERE { ?x ?p ?label BIND(?x AS ?node) }`);
+    await save.click();
+    await expect(editor.locator('[data-lens-problem="panel"]')).toContainText(
+      "A subquery uses ?node without returning it",
+    );
+    await editor.locator("#lens-query-panel").fill("");
+    await save.click();
+    await expect(editor.locator('[data-lens-problem="nodes"]')).toContainText(
+      "cannot run with ?node set",
+    );
+
+    // A subquery that is the whole WHERE group works when it returns ?node.
+    await editor.locator("#lens-query-nodes").fill("");
+    await editor
+      .locator("#lens-query-start")
+      .fill(`CONSTRUCT { ?s ${KNOWS} ?o } WHERE { ?s ${KNOWS} ?o FILTER(?o = ${ex("dan")}) }`);
+    await editor
+      .locator("#lens-query-expand")
+      .fill(`CONSTRUCT { ?node ${KNOWS} ?o } WHERE { SELECT ?node ?o WHERE { ?node ${KNOWS} ?o } }`);
+    await save.click();
+    await expect(editor).toHaveCount(0);
+    await page.locator("[data-lens-start]").click();
+    const knows = (s: string, o: string) => `${ex(s)} ${KNOWS} ${ex(o)}`;
+    await expectGraph(page, ["carol", "dan"].map(ex), [knows("carol", "dan")]);
+    await lensNode(page, ex("carol")).click();
+    await expectGraph(page, ["carol", "dan", "alice"].map(ex), [
+      knows("carol", "dan"),
+      knows("carol", "alice"),
+    ]);
   });
 
   test("make, check, rename, keep, export and delete a lens", async ({ page }) => {
