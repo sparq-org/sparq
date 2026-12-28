@@ -205,6 +205,11 @@ export interface RunOptions {
    * error, never a silent wasm fallback mislabelled as native. Ignored for mode `"run"`.
    */
   native?: boolean;
+  /**
+   * Leave the status bar's last-run latency and row count alone. For a tool's own background
+   * reads (Overview, Browse), which are not a query the user ran.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -1413,14 +1418,16 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       }
       const latencyMs = performance.now() - t0;
       if (outcome.kind === "error") recordAppError("query", outcome.message);
-      setLastLatencyMs(latencyMs);
-      setLastRowCount(
-        outcome.kind === "select"
-          ? outcome.totalRows
-          : outcome.kind === "graph"
-            ? outcome.tripleCount
-            : null,
-      );
+      if (!opts.quiet) {
+        setLastLatencyMs(latencyMs);
+        setLastRowCount(
+          outcome.kind === "select"
+            ? outcome.totalRows
+            : outcome.kind === "graph"
+              ? outcome.tripleCount
+              : null,
+        );
+      }
       // An UPDATE mutated the store; refresh the datasets tree.
       if (outcome.kind === "update") refreshSummary();
       return { outcome, latencyMs };

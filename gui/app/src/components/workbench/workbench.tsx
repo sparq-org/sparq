@@ -41,7 +41,11 @@ import {
   CommandPaletteProvider,
   useRegisterPaletteCommands,
 } from "@/components/workbench/command-palette";
-import { WorkbenchProvider, type WorkbenchActions } from "@/components/workbench/workbench-context";
+import {
+  WorkbenchProvider,
+  type ToolHandoff,
+  type WorkbenchActions,
+} from "@/components/workbench/workbench-context";
 import { graphLabel, type PaletteCommand } from "@/lib/palette-commands";
 // [OPUS-4.8] sq-ixc3.13 — the Import drawer (real disk/URL/paste ingest via the native loader)
 // is mounted once here and opened from the rail's "+ Import", the top bar, and Cmd-K.
@@ -73,6 +77,8 @@ export function Workbench() {
   // The Query tool is open by default (the design's default work area).
   const [tabs, setTabs] = React.useState<OpenTab[]>([DEFAULT_TAB]);
   const [activeId, setActiveId] = React.useState<string>(DEFAULT_TAB.id);
+  const [handoffs, setHandoffs] = React.useState<WorkbenchActions["handoffs"]>({});
+  const handoffSeq = React.useRef(0);
 
   /** Open a tool as a tab (focus it if already open). */
   const openTool = React.useCallback((toolId: string) => {
@@ -86,9 +92,20 @@ export function Workbench() {
     setActiveId(toolId);
   }, []);
 
+  const openWith = React.useCallback(
+    (handoff: ToolHandoff) => {
+      const received = { ...handoff, at: Date.now(), seq: ++handoffSeq.current };
+      setHandoffs((prev) => ({ ...prev, [handoff.tool]: received }));
+      openTool(handoff.tool);
+    },
+    [openTool],
+  );
+
   /** Close a tab; if it was active, focus the previous (never close the last one). */
   const closeTab = React.useCallback(
     (toolId: string) => {
+      // A reopened tool starts fresh; it must not replay what an earlier tab was given.
+      setHandoffs((prev) => ({ ...prev, [toolId]: undefined }));
       setTabs((prev) => {
         if (prev.length <= 1) return prev; // never empty the work area
         const idx = prev.findIndex((t) => t.id === toolId);
@@ -103,7 +120,10 @@ export function Workbench() {
     [activeId],
   );
 
-  const actions = React.useMemo<WorkbenchActions>(() => ({ openTool }), [openTool]);
+  const actions = React.useMemo<WorkbenchActions>(
+    () => ({ openTool, openWith, handoffs }),
+    [openTool, openWith, handoffs],
+  );
 
   return (
     // [OPUS-4.8] sq-ixc3.10 — the whole workbench is wrapped in the Cmd-K palette provider (the

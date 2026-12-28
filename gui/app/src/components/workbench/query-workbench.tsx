@@ -80,7 +80,7 @@ import type { ToolOverride } from "@/data/tools";
 // [OPUS-4.8] sq-ixc3.10 — the Query tool contributes its operational verbs (run / EXPLAIN /
 // EXPLAIN ANALYZE / re-run a recent query) to the Cmd-K spine while it is mounted.
 import { useRegisterPaletteCommands } from "@/components/workbench/command-palette";
-import { useWorkbench } from "@/components/workbench/workbench-context";
+import { useHandoff, useWorkbench } from "@/components/workbench/workbench-context";
 import {
   pushRecentQuery,
   previewQuery,
@@ -695,10 +695,21 @@ export function QueryWorkbench() {
     setRecentQueries((prev) => pushRecentQuery(prev, q, Date.now()));
   }, []);
 
+  const handoff = useHandoff("query");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  const [handedQuery, setHandedQuery] = React.useState<string | null>(null);
   // Hydrate once per workspace id, preserving in-progress edits within the same workspace.
   if (workspace && loadedWorkspaceId !== workspace.id) {
     setLoadedWorkspaceId(workspace.id);
     setQuery(workspace.editor.query);
+  } else if (handoff && handoff.seq !== appliedHandoff) {
+    // A query opened from another tool replaces the editor text, which stays in Recent queries.
+    // It waits for the restore above, so the text it replaces is the saved one. A query another
+    // tool put here that nobody changed is not worth a place in that short list.
+    setAppliedHandoff(handoff.seq);
+    if (query !== handedQuery) setRecentQueries((prev) => pushRecentQuery(prev, query, handoff.at));
+    setHandedQuery(handoff.query);
+    setQuery(handoff.query);
   }
 
   // Write back only after restore has hydrated the editor, so the default cannot overwrite it.
