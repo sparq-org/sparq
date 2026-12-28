@@ -176,8 +176,8 @@ jobs:
     # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    # Rebuilds the whole catalogue (including the Solid targets) and runs every live
-    # Node contract, the WebAssembly proofs and compiler agreement serially.
+    # Rebuilds the whole catalogue (including the Solid targets), then runs every live
+    # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
     timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: "3"
@@ -286,7 +286,7 @@ jobs:
       - name: Run hosted query profile
         run: python3 scripts/zk_query_ci.py hosted
       - name: Check direct ACIR against the pinned query tools
-        run: cargo test --locked -p sparq-zk-acir -- --include-ignored --test-threads=1
+        run: cargo test --locked -p sparq-zk-acir -- --include-ignored --test-threads=4
       - name: Verify hosted query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-hosted
 
