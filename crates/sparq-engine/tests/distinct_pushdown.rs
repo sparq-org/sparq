@@ -569,12 +569,13 @@ fn block_scan_reads_pending_updates() {
     assert_eq!(got, want);
 }
 
-/// A self-loop anchor (`_:x ex:t _:x`) next to a probe with a constant. Without the
-/// self-loop check the anchor would be large enough for a block scan.
+/// A self-loop anchor (`_:x ex:t _:x`) next to a probe with a constant. The anchor pattern
+/// has at most 256 subjects, so without the self-loop check the per-member scan would run
+/// and also return predicates of subjects that have no self-loop.
 #[test]
 fn repeated_blank_node_anchor_declines_bound_probes() {
     let mut ttl = String::from("ex:a ex:t ex:a . ex:b ex:t ex:o .\n");
-    for i in 0..255 {
+    for i in 0..200 {
         ttl.push_str(&format!("ex:s{i} ex:t ex:o .\n"));
     }
     for (person, pred) in [("a", "good"), ("b", "bad"), ("o", "miss")] {
