@@ -987,6 +987,15 @@ jobs:
         run: python3 scripts/tests/test_main_health.py
       - name: A release tag is cut only from a green commit (structural, both entry points)
         run: python3 scripts/tests/test_release_green_main.py
+      # The answer-receipt pin is a release record, not a claim about every commit: it was
+      # failing mid-job on main and skipping the real proof and the evidence with it.
+      - name: Answer-receipt pin is enforced while a release is pending, and only then
+        run: python3 scripts/tests/test_answer_pin_release_state.py
+      # A retired runner image does not fail a job — the job is never scheduled and the run
+      # ends `cancelled`, which reads like a replacement. This names every job that asks
+      # for a label GitHub no longer provides.
+      - name: Every requested runner label is one GitHub still provides
+        run: python3 scripts/tests/test_runner_labels.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s

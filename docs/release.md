@@ -269,7 +269,20 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    lane with no paths filter needs a passing run on the commit itself. It **fails closed** — a
    red run, no finished run, an unreadable listing or a truncated answer all refuse — and the
    message names every suite that is not green, plus the `gh api` call that dispatches one on
-   `main`. The same check runs in `release-plz.yml`
+   `main`.
+
+   **Expect it to refuse the first time, and that is not a fault.** The version commit lands
+   on `main` and the tag job starts within seconds, while the suites it asks about need an
+   hour or more; on that first pass nothing is red and several suites simply have no answer
+   yet. The gate says `NOT READY YET`, names those suites, and prints the one call that runs
+   the tag job again once they finish — `gh api -X POST
+   repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs`, with this run's own id
+   filled in. It still exits non-zero, so nothing is tagged or published in the meantime.
+   Wait for the suites, then make that call; there is no schedule and nothing retries on its
+   own. If instead it says `NOT GREEN`, a suite genuinely failed: fix or revert on `main`
+   first.
+
+   The same check runs in `release-plz.yml`
    before the tag is created, so the refusal usually happens before a tag exists at all. Run
    `python3 scripts/main_health.py` yourself to see the current state of `main` and, when a
    suite is red, the merges since it last passed.
