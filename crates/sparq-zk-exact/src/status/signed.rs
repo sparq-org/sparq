@@ -13,8 +13,7 @@ pub(super) const BLOCK: usize = LEAF * ARITY.pow(DEPTH as u32);
 pub(super) const ROOTS: usize = (Snapshot::MAX_BITS as usize).div_ceil(BLOCK);
 const LISTS: usize = 8;
 const MIN_ROOTS: usize = (Snapshot::MIN_SIGNED_BITS as usize).div_ceil(BLOCK);
-pub(crate) const LIGHT_LISTS: usize = ROOTS / MIN_ROOTS;
-pub(crate) type Counts = [u8; LIGHT_LISTS];
+const LIGHT_LISTS: usize = ROOTS / MIN_ROOTS;
 
 /// An issuer-authenticated public summary. Validity is checked separately
 /// against the entire request window. Use the same key as for issuance.
@@ -306,16 +305,6 @@ impl SignedStatus {
         })
     }
 
-    pub(crate) fn counts(&self) -> Counts {
-        let mut counts = Counts::default();
-        if !self.requires_full_paths() {
-            for (n, list) in counts.iter_mut().zip(&self.lists) {
-                *n = list.snapshot.roots.len() as u8;
-            }
-        }
-        counts
-    }
-
     pub(crate) fn open(
         &self,
         slot: &mut crate::relation::Slot,
@@ -346,6 +335,7 @@ impl SignedStatus {
                     .iter()
                     .map(|s| s.snapshot.roots.len())
                     .sum::<usize>();
+                slot.status_list = list;
                 slot.status_root = offset + e.index as usize / BLOCK;
             }
         }
@@ -355,11 +345,3 @@ impl SignedStatus {
 
 mod relation;
 pub(crate) use relation::{blank, check};
-
-pub(crate) fn valid_counts(counts: &Counts) -> bool {
-    let used = counts.iter().take_while(|n| **n != 0).count();
-    used != 0
-        && counts[..used].iter().all(|&n| n as usize >= MIN_ROOTS)
-        && counts[used..].iter().all(|&n| n == 0)
-        && counts.iter().map(|&n| n as usize).sum::<usize>() <= ROOTS
-}

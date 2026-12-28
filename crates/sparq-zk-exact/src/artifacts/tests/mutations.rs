@@ -355,7 +355,7 @@ fn single_bit_header_changes_require_a_canonical_shape() {
             let valid = match i {
                 0 => (1..=crate::admission::MAX_SLOTS as u8).contains(&edited[i]),
                 1 => edited[i] == 1,
-                2 => matches!(edited[i], 1 | 2 | 4 | 16 | 32 | 64),
+                2 => matches!(edited[i], 1 | 2 | 4 | 16 | 32 | 64 | 128),
                 _ => false, // empty program, no limit
             };
             let decoded = Setup::decode(&edited).ok().map(|s| s.encode());
@@ -395,7 +395,7 @@ fn program_header_edits_require_a_canonical_compilable_ask() {
             let valid = match i {
                 0 => compile(query, edited[0], Shape::BASE.schema).is_ok(),
                 1 => edited[1] == 1,
-                2 => matches!(edited[2], 1 | 2 | 4 | 16 | 32 | 64),
+                2 => matches!(edited[2], 1 | 2 | 4 | 16 | 32 | 64 | 128),
                 3..=6 => false, // The body offset and canonical ASK limit are fixed.
                 _ => std::str::from_utf8(&edited[7..end])
                     .is_ok_and(|q| compile(q, 1, Shape::BASE.schema).is_ok()),

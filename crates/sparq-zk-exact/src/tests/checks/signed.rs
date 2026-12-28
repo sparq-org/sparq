@@ -299,6 +299,18 @@ fn signed_issuer_list_and_entry_are_one_choice() {
     let trees = [first, next, susp, last];
     let light = signed(2, &[(0, &a), (0, &b), (1, &c)]);
     let full = signed(2, &[(0, &a), (0, &b), (0, &s), (1, &c)]);
+    assert!(!light
+        .checks
+        .signed_status
+        .as_ref()
+        .unwrap()
+        .requires_full_paths());
+    assert!(full
+        .checks
+        .signed_status
+        .as_ref()
+        .unwrap()
+        .requires_full_paths());
     let inputs = Inputs {
         snapshots: &trees,
         ..Default::default()
@@ -348,7 +360,7 @@ fn signed_issuer_list_and_entry_are_one_choice() {
         if r == &light {
             let start = swapped.statement.signed_lists.len() - 54;
             swapped.statement.signed_lists.swap(start, start + 7);
-            for i in 0..6 {
+            for i in 1..6 {
                 let mut bad = proof.clone();
                 bad.statement.signed_lists[i] += Fr::from(1);
                 assert!(!valid(&t, bad));
@@ -359,7 +371,7 @@ fn signed_issuer_list_and_entry_are_one_choice() {
                 assert!(!valid(&t, bad));
             }
             // Also try a second bit on an unused root. Its public root
-            // is zero, so the chosen node and all active sums stay intact.
+            // is zero, so the chosen word alone cannot detect this.
             let mut z = proof.clone().assign(t.variables).unwrap();
             t.check(&z).unwrap();
             let mut blank = proof.clone();
@@ -385,12 +397,144 @@ fn signed_issuer_list_and_entry_are_one_choice() {
     }
 }
 
+#[test]
+fn signed_subtree_words_bind_list_and_high_digits() {
+    // Equal clear subtrees isolate the position tags from the tree contents.
+    let (first, a) = list(1, URL, Revocation, MIN, &[]);
+    let (second, b) = list(1, OTHER, Revocation, MIN, &[]);
+    let r = signed(1, &[(0, &a), (0, &b)]);
+    let t = local(r.shape().unwrap());
+    let inputs = Inputs {
+        snapshots: &[first, second],
+        ..Default::default()
+    };
+    let c = Imported::import(&single(1, URL, 2, "1990-01-01")).unwrap();
+    let proof = relation(&r, &[&c], &inputs);
+    assert!(valid(&t, proof.clone()));
+    let words = &proof.statement.signed_lists;
+    let start = words.len() - 54;
+    assert_eq!(words[0], Fr::from(14));
+    let k = Fr::from(u64::from_be_bytes(*b"EXACTSW1"));
+    assert_eq!(words[start + 1] - words[start], k);
+    assert_eq!(words[start + 7] - words[start], k * Fr::from(81));
+    for root in [1, 7] {
+        let mut bad = proof.clone();
+        bad.slots[0].status_root = root;
+        assert!(!valid(&t, bad));
+    }
+    // Keep the URL prefix and issuer identical while changing only the
+    // selected list position. The tagged word must still reject this.
+    let mut bad = proof.clone();
+    bad.statement.signed_lists.copy_within(1..6, 6);
+    bad.slots[0].status_list = 1;
+    assert!(!valid(&t, bad));
+    for row in [1, 2, 6, 7] {
+        let mut bad = proof.clone();
+        bad.slots[0].status_list = row;
+        assert!(!valid(&t, bad));
+    }
+
+    // The live-count bound must reject even an exact copy of the right
+    // word at the first unused ordinal or at the very end of the array.
+    for root in [14, 53] {
+        let mut bad = proof.clone();
+        bad.statement.signed_lists[start + root] = words[start];
+        bad.slots[0].status_root = root;
+        assert!(!valid(&t, bad));
+    }
+    let mut empty = proof;
+    empty.statement.signed_lists[0] = Fr::from(0);
+    assert!(!valid(&t, empty));
+}
+
 struct InWindow;
 impl AcceptOnce for InWindow {
     fn accept_once(&self, _: Digest, from: u64, until: u64) -> Result<()> {
         assert_eq!((from, until), (1, 90));
         Ok(())
     }
+}
+
+#[test]
+fn signed_one_setup_for_every_light_layout() {
+    let (first, a) = list(1, URL, Revocation, MIN, &[0]);
+    let initial = signed(1, &[(0, &a)]);
+    let shape = initial.shape().unwrap();
+    let dims = crate::artifacts::dimensions(shape.clone());
+    assert_eq!(
+        dims.2,
+        crate::artifacts::dimensions(crate::admission::Shape::BASE).2
+    );
+    let setup = Setup::generate_for(&initial).unwrap();
+    let verifier = setup.verifier().unwrap();
+    let bytes = setup.encode();
+    let mut cache = HolderCache::default();
+    let holder = cache.prefetch(verifier.digest(), &bytes).unwrap();
+    drop(setup);
+    // The high bit is a valid signed-status header with no list counts.
+    // Clearing it keeps the verifier pin but changes the local matrix.
+    assert_eq!(bytes[2], 128);
+    let mut changed = bytes.clone();
+    changed[2] = 0;
+    assert!(matches!(
+        cache.prefetch(verifier.digest(), &changed),
+        Err(Error::Plan)
+    ));
+    let mut length = None;
+    let mut present = |r: Request, trees: &[Snapshot], url: &str, index| {
+        assert_eq!(r.shape().unwrap(), shape);
+        assert_eq!(r.explain().setup_bytes, bytes.len());
+        let stored = StoredRequest::create(r, &verifier, [4; 32]).unwrap();
+        let r = stored.request();
+        let read = StoredRequest::read(stored.bytes(), r.issuers.clone(), &holder).unwrap();
+        let doc = single(1, url, index, "1990-01-01");
+        let inputs = Inputs {
+            snapshots: trees,
+            ..Default::default()
+        };
+        let answer = read
+            .present_many(
+                &holder,
+                &r.domain,
+                &[Imported::import(&doc).unwrap()],
+                &inputs,
+                Clock::new(r.until - 1).slot(),
+                |_| Some(vec![0]),
+            )
+            .unwrap();
+        assert!(
+            stored
+                .verify(&verifier, &answer, &r.domain, &InWindow)
+                .unwrap()
+                .answer
+        );
+        assert_eq!(*length.get_or_insert(answer.len()), answer.len());
+    };
+    let mut trees = vec![first];
+    present(initial, &trees, URL, MIN - 1);
+    let mut certs = vec![a];
+    for i in 1..=6 {
+        let url = format!("{URL}/{i}");
+        let (tree, cert) = list(1, &url, Revocation, MIN, &[i]);
+        trees.push(tree);
+        certs.push(cert);
+        if i == 1 || i == 6 {
+            let refs = certs.iter().map(|s| (0, s)).collect::<Vec<_>>();
+            present(signed(1, &refs), &trees, &url, MIN - 1);
+        }
+    }
+    // Add a differently sized list at the front, moving both the row
+    // and the first word of the previous last list.
+    let (larger, other) = list(1, URL, Revocation, MIN * 2, &[]);
+    present(
+        signed(1, &[(0, &other), (0, &certs[6])]),
+        &[larger, trees.pop().unwrap()],
+        &format!("{URL}/6"),
+        BLOCK + 1,
+    );
+    let max = Snapshot::MAX_BITS as u32;
+    let (tree, cert) = list(1, URL, Revocation, max, &[0]);
+    present(signed(1, &[(0, &cert)]), &[tree], URL, max - 1);
 }
 
 #[test]
@@ -427,7 +571,8 @@ fn signed_exchange_and_disclosure() {
         drop(setup);
         if !full {
             let mut bad = bytes;
-            bad[7] = 0;
+            // The former list partition must not be accepted as a header.
+            bad.splice(7..7, [7, 7, 7, 0, 0, 0, 0]);
             assert!(HolderCache::default().prefetch(v.digest(), &bad).is_err());
         }
         let stored = StoredRequest::create(req, &v, [4; 32]).unwrap();

@@ -185,8 +185,6 @@ pub(crate) struct Shape {
     // Full entry check. With signed status off, this is the original digest policy.
     pub status: bool,
     pub signed: bool,
-    // The light relation partitions its selector by public subtree counts.
-    pub root_counts: crate::status::signed::Counts,
 }
 impl Shape {
     pub fn message_domain(&self) -> u64 {
@@ -213,16 +211,9 @@ impl Shape {
         holder: false,
         status: false,
         signed: false,
-        root_counts: [0; crate::status::signed::LIGHT_LISTS],
     };
     pub fn check(self) -> Result<Self> {
-        let partition_ok = if self.signed && !self.status {
-            crate::status::signed::valid_counts(&self.root_counts)
-        } else {
-            self.root_counts == crate::status::signed::Counts::default()
-        };
-        if partition_ok
-            && (1..=MAX_SLOTS as u8).contains(&self.slots)
+        if (1..=MAX_SLOTS as u8).contains(&self.slots)
             && columns::capacity(self.schema).is_some()
             && !((self.signed || self.schema != columns::SCHEMA) && self.linkable)
             && self
@@ -631,12 +622,6 @@ impl Request {
                     .as_ref()
                     .is_some_and(crate::SignedStatus::requires_full_paths),
             signed: self.checks.signed_status.is_some(),
-            root_counts: self
-                .checks
-                .signed_status
-                .as_ref()
-                .map(crate::SignedStatus::counts)
-                .unwrap_or_default(),
         }
     }
     /// Analyse the entire request, including the carried presentation budget.

@@ -1,9 +1,16 @@
 //! Open the signed column entry with the same private issuer choice as the
-//! credential. Only the public list partition determines the wiring.
+//! credential. List layout changes only the public inputs.
 use super::*;
 
 const ROW: usize = 5; // issuer position plus the column sponge state
 const LIGHT_WORDS: usize = 1 + ROW * LIGHT_LISTS + ROOTS;
+
+const SPAN: usize = ARITY.pow((LEVELS - DEPTH) as u32);
+
+// A one-hot list position and the high trits bound the tag to SPAN * LIGHT_LISTS
+// possibilities. A different opening needs a sponge preimage for one of at
+// most ROOTS * SPAN * LIGHT_LISTS targets fixed by the public words.
+const K: u64 = u64::from_be_bytes(*b"EXACTSW1");
 
 pub(crate) fn blank(shape: &crate::admission::Shape) -> Vec<Fr> {
     let n = if !shape.signed {
@@ -29,7 +36,7 @@ impl SignedStatus {
         let mut words = vec![Fr::zero(); LIGHT_WORDS];
         let (rows, roots) = words[1..].split_at_mut(ROW * LIGHT_LISTS);
         let mut offset = 0;
-        for (out, list) in rows.chunks_exact_mut(ROW).zip(&self.lists) {
+        for (i, (out, list)) in rows.chunks_exact_mut(ROW).zip(&self.lists).enumerate() {
             let cert = &list.snapshot;
             let [a, b] = url_id(&cert.url).expect("checked list URL");
             // columns::entries_digest starts with [domain, count, url_hi].
@@ -45,9 +52,11 @@ impl SignedStatus {
             state[1] += Fr::from(Purpose::Revocation as u8);
             out[0] = Fr::from((list.issuer + 1) as u64);
             out[1..].copy_from_slice(&state);
-            let end = offset + cert.roots.len();
-            roots[offset..end].copy_from_slice(&cert.roots);
-            offset = end;
+            for (j, root) in cert.roots.iter().enumerate() {
+                let tag = (i + 1) * SPAN + j;
+                roots[offset] = *root + Fr::from(K) * Fr::from(tag as u64);
+                offset += 1;
+            }
         }
         words[0] = Fr::from(offset as u64);
         words
@@ -74,51 +83,54 @@ pub(crate) fn check(
         );
     }
     let (rows, roots) = inputs[1..].split_at(ROW * LIGHT_LISTS);
+    let enabled = Wire::from(live.clone());
     let mut chosen = constant(0);
-    let mut choice = Vec::with_capacity(ROOTS);
-    for (i, root) in roots.iter().enumerate() {
+    let mut count = constant(0);
+    let mut ordinal = constant(0);
+    for (i, word) in roots.iter().enumerate() {
         let bit = Wire::from(Bit::new_witness(cs.clone(), || {
             Ok(slot.selected && slot.status_root == i)
         })?);
-        chosen += &bit * root;
-        choice.push(bit);
+        chosen += &bit * word;
+        count += &bit;
+        ordinal += bit * Fr::from((i + 1) as u64);
     }
+    count.enforce_equal(&enabled)?;
+    // The one-based ordinal (zero for padding) cannot exceed the verifier's
+    // live count. Range-check the difference even if a padded word is copied.
+    let _ = (&inputs[0] - ordinal).to_bits_le_with_top_bits_zero(ROOTS.ilog2() as usize + 1)?;
 
-    // One choice selects the subtree, its list and its within-list position.
-    // The sums partition the same Boolean wires, including on dummy slots.
     let mut row: [Wire; ROW] = std::array::from_fn(|_| constant(0));
-    let mut total = constant(0);
-    let mut position = constant(0);
-    let mut start = 0;
-    for (&count, words) in shape.root_counts.iter().zip(rows.chunks_exact(ROW)) {
-        let end = start + count as usize;
-        let mut weight = constant(0);
-        for (j, bit) in choice[start..end].iter().enumerate() {
-            weight += bit;
-            position += bit * Fr::from((j * BLOCK) as u64);
-        }
-        total += &weight;
+    let mut count = constant(0);
+    let mut list = constant(0);
+    for (i, words) in rows.chunks_exact(ROW).enumerate() {
+        let bit = Wire::from(Bit::new_witness(cs.clone(), || {
+            Ok(slot.selected && slot.status_list == i)
+        })?);
+        count += &bit;
+        list += &bit * Fr::from((i + 1) as u64);
         for (v, w) in row.iter_mut().zip(words) {
-            *v += &weight * w;
+            *v += &bit * w;
         }
-        start = end;
     }
-    inputs[0].enforce_equal(&constant(start as u64))?;
-    choice[start..]
-        .iter()
-        .fold(constant(0), |a, b| a + b)
-        .enforce_equal(&constant(0))?;
-    total.enforce_equal(&Wire::from(live.clone()))?;
+    count.enforce_equal(&enabled)?;
     let [owner, a, b, c, d] = row;
     owner.enforce_equal(issuer)?;
+
+    // Use the same digits in the signed index and the tagged subtree opening.
     let index = slot.entries[0].map_or(0, |e| e.index);
-    let (low, digits) = digits(cs, index, DEPTH)?;
-    let node = super::super::open(cs, &digits, &slot.paths[0], live)?;
-    node.conditional_enforce_equal(&chosen, live)?;
+    let (position, digits) = digits(cs, index, LEVELS)?;
+    let (path, high) = digits.split_at(DIGITS + DEPTH);
+    let j = high.iter().rev().fold(constant(0), |n, digit| {
+        n * Fr::from(ARITY as u64) + digit.value()
+    });
+    let node = super::super::open(cs, path, &slot.paths[0], live)?;
+    let tag = list * Fr::from(SPAN as u64) + j;
+    (node + tag * Fr::from(K)).conditional_enforce_equal(&chosen, live)?;
 
     // The last occupied subtree is filled with set bits after the end.
     // Finish the index block and all the column digest's zero padding.
-    let mut state = [a, b, c + position + low, d];
+    let mut state = [a, b, c + position, d];
     for _ in 1..(2 + 4 * MAX_ENTRIES) / ARITY {
         absorb(&mut state, &[]);
     }

@@ -93,6 +93,7 @@ pub struct Slot {
     pub binding: Signature,
     pub entries: [Option<Entry>; MAX_ENTRIES],
     pub status_digest: Fr,
+    pub status_list: usize,
     pub status_root: usize,
     pub paths: [Path; MAX_ENTRIES],
 }
@@ -120,6 +121,7 @@ impl Slot {
             binding: Default::default(),
             entries: [None; MAX_ENTRIES],
             status_digest: Default::default(),
+            status_list: 0,
             status_root: 0,
             paths: Default::default(),
         }

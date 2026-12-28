@@ -415,7 +415,7 @@ Keep `checks.status` and `input_commitment` absent. Use hidden keys.
 Show all named lists to the holder. Everyone learns that each selected credential belongs to a named list with a clear entry at its signed instant.
 The proof keeps the index and the choice among lists and issuers private. Naming a single list can identify it.
 Supply whole lists to all holders alike through `Inputs.snapshots`, without per-index retrieval.
-Later revocation counts from the next summary.
+Later revocation counts from the next summary. Reuse the same revocation-only setup across list layouts for a fixed query shape. Adding suspension selects a separate setup.
 
 Generate `Setup::generate_for(&request)?`, retain its owner key and validate
 the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
