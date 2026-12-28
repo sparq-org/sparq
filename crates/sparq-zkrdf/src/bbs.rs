@@ -96,7 +96,6 @@ impl PublicKey {
 }
 
 /// Pairing equations of signatures and proofs that passed every other check.
-#[must_use = "nothing is verified before the equations are checked"]
 pub struct Pairings(Vec<(PublicKey, Point, Point)>);
 
 impl Pairings {
@@ -104,6 +103,7 @@ impl Pairings {
     ///
     /// The result of `run` is returned only if the equations of all signatures
     /// and proofs that it added hold. Otherwise the result is `invalid`.
+    /// Nothing is verified inside `run`, so do not act on a result there.
     pub fn check<T, E>(
         invalid: E,
         run: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
