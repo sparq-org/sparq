@@ -814,6 +814,8 @@ fn merged_scans_match_materialised_leaves_in_order() {
     not(target_arch = "wasm32")
 ))]
 std::thread_local! {
+    pub(super) static PROJECTION_RANGES: std::cell::RefCell<Vec<(sparq_core::store::Perm, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static SIBLING_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1550,6 +1552,45 @@ fn keyed_star_matches_materialized_joins_in_order() {
     }
 
     if pso {
+        use crate::dp::JoinTree::{Join, Leaf};
+        let patterns =
+            bgp("PREFIX : <urn:> SELECT * WHERE { ?s :x ?u ; :y ?v ; :a :yes ; :b :yes }");
+        let tree = Join(
+            Box::new(Join(Box::new(Leaf(0)), Box::new(Leaf(1)))),
+            Box::new(Join(Box::new(Leaf(2)), Box::new(Leaf(3)))),
+        );
+        for (predicate, object) in [
+            ("a", "yes"),
+            ("b", "yes"),
+            ("x", "u1"),
+            ("y", "v1"),
+            ("other", "v1"),
+        ] {
+            let mut pending = g.fork();
+            let triple = format!("<urn:s0> <urn:{predicate}> <urn:{object}> .");
+            let eligible = predicate == "other";
+            if eligible {
+                pending.apply_delta_nquads(&triple, "").unwrap();
+            } else {
+                pending.apply_delta_nquads("", &triple).unwrap();
+            }
+            assert_eq!(pending.store().overlay_len(), 1);
+            let prepared = prepare_bgp(&pending, &patterns).unwrap();
+            PROJECTION_RANGES.take();
+            let fast = budget::with_budget(&live, || try_keyed_star(&pending, &prepared, &tree));
+            assert_eq!(fast.is_some(), eligible, "{predicate}");
+            assert_eq!(
+                PROJECTION_RANGES.take().len(),
+                if eligible { 4 } else { 0 },
+                "{predicate}"
+            );
+            let actual =
+                fast.unwrap_or_else(|| eval_join_tree(&pending, &prepared, &tree, &[], None));
+            pending.compact().unwrap();
+            let expected = eval_join_tree(&pending, &prepared, &tree, &[], None);
+            assert_eq!(rowset(&actual), rowset(&expected));
+        }
+
         let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {pair} }}");
         let err = bind_join_run_grouping::cancel_at(1024..4096, 0, |budget| {
             crate::query_with_budget(&g, &q, budget).unwrap_err()

@@ -1130,6 +1130,9 @@ fn unique_on(graph: &Graph, p: &Prepared, key: &Variable) -> bool {
     let Some(stats) = p.id_pat[1].and_then(|id| graph.store().pred_stat(id)) else {
         return false;
     };
+    if graph.store().has_pending(&p.id_pat) {
+        return false;
+    }
     match p.var_pos(key) {
         Some(0) if graph.store().has_perm(Perm::Pso) => stats.ndv_subj == stats.count,
         Some(2) => stats.ndv_obj == stats.count,

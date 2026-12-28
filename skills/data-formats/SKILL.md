@@ -251,6 +251,8 @@ also bind a leading prefix of the requested order.
 `Some(ControlFlow)`. It returns `None` without invoking the callback whenever
 `scan_perm` would decline. `has_pending(&pattern)` checks for a matching insertion
 or deletion in the order chosen by `scan`. A false result means a raw scan borrows.
+The first `estimate` or `has_pending` after an update can sort pending changes
+in the chosen order.
 
 Check `graph.store().has_exact_pred_stats()` before relying on the counts from
 `pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
@@ -267,8 +269,10 @@ on each element of `batch.rows.iter()` to recover canonical IDs. Return
 `std::ops::ControlFlow::Continue(())` to keep reading or `Break(())` to stop before the next
 block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer.
 Overlay merges deliver surviving rows before reading the next block and keep pending
-inserts in the store's cached permutation order. By default a permutation caches
-sorted deletions on the first read after `ilog2(deletion_count)` linear passes.
+inserts in the store's cached permutation order. A merge covering every deletion
+caches their order immediately. Otherwise the store caches sorted deletions on
+the first read after `ilog2(deletion_count)` passes, counting partial sorts toward
+that threshold. Forks share initialized projections of both insertions and deletions.
 Enable `overlay-deleted-projections` on `sparq-core` to cache on first use.
 
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):

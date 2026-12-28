@@ -347,14 +347,15 @@ fn seek_predicate(
     scan_limit: usize,
 ) -> Result<Option<Vec<Row>>, String> {
     use sparq_core::store::Perm;
-    let Some(matches) = graph.store().scan_perm(&[None, Some(id), None], Perm::Pso) else {
+    let pattern = [None, Some(id), None];
+    if graph.store().estimate(&pattern) > scan_limit {
+        return Ok(None);
+    }
+    let Some(matches) = graph.store().scan_perm(&pattern, Perm::Pso) else {
         return Ok(None);
     };
     #[cfg(test)]
     bind_join_run_grouping::observe_scan(matches.perm);
-    if matches.rows.len() > scan_limit {
-        return Ok(None);
-    }
     let subjects = graph.store().scan(&anchor.id_pat);
     let mut rest = subjects.rows.as_ref();
     let mut rows = Vec::new();
@@ -1975,4 +1976,49 @@ fn pending_filter_and_ask_plans_respect_interruptible_sort_limit() {
         check(&g, &crate::QueryBudget::unlimited(), true).rows,
         expected.rows
     );
+}
+
+#[cfg(all(
+    test,
+    feature = "algebra-rewrite",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_predicate_seek_checks_live_count_before_opening_pso() {
+    use sparq_core::store::Perm;
+    let mut data = String::from("@prefix : <urn:> .");
+    for i in 0..1024 {
+        data.push_str(&format!(" :s{i} :type :T ; :p :v,1,2,3,4,5,6,7 ."));
+    }
+    let base = Graph::load_str(&data, "turtle").unwrap();
+    let q = prepare_without_rewrite(
+        "PREFIX : <urn:> SELECT ?s ?p ?o WHERE { ?s :type :T . ?s ?p ?o FILTER(?p = :p) }",
+    );
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (pending, fresh, _) in pending_cases(
+        &base,
+        "<urn:s1023> <urn:p> <urn:new> .",
+        "<urn:s1022> <urn:p> <urn:v> .",
+    ) {
+        let expected = crate::query_prepared_with_budget(&fresh, &q, &general).unwrap();
+        bind_join_run_grouping::take_observed();
+        IRI_FILTER_USED.take();
+        let actual = crate::query_prepared_with_budget(&pending, &q, &live).unwrap();
+        assert!(IRI_FILTER_USED.take());
+        assert_eq!(actual.rows, expected.rows);
+        // The saved count is exactly at the crossover. Only the insertion
+        // alone makes it too large. The fallback must probe each subject.
+        // Compact indexes lack PSO and the whole SPO range has changes.
+        let scans = if expected.len() <= 8192 && base.store().has_perm(Perm::Pso) {
+            1
+        } else {
+            1024
+        };
+        assert_eq!(bind_join_run_grouping::take_observed().1, scans);
+    }
 }

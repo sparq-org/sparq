@@ -1309,7 +1309,8 @@ SPARQL Update `USING` identity behavior.
   and index lookups. This requires a common key and a pattern whose only
   variable is that key. With a budget, a large pending update set can defer
   ordered reads to the ordinary plan. At most one arm may lack
-  evidence of uniqueness on the key. The planner treats distinct subject
+  evidence of uniqueness on the key. Pending changes to a predicate prevent
+  its saved counts from establishing uniqueness. The planner treats distinct subject
   counts as evidence only if the store has the PSO index. In parallel
   builds, an interruptible star with a leaf large enough for a parallel
   scan keeps `Cout` and the generic executor unless the smallest key-only
@@ -1510,11 +1511,12 @@ SPARQL Update `USING` identity behavior.
   ```
 
   Cargo unifies this feature for engine queries using that same core package.
-  By default each order makes `ilog2(deletion_count)` linear passes before
-  caching sorted deletions on the next read. The feature sets this threshold
-  to zero. Concurrent readers share one initializer. Changing the deletion set
-  resets the projections and pass counts. Forks and snapshots copy each built
-  vector alongside the hash set. Measure the intended workload with
+  A merge covering all deletions caches their order immediately. Otherwise
+  the default threshold is `ilog2(deletion_count)` passes per order. Sorting
+  a subset counts toward that threshold. The feature sets it to zero.
+  Concurrent readers share one initializer. Changing the deletion set resets
+  its projections and pass counts. Forks and snapshots share built projections
+  and copy the underlying update sets. Measure the intended workload with
   `bench/overlay-count` to compare the two policies.
 - **Sharing one `Graph` across server threads** — a `sparq_core::Graph` (and its read-only
   `GraphSnapshot`) is **`Send + Sync`** (guaranteed by a compile-time assertion in `sparq-core`), so

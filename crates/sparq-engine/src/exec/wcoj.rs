@@ -1841,6 +1841,38 @@ pub(super) fn sparse_subjects<'a, const COL: usize>(
     )
 }
 
+/// Open a full predicate range for a projected join.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn projection_range<'a>(
+    graph: &'a Graph,
+    p: &Prepared,
+    perm: sparq_core::store::Perm,
+) -> Option<sparq_core::store::Scan<'a>> {
+    let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+    #[cfg(test)]
+    wcoj_tests::PROJECTION_RANGES.with_borrow_mut(|ranges| {
+        ranges.push((perm, matches!(scan.rows, std::borrow::Cow::Owned(_))));
+    });
+    Some(scan)
+}
+
+/// Check the object prefix without materializing a second predicate
+/// range in POS order. The caller has already checked for an empty PSO.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn bound_objects(graph: &Graph, p: &Prepared) -> bool {
+    let store = graph.store();
+    store.has_perm(sparq_core::store::Perm::Pos)
+        && store.estimate(&[None, p.id_pat[1], Some(NO_ID)]) == 0
+}
+
 /// For two predicate scans linked object-to-subject, a unique build key
 /// needs just its other ID. Read the build in key order but retain the
 /// probe's PSO order and the hash join's build-first column layout.
@@ -1868,6 +1900,7 @@ fn project_unique_chain(
         || !needs_pso(build)
         || !needs_pso(probe)
         || probe.prefer_bind(build.est)
+        || !ordered_reads_allowed(graph)
         || store.is_compressed()
     {
         return None;
@@ -1878,10 +1911,13 @@ fn project_unique_chain(
         (false, true) => (Perm::Pos, stat.ndv_obj, po),
         _ => return None,
     };
-    if ndv != build.est {
+    // With object-ordered build keys, restriction can also open the
+    // entire PSO links range. Decline before opening either scan.
+    let probe_subject = perm == Perm::Pos;
+    if ndv != build.est || (probe_subject && store.has_pending(&build.id_pat)) {
         return None;
     }
-    let keys = store.scan_perm(&build.id_pat, perm)?;
+    let keys = projection_range(graph, build, perm)?;
     let lo = keys.rows.first()?[1];
     let hi = keys.rows.last()?[1];
     let span = ((hi - lo) as usize).checked_add(1)?;
@@ -1889,15 +1925,14 @@ fn project_unique_chain(
     if lo == NO_ID || span > probe.est.saturating_mul(size_of::<Row>() / size_of::<Id>()) {
         return None;
     }
-    let scan = store.scan_perm(&probe.id_pat, Perm::Pso)?;
-    let probe_subject = perm == Perm::Pos;
-    // An unbound probe key sorts first in its own permutation.
-    let first = if probe_subject {
-        scan.rows.first()?[1]
+    let scan = projection_range(graph, probe, Perm::Pso)?;
+    let first = scan.rows.first()?;
+    let bound = if probe_subject {
+        first[1] != NO_ID
     } else {
-        store.scan_perm(&probe.id_pat, Perm::Pos)?.rows.first()?[1]
+        bound_objects(graph, probe)
     };
-    if first == NO_ID || keys.rows.len() != build.est || scan.rows.len() != probe.est {
+    if !bound || keys.rows.len() != build.est || scan.rows.len() != probe.est {
         return None;
     }
 
@@ -2005,7 +2040,7 @@ fn project_unique_chain(
         if probe_subject {
             // Follow distinct build subjects through one PSO range. The
             // parent expands duplicate bindings, so count each link once.
-            let links = store.scan_perm(&build.id_pat, Perm::Pso)?;
+            let links = projection_range(graph, build, Perm::Pso)?;
             let runs = subject_runs(keys, &links.rows);
             let count = runs.last().map_or(0, |&(end, _)| end);
             if count > BATCH {
@@ -2041,13 +2076,17 @@ fn project_unique_chain(
         table.resize(span, NO_ID);
     }
     // The distinct count already equals the scan length. When exact, it
-    // proves strict key order in this sorted slice. The opposite predicate
-    // order puts any unbound payload first. Keep the full check on small
+    // proves strict key order in this sorted slice. Check for unbound
+    // payloads in the opposite order. Keep the full check on small
     // builds, on reopened indexes and when filling the direct table.
     let mut verify = keys.rows.as_ref();
     if sparse && verify.len() >= BATCH && store.has_exact_pred_stat(build.id_pat[1]?) {
-        let by_value = if probe_subject { Perm::Pso } else { Perm::Pos };
-        if store.scan_perm(&build.id_pat, by_value)?.rows.first()?[1] == NO_ID {
+        let bound = if probe_subject {
+            projection_range(graph, build, Perm::Pso)?.rows.first()?[1] != NO_ID
+        } else {
+            bound_objects(graph, build)
+        };
+        if !bound {
             return None;
         }
         verify = &[];
@@ -2273,14 +2312,14 @@ fn project_object_matches(
         || n >= PAR_THRESHOLD
         || input.vars.len() >= Row::new().inline_size()
         || input.col(subject).is_some()
+        || !ordered_reads_allowed(graph)
         || store.is_compressed()
     {
         return None;
     }
-    let scan = store.scan_perm(&p.id_pat, Perm::Pso)?;
+    let scan = projection_range(graph, p, Perm::Pso)?;
     // Only substitute a strict build/probe split with fully bound keys.
-    // An unbound object would sort first in POS.
-    if scan.rows.len() <= n || store.scan_perm(&p.id_pat, Perm::Pos)?.rows.first()?[1] == NO_ID {
+    if scan.rows.len() <= n || !bound_objects(graph, p) {
         return None;
     }
 
@@ -3989,13 +4028,15 @@ pub(super) fn try_keyed_star(
         || !graph.has_raw_memory_indexes()
         || !exact_leaf_stats(graph, a)
         || !exact_leaf_stats(graph, b)
+        || graph.store().has_pending(&x.id_pat)
+        || y.is_some_and(|p| graph.store().has_pending(&p.id_pat))
     {
         return None;
     }
     // Check the leading unbound column in each required order. An
     // unbound join key would require a compatibility join.
     let range = |p: &Prepared, perm| {
-        let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+        let scan = projection_range(graph, p, perm)?;
         let std::borrow::Cow::Borrowed(rows) = scan.rows else {
             return None;
         };
@@ -4523,7 +4564,7 @@ fn bind_runs_coalesce_only_contiguous_matches() {
 fn pending_projected_ranges_match_materialized_joins() {
     use crate::dp::JoinTree::Leaf;
     use sparq_core::store::Perm;
-    use wcoj_tests::{bgp, CHAIN_BUILD, OBJECT_POSTING_BYTES, SIBLING_ROWS};
+    use wcoj_tests::{bgp, CHAIN_BUILD, OBJECT_POSTING_BYTES, PROJECTION_RANGES, SIBLING_ROWS};
 
     let mut data = String::from("@prefix : <urn:> . :s0 :key :v . :s1 :key :w .");
     for i in 0..512 {
@@ -4534,7 +4575,7 @@ fn pending_projected_ranges_match_materialized_joins() {
         return;
     }
     let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :p ?o . ?o :link ?v . ?s :key ?k }");
-    for (pending, fresh, _) in pending_cases(
+    for (pending, fresh, related) in pending_cases(
         &g,
         "<urn:s0> <urn:p> <urn:s1> .",
         "<urn:s0> <urn:p> <urn:s0> .",
@@ -4544,9 +4585,18 @@ fn pending_projected_ranges_match_materialized_joins() {
         let compare = |actual: Bindings, reference: Bindings| {
             assert_eq!(wcoj_tests::rowset(&actual), wcoj_tests::rowset(&reference));
         };
+        // PSO supplies the ordinary join input. Checking for unbound
+        // objects must never open a second, owned POS range.
         CHAIN_BUILD.take();
+        PROJECTION_RANGES.take();
         let chain = project_unique_chain(&pending, &prepared[1], &prepared[0], None).unwrap();
-        assert_eq!(CHAIN_BUILD.take().1, 512);
+        assert_eq!(
+            PROJECTION_RANGES.take(),
+            [(Perm::Pso, false), (Perm::Pso, related)]
+        );
+        let (slots, verified) = CHAIN_BUILD.take();
+        assert!(slots > 0);
+        assert_eq!(verified, 512);
         compare(chain, join_bindings(leaf(1), leaf(0)));
 
         let keys = leaf(2);
@@ -4570,8 +4620,125 @@ fn pending_projected_ranges_match_materialized_joins() {
         objects.vars[0] = Variable::new("o").unwrap();
         objects.sorted_by = None;
         OBJECT_POSTING_BYTES.take();
+        PROJECTION_RANGES.take();
         let matches = project_object_matches(&pending, &prepared[0], &objects, None).unwrap();
+        assert_eq!(PROJECTION_RANGES.take(), [(Perm::Pso, related)]);
         assert!(OBJECT_POSTING_BYTES.take() > 0);
         compare(matches, join_bindings(objects, leaf(0)));
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_chain_checks_links_and_duplicate_dense_keys() {
+    use crate::dp::JoinTree::Leaf;
+    use sparq_core::store::Perm;
+    use wcoj_tests::{bgp, rowset, PROJECTION_RANGES};
+
+    let base = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b ; :link :b . :b :p :c ; :link :c . :c :p :a .",
+        "trig",
+    )
+    .unwrap();
+    if !base.store().has_perm(Perm::Pso) {
+        return;
+    }
+    for (body, add, links) in [
+        (
+            "?s :link ?o . ?o :p ?v",
+            "<urn:c> <urn:link> <urn:a> .",
+            true,
+        ),
+        (
+            "?o :link ?v . ?s :p ?o",
+            "<urn:a> <urn:link> <urn:c> .",
+            false,
+        ),
+    ] {
+        // Keep the saved distinct count equal to the live row count.
+        let mut pending = base.fork();
+        pending
+            .apply_delta_nquads(add, "<urn:b> <urn:link> <urn:c> .")
+            .unwrap();
+        let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&pending, &patterns).unwrap();
+        let build = &prepared[0];
+        let probe = &prepared[1];
+        let driver = Bindings::unsorted(
+            vec![Variable::new("s").unwrap()],
+            vec![Row::from_slice(&[pending.dict().lookup_iri("urn:a")])],
+        );
+        PROJECTION_RANGES.take();
+        let fast = project_unique_chain(&pending, build, probe, links.then_some(&driver));
+        assert!(fast.is_none());
+        let scans = PROJECTION_RANGES.take();
+        if links {
+            assert!(scans.is_empty());
+        } else {
+            assert_eq!(scans, [(Perm::Pso, true), (Perm::Pso, false)]);
+        }
+        let join = |g: &Graph| {
+            let leaf = |i| eval_join_tree(g, &prepared, &Leaf(i), &[], None);
+            join_bindings(leaf(0), leaf(1))
+        };
+        let actual = fast.unwrap_or_else(|| join(&pending));
+        pending.compact().unwrap();
+        assert_eq!(rowset(&actual), rowset(&join(&pending)));
+        assert_eq!(actual.rows.len(), 2);
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_projection_respects_the_interruptible_sort_limit() {
+    use crate::dp::JoinTree::Leaf;
+    use sparq_core::store::Perm;
+    use wcoj_tests::{bgp, rowset, PROJECTION_RANGES};
+    let mut g = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b . :b :link :c . :c :p :b .",
+        "trig",
+    )
+    .unwrap();
+    if !g.store().has_perm(Perm::Pso) {
+        return;
+    }
+    let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :p ?o . ?o :link ?v }");
+    let prepared = prepare_bgp(&g, &patterns).unwrap();
+    let leaf = |i| eval_join_tree(&g, &prepared, &Leaf(i), &[], None);
+    let expected = rowset(&join_bindings(leaf(1), leaf(0)));
+    let input = leaf(1);
+    let check = |g: &Graph, allowed: bool| {
+        PROJECTION_RANGES.take();
+        let results = [
+            project_unique_chain(g, &prepared[1], &prepared[0], None),
+            project_object_matches(g, &prepared[0], &input, None),
+        ];
+        assert_eq!(PROJECTION_RANGES.take().is_empty(), !allowed);
+        for result in results {
+            assert_eq!(result.is_some(), allowed);
+            if let Some(actual) = result {
+                assert_eq!(rowset(&actual), expected);
+            }
+        }
+    };
+    let data: String = (0..65_536)
+        .map(|i| format!("<urn:x{i}> <urn:q> <urn:y> .\n"))
+        .collect();
+    g.apply_delta_nquads(&data, "").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    budget::with_budget(&live, || check(&g, true));
+    g.apply_delta_nquads("<urn:last> <urn:q> <urn:y> .", "")
+        .unwrap();
+    budget::with_budget(&live, || check(&g, false));
+    check(&g, true);
 }

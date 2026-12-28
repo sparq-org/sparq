@@ -173,6 +173,8 @@ impl PermData {
     }
 }
 
+type Projection = std::sync::OnceLock<std::sync::Arc<[[Id; 3]]>>;
+
 /// Pending updates layered over the immutable base indexes (the T17 delta-overlay):
 /// triples INSERTED since the last compaction, and base triples DELETED since then.
 /// Consulted at scan time — the base stays immutable (and mmap-able), and an update
@@ -182,16 +184,16 @@ impl PermData {
 ///
 /// `Clone` because [`TripleStore::fork`] carries the overlay into the forked store
 /// BY VALUE (O(overlay), bounded by the compaction policy) while the base indexes are
-/// shared structurally.
+/// shared structurally along with any initialized projections.
 #[derive(Default, Clone)]
 struct Overlay {
     added: Vec<[Id; 3]>,
     deleted: FxHashSet<[Id; 3]>,
     /// CACHED perm-sorted projections of `added`, indexed by `perm as usize`
     /// (sq-7d3dj.16). See [`Overlay::added_sorted`].
-    added_by_perm: [std::sync::OnceLock<Vec<[Id; 3]>>; 6],
+    added_by_perm: [Projection; 6],
     /// Unlike additions, even SPO needs a sorted copy for ordered reads.
-    deleted_by_perm: [std::sync::OnceLock<Vec<[Id; 3]>>; 6],
+    deleted_by_perm: [Projection; 6],
     passes: [LinearPasses; 6],
 }
 
@@ -227,7 +229,7 @@ impl Overlay {
             let mut rows: Vec<[Id; 3]> =
                 self.added.iter().map(|t| [t[order[0]], t[order[1]], t[order[2]]]).collect();
             rows.sort_unstable();
-            rows
+            rows.into()
         })
     }
 
@@ -267,7 +269,7 @@ impl Overlay {
         Some(slot.get_or_init(|| {
             let mut rows: Vec<_> = self.project_deleted(perm).collect();
             rows.sort_unstable();
-            rows
+            rows.into()
         }))
     }
 
@@ -294,6 +296,25 @@ impl Overlay {
             .project_deleted(perm)
             .filter(|r| lo <= *r && *r <= hi)
             .collect();
+        if rows.len() == self.deleted.len() {
+            // Even a prefix can cover the entire set. Sort only in the
+            // winning initializer when several readers discover this.
+            return Cow::Borrowed(self.deleted_by_perm[perm as usize].get_or_init(|| {
+                rows.sort_unstable();
+                rows.into()
+            }));
+        }
+        // deleted_projection already charged the linear pass. Charge the
+        // partial sort in the same units, widening the product on 32-bit.
+        let m = rows.len() as u64;
+        if m > 1 {
+            let extra = m * u64::from(m.ilog2()) / self.deleted.len() as u64;
+            if extra != 0 {
+                self.passes[perm as usize]
+                    .0
+                    .fetch_add(extra as u32, Relaxed);
+            }
+        }
         rows.sort_unstable();
         Cow::Owned(rows)
     }
@@ -321,7 +342,7 @@ impl Overlay {
         if add.is_empty() && deleted.is_empty() {
             return base;
         }
-        let mut out = Vec::with_capacity(base.len() - deleted.len() + add.len());
+        let mut out = Vec::with_capacity(base.len().saturating_sub(deleted.len()) + add.len());
         let mut del = &*deleted;
         let _ = merge_runs(&base, &mut add, &mut del, |run| {
             out.extend_from_slice(run);
@@ -350,7 +371,7 @@ impl Overlay {
             .iter()
             .chain(&self.deleted_by_perm)
             .filter_map(|slot| slot.get())
-            .map(|rows| rows.capacity() * std::mem::size_of::<[Id; 3]>())
+            .map(|rows| std::mem::size_of_val(rows.as_ref()))
             .sum();
         self.added.capacity() * std::mem::size_of::<[Id; 3]>()
             + self.deleted.capacity() * 13
@@ -413,6 +434,14 @@ fn merge_runs(
         // Insertions can occur even between consecutive deleted base rows.
         while !add.is_empty() && add[0] < base[0] {
             push(&add[..1])?;
+            *add = &add[1..];
+        }
+        // A damaged index can disagree with the overlay. Advance past
+        // missing tombstones and leave an already present row to the base.
+        while !del.is_empty() && del[0] < base[0] {
+            *del = &del[1..];
+        }
+        if add.first() == base.first() {
             *add = &add[1..];
         }
         while !base.is_empty()
@@ -1771,6 +1800,11 @@ impl TripleStore {
         }
         if deleted_changed {
             ov.invalidate_deleted();
+            // Linear passes visit buckets, even after a bulk undelete.
+            let capacity = ov.deleted.capacity();
+            if capacity > 1024 && capacity > 4 * ov.deleted.len() {
+                ov.deleted.shrink_to(2 * ov.deleted.len());
+            }
         }
         self.overlay = if ov.is_empty() { None } else { Some(ov) };
     }
@@ -1821,7 +1855,8 @@ impl TripleStore {
     }
 
     /// Heap footprint of the permutation indexes, the overlay and the planner's
-    /// per-predicate statistics map in bytes (for benchmarking). Memory-mapped
+    /// per-predicate statistics map in bytes (for benchmarking). Each holder
+    /// counts shared indexes and cached overlay projections. Memory-mapped
     /// permutations contribute 0 — their resident pages are OS page cache. The stats map
     /// is counted as capacity × (entry + 1 control byte), like `Dict`'s tables (#3115).
     pub fn heap_bytes(&self) -> usize {
@@ -1892,6 +1927,7 @@ impl TripleStore {
 
     /// Whether pending insertions or deletions match this pattern. Uses
     /// the same order as [`Self::scan`]. A clean raw range can be borrowed.
+    /// The first call after an update can sort pending changes in that order.
     pub fn has_pending(&self, pattern: &Pattern) -> bool {
         let Some(overlay) = &self.overlay else {
             return false;
@@ -2075,9 +2111,10 @@ impl TripleStore {
     }
 
     /// Estimated number of matches for a pattern (the range length) — the cardinality
-    /// estimate used by the greedy planner. Cheap for every storage mode: raw modes
+    /// estimate used by the greedy planner. On the base, raw modes
     /// subtract binary-search bounds; the compressed mode counts via the block directory
     /// decoding at most two boundary blocks (never the whole range).
+    /// The first call after an update can sort pending changes in the chosen order.
     pub fn estimate(&self, pattern: &Pattern) -> usize {
         let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
@@ -3536,6 +3573,7 @@ mod tests {
         assert!(!raw.is_compressed());
         for reopened in [&raw, &lazy, &eager] {
             assert!(!reopened.has_exact_pred_stats());
+            assert!(!reopened.has_exact_pred_stat(1));
             assert!(!reopened.fork().has_exact_pred_stats());
         }
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");

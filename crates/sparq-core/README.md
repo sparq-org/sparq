@@ -73,11 +73,13 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.
 - **Pending changes** — `graph.store().has_pending(&pattern)` checks both insertions and
   deletions. Unchanged raw ranges still borrow their base rows. Ordered scans merge
-  changes with runs of base rows. Each permutation caches sorted deletions after
-  `ilog2(deletion_count)` linear passes. The default-off `overlay-deleted-projections`
-  feature builds each projection on first use instead. Concurrent readers share the
-  sort. Forks and snapshots copy built projections, each proportional to the deletion
-  count. Changing the deletion set resets all its projections and pass counts.
+  changes with runs of base rows. A scan covering all deletions caches their order
+  immediately. Other reads count toward a threshold of `ilog2(deletion_count)`
+  linear passes, including the cost of partial sorts. The default-off
+  `overlay-deleted-projections` feature sets this threshold to zero. The first
+  `estimate` or `has_pending` after an update can sort pending changes in its order.
+  Forks and snapshots share built projections of additions and deletions. Each
+  holder counts them in `heap_bytes`. Changing the deletion set resets its caches.
 - **Out-of-core store** — query datasets larger than RAM from a memory-mapped on-disk store,
   with optional block compression and near-zero resident heap. The opt-in `block-bloom` feature
   adds per-block Bloom filters on high-NDV columns to skip the block decode on equality-bound

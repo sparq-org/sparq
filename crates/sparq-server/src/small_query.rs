@@ -1079,6 +1079,38 @@ mod tests {
     }
 
     #[test]
+    fn inline_probes_follow_live_deletions_after_bulk_undelete() {
+        let first: String = (0..4096)
+            .map(|i| format!("<urn:x{i}> <urn:q> <urn:s> .\n"))
+            .collect();
+        let extra = "<urn:next> <urn:q> <urn:s> .\n";
+        let rest: String = (4096..32768)
+            .map(|i| format!("<urn:x{i}> <urn:q> <urn:s> .\n"))
+            .collect();
+        let mut graph = Graph::load_str(
+            &format!("<urn:s> <urn:p> <urn:o> .\n{first}{extra}{rest}"),
+            "nt",
+        )
+        .unwrap();
+        let q = prepare("ASK { <urn:s> <urn:p> ?o }");
+        for (insert, delete, count, inline) in [
+            ("", first.as_str(), 4096, true),
+            ("", extra, 4097, false),
+            ("", rest.as_str(), 32769, false),
+            (rest.as_str(), "", 4097, false),
+            (extra, "", 4096, true),
+        ] {
+            graph.apply_delta_nquads(insert, delete).unwrap();
+            assert_eq!(graph.store().overlay_len(), count);
+            assert_eq!(
+                ask(&graph, &q, &QueryBudget::default()),
+                inline.then_some(true)
+            );
+            assert!(sparq_engine::ask_prepared(&graph, &q).unwrap());
+        }
+    }
+
+    #[test]
     fn stale_predicate_counts_decline() {
         let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
         let query = prepare("ASK { ?s <urn:new> ?o }");

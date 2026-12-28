@@ -70,7 +70,7 @@ fn deleted_cache_is_lazy_reused_and_accounted() {
                 pointer
             );
         }
-        expected_heap += rows.capacity() * std::mem::size_of::<[Id; 3]>();
+        expected_heap += size_of_val(rows.as_ref());
         assert_eq!(ov.heap_bytes(), expected_heap);
         for other in Perm::ALL {
             if other as usize > perm as usize {
@@ -206,9 +206,9 @@ fn deleted_cache_compressed_base_matches_rebuild() {
 }
 
 #[test]
-fn deleted_cache_fork_and_clone_are_independent() {
+fn forks_share_whole_read_projections_and_invalidate_independently() {
     let mut original = TripleStore::from_triples(triples());
-    original.apply_delta(&[], &[[1, 1, 2]]);
+    original.apply_delta(&[[21, 1, 2]], &[[1, 1, 2], [3, 1, 4], [4, 2, 6], [5, 1, 6]]);
     let cold_fork = original.fork();
     for &perm in BUILT {
         original.scan_perm(&[None; 3], perm).unwrap();
@@ -232,8 +232,17 @@ fn deleted_cache_fork_and_clone_are_independent() {
             .unwrap();
         let clone_rows = cloned_overlay.deleted_by_perm[slot].get().unwrap();
         assert_eq!(original_rows, fork_rows);
-        assert_ne!(original_rows.as_ptr(), fork_rows.as_ptr());
-        assert_ne!(original_rows.as_ptr(), clone_rows.as_ptr());
+        assert!(std::sync::Arc::ptr_eq(original_rows, fork_rows));
+        assert!(std::sync::Arc::ptr_eq(original_rows, clone_rows));
+        if perm != Perm::Spo {
+            let added = original.overlay.as_ref().unwrap().added_by_perm[slot]
+                .get()
+                .unwrap();
+            let shared = warm_fork.overlay.as_ref().unwrap().added_by_perm[slot]
+                .get()
+                .unwrap();
+            assert!(std::sync::Arc::ptr_eq(added, shared));
+        }
     }
     original.apply_delta(&[[1, 1, 2]], &[[2, 2, 4]]);
     for &perm in BUILT {
@@ -362,7 +371,7 @@ fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
         TripleStore::from_triples(base.clone()),
         TripleStore::from_triples_compressed(base),
     ] {
-        // The deletion table keeps its large allocation after the refresh.
+        // A bulk refresh leaves only a small fraction of the deletions.
         store.apply_delta(&refreshed[80..], &refreshed);
         assert_eq!(store.overlay_len(), 80);
         let pat = [None, Some(2), None];
@@ -524,14 +533,14 @@ fn deletion_projection_follows_passes_per_order() {
                 if i % 2 == 0 {
                     assert_eq!(ov.deleted_count(perm, [0; 3], [Id::MAX; 3]), d);
                 } else {
-                    let rows = ov.deleted_rows(perm, [0; 3], [Id::MAX; 3]);
+                    let rows = ov.deleted_rows(perm, [0; 3], [0; 3]);
                     assert!(matches!(rows, Cow::Owned(_)));
-                    assert_eq!(rows.len(), d);
+                    assert!(rows.is_empty());
                 }
                 assert!(slot.get().is_none());
             }
             assert!(matches!(
-                ov.deleted_rows(perm, [0; 3], [Id::MAX; 3]),
+                ov.deleted_rows(perm, [0; 3], [0; 3]),
                 Cow::Borrowed(_)
             ));
             assert_eq!(slot.get().unwrap().len(), d);
@@ -543,18 +552,111 @@ fn deletion_projection_follows_passes_per_order() {
             .get()
             .is_some());
         store.apply_delta(&[], &base[d..d + 1]);
+        let ov = store.overlay.as_ref().unwrap();
+        assert!(ov.deleted_by_perm[0].get().is_none());
+        assert_eq!(ov.passes[0].0.load(super::Relaxed), 0);
         assert_eq!(
             store.scan(&[None; 3]).rows[..base.len() - d - 1],
             base[d + 1..]
         );
-        assert_eq!(
-            store.overlay.as_ref().unwrap().deleted_by_perm[0]
-                .get()
-                .is_some(),
-            cfg!(feature = "overlay-deleted-projections")
-        );
         assert_eq!(fork.scan(&[None; 3]).rows, &base[d..]);
     }
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn partial_sorts_advance_the_projection_threshold() {
+    let deleted = triples();
+    let mut ov = Overlay::default();
+    ov.deleted.extend(&deleted[..16]);
+    // Sorting twelve of sixteen costs two extra passes. One count
+    // reaches the threshold and the next read must borrow.
+    let rows = ov.deleted_rows(Perm::Spo, [0; 3], deleted[11]);
+    assert!(matches!(rows, Cow::Owned(_)));
+    assert_eq!(*rows, deleted[..12]);
+    assert_eq!(ov.deleted_count(Perm::Spo, deleted[12], deleted[15]), 4);
+    assert!(ov.deleted_by_perm[0].get().is_none());
+    let rows = ov.deleted_rows(Perm::Spo, deleted[12], deleted[15]);
+    assert!(matches!(rows, Cow::Borrowed(_)));
+    assert_eq!(*rows, deleted[12..16]);
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn concurrent_partial_reads_share_the_pass_count() {
+    let mut store = TripleStore::from_triples(triples());
+    store.apply_delta(&[], &[[1, 1, 2], [2, 2, 4]]);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for s in [1, 2] {
+            let (store, start) = (&store, &start);
+            scope.spawn(move || {
+                start.wait();
+                let scan = store.scan(&[Some(s), None, None]);
+                let expected: Vec<_> = (1..=4).filter(|&p| p != s).map(|p| [s, p, s + p]).collect();
+                assert_eq!(scan.rows, expected);
+            });
+        }
+    });
+    let rows = store.overlay.as_ref().unwrap().deleted_by_perm[Perm::Spo as usize]
+        .get()
+        .unwrap();
+    assert_eq!(rows.as_ref(), [[1, 1, 2], [2, 2, 4]]);
+}
+
+#[test]
+fn bulk_undelete_releases_sparse_buckets() {
+    let base: Vec<_> = (0..8192).map(|s| [s, 1, s]).collect();
+    let mut store = TripleStore::from_triples(base.clone());
+    store.apply_delta(&[[9000, 1, 1]], &base);
+    let capacity = |store: &TripleStore| store.overlay.as_ref().unwrap().deleted.capacity();
+    assert!(capacity(&store) >= base.len());
+    store.apply_delta(&base[80..], &[]);
+    assert!((160..=320).contains(&capacity(&store)));
+    store.apply_delta(&base[..80], &base[80..]);
+    store.apply_delta(&base[80..], &[]);
+    assert_eq!(capacity(&store), 0);
+    assert_eq!(store.overlay_len(), 1);
+}
+
+#[test]
+fn merge_tolerates_inconsistent_base_rows() {
+    let base = [[2; 3], [4; 3]];
+    for (add, del) in [
+        (vec![], vec![[3; 3]]),
+        (vec![[2; 3]], vec![]),
+        (vec![], vec![[1; 3], [3; 3], [5; 3]]),
+    ] {
+        let ov = Overlay {
+            added: add,
+            deleted: del.into_iter().collect(),
+            ..Overlay::default()
+        };
+        let rows = ov.merge(Cow::Borrowed(&base), Perm::Spo, [0; 3], [Id::MAX; 3]);
+        assert_eq!(*rows, base);
+    }
+}
+
+#[test]
+fn short_run_splits_at_the_base_block_boundary() {
+    use crate::compress::BLOCK;
+    use std::ops::ControlFlow;
+    let base: Vec<_> = (0..(BLOCK + 5) as Id).map(|s| [s, 1, 1]).collect();
+    let mut store = TripleStore::from_triples(base.clone());
+    store.apply_delta(&[], &base[1..BLOCK - 2]);
+    let mut batches = Vec::new();
+    let flow = store.scan_perm_batches(&[None; 3], Perm::Spo, |batch| {
+        batches.push(batch.rows.to_vec());
+        ControlFlow::Continue(())
+    });
+    assert_eq!(flow, Some(ControlFlow::Continue(())));
+    assert_eq!(
+        batches,
+        [
+            vec![base[0], base[BLOCK - 2], base[BLOCK - 1]],
+            base[BLOCK..].to_vec()
+        ]
+    );
 }
 
 #[test]

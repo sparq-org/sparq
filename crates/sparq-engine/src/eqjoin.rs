@@ -2115,6 +2115,55 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_ask_witnesses_probe_large_ranges_and_resume_after_misses() {
+        // Serial TriG gives the two actual paths the first IDs. Padding
+        // exceeds the threshold without introducing another witness.
+        let mut data = format!(
+            "{PFX} ex:d a ex:D ; ex:link ex:s ; ex:by ex:key, ex:s .
+             ex:e a ex:E ; ex:other ex:t . ex:s ex:value ex:n . ex:t ex:value ex:n .
+             ex:key a ex:Person ; ex:id 1 ."
+        );
+        for i in 0..8200 {
+            data.push_str(&format!(
+                " ex:d{i} a ex:D . ex:e{i} a ex:E .
+                  ex:x{i} ex:value {i} ; ex:link ex:y{i} ; ex:other ex:y{i} ; ex:by ex:y{i} ."
+            ));
+        }
+        let base = Graph::load_str(&data, "trig").unwrap();
+        let paths = format!(
+            "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+             ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
+        );
+        #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+        let arms = format!(
+            "{PFX} ASK {{ ?k a ex:Person ; ex:id 1 .
+             {{ ?d ex:by ?k, ?a . ?a ex:value ?n FILTER(?a != ?k) }} UNION
+             {{ ?e ex:other ?k, ?b . ?b ex:value ?m FILTER(?b != ?k) }} }}"
+        );
+        for (pending, fresh, _) in pending_cases(
+            &base,
+            "<http://ex/s> <http://ex/value> <http://ex/m> .",
+            "<http://ex/s> <http://ex/value> <http://ex/n> .",
+        ) {
+            for q in [
+                &paths,
+                #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+                &arms,
+            ] {
+                let expected = !general_bag(&fresh, q).is_empty();
+                PROBE_EDGES.take();
+                PROBE_BATCHES.take();
+                let (answer, scans) = with_scans(|| crate::ask(&pending, q).unwrap());
+                assert_eq!(answer, expected, "{q}");
+                assert!(PROBE_BATCHES.take() > 0, "{q}");
+                assert!((1..=128).contains(&PROBE_EDGES.take()));
+                assert_eq!(scans.iter().all(|p| p[2].is_some()), expected, "{q}");
+            }
+        }
+    }
+
     #[test]
     fn indexed_ask_skips_modest_disjoint_paths() {
         let mut data = PFX.to_owned();

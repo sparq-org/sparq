@@ -3147,3 +3147,59 @@ fn pending_singleton_uses_the_live_seed_and_exact_other_range() {
         .unwrap();
     assert_eq!(crate::query_with_budget(&moved, q, &live).unwrap().len(), 6);
 }
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn pending_duplicate_invalidates_uniqueness_before_projection() {
+    let base = Graph::load_str(
+        "@prefix : <urn:> . :s :p 1, 2 ; :q :old ; :r 5 ; :t 6 .",
+        "turtle",
+    )
+    .unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?p ; :q ?q ; :r ?r ; :t ?t }";
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    for (pending, fresh, related) in pending_cases(
+        &base,
+        "<urn:s> <urn:q> <urn:new> .",
+        "<urn:s> <urn:q> <urn:old> .",
+    ) {
+        let expected = crate::without_dp_planner(|| query_bag(crate::query(&fresh, q).unwrap()));
+        DP_JOINS.take();
+        DP_SPILLS.take();
+        let actual = crate::query_with_budget(&pending, q, &live).unwrap();
+        assert_eq!(query_bag(actual), expected);
+        if !expected.is_empty() {
+            let projected = related || !base.store().has_perm(Perm::Pso);
+            assert_eq!(DP_JOINS.take(), if projected { (0, 3) } else { (3, 0) });
+            assert_eq!(DP_SPILLS.take(), if projected { 0 } else { expected.len() });
+        }
+    }
+}
+
+#[cfg(all(not(feature = "yannakakis"), not(target_arch = "wasm32")))]
+#[test]
+fn pending_named_join_widens_only_unchanged_object_probes() {
+    let mut data = String::from("@prefix : <urn:> . :root :seed :k0, :k1, :k2, :k3 .");
+    for i in 0..512 {
+        data.push_str(&format!(" :s{i} :p :k{i} ."));
+    }
+    let base = Graph::load_str(&data, "trig").unwrap();
+    let name = Term::NamedNode(NamedNode::new("urn:g").unwrap());
+    let body = ":root :seed ?k . ?s :p ?k";
+    let q = format!("PREFIX : <urn:> SELECT ?s ?k WHERE {{ GRAPH :g {{ {body} }} }}");
+    let reference = format!("PREFIX : <urn:> SELECT ?s ?k WHERE {{ {body} }}");
+    for (pending, fresh, related) in pending_cases(
+        &base,
+        "<urn:added> <urn:p> <urn:k2> .",
+        "<urn:s3> <urn:p> <urn:k3> .",
+    ) {
+        let expected = query_bag(crate::query(&fresh, &reference).unwrap());
+        let mut dataset = Graph::new();
+        dataset.add_named(name.clone(), pending).unwrap();
+        assert!(dataset.named_graph(&name).unwrap().store().has_overlay());
+        take_observed();
+        let actual = crate::query(&dataset, &q).unwrap();
+        assert_eq!(query_bag(actual), expected);
+        assert_eq!(take_observed().1, if related { 4 } else { 2 });
+    }
+}
