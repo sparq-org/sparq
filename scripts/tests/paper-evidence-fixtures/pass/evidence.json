@@ -24,23 +24,23 @@
       "environment": "canonical",
       "source": "crates/demo/tests/floors.rs::DEMO_SHACL_FLOOR",
       "binding": { "kind": "rust-anchor", "file": "crates/demo/tests/floors.rs", "anchor": "DEMO_SHACL_FLOOR" },
-      "note": "rust-anchor tier: const name exists + literal within window (literal-adjacency)."
+      "note": "rust-anchor tier: the literal the const is initialised to."
     },
     "demo.recall_floor": {
       "value": 0.90,
       "unit": "recall@10",
       "environment": "canonical",
       "source": "crates/demo/tests/floors.rs::demo_recall_floor_holds",
-      "binding": { "kind": "rust-anchor", "file": "crates/demo/tests/floors.rs", "anchor": "demo_recall_floor_holds" },
-      "note": "rust-anchor tier: test-fn anchor + float literal 0.90 in window."
+      "binding": { "kind": "rust-anchor", "file": "crates/demo/tests/floors.rs", "anchor": "demo_recall_floor_holds", "match": "recall_floor >= {value}" },
+      "note": "rust-anchor tier: the threshold at the marked place in the test body."
     },
-    "demo.grading_accuracy": {
-      "value": 0.84,
-      "unit": "accuracy",
+    "demo.document_count": {
+      "value": 3,
+      "unit": "documents",
       "environment": "canonical",
       "source": "research/notes.md",
-      "binding": { "kind": "doc-anchor", "file": "research/notes.md", "quote": "The demo arm passed the fixture oracle set exactly as designed." },
-      "note": "doc-anchor tier: exact quote present (existence-strength only)."
+      "binding": { "kind": "doc-anchor", "file": "research/notes.md", "quote": "The demo corpus has **3** documents" },
+      "note": "doc-anchor tier: exact quote present, and it carries the value."
     },
     "demo.unmigrated_floor": {
       "value": 42,

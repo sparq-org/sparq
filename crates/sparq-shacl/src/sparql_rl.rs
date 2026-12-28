@@ -1,6 +1,7 @@
-//! SPARQL 1.2 RL parsing, preparation and inference at data-shapes `04ecbb4`.
+//! SPARQL 1.2 RL parsing, preparation and inference at data-shapes `81ce3541`.
 //!
-//! [`parse`] admits concrete syntax. [`check_well_formed`] checks inScope/inUse;
+//! [`parse`] admits concrete syntax. [`check_well_formed`] checks inScope/inUse and
+//! that each body blank node label stays within one triple pattern block;
 //! [`stratify`] checks open/closed dependencies independently of variable scope.
 //! [`infer`] performs both checks and returns only new triples. All processing
 //! operations refuse IMPORTS; syntax parsing retains it without loading anything.
@@ -64,7 +65,7 @@ pub struct Rule<'a> {
     pub name: Option<&'a str>,
     /// Head template, including braces.
     pub head: &'a str,
-    /// Whether WHERE DATA restricts matching to the base graph.
+    /// Whether WHERE GROUND restricts matching to the base graph.
     pub base_only: bool,
     /// Body elements in evaluation order.
     pub body: Vec<Element<'a>>,
@@ -82,7 +83,7 @@ pub enum Element<'a> {
         variable: &'a str,
         expression: &'a str,
     },
-    /// NOT or NOT DATA, whose body contains only triples and filters.
+    /// NOT or NOT GROUND, whose body contains only triples and filters.
     Negation {
         base_only: bool,
         body: Vec<Element<'a>>,
@@ -354,7 +355,7 @@ impl<'a> Parser<'a> {
                 self.expect("}")?;
                 let head = self.slice(head_start);
                 self.expect("WHERE")?;
-                let base_only = self.eat("DATA");
+                let base_only = self.eat("GROUND");
                 let body = self.body(BodyMode::Rule)?;
                 Statement::Rule(Rule {
                     name,
@@ -425,7 +426,7 @@ impl<'a> Parser<'a> {
                         expression,
                     }
                 } else if mode == BodyMode::Rule && p.eat("NOT") {
-                    let base_only = p.eat("DATA");
+                    let base_only = p.eat("GROUND");
                     Element::Negation {
                         base_only,
                         body: p.body(BodyMode::Negation)?,
