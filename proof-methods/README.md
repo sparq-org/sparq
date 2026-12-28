@@ -205,6 +205,9 @@ and `Key::BbsAskV3`.
 For integer and timestamp casts of typed constants, use
 `ZkRdfTypedMatches`, `sparq_zkrdf::Profile::TypedMatches.issue` and
 `Key::BbsTypedMatches`. This method also returns `AuthenticatedMatches`.
+For expressions over shown terms and shorter range proofs, use
+`ZkRdfCompactMatches`, `sparq_zkrdf::Profile::CompactMatches.issue` and
+`Key::BbsCompactMatches`.
 A holder can use `ZkRdfMatches.available()` to skip rows missing an
 OPTIONAL witness or a provable operand. Verification uses the original
 offer and only counts positive matches. Selection accounts for envelope

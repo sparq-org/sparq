@@ -276,6 +276,8 @@ fn work_on_one_row_is_bounded() {
         admit(Profile::CompactMatches, &chain(24)),
         Err(Error::Capacity)
     );
+    let matches =
+        |pattern| format!("SELECT ?x {{ ?s :p ?x FILTER(REGEX(?x, '^({pattern})*.$')) }}");
     let long = "a".repeat(30_000);
     let grow = format!("REPLACE(REPLACE(?x, 'a', '{0}'), 'a', '{0}')", &long[..64]);
     for (query, expected) in [
@@ -288,6 +290,9 @@ fn work_on_one_row_is_bounded() {
             format!("SELECT ?x {{ ?s :p ?x FILTER(REGEX(CONCAT(?x, ?x, ?x), '{long}')) }}"),
             Err(Error::Capacity),
         ),
+        // The memory for a pattern can grow with the square of its length.
+        (matches("(.*)*".repeat(200)), Ok(())),
+        (matches("(.*)*".repeat(205)), Err(Error::Capacity)),
         // A long text of the query counts by its length.
         (
             format!("SELECT ?x {{ ?s :p ?y VALUES ?x {{ 'a' }} FILTER({grow} != '') }}"),
@@ -324,6 +329,20 @@ fn work_on_the_signed_terms_is_bounded() {
     });
     let long = format!("SELECT ?x {{ ?s :p ?x FILTER(STRLEN({grow}) > 1) }}");
     let pairs = "SELECT ?x ?y { ?s :p ?x OPTIONAL { ?t :q ?y FILTER(?x != ?y) } }";
+    // The engine must not evaluate a costly FILTER on more rows than allowed,
+    // even if it removes all of them.
+    let costly = format!("FILTER(STRLEN({grow}) < 1)");
+    let scan = format!("SELECT ?x {{ ?s :p ?x {costly} }}");
+    let star = format!("SELECT ?x {{ ?s :p ?x ; :q ?y {costly} }}");
+    let path = format!("SELECT ?x {{ ?s :p ?x . ?t :q ?y ; :r ?s {costly} }}");
+    let product = format!("SELECT ?x {{ ?s :p ?x . ?t :q ?y {costly} }}");
+    let table = format!("SELECT ?x {{ VALUES ?x {{ 'a' }} ?s :p ?y {costly} }}");
+    let bound = format!("SELECT ?x {{ VALUES ?x {{ 'a1' }} ?s :p ?x ; :q ?y {costly} }}");
+    let many = |predicate: &str, count: usize| {
+        let object = |i| format!(":s :{predicate} 'a{i}' . ");
+        (0..count).map(object).collect::<String>()
+    };
+    let square = format!("{} {} :s :r :s .", many("p", 40), many("q", 40));
     let text = |length| format!(":s :p '{}' .", "a".repeat(length));
     let texts = |count: usize| {
         let row = |i| format!(":s{i} :p 'a{i}' ; :q 'b' . ");
@@ -337,6 +356,22 @@ fn work_on_the_signed_terms_is_bounded() {
             &*long,
             format!("{} :s :q '{}' .", text(10), "a".repeat(40_000)),
             None,
+        ),
+        (&*scan, texts(20), None),
+        (&*scan, texts(700), Some(Error::Capacity)),
+        (
+            &*scan.replace("(?x,", "('a',"),
+            texts(700),
+            Some(Error::Capacity),
+        ),
+        (&*star, square.clone(), Some(Error::Capacity)),
+        (&*path, square.clone(), Some(Error::Capacity)),
+        (&*product, square.clone(), Some(Error::Capacity)),
+        (&*table, texts(700), Some(Error::Capacity)),
+        (
+            &*bound,
+            many("p", 2) + &many("q", 900),
+            Some(Error::Capacity),
         ),
         // A false condition of an OPTIONAL costs as much as a true one, but
         // leaves no row that the engine could count.

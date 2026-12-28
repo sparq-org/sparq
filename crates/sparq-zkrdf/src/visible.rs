@@ -51,6 +51,10 @@ pub(crate) const UNIT: usize = 128;
 /// the longest term, or [`UNIT`], fits into its value.
 pub(crate) const MAX_WORK: usize = 1 << 16;
 
+/// The longest pattern of a REGEX in bytes. The memory of a compiled pattern
+/// can grow with the square of its length.
+const MAX_PATTERN: usize = 1024;
+
 /// The size of a term of the query.
 pub(crate) fn size(value: &str) -> usize {
     1 + value.len() / UNIT
@@ -217,7 +221,12 @@ impl<'a> Reads<'a> {
             {
                 let dot = pattern.value().contains('.');
                 let size = self.admit(a, if dot { TYPED | LINE } else { TYPED })?;
-                let steps = size.saturating_mul(pattern.value().len());
+                let length = pattern.value().len();
+                let steps = if length > MAX_PATTERN {
+                    usize::MAX
+                } else {
+                    size.saturating_mul(length)
+                };
                 self.work = self.work.saturating_add(steps);
                 Some(1)
             }

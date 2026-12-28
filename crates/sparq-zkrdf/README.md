@@ -40,7 +40,7 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 - `Profile::TypedMatches` adds value-preserving integer and timestamp casts
   of typed constants. Issue separately with `Profile::TypedMatches.issue`.
   Pin `typed_matches_iri()` and `zkrdf-matches-bbs-sha256-typed-v1`.
-- `Profile::CompactMatches` adds one proof for all ranges and [expressions over shown terms](../../skills/zkrdf/SKILL.md#expressions-over-shown-terms).
+- `Profile::CompactMatches` adds one proof for all ranges and [expressions over shown terms](../../skills/zkrdf/SKILL.md#expressions-over-shown-terms). Issue separately with `Profile::CompactMatches.issue`. Pin `compact_matches_iri()` and `zkrdf-matches-bbs-sha256-compact-v1`.
 
 Only `Profile::Ask` accepts a literal with a base direction. The others refuse
 one at issuance, in the query and in a proof.

@@ -257,7 +257,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - For expressions over shown terms and shorter range proofs, issue with
   `Profile::CompactMatches.issue(&issuer, triples)?`, set the request profile
   to `Profile::CompactMatches` and pin `compact_matches_iri()`. It accepts the
-  queries of `Profile::TypedMatches` too. See
+  queries of `Profile::TypedMatches` too, except HAVING and `VERSION "1.1"` with
+  a condition on a shown term. See
   [expressions over shown terms](#expressions-over-shown-terms). One proof
   covers all ranges, and its size grows slowly with their number. The sum of
   the widths of all ranges in bits is at most 32768, otherwise `prove` and
@@ -338,7 +339,8 @@ These forms are accepted. Everything else is refused.
   `SUBSTR`, `CONCAT` and `ENCODE_FOR_URI`. `UCASE` and `LCASE` take ASCII only.
 - `LANGMATCHES(LANG(?x), "en")` with a constant range.
 - `REGEX` with a constant pattern and no flags. The pattern can have texts,
-  groups, alternatives, anchors, `.`, simple classes and `*`, `+` or `?`.
+  groups, alternatives, anchors, `.`, simple classes and `*`, `+` or `?`. It
+  has at most 1024 bytes.
 - `REPLACE` of one constant text by another, without a pattern or flags.
 - `MD5`, `SHA1`, `SHA256`, `SHA384` and `SHA512`.
 - `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES` and `SECONDS` of an `xsd:dateTime`.
@@ -360,8 +362,9 @@ A literal with an invalid value or another datatype has no value here.
 - An error in a BIND refuses the row. It never appears with an unbound variable.
   `prove` returns `Error::ResultNotProvable`. The holders that may omit rows
   leave it out.
-- If a shown term does not meet the conditions above, `prove` returns
-  `Error::UnsupportedComparison`. The other holders leave the row out.
+- If a shown term of a row that passes the FILTER does not meet the conditions
+  above, `prove` returns `Error::UnsupportedComparison`. The other holders leave
+  the row out.
 - A query with an expression over a term that is not in the answer returns
   `Error::UnsupportedQuery` at admission.
 - `Error::Capacity` means that the expressions need too much work, or that a
@@ -371,8 +374,8 @@ A literal with an invalid value or another datatype has no value here.
 - The work grows with the size of the expressions, the longest term that they
   can read and the number of rows. `REPLACE` with a long new text and long lists
   after `IN` cost most. A condition inside an OPTIONAL is evaluated on pairs of
-  rows, so it allows fewer rows. Holder and verifier apply the same limit
-  before they evaluate.
+  rows, so it allows fewer rows. Rows that a FILTER removes count too. Holder
+  and verifier apply the same limit.
 - A query with `VERSION "1.1"` and such an expression is refused. It asks for
   other boolean values than this profile uses.
 - A query with HAVING and such an expression is refused. A comparison of a shown
@@ -380,7 +383,7 @@ A literal with an invalid value or another datatype has no value here.
 
 ### Rows that can be missing
 
-In two cases the engine raises an error where the specification has a value.
+In these cases the engine raises an error where the specification has a value.
 A FILTER can then lose a correct row, and a BIND is refused. No wrong row
 appears.
 
@@ -391,6 +394,7 @@ appears.
   `1 != "a"`. The kinds are numbers, texts without a language tag, booleans and
   times. The specification finds them unequal. Compare `STR(?x)` or
   `DATATYPE(?x)` if the data mixes kinds.
+- A cast of an `xsd:date` to `xsd:dateTime`. The specification gives midnight.
 
 ## Shared answer verifier
 
@@ -451,7 +455,9 @@ columns distinguishes all the tuples. Each such column must use one
 common credential or fully visible facts throughout the group.
 Exceeding the allowance returns `Capacity` at verification.
 A query whose algebra has more than 128 levels returns `Capacity` at admission.
-Each BIND, VALUES, OPTIONAL, FILTER or operator of a flat list adds a level.
+Each BIND, VALUES, OPTIONAL, UNION, FILTER or operator of a flat list adds a
+level. This limit holds for every profile, also for older presentations. It
+applies after parsing, so limit the length of a query from someone else first.
 A failed holder self-check can instead yield `ResultNotProvable`.
 
 Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the

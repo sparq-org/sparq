@@ -143,22 +143,27 @@ impl Plan {
         patterns.any(|pattern| can_match(pattern, fact))
     }
 
-    // The length of the longest signed term that an expression can read.
-    fn longest_read(&self, facts: &[Fact]) -> usize {
+    // The number of working rows for a query with visible expressions. The
+    // longest signed term that an expression can read decides it. The engine
+    // does not count the rows of a scan that a FILTER removes, so check here
+    // that no triple pattern matches more facts.
+    fn max_rows(&self, facts: &[Fact]) -> Result<usize> {
         let scopes = &self.patterns.scopes;
         let is_read = |part: &TermPattern| matches!(part, TermPattern::Variable(v) if scopes.iter().any(|s| s.reads(v)));
         let mut longest = 0;
+        let mut most = 0;
         for pattern in scopes.iter().flat_map(|s| &s.patterns) {
-            if !pattern.iter().any(is_read) {
-                continue;
-            }
+            let mut count = 0;
             for fact in facts.iter().filter(|fact| can_match(pattern, fact)) {
+                count += 1;
                 for (_, term) in pattern.iter().zip(fact).filter(|(part, _)| is_read(part)) {
                     longest = longest.max(term.to_string().len());
                 }
             }
+            most = most.max(count);
         }
-        longest
+        let rows = self.patterns.max_rows(longest)?;
+        (most <= rows).then_some(rows).ok_or(Error::Capacity)
     }
 
     pub fn parse(text: &str, profile: Profile) -> Result<Self> {
@@ -399,7 +404,7 @@ impl Plan {
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
         let mut max_rows = MAX_ROWS;
         if self.patterns.expressions {
-            max_rows = max_rows.min(self.patterns.max_rows(self.longest_read(&facts))?);
+            max_rows = max_rows.min(self.max_rows(&facts)?);
         }
         let mut graph = Graph::new();
         graph
