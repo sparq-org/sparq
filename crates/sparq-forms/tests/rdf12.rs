@@ -5,9 +5,11 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sparq_core::Graph;
 use sparq_forms::{
-    derive_form, review, try_sparql_update, FormDescription, FormEdit, FormOptions, FormValue,
-    Mode, RefusalReason, ReviewOptions, TermRef,
+    derive_form, derive_form_validated, review, try_sparql_update, FormDescription, FormEdit,
+    FormOptions, FormValue, Mode, RefusalReason, ReviewOptions, SuggestionKind, TermRef,
+    WidgetRegistry,
 };
+use sparq_shacl::ShapesModel;
 
 mod common;
 use common::{apply, edit, field, form, graph, iri, node, options, rows, set, text, triples};
@@ -122,7 +124,8 @@ fn an_annotation_is_edited_added_and_checked_like_a_form() {
         ),
         1
     );
-    let anonymous = "SELECT (COUNT(?r) AS ?n) { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t }";
+    let anonymous =
+        "SELECT (COUNT(?r) AS ?n) { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t }";
     assert!(rows(&after, anonymous)
         .iter()
         .all(|row| row.starts_with("\"3\"")));
@@ -243,7 +246,64 @@ fn an_annotation_follows_its_value_when_that_is_replaced() {
         1
     );
     assert_eq!(count(&after, "ex:r1 ex:source ?s"), 1);
-    assert_eq!(count(&after, "?r rdf:reifies <<( ex:alice ex:salary 100 )>>"), 0);
+    assert_eq!(
+        count(&after, "?r rdf:reifies <<( ex:alice ex:salary 100 )>>"),
+        0
+    );
+}
+
+#[test]
+fn a_repair_that_replaces_a_value_keeps_its_annotations() {
+    let shapes = graph(
+        r#"ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+             sh:property [ sh:path ex:salary ; sh:name "Salary" ; sh:datatype xsd:integer ] ."#,
+    );
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:salary "100" .
+           ex:r1 rdf:reifies <<( ex:alice ex:salary "100" )>> ; ex:source "HR" ."#,
+    );
+    let mut before = derive_form_validated(
+        &data,
+        &shapes,
+        &ShapesModel::parse(&shapes),
+        &node("alice"),
+        &options(),
+        &WidgetRegistry::dash(),
+    );
+    let repair = |form: &mut FormDescription, kind| {
+        let suggestions = &field(form, "Salary").validation[0].suggestions;
+        let repair = suggestions
+            .iter()
+            .find(|suggestion| suggestion.kind == kind);
+        repair.expect("the repair").changes.clone()
+    };
+    let cast = repair(&mut before, SuggestionKind::CastDatatype);
+    let remove = repair(&mut before, SuggestionKind::RemoveValue);
+    let opts = ReviewOptions {
+        rederive: true,
+        ..ReviewOptions::default()
+    };
+    let accept = |patch| {
+        let request = FormEdit {
+            before: Some(before.clone()),
+            patch,
+            ..FormEdit::default()
+        };
+        send(&data, &shapes, &request, &opts)
+    };
+    let mut review = accept(cast.clone());
+    assert_eq!(review.changes, cast, "applied as previewed");
+    assert_eq!(annotations(&mut review.description, "Salary").len(), 1);
+    let after = apply(&data, &review.update.unwrap());
+    let kept = "ex:r1 rdf:reifies <<( ex:alice ex:salary 100 )>> ; ex:source \"HR\"";
+    assert_eq!(count(&after, kept), 1);
+    assert_eq!(count(&after, "?r rdf:reifies ?t"), 1);
+
+    let review = accept(remove.clone());
+    assert_eq!(review.changes, remove, "applied as previewed");
+    assert_eq!(remove.removed.len(), 3);
+    // Once accepted it is an edit of the field alone, which can be undone there.
+    assert!(review.outside.is_empty(), "{:?}", review.outside);
 }
 
 #[test]
@@ -254,10 +314,7 @@ fn an_annotation_that_cannot_be_written_is_refused() {
             .annotations
             .push(new_annotation("new-1"));
     });
-    assert_eq!(
-        read_only.refusals[0].reason,
-        RefusalReason::UnwritableField
-    );
+    assert_eq!(read_only.refusals[0].reason, RefusalReason::UnwritableField);
 
     // Without the data graph nobody can tell what else a reifier is used for.
     let before = derive_form(&data, &shapes, &node("alice"), &options());
@@ -357,7 +414,10 @@ fn computed_values_are_shown_beside_the_asserted_ones_and_follow_an_edit() {
     assert!(!initials.editable, "computed, not entered");
     assert_eq!(initials.values[0].term, text("Z"));
     let computed = |form: &mut FormDescription, label: &str| {
-        field(form, label).computed.clone().expect("computed values")
+        field(form, label)
+            .computed
+            .clone()
+            .expect("computed values")
     };
     assert_eq!(computed(&mut derived, "Initials").values[0].term, text("A"));
     assert!(field(&mut derived, "Override").editable);
@@ -485,9 +545,19 @@ fn a_new_value_can_be_an_instance_of_concrete_classes_only() {
     let same = send(&data, &shapes, &request, &opts);
     assert_eq!(same.changes, created.changes);
     // Taking the value out again leaves no typed node behind, in either way of asking.
-    field(request.edited.as_mut().unwrap(), "Pet").values.clear();
+    field(request.edited.as_mut().unwrap(), "Pet")
+        .values
+        .clear();
     for rederive in [false, true] {
-        let undone = send(&data, &shapes, &request, &ReviewOptions { rederive, ..opts.clone() });
+        let undone = send(
+            &data,
+            &shapes,
+            &request,
+            &ReviewOptions {
+                rederive,
+                ..opts.clone()
+            },
+        );
         assert!(undone.changes.is_empty(), "{:?}", undone.changes);
         assert!(undone.outside.is_empty() && undone.update.is_none());
     }

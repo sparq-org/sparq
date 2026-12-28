@@ -754,5 +754,10 @@ fn one_shapes_graph_evaluates_many_expressions_under_a_budget() {
     }
     assert!(free.eval(&data, &expr("bad"), &focus, &scope).is_err());
     // The budget ends with the evaluation.
-    assert_eq!(free.eval(&data, &expr("all"), &focus, &scope).unwrap().len(), 3);
+    assert_eq!(
+        free.eval(&data, &expr("all"), &focus, &scope)
+            .unwrap()
+            .len(),
+        3
+    );
 }

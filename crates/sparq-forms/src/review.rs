@@ -278,10 +278,13 @@ pub fn review(
                 .filter_map(|change| resolve(change, &baseline.focus).ok())
                 .collect::<Vec<_>>()
         };
-        let (added, removed) = (carried(&diff.added), carried(&diff.removed));
+        let fields = Changes::new(carried(&diff.added), carried(&diff.removed));
+        // What follows from the fields need not be carried either, and must not be:
+        // it would still apply after the person has undone the edit.
+        let (implied, _) = cascade(&fields, &composite, &view, &shapes_view, &model);
         let rest = Changes {
-            added: without(&direct.added, &added),
-            removed: without(&direct.removed, &removed),
+            added: without(&direct.added, &fields.added),
+            removed: without(&without(&direct.removed, &fields.removed), &implied),
         };
         (fresh, rest.to_set())
     } else {
@@ -364,9 +367,12 @@ fn drop_unused_nodes(data: &GraphView, changes: &mut Changes, patch: &mut Change
     changes
         .added
         .retain(|triple| !unused.contains(&triple.subject.clone().into()));
-    patch
-        .added
-        .retain(|triple| !triple.subject.to_term().is_ok_and(|node| unused.contains(&node)));
+    patch.added.retain(|triple| {
+        !triple
+            .subject
+            .to_term()
+            .is_ok_and(|node| unused.contains(&node))
+    });
 }
 
 /// Whether two derivations show the same values, whatever their order.

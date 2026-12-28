@@ -7,8 +7,8 @@
 //! suggestion. Applying a suggestion therefore never runs the generator's text.
 
 use crate::cascade::{cascade, Composite};
-use crate::changes::{write_update, Changes};
-use crate::derive::{bool_object, dash, literal_object, local_name, sh};
+use crate::changes::{triple_from_terms, write_update, Changes};
+use crate::derive::{bool_object, dash, literal_object, local_name, sh, RDF_REIFIES};
 use crate::description::{FormField, Suggestion, SuggestionKind};
 use crate::diff::writable_predicate;
 use oxrdf::{Literal, NamedNode, Term};
@@ -120,6 +120,21 @@ impl<'a> Suggester<'a> {
         out
     }
 
+    /// The annotations of a replaced value, made to annotate the new one. Removing
+    /// the old triple removes them there.
+    fn moved_annotations(&self, old: [Term; 3], new: [Term; 3]) -> Vec<[Term; 3]> {
+        let term = |triple| triple_from_terms(triple).map(Term::from);
+        let (Some(old), Some(new)) = (term(old), term(new)) else {
+            return Vec::new();
+        };
+        let reifies = Term::from(NamedNode::new_unchecked(RDF_REIFIES));
+        self.data
+            .subjects(RDF_REIFIES, &old)
+            .into_iter()
+            .map(|reifier| [reifier, reifies.clone(), new.clone()])
+            .collect()
+    }
+
     fn shape_of(&self, result: &ValidationResult) -> Option<&'a Shape> {
         let index = self.model.by_node(&result.source_shape)?;
         Some(&self.model.shapes[index])
@@ -160,7 +175,9 @@ impl<'a> Suggester<'a> {
         let replace = |kind, old: &Term, new: &Term| Draft {
             kind,
             message: format!("Replace {} with {}", shown(old), shown(new)),
-            added: vec![row(new)],
+            added: std::iter::once(row(new))
+                .chain(self.moved_annotations(row(old), row(new)))
+                .collect(),
             removed: vec![row(old)],
         };
         let values = || self.data.objects(&result.focus_node, predicate.as_str());

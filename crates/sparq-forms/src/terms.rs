@@ -53,7 +53,9 @@ impl TermRef {
         }
         match self.datatype.as_deref() {
             None => Ok(Literal::new_simple_literal(&self.value)),
-            Some(RDF_LANG_STRING | RDF_DIR_LANG_STRING) => Err("This text needs a language tag".to_string()),
+            Some(RDF_LANG_STRING | RDF_DIR_LANG_STRING) => {
+                Err("This text needs a language tag".to_string())
+            }
             Some(datatype) => NamedNode::new(datatype)
                 .map(|datatype| Literal::new_typed_literal(&self.value, datatype))
                 .map_err(|_| format!("<{datatype}> is not an absolute datatype IRI")),

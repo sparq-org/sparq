@@ -139,7 +139,9 @@ fn values_at<'a>(
 }
 
 fn has_reifier(annotations: &[FormDescription], annotation: &FormDescription) -> bool {
-    annotations.iter().any(|other| other.focus == annotation.focus)
+    annotations
+        .iter()
+        .any(|other| other.focus == annotation.focus)
 }
 
 /// The triple a value stands for, as a triple term. When the value is no RDF term
@@ -310,11 +312,7 @@ pub(crate) fn check_paths(form: &FormDescription) -> Result<(), Refusal> {
                 ..Refusal::new(RefusalReason::InvalidPath, "The field path is malformed")
             });
         }
-        for nested in field
-            .values
-            .iter()
-            .flat_map(FormValue::sub_forms)
-        {
+        for nested in field.values.iter().flat_map(FormValue::sub_forms) {
             check_paths(nested)?;
         }
     }
@@ -350,7 +348,10 @@ pub(crate) fn unwritable_edits(
                     let new = field.values.iter().find(|new| new.term == old.term);
                     new.is_some_and(|new| {
                         old.annotations.len() != new.annotations.len()
-                            || !old.annotations.iter().all(|a| has_reifier(&new.annotations, a))
+                            || !old
+                                .annotations
+                                .iter()
+                                .all(|a| has_reifier(&new.annotations, a))
                     })
                 });
             if changed {

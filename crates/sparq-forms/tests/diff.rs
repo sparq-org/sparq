@@ -129,7 +129,10 @@ fn update_with_greeting(term: TermRef) -> String {
         .flat_map(|group| &mut group.fields)
         .find(|field| field.path == "<http://example.org/greeting>")
         .unwrap();
-    greeting.values = vec![FormValue { term, ..Default::default() }];
+    greeting.values = vec![FormValue {
+        term,
+        ..Default::default()
+    }];
     to_sparql_update(&before, &after)
 }
 

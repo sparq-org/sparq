@@ -88,9 +88,7 @@ impl Cascade<'_> {
     fn follow(&mut self, triple: &Triple, is_part: bool) {
         for reifier in self.data.subjects(RDF_REIFIES, &triple.clone().into()) {
             let reifies = Term::from(NamedNode::new_unchecked(RDF_REIFIES));
-            if let Some(annotation) =
-                triple_from_terms([reifier, reifies, triple.clone().into()])
-            {
+            if let Some(annotation) = triple_from_terms([reifier, reifies, triple.clone().into()]) {
                 if !self.gone.contains(&annotation) {
                     self.remove(annotation, false);
                 }
@@ -133,7 +131,11 @@ impl Cascade<'_> {
             return;
         }
         self.kept.retain(|kept| kept != node);
-        let referenced = self.changes.added.iter().any(|triple| triple.object == *node)
+        let referenced = self
+            .changes
+            .added
+            .iter()
+            .any(|triple| triple.object == *node)
             || self
                 .data
                 .triples(None, None, Some(node))

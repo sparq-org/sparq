@@ -4,8 +4,8 @@
 
 use sparq_core::Graph;
 use sparq_forms::{
-    review, ChangeSet, FormDescription, FormEdit, RefusalReason, ReviewOptions, SuggestionKind, TermRef, TripleRef,
-    INVALID_VALUE,
+    review, ChangeSet, FormDescription, FormEdit, RefusalReason, ReviewOptions, SuggestionKind,
+    TermRef, TripleRef, INVALID_VALUE,
 };
 use std::collections::BTreeSet;
 
