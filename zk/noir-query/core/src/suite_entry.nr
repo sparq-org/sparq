@@ -217,15 +217,17 @@ pub(crate) fn merge_mixed_rows<let N: u32, let S: u32, let K: u32>(
     rows
 }
 
-/// Require canonical absence without building the bound alternative.
-pub(crate) fn assert_absent<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>) {
-    assert(!raw.bound & (raw.kind == 0) & (raw.lexical_len == 0) & (raw.datatype_len == 0)
-        & (raw.language_len == 0), "non-zero padding");
-    assert_raw_padding(raw);
+/// An absent term has the zero opening.
+pub(crate) fn is_absent<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>) -> bool {
+    // Each summand has an integer type, so the sum is zero only if each of them is.
+    raw.bound as Field + raw.kind as Field + raw.lexical_len as Field + raw.datatype_len as Field
+        + raw.language_len as Field + byte_total(raw) == 0
 }
 fn assert_raw_padding<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) {
-    // Byte ranges make this sum nonnegative and smaller than the field modulus.
-    let sum = crate::term_bytes::byte_sum(raw.lexical) + crate::term_bytes::byte_sum(raw.datatype)
-        + crate::term_bytes::byte_sum(raw.language) + crate::term_bytes::byte_sum(raw.key);
-    assert(sum == 0, "non-zero padding");
+    assert(byte_total(raw) == 0, "non-zero padding");
+}
+/// Byte ranges make this sum nonnegative and smaller than the field modulus.
+fn byte_total<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) -> Field {
+    crate::term_bytes::byte_sum(raw.lexical) + crate::term_bytes::byte_sum(raw.datatype)
+        + crate::term_bytes::byte_sum(raw.language) + crate::term_bytes::byte_sum(raw.key)
 }

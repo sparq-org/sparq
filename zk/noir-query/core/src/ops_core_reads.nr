@@ -33,11 +33,7 @@ pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u3
                 let checked=crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k]);
                 assert(equal_cell(checked,cell),"read opening differs from input cell");
             } else {
-                let opening=raw[r][k];
-                assert(!opening.bound & (opening.kind==0) & (opening.lexical_len==0)
-                    & (opening.datatype_len==0) & (opening.language_len==0)
-                    & (opening.lexical==[0;L]) & (opening.datatype==[0;D])
-                    & (opening.language==[0;G]) & (opening.key==[0;31]),"unused read opening padding");
+                assert(crate::suite_entry::is_absent(raw[r][k]),"unused read opening padding");
             }
         }
     }
@@ -132,7 +128,7 @@ fn reads_cannot_select_another_column() {check(input(),[[integer(1)],[integer(2)
 #[test]
 fn reads_plain_string_identity_needs_no_value_key() {
     // The signed key of this string is not the key of its lexical form.
-    let mut raw=string_raw();raw.key[0]=6;raw.key[1]=57;
+    let mut raw=string_raw();raw.key[1]=57;
     check_profiled(Table{rows:[[cell(raw)]],len:1},[[raw]],[0],[STRINGS_BY_IDENTITY],[crate::table::unbound()]);
 }
 #[test(should_fail_with="key requires literal")]
@@ -168,6 +164,7 @@ fn string_raw() -> BoundedTermOpening<65,41,1> {
     raw.lexical[0]=55;raw.lexical_len=1;
     let dt="http://www.w3.org/2001/XMLSchema#string".as_bytes();
     raw.datatype_len=dt.len();for i in 0..dt.len() {raw.datatype[i]=dt[i];}
+    raw.key[0]=6;
     raw
 }
 #[test]
@@ -185,7 +182,8 @@ fn profiled_reads_still_check_keys() {
 #[test]
 fn profiled_reads_leave_a_supported_datatype_outside_the_profile_unchecked() {
     let mut forged=integer(1);forged.lexical[0]=57;
-    check_profiled(input(),[[forged],[integer(2)]],[0],[crate::ops_core_suite::READ_DATE],[crate::table::unbound()]);
+    let mut table=input();table.rows[0][0]=cell(forged);
+    check_profiled(table,[[forged],[integer(2)]],[0],[crate::ops_core_suite::READ_DATE],[crate::table::unbound()]);
 }
 #[test]
 fn profiled_reads_leave_a_string_in_a_numeric_column_unchecked() {
