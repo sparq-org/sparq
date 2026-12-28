@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use sparq_merkle_suite::columns;
 use sparq_zk::sig;
 
-const SIGNED: u64 = u64::from_be_bytes(*b"EXACTSL1");
+const SIGNED: u64 = u64::from_be_bytes(*b"EXACTSM1");
 pub(super) const DEPTH: usize = 5;
 pub(super) const BLOCK: usize = LEAF * ARITY.pow(DEPTH as u32);
 pub(super) const ROOTS: usize = (Snapshot::MAX_BITS as usize).div_ceil(BLOCK);
@@ -185,9 +185,36 @@ impl SignedSnapshot {
         Ok(cert)
     }
 
+    /// Sign other subtree roots, as an issuer with its own signer could.
+    #[cfg(test)]
+    pub(crate) fn with_roots(&self, key: &sig::SecretKey, edit: impl Fn(&mut [Fr])) -> Self {
+        let mut cert = self.clone();
+        edit(&mut cert.roots);
+        cert.digest = tree_digest(&cert.url, cert.purpose, &cert.roots).unwrap();
+        let message = cert.message().unwrap();
+        cert.signature = sig::signature_to_hex(&sig::sign_deterministic(key, &message));
+        Self::read(&cert.issuer, &cert.encode()).unwrap()
+    }
+
     /// The signed list URL, purpose and as-of instant in Unix seconds.
     pub fn list(&self) -> (&str, Purpose, u64) {
         (&self.url, self.purpose, self.as_of)
+    }
+
+    /// The signed length in bits.
+    pub fn bits(&self) -> u64 {
+        self.len
+    }
+
+    /// The signed expiry in Unix seconds, exclusive.
+    pub fn expires(&self) -> u64 {
+        self.expires
+    }
+
+    /// Whether two summaries describe one list at one instant differently.
+    /// An honest issuer signs only one, so a holder should refuse both.
+    pub fn conflicts(&self, other: &Self) -> bool {
+        self.issuer == other.issuer && self.list() == other.list() && self != other
     }
 
     /// Match an expanded local snapshot, including its exact length.
@@ -311,7 +338,9 @@ impl SignedStatus {
         entries: &[Entry],
         snapshots: &[Snapshot],
     ) -> Result<()> {
-        if entries.is_empty() || (!self.requires_full_paths() && entries.len() != 1) {
+        if !entries.iter().any(|e| e.purpose == Purpose::Revocation)
+            || (!self.requires_full_paths() && entries.len() != 1)
+        {
             return Err(Error::Credential);
         }
         for (i, e) in entries.iter().enumerate() {
@@ -335,8 +364,10 @@ impl SignedStatus {
                     .iter()
                     .map(|s| s.snapshot.roots.len())
                     .sum::<usize>();
+                let number = e.index as usize / BLOCK;
                 slot.status_list = list;
-                slot.status_root = offset + e.index as usize / BLOCK;
+                slot.status_root = offset + number;
+                slot.status_rest = self.lists[list].snapshot.roots.len() - 1 - number;
             }
         }
         Ok(())

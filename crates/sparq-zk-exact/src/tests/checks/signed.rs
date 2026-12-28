@@ -134,16 +134,16 @@ fn signed_authority_freshness_and_policy() {
         assert!(Setup::generate_for(&bad).is_err());
     }
     for edit in [
-        |r: &mut Request| r.checks.signed_status.as_mut().unwrap().max_age_seconds -= 1,
-        |r: &mut Request| r.from = 0,
-        |r: &mut Request| r.until = 91,
         |r: &mut Request| {
             r.checks.status = Some(StatusPolicy {
                 accepted: vec![[1; 32]],
                 allow_missing: true,
             })
         },
-        |r: &mut Request| r.input_commitment = Some([0; 32]),
+        |r: &mut Request| {
+            let held = Imported::import(&licence(1, &["1990-01-01"], true)).unwrap();
+            r.input_commitment = Some(Agreement::create(&[&held]).unwrap().commitment);
+        },
         |r: &mut Request| {
             r.issuers[0].key =
                 IssuerKey::Linkable(columns::link::SigningKey::ed25519([1; 32]).public_key())
@@ -151,7 +151,25 @@ fn signed_authority_freshness_and_policy() {
     ] {
         let mut bad = signed(1, &[(0, &cert)]);
         edit(&mut bad);
-        assert!(fields(&bad).is_err());
+        assert_eq!(fields(&bad), Err(Error::UnsupportedChecks));
+    }
+    for edit in [
+        |r: &mut Request| r.checks.signed_status.as_mut().unwrap().max_age_seconds -= 1,
+        |r: &mut Request| r.from = 0,
+        |r: &mut Request| r.until = 91,
+    ] {
+        let mut bad = signed(1, &[(0, &cert)]);
+        edit(&mut bad);
+        assert_eq!(fields(&bad), Err(Error::Window));
+    }
+    assert_eq!((cert.bits(), cert.expires()), (u64::from(MIN), 91));
+    assert_eq!(tree.clear(), u64::from(MIN) - 1);
+    let (short, _) = list(1, URL, Revocation, MIN + 3, &[0, 5, MIN + 2]);
+    assert_eq!(short.clear(), u64::from(MIN));
+    let (_, twin) = list(1, URL, Revocation, MIN, &[1, 2]);
+    assert!(cert.conflicts(&twin) && twin.conflicts(&cert));
+    for same in [&cert, &other, &suspend, &second] {
+        assert!(!cert.conflicts(same));
     }
     let future = tree
         .sign(&issuer(1), &keypair_from_seed(&[1; 32]), 2, 120)
@@ -244,6 +262,7 @@ fn unchecked(r: &Request, c: &Credential, trees: &[&Snapshot], root: usize) -> R
     );
     let slot = &mut proof.slots[0];
     slot.status_root = root;
+    slot.status_rest = (6 - root % 7).min(6);
     for (i, e) in columns::open(c).unwrap().entries.into_iter().enumerate() {
         slot.entries[i] = Some(e);
         let which = usize::from(trees.len() > 1 && e.purpose == Suspension);
@@ -284,6 +303,16 @@ fn signed_padding_and_set_bits() {
             &t,
             unchecked(&r, &double, &[&trees[0], &trees[1]], 0)
         ));
+        // A second list adds to the revocation check and never replaces it.
+        let only = issue(
+            1,
+            &single(1, URL, 0, "1990-01-01")
+                .document
+                .replace("revocation", "suspension"),
+            times(),
+        );
+        refused(&r, &only, &trees);
+        assert!(!valid(&t, unchecked(&r, &only, &[&trees[1], &trees[1]], 0)));
         let missing = licence(1, &["1990-01-01"], true);
         refused(&r, &missing, &trees);
         assert!(!valid(&t, unchecked(&r, &missing, &[], 0)));
@@ -360,7 +389,7 @@ fn signed_issuer_list_and_entry_are_one_choice() {
         if r == &light {
             let start = swapped.statement.signed_lists.len() - 54;
             swapped.statement.signed_lists.swap(start, start + 7);
-            for i in 1..6 {
+            for i in 0..5 {
                 let mut bad = proof.clone();
                 bad.statement.signed_lists[i] += Fr::from(1);
                 assert!(!valid(&t, bad));
@@ -398,8 +427,8 @@ fn signed_issuer_list_and_entry_are_one_choice() {
 }
 
 #[test]
-fn signed_subtree_words_bind_list_and_high_digits() {
-    // Equal clear subtrees isolate the position tags from the tree contents.
+fn signed_roots_belong_to_one_list() {
+    // Equal clear subtrees isolate the ranges from the tree contents.
     let (first, a) = list(1, URL, Revocation, MIN, &[]);
     let (second, b) = list(1, OTHER, Revocation, MIN, &[]);
     let r = signed(1, &[(0, &a), (0, &b)]);
@@ -408,43 +437,92 @@ fn signed_subtree_words_bind_list_and_high_digits() {
         snapshots: &[first, second],
         ..Default::default()
     };
-    let c = Imported::import(&single(1, URL, 2, "1990-01-01")).unwrap();
+    let c = Imported::import(&single(1, URL, BLOCK + 2, "1990-01-01")).unwrap();
     let proof = relation(&r, &[&c], &inputs);
     assert!(valid(&t, proof.clone()));
     let words = &proof.statement.signed_lists;
     let start = words.len() - 54;
-    assert_eq!(words[0], Fr::from(14));
-    let k = Fr::from(u64::from_be_bytes(*b"EXACTSW1"));
-    assert_eq!(words[start + 1] - words[start], k);
-    assert_eq!(words[start + 7] - words[start], k * Fr::from(81));
-    for root in [1, 7] {
+    assert_eq!(words[0], Fr::from(1 + 256 + 65_536 * 7));
+    assert_eq!(words[5], Fr::from(1 + 256 * 8 + 65_536 * 14));
+    assert_eq!(words[start], words[start + 12]);
+    let slot = &proof.slots[0];
+    assert_eq!(
+        (slot.status_list, slot.status_root, slot.status_rest),
+        (0, 1, 5)
+    );
+    // Any other subtree or remainder, including those of the second list,
+    // the first unused word and the last one.
+    let edit = |root, rest, edit: &dyn Fn(&mut Relation)| {
         let mut bad = proof.clone();
         bad.slots[0].status_root = root;
-        assert!(!valid(&t, bad));
+        bad.slots[0].status_rest = rest;
+        edit(&mut bad);
+        valid(&t, bad)
+    };
+    assert!(edit(1, 5, &|_| ()));
+    for root in [0, 2, 6, 7, 8, 13, 14, 53] {
+        for rest in [0, 4, 5, 6, 12, 63] {
+            let copy = |p: &mut Relation| {
+                p.statement.signed_lists[start + root] = words[start];
+            };
+            assert!(!edit(root, rest, &copy), "{root} {rest}");
+        }
     }
-    // Keep the URL prefix and issuer identical while changing only the
-    // selected list position. The tagged word must still reject this.
-    let mut bad = proof.clone();
-    bad.statement.signed_lists.copy_within(1..6, 6);
-    bad.slots[0].status_list = 1;
-    assert!(!valid(&t, bad));
-    for row in [1, 2, 6, 7] {
-        let mut bad = proof.clone();
-        bad.slots[0].status_list = row;
-        assert!(!valid(&t, bad));
+    for rest in [0, 4, 6, 12, 63] {
+        assert!(!edit(1, rest, &|_| ()), "{rest}");
     }
+    // Give both rows the same column state. Only the range tells them apart.
+    for (root, rest) in [(1, 5), (8, 5), (1, 12), (8, 12)] {
+        for list in [0, 1, 2, 6, 7] {
+            let accepted = edit(root, rest, &|p| {
+                p.statement.signed_lists.copy_within(1..5, 6);
+                p.slots[0].status_list = list;
+            });
+            // The second row then describes the credential's list as well.
+            let consistent = [(1, 5, 0), (8, 5, 1)].contains(&(root, rest, list));
+            assert_eq!(accepted, consistent, "{root} {rest} {list}");
+        }
+    }
+    assert!(!edit(1, 5, &|p| p.statement.signed_lists[0] = Fr::from(0)));
 
-    // The live-count bound must reject even an exact copy of the right
-    // word at the first unused ordinal or at the very end of the array.
-    for root in [14, 53] {
-        let mut bad = proof.clone();
-        bad.statement.signed_lists[start + root] = words[start];
-        bad.slots[0].status_root = root;
-        assert!(!valid(&t, bad));
+    // A subtree number past the end of its list, where the next list starts.
+    let past = single(1, URL, BLOCK * 7 + 2, "1990-01-01");
+    for rest in [0, 5, 6, 63] {
+        let mut bad = unchecked(&r, &past, &[&inputs.snapshots[0]], 7);
+        bad.slots[0].paths = proof.slots[0].paths.clone();
+        bad.slots[0].status_rest = rest;
+        assert!(!valid(&t, bad), "{rest}");
     }
-    let mut empty = proof;
-    empty.statement.signed_lists[0] = Fr::from(0);
-    assert!(!valid(&t, empty));
+}
+
+#[test]
+fn signed_roots_of_one_issuer_do_not_serve_another() {
+    let (clear, own) = list(1, URL, Revocation, MIN, &[]);
+    let (_, theirs) = list(2, THIRD, Revocation, MIN, &[3]);
+    let honest = signed(2, &[(0, &own), (1, &theirs)]);
+    let t = local(honest.shape().unwrap());
+    let revoked = single(2, THIRD, 3, "1990-01-01");
+    // An issuer signs any field elements as roots: a clear subtree, or one
+    // moved by a multiple of a constant that a relation might add to it.
+    let k = Fr::from(u64::from_be_bytes(*b"EXACTSW1"));
+    for shift in [Fr::from(0), k * Fr::from(75), k * Fr::from(81), -k] {
+        let forged = own.with_roots(&keypair_from_seed(&[1; 32]), |roots| {
+            let clear = roots[0];
+            roots.fill(clear + shift);
+        });
+        let r = signed(2, &[(0, &forged), (1, &theirs)]);
+        fields(&r).unwrap();
+        for root in 0..14 {
+            for rest in [0, 6, 13 - root] {
+                for list in [0, 1] {
+                    let mut bad = unchecked(&r, &revoked, &[&clear], root);
+                    bad.slots[0].status_list = list;
+                    bad.slots[0].status_rest = rest;
+                    assert!(!valid(&t, bad), "{root} {rest} {list}");
+                }
+            }
+        }
+    }
 }
 
 struct InWindow;
@@ -672,5 +750,129 @@ fn signed_exchange_and_disclosure() {
         assert!(altered
             .verify(&v, &present(vec![0]).unwrap(), &r.domain, &InWindow)
             .is_err());
+    }
+}
+
+#[test]
+fn signed_subject_with_pinned_issuers_and_holder() {
+    let (rev, a) = list(1, URL, Revocation, MIN, &[0]);
+    let (susp, b) = list(1, URL, Suspension, MIN, &[4]);
+    let (_, c) = list(2, THIRD, Revocation, MIN, &[]);
+    let trees = [rev, susp];
+    let keys = [keypair_from_seed(&[9; 32])];
+    let inputs = Inputs {
+        keys: &keys,
+        snapshots: &trees,
+        ..Default::default()
+    };
+    for (certs, doc) in [
+        (vec![(0, &a), (1, &c)], {
+            let doc = single(1, URL, 2, "1990-01-01").document + &binding(9);
+            issue(1, &doc, times())
+        }),
+        (vec![(0, &a), (0, &b), (1, &c)], checked(1, Some(9), 2)),
+    ] {
+        let lists = signed(2, &certs).checks.signed_status.unwrap();
+        let mut req = request([1; 32])
+            .subject_age_signed("2009-05-23", INSTANT, lists)
+            .unwrap();
+        assert!(req.checks.status.is_none());
+        let url = "https://registry.example/issuers";
+        req.trust_list = Some(TrustList::pin(url.into(), &req.issuers).unwrap());
+        let trusted = req.trust_list.as_ref().unwrap().content.clone();
+        let setup = Setup::generate_for(&req).unwrap();
+        let v = setup.verifier().unwrap();
+        let bytes = setup.encode();
+        drop(setup);
+        let h = HolderCache::default().prefetch(v.digest(), &bytes).unwrap();
+        let stored = StoredRequest::create(req, &v, [4; 32]).unwrap();
+        let read = StoredRequest::read_pinned(stored.bytes(), trusted, &h).unwrap();
+        assert_eq!(read.request(), stored.request());
+        let r = stored.request();
+        let wallet = [Imported::import(&doc).unwrap()];
+        let present = |inputs: &Inputs<'_>| {
+            read.present_many(
+                &h,
+                &r.domain,
+                &wallet,
+                inputs,
+                Clock::new(r.until - 1).slot(),
+                |_| Some(vec![0]),
+            )
+        };
+        let sent = present(&inputs).unwrap();
+        let got = stored.verify(&v, &sent, &r.domain, &InWindow).unwrap();
+        assert!(got.answer);
+        assert!(present(&Inputs {
+            keys: &[],
+            ..inputs
+        })
+        .is_err());
+    }
+}
+
+#[test]
+fn signed_status_with_a_compiled_query() {
+    let (rev, _) = list(1, URL, Revocation, MIN, &[0]);
+    let (susp, _) = list(1, URL, Suspension, MIN, &[4]);
+    let trees = [rev, susp];
+    let key = keypair_from_seed(&[1; 32]);
+    let numeric = Issuer {
+        schema: columns::NUMERIC_SCHEMA,
+        ..issuer(1)
+    };
+    let certs = [&trees[0], &trees[1]].map(|t| t.sign(&numeric, &key, 1, 91).unwrap());
+    for full in [false, true] {
+        let mut r = signed(1, &[(0, &certs[0]), (0, &certs[1])]);
+        r.issuers = vec![numeric.clone()];
+        if !full {
+            r.checks.signed_status.as_mut().unwrap().lists.truncate(1);
+        }
+        r.query = "SELECT ?n { ?s <urn:payments:amount> ?n } ORDER BY ?n LIMIT 1".into();
+        r.max_credentials = 2;
+        let setup = Setup::generate_for(&r).unwrap();
+        let v = setup.verifier().unwrap();
+        r.verification_key = v.digest();
+        let h = HolderCache::default()
+            .prefetch(v.digest(), &setup.encode())
+            .unwrap();
+        drop(setup);
+        let docs = [(2, 7), (3, 5), (0, 1)].map(|(index, n)| {
+            let doc = if full && index != 0 {
+                checked(1, None, index)
+            } else {
+                single(1, URL, index, "1990-01-01")
+            };
+            let doc = format!(
+                "{}<urn:pay{index}> <urn:payments:amount> {} .\n",
+                doc.document,
+                oxrdf::Literal::from(n)
+            );
+            let schema = columns::NUMERIC_SCHEMA;
+            let salt = [index as u8; 32];
+            columns::issue_for(schema, &doc, &numeric.method, &key, salt, times()).unwrap()
+        });
+        let wallet = docs.each_ref().map(|c| Imported::import(c).unwrap());
+        let inputs = Inputs {
+            snapshots: &trees,
+            ..Default::default()
+        };
+        let prove = |chosen: Vec<usize>| {
+            h.prove_many(
+                &r,
+                &r.domain,
+                &wallet,
+                &inputs,
+                |_| Some(chosen),
+                |_, _| true,
+            )
+        };
+        let mut e = prove(vec![0, 1]).unwrap();
+        v.verify(&r, &e).unwrap();
+        let rows = &mut e.select.as_mut().unwrap().rows;
+        assert_eq!(*rows, [vec![Some(oxrdf::Literal::from(5).into())]]);
+        rows[0][0] = Some(oxrdf::Literal::from(1).into());
+        assert!(v.verify(&r, &e).is_err());
+        assert!(prove(vec![0, 2]).is_err());
     }
 }
