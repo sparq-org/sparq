@@ -175,8 +175,10 @@ errors in a `Filter` treated as _not satisfied_ @sparql11.
     The provable fragment. Constructs are admitted on _semantics_ (monotone result membership),
     not on circuit cost; the closed-world / completeness-dependent operators are excluded because
     additional undisclosed data could falsify a "proved" answer. This is the maximal-monotone
-    position; property paths and most filter _expressions_ are a designed but not-yet-implemented
-    extension (bead `sq-3kd2g`), out of scope for this paper's architecture.
+    position; property paths and most filter _expressions_ are a designed extension (bead
+    `sq-3kd2g`), out of scope for this paper's architecture. Of that extension, a bounded
+    property-path circuit kind exists (§#ref(<family>, supplement: none)); it is opt-in, and this
+    paper does not evaluate it.
   ],
 )
 
@@ -229,7 +231,10 @@ larger trust-model surface, and is deliberately not taken here.
     [`FilterInt` / `FilterF64` / `FilterSignedInt` / `FilterDecimal`], [A datatype-bucketed value FILTER holds, operand bound to the committed literal.],
     [`FilterValueDl*`], [An opt-in dual-leaf value-lane FILTER (accepted invariant downgrade; off by default).],
     [`JoinEq`], [Two hidden credentials agree on an equality join key.],
+    [`ScanV2Dl` / `JoinEqV2Dl`], [Component-witnessed dual-leaf variants of the scan and the join; opt-in, off by default.],
+    [`PathReach`], [A property path of bounded depth connects two disclosed terms in the committed graphs (existence only); opt-in, off by default, and part of the property-path extension outside this paper's fragment.],
     [`RevokeUnset`], [A revocation bit is unset in a committed status snapshot.],
+    [`RevokeHiddenRef`], [As `RevokeUnset`, with the status-list identifier and version also private inputs; opt-in, research-grade.],
     [`HiddenIssuer`], [The issuer of a hidden credential lies in an attested key set.],
     [`HolderPok` / `HolderSet`], [Hidden-holder binding tiers — explicitly _not yet sound_; opt-in only.],
   ),
@@ -237,7 +242,9 @@ larger trust-model surface, and is deliberately not taken here.
     The #headline("zkarch.circuit_kinds") circuit kinds of the fixed family
     (#headline("zkarch.circuit_members") compiled members across their size lattices). Each kind
     realises one operator instance of the fragment (§#ref(<fragment>, supplement: none)) or one
-    auxiliary statement. The circuit identifier a manifest declares is re-derived by the verifier
+    auxiliary statement, except `PathReach`: it is a bounded, opt-in property-path extension
+    outside the fragment, and this paper does not evaluate it. The circuit identifier a manifest
+    declares is re-derived by the verifier
     and never trusted on its own (§#ref(<verify>, supplement: none)). The hidden-holder kinds are
     labelled not-yet-sound in the implementation and are gated off by default.
   ],

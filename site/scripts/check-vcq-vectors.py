@@ -46,6 +46,11 @@ EVALUATION = f"{ANS}-evaluation.json"
 FORMS = f"{ANS}-result-forms.json"
 SEED_FIXTURES = [f"crates/sparq-merkle-suite/tests/{f}.rs" for f in ("sha_parity", "sha_salted")]
 
+# The test that holds a fixture, where the cited file repeats the same value in another test.
+FIXTURE_TESTS = {
+    (MERKLE, "A.3", "crates/sparq-merkle-suite/tests/suites.rs"): "poseidon_vector_and_length_binding",
+}
+
 # Only these paths may use a repeat. A.4 inherits the scalar inputs of A.3.
 STATED_BYTES = {
     (MERKLE, "A.1", "input.treeSalt"): ("07", 32),
@@ -466,7 +471,7 @@ def sha_values(inputs, salted):
     return values
 
 
-def fixture_matches(path, key, value):
+def fixture_matches(path, key, value, test=None):
     text = source(path)
     if key == "input.signingKey.secretKey":
         if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
@@ -489,6 +494,9 @@ def fixture_matches(path, key, value):
         return [json.loads(x) for x in literals] == [q + "\n" for q in value]
     literals = [re.escape(json.dumps(x, ensure_ascii=False)) for x in value]
     if key == "input.quads":
+        if test:
+            # Another test can build the same quad, so only the body of the named one counts.
+            text = one(r"(?ms)^fn " + test + r"\(\) \{$(.*?)^\}$", text)
         calls = [r"(?:parse|quad)\(\s*" + item + r",?\s*\)" for item in literals]
         return re.search(r";\s*let b = ".join(calls), text) is not None
     if key in ("expected.quadHashes", "expected.leaves"):
@@ -532,6 +540,9 @@ def check_provenance(where, name, v, case, repo, merkle):
                 elif (re.findall(r"0x([0-9a-f]{2})(?![0-9a-f])", words) != [byte]
                       and not (byte == "00" and "0x" not in words and re.search(r"\bzero\b", words))):
                     err(f"{where}: {path} quotation must name the repeated byte 0x{byte}")
+                widths = {int(w) for w in re.findall(r"\b(\d+)-byte keys\b", body)}
+                if path.endswith(".comparisonKey") and widths != {count}:
+                    err(f"{where}: {label} must state {count}-byte keys, not {sorted(widths)}")
                 citation.update(statedAs=words, repeat={"byte": byte, "count": count})
             compare(f"{where} provenance.{path}.spec", src.get("spec"), citation)
         elif "spec" in src:
@@ -550,7 +561,7 @@ def check_provenance(where, name, v, case, repo, merkle):
             continue  # The complete object comparison reports the missing path.
         for fixture in fixtures:
             try:
-                if not fixture_matches(repo / fixture, path, value):
+                if not fixture_matches(repo / fixture, path, value, FIXTURE_TESTS.get((name, vid, fixture))):
                     err(f"{where}: {path} differs from fixture {fixture}")
             except (OSError, ValueError) as exc:
                 err(f"{where}: {path} cannot read fixture {fixture}: {exc}")
