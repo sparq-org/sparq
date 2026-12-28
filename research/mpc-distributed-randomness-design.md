@@ -251,6 +251,9 @@ The seam is a single new module carrying:
     (the §1 threat). Documented semi-honest-only until the nonzero-establishment path
     (biasing-resistant generation + an authenticated distributed zero-test, §1) backs it — an
     IT-MAC on the open alone does not prove `r ≠ 0`.
+  - `shared_zero_2t() -> Result<Vec<Share>, MpcError>` — a random sharing of zero of degree `2t`,
+    which `shamir::open_product` adds to a product before it is opened. By default it is built
+    from `t` draws of `shared_mask`, without a message.
   - `vss_own_input(secret) -> Result<Vec<Share>, MpcError>` — a holder shares its OWN input
     (dealer-less VSS in a real deployment; a plain sharing in the semi-honest simulation).
 - **`enum RandomnessModel { TrustedDealerSim, Prss, HonestMajorityCoinToss }`** — with
@@ -363,11 +366,11 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      (`shamir::degree_reduce_through`).
    - The hidden-value **equality** path (`join::HiddenValueJoin::secure_equal` /
      `secure_equal_shared`) — both key sharings via `vss_own_input`, the equality mask via
-     `shared_nonzero_mask`.
+     `shared_nonzero_mask`, and the sharing of zero for the open via `shared_zero_2t`.
    - The whole **comparison / equality-to-bit** chain in `compare`: operand bits via
      `vss_own_input` (`share_bits`), every chain multiplication's degree reduction via
      `degree_reduce_through`, and the `secret_is_zero` / square-protocol masks via
-     `shared_nonzero_mask`. So `secure_greater_than`, `secure_threshold`, `secure_equal_to_bit`
+     `shared_nonzero_mask`, each with a `shared_zero_2t` for its open. So `secure_greater_than`, `secure_threshold`, `secure_equal_to_bit`
      and `disclose_threshold_verdict` (including the Rabbit full-field decomposition and its
      in-protocol range proof) all run their randomness over the seam. Their PUBLIC signatures are
      unchanged: the three operand-taking entry points still take `&mut ShamirDealer` and delegate
