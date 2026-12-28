@@ -23,10 +23,10 @@ const TRIPLE: u8 = 4;
 
 const _: () = assert!(INLINE_MAX_LEN < CHUNKED as usize);
 
-// A new chunk is as large as the text stored so far, from MIN_CHUNK up to CHUNK. Equal
+// A new shared chunk is as large as the text stored so far, from MIN_CHUNK up to CHUNK. Equal
 // chunks matter: the allocator reuses those of dropped partial dictionaries for the merged
-// one. Only an arena beyond MANY of them takes larger ones, up to MAX_CHUNK, to keep its
-// chunk table in cache.
+// one. Only an arena beyond MANY of them takes larger ones, up to MAX_CHUNK, to keep the
+// table of shared chunks in cache.
 const MIN_CHUNK: usize = 256;
 const CHUNK: usize = 32 << 10;
 const MANY: usize = 1024;
@@ -219,9 +219,11 @@ impl TermArena {
         } else {
             &slot.payload[..(tag & CHUNKED) as usize]
         };
-        // SAFETY: `push` is the only writer. It copied exactly these bytes from a `&str`, and
-        // neither chunks nor slots change afterwards. Bytes from a file never get here
-        // unchecked: the loaders decode them to `&str` first.
+        // SAFETY: the slot is one of this arena, as every caller takes it from `slot` or
+        // `slots` of the arena it reads. `push` copied exactly these bytes from a `&str`, and
+        // text never changes afterwards. `concat` moves whole chunks and gives each slot the
+        // new index of its chunk. Bytes from a file never get here unchecked: the loaders
+        // decode them to `&str` first.
         let text = unsafe { std::str::from_utf8_unchecked(bytes) };
         match tag >> LEN_BITS {
             IRI => StoredRef::Iri {
@@ -313,7 +315,9 @@ impl TermArena {
                         to.write(move_slot(slot, ids, &langs, first_chunk));
                     }
                 });
-            // SAFETY: the slices partition the first `total` slots and each part filled its own.
+            // SAFETY: the capacity is at least `total`. The slices partition the first `total`
+            // slots, and each part filled its own: the assertion on `renumber` above means that
+            // there is a job for every part.
             unsafe { merged.slots.set_len(total) };
         }
         #[cfg(not(feature = "parallel"))]
@@ -372,7 +376,7 @@ impl Langs {
                 .iter()
                 .map(|(_, lang)| lang.len())
                 .sum::<usize>()
-            + self.ids.capacity() * (size_of::<u32>() + 1)
+            + self.ids.allocation_size()
     }
 }
 
@@ -551,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     #[cfg_attr(miri, ignore = "megabytes of text")]
     fn strings_at_the_end_of_the_largest_chunk_read_back() {
         let mut arena = TermArena {
