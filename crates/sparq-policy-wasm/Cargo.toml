@@ -26,3 +26,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[package.metadata.wasm-pack.profile.custom]
+# Read for `--profile release-wasm`. The level matches sparq-wasm (#3081).
+wasm-opt = ["-O"]
