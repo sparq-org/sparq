@@ -540,7 +540,8 @@ A component with one parameter applies once per value: `ex:maxLen 3, 5` is two
 constraints. With several parameters, a shape may have one value for each. Every
 component needs at least one parameter without `sh:optional true`. When components
 share a parameter, the constraints from its further values are limited in number, and a
-shape beyond the limit is ill-formed.
+shape beyond the limit is ill-formed. So is a declaration beyond the limit on list members
+that all declarations together may name.
 
 A parameter declaration is also a property shape over its values. With
 `sh:parameter [ sh:path ex:maxLen ; sh:datatype xsd:integer ; sh:minInclusive 1 ]`, a

@@ -631,6 +631,8 @@ pub struct ShapesModel {
     /// Whether a path or expression beyond the [`crate::expansion`] limits was left out.
     /// Nothing may then depend on a node conforming.
     pub(crate) incomplete: bool,
+    /// The constraints from the second and later values of components' sole parameters.
+    further_constraints: usize,
 }
 
 /// A SHACL-SPARQL processing failure: an admission violation recorded during
@@ -696,6 +698,7 @@ impl ShapesModel {
             ill_formed: Vec::new(),
             ill_formed_parameters: 0,
             incomplete: false,
+            further_constraints: 0,
         }
     }
 
@@ -871,6 +874,7 @@ impl ShapesModel {
             .collect();
         // One shape per constrained declaration node, with nothing but its value checks.
         let mut declarations = Self::new(self.source.fork());
+        let mut members_read = 0;
         'components: for component in &self.components {
             for parameter in &component.parameters {
                 // Built-in parameters have their own syntax rules, and vocabularies that
@@ -885,6 +889,21 @@ impl ShapesModel {
                     {
                         continue;
                     }
+                    // Declarations can share a list, and each reads it.
+                    let members = ["datatype", "nodeKind", "languageIn", "in"]
+                        .iter()
+                        .flat_map(|list| g.objects(node, &sh(list)))
+                        .map(|list| g.list(&list).len())
+                        .sum();
+                    if !crate::expansion::count(&mut members_read, members, g) {
+                        self.ill_formed.push(IllFormedConstruct {
+                            node: node.clone(),
+                            predicate: sh("parameter"),
+                            message: "the parameter declarations list too many values to check"
+                                .to_string(),
+                        });
+                        break 'components;
+                    }
                     let mut shape = Shape::new(node.clone());
                     shape.path = Some(Path::Predicate(parameter.predicate.clone()));
                     shape.deactivated = g.objects(node, &sh("deactivated")).iter().any(
@@ -893,19 +912,6 @@ impl ShapesModel {
                     declarations.parse_value_ranges(g, node, &mut shape.components);
                     declarations.parse_value_sets(g, node, &mut shape.components);
                     shape.components.retain(is_value_check);
-                    // Declarations can share one `sh:in` list, and each gets a copy.
-                    let members = shape.components.iter().map(|c| match c {
-                        Component::In(list) => list.len(),
-                        _ => 0,
-                    });
-                    if !crate::expansion::take(members.sum()) {
-                        declarations.record_ill_formed(
-                            node,
-                            "in",
-                            "the declarations list too many values to check".to_string(),
-                        );
-                        break 'components;
-                    }
                     self.attach_component_meta(g, node, &mut shape);
                     let id = declarations.shapes.len();
                     declarations.by_node.insert(node.clone(), id);
@@ -2160,11 +2166,10 @@ impl ShapesModel {
             };
             if sole {
                 // Each value of a sole parameter declares its own constraint. Many components
-                // can share the parameter, so the further ones count against the limits.
+                // can share the parameter, so the number of further ones is limited.
                 let values = &used[&0];
                 let further = values.len() - 1;
-                let all =
-                    further == 0 || crate::expansion::shared(g, || crate::expansion::take(further));
+                let all = crate::expansion::count(&mut self.further_constraints, further, g);
                 if !all {
                     left_out.push(IllFormedConstruct {
                         node: node.clone(),
