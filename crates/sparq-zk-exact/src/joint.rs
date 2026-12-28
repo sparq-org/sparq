@@ -4,7 +4,7 @@
 //! holder computes the private wires of its own slots and splits them among the
 //! parties. The parties derive the remaining wires, check every constraint,
 //! open the result and make one Groth16 proof, all on shares. The evidence has
-//! the form that a single holder makes, and [`VerifierKey::verify`] checks it.
+//! the form that a single holder makes, and [`crate::VerifierKey::verify`] checks it.
 //!
 //! What this gives and what it does not is in `skills/zk-answers/references/exact-joint.md`.
 mod link;
