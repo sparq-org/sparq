@@ -442,6 +442,18 @@ fn bad_shapes_are_refused_before_anything_is_shared() {
     let empty = c.share_table(&[], 1).unwrap();
     assert!(c.compact(&empty, MAX_TABLE_ROWS + 1).is_err());
     assert!(c.key_by(&empty, 1).is_err());
+    // Each number is allowed on its own, but not all of them together.
+    assert!(c.check_size(MAX_TABLE_ROWS, MAX_TABLE_CELLS).is_ok());
+    let mut many = dealer(13, 1);
+    let mut c13 = TableCircuit::new(&mut many).unwrap();
+    let wide = c13.share_table(&[], MAX_TABLE_CELLS).unwrap();
+    match c13.compact(&wide, MAX_TABLE_ROWS) {
+        Err(MpcError::Protocol(m)) => assert!(m.contains("memory budget"), "{m}"),
+        other => panic!(
+            "expected a refusal, got {:?}",
+            other.map(|c| c.table.rows())
+        ),
+    }
     assert!(c.steps().is_empty());
     assert_eq!(source.inputs + source.masks, 0);
     assert!(!format!("{row:?}").contains("Fp"));

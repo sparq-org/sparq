@@ -309,6 +309,15 @@ fn unsuitable_calls_are_refused_before_any_step() {
     assert!(c.semi_join(&l, &r, too_many).is_err());
     assert!(c.join_aggregate(&l, &r, Aggregate::SumLeft(1)).is_err());
     assert!(c.join_aggregate(&l, &r, Aggregate::SumRight(1)).is_err());
+    // The output row of a join also holds the right key, and the left cells or none.
+    let most = crate::shared_table::MAX_TABLE_CELLS;
+    let wide = c.share_keyed(&[], most).unwrap();
+    assert!(c.join_on_unique_key(&wide, &r, 1).is_err());
+    assert!(c.semi_join(&l, &wide, 1).is_err());
+    // Each side is within the limit, but not both together.
+    let mut long = l.clone();
+    long.lanes = vec![l.lanes[0].clone(); too_many - 1];
+    assert!(c.join_aggregate(&long, &r, Aggregate::Count).is_err());
     let mut other = dealer(5, 1);
     let foreign = TableCircuit::new(&mut other)
         .unwrap()

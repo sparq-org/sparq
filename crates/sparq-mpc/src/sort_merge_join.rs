@@ -78,8 +78,8 @@ use crate::compare::KEY_BITS;
 use crate::partial::MpcError;
 use crate::shamir::{self, Share};
 use crate::shared_table::{
-    check_cells, check_column, check_rows, constant, one_minus, recompose, KeyedTable, Lane,
-    SharedTable, Sharing, TableCircuit,
+    check_column, constant, one_minus, recompose, KeyedTable, Lane, SharedTable, Sharing,
+    TableCircuit,
 };
 use crate::Fp;
 
@@ -152,9 +152,8 @@ impl TableCircuit<'_> {
         bound: usize,
         keep_unmatched: bool,
     ) -> Result<SharedTable, MpcError> {
-        check_rows(bound)?;
         let width = 1 + right.cells() + usize::from(keep_unmatched) + left.cells();
-        check_cells(width)?;
+        self.check_size(bound, width)?;
         let merged = self.merge_tables(left, right)?;
         let matches = self.sum_left(&merged, left.cells())?;
 
@@ -278,9 +277,8 @@ impl TableCircuit<'_> {
         bound: usize,
         keep_matched: bool,
     ) -> Result<SharedTable, MpcError> {
-        check_rows(bound)?;
         let width = 1 + right.cells();
-        check_cells(width)?;
+        self.check_size(bound, width)?;
         let merged = self.merge_tables(&left.with_cells(&[])?, right)?;
 
         // Restart at the first row of a key and at every valid left row, so the running
@@ -345,8 +343,8 @@ impl TableCircuit<'_> {
     fn merge_tables(&mut self, left: &KeyedTable, right: &KeyedTable) -> Result<Merged, MpcError> {
         self.check_keyed(left)?;
         self.check_keyed(right)?;
-        check_rows(left.rows().saturating_add(right.rows()))?;
         let cells = left.cells().max(right.cells());
+        self.check_size(left.rows().saturating_add(right.rows()), cells)?;
         let mut lanes: Vec<Lane> = Vec::with_capacity(left.rows() + right.rows());
         for (table, bit) in [(left, Fp::zero()), (right, Fp::one())] {
             for row in &table.lanes {

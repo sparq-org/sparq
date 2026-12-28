@@ -36,7 +36,8 @@
 //! Row counts, cell counts and output bounds are public. [`TableCircuit::sort`],
 //! [`TableCircuit::compact`] and the share methods open nothing.
 //! [`TableCircuit::key_by`] opens uniformly random values. The remaining openings are the
-//! `open_*` methods and [`TableCircuit::accept`], and each states what it reveals.
+//! `open_*` methods, [`TableCircuit::accept`] and the check of the joins on a unique key, and
+//! each states what it reveals.
 //! [`TableCircuit::steps`] lists every communication step. For fixed public sizes the list
 //! is the same for all data, except that a refused run stops at the opening that refused it.
 //!
@@ -67,6 +68,10 @@ pub const MAX_TABLE_ROWS: usize = 1 << 13;
 
 /// Most payload cells per row.
 pub const MAX_TABLE_CELLS: usize = 1 << 8;
+
+/// Bounds the memory of one operation, in shares: parties times rows times the sharings of a
+/// row, which are its key bits, its cells and a few single bits.
+const MAX_TABLE_SHARES: usize = 1 << 25;
 
 /// One shared field element: a share for each party.
 pub(crate) type Sharing = Vec<Share>;
@@ -321,8 +326,7 @@ impl<'a> TableCircuit<'a> {
     /// join merge instead of sort. The row count and `cells` become public. A row of any
     /// other width is refused before anything is shared.
     pub fn share_keyed(&mut self, rows: &[KeyedRow], cells: usize) -> Result<KeyedTable, MpcError> {
-        check_rows(rows.len())?;
-        check_cells(cells)?;
+        self.check_size(rows.len(), cells)?;
         if rows.iter().any(|r| r.cells.len() != cells) {
             return Err(width_mismatch(cells));
         }
@@ -352,8 +356,7 @@ impl<'a> TableCircuit<'a> {
 
     /// Share a holder's own rows without a key, in the given order.
     pub fn share_table(&mut self, rows: &[Vec<Fp>], cells: usize) -> Result<SharedTable, MpcError> {
-        check_rows(rows.len())?;
-        check_cells(cells)?;
+        self.check_size(rows.len(), cells)?;
         if rows.iter().any(|r| r.len() != cells) {
             return Err(width_mismatch(cells));
         }
@@ -379,7 +382,7 @@ impl<'a> TableCircuit<'a> {
     /// `r` is uniform on `0..=p`.
     pub fn key_by(&mut self, table: &SharedTable, column: usize) -> Result<KeyedTable, MpcError> {
         self.check_table(&table.lanes, table.threshold)?;
-        check_rows(table.rows())?;
+        self.check_size(table.rows(), table.cells)?;
         check_column(column, table.cells)?;
         let values: Vec<&[Share]> = table.lanes.iter().map(|l| &l[1 + column][..]).collect();
         let bits = self.decompose(&values)?;
@@ -408,7 +411,7 @@ impl<'a> TableCircuit<'a> {
     /// any other row.
     pub fn sort(&mut self, table: &KeyedTable) -> Result<KeyedTable, MpcError> {
         self.check_table(&table.lanes, table.threshold)?;
-        check_rows(table.rows())?;
+        self.check_size(table.rows(), table.cells)?;
         let mut sorted = table.clone();
         if !table.sorted {
             self.sort_lanes(&mut sorted.lanes, KEY_BITS)?;
@@ -495,8 +498,7 @@ impl<'a> TableCircuit<'a> {
     /// shared bit that says so: see [`Compacted`] and [`Self::accept`].
     pub fn compact(&mut self, table: &SharedTable, bound: usize) -> Result<Compacted, MpcError> {
         self.check_table(&table.lanes, table.threshold)?;
-        check_rows(table.rows())?;
-        check_rows(bound)?;
+        self.check_size(table.rows().max(bound), table.cells)?;
         let mut lanes = self.compact_lanes(&table.lanes)?;
         // The valid rows are contiguous now, so row `bound` is valid exactly when more than
         // `bound` rows are.
@@ -1124,6 +1126,22 @@ impl<'a> TableCircuit<'a> {
         Ok(())
     }
 
+    /// Refuse a table that is too large, before anything is allocated or drawn for it.
+    pub(crate) fn check_size(&self, rows: usize, cells: usize) -> Result<(), MpcError> {
+        check_rows(rows)?;
+        check_cells(cells)?;
+        // The two caps keep the product of the last two factors small.
+        let shares = self.n.saturating_mul(rows * (KEY_BITS + 2 + cells));
+        if shares > MAX_TABLE_SHARES {
+            return Err(MpcError::Protocol(format!(
+                "shared table: {rows} rows of {cells} cells for {} parties exceed the memory \
+                 budget of {MAX_TABLE_SHARES} shares",
+                self.n
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_keyed(&self, table: &KeyedTable) -> Result<(), MpcError> {
         self.check_table(&table.lanes, table.threshold)
     }
@@ -1242,7 +1260,7 @@ fn as_bit(v: Fp) -> Result<bool, MpcError> {
     }
 }
 
-pub(crate) fn check_rows(rows: usize) -> Result<(), MpcError> {
+fn check_rows(rows: usize) -> Result<(), MpcError> {
     if rows > MAX_TABLE_ROWS {
         return Err(MpcError::Protocol(format!(
             "shared table: {rows} rows exceed MAX_TABLE_ROWS = {MAX_TABLE_ROWS}"
@@ -1251,7 +1269,7 @@ pub(crate) fn check_rows(rows: usize) -> Result<(), MpcError> {
     Ok(())
 }
 
-pub(crate) fn check_cells(cells: usize) -> Result<(), MpcError> {
+fn check_cells(cells: usize) -> Result<(), MpcError> {
     if cells > MAX_TABLE_CELLS {
         return Err(MpcError::Protocol(format!(
             "shared table: {cells} cells per row exceed MAX_TABLE_CELLS = {MAX_TABLE_CELLS}"

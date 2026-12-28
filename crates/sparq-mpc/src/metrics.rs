@@ -47,7 +47,8 @@
 //!   sequential round count and a batched lower bound so neither over- nor
 //!   under-states the round structure.)
 //! - **`field_elements_reshared`** — the re-sharings of degree reductions, recorded by the
-//!   operations with IT-MACs and by [`CommCounter::record_parallel_round`].
+//!   operations with IT-MACs, by [`CommCounter::record_parallel_round`] and by
+//!   [`crate::shared_table::TableCircuit`].
 //! - **`coin_tosses`** — the public coin of each batched MAC check. See "The checked
 //!   recorders" below.
 //!

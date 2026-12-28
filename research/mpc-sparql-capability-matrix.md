@@ -204,7 +204,7 @@ classes, cheapest → most expensive in the secret-sharing model:
 | **P3 Oblivious shuffle** | re-randomise + permute by hidden permutation | O(n log n) swaps, O(log n) rounds (deployed) | **BUILT & sound** (`oblivious.rs`) |
 | **P4 Mult chaining** | degree reduction after each product (BGW/DN/ATLAS) | +1 round / mult depth | **BUILT** (`degree_reduce`, `sq-dvuc` CLOSED) — semi-honest; malicious hardening `sq-km34.*` |
 | **P5 Secure comparison** (`<`,`≤`,`>`) | bit-decomposition / edaBits / Rabbit / DGK — mult-depth >1 | O(log p) bit-ops or O(1)-round constant-round | **BUILT** (`compare.rs` `secure_greater_than`/`secure_threshold`, opens only the verdict bit; `sq-rrz4` CLOSED) |
-| **P6 Oblivious sort** (secret key) | sort network + P5 comparator | O(n log²n) gates, O(log²n) rounds | network BUILT; **secure comparator now BUILT** (P5/`sq-rrz4`) — the wired secret-key sort path is the remaining integration step |
+| **P6 Oblivious sort** (secret key) | sort network + P5 comparator | O(n log²n) gates, O(log²n) rounds | network BUILT; **secure comparator BUILT** (P5/`sq-rrz4`), and the secret-key sort is `shared_table::TableCircuit::sort` |
 | **P7 Oblivious data-dependent access** | DORAM (Duoram/Floram/3PDORAM) | O((κ+D) log N)/access | **OPEN** (not needed until data > RAM-in-MPC) |
 
 Now, per SPARQL 1.1 algebra node, the **minimum primitive class** it requires in the hidden
@@ -406,7 +406,7 @@ in the trusted-dealer model and without external review
 |---|---|---|---|
 | disclosed | **BUILT (verifier)** | recompute over disclosed multiset (no-proof-of-revealed-properties) | convention #4 — the fast default |
 | ORDER BY, **disclosed key, secret payload** | **BUILT** | Batcher sort network over secret-shared rows keyed by a **disclosed** sort key — already wired | `sort_with_keys` (`oblivious.rs:927`) |
-| ORDER BY / DISTINCT, **hidden key** | **primitives BUILT; operator integration remaining** | oblivious sort with a **secure** comparator (Batcher / bitonic O(n log²n), or Waksman O(n log n) + key); DISTINCT = sort + adjacent-equality (P2) scan + oblivious compaction | **[RECONCILED 2026-06-16]** sort network BUILT and the secure comparator (`sq-rrz4`) now CLOSED; wiring the secret-key sort/DISTINCT path is the remaining integration step |
+| ORDER BY / DISTINCT, **hidden key** | **primitives BUILT; operator integration remaining** | oblivious sort with a **secure** comparator (Batcher / bitonic O(n log²n), or Waksman O(n log n) + key); DISTINCT = sort + adjacent-equality (P2) scan + oblivious compaction | **[RECONCILED 2026-06-16]** sort network BUILT and the secure comparator (`sq-rrz4`) now CLOSED; the secret-key sort is `shared_table::TableCircuit::sort`; wiring it into the ORDER BY and DISTINCT operators is the remaining step |
 | LIMIT/top-k, hidden | **primitives BUILT; operator integration remaining** | oblivious **selection** (partial sort) or sort + reveal padded prefix | **[RECONCILED 2026-06-16]** P5/P6 primitives BUILT (`sq-rrz4` CLOSED); operator integration remaining |
 
 #### OPTIONAL (left-join) / MINUS (anti-join)

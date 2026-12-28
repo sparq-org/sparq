@@ -53,9 +53,7 @@
 //! simulation uses (the routing layer / dealer holds the sampled permutation) —
 //! a switch over two *sharings* is a **swap of two share-vectors**: pure local
 //! relabeling, **zero multiplications, stays degree `t`, needs no degree
-//! reduction**. That is exactly why the shuffle is buildable today on the
-//! current Shamir machinery (which has only a single non-reducing product —
-//! [`crate::shamir::mul_shares_raw`]) whereas a generic secure comparator is not.
+//! reduction**. A comparison on shared keys does need multiplications; see [`crate::shared_table`].
 //! (A deployed shuffle keeps the control bits **secret**, replacing each local
 //! swap by the arithmetic conditional swap `x' = x + b·(y − x)` — 1 multiplication
 //! per switch — at the SAME obliviousness; that modelled cost is [`ShuffleCost`].
