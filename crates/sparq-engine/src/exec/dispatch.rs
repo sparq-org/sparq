@@ -803,6 +803,9 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             out.push(v);
             i += equal_run_len(&rows[i..], |r| r[k] <= v);
         }
+        if distinct_values_exceed_cap(out.len()) {
+            return None;
+        }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
         return Some(out);
@@ -907,6 +910,9 @@ fn skipscan_rows(
         i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
     let scanned = out.len();
+    if distinct_values_exceed_cap(scanned) {
+        return None;
+    }
     Some((out, scanned))
 }
 
@@ -3006,21 +3012,21 @@ fn eval_project_input(
     eval_modified(graph, local, inner)
 }
 
-/// Keep the full width for working-set accounting. A residual filter
-/// must be evaluable using only projected variables.
+/// A residual filter must be evaluable using only projected variables.
 #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
 fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[Variable]) -> bool {
     if vars.len() > Row::new().inline_size()
-        || budget::working_set_limited()
         || !flat_dp_candidate(patterns)
     {
         return false;
     }
-    if residual.is_empty() {
-        return true;
+    if !residual.is_empty() {
+        let visible = vars.iter().cloned().collect();
+        if !residual.iter().all(|f| filter_scope_ok(f, &visible)) {
+            return false;
+        }
     }
-    let visible = vars.iter().cloned().collect();
-    residual.iter().all(|f| filter_scope_ok(f, &visible))
+    !budget::keep_ordinary_plan()
 }
 
 /// Evaluates a flattened conjunctive group (triple `patterns` + group `filters`).
@@ -3937,9 +3943,12 @@ fn projected_join_respects_filter_scope_and_budget() {
             assert_eq!(actual.rows, expected.rows);
         });
         NARROW_JOINS.set(0);
-        let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
-        assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
-        assert_eq!(result.rows.len(), count);
+        let run = || crate::query_with_budget(&graph, &query, &budget).unwrap();
+        assert_eq!(crate::with_ordinary_plans(run).rows.len(), count);
+        assert_eq!(NARROW_JOINS.take(), usize::from(narrow));
+        // A query that can start over narrows its joins under a cap too.
+        assert_eq!(run().rows.len(), count);
+        assert_eq!(NARROW_JOINS.take(), usize::from(narrow || limited));
     }
 }
 
@@ -3955,17 +3964,24 @@ impl AnchorSet {
 
 const DISTINCT_POLL_MASK: usize = 4095;
 
-/// Preserve every working-set check. With just a deadline or cancellation
-/// flag, poll in batches as in the unsorted scan.
+/// Poll in batches as in the unsorted scan. The caller charges the values
+/// since the last batch with [`distinct_values_exceed_cap`].
 #[inline]
 fn distinct_scan_exhausted(rows: usize) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if rows & DISTINCT_POLL_MASK != 0 && !budget::working_set_limited() {
+    if rows & DISTINCT_POLL_MASK != 0 {
         return false;
     }
     #[cfg(all(test, not(target_arch = "wasm32")))]
     distinct_scan_tests::POLLS.set(distinct_scan_tests::POLLS.get() + 1);
     budget::exhausted(rows)
+}
+
+/// The operator might keep just a few of the values. Charge a row or byte
+/// cap as if polled ahead of every value, including the last one.
+#[inline]
+fn distinct_values_exceed_cap(values: usize) -> bool {
+    budget::working_set_limited() && budget::exhausted(values.saturating_sub(1))
 }
 
 /// Length of the first equal-key run in a nonempty sorted slice. Check
@@ -4097,14 +4113,17 @@ mod distinct_scan_tests {
     }
 
     #[test]
-    fn distinct_scans_keep_working_set_checks_and_honor_cancellation() {
+    fn distinct_scans_charge_every_value_and_honor_cancellation() {
         use crate::QueryBudget;
 
         let graph = Graph::load_str("<urn:s> <urn:p> 1, 2, 3, 4 .", "turtle").unwrap();
-        for (max_rows, max_bytes, cancel, polls) in [
-            (Some(1), None, None, 3),
-            (None, Some(budget::BYTES_PER_ID), None, 3),
-            (None, None, Some(std::sync::Arc::new(true.into())), 1),
+        // A cap is charged ahead of each of the 4 values.
+        for (max_rows, max_bytes, cancel, fits) in [
+            (Some(2), None, None, false),
+            (Some(3), None, None, true),
+            (None, Some(2 * budget::BYTES_PER_ID), None, false),
+            (None, Some(3 * budget::BYTES_PER_ID), None, true),
+            (None, None, Some(std::sync::Arc::new(true.into())), false),
         ] {
             let limits = QueryBudget {
                 max_rows,
@@ -4117,12 +4136,13 @@ mod distinct_scan_tests {
                     POLLS.set(0);
                     let pattern = &[None; 3];
                     if anchor {
-                        assert!(collect_var_ids_sorted(&graph, pattern, 2).is_none());
+                        let ids = collect_var_ids_sorted(&graph, pattern, 2);
+                        assert_eq!(ids.is_some(), fits);
                     } else {
-                        assert!(skipscan_distinct(&graph, pattern, 2).is_none());
+                        assert_eq!(skipscan_distinct(&graph, pattern, 2).is_some(), fits);
                     }
-                    assert_eq!(POLLS.get(), polls);
-                    assert!(budget::exhausted(0));
+                    assert_eq!(POLLS.get(), 1);
+                    assert_eq!(budget::exhausted(0), !fits);
                 });
             }
         }

@@ -97,19 +97,19 @@ fn select_bindings(
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
             if patterns.len() >= 3
                 // Deadlines and cancellation allow indexed joins. Keep the
-                // original intermediates for working-set and capacity checks.
-                && !budget::working_set_limited()
+                // original intermediates for capacity checks.
                 && !budget::evaluation_capacity_active()
                 // An ordered scan can sort the entire overlay even for a
                 // narrow range. Keep interruptible reads on the ordinary plan.
                 && (!budget::active() || !graph.store().has_overlay())
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
+                && !budget::keep_ordinary_plan()
             {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
                 let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
-                budget::check(b.rows.len())?;
+                budget::check_with_width(b.rows.len(), b.vars.len())?;
                 return Ok(project_bindings(b, variables));
             }
         }

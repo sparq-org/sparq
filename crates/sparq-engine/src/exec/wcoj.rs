@@ -727,17 +727,17 @@ pub(super) fn hash_join_with_parallelism(
     };
     // One distinct key per build row bounds output by input. With narrow
     // bindings, a batch bounds both misses and row copies between polls.
-    // Keep per-row accounting for any working-set or capacity limit.
+    // Keep per-row accounting for any capacity limit.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     let batched = _parallel
         && probe.rows.len() >= PROBE_BATCH
         && build.vars.len() <= Row::new().inline_size()
         && probe.vars.len() <= Row::new().inline_size()
         && budget::active()
-        && !budget::working_set_limited()
         && !budget::evaluation_capacity_active()
         // Keep Rayon's row-level splitting for large multi-worker probes.
-        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1);
+        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1)
+        && !budget::keep_ordinary_plan();
     // For a serial probe with strictly increasing build IDs, one row
     // offset per ID replaces the tuple keys and posting lists. The
     // smaller side fits in u32 because both inputs are below PAR_THRESHOLD.
@@ -1308,6 +1308,7 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
     #[cfg(not(target_arch = "wasm32"))]
     if shared.as_slice() == [(0, 0)] {
         if let Some(rows) = try_retain_merge(&mut left, &mut right) {
+            budget::charge_intermediate(rows.len(), out_vars.len());
             return Bindings::new(out_vars, rows, left.sorted_by);
         }
     }
@@ -1376,8 +1377,8 @@ fn try_direct_join(
         return try_key_filter(build, probe, pk);
     }
     if n > u32::MAX as usize
-        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
+        || budget::keep_ordinary_plan()
     {
         return None;
     }
@@ -1526,11 +1527,11 @@ fn try_key_filter(build: &Bindings, probe: &mut Bindings, key: usize) -> Option<
         || build.rows.len() > PROBE_BATCH
         || probe.vars.len() > Row::new().inline_size()
         || probe.vars[key + 1..].contains(&probe.vars[key])
-        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
         // Keep the serial hash probe when waiting for the sole worker
         // would prevent the caller from polling its budget.
         || (budget::active() && rayon::current_num_threads() == 1)
+        || budget::keep_ordinary_plan()
     {
         return None;
     }
@@ -1588,7 +1589,7 @@ fn can_project_scans() -> bool {
     if crate::zk::enabled() {
         return false;
     }
-    !budget::working_set_limited() && !budget::evaluation_capacity_active() && !trace::enabled()
+    !budget::evaluation_capacity_active() && !trace::enabled() && !budget::keep_ordinary_plan()
 }
 
 /// A sorted left input can discard gaps in the next subject scan. Keep
@@ -2038,6 +2039,10 @@ fn project_unique_chain(
     let sparse = selected.is_some_and(|count| probe.est - data.len() + count <= search_limit);
     let mut table = Vec::new();
     if !sparse {
+        budget::charge_scratch(span.saturating_mul(size_of::<Id>()));
+        if budget::exhausted(0) {
+            return Some(Bindings::unsorted(vars, Vec::new()));
+        }
         table.try_reserve_exact(span).ok()?;
         table.resize(span, NO_ID);
     }
@@ -2501,7 +2506,6 @@ fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row
     if keys.vars.len() != 1
         || keys.sorted_by.as_ref() != keys.vars.first()
         || data.sorted_by != keys.sorted_by
-        || budget::working_set_limited()
     {
         return None;
     }
@@ -2524,12 +2528,12 @@ fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row
             a[0] < b[0]
         })
         || !data.rows.is_sorted_by_key(|r| r[0])
+        || budget::keep_ordinary_plan()
     {
         return None;
     }
 
     // Both cursors count towards the next poll, even across long gaps.
-    // Row and byte caps retain the ordinary per-group checks.
     let mut steps = 0usize;
     let mut rows = std::mem::take(&mut data.rows);
     rows.retain(|row| {
@@ -2560,7 +2564,7 @@ fn trim_join_rows(mut rows: Vec<Row>) -> Vec<Row> {
 }
 
 #[cfg(all(test, feature = "parallel"))]
-mod indexed_probe_tests {
+pub(super) mod indexed_probe_tests {
     use super::*;
     use crate::QueryBudget;
     use std::sync::{
@@ -4351,16 +4355,20 @@ pub(super) fn try_project_scans(
             let (scan, col) = ordered(p)?;
             #[cfg(test)]
             wcoj_tests::PROJECTED_SCANS.set(wcoj_tests::PROJECTED_SCANS.get() + 1);
+            let vars: Vec<_> = p.pos_vars.iter().flatten().cloned().collect();
             let rows = keys
                 .and_then(|keys| project_sibling_subjects(keys, &scan.rows))
                 .unwrap_or_else(|| {
+                    // Every triple is a row, so charge them up front.
+                    if budget::check_with_width(scan.rows.len(), vars.len()).is_err() {
+                        return Vec::new();
+                    }
                     // Reuse the opened range even if the runs were dense.
                     scan.rows
                         .par_iter()
                         .map(|row| Row::from_slice(&row[col..]))
                         .collect()
                 });
-            let vars: Vec<_> = p.pos_vars.iter().flatten().cloned().collect();
             let sorted_by = vars.first().cloned();
             return Some(Bindings::new(vars, rows, sorted_by));
         }
@@ -4432,8 +4440,8 @@ pub(super) fn try_project_scans(
         (_, 2) => l.len() >= BATCH,
         _ => true,
     };
-    // Working-set limits have already declined. Count both comparisons
-    // and emitted rows so long gaps and large products both poll.
+    // Count both comparisons and emitted rows so long gaps and large
+    // products both poll.
     let mut steps = 0usize;
     let mut exhausted = |n| {
         let poll = steps.is_multiple_of(BATCH);

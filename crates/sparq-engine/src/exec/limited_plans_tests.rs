@@ -332,3 +332,183 @@ fn unmatched_optionals_never_hold_their_matches() {
         assert_eq!(assert_needs_rows(&g, &q, 1000), 1000 * ids * 4, "{q}");
     }
 }
+
+/// 3,000 people who like 5,400 items in all. Only 30 have a city.
+fn likes() -> Graph {
+    let mut ttl = String::new();
+    for i in 0..3000 {
+        let (a, b, age, cat) = (i % 700, i % 300, i % 90, i % 20);
+        writeln!(
+            ttl,
+            ":p{i} :likes :i{a}, :i{b} ; :age {age} . :i{i} :cat :c{cat} ."
+        )
+        .unwrap();
+        if i % 100 == 0 {
+            writeln!(ttl, ":p{i} :city :x .").unwrap();
+        }
+    }
+    load(ttl)
+}
+
+#[test]
+fn projected_joins_charge_each_scan_and_join() {
+    use super::bind_join_run_grouping::DP_PLAN;
+    let (subjects, likes) = (typed_subjects(), likes());
+    for (g, q, rows, ids) in [
+        // The rows of the largest input or join, at its width.
+        (
+            &subjects,
+            "SELECT ?v WHERE { ?s a :T ; :a ?v ; :rare ?w }",
+            40,
+            3,
+        ),
+        (
+            &subjects,
+            "SELECT ?v WHERE { ?s a :T ; :a ?v ; :b ?w }",
+            4000,
+            3,
+        ),
+        (
+            &subjects,
+            "SELECT DISTINCT ?v WHERE { ?s a :T ; :a ?v ; :b ?w }",
+            4000,
+            3,
+        ),
+        (
+            &subjects,
+            "SELECT * WHERE { ?s a :T ; :a ?v ; :b ?w ; :c ?x ; :d ?y }",
+            6000,
+            5,
+        ),
+        (
+            &likes,
+            "SELECT ?p WHERE { ?p :likes ?i . ?i :cat ?c ; :cat :c1 }",
+            5400,
+            2,
+        ),
+        (
+            &likes,
+            "SELECT ?p ?c WHERE { ?p :likes ?i ; :age ?a . ?i :cat ?c }",
+            5400,
+            4,
+        ),
+        (
+            &likes,
+            "SELECT ?p ?c WHERE { ?p :city :x ; :likes ?i . ?i :cat ?c }",
+            54,
+            3,
+        ),
+    ] {
+        let q = prepare(q);
+        assert_eq!(need(g, &q, Cap::Rows), rows, "{q:?}");
+        assert_eq!(need(g, &q, Cap::Bytes), rows * ids * 4, "{q:?}");
+        let budget = capped(Cap::Rows, rows);
+        let _ = ordinary(g, &q, &budget);
+        DP_PLAN.take();
+        run(g, &q, &budget).unwrap();
+        assert_eq!(RESTARTS.take(), 0);
+        assert!(DP_PLAN.take().is_some(), "{q:?}");
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn fast_joins_charge_their_output() {
+    use super::budget::{self, check_with_width, with_query_budget};
+    use super::wcoj::indexed_probe_tests::BATCHED_PROBE;
+    use super::wcoj_tests::DIRECT_SLOTS;
+    use super::{join_bindings, Bindings, Row, PAR_THRESHOLD};
+    use crate::{BudgetExceeded, EbvSemantics};
+
+    type Input = (&'static [&'static str], usize, fn(u32) -> u32, bool);
+    let input = |(names, rows, key, sorted): Input| {
+        let vars: Vec<_> = names
+            .iter()
+            .map(|&v| spargebra::term::Variable::new(v).unwrap())
+            .collect();
+        let rows = (0..rows as u32)
+            .map(|i| Row::from_slice(&[key(i), i + 1, 7][..names.len()]))
+            .collect();
+        let sorted_by = sorted.then(|| vars[0].clone());
+        Bindings::new(vars, rows, sorted_by)
+    };
+    let workers = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for (left, right, rows, width) in [
+        // Keep the rows of one input, by a merge or by a set of keys.
+        (
+            (&["k"][..], 90, (|i| i + 1) as fn(u32) -> u32, true),
+            (&["k", "v"], 200, |i| i / 2 + 1, true),
+            180,
+            2,
+        ),
+        (
+            (&["k"], 90, |i| 90 - i, false),
+            (&["k", "v"], PAR_THRESHOLD, |i| i % 100 + 1, false),
+            45_000,
+            2,
+        ),
+        // Probe unique keys in batches.
+        (
+            (&["k", "a"], 90, |i| i + 1, false),
+            (&["k", "v"], 1000, |i| i % 100 + 1, false),
+            900,
+            3,
+        ),
+        // Look up dense keys in an array.
+        (
+            (&["k", "a"], PAR_THRESHOLD, |i| i + 1, false),
+            (&["k", "v"], PAR_THRESHOLD, |i| i + 101, false),
+            PAR_THRESHOLD - 100,
+            3,
+        ),
+    ] {
+        let join = |budget: &QueryBudget| {
+            workers.install(|| {
+                let mut fast = Vec::new();
+                RESTARTS.set(0);
+                let result = with_query_budget(budget, EbvSemantics::Rec2013, || {
+                    let (left, right) = (input(left), input(right));
+                    let input = right.rows.as_ptr();
+                    BATCHED_PROBE.set(false);
+                    DIRECT_SLOTS.set(0);
+                    let out = join_bindings(left, right);
+                    fast.push(
+                        out.rows.as_ptr() == input || BATCHED_PROBE.get() || DIRECT_SLOTS.get() > 0,
+                    );
+                    check_with_width(out.rows.len(), out.vars.len())
+                        .map_err(|_| budget::failure())?;
+                    Ok(out.rows)
+                });
+                assert_eq!(RESTARTS.take(), fast.len() - 1);
+                (result, fast)
+            })
+        };
+        let expected = join(&QueryBudget {
+            max_rows: Some(rows),
+            ..Default::default()
+        });
+        for (cap, n, cause) in [
+            (Cap::Rows, rows, BudgetExceeded::Rows),
+            (Cap::Bytes, rows * width * 4, BudgetExceeded::Bytes),
+        ] {
+            let exceeded = Some(QueryFailure::Budget(cause));
+            let ordinary = |n| crate::with_ordinary_plans(|| join(&capped(cap, n)));
+            // The other plan first, then the ordinary one, or just that.
+            assert_eq!(join(&capped(cap, n)), (expected.0.clone(), vec![true]));
+            assert_eq!(
+                join(&capped(cap, n - 1)),
+                (Err(exceeded.clone()), vec![true, false])
+            );
+            assert_eq!(
+                join(&capped(cap, 64)),
+                (Err(exceeded.clone()), vec![true, false])
+            );
+            assert_eq!(ordinary(n), (expected.0.clone(), vec![false]));
+            assert_eq!(ordinary(n - 1), (Err(exceeded), vec![false]));
+        }
+        assert_eq!(expected.0.unwrap().len(), rows);
+    }
+}

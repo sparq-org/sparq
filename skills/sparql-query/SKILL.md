@@ -1358,15 +1358,18 @@ SPARQL Update `USING` identity behavior.
   both leaves need scans.
   Other connected inputs use a merge or hash join.
 
-  A deadline or cancellation flag alone allows indexed joins. The executor
+  A deadline, a cancellation flag or a row or byte limit allows indexed
+  joins. The executor charges each intermediate result to a row or byte
+  limit. If one is exceeded, the query starts over on the ordinary path. An
+  UPDATE and a nested evaluation cannot, so they begin there. The executor
   checks the budget before choosing a fallback and before projection.
   Bind joins and merges of materialized rows can also poll during large
   groups. A worker that observes cancellation during
   parallel hash probing or JSON serialization reports it even if the flag is
-  later cleared. Row or byte limits, evaluation-capacity checks,
+  later cleared. Evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. With row or byte limits, merge and bind joins keep their
-  group boundary checks. At each check a row or byte failure takes priority
+  execution path. There, merge and bind joins check row and byte limits at
+  group boundaries. At each check a row or byte failure takes priority
   over a concurrent interruption. Nested groups and tracing also keep their
   existing plans. A declined optimization leaves the original generic DP
   executor available. DP falls back to greedy GOO

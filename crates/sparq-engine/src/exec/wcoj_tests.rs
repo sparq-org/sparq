@@ -1493,7 +1493,7 @@ fn keyed_star_matches_materialized_joins_in_order() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = QueryBudget::cancelled_by(Default::default());
-    // A row cap retains materialization and the original DP tree.
+    // The ordinary plan retains materialization and the original DP tree.
     let capped = QueryBudget {
         max_rows: Some(g.len()),
         ..Default::default()
@@ -1516,13 +1516,16 @@ fn keyed_star_matches_materialized_joins_in_order() {
     ] {
         let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
         KEYED_STAR_STEPS.take();
-        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        let run = |b| crate::query_with_budget(&g, &q, b).unwrap();
+        let expected = crate::with_ordinary_plans(|| run(&capped));
         assert!(KEYED_STAR_STEPS.take().is_none());
         assert_eq!(expected.rows.is_empty(), body == disjoint);
-        let got = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
-        assert_eq!(got.vars, expected.vars);
-        assert!(got.rows == expected.rows, "{q}");
+        for budget in [&live, &capped] {
+            let got = run(budget);
+            assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
+            assert_eq!(got.vars, expected.vars);
+            assert!(got.rows == expected.rows, "{q}");
+        }
     }
 
     if pso {
