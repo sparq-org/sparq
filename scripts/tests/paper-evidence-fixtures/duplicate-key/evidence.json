@@ -1,0 +1,13 @@
+{
+  "_comment": "DUPLICATE-KEY fixture: the same record twice. A parser that keeps the last one sees only the verified value. MUST fail.",
+  "schemaVersion": 2,
+  "records": {
+    "demo.sparql_floor": { "value": 9999, "environment": "canonical", "source": "bench/results.json" },
+    "demo.sparql_floor": {
+      "value": 1229,
+      "environment": "canonical",
+      "source": "bench/results.json::conformance.sparql_floor",
+      "binding": { "kind": "json-pointer", "file": "bench/results.json", "pointer": "/conformance/sparql_floor" }
+    }
+  }
+}

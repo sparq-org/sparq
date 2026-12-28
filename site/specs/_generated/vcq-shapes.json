@@ -3,11 +3,11 @@
   "sources": {
     "shapes": {
       "path": "site/public/ns/vcq/shapes.ttl",
-      "sha256": "b694782d9b7426053a432ff52c28e65a5e3ebc58d51cc76e0c246833e3ba2988"
+      "sha256": "5864a1ece8a7033d2a715c9fc370bfca00f29154b3c459a64315e630a07ace9e"
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
-      "sha256": "c25a4abd120efadbf2355f16f1ae5e1998474cbd7df91ad6940cdcc739e6065d"
+      "sha256": "a6e7d82fa285f535b12acc9dc263d7bbcdc3e2029e20cdd64ee49978b894fe4a"
     },
     "context": {
       "path": "site/public/ns/vcq/v1.jsonld",
@@ -508,8 +508,7 @@
           "nodeKind": null,
           "in": [
             "hidden",
-            "revealed",
-            "disclosed"
+            "revealed"
           ],
           "hasValue": null,
           "node": null,
@@ -562,7 +561,7 @@
           "pattern": null,
           "flags": null,
           "minLength": null,
-          "description": "Present in revealed mode over one or more credentials. Checked by Check Revealed Signature Records.",
+          "description": "Present with one record per credential when VCQ-PRE-5 requires at least one record. Checked by Check Revealed Signature Records.",
           "seeAlso": "sec-revealed-records",
           "requiredWhen": null,
           "label": "revealed signature",
@@ -934,8 +933,7 @@
           "nodeKind": null,
           "in": [
             "hidden",
-            "revealed",
-            "disclosed"
+            "revealed"
           ],
           "hasValue": null,
           "node": null,
