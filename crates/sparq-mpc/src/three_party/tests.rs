@@ -689,6 +689,19 @@ fn check_row_limits(layout: Layout) {
     assert!(refused(1, &|r| r.registers.clear()).contains("one register table for each join"));
     assert!(run_in_process(&plan, std::slice::from_ref(&good)).is_err());
 
+    // With faults in two registers a holder always reports the first.
+    let mut query = plan.query().clone();
+    query.joins.push(query.joins[0].clone());
+    query.layout = Layout::Rows;
+    let two = Plan::new(query, [0; 32]).unwrap();
+    let mut rows = none.clone();
+    let mut wrong = register.clone();
+    wrong.amount = 6;
+    rows.registers = vec![vec![register.clone(); 9], vec![wrong]];
+    for _ in 0..50 {
+        assert!(refused_without_sending(&two, 1, &rows).contains("register table 0"));
+    }
+
     // Amounts do not matter when a row counts once.
     let mut query = plan.query().clone();
     query.joins[0].weight = Weight::Once;

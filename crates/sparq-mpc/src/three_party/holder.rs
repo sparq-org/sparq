@@ -441,6 +441,9 @@ fn prepare(
             }
             merge_register(spec.weight, rows)
         })
+        // Collect first, so that several faults always give the error of the first table.
+        .collect::<Vec<_>>()
+        .into_iter()
         .collect::<Result<_, _>>()?;
 
     // Both sides read the same merged registers. Keep the stores in join
@@ -457,6 +460,8 @@ fn prepare(
                             .map(|items| (join, items)),
                     )
                 })
+                .collect::<Vec<_>>()
+                .into_iter()
                 .collect::<Result<Vec<_>, _>>()
         },
         || {

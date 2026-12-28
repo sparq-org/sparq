@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::math::P;
@@ -25,6 +26,10 @@ pub(crate) const MAX_STEP: usize = 64 * 16;
 
 /// Different candidate buckets of each key.
 pub(crate) const CHOICES: usize = 2;
+
+// The planner's limit on a bound, as a power of two. The margin covers the rounding of the
+// bounds near it.
+const MAX_LOG_FAILURE: f64 = -(FAILURE_BITS as f64) - 1e-6;
 
 const MAX_ROWS: usize = 1 << 28;
 const MAX_HOLDERS: usize = 1 << 10;
@@ -246,6 +251,12 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
     Err(MpcError::Protocol(what.into()))
 }
 
+fn refuse_tests<T>() -> Result<T, MpcError> {
+    refuse(format!(
+        "the plan exceeds MAX_TESTS ({MAX_TESTS} bin and register holder comparisons)"
+    ))
+}
+
 impl Plan {
     /// Plans `query` for `run` without a source. See [`Plan::with_source`].
     /// Refuses plans with more than [`MAX_TESTS`] bin and register holder comparisons.
@@ -305,6 +316,21 @@ impl Plan {
             .collect();
         // Placement depends only on the common fact limit. Evaluate the
         // two starting sizes once, even when comparing both layouts.
+        // A table never has fewer bins than rows, so refuse some plans before the long sums.
+        let pairs: usize = query
+            .joins
+            .iter()
+            .zip(&tests)
+            .flat_map(|(join, tests)| {
+                let holders = 0..join.register_rows.len();
+                holders
+                    .filter(|&h| join.register_rows[h] > 0)
+                    .map(|h| tests.batch(h).len())
+            })
+            .sum();
+        if pairs as u64 * rows as u64 > MAX_TESTS {
+            return refuse_tests();
+        }
         let starts = [8, 4].map(|bucket| (bucket, buckets_for(rows, bucket)));
         let best = |join: &Join, tests: &Tests, columns| {
             starts
@@ -348,9 +374,7 @@ impl Plan {
                 total.checked_add(pairs.checked_mul(size.bins as u64)?)
             });
         if comparisons.is_none_or(|n| n > MAX_TESTS) {
-            return refuse(format!(
-                "the plan exceeds MAX_TESTS ({MAX_TESTS} bin and register holder comparisons)"
-            ));
+            return refuse_tests();
         }
         Ok(Plan {
             query,
@@ -574,6 +598,9 @@ impl Plan {
     ///
     /// The `source` and `layout` lines may each occur anywhere, at most once.
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
+    ///
+    /// The text has no version. A text from an older build is read and gets the sizes of this
+    /// build. Programs of different builds then have different digests and do not start.
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
         let mut layout = None;
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
@@ -839,14 +866,14 @@ fn buckets_for(keys: usize, bucket: usize) -> usize {
 }
 
 fn grow_until_fit(mut m: usize, bound: impl Fn(usize) -> f64) -> usize {
-    while bound(m) > -f64::from(FAILURE_BITS) {
+    while bound(m) > MAX_LOG_FAILURE {
         m += m.div_ceil(800);
     }
     m
 }
 
 fn step_for(keys: usize, buckets: usize, bucket: usize, facts: usize) -> Option<usize> {
-    let fits = |q| store_bound(keys, buckets, bucket, q, facts) <= -f64::from(FAILURE_BITS);
+    let fits = |q| store_bound(keys, buckets, bucket, q, facts) <= MAX_LOG_FAILURE;
     let (mut low, mut high) = (0, MAX_STEP);
     if !fits(high) {
         return None;
@@ -864,7 +891,7 @@ fn step_for(keys: usize, buckets: usize, bucket: usize, facts: usize) -> Option<
 
 /// The first number from `start` on for which a falling bound is low enough.
 fn first(start: usize, bound: impl Fn(usize) -> f64) -> usize {
-    let enough = |n: usize| bound(n) <= -f64::from(FAILURE_BITS);
+    let enough = |n: usize| bound(n) <= MAX_LOG_FAILURE;
     let (mut low, mut high) = (start - 1, start);
     while !enough(high) {
         (low, high) = (high, 2 * high);
@@ -897,8 +924,7 @@ pub fn placement_bound(keys: usize, bins: usize, bucket: usize) -> f64 {
         return f64::NEG_INFINITY;
     }
     let (n, m) = (keys as f64, (bins / bucket) as f64);
-    let mut total = f64::NEG_INFINITY;
-    for j in 2..=(keys - 1) / bucket {
+    let term = |j: usize| {
         let k = (bucket * j + 1) as f64;
         let j = j as f64;
         let p = j * (j - 1.0) / (m * (m - 1.0));
@@ -910,9 +936,25 @@ pub fn placement_bound(keys: usize, bins: usize, bucket: usize) -> f64 {
             }
             tail = tail.min(-entropy);
         }
-        total = ln_add(total, ln_choose(m, j) + tail);
-    }
-    total / std::f64::consts::LN_2
+        ln_choose(m, j) + tail
+    };
+    ln_sum(2..(keys - 1) / bucket + 1, term) / std::f64::consts::LN_2
+}
+
+/// The logarithm of the sum of `exp(term(j))`. The chunks are fixed, so the rounding does not
+/// depend on the number of threads.
+fn ln_sum(range: Range<usize>, term: impl Fn(usize) -> f64 + Sync) -> f64 {
+    const CHUNK: usize = 1 << 14;
+    let sums: Vec<f64> = (0..range.len().div_ceil(CHUNK))
+        .into_par_iter()
+        .map(|c| {
+            let start = range.start + c * CHUNK;
+            (start..range.end.min(start + CHUNK))
+                .map(&term)
+                .fold(f64::NEG_INFINITY, ln_add)
+        })
+        .collect();
+    sums.into_iter().fold(f64::NEG_INFINITY, ln_add)
 }
 
 /// Log base two of a bound on dependent register rows or a placed row of a
@@ -1345,9 +1387,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_sum_has_every_term_once() {
+        for (start, end) in [(2, 2), (2, 3), (2, 16_386), (2, 16_387), (5, 50_000)] {
+            // The terms 1 + j add up to a different number if any is missing or used twice.
+            let sum = ln_sum(start..end, |j| (1.0 + j as f64).ln()).exp();
+            let expected: usize = (start..end).map(|j| 1 + j).sum();
+            assert!((sum - expected as f64).abs() < 0.1, "{start} {end} {sum}");
+        }
+    }
+
+    #[test]
     fn large_start_is_checked_and_grows_if_needed() {
         // The usual starting sizes already pass. Simulate a missed target.
-        let bound = |m| if m < 805 { -44.0 } else { -45.0 };
+        // A bound of exactly 45 leaves no room for rounding.
+        let bound = |m| if m < 805 { -45.0 } else { -45.1 };
         assert_eq!(grow_until_fit(801, bound), 805);
         assert_eq!(grow_until_fit(802, bound), 806);
         assert_eq!(grow_until_fit(1, |m| if m == 1 { 0.0 } else { -46.0 }), 2);
@@ -1439,6 +1492,17 @@ mod tests {
                     bound <= -45.0,
                     "{keys} keys in {m} buckets of {l}: 2^{bound}"
                 );
+                // The design record proves that the bound falls from here on, up to this load.
+                if keys > 2 * l {
+                    let load = keys as f64 / (m * l) as f64;
+                    assert!(
+                        load <= if l == 8 { 0.99 } else { 0.97 },
+                        "{keys} {l} {load}"
+                    );
+                    for more in [m + 1, m + m.div_ceil(4), 3 * m] {
+                        assert!(placement_bound(keys, more * l, l) <= bound);
+                    }
+                }
                 if keys < 4096 {
                     assert!(placement_bound(keys, (m - 1) * l, l) > -45.0);
                 } else {
@@ -1564,7 +1628,7 @@ mod tests {
         Plan::new(query.clone(), [0; 32]).unwrap();
         query.fact_rows[0] = MAX_ROWS;
         Plan::new(query, [0; 32]).unwrap();
-        // It takes well below a second, and hours if a long sum is computed for each size.
+        // This computes two long sums. One for each size that the planner tries takes hours.
         assert!(start.elapsed() < std::time::Duration::from_secs(60));
     }
 }
