@@ -783,8 +783,8 @@ Secret sharing hides what a holder put in, from an auditor too. To leave evidenc
 #strong[SHOULD] commit to its inputs, and all holders #strong[SHOULD] sign the outcome together
 with the commitments. A federation that claims this evidence #strong[MUST] proceed as follows.
 `H` is the digest of §9.1, and `Sign` is Ed25519 #cite("RFC8032") over the tag followed by the
-digest. An identifier `id_i` is in UTF-8, and `pk_i` is the 32-byte key of RFC 8032. N and
-`query` are as in §9.1.
+digest. An identifier `id_i` is in UTF-8, and `pk_i` is the 32-byte key of RFC 8032. N is
+the 32-byte challenge of §9.1, and `query` the digest given there.
 
 ```
 terms = H( "sparq-mpc/run-terms/v1\0",

@@ -1,12 +1,21 @@
 //! SHACL property paths: the parsed form, evaluation by direct graph walks, and
 //! serialisation back to a Turtle path expression for validation reports.
 
+use crate::expansion::MAX_DEPTH;
 use crate::view::{dedup, dedup_ids, GraphView, PredicateRanges, RDF_FIRST};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::dict::Id;
 
 const SH: &str = "http://www.w3.org/ns/shacl#";
+
+fn reserve(parts: usize) -> Result<(), String> {
+    if crate::expansion::take(parts) {
+        Ok(())
+    } else {
+        Err("path expression repeats its nodes too often".into())
+    }
+}
 
 /// A SHACL property path (sh:path), structurally faithful to the shapes graph so
 /// reports can serialise the same expression back out.
@@ -23,9 +32,12 @@ pub enum Path {
 }
 
 impl Path {
-    /// Parses a path expression rooted at `node` in a shapes graph.
+    /// Parses a path expression rooted at `node` in a shapes graph. Fails when
+    /// the expression nests more than 64 levels, or when nodes with several
+    /// referrers make it much larger than the graph.
     pub fn parse(g: &GraphView, node: &Term) -> Result<Path, String> {
-        Self::parse_guarded(g, node, &mut FxHashSet::default())
+        let mut seen = FxHashSet::default();
+        crate::expansion::shared(g, || Self::parse_guarded(g, node, &mut seen))
     }
 
     fn parse_guarded(
@@ -43,7 +55,12 @@ impl Path {
                 if !seen.insert(node.clone()) {
                     return Err("cyclic path expression".into());
                 }
-                let parsed = Self::parse_blank(g, node, seen);
+                let parsed = if seen.len() > MAX_DEPTH {
+                    crate::expansion::exceed();
+                    Err(format!("path expression deeper than {MAX_DEPTH} levels"))
+                } else {
+                    Self::parse_blank(g, node, seen)
+                };
                 seen.remove(node);
                 parsed
             }
@@ -53,18 +70,27 @@ impl Path {
         }
     }
 
+    fn parse_members(
+        g: &GraphView,
+        items: &[Term],
+        seen: &mut FxHashSet<Term>,
+    ) -> Result<Vec<Path>, String> {
+        reserve(items.len())?;
+        items
+            .iter()
+            .map(|i| Self::parse_guarded(g, i, seen))
+            .collect()
+    }
+
     fn parse_blank(g: &GraphView, node: &Term, seen: &mut FxHashSet<Term>) -> Result<Path, String> {
+        reserve(1)?;
         // An rdf:list head is a sequence path.
         if g.object(node, RDF_FIRST).is_some() {
             let items = g.list(node);
             if items.len() < 2 {
                 return Err("sequence path with fewer than two members".into());
             }
-            let parts = items
-                .iter()
-                .map(|i| Self::parse_guarded(g, i, seen))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Path::Sequence(parts));
+            return Ok(Path::Sequence(Self::parse_members(g, &items, seen)?));
         }
         if let Some(p) = g.object(node, &format!("{SH}inversePath")) {
             return Ok(Path::Inverse(Box::new(Self::parse_guarded(g, &p, seen)?)));
@@ -74,11 +100,7 @@ impl Path {
             if items.len() < 2 {
                 return Err("alternative path with fewer than two members".into());
             }
-            let parts = items
-                .iter()
-                .map(|i| Self::parse_guarded(g, i, seen))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Path::Alternative(parts));
+            return Ok(Path::Alternative(Self::parse_members(g, &items, seen)?));
         }
         if let Some(p) = g.object(node, &format!("{SH}zeroOrMorePath")) {
             return Ok(Path::ZeroOrMore(Box::new(Self::parse_guarded(

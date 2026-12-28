@@ -272,8 +272,8 @@ impl CommCounter {
     }
 
     /// Record a batch of `k` MUTUALLY-INDEPENDENT secure equality tests (the
-    /// all-pairs join's inner loop). Each is one deal of two keys + one mask, one
-    /// multiplication, and one open — but the `k` of them can collapse into a
+    /// all-pairs join's inner loop). Each is one deal of two keys + one mask + one
+    /// random sharing of zero, one multiplication, and one open — but the `k` of them can collapse into a
     /// SINGLE network round on a real deployment (they share no data dependency).
     /// So this adds `k` multiplications / opens / deals to the on-wire totals; the
     /// sequential round counters grow by `k` (the upper bound), while
@@ -293,13 +293,13 @@ impl CommCounter {
     /// arithmetic on the same counter may refuse, so the refusal now names the
     /// batch instead.
     pub fn record_independent_equalities(&mut self, k: u64) -> Result<(), MpcError> {
-        // Per equality: 3 deals (key_L, key_R, mask r) + 1 mult + 1 open. Each
+        // Per equality: 4 deals (key_L, key_R, mask r, zero) + 1 mult + 1 open. Each
         // deal sends `parties` shares; opens/mults are 1 logical op each. Fold the
         // whole batch in arithmetically (== `k` × the per-op increments above).
         let dealt = k
-            .checked_mul(3)
+            .checked_mul(4)
             .and_then(|v| v.checked_mul(self.parties as u64))
-            .ok_or_else(|| overflowed("k equalities x 3 deals x parties shares"))?;
+            .ok_or_else(|| overflowed("k equalities x 4 deals x parties shares"))?;
         let shared = self
             .field_elements_shared
             .checked_add(dealt)
@@ -528,7 +528,7 @@ impl CommCounter {
 #[cfg(test)]
 mod tests {
     /// The batch fold is CHECKED, not saturating and not wrapping. `k` is a
-    /// candidate count the caller supplies, and `3 * k * parties` can exceed
+    /// candidate count the caller supplies, and `4 * k * parties` can exceed
     /// `u64`. A wrapped counter would report a smaller cost than the real one;
     /// a saturated one would report the ceiling as if it were a real total and
     /// make later checked arithmetic refuse. The refusal names the batch instead.
@@ -541,13 +541,13 @@ mod tests {
             "a batch whose dealt elements leave u64 must be refused"
         );
 
-        // And an ordinary batch is still exact: 3 deals x parties shares, one
+        // And an ordinary batch is still exact: 4 deals x parties shares, one
         // mult/open each, so the closed form must equal the per-op increments.
         let mut small = CommCounter::new(5);
         small
             .record_independent_equalities(4)
             .expect("an ordinary batch is recorded");
-        assert_eq!(small.field_elements_shared, 3 * 4 * 5);
+        assert_eq!(small.field_elements_shared, 4 * 4 * 5);
         assert_eq!(small.multiplications, 4);
         assert_eq!(small.open_rounds, 4);
     }
@@ -701,8 +701,8 @@ mod tests {
         c.record_independent_equalities(1).unwrap();
         assert_eq!(c.multiplications, 1);
         assert_eq!(c.field_elements_opened, 1);
-        // 3 deals (key_L, key_R, mask) × 3 parties = 9 field elements shared.
-        assert_eq!(c.field_elements_shared, 9);
+        // 4 deals (key_L, key_R, mask, zero) × 3 parties = 12 field elements shared.
+        assert_eq!(c.field_elements_shared, 12);
         assert_eq!(c.total_rounds().unwrap(), 2); // 1 mult + 1 open
     }
 
