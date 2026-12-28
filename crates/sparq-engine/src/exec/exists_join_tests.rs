@@ -57,11 +57,13 @@ fn check(g: &Graph, q: &str) -> usize {
 const BATCHES: &[&str] = &[
     "?a :p2 ?x",
     "?x :p2 ?b",
+    "?b :p0 ?a",
     "?a ?x ?b",
     "?a :p2 ?c",
     "?a :p2 ?x . ?x :p3 ?y",
     "?x :p0 ?a . ?x :p1 ?y . ?y :p2 ?z",
     "?x :p1 ?c . ?x :p0 ?y",
+    "?x :p1 ?a . ?x :p0 :n1",
     "?a :p1 ?x FILTER(?x != ?b)",
     "?a :p1 ?x FILTER(?x = ?b)",
     "?x :p1 ?y FILTER(?y = ?b && ?x != ?a)",
