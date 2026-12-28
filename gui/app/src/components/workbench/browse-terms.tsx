@@ -15,7 +15,11 @@ export type OpenEntity = (iri: string) => void;
 const XSD_STRING = "http://www.w3.org/2001/XMLSchema#string";
 const LONG_TEXT = 300;
 
-const FOLDED = { repeated: "blank node (shown above)", omitted: "blank node (statements left out)" };
+const FOLDED = {
+  repeated: "blank node (shown above)",
+  omitted: "blank node (statements left out)",
+  unread: "blank node (statements not read here)",
+};
 
 export function TermView({
   value: { term, statements, folded },

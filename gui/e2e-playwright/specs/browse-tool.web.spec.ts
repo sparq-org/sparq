@@ -280,6 +280,7 @@ test("an entity shows each nested statement once, and says when nesting goes dee
   const five = await open("five");
   await expect(five.locator("[data-blank-statement]")).toHaveCount(3);
   await expect(five.locator("[data-blanks-truncated]")).toBeVisible();
+  await expect(five).toContainText("blank node (statements not read here)");
 });
 
 test("a resource with several latitudes is not placed, and the map says why", async ({ page }) => {
@@ -302,6 +303,30 @@ test("cut classes and a cut graph are said to be cut", async ({ page }) => {
   await panel.locator(`[data-browse-results] [data-entity-link="${EX}big"]`).click();
   await panel.locator("[data-open-graph]").click();
   await expect(page.locator("[data-graph-truncated]")).toContainText("first 200 triples; more match");
+});
+
+test("a list that stops before its end does not say that all is shown", async ({ page }) => {
+  const many = `ex:big ex:v ${Array.from({ length: 4_300 }, (_, i) => i).join(", ")} .`;
+  const panel = await openBrowse(page, many);
+  await panel.locator(`[data-browse-results] [data-entity-link="${EX}big"]`).click();
+  const entity = panel.locator("[data-entity-page]");
+  for (let shown = 100; shown < 4_100; shown += 500) {
+    await expect(entity).toContainText(`First ${shown.toLocaleString("en-US")} of 4,300.`);
+    await entity.locator("[data-show-more]").click();
+  }
+  await expect(entity).toContainText("First 4,100 of 4,300.");
+  await expect(entity.locator("[data-show-more]")).toHaveText("No more shown here: statements");
+  await expect(entity.locator("[data-show-more]")).toBeFocused();
+});
+
+test("a blank node on another page of results is not shown as an empty one", async ({ page }) => {
+  // 30 nodes hold 30 others, so the first page of 25 cannot hold them all.
+  const quads = Array.from({ length: 30 }, (_, i) => `[] ex:holds [ ex:n ${i} ] .`).join("\n");
+  const panel = await openBrowse(page, `${quads} [] ex:holds _:empty .`);
+  await expect(total(panel)).toHaveText("61 resources");
+  const unread = panel.getByText("blank node (statements not read here)");
+  await expect(unread.first()).toBeVisible();
+  await expect(panel.getByText("blank node", { exact: true })).toHaveCount(0);
 });
 
 test("more resources behind blank nodes than are listed is said", async ({ page }) => {
@@ -331,6 +356,17 @@ test("text replaced in Graph view can be put back", async ({ page }) => {
   await expect(page.locator("#graph-view-query")).toHaveValue(mine);
   await expect(page.locator("#graph-view-query")).toBeFocused();
   await expect(page.getByRole("button", { name: "Restore previous query" })).toHaveCount(0);
+
+  // Text written after a hand-over changes places with the restored text, so neither is lost.
+  await page.locator('[data-tool="browse"]').click();
+  await panel.locator("[data-open-graph]").click();
+  await expect(page.locator("#graph-view-query")).toHaveValue(new RegExp(`<${EX}bea>`));
+  const later = "CONSTRUCT WHERE { ?later ?p ?o }";
+  await page.locator("#graph-view-query").fill(later);
+  for (const expected of [mine, later]) {
+    await page.getByRole("button", { name: "Restore previous query" }).click();
+    await expect(page.locator("#graph-view-query")).toHaveValue(expected);
+  }
 });
 
 test("opening in Forms keeps edits to the same resource and asks before dropping others", async ({ page }) => {
@@ -365,6 +401,16 @@ test("opening in Forms keeps edits to the same resource and asks before dropping
   // Nothing was edited since, so the next one opens without a question.
   await openInForms("rex");
   await expect(label).toHaveValue("Rex");
+
+  // Choosing another resource by hand settles the question; editing that one does not revive it.
+  await label.fill("Rexy");
+  await openInForms("bea");
+  await expect(leave).toBeVisible();
+  await page.locator("[data-form-focus-picker]").selectOption({ label: "fido" });
+  await expect(label).toHaveValue("Fido");
+  await label.fill("Fidoy");
+  await expect(label).toHaveValue("Fidoy");
+  await expect(leave).toHaveCount(0);
 });
 
 test("the person's own query outlasts any number of handed-over ones", async ({ page }) => {

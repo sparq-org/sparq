@@ -128,7 +128,7 @@ export function ClassHierarchyView({
           </table>
           <ShowMoreButton
             className="m-2"
-            hasMore={rows.length > rowLimit}
+            end={rows.length > rowLimit ? "more" : "whole"}
             onMore={() => setRowLimit((n) => n + TREE_ROWS)}
           >
             classes

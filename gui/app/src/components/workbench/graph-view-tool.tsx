@@ -72,8 +72,10 @@ export function GraphViewTool() {
     setQuery(handoff.query);
   }
   const restoreQuery = () => {
+    const earlier = replaced.slice(0, -1);
+    // Text written since then takes the restored text's place; an untouched query is dropped.
+    setReplaced(query === handedQuery ? earlier : [...earlier, query]);
     setQuery(replaced[replaced.length - 1]);
-    setReplaced(replaced.slice(0, -1));
     document.getElementById(EDITOR_ID)?.focus();
   };
 

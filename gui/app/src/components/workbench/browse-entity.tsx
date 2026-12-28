@@ -98,23 +98,29 @@ export function EntityPage({
       const read = new Set<string>();
       let unread = unreadBlankNodes(out, read);
       let blanksTruncated = false;
-      for (let depth = 1; unread.length > 0; depth++) {
+      // One level past the last one shown, only to learn which of its nodes say anything.
+      for (let depth = 1; unread.length > 0 && depth <= BLANK_DEPTH + 1; depth++) {
         const level = bounded(
           await select(entityBlankNodesQuery(scope, iri, depth, BLANK_STATEMENTS + 1)),
           BLANK_STATEMENTS,
         );
         blanksTruncated ||= level.truncated;
-        if (depth > BLANK_DEPTH) {
-          // One level past the last one shown, only to learn whether it says anything.
-          blanksTruncated ||= level.rows.some((r) => r["s"]?.type === "bnode" && !read.has(r["s"].value));
-          break;
+        const isShown = depth <= BLANK_DEPTH;
+        const found = groupBlankStatements(level.rows);
+        for (const label of unread) {
+          if (found.has(label) ? isShown : !level.truncated) read.add(label);
+          else blanksTruncated = true;
         }
+        if (!isShown) break;
         blankRows.push(...level.rows);
-        unread.forEach((label) => read.add(label));
         unread = unreadBlankNodes(level.rows, read);
       }
       const outGroups = groupByPredicate(out, "o");
-      const unfolded = unfoldTerms(outGroups.flatMap(([, terms]) => terms), groupBlankStatements(blankRows));
+      const unfolded = unfoldTerms(
+        outGroups.flatMap(([, terms]) => terms),
+        groupBlankStatements(blankRows),
+        read,
+      );
       let next = 0;
 
       const parents = new Map<string, string[]>();
@@ -293,7 +299,7 @@ function ShowMore({ shown, total, onMore }: { shown: number; total: number; onMo
   return (
     <div className="flex items-center gap-2 py-1.5 text-muted-foreground">
       {hasMore ? `First ${shown.toLocaleString()} of ${total.toLocaleString()}.` : null}
-      <ShowMoreButton hasMore={hasMore && shown < MAX_SHOWN} onMore={onMore}>
+      <ShowMoreButton end={!hasMore ? "whole" : shown < MAX_SHOWN ? "more" : "stopped"} onMore={onMore}>
         statements
       </ShowMoreButton>
       {hasMore && shown >= MAX_SHOWN ? <span>Use the Query tool to see the rest.</span> : null}

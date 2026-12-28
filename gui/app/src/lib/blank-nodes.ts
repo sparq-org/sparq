@@ -39,10 +39,13 @@ export function unreadBlankNodes(
 /** A value ready to draw. */
 export interface UnfoldedTerm {
   term: SparqlTerm;
-  /** What a blank node says; absent when nothing is known about it or it is not unfolded here. */
+  /** What a blank node says; absent when it says nothing or is not unfolded here. */
   statements?: { p: string; value: UnfoldedTerm }[];
-  /** `repeated`: unfolded earlier in the same value. `omitted`: past one of the limits. */
-  folded?: "repeated" | "omitted";
+  /**
+   * `repeated`: unfolded earlier in the same value. `omitted`: past one of the limits. `unread`:
+   * its statements, if it has any, were not read for this page.
+   */
+  folded?: "repeated" | "omitted" | "unread";
 }
 
 /** Statements unfolded on one page, over all its values. */
@@ -50,10 +53,14 @@ export const MAX_UNFOLDED = 1_000;
 /** Deeper nesting than this is unreadable. */
 const MAX_NESTING = 10;
 
-/** Unfolds the values of one page in reading order. */
+/**
+ * Unfolds the values of one page in reading order. `read` holds the blank nodes whose statements
+ * were all looked for, so that one without any can be told from one nobody looked at.
+ */
 export function unfoldTerms(
   terms: readonly SparqlTerm[],
   blanks: BlankStatements,
+  read: ReadonlySet<string>,
   limit = MAX_UNFOLDED,
 ): { values: UnfoldedTerm[]; truncated: boolean } {
   let left = limit;
@@ -62,18 +69,19 @@ export function unfoldTerms(
     const unfolded = new Set<string>();
     const tooDeep = new Set<string>();
     const unfold = (term: SparqlTerm, nesting: number): UnfoldedTerm => {
-      const all = term.type === "bnode" ? blanks.get(term.value) : undefined;
-      if (!all) return { term };
-      if (unfolded.has(term.value as string)) return { term, folded: "repeated" };
+      if (term.type !== "bnode") return { term };
+      const all = blanks.get(term.value);
+      if (!all) return read.has(term.value) ? { term } : { term, folded: "unread" };
+      if (unfolded.has(term.value)) return { term, folded: "repeated" };
       if (nesting === MAX_NESTING) {
-        tooDeep.add(term.value as string);
+        tooDeep.add(term.value);
         return { term, folded: "omitted" };
       }
       if (left === 0) {
         truncated = true;
         return { term, folded: "omitted" };
       }
-      unfolded.add(term.value as string);
+      unfolded.add(term.value);
       const shown = all.slice(0, left);
       if (shown.length < all.length) truncated = true;
       left -= shown.length;

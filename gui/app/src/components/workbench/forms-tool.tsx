@@ -173,6 +173,7 @@ export function FormsTool() {
         if (cancelled || generation !== requestGeneration.current) return;
         setDescription(result.description);
         setEdited(false);
+        setAsked(null);
         setDescriptionOrigin("workspace");
         setManualError(null);
         setDerivation({ selection, storeEpoch, state: { kind: "ready", source: result.source } });
@@ -206,6 +207,7 @@ export function FormsTool() {
       setSelection(null);
       setDescription(parsed);
       setEdited(false);
+      setAsked(null);
       setDescriptionOrigin("manual");
       setManualError(null);
       setDerivation({ selection: null, storeEpoch, state: { kind: "idle" } });

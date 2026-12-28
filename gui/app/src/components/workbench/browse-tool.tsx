@@ -173,7 +173,12 @@ export function BrowseTool() {
           ? await select(pageBlankNodesQuery(selection, PAGE_SIZE, offset, ROW_DETAILS + 1))
           : [];
       const statements = bounded(blanks, ROW_DETAILS);
-      const unfolded = unfoldTerms(rows, groupBlankStatements(statements.rows));
+      const byNode = groupBlankStatements(statements.rows);
+      // Only the page's own blank nodes were looked up, and past a cut not even all of those.
+      const read = new Set(
+        statements.truncated ? byNode.keys() : rows.flatMap((t) => (t.type === "bnode" ? [t.value] : [])),
+      );
+      const unfolded = unfoldTerms(rows, byNode, read);
       truncated ||= statements.truncated || unfolded.truncated;
       return { values: unfolded.values, labels: chooseLabels(labels), types, truncated };
     };

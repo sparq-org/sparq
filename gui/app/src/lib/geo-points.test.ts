@@ -42,7 +42,7 @@ test("positions are read in one pass, however long the text is", () => {
   assert.equal(parseWktPoint(`LINESTRING(${digits} 1`), "shape");
   assert.deepEqual(collectPlaces([wgs("a", `${digits}x`, "5")]).skipped.invalid, 1);
   assert.deepEqual(parseWktPoint(`${spaces}POINT(2 1)${spaces}`), { lat: 1, long: 2 });
-  // Far above what one pass takes, far below what trying every split of the digits takes.
+  // A generous limit for reading each text once.
   assert.ok(performance.now() - started < 2_000);
 });
 

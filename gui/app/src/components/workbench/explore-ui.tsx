@@ -230,23 +230,37 @@ export function IriText({ iri, caption, className }: { iri: string; caption: str
   );
 }
 
+/** Whether a list goes on: it can grow, it is whole, or neither can be said of it. */
+export type ListEnd = "more" | "whole" | "stopped";
+
+const END_TEXT: Record<ListEnd, string> = {
+  more: "Show more",
+  whole: "All shown:",
+  stopped: "No more shown here:",
+};
+
+/** The end of a list read with {@link bounded}; without an answer nothing is known about it. */
+export const endOf = (list: { truncated: boolean } | undefined): ListEnd =>
+  list === undefined ? "stopped" : list.truncated ? "more" : "whole";
+
 /**
- * "Show more" for a cut list. Once pressed it stays, saying when everything is shown, so keyboard
- * focus is not lost with it.
+ * "Show more" for a cut list. Once pressed it stays, saying how the list ended, so keyboard focus
+ * is not lost with it.
  */
 export function ShowMoreButton({
-  hasMore,
+  end,
   onMore,
   className,
   children,
 }: {
-  hasMore: boolean;
+  end: ListEnd;
   onMore: () => void;
   className?: string;
   /** What there is more of. */
   children: React.ReactNode;
 }) {
   const [pressed, setPressed] = React.useState(false);
+  const hasMore = end === "more";
   if (!hasMore && !pressed) return null;
   return (
     <Button
@@ -261,7 +275,7 @@ export function ShowMoreButton({
       }}
       data-show-more
     >
-      {hasMore ? "Show more" : "All shown:"} {children}
+      {END_TEXT[end]} {children}
     </Button>
   );
 }

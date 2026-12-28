@@ -9,7 +9,7 @@ import { Check, ListFilter } from "lucide-react";
 import type { SparqlTerm } from "@sparq/client";
 
 import { termText } from "@/components/workbench/browse-terms";
-import { ShowMoreButton, staleProps, TaskError } from "@/components/workbench/explore-ui";
+import { endOf, ShowMoreButton, staleProps, TaskError } from "@/components/workbench/explore-ui";
 import {
   blankValueCountQuery,
   classFacetQuery,
@@ -153,7 +153,7 @@ function IriFacet({
       </ul>
       <ShowMoreButton
         className="mt-1 h-6"
-        hasMore={facet.data?.truncated ?? false}
+        end={endOf(facet.data ?? undefined)}
         onMore={() => setLimit((n) => n + FACET_STEP)}
       >
         <span className="sr-only">{title}</span>
@@ -232,7 +232,7 @@ function ValueFacet({
       </ul>
       <ShowMoreButton
         className="mt-1 h-6"
-        hasMore={data?.values.truncated ?? false}
+        end={endOf(data?.values)}
         onMore={() => setLimit((n) => n + FACET_STEP)}
       >
         <span className="sr-only">values</span>
