@@ -333,8 +333,8 @@ SWALLOW_RE = re.compile(
 )
 # In a `|| { … }` group: fails the step, leaves the loop's item to the next, or records it.
 GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\b(?:false|continue)\b|[{(;]\s*\w+=")
-# Quoted text and workflow expressions. A lone variable stays: `exit "$rc"` handles the failure.
-MESSAGE_RE = re.compile(r"""\$\{\{.*?\}\}|"(?!\$\{?[\w?]+\}?")[^"]*"|'[^']*'""")
+QUOTED_RE = re.compile(r"""\$\{\{.*?\}\}|"[^"]*"|'[^']*'""")
+LONE_VARIABLE_RE = re.compile(r'"\$\{?[\w?]+\}?"')
 SET_PLUS_E_RE = re.compile(r"set (?:-\w+ )*\+(?:\w*e\w*\b|o errexit)")
 # Commands whose failure loses nothing but output or cleanup, or is itself the answer.
 QUIET_COMMANDS = frozenset(
@@ -352,11 +352,17 @@ def _is_quiet(command: str) -> bool:
     )
 
 
+def _mask(quoted: re.Match) -> str:
+    """Blank quoted text and expressions, but keep `exit "$rc"` and `bash -c "…"`."""
+    kept = LONE_VARIABLE_RE.fullmatch(quoted[0]) or quoted.string[: quoted.start()].endswith("-c ")
+    return quoted[0] if kept else '""'
+
+
 def discards_failure(command: str) -> bool:
     """Does an `|| …` in the command turn a failure into success?"""
     if re.match(r"(?:export |local |readonly )?\w+=\"?\$\(", command):
         return False
-    command = MESSAGE_RE.sub('""', command)
+    command = QUOTED_RE.sub(_mask, command)
     return any(
         not GROUP_HANDLES_RE.search(swallow.group(1)) and not _is_quiet(command[: swallow.start()])
         for swallow in SWALLOW_RE.finditer(command)
@@ -927,6 +933,12 @@ def _swallow_cases() -> int:
          step("cargo test || { echo 'x returned false; rc=1'; }"), 1),
         ("group whose message starts with a variable",
          step('cargo test || { echo "$x failed (exit $?)"; }'), 1),
+        ("a quoted variable before the ||", step('cargo test -p "$crate" || echo "failed"'), 1),
+        ("a quoted variable, then a group",
+         step('cargo test -p "$crate" || { echo "::warning::failed"; }'), 1),
+        ("a quoted variable, then a later string",
+         step('cargo test -p "$crate" || true; echo "done"'), 1),
+        ("a shell -c string", step('bash -c "cargo test || true"'), 1),
         ("group with an expression, then exit",
          step("cargo test || {", '  echo "::error::${{ github.ref }} failed"', "  exit 1", "}"), 0),
         ("group with braces in a message, then exit",
