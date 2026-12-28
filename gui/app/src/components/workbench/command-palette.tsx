@@ -21,6 +21,7 @@ import { Command } from "cmdk";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { Search, CornerDownLeft } from "lucide-react";
 
+import { useDialogEscape } from "@/lib/use-dialog-escape";
 import { cn } from "@/lib/utils";
 import {
   groupPaletteCommands,
@@ -180,6 +181,10 @@ function CommandPaletteDialog({
 }) {
   const commands = usePaletteCommands();
   const groups = React.useMemo(() => groupPaletteCommands(commands), [commands]);
+  const escape = useDialogEscape(
+    open,
+    React.useCallback(() => onOpenChange(false), [onOpenChange]),
+  );
 
   // Run a command, then close. The command's own handler does the work.
   const runCommand = React.useCallback(
@@ -200,6 +205,7 @@ function CommandPaletteDialog({
           )}
         />
         <DialogPrimitive.Content
+          {...escape}
           className={cn(
             "bg-card text-card-foreground fixed left-1/2 top-[12vh] z-50 w-[min(38rem,calc(100vw-2rem))] -translate-x-1/2",
             "overflow-hidden rounded-xl p-0 shadow-2xl ring-1 ring-foreground/10",

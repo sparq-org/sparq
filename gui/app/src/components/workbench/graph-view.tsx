@@ -123,8 +123,11 @@ function layout(statements: RdfStatement[], size: number): {
 export function GraphView({
   ntriples,
   inferred,
+  moreMatch = false,
 }: {
   ntriples: string;
+  /** The result was itself cut by its query, so its size is not the number of matches. */
+  moreMatch?: boolean;
   /** [FABLE-5] sq-ixc3.20 — mark + explain inferred edges (absent = no affordance). */
   inferred?: InferredAffordance | null;
 }) {
@@ -174,10 +177,19 @@ export function GraphView({
         </p>
       )}
       {truncated && (
-        <p className="border-b bg-warning/10 px-3 py-1 text-[11px] text-muted-foreground">
-          Showing the first {statements.length.toLocaleString()} of{" "}
-          {total.toLocaleString()} triples (graph-view render cap). The full graph is in the
-          N-Triples / Turtle views and the export.
+        <p className="border-b bg-warning/10 px-3 py-1 text-[11px] text-muted-foreground" data-graph-truncated>
+          {moreMatch ? (
+            <>
+              Showing the first {statements.length.toLocaleString()} triples; more match. Run the
+              query in the Query tool with a higher LIMIT to read them all.
+            </>
+          ) : (
+            <>
+              Showing the first {statements.length.toLocaleString()} of{" "}
+              {total.toLocaleString()} triples (graph-view render cap). The full graph is in the
+              N-Triples / Turtle views and the export.
+            </>
+          )}
         </p>
       )}
       <div className="min-h-0 flex-1 overflow-auto p-3">

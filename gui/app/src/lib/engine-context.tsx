@@ -33,9 +33,11 @@ import {
 } from "@sparq/client";
 
 import { basePath } from "@/lib/base-path";
+import { recordAppError } from "@/lib/app-errors";
 import { SAMPLE_TURTLE, SAMPLE_FORMAT } from "@/data/sample-graph";
 import { type ExportFormat } from "@/lib/rdf-format";
 import {
+  cancelNativeServiceQuery,
   hasNativeFederation,
   hasNativeLoader,
   nativeDiskUsage,
@@ -49,15 +51,17 @@ import {
 // fail-closed refusal classifier (see lib/federation.ts for the design note).
 import {
   describeServiceRefusal,
-  parseServiceResults,
+  parseServiceAnswer,
   queryUsesService,
+  SERVICE_STOP_NOTE,
+  untilAborted,
   WEB_FEDERATION_MESSAGE,
 } from "@/lib/federation";
 // [OPUS-4.8] sq-tp1m (#757) — the tier-b W-reason wasm bundle loader: the REAL forward-chaining
 // RDFS / OWL 2 RL reasoner (crates/sparq-reason via sparq-reason-wasm), lazy-loaded so the lean
 // query engine pays nothing until a workspace turns inference on.
 import { loadReasoner, modeToProfile, type WasmReasoner } from "@/lib/reason-wasm";
-import { classifyQuery } from "@/lib/query-form";
+import { classifyQuery, graphOutcome, type GraphOutcome } from "@/lib/query-form";
 import { sameN3Rules } from "@/lib/n3-rules";
 // [FABLE-5] sq-ixc3.20 — canonical triple identity for the inferred-fact affordance (the
 // entailed fact cache the results views consult) + the shared N-Triples term writer (moved out
@@ -132,7 +136,7 @@ export interface SelectOutcome {
 export type QueryOutcome =
   | SelectOutcome
   | { kind: "ask"; value: boolean; rawJson: string }
-  | { kind: "graph"; ntriples: string; tripleCount: number }
+  | GraphOutcome
   | { kind: "update"; sizeAfter: number }
   // [FABLE-5] sq-ixc3.19 — `tree` is the STRUCTURED plan (the sq-jbqh4 schema contract)
   // when the source can produce one; `plan` keeps the text form (the lean-bundle
@@ -146,7 +150,8 @@ export type QueryOutcome =
       tree?: PlanNode;
       source?: "wasm" | "native";
     }
-  | { kind: "cancelled" }
+  // `note` says what a Stop could not undo (a native run's outstanding request).
+  | { kind: "cancelled"; note?: string }
   | { kind: "error"; message: string };
 
 /** A completed run + its MEASURED latency (performance.now delta, ms). */
@@ -208,6 +213,11 @@ export interface RunOptions {
    * error, never a silent wasm fallback mislabelled as native. Ignored for mode `"run"`.
    */
   native?: boolean;
+  /**
+   * Leave the status bar's last-run latency and row count alone. For a tool's own background
+   * reads (Overview, Browse), which are not a query the user ran.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -1276,7 +1286,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       if (!Store) {
         throw new Error("The engine is not ready yet — wait for the store to warm.");
       }
-      return trackIngest(req.label, (report) => runImport(req, Store, report, combine));
+      try {
+        return await trackIngest(req.label, (report) => runImport(req, Store, report, combine));
+      } catch (err) {
+        recordAppError("import", err);
+        throw err;
+      }
     },
     [runImport, trackIngest],
   );
@@ -1323,27 +1338,36 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       const t0 = performance.now();
       let outcome: QueryOutcome;
       try {
-        if (mode === "run" && (form === "select" || form === "ask") && queryUsesService(query)) {
+        if (mode === "run" && form !== "update" && queryUsesService(query)) {
           // [FABLE-5] sq-ixc3.14 — FEDERATED path. The in-tab WASM engine cannot evaluate a
           // SERVICE clause (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing
-          // SELECT/ASK routes to the desktop shell's NATIVE engine over IPC: a whole-dataset
+          // query routes to the desktop shell's NATIVE engine over IPC: a whole-dataset
           // N-Quads snapshot of the (possibly reasoned) target store + the query + the
           // per-workspace egress allowlist, evaluated under the engine's STRICT fail-closed
           // policy (an endpoint off the list is refused pre-HTTP — a typed error, never a
           // hang). On the web build this degrades HONESTLY with the native-only message
-          // instead of running. The native call is not cooperatively cancellable; a Stop
-          // during flight surfaces as "cancelled" once the (transport-bounded) call returns.
+          // instead of running. Stop returns at once and drops the late answer; the native run
+          // ends at its next engine check.
           if (!hasNativeFederation()) {
             outcome = { kind: "error", message: WEB_FEDERATION_MESSAGE };
           } else {
-            const dataset = storeToNQuads(target);
-            const json = await nativeServiceQuery(dataset, query, serviceAllowRef.current);
-            if (signal?.aborted) {
-              outcome = { kind: "cancelled" };
-            } else if (json === null) {
+            const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+            const settled = await untilAborted(
+              nativeServiceQuery({
+                runId,
+                dataset: storeToNQuads(target),
+                query,
+                allow: serviceAllowRef.current,
+              }),
+              signal,
+              () => void cancelNativeServiceQuery(runId),
+            );
+            if (settled.aborted) {
+              outcome = { kind: "cancelled", note: SERVICE_STOP_NOTE };
+            } else if (settled.value === null) {
               outcome = { kind: "error", message: WEB_FEDERATION_MESSAGE };
             } else {
-              outcome = parseServiceResults(json, rowCap);
+              outcome = parseServiceAnswer(settled.value, rowCap);
             }
           }
         } else if (mode === "explain" || mode === "analyze") {
@@ -1400,11 +1424,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             ? { kind: "ask", value: askValue(parsed) ?? false, rawJson: formatSparqlJson(parsed) }
             : { kind: "error", message: "ASK query did not return a boolean result." };
         } else if (form === "construct" || form === "describe") {
-          const ntriples = target.queryQuads(query);
-          const tripleCount = ntriples
-            .split("\n")
-            .filter((l) => l.trim().length > 0).length;
-          outcome = { kind: "graph", ntriples, tripleCount };
+          outcome = graphOutcome(target.queryQuads(query));
         } else if (form === "update") {
           store.updateInPlace(query);
           // [OPUS-4.8] sq-tp1m — the asserted store changed: bump the epoch so an active regime
@@ -1465,14 +1485,17 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             : { kind: "error", message: describeServiceRefusal(raw) ?? raw };
       }
       const latencyMs = performance.now() - t0;
-      setLastLatencyMs(latencyMs);
-      setLastRowCount(
-        outcome.kind === "select"
-          ? outcome.totalRows
-          : outcome.kind === "graph"
-            ? outcome.tripleCount
-            : null,
-      );
+      if (outcome.kind === "error") recordAppError("query", outcome.message);
+      if (!opts.quiet) {
+        setLastLatencyMs(latencyMs);
+        setLastRowCount(
+          outcome.kind === "select"
+            ? outcome.totalRows
+            : outcome.kind === "graph"
+              ? outcome.tripleCount
+              : null,
+        );
+      }
       // An UPDATE mutated the store; refresh the datasets tree.
       if (outcome.kind === "update") refreshSummary();
       return { outcome, latencyMs };
