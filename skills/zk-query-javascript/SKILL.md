@@ -52,7 +52,8 @@ presentation identifies the actual signer in each credential slot. The released
 answer or roster can identify the signer even when hidden mode omits the disclosures.
 Public inputs also carry the digest of the canonical result, so upgrade holder
 and verifier together. SELECT rows arrive in canonical order: by the query's
-ORDER BY keys, then by term. Blank nodes are labelled from `b0`.
+ORDER BY keys, then by term. Blank nodes are labelled from `b0`,
+not necessarily in the order of the presented rows.
 A disclosure list larger than `policy.bounds.credentials` receives a `revealed credential count`
 capacity refusal before verification.
 

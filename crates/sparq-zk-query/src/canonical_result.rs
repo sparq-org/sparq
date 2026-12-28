@@ -31,7 +31,9 @@ impl CommitmentHash {
 impl Answer {
     /// The complete result as canonical bytes: JCS SPARQL results JSON for ASK
     /// and SELECT, RDFC-1.0 N-Quads for CONSTRUCT. Row order and blank-node
-    /// labels are those of the answer, which `encode_for_plan` checks.
+    /// labels are those of the answer: `encode_for_plan` checks the row order and
+    /// the form `b<n>` of each label, and the circuit fixes the numbering, which
+    /// follows its private table order.
     pub fn canonical_result(&self) -> Result<Vec<u8>, Error> {
         let (variables, rows) = match self {
             Self::Ask(value) => {
