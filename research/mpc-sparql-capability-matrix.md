@@ -664,8 +664,7 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
 2. **Secure comparison (edaBits / Rabbit) opening only the verdict bit.** The £100k `>` with a
    secret sum, every range FILTER, the secure sort comparator. **[RECONCILED 2026-06-16]
    ✅ DONE — bead `sq-rrz4` CLOSED** (`compare.rs::secure_greater_than`/`secure_threshold`,
-   bit-decomposition; the WAN constant-round/edaBits variant is the carried-forward follow-on
-   `sq-38zk`). Bounded property paths (`bounded_path.rs`, **`sq-py8h` CLOSED**) and the
+   bit-decomposition; `low_round.rs` has the variants with few rounds for a WAN, `sq-38zk`). Bounded property paths (`bounded_path.rs`, **`sq-py8h` CLOSED**) and the
    end-to-end federated pipeline driver (`pipeline.rs`, **`sq-6y92` CLOSED**) also landed in this
    wave.
 3. **ORQ-style O(n log n) sort-merge join-aggregation** (replace all-pairs `HiddenValueJoin`;
@@ -713,7 +712,8 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    bounded-over-secret-edges BGP-chain variant is the integration follow-on).
 9. **WAN-tier protocol selection (constant-round comparison; BMR for Boolean/regex).** The
    round-per-depth family is wrong for WAN; needs a constant-round comparison and a Boolean
-   backend for string ops. **Not beaded** (parent open-Q 2). → **FILED below.**
+   backend for string ops. The comparison and the selection are in `low_round.rs` and `wan.rs`, with
+   prefix and equality tests for secret texts in `text_match.rs`. A Boolean backend is still open.
 10. **Composition / UC design record** (the equality mid-pipeline open; coZK 2025/1026 witness
     validation). **Not beaded.** → **FILED below.**
 11. **`BackendInfo.requires_preprocessing` cost field** so federations can budget the

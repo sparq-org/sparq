@@ -1038,8 +1038,8 @@ impl HiddenValueJoin {
     /// [`crate::shamir::ShamirDealer::degree_reduce`] round), per candidate pair —
     /// **vastly** more multiplication rounds than `batched_join`'s single masked-open
     /// per pair. The reward is the per-pair confidentiality. This is the LAN,
-    /// `O(L)`-round profile the comparison module documents; the constant-round
-    /// (Rabbit/edaBits) speedup is the same future seam `compare` defers. We do not
+    /// `O(L)`-round profile the comparison module documents; [`crate::low_round`]
+    /// has an equality test with two rounds, which this join does not use. We do not
     /// extrapolate beyond the `secure_equal`/comparison feasibility envelope.
     ///
     /// ## Privacy property enforced (state it precisely — empirical-honesty rule)

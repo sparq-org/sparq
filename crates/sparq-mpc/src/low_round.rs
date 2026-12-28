@@ -75,11 +75,17 @@
 //!   mask is uniform in `[0, 2^61)`;
 //! - for the narrow masking, within statistical distance `2^−(60−k)` for any two pairs of
 //!   operands: at most `2^−40`, at `k = 20`. The distance of two shifts of a uniform value by
-//!   at most `2^(k+1) − 2` is `(2^(k+1) − 2) / (H·2^k)`.
+//!   at most `2^(k+1) − 2` is `(2^(k+1) − 2) / (H·2^k)`. This is for one comparison. The
+//!   distances add up, so `m` comparisons are within `m · 2^−(60−k)`. Declare a larger width
+//!   for a large batch: above 20 bits the opened values are uniform.
 //!
 //! The result is never wrong for operands in range: there is no failure probability. Operands
-//! outside the declared width give a wrong bit, and with the narrow masking they also widen the
-//! distance above. Nobody can see from the shares that this happened.
+//! outside the declared width give a wrong result. At full width it is still a bit. With the
+//! narrow masking the distance above grows, and the result is a sharing of
+//! `1 − ⌊(2^k + b − a) / 2^k⌋`, which need not be a bit: whoever opens it sees the high bits of
+//! `b − a`. A function that opens a verdict refuses such a value, but only after the opening.
+//! No party can tell from its shares beforehand. Use a narrow width only for operands whose
+//! range is known.
 //!
 //! ## Security model
 //!
@@ -138,6 +144,8 @@ pub(crate) struct Session<'a> {
 impl<'a> Session<'a> {
     pub(crate) fn new(backend: &'a ShamirBackend) -> Result<Self, MpcError> {
         check_party_count(backend.parties(), backend.threshold())?;
+        #[cfg(test)]
+        sessions::record();
         Ok(Session {
             backend,
             dealer: backend.dealer(),
@@ -513,6 +521,25 @@ impl<'a> Session<'a> {
             counts.push((differing, group.len() * layout.digits()));
         }
         Ok(self.zero_tests(&counts, &[])?.0)
+    }
+}
+
+/// Test-only count of the sessions on this thread.
+#[cfg(test)]
+pub(crate) mod sessions {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STARTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        STARTED.with(|s| s.set(s.get() + 1));
+    }
+
+    /// The sessions since the last call.
+    pub(crate) fn take() -> usize {
+        STARTED.with(|s| s.replace(0))
     }
 }
 
@@ -903,6 +930,85 @@ mod tests {
                 opened.dedup();
                 assert_eq!(opened.len(), count, "{carry:?} {width}");
             }
+        }
+    }
+
+    /// Runs `protocol` for the same secrets many times. Each opened value must have a mask over
+    /// the whole field, so every bit of it is 1 in about half of the runs, and no value repeats.
+    fn check_openings(what: &str, protocol: impl Fn(&mut Session<'_>)) {
+        const RUNS: usize = 1000;
+        let backend = backend(3);
+        let mut session = Session::new(&backend).unwrap();
+        let mut opened: Vec<Vec<u64>> = Vec::new();
+        for _ in 0..RUNS {
+            session.opened.clear();
+            protocol(&mut session);
+            opened.resize(session.opened.len(), Vec::new());
+            for (values, value) in opened.iter_mut().zip(&session.opened) {
+                values.push(value.value());
+            }
+        }
+        assert!(!opened.is_empty());
+        for (i, values) in opened.iter_mut().enumerate() {
+            for bit in 0..FIELD_BITS {
+                let ones = values.iter().filter(|v| *v >> bit & 1 == 1).count();
+                // The standard deviation is 16.
+                assert!(
+                    ones.abs_diff(RUNS / 2) < 100,
+                    "{what}: opening {i}, bit {bit}: {ones} of {RUNS}"
+                );
+            }
+            values.sort_unstable();
+            values.dedup();
+            assert_eq!(values.len(), RUNS, "{what}: opening {i} repeats");
+        }
+    }
+
+    #[test]
+    fn every_opening_is_spread_over_the_whole_field() {
+        for carry in CARRIES {
+            for width in [4, 12, 20, 21, 60] {
+                check_openings(&format!("{carry:?}, width {width}"), |session| {
+                    let difference = session.dealer.share(Fp::new(5));
+                    session.negative(carry, &[difference], width).unwrap();
+                });
+            }
+        }
+        for value in [0, 5] {
+            check_openings(&format!("equality with {value}"), |session| {
+                let shared = session.dealer.share(Fp::new(value));
+                session.all_zero(&[vec![shared]]).unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn equality_tests_do_not_share_a_mask() {
+        let backend = backend(3);
+        let mut session = Session::new(&backend).unwrap();
+        let same = session.dealer.share(Fp::new(5));
+        let groups = vec![vec![same.clone(), same.clone()], vec![same]];
+        session.all_zero(&groups).unwrap();
+        session.all_zero(&groups).unwrap();
+        let mut opened: Vec<u64> = session.opened.iter().map(|v| v.value()).collect();
+        // Three masked values and two counts, twice.
+        assert_eq!(opened.len(), 10);
+        opened.sort_unstable();
+        opened.dedup();
+        assert_eq!(opened.len(), 10);
+    }
+
+    /// What the module docs say about operands that are too large for the declared width.
+    #[test]
+    fn an_operand_above_a_narrow_width_does_not_give_a_bit() {
+        let backend = backend(3);
+        for carry in CARRIES {
+            let mut session = Session::new(&backend).unwrap();
+            let difference = session.dealer.share(Fp::new(100).neg());
+            let result = session.negative(carry, &[difference], 4).unwrap();
+            // 1 − ⌊(16 − 100) / 16⌋
+            assert_eq!(open(&session, &result), [7]);
+            assert!(session.open_bits(&result).is_err());
         }
     }
 

@@ -631,13 +631,6 @@ mod tests {
         assert_eq!(small.open_rounds, 4);
     }
 
-    /// A REFUSED recorder leaves every counter exactly as it was.
-    ///
-    /// Each of these touches several counters, and assigning as it went left the
-    /// counter part-updated behind the `Err` — a state no sequence of successful
-    /// calls can produce. The check is per recorder: drive each one to its own
-    /// overflow from a counter whose fields are at known values, and compare the
-    /// whole snapshot.
     #[test]
     fn a_parallel_round_is_one_round_whatever_it_carries() {
         use super::*;
@@ -670,6 +663,13 @@ mod tests {
         );
     }
 
+    /// A REFUSED recorder leaves every counter exactly as it was.
+    ///
+    /// Each of these touches several counters, and assigning as it went left the
+    /// counter part-updated behind the `Err` — a state no sequence of successful
+    /// calls can produce. The check is per recorder: drive each one to its own
+    /// overflow from a counter whose fields are at known values, and compare the
+    /// whole snapshot.
     #[test]
     fn a_refused_recorder_leaves_every_counter_untouched() {
         use super::*;

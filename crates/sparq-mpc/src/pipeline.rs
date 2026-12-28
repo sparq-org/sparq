@@ -965,8 +965,23 @@ mod tests {
         );
     }
 
-    /// Two holders run with a third compute party that has no input, and so do two holders
-    /// with three of them. The answer is the plaintext one.
+    /// The low-round families need a dealer that knows the masks, so only an explicit choice may
+    /// select them.
+    #[test]
+    fn the_default_runs_do_not_use_a_low_round_protocol() {
+        use crate::low_round::sessions;
+        use crate::ComparisonFamily;
+        let backend = ShamirBackend::new_seeded(4, 0xC402).unwrap();
+        let (flatmates, query) = (four_flatmates([1, 2, 3, 4]), fed_query(9));
+        sessions::take();
+        run_federated(&backend, &flatmates, &query).unwrap();
+        signed_run([1, 2, 3, 4], 1);
+        assert_eq!(sessions::take(), 0);
+        let chosen = ThresholdProtocol::Family(ComparisonFamily::ConstantRound);
+        run_federated_with(&backend, &flatmates, &query, &chosen).unwrap();
+        assert_eq!(sessions::take(), 1);
+    }
+
     #[test]
     fn the_threshold_protocol_is_the_callers_choice() {
         use crate::ComparisonFamily;
@@ -1005,6 +1020,8 @@ mod tests {
         }
     }
 
+    /// Two holders run with a third compute party that has no input, and so do two holders
+    /// with three of them. The answer is the plaintext one.
     #[test]
     fn two_holders_can_run_with_compute_parties_that_have_no_input() {
         let query = "PREFIX ex: <http://ex/> SELECT ?flat ?rent ?city \

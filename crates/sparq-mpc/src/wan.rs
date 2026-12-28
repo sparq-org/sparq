@@ -362,9 +362,10 @@ pub fn select_for_disclosure(
 /// [`open_verdict`](crate::compare::open_verdict).
 ///
 /// Every operand must be below `2^width`. A public bar outside that range is refused. A shared
-/// operand outside it cannot be noticed: the result is then wrong, and for widths up to
-/// [`NARROW_WIDTH_BITS`](crate::low_round::NARROW_WIDTH_BITS) the low-round families may also
-/// show more about it than [`crate::low_round`] states.
+/// operand outside it cannot be noticed: the result is then wrong. For widths up to
+/// [`NARROW_WIDTH_BITS`](crate::low_round::NARROW_WIDTH_BITS) the result of the low-round
+/// families is then not always a bit, and opening it shows the high bits of the difference; see
+/// [`crate::low_round`], which also says how the distance of a narrow mask adds up over a batch.
 pub fn greater_than_batch(
     backend: &ShamirBackend,
     family: ComparisonFamily,
