@@ -226,10 +226,6 @@ impl Number {
         }
         Ok(Self { value, ..self })
     }
-
-    pub(crate) fn negated(self) -> Result<Self, Error> {
-        self.unary(Op::Negative)
-    }
 }
 
 /// Both integers at the larger scale. Each must stay in range there.
