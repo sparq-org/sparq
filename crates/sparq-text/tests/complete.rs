@@ -143,7 +143,7 @@ fn compares_case_folded_and_canonically_composed_text() {
     let graph = load(
         "ex:a rdfs:label \"Stra\u{df}e\" . ex:b rdfs:label \"\u{39f}\u{3b4}\u{3cc}\u{3c2}\" .
         ex:c rdfs:label \"Cafe\u{301} Noir\" . ex:d rdfs:label \"x\u{302}y\" .
-        ex:e rdfs:label \"\u{390}\" .",
+        ex:e rdfs:label \"\u{390}\" . ex:f rdfs:label \"\u{1fb4}\" .",
     );
     for (typed, expected) in [
         ("STRASSE", "a"),
@@ -154,6 +154,7 @@ fn compares_case_folded_and_canonically_composed_text() {
         ("CAF\u{c9}", "c"),
         ("cafe\u{301} n", "c"),
         ("X\u{302}", "d"),
+        ("\u{3b1}\u{345}\u{301}", "f"),
         // Changing the case can leave a composed letter in pieces.
         ("\u{3aa}\u{301}", "e"),
     ] {
@@ -334,6 +335,8 @@ fn typos_rank_after_exact_matches_and_need_enough_text() {
     assert_eq!(ask("brelin", 1), ["e3"]);
     assert_eq!(ask("brelin", 2), ["e3", "e1"]);
     assert_eq!(ask("brelin", 200), ["e3", "e1"]);
+    // A namespace does not make a short name long enough.
+    assert_eq!(ask("http://example.com/e4", 2), [""; 0]);
     // Two characters are too few for one typo, five too few for two.
     assert_eq!(ask("xe", 2), [""; 0]);
     assert_eq!(ask("brlen", 2), [""; 0]);

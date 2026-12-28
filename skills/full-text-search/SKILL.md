@@ -84,7 +84,7 @@ Completion (always available, `complete` module — re-exported at crate root):
   - Text is compared after NFC and case folding: `É` in either form and `STRASSE`/`straße` match.
     Accents count, so `cafe` finds `café` only as a typo.
   - `max_edits` (0 to `MAX_COMPLETION_EDITS` = 2, default 0) tolerates typos: one from three typed
-    characters, two from six.
+    characters, two from six, counted after the last `/`, `#` or `:`.
   - `languages` are BCP 47 ranges, best first. Labels in other languages are left out; untagged
     labels, IRIs and local names always stay.
   - `scores: Option<&CompletionScores>` maps an entity id to its importance. For PageRank, pair

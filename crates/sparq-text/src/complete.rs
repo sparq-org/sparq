@@ -74,7 +74,8 @@ pub struct CompletionQuery<'a> {
     pub languages: &'a [&'a str],
     /// Typos to tolerate, up to [`MAX_COMPLETION_EDITS`]. An entry matches when some beginning
     /// of it is within this many insertions, deletions or replacements of `prefix`. The first
-    /// typo is allowed from three typed characters, the second from six.
+    /// typo is allowed from three typed characters, the second from six, both counted after the
+    /// last `/`, `#` or `:`.
     pub max_edits: u8,
     /// Return each entity once, as its best candidate, instead of once per matching key.
     pub distinct_entities: bool,
@@ -399,8 +400,13 @@ impl CompletionIndex {
         mut visit: impl FnMut(&'a str, &'a [Entry], u8),
     ) {
         let typed: Vec<char> = prefix.chars().collect();
+        // Every IRI of a namespace shares its beginning, so that part says nothing about a typo.
+        let telling = typed
+            .iter()
+            .rev()
+            .take_while(|c| !matches!(c, '/' | '#' | ':'));
         let budget =
-            usize::from(max_edits.min(MAX_COMPLETION_EDITS)).min(typed.len() / CHARS_PER_EDIT);
+            usize::from(max_edits.min(MAX_COMPLETION_EDITS)).min(telling.count() / CHARS_PER_EDIT);
         if budget > 0 {
             return self.for_each_near_match(&typed, budget, visit);
         }
