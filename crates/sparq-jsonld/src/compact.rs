@@ -2193,7 +2193,7 @@ mod tests {
     fn expansion_is_budgeted() {
         let defs: Vec<String> = (0..1024).map(|i| format!(r#""u{i}":"http://ex/u{i}""#)).collect();
         let expand_nodes = |node: &dyn Fn(usize) -> String| {
-            let nodes: Vec<String> = (0..budget::WORK_BUDGET / 512 + 2).map(node).collect();
+            let nodes: Vec<String> = (0..budget::WORK_BUDGET / 256 + 2).map(node).collect();
             let doc = Json::parse(&format!(
                 r#"{{"@context":{{"p":{{"@id":"http://ex/p","@context":[{{{}}},null]}},{}}},"@graph":[{}]}}"#,
                 defs.join(","),

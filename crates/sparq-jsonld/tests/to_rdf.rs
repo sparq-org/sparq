@@ -1236,3 +1236,41 @@ fn wide_reverse_maps_keep_every_value() {
     expected.sort();
     assert_eq!(quads, expected);
 }
+
+/// The least `max_memory` that a conversion of the text needs.
+fn memory_needed(doc: &str) -> usize {
+    let accepted = |max_memory: usize| {
+        let limits = ToRdfLimits { max_memory, ..Default::default() };
+        let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
+        to_rdf_sink_str(doc, &options, &NoopLoader, limits, &mut sink).is_ok()
+    };
+    let (mut low, mut high) = (0, 1 << 30);
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if accepted(middle) { high = middle } else { low = middle }
+    }
+    high
+}
+
+#[test]
+fn memory_covers_the_input_what_expansion_adds_and_the_contexts() {
+    let n = 100;
+    // Nothing is left of the nulls, but the input holds them.
+    let nulls = memory_needed(&format!(r#"{{"urn:p":[{}]}}"#, vec!["null"; n].join(",")));
+    assert!(nulls > 50 * n, "{nulls}");
+    // Each entry becomes an object with an identifier.
+    let entries = (0..n).map(|i| format!(r#""urn:{i}":{{}}"#)).collect::<Vec<_>>().join(",");
+    let map = format!(r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@id"}}}},"p":{{{entries}}}}}"#);
+    let map = memory_needed(&map);
+    assert!(map > 300 * n, "{map}");
+    // The context of `p` defines its terms anew at each level, and all of them stay in use.
+    let terms = (0..n).map(|i| format!(r#""t{i}":"urn:{i}""#)).collect::<Vec<_>>().join(",");
+    let nested = |levels: usize| {
+        let (open, close) = (r#""p":{"#.repeat(levels), "}".repeat(levels));
+        memory_needed(&format!(
+            r#"{{"@context":{{"p":{{"@id":"urn:p","@context":{{{terms}}}}}}},{open}"p":1{close}}}"#
+        ))
+    };
+    let (few, many) = (nested(10), nested(40));
+    assert!(many - few > 30 * n * 500, "{few} {many}");
+}

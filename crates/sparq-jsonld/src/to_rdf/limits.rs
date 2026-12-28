@@ -4,6 +4,8 @@ use crate::loader::LoadedContext;
 use crate::RemoteDocument;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// Per-conversion ceilings. Context processing also shares the processor's fixed
 /// work and recursion budgets, including imported and property-scoped contexts.
@@ -12,9 +14,10 @@ pub struct ToRdfLimits {
     /// Input container depth, capped at the processor ceiling even for hand-built trees.
     pub max_depth: usize,
     /// Context processing work: term definitions (four each), copies of a term table (one for
-    /// every two terms), and long IRIs that contexts build or references resolve to. A context that several nodes apply to the same
-    /// active context counts once, while the conversion remembers it. A conversion that a
-    /// document loader runs shares what is left of the outer call's budget.
+    /// every four terms), and the IRIs of more than a few bytes that contexts build or
+    /// references resolve to. A context that several nodes apply to the same active context
+    /// counts once, while the conversion remembers it. A conversion that a document loader runs
+    /// shares what is left of the outer call's budget.
     pub max_context_work: usize,
     /// Separate ceilings for input, expanded JSON, and RDF term payloads.
     /// JSON charges one unit per value plus key and scalar bytes. Input includes
@@ -23,9 +26,11 @@ pub struct ToRdfLimits {
     /// Emitted quads, including list and compound-literal triples. One that the document states
     /// repeatedly can count, here and in `max_bytes`, each time.
     pub max_quads: usize,
-    /// About how many bytes of memory the input takes together with what it expands to: for a
-    /// document that is read item by item, the largest item. So it bounds what a document with
-    /// very many small values takes, of which each is some hundred bytes.
+    /// About how many bytes of memory the input, what it expands to and the term definitions in
+    /// use may take together, where a document that is read item by item counts one item at a
+    /// time. It stops documents with very many small values, of which each takes some hundred
+    /// bytes, and those whose nested objects each define a large context anew. It is an estimate,
+    /// and leaves out what becomes of the quads.
     pub max_memory: usize,
 }
 
@@ -48,15 +53,15 @@ impl Default for ToRdfLimits {
 impl ToRdfLimits {
     /// Limits for loading a document of `len` bytes, however large, into a sink that
     /// [interns](super::RdfSink::INTERNS) its terms. They grow with it, from a floor that
-    /// suits small documents with large remote contexts. So they refuse none for its size alone, but still one
-    /// whose contexts expand it far beyond that, or that applies a large context, or the scoped
-    /// contexts of its terms, in very many different ways. Nesting is limited only by the
-    /// processor's ceiling.
+    /// suits small documents with large remote contexts. So they refuse none for its size alone,
+    /// but still one whose contexts expand it far beyond that, one that applies a large context,
+    /// or the scoped contexts of its terms, in very many different ways, and a large one that is
+    /// little else than tiny values. Nesting is limited only by the processor's ceiling.
     pub fn for_input_len(len: usize) -> Self {
         let default = Self::default();
         Self {
             max_depth: usize::MAX,
-            max_context_work: (1 << 21).max(len.saturating_mul(4)),
+            max_context_work: (1 << 22).max(len.saturating_mul(4)),
             max_bytes: default.max_bytes.max(len.saturating_mul(64)),
             max_quads: usize::MAX,
             max_memory: (448 << 20).max(len.saturating_mul(192)),
@@ -111,6 +116,51 @@ struct Expansion {
 
 thread_local! {
     static EXPANSION: Cell<Option<Expansion>> = const { Cell::new(None) };
+    /// The bytes that the term definitions of the running conversion take.
+    static CONTEXTS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+}
+
+/// Memory that a part of a context takes. It counts until the last context with that part is
+/// dropped.
+#[derive(Debug)]
+pub(crate) struct Held {
+    of: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Held {
+    /// Counts `bytes`, if a conversion with a [memory limit](ToRdfLimits::max_memory) is running.
+    pub(crate) fn new(bytes: usize) -> Option<Self> {
+        let of = CONTEXTS.with_borrow(Option::clone)?;
+        of.fetch_add(bytes, Relaxed);
+        Some(Self { of, bytes })
+    }
+
+    /// Like [`new`](Self::new), but fails if that passes the limit.
+    pub(crate) fn within_limit(bytes: usize) -> Result<Option<Self>, JsonLdError> {
+        let held = Self::new(bytes);
+        if let Some(state) = EXPANSION.get() {
+            state.check_memory()?;
+        }
+        Ok(held)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.of.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+fn with_contexts<T>(contexts: Option<Arc<AtomicUsize>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicUsize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTEXTS.set(self.0.take());
+        }
+    }
+    let _restore = Restore(CONTEXTS.replace(contexts));
+    f()
 }
 
 fn with_expansion<T>(state: Option<Expansion>, f: impl FnOnce() -> T) -> T {
@@ -158,6 +208,15 @@ impl Expansion {
             .memory
             .checked_sub(bytes)
             .ok_or_else(|| JsonLdError::limit(crate::rdf_text::TOO_MUCH_MEMORY))?;
+        self.check_memory()
+    }
+
+    /// Fails if the term definitions take more than what the rest has left.
+    fn check_memory(&self) -> Result<(), JsonLdError> {
+        let contexts = CONTEXTS.with_borrow(|held| held.as_ref().map_or(0, |held| held.load(Relaxed)));
+        if contexts > self.memory {
+            return Err(JsonLdError::limit(crate::rdf_text::TOO_MUCH_MEMORY));
+        }
         Ok(())
     }
 }
@@ -324,10 +383,32 @@ impl ToRdfLimits {
             left: Some(self.max_bytes),
             memory: self.max_memory,
         };
-        with_expansion(Some(state), || {
-            budget::with_work_limit(self.max_context_work, || {
-                expand(depth, &loader)
-            })
-        })
+        let contexts = (self.max_memory != usize::MAX).then(Arc::default);
+        let run = || budget::with_work_limit(self.max_context_work, || expand(depth, &loader));
+        with_contexts(contexts, || with_expansion(Some(state), run))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{to_rdf_sink_str, Dataset};
+    use super::*;
+    use crate::NoopLoader;
+
+    #[test]
+    fn definitions_that_are_no_longer_used_do_not_count() {
+        let limits = ToRdfLimits { max_memory: 10 << 20, ..ToRdfLimits::for_input_len(0) };
+        let terms = |i: usize| (0..1_000).map(|t| format!(r#""t{t}":"urn:{i}:{t}""#)).collect::<Vec<_>>().join(",");
+        let convert = |doc: &str| {
+            let (options, mut sink) = (JsonLdOptions::default(), Dataset::default());
+            to_rdf_sink_str(doc, &options, &NoopLoader, limits, &mut sink)
+        };
+        // Together, the contexts take several times the limit. What the memo keeps stays below it.
+        let items: Vec<_> = (0..60).map(|i| format!(r#"{{"@context":{{{}}},"t1":1}}"#, terms(i))).collect();
+        convert(&format!("[{}]", items.join(","))).unwrap();
+        // So do these, all of which are in use at once.
+        let nested = items[..30].iter().rev().fold("1".to_string(), |inner, item| item.replace(":1}", &format!(":{inner}}}")));
+        let error = convert(&nested).unwrap_err();
+        assert_eq!(error.limit_message(), Some(crate::rdf_text::TOO_MUCH_MEMORY));
     }
 }

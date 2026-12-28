@@ -486,7 +486,7 @@ pub(crate) fn process_inner(
             if Arc::strong_count(&result.term_definitions) > 1
                 && members.iter().any(|(key, _)| !is_context_keyword(key))
             {
-                super::budget::charge(result.term_count() / 2)?;
+                super::budget::charge(result.term_count() / 4)?;
             }
             for (key, _) in members {
                 if is_context_keyword(key) {
@@ -836,7 +836,8 @@ fn create_reverse_definition(
     }
     def.reverse = true;
     super::budget::charge_long(def.text_len())?;
-    active.term_definitions_mut().insert(term, def);
+    super::budget::charge(def.text_len() / 64)?;
+    active.term_definitions_mut().insert(term, def)?;
     defined.insert(term.to_string(), true);
     Ok(())
 }
@@ -992,7 +993,8 @@ fn finish_definition(
     }
 
     super::budget::charge_long(def.text_len())?;
-    active.term_definitions_mut().insert(term, def);
+    super::budget::charge(def.text_len() / 64)?;
+    active.term_definitions_mut().insert(term, def)?;
     defined.insert(term.to_string(), true);
     Ok(())
 }

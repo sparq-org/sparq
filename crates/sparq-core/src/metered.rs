@@ -27,7 +27,8 @@ impl Graph {
     /// each row on the serial path. Larger source-bounded N-Quads use the ordinary
     /// parallel loader followed by bulk admission before the graph is exposed.
     /// Tighter limits retain streaming refusal behavior. No graph is returned on failure.
-    /// Formats and aliases match [`Self::load_dataset`].
+    /// Formats and aliases match [`Self::load_dataset`], but only `ledger` limits how many
+    /// named graphs a JSON-LD document may have for its size.
     pub fn load_metered(text: &str, format: &str, ledger: &mut Ledger) -> Result<Self, LoadError> {
         load(text, format, None, true, true, ledger)
     }

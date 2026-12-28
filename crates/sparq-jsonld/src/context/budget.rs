@@ -21,7 +21,7 @@ pub(crate) const WORK_BUDGET: usize = 1 << 24;
 pub(crate) const WORK_BUDGET: usize = 1 << 21;
 
 /// The units of a term definition that is created, or read into an inverse context. That takes
-/// about ten times as long as a copy of one, which costs half a unit.
+/// well over ten times as long as a copy of one, which costs a quarter of a unit.
 pub(crate) const DEFINITION: usize = 4;
 
 thread_local! {

@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::JsonLdError;
 use crate::json::Json;
+use crate::to_rdf::limits::Held;
 
 pub(crate) mod budget;
 pub mod inverse;
@@ -87,7 +88,7 @@ impl Deref for ScopedContext {
 /// A term with its definition, which the copies of a term table share. So a copy takes a few
 /// bytes for each term, however many contexts change the table at once.
 #[derive(Clone, Debug)]
-struct Term(Arc<(String, TermDefinition)>);
+struct Term(Arc<(String, TermDefinition, Option<Held>)>);
 
 impl Borrow<str> for Term {
     fn borrow(&self) -> &str {
@@ -121,6 +122,13 @@ pub(crate) struct TermTable {
     terms: BTreeSet<Term>,
     /// About how many bytes it takes, once asked for.
     held: OnceLock<usize>,
+    /// What this copy takes besides the terms.
+    _copied: Option<Held>,
+}
+
+/// About how many bytes a term definition takes, with the scoped context that copies of it share.
+fn definition_held(term: &str, def: &TermDefinition) -> usize {
+    512 + term.len() + def.held() + def.context.as_ref().map_or(0, |context| context.held())
 }
 
 impl TermTable {
@@ -132,10 +140,7 @@ impl TermTable {
             let mut last = None;
             let terms = self.iter().map(|(term, def)| {
                 let base_url = def.base_url.as_ref().filter(|url| last.replace(Arc::as_ptr(url)) != Some(Arc::as_ptr(url)));
-                512 + term.len()
-                    + def.held()
-                    + def.context.as_ref().map_or(0, |c| c.held())
-                    + base_url.map_or(0, |url| url.len())
+                definition_held(term, def) + base_url.map_or(0, |url| url.len())
             });
             terms.sum()
         })
@@ -162,8 +167,11 @@ impl TermTable {
         self.terms.is_empty()
     }
 
-    pub(crate) fn insert(&mut self, term: &str, definition: TermDefinition) {
-        self.terms.replace(Term(Arc::new((term.to_string(), definition))));
+    /// Defines `term`, unless the definitions of the running conversion take too much memory.
+    pub(crate) fn insert(&mut self, term: &str, definition: TermDefinition) -> Result<(), JsonLdError> {
+        let held = Held::within_limit(definition_held(term, &definition))?;
+        self.terms.replace(Term(Arc::new((term.to_string(), definition, held))));
+        Ok(())
     }
 
     /// Removes `term`, and gives its definition if `protected` holds for that.
@@ -175,7 +183,9 @@ impl TermTable {
 
 impl Clone for TermTable {
     fn clone(&self) -> Self {
-        Self { terms: self.terms.clone(), held: OnceLock::new() }
+        // The next definition fails if this passes the limit.
+        let _copied = Held::new(self.len() * 32);
+        Self { terms: self.terms.clone(), held: OnceLock::new(), _copied }
     }
 }
 
@@ -706,7 +716,7 @@ mod tests {
                 iri: Some("http://example.org/a".to_string()),
                 ..Default::default()
             },
-        );
+        ).unwrap();
 
         let mut cloned = original.clone();
         // The clone shares the map (O(1) clone), it does not deep-copy it.
@@ -719,7 +729,7 @@ mod tests {
                 iri: Some("http://example.org/b".to_string()),
                 ..Default::default()
             },
-        );
+        ).unwrap();
         assert!(!Arc::ptr_eq(&original.term_definitions, &cloned.term_definitions));
         assert!(cloned.has_term("b"));
         assert!(!original.has_term("b"), "mutating a clone must not alias into the original");
@@ -740,12 +750,12 @@ mod tests {
                 protected: true,
                 ..Default::default()
             },
-        );
+        ).unwrap();
         assert!(ac.has_protected_terms());
         let mut plain = ActiveContext::new(None);
         plain
             .term_definitions_mut()
-            .insert("b", TermDefinition::default());
+            .insert("b", TermDefinition::default()).unwrap();
         // A defined term with a null IRI mapping is retained but is not protected.
         plain.term_definitions_mut().insert(
             "c",
@@ -753,7 +763,7 @@ mod tests {
                 iri: None,
                 ..Default::default()
             },
-        );
+        ).unwrap();
         assert!(!plain.has_protected_terms());
     }
 }

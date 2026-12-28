@@ -114,7 +114,7 @@ impl ActiveContext {
         let mut terms: Vec<(&str, &TermDefinition)> = self
             .term_definitions
             .iter()
-                        .collect();
+            .collect();
         terms.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.cmp(b)));
 
         for &(term, term_def) in &terms {

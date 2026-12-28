@@ -407,3 +407,16 @@ fn a_large_context_that_many_items_add_to_loads() {
     let items = (0..n).map(item).collect::<Vec<_>>().join(",");
     assert_eq!(load(&format!(r#"{{"@context":{{{terms}"p":"urn:p"}},"@graph":[{items}]}}"#)).len(), 2 * n);
 }
+
+/// Small items can each apply the large context of a term to a context of their own.
+#[test]
+fn a_large_scoped_context_applies_to_many_small_items() {
+    let terms: String = (0..2_700).map(|i| format!(r#""term{i}":"urn:t:{i}","#)).collect();
+    let item = |i: usize| {
+        format!(r#"{{"@context":{{"@base":"http://e/{i}/"}},"@id":"x","about":{{"term1":"hello","term2":{i}}}}}"#)
+    };
+    let n = 300;
+    let items = (0..n).map(item).collect::<Vec<_>>().join(",");
+    let context = format!(r#"{{"about":{{"@id":"urn:about","@context":{{{terms}"p":"urn:p"}}}}}}"#);
+    assert_eq!(load(&format!(r#"{{"@context":{context},"@graph":[{items}]}}"#)).len(), 3 * n);
+}

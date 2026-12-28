@@ -188,27 +188,26 @@ quads to `1 << 22`, and each payload stage to `256 << 20` bytes. The processor's
 recursion and context ceilings still apply when callers raise limits.
 `ToRdfLimits::for_input_len(len)`, which the Graph loaders use, instead grows with the
 document: it refuses none for its size alone, but still one whose contexts expand it far
-beyond that, or that applies a large context, or the scoped contexts of its terms, in very
-many different ways.
-`max_context_work` charges term definitions (four each), copies of a term table (one for every two terms) and long IRIs that
-contexts build or references resolve to. A conversion applies a context once however many
-nodes use it on the same active context, unless it has too many to remember. `max_memory`, which only
-`for_input_len` sets, estimates what the input and its expansion take together, for the largest
-item if the document is read item by item. `max_bytes` counts keys and scalar bytes plus one per JSON
-value, with separate allowances for input (including the expansion context,
-base and loader bodies, each URL once), expansion and RDF term text. Expansion counts each
-retained property name once per object, even when aliases merge. An `@index`
-map that adds the same index to several items pays for each copy. During expansion,
-the processor counts retained value objects, graph wrappers and list wrappers.
-If a loader validates a response with `expand` or `to_rdf`, that temporary
-expansion uses none of the caller's expanded byte allowance. Context work
-remains shared. The returned body still counts against
-the caller's input byte and depth limits.
-These logical limits exclude allocator overhead. Bound raw input before calling `Json::parse`.
-Exhaustion returns a `JsonLdError` with the `ContextOverflow` code and a
-diagnostic, including when loading a scoped context. The dataset is discarded.
-Errors returned by a context loader keep the usual context error mapping
-regardless of their diagnostic text.
+beyond that, one that applies a large context, or the scoped contexts of its terms, in very
+many different ways, and a large one that is little else than tiny values.
+`max_context_work` charges term definitions (four each), copies of a term table (one for
+every four terms) and the longer IRIs that contexts build or references resolve to. A
+conversion applies a context once however many nodes use it on the same active context,
+unless it has too many to remember. `max_memory`, which only `for_input_len` sets, estimates
+the memory of the input, its expansion and the term definitions in use, one item at a time
+if the document is read item by item. `max_bytes` counts keys and scalar bytes plus one per
+JSON value, with separate allowances for input (including the expansion context, base and
+loader bodies, each URL once), expansion and RDF term text. Expansion counts each retained
+property name once per object, even when aliases merge. An `@index` map that adds the same
+index to several items pays for each copy. During expansion, the processor counts retained
+value objects, graph wrappers and list wrappers. If a loader validates a response with
+`expand` or `to_rdf`, that temporary expansion uses none of the caller's expanded byte
+allowance. Context work remains shared. The returned body still counts against the caller's
+input byte and depth limits. These logical limits exclude allocator overhead. Bound raw
+input before calling `Json::parse`. Exhaustion returns a `JsonLdError` with the
+`ContextOverflow` code and a diagnostic, including when loading a scoped context. The
+dataset is discarded. Errors returned by a context loader keep the usual context error
+mapping regardless of their diagnostic text.
 
 To load a store without an intermediate `Vec<RdfQuad>`, implement `to_rdf::RdfSink`
 and call `to_rdf_sink(&input, &options, &loader, limits, &mut sink)`. The sink makes

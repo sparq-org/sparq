@@ -321,6 +321,11 @@ mod tests {
         for term in ["a", "b"] {
             assert!(Arc::ptr_eq(&url, result.term_definition(term).unwrap().base_url.as_ref().unwrap()));
         }
+        let other: Arc<str> = "u:other".into();
+        let result = budget::with_budget(|| {
+            memo.apply(&table, Local::Embedded(&scopes), Some(&other), mode, &NoopLoader, &options)
+        });
+        assert_eq!(result.unwrap().term_definition("a").unwrap().base_url.as_deref(), Some("u:other"));
     }
 
     #[test]
@@ -340,6 +345,34 @@ mod tests {
         let (context, options) = (Local::Embedded(&context), JsonLdOptions::default());
         budget::with_budget(|| memo.apply(&parent, context, Some(&url), mode, &NoopLoader, &options)).unwrap();
         assert!(bytes() - before > 100_000, "{}", bytes());
+    }
+
+    #[test]
+    fn contexts_that_differ_in_what_they_revert_to_are_both_kept() {
+        let memo = Memo::default();
+        let (plain, scoped) = (ActiveContext::new(None), local(r#"{"z":"u:z"}"#));
+        let reverting = |to: &str| {
+            let mut context = plain.clone();
+            context.set_previous(apply(&memo, &plain, &local(to))).unwrap();
+            context
+        };
+        let parents = [plain.clone(), reverting(r#"{"a":"u:a"}"#), reverting(r#"{"b":"u:b"}"#)];
+        let terms = parents.map(|parent| {
+            let result = apply(&memo, &parent, &scoped);
+            result.previous_context.map(|previous| (previous.has_term("a"), previous.has_term("b")))
+        });
+        assert_eq!(terms, [None, Some((true, false)), Some((false, true))]);
+    }
+
+    #[test]
+    fn a_table_counts_the_base_url_of_its_terms_once() {
+        let url: Arc<str> = "x".repeat(100_000).into();
+        let scopes = Json::parse(r#"{"a":{"@id":"u:a","@context":{}},"b":{"@id":"u:b","@context":{}}}"#).unwrap();
+        let context = ActiveContext::new(None)
+            .process(&scopes, Some(&url), &NoopLoader, &JsonLdOptions::default())
+            .unwrap();
+        let held = context.term_definitions.held();
+        assert!((100_000..150_000).contains(&held), "{held}");
     }
 
     #[test]
