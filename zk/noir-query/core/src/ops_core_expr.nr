@@ -483,13 +483,20 @@ fn opened_rows<
     check_steps::<P,I,E>(steps,indices);
     let mut results = [error(); R];
     let mut equalities = [false; K];
+    let mut ranked = [false; K];
     for s in 0..E {
         let (family, column, _) = reads[s];
         for k in 0..K {
             equalities[k] = equalities[k] | ((column == k) & ((family == 1) | (family == 7)));
+            ranked[k] = ranked[k] | ((column == k) & (family == 2));
         }
     }
     for r in 0..R {
+        // Outside the row's condition, the read checker shares this parse.
+        let mut ranks = [(0, false); K];
+        for k in 0..K {
+            if ranked[k] { ranks[k] = crate::ops_value::decimal_rank(raw[r][k]); }
+        }
         if r < input.len {
         let mut schema = [false; K];
         for k in 0..K {
@@ -602,9 +609,11 @@ fn opened_rows<
                             else if step.comparison <= 2 { step.comparison + 2 }
                             else { step.comparison - 2 };
                         assert(column < K);
-                        values[s] = boolean(crate::ops_value::compare_parameter(
-                            cell, raw[r][column], parameter, family - 1, op,
-                        ));
+                        values[s] = boolean(if (family == 2) & (op != 0) {
+                            crate::ops_value::compare_rank(cell, ranks[column], parameter, op)
+                        } else {
+                            crate::ops_value::compare_parameter(cell, raw[r][column], parameter, family - 1, op)
+                        });
                     } else {
                         values[s] = boolean(compare(step.comparison, a, b, step.op == 6));
                     }

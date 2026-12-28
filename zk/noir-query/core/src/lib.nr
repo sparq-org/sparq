@@ -4,6 +4,7 @@ pub mod suite;
 pub mod credential_content;
 pub mod term;
 mod term_key;
+mod term_number;
 mod term_float;
 mod term_image;
 

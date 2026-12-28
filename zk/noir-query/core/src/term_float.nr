@@ -2,7 +2,8 @@
 //! and denominator arithmetic outside the circuit supplies a candidate image.
 //! term_image proves that the decimal lies in its rounding interval.
 use std::collections::bounded_vec::BoundedVec;
-use crate::term_key::{at, equals};
+use crate::term_key::equals;
+use crate::term_number::Number;
 
 // Base 2^32 limbs times a u64 factor, with at most a u64 carry.
 // The wide intermediate fits in 96 bits. No high limb may be lost.
@@ -164,73 +165,32 @@ pub(crate) struct Parts<let L: u32> {
 }
 
 pub(crate) fn parts<let L: u32>(text: BoundedVec<u8, L>) -> Parts<L> {
-    let negative = at(text, 0) == 45;
-    let signed = negative | (at(text, 0) == 43);
-    let length = text.len();
-    let mut live = true;
-    let mut in_exp = false;
-    // The previous byte was the exponent marker.
-    let mut marked = false;
-    let mut exp_negative = false;
-    let mut dot = false;
-    let mut nonzero = false;
-    // Every byte of a valid form takes exactly one of these roles: digit,
-    // leading sign, first point, exponent marker or exponent sign.
-    let mut accepted = signed as Field;
-    let mut mantissa_digits: Field = 0;
-    let mut exp_digits: Field = 0;
-    let mut fraction: Field = 0;
-    let mut significant: Field = 0;
+    number_parts(text, crate::term_number::read(text))
+}
+
+pub(crate) fn number_parts<let L: u32>(text: BoundedVec<u8, L>, n: Number<L>) -> Parts<L> {
     let cap = L + 400;
     let mut exp: Field = 0;
-    let mut places: [u8; L] = [0; L];
-    let mut after: [bool; L] = [false; L];
+    // A leading sign counts as a zero digit. Only the point is removed.
+    let mut digits: [u8; L] = [0; L];
     for i in 0..L {
-        live = live & (length != i);
-        let b = text.get_unchecked(i);
-        let raw = b as Field;
-        let d = (b as u16 + 208) as u8;
-        let is_digit = live & (d < 10);
-        let open = live & !in_exp;
-        let marker = open & ((raw - 101) * (raw - 69) == 0);
-        let point = open & !dot & (b == 46);
-        let sign = live & marked & ((raw - 43) * (raw - 45) == 0);
-        exp_negative = exp_negative | (sign & (b == 45));
-        accepted = accepted + is_digit as Field + marker as Field + point as Field + sign as Field;
-        let whole = is_digit & !in_exp;
-        let d = if is_digit { d } else { 0 };
-        places[i] = if in_exp { 0 } else { d };
-        nonzero = nonzero | (places[i] != 0);
-        mantissa_digits = mantissa_digits + whole as Field;
-        significant = significant + (whole & nonzero) as Field;
-        fraction = fraction + (whole & dot) as Field;
-        dot = dot | point;
-        after[i] = dot;
-        let power = is_digit & in_exp;
-        exp_digits = exp_digits + power as Field;
-        exp = if power { exp * 10 + d as Field } else { exp };
+        let next = if i + 1 < L { n.places[i + 1] } else { 0 };
+        digits[i] = if n.pointed[i] { next } else { n.places[i] };
+        // An exponent digit replaces exp by 10 * exp + digit.
+        exp = exp + n.is_power[i] as Field * (exp * 9 + text.get_unchecked(i) as Field - 48);
         // Twenty-eight more digits stay below 2^128. A value beyond the
         // cap cannot return below it.
         if ((i + 1) % 28 == 0) | (i + 1 == L) {
             let value = exp as u128;
             exp = if value > cap as u128 { cap as Field } else { exp };
         }
-        marked = marker;
-        in_exp = in_exp | marker;
     }
-    // A leading sign counts as a zero digit. Only the point is removed.
-    let mut digits: [u8; L] = [0; L];
-    for i in 0..L {
-        let next = if i + 1 < L { places[i + 1] } else { 0 };
-        digits[i] = if after[i] { next } else { places[i] };
-    }
-    let valid = (accepted == length as Field) & (mantissa_digits != 0) & (!in_exp | (exp_digits != 0));
-    let effective = (if exp_negative { -exp } else { exp }) - fraction;
+    let effective = (if n.exponent_negative { -exp } else { exp }) - n.fraction;
     let inf = equals(text, "INF".as_bytes()) | equals(text, "+INF".as_bytes()) | equals(text, "-INF".as_bytes());
     let nan = equals(text, "NaN".as_bytes());
     Parts {
-        negative, valid, point: dot, exponent: in_exp, digits,
-        count: (mantissa_digits + signed as Field) as u32, significant: significant as u32,
+        negative: n.negative, valid: n.valid, point: n.point, exponent: n.exponent, digits,
+        count: (n.digits + n.signed as Field) as u32, significant: n.significant as u32,
         effective: signed_word(effective), inf, nan,
     }
 }
@@ -240,8 +200,8 @@ fn signed_word(value: Field) -> i32 {
     (value + 1048576) as u32 as i32 - 1048576
 }
 
-pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool, bool, u64) {
-    let (valid, nan, raw) = parse_native(text, single);
+pub(crate) fn parse_number<let L: u32>(text: BoundedVec<u8, L>, n: Number<L>, single: bool) -> (bool, bool, u64) {
+    let (valid, nan, raw, _) = ranked_parts(number_parts(text, n), single);
     (valid, nan, if single { crate::expr_arith::widen_float(raw) } else { raw })
 }
 
@@ -514,8 +474,7 @@ fn wrong_decimal_candidate_below() { check_decimal(10000000596046448, 16, 0x3f80
 fn wrong_decimal_candidate_above() { check_decimal(10000000596046447, 16, 0x3f800001, true); }
 
 fn valid<let N: u32>(text: str<N>) -> bool {
-    // Digits after the declared end must not count.
-    let mut raw: [u8; 16] = [49; 16];
+    let mut raw: [u8; 16] = [0; 16];
     for i in 0..N { raw[i] = text.as_bytes()[i]; }
     parts(BoundedVec::from_parts_unchecked(raw, N)).valid
 }

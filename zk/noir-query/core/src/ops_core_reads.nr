@@ -29,8 +29,9 @@ pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u3
             // Matching a parameter with an unavailable key does not
             // supply the spelling that its comparisons read.
             public = public & (cell.key_class != 0x7f) & (cell.key_class != 0);
+            let number=crate::ops_core_suite::read_number(raw[r][k],profiles[k]);
             if (r<input.len) & cell.bound & (cell.kind==3) & !public {
-                let checked=crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k]);
+                let checked=crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k],number);
                 assert(equal_cell(checked,cell),"read opening differs from input cell");
             } else {
                 assert(crate::suite_entry::is_absent(raw[r][k]),"unused read opening padding");

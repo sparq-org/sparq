@@ -2,6 +2,7 @@
 use std::collections::bounded_vec::BoundedVec;
 use crate::suite_constants::{CLASS_NONE, CLASS_DECIMAL, CLASS_DOUBLE, CLASS_DATE_TIME, CLASS_LOCAL_DATE_TIME, CLASS_BOOLEAN, CLASS_STRING, CLASS_STRING_PREFIX, CLASS_DATE, CLASS_UNREPRESENTABLE, DT_INTEGER, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_DATE, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER, DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG, DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
 use crate::term::bounded_lt;
+use crate::term_number::Number;
 
 pub(crate) fn at<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> u8 {
     if i < text.len() { text.get_unchecked(i) } else { 0 }
@@ -46,11 +47,8 @@ pub(crate) fn check_key_shape(key: [u8;31]) {
 }
 pub(crate) fn recompute<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (u8, Field) {
     let integer = integer_datatype(dt);
-    if integer | (dt == DT_DECIMAL) { decimal(text, dt, integer) }
-    else if (dt == DT_DOUBLE) | (dt == DT_FLOAT) {
-        let (valid, nan, bits) = crate::term_float::parse(text, dt == DT_FLOAT);
-        float_key(valid, nan, bits)
-    }
+    let ieee = (dt == DT_DOUBLE) | (dt == DT_FLOAT);
+    if integer | (dt == DT_DECIMAL) | ieee { number_key(text, crate::term_number::read(text), dt, integer, ieee) }
     else if dt == DT_BOOLEAN {
         let yes = equals(text, "true".as_bytes()) | equals(text, "1".as_bytes());
         let no = equals(text, "false".as_bytes()) | equals(text, "0".as_bytes());
@@ -59,6 +57,16 @@ pub(crate) fn recompute<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (u8, 
     else if dt == DT_STRING { string_key(text) }
     else if (dt == DT_DATETIME) | (dt == DT_DATE) { temporal(text, dt == DT_DATE) }
     else { class_key(CLASS_NONE, 0) }
+}
+
+// One pass over the text serves both number families.
+pub(crate) fn number_key<let L: u32>(
+    text: BoundedVec<u8, L>, number: Number<L>, dt: Field, integer: bool, ieee: bool,
+) -> (u8, Field) {
+    if ieee {
+        let (valid, nan, bits) = crate::term_float::parse_number(text, number, dt == DT_FLOAT);
+        float_key(valid, nan, bits)
+    } else { decimal_number(number, dt, integer).0 }
 }
 
 pub(crate) fn float_key(valid: bool, nan: bool, bits: u64) -> (u8, Field) {
@@ -146,35 +154,11 @@ pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: b
 pub(crate) fn decimal_order<let L: u32>(
     text: BoundedVec<u8, L>, dt: Field, integer: bool,
 ) -> ((u8, Field), Field, bool) {
-    let negative = at(text, 0) == 45;
-    let signed = negative | (at(text, 0) == 43);
-    let length = text.len();
-    let mut live = true;
-    let mut dot = false;
-    // A valid form is an optional sign, digits and at most one point.
-    let mut accepted = signed as Field;
-    let mut count: Field = 0;
-    let mut digits: [Field; L] = [0; L];
-    let mut active: [bool; L] = [false; L];
-    // Whether byte i is in the text with no point up to it, and whether a
-    // point occurred up to it.
-    let mut whole: [bool; L] = [false; L];
-    let mut pointed: [bool; L] = [false; L];
-    for i in 0..L {
-        live = live & (length != i);
-        let b = text.get_unchecked(i);
-        let d = (b as u16 + 208) as u8;
-        let is_digit = live & (d < 10);
-        let point = live & !dot & (b == 46);
-        dot = dot | point;
-        count = count + is_digit as Field;
-        accepted = accepted + point as Field;
-        active[i] = is_digit;
-        digits[i] = if is_digit { d as Field } else { 0 };
-        whole[i] = live & !dot;
-        pointed[i] = dot;
-    }
-    let valid = (accepted + count == length as Field) & (count != 0) & (!integer | !dot);
+    decimal_number(crate::term_number::read(text), dt, integer)
+}
+
+fn decimal_number<let L: u32>(n: Number<L>, dt: Field, integer: bool) -> ((u8, Field), Field, bool) {
+    let valid = n.valid & !n.exponent & (!integer | !n.point);
     // At scale 18 the largest key has 54 whole digits. Keep the last 54
     // whole digits and the first 18 fractional ones, which stay below
     // 10^72 with their padding. Sum the digits on either side of them.
@@ -183,14 +167,14 @@ pub(crate) fn decimal_order<let L: u32>(
     let mut trailing: Field = 0;
     let mut places: Field = 0;
     for i in 0..L {
-        let early = if i + 54 < L { whole[i + 54] } else { false };
-        let late = if i >= 19 { pointed[i - 19] } else { false };
-        let d = digits[i];
-        let kept = active[i] & !early & !late;
+        let early = if i + 54 < L { n.is_digit[i + 54] & !n.pointed[i + 54] } else { false };
+        let late = if i >= 19 { n.pointed[i - 19] } else { false };
+        let d = n.places[i] as Field;
+        let kept = n.is_digit[i] & !early & !late;
         magnitude = magnitude * if kept { 10 } else { 1 } + if early | late { 0 } else { d };
         leading = leading + if early { d } else { 0 };
         trailing = trailing + if late { d } else { 0 };
-        places = places + (kept & pointed[i]) as Field;
+        places = places + (kept & n.pointed[i]) as Field;
     }
     let padding = (18 - places).to_le_bits::<5>();
     let mut factor: Field = 10;
@@ -200,7 +184,7 @@ pub(crate) fn decimal_order<let L: u32>(
     }
     let limit = crate::ops_closed_numeric::OFFSET;
     let large = (leading != 0) | !bounded_lt::<240>(magnitude, limit);
-    finish_decimal(dt, negative, valid, (magnitude != 0) | (leading != 0) | (trailing != 0),
+    finish_decimal(dt, n.negative, valid, (magnitude != 0) | (leading != 0) | (trailing != 0),
         if large { limit } else { magnitude }, large | (trailing != 0))
 }
 

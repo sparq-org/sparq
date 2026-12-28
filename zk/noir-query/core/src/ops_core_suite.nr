@@ -293,7 +293,9 @@ pub global READ_NUMERIC_VALID:u32=64;
 /// need no key at identity-only sites. A datatype outside the requested family
 /// does not need a value-key interpretation. ISNUMERIC consumes only lexical
 /// validity, including for out-of-range keys.
-pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,profile:u32) -> TermCell {
+/// `number` is `read_number` of the same opening and profile.
+pub(crate) fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,
+    profile:u32,number:crate::term_number::Number<L>) -> TermCell {
     let opened=crate::term::open_literal_for_key_check(raw,0);
     let actual=table_cell(opened.cell());
     let text=BoundedVec::from_parts_unchecked(raw.lexical,raw.lexical_len);
@@ -308,16 +310,10 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
         // Use the actual integer facet and IEEE width. A single
         // conversion checks both floating datatypes, including NaN.
         let integer = crate::term_key::integer_datatype(cell.dt);
-        let single = cell.dt == crate::suite_constants::DT_FLOAT;
-        let ieee = single | (cell.dt == crate::suite_constants::DT_DOUBLE);
+        let ieee = (cell.dt == crate::suite_constants::DT_FLOAT) | (cell.dt == crate::suite_constants::DT_DOUBLE);
         if integer | (cell.dt == DT_DECIMAL) | ieee {
             assert(actual.dt == cell.dt, "datatype specialization differs");
-            let key = if ieee {
-                let (valid, nan, bits) = crate::term_float::parse(text, single);
-                crate::term_key::float_key(valid, nan, bits).1
-            } else {
-                crate::term_key::decimal(text, cell.dt, integer).1
-            };
+            let key = crate::term_key::number_key(text, number, cell.dt, integer, ieee).1;
             assert(actual.key == key, "key disagrees with lexical form");
         }
     }
@@ -325,6 +321,14 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
     if (profile & READ_DATETIME)!=0 {if cell.dt==DT_DATETIME {let _checked=crate::term::check_literal_key_for(opened,DT_DATETIME);}}
     if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {let _checked=crate::term::check_literal_key_for(opened,DT_BOOLEAN);}}
     actual
+}
+/// The number in the lexical form, for a profile with number keys. Call it for
+/// every row outside the row's condition: later readers of the same bytes then
+/// share the table reads. It accepts any text.
+pub(crate) fn read_number<let L:u32,let D:u32,let G:u32>(raw:BoundedTermOpening<L,D,G>,profile:u32) -> crate::term_number::Number<L> {
+    if (profile & (READ_INTEGER | READ_DECIMAL)) != 0 {
+        crate::term_number::read(BoundedVec::from_parts_unchecked(raw.lexical,raw.lexical_len))
+    } else {std::mem::zeroed()}
 }
 /// The complete bounded suite opening is shared with the envelope consumer.
 pub fn authenticate_profile_bounded<let N:u32>(
@@ -621,7 +625,7 @@ fn checked_bounded_test<let T:u32>(byte:u8,datatype:[u8;T],key_class:u8) {
     raw.lexical[0]=byte;raw.lexical_len=1;raw.datatype_len=T;raw.key[0]=key_class;
     for i in 0..T {raw.datatype[i]=datatype[i];}
     let bounded=bounded_raw(raw);let cell=crate::suite_entry::open_bounded_cell(bounded,0);
-    let _checked=checked_profiled_literal(table_cell(cell),bounded,READ_ALL);
+    let _checked=checked_profiled_literal(table_cell(cell),bounded,READ_ALL,read_number(bounded,READ_ALL));
 }
 #[test]
 fn bounded_invalid_integer_keeps_its_exact_none_key() {
@@ -642,7 +646,7 @@ fn bounded_scalar_uses_the_whole_opening() {
     raw.lexical = [48; 65];
     raw.lexical[64] = 49;
     raw.lexical_len = 65;
-    let checked = checked_profiled_literal(table_cell(expected), raw, READ_ALL);
+    let checked = checked_profiled_literal(table_cell(expected), raw, READ_ALL, read_number(raw, READ_ALL));
     assert(checked.key == table_cell(expected).key);
 }
 
@@ -652,7 +656,7 @@ fn bounded_scalar_rechecks_digits_beyond_the_compact_key() {
     raw.lexical = [48; 65];
     raw.lexical[64] = 50;
     raw.lexical_len = 65;
-    let _checked = checked_profiled_literal(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, READ_ALL);
+    let _checked = checked_profiled_literal(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, READ_ALL, read_number(raw, READ_ALL));
 }
 
 #[test(should_fail_with="key disagrees with lexical form")]

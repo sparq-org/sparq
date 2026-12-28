@@ -246,17 +246,27 @@ pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
         truth(false, (family != 1) | (parameter.key_class != 1))
     } else if (op == EQ) | (family == 2) | (family == 3) {
         time_parameter(read_time(cell, raw), parameter, op)
-    } else if family == 1 {
-        let text = lexical(raw);
-        let integer = crate::term_key::integer_datatype(cell.dt);
-        let (_, rank, negative) = crate::term_key::decimal_order(text, cell.dt, integer);
-        let target = parameter.key - crate::ops_closed_numeric::PREFIX;
-        let less = rank.lt(target) | ((rank == target) & negative);
-        // An unavailable exact key cannot equal a full key.
-        truth(relation(false, less, !less, op),
-            !(integer | (cell.dt == crate::suite_constants::DT_DECIMAL))
-            | (parameter.key_class != 1))
-    } else { truth(false, true) }
+    } else if family == 1 { compare_rank(cell, decimal_rank(raw), parameter, op) }
+    else { truth(false, true) }
+}
+
+// The position of a decimal among the comparison keys, and its sign, which
+// breaks a tie. Beyond the keys the position is that of the nearest end.
+pub(crate) fn decimal_rank<let L: u32, let D: u32, let G: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> (Field, bool) {
+    let (_, rank, negative) = crate::term_key::decimal_order(lexical(raw), crate::suite_constants::DT_DECIMAL, false);
+    (rank, negative)
+}
+
+// `rank` is the decimal_rank of the cell's opening.
+pub(crate) fn compare_rank(cell: TermCell, rank: (Field, bool), parameter: TermCell, op: u8) -> (Lane<bool>, bool) {
+    let exact = crate::term_key::integer_datatype(cell.dt) | (cell.dt == crate::suite_constants::DT_DECIMAL);
+    // Both sides lie between zero and twice the key offset.
+    let target = if parameter.key_class == 1 { parameter.key - crate::ops_closed_numeric::PREFIX } else { 0 };
+    let less = crate::term::bounded_lt::<241>(rank.0, target) | ((rank.0 == target) & rank.1);
+    // An unavailable exact key cannot equal a full key.
+    truth(relation(false, less, !less, op), !exact | (parameter.key_class != 1))
 }
 
 #[test]
