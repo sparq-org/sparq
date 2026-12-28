@@ -150,7 +150,7 @@ pub struct LdpState<S: Store> {
     #[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
     pub crdt_limits: sparq_lws_ysync::Limits,
     pub store: S,
-    /// Every mutation through this server holds the gate from its precondition check to its commit.
+    /// Every change to a resource holds the gate from its precondition check to its commit.
     pub(crate) writes: WriteGate,
     /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
     #[cfg(feature = "sparql-endpoint")]

@@ -4573,8 +4573,6 @@ mod tests {
             iri: uri.clone(),
         }])]);
         let during = sparql::handle(&state, &req, &Agent::anonymous()).await;
-        let during_status = during.status();
-        let during = body_json(during).await;
         state.settle_hidden(hidden);
         tokio::time::timeout(Duration::from_secs(2), async {
             while !state.visible(&uri) {
@@ -4584,19 +4582,18 @@ mod tests {
         .await
         .expect("settlement completed");
         let after = sparql::handle(&state, &req, &Agent::anonymous()).await;
-        assert_eq!(during_status, StatusCode::OK);
+        // An answer without what is set aside would leave its graphs out.
+        assert_eq!(during.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(during.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(after.status(), StatusCode::OK);
         let after = body_json(after).await;
-        let names = |result: &Value| -> BTreeSet<String> {
-            result["results"]["bindings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["g"]["value"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        assert_eq!(names(&during), BTreeSet::new());
-        assert_eq!(names(&after), [root, uri].into_iter().collect());
+        let names: BTreeSet<String> = after["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["g"]["value"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, [root, uri].into_iter().collect());
     }
 
     #[tokio::test]
