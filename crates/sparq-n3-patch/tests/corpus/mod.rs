@@ -51,19 +51,22 @@ fn graph(turtle: &str) -> Graph {
     graph
 }
 
-/// A stored document and a patch whose `solid:where` has far more candidates than a server may try,
-/// which is a `422`. The long literals make each one cost more, to keep the test short.
+/// A stored document and a patch whose `solid:where` takes more work than a server may do, which is
+/// a `422`: a cycle of odd length, in a graph with two sides. There is none, and finding that out
+/// takes a search of every path.
 pub fn too_much_work() -> (String, String) {
-    let literals: String = (0..4)
-        .map(|i| format!(":a :b '{}{i}'. ", "x".repeat(100_000)))
+    let stored: String = (0..40 * 40)
+        .map(|i| (i / 40, i % 40))
+        .map(|(a, b)| format!(":a{a} :to :b{b}. :b{b} :to :a{a}. "))
         .collect();
-    let open: String = (0..20).map(|i| format!(":a :b ?x{i}. ")).collect();
+    let cycle: String = (0..9)
+        .map(|i| format!("?x{i} :to ?x{}. ", (i + 1) % 9))
+        .collect();
     let patch = format!(
-        "_:p a solid:InsertDeletePatch; solid:where {{ {open} ?x18 :b ?x19 }};
-         solid:inserts {{ :a :c 1 }}."
+        "_:p a solid:InsertDeletePatch; solid:where {{ {cycle} }}; solid:inserts {{ :a :c 1 }}."
     );
     (
-        format!("{STORED_PREFIX} {literals}"),
+        format!("{STORED_PREFIX} {stored}"),
         format!("{PREFIXES} {patch}"),
     )
 }

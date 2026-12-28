@@ -17,8 +17,8 @@
 //  2. FULL-RECLASSIFICATION EQUALITY: after each edit the hierarchy equals
 //     `Classifier::classify` over the SAME post-edit triple set — the property that makes the
 //     incremental path safe to use at all. It is asserted after EVERY edit of every fixture here,
-//     including the randomized edit sequences, and on BOTH dispositions (an incremental fold and a
-//     full-rebuild fallback), so a bug in the fold cannot hide behind a fallback.
+//     including the randomized edit sequences, together with the disposition, so a bug in the
+//     repair cannot hide behind a full rebuild.
 //
 // GATING: the whole file is `#![cfg(feature = "incremental")]` — `IncrementalClassifier` only
 // EXISTS under the feature, so the default `cargo test --all-targets` build (which passes NO
@@ -193,14 +193,15 @@ fn elk_differential_across_an_edited_tbox() {
     );
     assert_matches_full_reclassification(&dict, &inc, "step 2");
 
-    // Edit 3: RETRACT `B ⊑ C`. A ⊑ D must DISAPPEAR — the honest full-reclassification fallback.
+    // Edit 3: RETRACT `B ⊑ C`. A ⊑ D must DISAPPEAR, and A ⊑ E with it. Only three rows can rest on
+    // the axiom: B's, A's through its r-link to B, and that of the name for ∃r.B through its own.
     let r3 = inc.apply_edits(&dict, &[], &[b_sub_c]);
+    assert_eq!(r3.disposition, EditDisposition::Incremental);
     assert_eq!(
-        r3.disposition,
-        EditDisposition::Full(FullReason::Retraction),
-        "a retraction is not incremental here, and must say so"
+        (r3.removed_triples, r3.removed_axioms, r3.added_axioms),
+        (1, 1, 0)
     );
-    assert_eq!(r3.removed_triples, 1);
+    assert_eq!(r3.reset_concepts, 3);
     assert_closure(
         &dict,
         &inc.hierarchy(),
@@ -458,9 +459,9 @@ fn removing_and_re_adding_the_same_triple_nets_to_a_no_op() {
 }
 
 #[test]
-fn mutating_a_live_restriction_node_falls_back() {
+fn mutating_a_live_restriction_node_replaces_its_axioms() {
     // A second `owl:someValuesFrom` on a restriction node that is ALREADY in the graph changes what
-    // the enclosing axiom means. That is not monotone, so it must rebuild rather than fold.
+    // the enclosing axiom means: folding it in as an addition would keep the old axiom.
     let ttl = format!(
         "{PRE}
          :A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] .
@@ -472,16 +473,13 @@ fn mutating_a_live_restriction_node_falls_back() {
     let mut inc = IncrementalClassifier::new(&dict, &all);
 
     let r = inc.apply_edits(&dict, &[[node, svf, iri(&dict, "C")]], &[]);
-    assert_eq!(
-        r.disposition,
-        EditDisposition::Full(FullReason::ExistingNode),
-        "structure on a live node is not delta-local"
-    );
+    assert_eq!(r.disposition, EditDisposition::Incremental);
+    assert!(r.removed_axioms > 0, "the axiom's old reading is dropped");
     assert_matches_full_reclassification(&dict, &inc, "mutated node");
 }
 
 #[test]
-fn giving_structure_to_an_object_only_node_falls_back() {
+fn giving_structure_to_an_object_only_node_replaces_its_axioms() {
     // The subtle one: `_:b` occurs ONLY as the object of `:A rdfs:subClassOf _:b`, so it currently
     // decodes as an opaque class atom. Adding `_:b owl:onProperty :r` turns that existing axiom
     // into a restriction — it CHANGES the axiom, so "not a subject yet" is not good enough and the
@@ -489,7 +487,7 @@ fn giving_structure_to_an_object_only_node_falls_back() {
     let ttl = format!(
         "{PRE}
          :A rdfs:subClassOf _:b .
-         :Q rdfs:subClassOf :R ."
+         :Q rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :R ] ."
     );
     let (dict, all) = parse(&ttl);
     let sub = sub_class_of(&dict);
@@ -501,9 +499,9 @@ fn giving_structure_to_an_object_only_node_falls_back() {
     let mut inc = IncrementalClassifier::new(&dict, &all);
 
     let r = inc.apply_edits(&dict, &[[node, on_prop, iri(&dict, "r")]], &[]);
-    assert_eq!(
-        r.disposition,
-        EditDisposition::Full(FullReason::ExistingNode),
+    assert_eq!(r.disposition, EditDisposition::Incremental);
+    assert!(
+        r.removed_axioms > 0,
         "an object-only node is still a live node"
     );
     assert_matches_full_reclassification(&dict, &inc, "object-only node");
@@ -511,13 +509,10 @@ fn giving_structure_to_an_object_only_node_falls_back() {
 
 #[test]
 fn an_rbox_axiom_falls_back() {
-    // `rdfs:subPropertyOf` changes the role automaton EVERY existing link is closed under (under
-    // `rbox`), so it is rejected — uniformly, in every feature state, so the disposition does not
-    // depend on which features are on.
+    // `rdfs:subPropertyOf` changes the role automaton EVERY existing link is closed under. Without
+    // `rbox` it is not applied at all, so the edit changes nothing.
     // The RBox triple is parsed WITH the fixture (so its vocabulary is interned in the dict, as the
-    // API requires of any edit) and then held back out of the starting graph. Its subject is a
-    // BRAND-NEW property, so `ExistingNode` cannot be what rejects it — the verdict has to come from
-    // the vocabulary whitelist.
+    // API requires of any edit) and then held back out of the starting graph.
     let ttl = format!(
         "{PRE}
          :A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] .
@@ -533,13 +528,98 @@ fn an_rbox_axiom_falls_back() {
     let start: Vec<[Id; 3]> = all.iter().copied().filter(|t| *t != rbox_triple).collect();
     let mut inc = IncrementalClassifier::new(&dict, &start);
 
-    let r = inc.apply_edits(&dict, &[rbox_triple], &[]);
-    assert_eq!(
-        r.disposition,
-        EditDisposition::Full(FullReason::Vocabulary),
-        "an RBox edit is not delta-local"
-    );
-    assert_matches_full_reclassification(&dict, &inc, "rbox edit");
+    let expected = if cfg!(feature = "rbox") {
+        EditDisposition::Full(FullReason::RoleAxiom)
+    } else {
+        EditDisposition::Incremental
+    };
+    for (added, removed) in [(vec![rbox_triple], vec![]), (vec![], vec![rbox_triple])] {
+        let r = inc.apply_edits(&dict, &added, &removed);
+        assert_eq!(r.disposition, expected);
+        assert_matches_full_reclassification(&dict, &inc, "rbox edit");
+    }
+}
+
+#[cfg(feature = "rbox")]
+#[test]
+fn editing_the_list_of_a_property_chain_falls_back() {
+    // r ∘ s ⊑ t derives A ⊑ D. The chain is cut without touching an RBox predicate: only a list
+    // cell goes. A list cell of a class expression is an ordinary retraction.
+    let (dict, all) = parse(&format!(
+        "{PRE}
+         :t owl:propertyChainAxiom ( :r :s ) .
+         :A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] .
+         :B rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom :C ] .
+         [ owl:onProperty :t ; owl:someValuesFrom :C ] rdfs:subClassOf :D .
+         :E rdfs:subClassOf [ owl:intersectionOf ( :A :B ) ] ."
+    ));
+    let first = vocab(&dict, "http://www.w3.org/1999/02/22-rdf-syntax-ns#first");
+    let cell = |member: &str| {
+        let m = iri(&dict, member);
+        *all.iter()
+            .find(|t| t[1] == first && t[2] == m)
+            .expect("list cell")
+    };
+    let (a, d) = (iri(&dict, "A"), iri(&dict, "D"));
+    let mut inc = IncrementalClassifier::new(&dict, &all);
+    assert!(inc.hierarchy().is_subclass_of(a, d));
+
+    let r = inc.apply_edits(&dict, &[], &[cell("s")]);
+    assert_eq!(r.disposition, EditDisposition::Full(FullReason::RoleAxiom));
+    assert!(!inc.hierarchy().is_subclass_of(a, d));
+    assert_matches_full_reclassification(&dict, &inc, "cut chain");
+
+    let r = inc.apply_edits(&dict, &[], &[cell("A")]);
+    assert_eq!(r.disposition, EditDisposition::Incremental);
+    assert_matches_full_reclassification(&dict, &inc, "cut intersection");
+}
+
+#[test]
+fn a_class_the_graph_no_longer_mentions_is_forgotten_until_it_returns() {
+    // ⊤ ⊑ Top gives EVERY class of the graph a superclass, so a leftover class would show.
+    let (dict, all) = parse(&format!(
+        "{PRE} owl:Thing rdfs:subClassOf :Top . :A rdfs:subClassOf :B . :C rdfs:subClassOf :B ."
+    ));
+    let a = iri(&dict, "A");
+    let edit: Vec<[Id; 3]> = all.iter().copied().filter(|t| t[0] == a).collect();
+    let mut inc = IncrementalClassifier::new(&dict, &all);
+    assert_eq!(inc.hierarchy().super_classes(a).len(), 2);
+    for _ in 0..2 {
+        assert!(inc
+            .apply_edits(&dict, &[], &edit)
+            .disposition
+            .is_incremental());
+        assert!(inc.hierarchy().super_classes(a).is_empty());
+        assert_matches_full_reclassification(&dict, &inc, "A gone");
+        assert!(inc
+            .apply_edits(&dict, &edit, &[])
+            .disposition
+            .is_incremental());
+        assert_eq!(inc.hierarchy().super_classes(a).len(), 2);
+        assert_matches_full_reclassification(&dict, &inc, "A back");
+    }
+}
+
+#[test]
+fn a_replaced_ontology_does_not_leave_its_concepts_behind_forever() {
+    // Each step replaces the whole graph by one over new classes. The index is rebuilt now and
+    // then instead of keeping every class the classifier has ever seen.
+    let (dict, all) = parse(&(0..4000).fold(PRE.to_string(), |ttl, i| {
+        ttl + &format!(":A{i} rdfs:subClassOf :B{i} .\n")
+    }));
+    let mut steps = all.chunks(100);
+    let mut last = steps.next().expect("a first step");
+    let mut inc = IncrementalClassifier::new(&dict, last);
+    let (mut compactions, mut peak) = (0, 0);
+    for step in steps {
+        let r = inc.apply_edits(&dict, step, last);
+        compactions += usize::from(r.disposition == EditDisposition::Full(FullReason::Compaction));
+        peak = peak.max(r.report.named_classes);
+        last = step;
+    }
+    assert!(compactions > 0);
+    assert!(peak < 2000, "{peak} concepts for a graph of 200 classes");
+    assert_matches_full_reclassification(&dict, &inc, "after the last step");
 }
 
 #[test]
@@ -583,9 +663,9 @@ fn edit_disposition_is_incremental_reports_only_the_fold() {
     assert!(EditDisposition::Incremental.is_incremental());
     assert!(!EditDisposition::NoOp.is_incremental());
     for reason in [
-        FullReason::Retraction,
-        FullReason::ExistingNode,
-        FullReason::Vocabulary,
+        FullReason::RoleAxiom,
+        FullReason::ConcreteDomain,
+        FullReason::Compaction,
     ] {
         assert!(
             !EditDisposition::Full(reason).is_incremental(),
@@ -649,6 +729,34 @@ fn a_concrete_domain_graph_always_takes_the_full_path() {
     assert_matches_full_reclassification(&dict, &inc, "cdomain graph");
 }
 
+#[test]
+fn a_new_self_restriction_reads_the_self_links_already_derived() {
+    // `∃r.Self` is minted by the edit, but the links that put it into S(·) predate it: here
+    // {a} ⊑ ∃r.{a}, so {a} ⊑ ∃r.Self ⊑ D and E ⊑ {a} ⊑ D.
+    let mut cases = vec![(
+        "[ owl:oneOf ( :a ) ] rdfs:subClassOf [ owl:onProperty :r ; owl:hasValue :a ] .
+         :E rdfs:subClassOf [ owl:oneOf ( :a ) ] .",
+        "[ owl:onProperty :r ; owl:hasSelf true ] rdfs:subClassOf :D .",
+    )];
+    // E ⊑ ∃r.Self and r ⊑ s give E ⊑ ∃s.Self ⊑ D.
+    if cfg!(feature = "rbox") {
+        cases.push((
+            ":r rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :s .
+             :E rdfs:subClassOf [ owl:onProperty :r ; owl:hasSelf true ] .",
+            "[ owl:onProperty :s ; owl:hasSelf true ] rdfs:subClassOf :D .",
+        ));
+    }
+    for (base, edit) in cases {
+        let (dict, all) = parse(&format!("{PRE}{base}{edit}"));
+        let (start, added) = all.split_at(parse(&format!("{PRE}{base}")).1.len());
+        let mut inc = IncrementalClassifier::new(&dict, start);
+        let r = inc.apply_edits(&dict, added, &[]);
+        assert!(r.disposition.is_incremental(), "{:?}", r.disposition);
+        assert!(inc.hierarchy().is_subclass_of(iri(&dict, "E"), iri(&dict, "D")), "{base}");
+        assert_matches_full_reclassification(&dict, &inc, base);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 3. Randomized edit sequences: the fold has to survive orders no fixture author thought of.
 // ---------------------------------------------------------------------------------------------
@@ -699,9 +807,8 @@ fn stress_tbox() -> String {
 
 /// Groups the graph into EDIT UNITS: a top-level class axiom plus, transitively, every triple whose
 /// subject is a bnode only that axiom reaches. Editing whole units is what a real ontology editor
-/// does (you add or delete an axiom, not half a restriction) and it is the shape the fast path is
-/// specified for; splitting a unit across edits is exercised by the `ExistingNode` fallback tests
-/// above, and those edits still have to produce the right answer, which is asserted either way.
+/// does (you add or delete an axiom, not half a restriction). The triple-at-a-time streams split
+/// units across edits.
 fn edit_units(dict: &Dict, triples: &[[Id; 3]]) -> Vec<Vec<[Id; 3]>> {
     let sub = sub_class_of(dict);
     let equiv = vocab(dict, "http://www.w3.org/2002/07/owl#equivalentClass");
@@ -760,7 +867,7 @@ fn randomized_addition_streams_match_full_reclassification() {
             if r.disposition.is_incremental() {
                 folds += 1;
             }
-            assert_whole_unit_addition_folds(&r);
+            assert_whole_unit_edit_is_incremental(&r);
             assert_matches_full_reclassification(&dict, &inc, &format!("seed {seed} step {step}"));
         }
         // The whole graph must have been rebuilt by the stream, and the stream must actually have
@@ -770,24 +877,23 @@ fn randomized_addition_streams_match_full_reclassification() {
     }
 }
 
-/// A whole-unit addition is either a genuine no-op (a unit whose triples another unit already
-/// carried) or a fold — never a fallback: whole units never mutate a live node.
-fn assert_whole_unit_addition_folds(r: &sparq_reason_el::IncrementalReport) {
+/// Adding or retracting whole class axioms is either a genuine no-op (a unit whose triples another
+/// unit already carried) or incremental — never a full re-classification.
+fn assert_whole_unit_edit_is_incremental(r: &sparq_reason_el::IncrementalReport) {
     assert!(
         matches!(
             r.disposition,
             EditDisposition::Incremental | EditDisposition::NoOp
         ),
-        "a whole-unit addition must fold or be a no-op, got {:?}",
+        "a class-axiom edit must be incremental or a no-op, got {:?}",
         r.disposition
     );
 }
 
 #[test]
 fn randomized_add_and_retract_streams_match_full_reclassification() {
-    // Mixed streams: each step either adds a missing unit or retracts a present one. Retraction
-    // takes the full path, but the ALTERNATION is what stresses the state hygiene — a rebuild must
-    // leave the classifier able to fold again, with `mentioned` / `present` exactly rebuilt.
+    // Mixed streams: each step either adds a missing unit or retracts a present one, all of it on
+    // the live saturation.
     let (dict, all) = parse(&stress_tbox());
     let units = edit_units(&dict, &all);
 
@@ -795,8 +901,6 @@ fn randomized_add_and_retract_streams_match_full_reclassification() {
         let mut rng = Lcg(0xdead_0000 + seed);
         let mut inc = IncrementalClassifier::new(&dict, &all);
         let mut applied: Vec<bool> = vec![true; units.len()];
-        let (mut folds, mut rebuilds) = (0usize, 0usize);
-
         for step in 0..24 {
             let u = rng.below(units.len());
             let r = if applied[u] {
@@ -806,27 +910,17 @@ fn randomized_add_and_retract_streams_match_full_reclassification() {
                 applied[u] = true;
                 inc.apply_edits(&dict, &units[u], &[])
             };
-            match r.disposition {
-                EditDisposition::Incremental => folds += 1,
-                EditDisposition::Full(_) => rebuilds += 1,
-                EditDisposition::NoOp => {}
-            }
+            assert_whole_unit_edit_is_incremental(&r);
             assert_matches_full_reclassification(&dict, &inc, &format!("seed {seed} step {step}"));
         }
-        assert!(
-            folds > 0 && rebuilds > 0,
-            "seed {seed}: the stream must exercise BOTH paths (folds {folds}, rebuilds {rebuilds})"
-        );
     }
 }
 
 #[test]
 fn randomized_triple_at_a_time_streams_match_full_reclassification() {
-    // The STRONGEST form of obligation 2, and the one that does not depend on the author guessing
-    // the right edit granularity: add ONE triple at a time in random order, which routinely splits a
-    // class expression across edits and so exercises exactly the "an existing axiom's meaning
-    // changes" hazard the whitelist exists to reject. Whatever disposition each step takes, the
-    // hierarchy must equal a full re-classification of the graph built so far.
+    // The form of obligation 2 that does not depend on the author guessing the right edit
+    // granularity: add, then remove, ONE triple at a time in random order, which routinely splits a
+    // class expression across edits and so changes what existing axioms mean.
     let (dict, all) = parse(&stress_tbox());
 
     for seed in 0..10u64 {
@@ -846,5 +940,182 @@ fn randomized_triple_at_a_time_streams_match_full_reclassification() {
             );
         }
         assert_eq!(inc.triples().len(), all.len(), "seed {seed}: whole graph rebuilt");
+        for (step, &t) in order.iter().rev().enumerate() {
+            inc.apply_edits(&dict, &[], &[all[t]]);
+            assert_matches_full_reclassification(
+                &dict,
+                &inc,
+                &format!("triple removal seed {seed} step {step}"),
+            );
+        }
+        assert!(inc.triples().is_empty());
     }
+}
+
+/// A random class expression over six classes, two roles and two individuals, as Turtle.
+fn random_class(rng: &mut Lcg, depth: usize) -> String {
+    let role = ["r", "s"][rng.below(2)];
+    let ind = ["a", "b"][rng.below(2)];
+    match rng.below(if depth == 0 { 7 } else { 14 }) {
+        0..=4 => format!(":C{}", rng.below(6)),
+        5 => format!("[ owl:oneOf ( :{ind} ) ]"),
+        6 if rng.below(3) == 0 => ["owl:Thing", "owl:Nothing"][rng.below(2)].to_string(),
+        6 => format!("[ owl:onProperty :{role} ; owl:hasSelf true ]"),
+        7..=10 => {
+            let filler = random_class(rng, depth - 1);
+            format!("[ owl:onProperty :{role} ; owl:someValuesFrom {filler} ]")
+        }
+        11 => format!("[ owl:onProperty :{role} ; owl:hasValue :{ind} ]"),
+        _ => {
+            let (a, b) = (random_class(rng, depth - 1), random_class(rng, depth - 1));
+            format!("[ owl:intersectionOf ( {a} {b} ) ]")
+        }
+    }
+}
+
+#[test]
+fn dropping_the_last_self_restriction_undoes_what_it_let_through() {
+    // ∃r.Self gives :X a self-link that no rule draws once nothing mentions ∃r.Self.
+    let (dict, all) = parse(&format!(
+        "{PRE} :N owl:equivalentClass [ owl:oneOf ( :a ) ] .
+         :N rdfs:subClassOf [ owl:onProperty :r ; owl:hasValue :a ] .
+         :X rdfs:subClassOf :N .
+         [ owl:onProperty :r ; owl:someValuesFrom :X ] rdfs:subClassOf :D .
+         :P rdfs:subClassOf [ owl:onProperty :r ; owl:hasSelf true ] ."
+    ));
+    let p = iri(&dict, "P");
+    let edit: Vec<_> = all.iter().copied().filter(|t| t[0] == p).collect();
+    let mut inc = IncrementalClassifier::new(&dict, &all);
+    let r = inc.apply_edits(&dict, &[], &edit);
+    assert!(r.disposition.is_incremental());
+    assert_matches_full_reclassification(&dict, &inc, "retracted");
+    inc.apply_edits(&dict, &edit, &[]);
+    assert_matches_full_reclassification(&dict, &inc, "returned");
+}
+
+#[test]
+fn completing_and_breaking_a_list_applies_and_drops_its_axiom() {
+    // A list that owns an intersection and one that owns a property chain, both cut before the last
+    // rdf:rest. Each edit makes both lists well-formed or malformed again.
+    let (dict, all) = parse(&format!(
+        "{PRE} @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+         _:e owl:intersectionOf _:l ; rdfs:subClassOf :D .
+         _:l rdf:first :A ; rdf:rest _:m . _:m rdf:first :B , :Z ; rdf:rest rdf:nil .
+         :X rdfs:subClassOf :A , :B .
+         :t owl:propertyChainAxiom _:c .
+         _:c rdf:first :r ; rdf:rest _:d . _:d rdf:first :s , :Z ; rdf:rest rdf:nil .
+         :Y rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :X ] .
+         :X rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom :A ] .
+         [ owl:onProperty :t ; owl:someValuesFrom :A ] rdfs:subClassOf :F ."
+    ));
+    let rdf = |name: &str| {
+        vocab(
+            &dict,
+            &format!("http://www.w3.org/1999/02/22-rdf-syntax-ns#{name}"),
+        )
+    };
+    let having = |p: Id, o: Id| -> Vec<[Id; 3]> {
+        all.iter()
+            .copied()
+            .filter(|t| t[1] == p && t[2] == o)
+            .collect()
+    };
+    let ends = having(rdf("rest"), rdf("nil"));
+    let second_firsts = having(rdf("first"), iri(&dict, "Z"));
+    assert_eq!((ends.len(), second_firsts.len()), (2, 2));
+    let start: Vec<[Id; 3]> = all
+        .iter()
+        .copied()
+        .filter(|t| !ends.contains(t) && !second_firsts.contains(t))
+        .collect();
+
+    let mut inc = IncrementalClassifier::new(&dict, &start);
+    let check = |inc: &IncrementalClassifier, intact: bool, ctx: &str| {
+        let h = inc.hierarchy();
+        let below = |a, b| h.is_subclass_of(iri(&dict, a), iri(&dict, b));
+        assert_eq!(below("X", "D"), intact, "{ctx}");
+        assert_eq!(below("Y", "F"), intact && cfg!(feature = "rbox"), "{ctx}");
+        assert_matches_full_reclassification(&dict, inc, ctx);
+    };
+    check(&inc, false, "cut");
+    // An unrelated repair keeps counting the malformed lists.
+    let told = [iri(&dict, "X"), sub_class_of(&dict), iri(&dict, "B")];
+    for (added, removed) in [(&[][..], &[told][..]), (&[told], &[])] {
+        assert!(inc
+            .apply_edits(&dict, added, removed)
+            .disposition
+            .is_incremental());
+        check(&inc, false, "unrelated edit");
+    }
+    inc.apply_edits(&dict, &ends, &[]);
+    check(&inc, true, "completed");
+    inc.apply_edits(&dict, &second_firsts, &[]);
+    check(&inc, false, "second rdf:first added");
+    inc.apply_edits(&dict, &[], &second_firsts);
+    check(&inc, true, "second rdf:first retracted");
+    inc.apply_edits(&dict, &[], &ends);
+    check(&inc, false, "cut again");
+}
+
+#[test]
+fn random_tboxes_survive_every_order_of_retraction() {
+    // Small dense TBoxes, so that nominal merges, self-loops, clashes and (under `rbox`) composed
+    // links feed each other. Axioms are retracted one or two at a time, some of them return.
+    let mut derived_lost = 0;
+    for seed in 0..400u64 {
+        let mut rng = Lcg(0x4116_0000 + seed);
+        let mut ttl = format!(
+            "{PRE} :r rdfs:subPropertyOf :s . :s a owl:TransitiveProperty .
+             :r owl:propertyChainAxiom ( :s :r :s ) .\n"
+        );
+        for _ in 0..12 {
+            let (a, b) = (random_class(&mut rng, 2), random_class(&mut rng, 2));
+            let p = match rng.below(12) {
+                0 => "owl:disjointWith",
+                1 | 2 => "owl:equivalentClass",
+                _ => "rdfs:subClassOf",
+            };
+            ttl += &format!("{a} {p} {b} .\n");
+        }
+        let (dict, all) = parse(&ttl);
+        let units = edit_units(&dict, &all);
+        let mut inc = IncrementalClassifier::new(&dict, &all);
+        let mut present: Vec<usize> = (0..units.len()).collect();
+        let mut gone: Vec<usize> = Vec::new();
+        for step in 0.. {
+            if present.is_empty() {
+                break;
+            }
+            let mut removed = Vec::new();
+            for _ in 0..(1 + rng.below(2)).min(present.len()) {
+                removed.push(present.swap_remove(rng.below(present.len())));
+            }
+            let returned = if !gone.is_empty() && rng.below(3) == 0 {
+                vec![gone.swap_remove(rng.below(gone.len()))]
+            } else {
+                vec![]
+            };
+            let triples = |us: &[usize]| -> Vec<[Id; 3]> {
+                us.iter().flat_map(|&u| units[u].iter().copied()).collect()
+            };
+            // Two units can share a triple; what stays must not be removed.
+            let kept = triples(&present);
+            let mut drop = triples(&removed);
+            drop.retain(|t| !kept.contains(t));
+            let r = inc.apply_edits(&dict, &triples(&returned), &drop);
+            assert_whole_unit_edit_is_incremental(&r);
+            assert_matches_full_reclassification(
+                &dict,
+                &inc,
+                &format!("seed {seed} step {step} of\n{ttl}"),
+            );
+            derived_lost += r.reset_concepts;
+            present.extend(returned);
+            gone.extend(removed);
+        }
+    }
+    assert!(
+        derived_lost > 0,
+        "no retraction ever reached a derived subsumption"
+    );
 }

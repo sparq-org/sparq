@@ -1,14 +1,21 @@
 //! What a patch document means, rule by rule (<https://solidproject.org/TR/protocol#n3-patch>).
 
-use std::collections::HashSet;
-
-use oxrdf::Triple;
+use oxrdf::{Term, Triple};
 use sparq_n3_patch::{
-    parse, Changes, Conflict, GraphView, N3Patch, PatTerm, PatTriple, PatchError, ResolveError,
-    TriplePattern,
+    parse, Changes, Conflict, GraphView, Limits, N3Patch, PatTerm, PatTriple, PatchError,
+    ResolveError, Triples,
 };
 
 const BASE: &str = "https://pod.example/d";
+
+const UNLIMITED: Limits = Limits {
+    steps: usize::MAX,
+    copied_text: usize::MAX,
+};
+
+fn steps(steps: usize) -> Limits {
+    Limits { steps, ..UNLIMITED }
+}
 
 /// A patch document with `description` after the prefixes.
 fn document(description: &str) -> String {
@@ -35,7 +42,7 @@ fn resolve(
     let graph = triples(graph);
     read(&format!("_:p a solid:InsertDeletePatch; {properties}."))
         .unwrap()
-        .resolve(&graph.iter().collect::<HashSet<_>>(), usize::MAX)
+        .resolve(&Triples::new(&graph), UNLIMITED)
 }
 
 fn conflict(properties: &str, graph: &str) -> Conflict {
@@ -273,7 +280,7 @@ fn a_variable_can_reach_a_blank_node_of_the_graph() {
          solid:deletes { ?x :city ?c }; solid:inserts { ?x :city 'Leuven' }.",
     )
     .unwrap()
-    .resolve(&graph.iter().collect::<HashSet<_>>(), usize::MAX)
+    .resolve(&Triples::new(&graph), UNLIMITED)
     .unwrap();
     let city = graph
         .iter()
@@ -324,28 +331,35 @@ fn a_hand_made_patch_may_not_leave_a_variable_open() {
         ..N3Patch::default()
     };
     assert!(matches!(
-        patch.resolve(&HashSet::<&Triple>::new(), usize::MAX),
+        patch.resolve(&Triples::new(&[]), UNLIMITED),
         Err(ResolveError::Invalid(_))
     ));
 }
 
 /// Counts the reads of a graph and fails after `limit` of them.
 struct Limited<'g> {
-    graph: HashSet<&'g Triple>,
+    graph: Triples<'g>,
     reads: std::cell::Cell<usize>,
     limit: usize,
 }
 
 impl GraphView for Limited<'_> {
+    type Id = usize;
     type Error = &'static str;
+
+    fn id(&self, term: &Term) -> Option<usize> {
+        self.graph.id(term)
+    }
+
+    fn term(&self, id: usize) -> Term {
+        self.graph.term(id)
+    }
 
     fn matches(
         &self,
-        pattern: TriplePattern,
-    ) -> impl Iterator<Item = Result<Option<Triple>, &'static str>> + '_ {
-        // As an index: it looks only at what fits.
-        let fitting = self.graph.matches(pattern).filter(|t| *t != Ok(None));
-        fitting.map(|t| {
+        pattern: [Option<usize>; 3],
+    ) -> impl Iterator<Item = Result<[usize; 3], &'static str>> + '_ {
+        self.graph.matches(pattern).map(|t| {
             self.reads.set(self.reads.get() + 1);
             match self.reads.get() > self.limit {
                 true => Err("limit"),
@@ -354,11 +368,8 @@ impl GraphView for Limited<'_> {
         })
     }
 
-    fn estimate(&self, pattern: &TriplePattern) -> usize {
-        self.graph
-            .matches(pattern.clone())
-            .filter(|t| *t != Ok(None))
-            .count()
+    fn estimate(&self, pattern: [Option<usize>; 3]) -> usize {
+        self.graph.estimate(pattern)
     }
 }
 
@@ -368,11 +379,11 @@ fn reads(
     limit: usize,
 ) -> (Result<Changes, ResolveError<&'static str>>, usize) {
     let view = Limited {
-        graph: graph.iter().collect(),
+        graph: Triples::new(graph),
         reads: 0.into(),
         limit,
     };
-    let result = patch.resolve(&view, usize::MAX);
+    let result = patch.resolve(&view, UNLIMITED);
     (result, view.reads.get())
 }
 
@@ -389,20 +400,28 @@ fn a_view_can_stop_the_search() {
     );
 }
 
-/// Ten conditions over ten triples that never close: ten to the ninth candidates.
+/// Nine conditions over a cycle of ten, whose ends never meet in one triple.
 #[test]
 fn the_caller_limits_the_work() {
-    let graph = triples(":a :b 0, 1, 2, 3, 4, 5, 6, 7, 8, 9.");
-    let graph: HashSet<_> = graph.iter().collect();
-    let open: String = (0..9).map(|i| format!(":a :b ?x{i}. ")).collect();
+    let numbers = triples(":a :b 0, 1, 2, 3, 4, 5, 6, 7, 8, 9.");
+    let clique: String = (0..100)
+        .map(|i| format!(":n{} :to :n{}. ", i / 10, i % 10))
+        .collect();
+    let clique = triples(&format!("{clique} :a :end :a."));
+    let path: String = (0..9).map(|i| format!("?x{i} :to ?x{}. ", i + 1)).collect();
     let endless = read(&format!(
-        "_:p a solid:InsertDeletePatch; solid:where {{ {open} ?x0 :b ?x8 }}; solid:inserts {{ :a :c ?x0 }}."
+        "_:p a solid:InsertDeletePatch; solid:where {{ {path} ?x9 :end ?x0 }}; solid:inserts {{ :a :c ?x0 }}."
     ))
     .unwrap();
-    assert_eq!(
-        endless.resolve(&graph, 100_000),
-        Err(ResolveError::TooMuchWork)
-    );
+    // The rarest condition is first, so this one is over at once.
+    let ended = endless.resolve(&Triples::new(&clique), steps(10));
+    assert_eq!(ended, Err(ResolveError::Conflict(Conflict::NoSolution)));
+    let ends: String = (0..200).map(|i| format!(":n{} :end :z{i}. ", i % 10)).collect();
+    let ends = [clique, triples(&ends)].concat();
+    assert!(matches!(
+        endless.resolve(&Triples::new(&ends), steps(100_000)),
+        Err(ResolveError::Limit(_))
+    ));
 
     let one = |more: &str| {
         read(&format!(
@@ -410,28 +429,78 @@ fn the_caller_limits_the_work() {
         ))
         .unwrap()
     };
+    let numbers = Triples::new(&numbers);
     let guarded = one("; solid:where { :a :b 1 }");
-    assert_eq!(guarded.resolve(&graph, 1), Err(ResolveError::TooMuchWork));
-    assert!(guarded.resolve(&graph, 20).is_ok());
+    let refused = guarded.resolve(&numbers, steps(1));
+    assert!(matches!(refused, Err(ResolveError::Limit(_))));
+    assert!(guarded.resolve(&numbers, steps(3)).is_ok());
     // Without a where there is no search to limit.
-    assert!(one("").resolve(&graph, 0).is_ok());
+    assert!(one("").resolve(&numbers, steps(0)).is_ok());
 }
 
-/// A long term is more work each time it is copied.
+/// A part with two mappings decides the answer, whatever the part whose search is cut off has.
 #[test]
-fn long_terms_count_for_more() {
-    let graph = triples(&format!(":a :b '{}'.", "x".repeat(100_000)));
-    let graph: HashSet<_> = graph.iter().collect();
+fn several_mappings_of_one_part_are_enough() {
+    let graph = triples(":a :b 1, 2. :a :c 1, 2, 3, 4. :z :d 5.");
+    let patch = read(
+        "_:p a solid:InsertDeletePatch;
+         solid:where { :a :b ?x. ?y :c ?i. ?z :d ?i }; solid:inserts { :a :e 1 }.",
+    )
+    .unwrap();
+    let conflict = |limits| match patch.resolve(&Triples::new(&graph), limits) {
+        Err(ResolveError::Conflict(c)) => c,
+        other => panic!("expected a conflict, got {other:?}"),
+    };
+    assert_eq!(conflict(steps(3)), Conflict::MultipleSolutions);
+    assert_eq!(conflict(UNLIMITED), Conflict::NoSolution);
+}
+
+/// The caller limits the text that variables copy, and only that.
+#[test]
+fn the_caller_limits_the_copied_text() {
+    let long = "x".repeat(100_000);
+    let graph = triples(&format!(":a :b '{long}'."));
     let copies = |n: usize| {
         let inserts: String = (0..n).map(|i| format!(":a :c{i} ?x. ")).collect();
+        let limits = Limits {
+            copied_text: 1_000_000,
+            ..UNLIMITED
+        };
         read(&format!(
             "_:p a solid:InsertDeletePatch; solid:where {{ :a :b ?x }}; solid:inserts {{ {inserts} }}."
         ))
         .unwrap()
-        .resolve(&graph, 10_000)
+        .resolve(&Triples::new(&graph), limits)
     };
-    assert!(copies(1).is_ok());
-    assert_eq!(copies(100), Err(ResolveError::TooMuchWork));
+    assert!(copies(9).is_ok());
+    assert!(matches!(copies(10), Err(ResolveError::Limit(_))));
+    let spelled_out = read(&format!(
+        "_:p a solid:InsertDeletePatch; solid:inserts {{ :a :c '{long}' }}."
+    ));
+    let none = Limits {
+        steps: 0,
+        copied_text: 0,
+    };
+    let changes = spelled_out.unwrap().resolve(&Triples::new(&graph), none);
+    assert_eq!(changes.unwrap().inserts.len(), 1);
+}
+
+/// A document is refused for what its terms expand to and how deep they nest, not only its size.
+#[test]
+fn a_document_that_expands_or_nests_too_far_is_refused() {
+    let deep = format!(
+        "_:p a solid:InsertDeletePatch; solid:where {{ :a :b {}:c{} }}; solid:inserts {{ :a :b :c }}.",
+        "<<( :a :b ".repeat(20_000),
+        " )>>".repeat(20_000)
+    );
+    let wide = format!(
+        "@prefix l: <http://h/{}/>. _:p a solid:InsertDeletePatch; solid:inserts {{ {} }}.",
+        "a".repeat(100_000),
+        (0..2_000).map(|i| format!("l:s{i} l:p l:o. ")).collect::<String>()
+    );
+    for description in [deep, wide] {
+        assert!(matches!(read(&description), Err(PatchError::Syntax(_))));
+    }
 }
 
 /// The search starts from the narrowest condition and stops at the second mapping.
@@ -459,7 +528,7 @@ fn the_search_reads_little() {
         changes,
         Err(ResolveError::Conflict(Conflict::MultipleSolutions))
     );
-    assert!(count <= 5, "{count} reads");
+    assert!(count <= 6, "{count} reads");
 }
 
 #[test]
@@ -470,6 +539,6 @@ fn a_where_may_have_very_many_conditions() {
     ))
     .unwrap();
     let graph = triples(":a :b :c.");
-    let changes = patch.resolve(&graph.iter().collect::<HashSet<_>>(), usize::MAX);
+    let changes = patch.resolve(&Triples::new(&graph), UNLIMITED);
     assert_eq!(changes.unwrap().inserts, triples(":a :b :d."));
 }

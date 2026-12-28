@@ -362,8 +362,12 @@ spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 <!-- sq-7d3dj.34.2 -->
 **SELECT-JSON streams (TTFB).** For `application/sparql-results+json` SELECT requests, a
 blocking worker feeds a bounded channel so headers and early solutions can arrive during
-serialisation. After admission, bounded in-memory index lookups can also prove a required
-star join empty and return the same buffered JSON inline. The streamed body is
+serialisation. After admission, a plain `SELECT` or `ASK` over one basic graph pattern whose
+join fits a small fixed work cap skips the worker and is answered from the in-memory indexes with
+the same buffered response. Without `ORDER BY` its rows can come in another order than the
+worker's. Filters, modifiers, datasets, triple terms, pending updates and mapped or compressed
+indexes always use the worker. Row or byte limits do too, except that an `ASK` for one triple of
+IRIs is a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
@@ -535,7 +539,8 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > read with `Accept: application/ld+json` is served as the engine's *flattened* JSON-LD (a
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
-> JSON-LD parser. Toggleable off via `--no-default-features --features server`: then
+> JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
+> definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
 > `application/ld+json` is unrecognised — an `Accept` for it falls back to a supported graph format
 > (never a 406 — the endpoint always has a representation), and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. What is default-on now: JSON-LD parse + serialise
@@ -712,9 +717,17 @@ curl -H 'Accept: application/ld+json' http://127.0.0.1:3030/sparql/graph?default
 # WRITE (sq-gxsj): body is RDF, format by Content-Type
 #   (turtle | n-triples | n-quads | trig | application/rdf+xml sq-rt6v
 #    | application/ld+json with `--features jsonld` sq-oy1f.1)
+# A body in any RDF syntax, or a SPARQL request, that expands to far more text than was sent is a 400:
+# XML entities, or one long prefix, namespace, base or subject used many times, or prefixes and bases
+# that each extend the one before. So is one that nests RDF 1.2 triple terms more than 128 deep, and
+# RDF/XML with more than 1,000 attributes on an element, more than 1,000 namespace declarations in
+# scope (fewer if a large document uses them throughout) or elements more than 2,048 deep.
 # PUT = REPLACE graph contents (201 if created, 204 if replaced):
 curl -X PUT 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: text/turtle' --data '<http://ex/s> <http://ex/p> <http://ex/o> .'
+# JSON-LD is a 400 if it takes far more memory or time to expand than its size warrants, or has
+# `@list` or `@set` directly inside a term whose `@container` is `@graph`, or a `@context` that puts a
+# keyword together from parts, such as `"@vocab": "@"`.
 # POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph:
 curl -X POST 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/n-triples' --data '<http://ex/s2> <http://ex/p> <http://ex/o2> .'

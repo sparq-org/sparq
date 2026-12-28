@@ -6,10 +6,11 @@ use std::fmt;
 
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Term, Triple, Variable};
 use oxttl::n3::{N3Parser, N3Quad, N3Term};
+use sparq_jsonld::rdf_text::{check_n3, TextBudget};
 
 mod solve;
 
-pub use solve::{Changes, Conflict, GraphView, ResolveError, TriplePattern};
+pub use solve::{Changes, Conflict, GraphView, Limits, ResolveError, Triples};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const SOLID_PATCH: &str = "http://www.w3.org/ns/solid/terms#Patch";
@@ -69,7 +70,8 @@ pub struct N3Patch {
 pub enum PatchError {
     /// The base IRI is not one.
     BaseIri(String),
-    /// The document is not N3. The detail can quote the document.
+    /// The document is not N3, or its terms expand or nest too far for its size. The detail can
+    /// quote the document.
     Syntax(String),
     /// The document breaks a rule for patches. The text is fixed: it never quotes the document.
     Invalid(&'static str),
@@ -104,10 +106,15 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
     }
     // The parser names each `{ … }` with a blank node of its own and gives the triples inside it
     // that graph name. The description of the patch is in the default graph.
-    let quads = parser
-        .for_slice(document)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| PatchError::Syntax(e.to_string()))?;
+    let refused = |e: &str| PatchError::Syntax(e.to_owned());
+    check_n3(document, base.map_or(0, str::len)).map_err(refused)?;
+    let mut budget = TextBudget::for_document(document.len());
+    let mut quads = Vec::new();
+    for quad in parser.for_slice(document) {
+        let quad = quad.map_err(|e| PatchError::Syntax(e.to_string()))?;
+        budget.count(&quad).map_err(refused)?;
+        quads.push(quad);
+    }
 
     let mut patch: Option<&N3Term> = None;
     let mut typed = false;

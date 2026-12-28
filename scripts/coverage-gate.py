@@ -93,12 +93,12 @@
 import argparse, json, math, os, subprocess, sys
 
 if __spec__ and __spec__.parent:
-    from .lib import ratchet
+    from .lib import bot_issues, ratchet
 else:
     # Isolated interpreters and file loaders can omit the script directory.
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     try:
-        from lib import ratchet
+        from lib import bot_issues, ratchet
     finally:
         sys.path.pop(0)
 
@@ -440,9 +440,9 @@ def advance_block_verdict(advances, alarm_open):
     return 0
 
 
-# The lane token the demoted-lane filer files the post-merge coverage alarm under
-# (scripts/ci-file-demoted-lane-failure.py --lane); the alarm issue title is
-# "[demoted-lane] lane=<lane>: full-form CI run failed".
+# The post-merge coverage alarm is the open issue the workflow token filed with the title
+# "[demoted-lane] lane=<lane>: ...". No workflow files it or passes --check-advance-allowed
+# today: coverage runs in ci.yml, whose failures nightly-alerts.yml reports.
 COVERAGE_ALARM_LANE = "coverage-ratchet-main"
 
 
@@ -450,23 +450,15 @@ def open_alarm_issue_state(lane=COVERAGE_ALARM_LANE, log=print):
     """sq-6vshe.17: probe GitHub for an OPEN post-merge coverage alarm issue.
 
     Returns True (an open alarm exists), False (none), or None (the probe could not run —
-    the caller FAILS OPEN). Matches the filer's own dedupe query + title contract exactly
-    (scripts/ci-file-demoted-lane-failure.py find_open_issue), so the two cannot drift on
-    which issue counts as "the alarm"."""
-    marker = "[demoted-lane]"
+    the caller FAILS OPEN)."""
     try:
-        r = subprocess.run(
-            ["gh", "issue", "list", "--state", "open",
-             "--search", f'in:title "{marker} lane={lane}"',
-             "--json", "number,title", "--limit", "10"],
-            capture_output=True, text=True, timeout=120, check=True)
-        items = json.loads(r.stdout or "[]")
-    except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as e:
+        items = bot_issues.open_bot_issues()
+    except (subprocess.SubprocessError, OSError, KeyError, json.JSONDecodeError) as e:
         log(f"  note: could not probe the post-merge coverage alarm ({e}) — fail-OPEN")
         return None
     for item in items:
-        title = item.get("title", "")
-        if marker in title and f"lane={lane}" in title:
+        title = item["title"]
+        if title.startswith(f"[demoted-lane] lane={lane}:"):
             log(f"  OPEN post-merge coverage alarm: issue #{item['number']} — {title}")
             return True
     return False

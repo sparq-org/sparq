@@ -1,89 +1,184 @@
 //! Finds the one variable mapping of a patch and makes its triples concrete.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
-use std::hash::BuildHasher;
+use std::hash::Hash;
+use std::ops::Range;
 
-use oxrdf::{NamedOrBlankNode, Term, Triple};
+use oxrdf::{Term, TermRef, Triple};
 
 use crate::{triple, N3Patch, PatTerm, PatTriple};
 
-/// What to look for in a graph: `None` fits any term.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TriplePattern {
-    /// The subject.
-    pub subject: Option<Term>,
-    /// The predicate.
-    pub predicate: Option<Term>,
-    /// The object.
-    pub object: Option<Term>,
-}
-
 /// The target graph, as [`N3Patch::resolve`] reads it. It must not change meanwhile.
+///
+/// The search works on the graph's own numbers for its terms, so it copies no text.
 pub trait GraphView {
+    /// The graph's name for a term. Two are equal exactly when their terms are.
+    type Id: Copy + Eq + Hash;
     /// Why a read failed.
     type Error;
 
-    /// The triples that fit `pattern`, each once, with a `None` for every other triple the view
-    /// looks at on the way, so that [`N3Patch::resolve`] can count the work. A term in a
-    /// position RDF does not allow it in fits nothing.
+    /// The id of `term`; `None` only when no triple of the graph has the term.
+    fn id(&self, term: &Term) -> Option<Self::Id>;
+
+    /// The term of an id this view gave out.
+    fn term(&self, id: Self::Id) -> Term;
+
+    /// The triples (subject, predicate, object) that fit `pattern`, each once. `None` fits any
+    /// term.
     fn matches(
         &self,
-        pattern: TriplePattern,
-    ) -> impl Iterator<Item = Result<Option<Triple>, Self::Error>> + '_;
+        pattern: [Option<Self::Id>; 3],
+    ) -> impl Iterator<Item = Result<[Self::Id; 3], Self::Error>> + '_;
 
-    /// About how many triples fit `pattern`. Conditions with fewer are tried first, so a wrong
-    /// answer costs time, never a wrong result.
-    fn estimate(&self, pattern: &TriplePattern) -> usize;
+    /// About how many triples fit `pattern`: zero only when none does. Conditions with fewer are
+    /// tried first, so any other wrong answer costs time, never a wrong result.
+    fn estimate(&self, pattern: [Option<Self::Id>; 3]) -> usize;
+
+    /// Whether the graph has `triple`.
+    fn contains(&self, triple: &Triple) -> Result<bool, Self::Error> {
+        let ids = [
+            self.id(&triple.subject.clone().into()),
+            self.id(&triple.predicate.clone().into()),
+            self.id(&triple.object),
+        ];
+        if ids.contains(&None) {
+            return Ok(false);
+        }
+        let found = self.matches(ids).next().transpose()?;
+        Ok(found.is_some())
+    }
 }
 
-/// A set of triples in memory. Every pattern with an open position reads the whole set.
-impl<S: BuildHasher> GraphView for HashSet<&Triple, S> {
+/// The triples of a document in memory, as a [`GraphView`]. What a patch does not need is not
+/// built: one without conditions costs no index.
+pub struct Triples<'a> {
+    triples: &'a [Triple],
+    index: OnceCell<Index<'a>>,
+    set: OnceCell<HashSet<&'a Triple>>,
+}
+
+impl<'a> Triples<'a> {
+    /// A view of `triples`. One that is there twice counts once.
+    pub fn new(triples: &'a [Triple]) -> Self {
+        Self {
+            triples,
+            index: OnceCell::new(),
+            set: OnceCell::new(),
+        }
+    }
+
+    fn index(&self) -> &Index<'a> {
+        self.index.get_or_init(|| Index::new(self.triples))
+    }
+}
+
+/// The triples of a graph as numbers, sorted in three orders. Whichever positions of a pattern are
+/// bound, they lead one of the orders, so its matches are one range of that order.
+struct Index<'a> {
+    rows: [Vec<[usize; 3]>; 3],
+    terms: Vec<TermRef<'a>>,
+    ids: HashMap<TermRef<'a>, usize>,
+}
+
+/// The position of a triple (subject, predicate, object) that each column of an order holds.
+const ORDERS: [[usize; 3]; 3] = [[0, 1, 2], [1, 2, 0], [2, 0, 1]];
+
+impl<'a> Index<'a> {
+    fn new(graph: &'a [Triple]) -> Self {
+        let mut terms = Vec::new();
+        let mut ids = HashMap::new();
+        let mut number = |term| {
+            *ids.entry(term).or_insert_with(|| {
+                terms.push(term);
+                terms.len() - 1
+            })
+        };
+        let triples: Vec<[usize; 3]> = graph
+            .iter()
+            .map(|t| {
+                [
+                    number(t.subject.as_ref().into()),
+                    number(t.predicate.as_ref().into()),
+                    number(t.object.as_ref()),
+                ]
+            })
+            .collect();
+        let rows = ORDERS.map(|order| {
+            let mut rows: Vec<[usize; 3]> = triples.iter().map(|t| order.map(|at| t[at])).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        });
+        Self { rows, terms, ids }
+    }
+
+    /// The order that `pattern`'s bound positions lead, and its rows that fit.
+    fn fitting(&self, pattern: [Option<usize>; 3]) -> (usize, Range<usize>) {
+        let bound = pattern.iter().flatten().count();
+        let order = ORDERS
+            .iter()
+            .position(|order| order[..bound].iter().all(|&at| pattern[at].is_some()))
+            .expect("some order leads with any set of positions");
+        let key = ORDERS[order].map(|at| pattern[at].unwrap_or_default());
+        let rows = &self.rows[order];
+        let start = rows.partition_point(|row| row[..bound] < key[..bound]);
+        let len = rows[start..].partition_point(|row| row[..bound] == key[..bound]);
+        (order, start..start + len)
+    }
+}
+
+impl GraphView for Triples<'_> {
+    type Id = usize;
     type Error = Infallible;
+
+    fn id(&self, term: &Term) -> Option<usize> {
+        self.index().ids.get(&term.as_ref()).copied()
+    }
+
+    fn term(&self, id: usize) -> Term {
+        self.index().terms[id].into_owned()
+    }
 
     fn matches(
         &self,
-        pattern: TriplePattern,
-    ) -> impl Iterator<Item = Result<Option<Triple>, Infallible>> + '_ {
-        let (one, scan) = match pattern {
-            TriplePattern {
-                subject: Some(s),
-                predicate: Some(p),
-                object: Some(o),
-            } => {
-                let one = triple(s, p, o).ok().and_then(|t| self.get(&t).copied());
-                (one, None)
+        pattern: [Option<usize>; 3],
+    ) -> impl Iterator<Item = Result<[usize; 3], Infallible>> + '_ {
+        let index = self.index();
+        let (order, rows) = index.fitting(pattern);
+        rows.map(move |row| {
+            let mut triple = [0; 3];
+            for (at, id) in ORDERS[order].into_iter().zip(index.rows[order][row]) {
+                triple[at] = id;
             }
-            open => (None, Some(open)),
-        };
-        let scan = scan.into_iter().flat_map(|p| {
-            self.iter().map(move |&t| {
-                let fits = p.object.as_ref().is_none_or(|o| *o == t.object)
-                    && p.predicate
-                        .as_ref()
-                        .is_none_or(|p| matches!(p, Term::NamedNode(n) if *n == t.predicate))
-                    && p.subject.as_ref().is_none_or(|s| match (s, &t.subject) {
-                        (Term::NamedNode(s), NamedOrBlankNode::NamedNode(n)) => s == n,
-                        (Term::BlankNode(s), NamedOrBlankNode::BlankNode(b)) => s == b,
-                        _ => false,
-                    });
-                fits.then_some(t)
-            })
-        });
-        one.map(Some)
-            .into_iter()
-            .chain(scan)
-            .map(|t| Ok(t.cloned()))
+            Ok(triple)
+        })
     }
 
-    fn estimate(&self, pattern: &TriplePattern) -> usize {
-        // Nothing is indexed: more open positions, more matches.
-        [&pattern.subject, &pattern.predicate, &pattern.object]
-            .iter()
-            .filter(|t| t.is_none())
-            .count()
+    fn estimate(&self, pattern: [Option<usize>; 3]) -> usize {
+        self.index().fitting(pattern).1.len()
     }
+
+    fn contains(&self, triple: &Triple) -> Result<bool, Infallible> {
+        let set = self.set.get_or_init(|| self.triples.iter().collect());
+        Ok(set.contains(triple))
+    }
+}
+
+/// How much [`N3Patch::resolve`] may do. Matching a graph pattern takes exponential time in the
+/// worst case, and one variable can put a long literal into any number of triples, so a server that
+/// takes patches from others needs both limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The steps the search may take. Each looks at one triple, or ends the matches of one
+    /// condition.
+    pub steps: usize,
+    /// The bytes of text that variables may put into the deletes and inserts, all uses together.
+    /// What the document spells out in full is not counted.
+    pub copied_text: usize,
 }
 
 /// The concrete triples of a patch. Delete first, then insert.
@@ -127,122 +222,35 @@ pub enum ResolveError<E> {
     Conflict(Conflict),
     /// The mapping makes something that is not a triple, such as a literal subject.
     Invalid(&'static str),
-    /// The caller's limit on the work was reached first.
-    TooMuchWork,
+    /// One of the caller's [`Limits`] was reached first. The text says which.
+    Limit(&'static str),
     /// The graph could not be read.
     Graph(E),
 }
 
-type Bindings = Vec<Option<Term>>;
-
-/// A pattern position with its variable, if it is one, numbered.
-enum Slot<'p> {
-    Fixed(&'p Term),
-    Variable(usize),
-}
-
-impl Slot<'_> {
-    fn get(&self, bindings: &Bindings) -> Option<Term> {
-        match self {
-            Slot::Fixed(t) => Some((*t).clone()),
-            Slot::Variable(i) => bindings[*i].clone(),
-        }
-    }
-}
-
-struct Slots<'p>(HashMap<&'p PatTerm, usize>);
-
-impl<'p> Slots<'p> {
-    /// The positions of a condition, numbering each new variable.
-    fn number(&mut self, pattern: &'p PatTriple) -> [Slot<'p>; 3] {
-        pattern.terms().map(|term| match term {
-            PatTerm::Term(t) => Slot::Fixed(t),
-            variable => {
-                let next = self.0.len();
-                Slot::Variable(*self.0.entry(variable).or_insert(next))
-            }
-        })
-    }
-
-    fn instantiate(
-        &self,
-        template: &PatTriple,
-        bindings: &Bindings,
-    ) -> Result<Triple, &'static str> {
-        let value = |term: &PatTerm| match term {
-            PatTerm::Term(t) => Ok(t.clone()),
-            variable => self
-                .0
-                .get(variable)
-                .and_then(|i| bindings[*i].clone())
-                .ok_or("a variable in a template was not bound by solid:where"),
-        };
-        let [subject, predicate, object] = template.terms().map(value);
-        triple(subject?, predicate?, object?)
-    }
-}
-
-fn pattern<E>(
-    slots: &[Slot<'_>; 3],
-    bindings: &Bindings,
-    steps: &mut Steps,
-) -> Result<TriplePattern, ResolveError<E>> {
-    let terms = slots.each_ref().map(|s| s.get(bindings));
-    steps.take(terms.iter().flatten().map(term_len).sum())?;
-    let [subject, predicate, object] = terms;
-    Ok(TriplePattern {
-        subject,
-        predicate,
-        object,
-    })
-}
+const TOO_MUCH_WORK: &str =
+    "the solid:where clause takes too much work to match against the target graph";
+const TOO_MUCH_TEXT: &str = "the patch copies too much text from the target graph";
 
 impl N3Patch {
     /// The concrete deletes and inserts of this patch for `graph`: the conditions must have
     /// exactly one variable mapping, and the graph must have every triple to delete.
     ///
-    /// Joining the conditions can take time exponential in their number, and filling many templates
-    /// from one long literal can take much memory, so a server that takes patches from others needs
-    /// a limit. Both together may take `max_steps` steps: one for each triple or condition looked
-    /// at and each triple filled in, and more for long terms. What the document spells out in full
-    /// is not counted.
+    /// Past one of the `limits` the answer is [`ResolveError::Limit`], since whether there is
+    /// exactly one mapping is then not known.
     pub fn resolve<G: GraphView + ?Sized>(
         &self,
         graph: &G,
-        max_steps: usize,
+        limits: Limits,
     ) -> Result<Changes, ResolveError<G::Error>> {
-        let mut steps = Steps(max_steps);
-        let mut slots = Slots(HashMap::new());
-        let conditions: Vec<_> = self.conditions.iter().map(|c| slots.number(c)).collect();
-        let bindings = solve(&conditions, slots.0.len(), graph, &mut steps)?;
-        let mut concrete = |template: &[PatTriple]| -> Result<Vec<_>, _> {
-            let fill = |pattern: &PatTriple| {
-                let t = slots
-                    .instantiate(pattern, &bindings)
-                    .map_err(ResolveError::Invalid)?;
-                if !pattern
-                    .terms()
-                    .iter()
-                    .all(|t| matches!(t, PatTerm::Term(_)))
-                {
-                    steps.take(triple_len(&t))?;
-                }
-                Ok(t)
-            };
-            template.iter().map(fill).collect()
-        };
+        let mapping = solve(&self.conditions, graph, limits.steps)?;
+        let mut text = limits.copied_text;
         let changes = Changes {
-            deletes: concrete(&self.deletes)?,
-            inserts: concrete(&self.inserts)?,
+            deletes: fill(&self.deletes, graph, &mapping, &mut text)?,
+            inserts: fill(&self.inserts, graph, &mapping, &mut text)?,
         };
         for delete in &changes.deletes {
-            let whole = TriplePattern {
-                subject: Some(delete.subject.clone().into()),
-                predicate: Some(delete.predicate.clone().into()),
-                object: Some(delete.object.clone()),
-            };
-            let found = graph.matches(whole).find_map(Result::transpose);
-            if found.transpose().map_err(ResolveError::Graph)?.is_none() {
+            if !graph.contains(delete).map_err(ResolveError::Graph)? {
                 return Err(ResolveError::Conflict(Conflict::MissingDelete));
             }
         }
@@ -250,139 +258,280 @@ impl N3Patch {
     }
 }
 
-/// How much more work may be done.
-struct Steps(usize);
+/// The term each variable of the conditions stands for, by its id: a term is only written out where
+/// a template uses it.
+type Mapping<'p, I> = HashMap<&'p PatTerm, I>;
 
-/// This much text to copy is one more step.
-const BYTES_PER_STEP: usize = 64;
-
-impl Steps {
-    fn take<E>(&mut self, copied: usize) -> Result<(), ResolveError<E>> {
-        let cost = 1 + copied / BYTES_PER_STEP;
-        self.0 = self.0.checked_sub(cost).ok_or(ResolveError::TooMuchWork)?;
-        Ok(())
-    }
-
-    /// The next triple that fits.
-    fn next<E>(
-        &mut self,
-        matches: &mut impl Iterator<Item = Result<Option<Triple>, E>>,
-    ) -> Result<Option<Triple>, ResolveError<E>> {
-        for looked_at in matches {
-            let fits = looked_at.map_err(ResolveError::Graph)?;
-            self.take(fits.as_ref().map_or(0, triple_len))?;
-            if fits.is_some() {
-                return Ok(fits);
-            }
-        }
-        Ok(None)
-    }
-}
-
-fn triple_len(t: &Triple) -> usize {
-    let subject = match &t.subject {
-        NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
-        NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
-    };
-    subject + t.predicate.as_str().len() + term_len(&t.object)
-}
-
-fn term_len(term: &Term) -> usize {
-    match term {
-        Term::NamedNode(n) => n.as_str().len(),
-        Term::BlankNode(b) => b.as_str().len(),
-        Term::Literal(l) => l.value().len(),
-        Term::Triple(t) => triple_len(t),
-    }
-}
-
-/// How many of the conditions still open are compared to pick the next one. It bounds that choice
-/// for a patch with very many conditions; ordinary patches have a handful.
-const LOOKAHEAD: usize = 16;
-
-/// The bindings of the only solution of `conditions`: a backtracking join that takes the condition
-/// with the fewest matches next and stops at a second solution. The search state is on the heap,
-/// one entry a condition.
-fn solve<G: GraphView + ?Sized>(
-    conditions: &[[Slot<'_>; 3]],
-    variables: usize,
+/// The triples of a template. `text` is what is left of [`Limits::copied_text`].
+fn fill<G: GraphView + ?Sized>(
+    template: &[PatTriple],
     graph: &G,
-    steps: &mut Steps,
-) -> Result<Bindings, ResolveError<G::Error>> {
-    let mut bindings: Bindings = vec![None; variables];
-    if conditions.is_empty() {
-        return Ok(bindings);
-    }
-    // `order[..stack.len()]` are the conditions the stack holds matches of; the rest are open.
-    let mut order: Vec<usize> = (0..conditions.len()).collect();
-    // The variables in the order they were bound, to undo.
-    let mut bound: Vec<usize> = Vec::new();
-    let mut found: Option<Bindings> = None;
+    mapping: &Mapping<'_, G::Id>,
+    text: &mut usize,
+) -> Result<Vec<Triple>, ResolveError<G::Error>> {
+    let mut value = |term: &PatTerm| match term {
+        PatTerm::Term(t) => Ok(t.clone()),
+        variable => {
+            let id = mapping.get(variable).ok_or(ResolveError::Invalid(
+                "a variable in a template was not bound by solid:where",
+            ))?;
+            let t = graph.term(*id);
+            *text = text
+                .checked_sub(term_text(t.as_ref()))
+                .ok_or(ResolveError::Limit(TOO_MUCH_TEXT))?;
+            Ok(t)
+        }
+    };
+    template
+        .iter()
+        .map(|t| {
+            let (s, p, o) = (value(&t.subject)?, value(&t.predicate)?, value(&t.object)?);
+            triple(s, p, o).map_err(ResolveError::Invalid)
+        })
+        .collect()
+}
 
-    let open = |order: &mut [usize], depth: usize, bindings: &Bindings, steps: &mut Steps| {
-        let mut best = (depth, pattern(&conditions[order[depth]], bindings, steps)?);
-        if order.len() - depth > 1 {
-            let mut fewest = graph.estimate(&best.1);
-            let window = order.len().min(depth + LOOKAHEAD);
-            for (i, &condition) in order[..window].iter().enumerate().skip(depth + 1) {
-                if fewest == 0 {
-                    break;
-                }
-                let candidate = pattern(&conditions[condition], bindings, steps)?;
-                let matches = graph.estimate(&candidate);
-                if matches < fewest {
-                    fewest = matches;
-                    best = (i, candidate);
+/// The length of the text in `t`.
+fn triple_text(t: &Triple) -> usize {
+    term_text(t.subject.as_ref().into()) + t.predicate.as_str().len() + term_text(t.object.as_ref())
+}
+
+fn term_text(t: TermRef<'_>) -> usize {
+    match t {
+        TermRef::NamedNode(n) => n.as_str().len(),
+        TermRef::BlankNode(b) => b.as_str().len(),
+        TermRef::Literal(l) => {
+            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+        }
+        TermRef::Triple(t) => triple_text(t),
+    }
+}
+
+// --- the search --------------------------------------------------------------------------------
+
+/// The only mapping of the variables of `conditions` under which every one of them is in `graph`.
+///
+/// What keeps the search short in practice: equal conditions count once, conditions that share no
+/// variable are solved apart (their numbers of mappings multiply), each part starts from its
+/// rarest condition and goes on to the most bound one, and a part's second mapping ends its search.
+/// Nothing here recurses.
+fn solve<'p, G: GraphView + ?Sized>(
+    conditions: &'p [PatTriple],
+    graph: &G,
+    mut steps: usize,
+) -> Result<Mapping<'p, G::Id>, ResolveError<G::Error>> {
+    let none = || ResolveError::Conflict(Conflict::NoSolution);
+    // The conditions in ids. A term the graph does not have fits nothing.
+    let mut variables: HashMap<&PatTerm, usize> = HashMap::new();
+    let mut slot = |term: &'p PatTerm| match term {
+        PatTerm::Term(t) => graph.id(t).map(Slot::Term),
+        variable => {
+            let next = variables.len();
+            Some(Slot::Var(*variables.entry(variable).or_insert(next)))
+        }
+    };
+    let mut distinct = HashSet::new();
+    let mut patterns = Vec::new();
+    for condition in conditions {
+        let [Some(s), Some(p), Some(o)] = condition.terms().map(&mut slot) else {
+            return Err(none());
+        };
+        if distinct.insert([s, p, o]) {
+            patterns.push([s, p, o]);
+        }
+    }
+
+    let plan = Plan::new(patterns, variables.len(), graph);
+    if plan.counts.contains(&0) {
+        return Err(none());
+    }
+    let mut values = vec![None; variables.len()];
+    let mut mapping = vec![None; variables.len()];
+    let mut several = false;
+    for part in plan.parts() {
+        match search(&part, graph, &mut values, &mut mapping, &mut steps) {
+            Ok(0) => return Err(none()),
+            Ok(1) => {}
+            Ok(_) => several = true,
+            // None or several, whatever this part would have given: the patch is refused as both
+            // are.
+            Err(ResolveError::Limit(_)) if several => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if several {
+        return Err(ResolveError::Conflict(Conflict::MultipleSolutions));
+    }
+    Ok(variables
+        .into_iter()
+        .filter_map(|(name, v)| Some((name, mapping[v]?)))
+        .collect())
+}
+
+/// A term of a condition: a term of the graph by its id, or a variable by its number.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot<I> {
+    Term(I),
+    Var(usize),
+}
+
+/// The matching of one condition, once the steps before it have bound their variables.
+struct Step<I> {
+    pattern: [Slot<I>; 3],
+    /// Whether each position is bound by then.
+    bound: [bool; 3],
+}
+
+impl<I: Copy + Eq> Step<I> {
+    /// What to look for, given the variables bound before.
+    fn lookup(&self, values: &[Option<I>]) -> [Option<I>; 3] {
+        std::array::from_fn(|at| match self.pattern[at] {
+            _ if !self.bound[at] => None,
+            Slot::Term(id) => Some(id),
+            Slot::Var(v) => values[v],
+        })
+    }
+
+    /// Bind the variables this step meets first to the terms of `row`. False if one of them is
+    /// there twice and the terms differ.
+    fn bind(&self, row: [I; 3], values: &mut [Option<I>]) -> bool {
+        for (at, id) in row.into_iter().enumerate().filter(|&(at, _)| !self.bound[at]) {
+            let Slot::Var(v) = self.pattern[at] else {
+                continue;
+            };
+            let met = (0..at).any(|b| !self.bound[b] && self.pattern[b] == self.pattern[at]);
+            if !met {
+                values[v] = Some(id);
+            } else if values[v] != Some(id) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The conditions, to be put into an order of matching.
+struct Plan<I> {
+    patterns: Vec<[Slot<I>; 3]>,
+    /// About how many triples fit each condition on its own.
+    counts: Vec<usize>,
+    /// The conditions each variable is in.
+    uses: Vec<Vec<usize>>,
+}
+
+impl<I: Copy + Eq + Hash> Plan<I> {
+    fn new<G>(patterns: Vec<[Slot<I>; 3]>, variables: usize, graph: &G) -> Self
+    where
+        G: GraphView<Id = I> + ?Sized,
+    {
+        let mut uses = vec![Vec::new(); variables];
+        let mut counts = Vec::with_capacity(patterns.len());
+        for (i, pattern) in patterns.iter().enumerate() {
+            counts.push(graph.estimate(pattern.map(|slot| match slot {
+                Slot::Term(id) => Some(id),
+                Slot::Var(_) => None,
+            })));
+            for (at, slot) in pattern.iter().enumerate() {
+                if let Slot::Var(v) = *slot {
+                    if !pattern[..at].contains(slot) {
+                        uses[v].push(i);
+                    }
                 }
             }
         }
-        order.swap(depth, best.0);
-        Ok(graph.matches(best.1))
-    };
-
-    let mut stack = vec![(0, open(&mut order, 0, &bindings, steps)?)];
-    while let Some((before, matches)) = stack.last_mut() {
-        for variable in bound.drain(*before..) {
-            bindings[variable] = None;
+        Self {
+            patterns,
+            counts,
+            uses,
         }
-        let Some(t) = steps.next(matches)? else {
-            stack.pop();
+    }
+
+    /// The steps of each part, the parts with the fewest first. Conditions that share a variable,
+    /// directly or through others, are in one part.
+    fn parts(&self) -> Vec<Vec<Step<I>>> {
+        let mut rarest: Vec<usize> = (0..self.patterns.len()).collect();
+        rarest.sort_by_key(|&i| self.counts[i]);
+        let mut placed = vec![false; self.patterns.len()];
+        let mut bound = vec![false; self.uses.len()];
+        let is_bound = |bound: &[bool], slot| match slot {
+            Slot::Term(_) => true,
+            Slot::Var(v) => bound[v],
+        };
+        let mut parts = Vec::new();
+        for start in rarest {
+            // The next condition is the one with the fewest free slots, and of those the rarest.
+            // One is queued again whenever a variable of it is bound, so its first entry is its
+            // latest.
+            let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
+            let mut steps = Vec::new();
+            while let Some(Reverse((_, _, next))) = queue.pop() {
+                if std::mem::replace(&mut placed[next], true) {
+                    continue;
+                }
+                let pattern = self.patterns[next];
+                steps.push(Step {
+                    pattern,
+                    bound: pattern.map(|slot| is_bound(&bound, slot)),
+                });
+                for slot in pattern {
+                    let Slot::Var(v) = slot else { continue };
+                    if std::mem::replace(&mut bound[v], true) {
+                        continue;
+                    }
+                    for &i in self.uses[v].iter().filter(|&&i| !placed[i]) {
+                        let slots = self.patterns[i].iter();
+                        let free = slots.filter(|&&slot| !is_bound(&bound, slot)).count();
+                        queue.push(Reverse((free, self.counts[i], i)));
+                    }
+                }
+            }
+            if !steps.is_empty() {
+                parts.push(steps);
+            }
+        }
+        parts.sort_by_key(Vec::len);
+        parts
+    }
+}
+
+/// Count the mappings of one part, up to two, and put the first in `mapping`. `left` is what is
+/// left of [`Limits::steps`].
+fn search<G: GraphView + ?Sized>(
+    steps: &[Step<G::Id>],
+    graph: &G,
+    values: &mut [Option<G::Id>],
+    mapping: &mut [Option<G::Id>],
+    left: &mut usize,
+) -> Result<usize, ResolveError<G::Error>> {
+    let mut found = 0;
+    // The matches left to try for each of the steps taken.
+    let mut open = vec![graph.matches(steps[0].lookup(values))];
+    while let Some(rows) = open.last_mut() {
+        *left = left
+            .checked_sub(1)
+            .ok_or(ResolveError::Limit(TOO_MUCH_WORK))?;
+        let Some(row) = rows.next() else {
+            open.pop();
             continue;
         };
-        let condition = &conditions[order[stack.len() - 1]];
-        if !bind(condition, t, &mut bindings, &mut bound) {
+        let row = row.map_err(ResolveError::Graph)?;
+        if !steps[open.len() - 1].bind(row, values) {
             continue;
         }
-        if stack.len() < conditions.len() {
-            let matches = open(&mut order, stack.len(), &bindings, steps)?;
-            stack.push((bound.len(), matches));
-        } else if found.is_none() {
-            found = Some(bindings.clone());
-        } else if found.as_ref() != Some(&bindings) {
-            return Err(ResolveError::Conflict(Conflict::MultipleSolutions));
+        if let Some(next) = steps.get(open.len()) {
+            open.push(graph.matches(next.lookup(values)));
+            continue;
+        }
+        // The rows are distinct and so are the conditions, so each time here is another mapping.
+        found += 1;
+        if found == 2 {
+            break;
+        }
+        for slot in steps.iter().flat_map(|step| step.pattern) {
+            if let Slot::Var(v) = slot {
+                mapping[v] = values[v];
+            }
         }
     }
-    found.ok_or(ResolveError::Conflict(Conflict::NoSolution))
-}
-
-/// Binds the open variables of `condition` to the terms of a triple that fits it. False when one
-/// variable would need two terms.
-fn bind(
-    condition: &[Slot<'_>; 3],
-    t: Triple,
-    bindings: &mut Bindings,
-    bound: &mut Vec<usize>,
-) -> bool {
-    let terms: [Term; 3] = [t.subject.into(), t.predicate.into(), t.object];
-    condition.iter().zip(terms).all(|(slot, term)| match slot {
-        Slot::Fixed(_) => true,
-        Slot::Variable(i) => match &bindings[*i] {
-            Some(already) => *already == term,
-            None => {
-                bindings[*i] = Some(term);
-                bound.push(*i);
-                true
-            }
-        },
-    })
+    Ok(found)
 }

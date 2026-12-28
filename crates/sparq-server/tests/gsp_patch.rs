@@ -600,3 +600,26 @@ async fn n3_patch_has_the_update_budget() {
     let patch = "solid:where { ?x ex:age 25 }; solid:inserts { ?x ex:seen true }";
     assert_eq!(n3_patch(&base, patch).await.0, 503);
 }
+
+/// An N3 Patch whose terms expand out of proportion to its size, or that nests triple terms too deeply,
+/// is a 422, and the server goes on answering. Reading it would abort the process.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_that_expands_or_nests_too_far_is_422_and_the_server_keeps_serving() {
+    let base = spawn_with(ServerConfig { n3_patch: true, ..ServerConfig::default() }).await;
+    let patch = |prefix: &str, objects: &str| {
+        format!(
+            "@prefix solid: <http://www.w3.org/ns/solid/terms#> . @prefix p: <{prefix}> . \
+             _:r a solid:InsertDeletePatch ; solid:inserts {{ p:s p:p {objects} 1 . }} ."
+        )
+    };
+    let send = |body: String| {
+        client().patch(format!("{base}/sparql/graph?graph=http://ex/g")).header("content-type", "text/n3").body(body).send()
+    };
+    let long = format!("http://ex/{}", "x".repeat(20_000));
+    let nested = format!("{}1{} , ", "<<( <a:s> <a:p> ".repeat(20_000), " )>>".repeat(20_000));
+    assert_eq!(send(patch(&long, &"p:o , ".repeat(100_000))).await.unwrap().status(), 422);
+    assert_eq!(send(patch("http://ex/", &nested)).await.unwrap().status(), 422);
+    let done = send(patch("http://ex/", "p:o , ")).await.unwrap().status();
+    assert!(done.is_success(), "{done}");
+}

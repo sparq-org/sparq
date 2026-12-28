@@ -122,6 +122,10 @@ oxttl.workspace = true
 # but the two crates above, so it adds no new crate to the native or the wasm graph.
 sparq-n3-patch = { path = "../sparq-n3-patch" }
 oxjsonld.workspace = true
+# Dependency-free JSON-LD crate, on every target: `check_untrusted_jsonld` bounds a JSON-LD
+# body's recursion before `oxjsonld` parses it, and the native storage description frames its
+# output with it.
+sparq-jsonld = { path = "../sparq-jsonld" }
 # Async trait support for the Store / SparqClient / BlobStore seams.
 async-trait = "0.1"
 bytes = "1"
@@ -230,8 +234,6 @@ sparq-lws-blob-fs = { path = "../sparq-lws-blob-fs", optional = true }
 sparq-lws-crypt = { path = "../sparq-lws-crypt", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
-# Existing default-member JSON-LD processor for compact storage-description output.
-sparq-jsonld = { path = "../sparq-jsonld" }
 # Linked Web Storage (`src/lws/`): ES256 access tokens, did:key / CID / OpenID Connect subject
 # tokens and RFC 9421 notification signatures. p256 and reqwest are already in the resolved graph
 # (p256 as a dev-dependency, reqwest via solid-oidc-verifier), so these entries add no new crate.
@@ -376,6 +378,12 @@ h3-quinn = "0.0.12"
 [features]
 # Native envelope encryption, like authn-saml: explicitly enabled at build and runtime.
 crypt = ["dep:sparq-lws-crypt", "dep:tracing", "dep:tracing-subscriber"]
+# Customer-managed keys in a cloud KMS (P1-3), one feature per provider so a deployment
+# links only the provider it uses and the default build links neither. Each adds the
+# matching default-off feature on `sparq-lws-crypt`; `SOLID_SERVER_CRYPT_PROVIDER` then
+# selects it at runtime, and a selection this binary was not built with aborts the boot.
+crypt-aws-kms = ["crypt", "sparq-lws-crypt/aws-kms"]
+crypt-azure-kv = ["crypt", "sparq-lws-crypt/azure-kv"]
 # Optional native object-store adapter; provider features are selected on its dependency.
 blob-object = ["dep:sparq-lws-blob-object"]
 # Reusable backend contract suite for downstream adapters.

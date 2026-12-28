@@ -12,10 +12,11 @@ use std::cell::Cell;
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
+use oxrdf::{NamedNode, Term, Triple};
+use sparq_core::dict::Id;
 use sparq_core::Graph;
 use sparq_engine::{QueryBudget, UpdateEffect};
-use sparq_n3_patch::{GraphView, N3Patch, PatchError, ResolveError, TriplePattern};
+use sparq_n3_patch::{GraphView, Limits, N3Patch, PatchError, ResolveError};
 
 use crate::http::{content_error, json_error};
 
@@ -29,9 +30,11 @@ pub(crate) struct GraphPatch {
     pub(crate) text: String,
 }
 
-/// The most work a `solid:where` may be, in the steps of [`N3Patch::resolve`]. The update budget
-/// holds too.
-const MAX_STEPS: usize = 2_000_000;
+/// What a patch may take, whatever the size of the store. The update budget holds too.
+const LIMITS: Limits = Limits {
+    steps: 4_000_000,
+    copied_text: 16 << 20,
+};
 
 /// Marks a writer error as [`rejection`]'s, with the status it answers. Never leaves the process.
 const CONFLICT_PREFIX: &str = "\u{1}n3-patch-conflict\u{1}";
@@ -89,11 +92,10 @@ impl GraphPatch {
             budget,
             reads: Cell::new(0),
         };
-        let changes = self.patch.resolve(&store, MAX_STEPS).map_err(|e| match e {
+        let changes = self.patch.resolve(&store, LIMITS).map_err(|e| match e {
             ResolveError::Conflict(conflict) => format!("{CONFLICT_PREFIX}{conflict}"),
-            ResolveError::Invalid(rule) => format!("{INVALID_PREFIX}{rule}"),
-            ResolveError::TooMuchWork => {
-                format!("{INVALID_PREFIX}the solid:where clause takes too much work to solve")
+            ResolveError::Invalid(why) | ResolveError::Limit(why) => {
+                format!("{INVALID_PREFIX}{why}")
             }
             ResolveError::Graph(budget) => budget,
         })?;
@@ -130,21 +132,6 @@ struct Store<'a> {
 }
 
 impl Store<'_> {
-    /// The ids of `pattern`, unless the graph does not have one of its terms.
-    fn ids(&self, pattern: &TriplePattern) -> Option<(&Graph, sparq_core::store::Pattern)> {
-        let graph = self.graph?;
-        let id = |term: &Option<Term>| match term {
-            Some(term) => graph.id_of(term).map(Some),
-            None => Some(None),
-        };
-        let ids = [
-            id(&pattern.subject)?,
-            id(&pattern.predicate)?,
-            id(&pattern.object)?,
-        ];
-        Some((graph, ids))
-    }
-
     /// The engine's own budget errors, so they get the engine's responses.
     fn check(&self) -> Result<(), String> {
         use std::sync::atomic::Ordering;
@@ -173,15 +160,25 @@ impl Store<'_> {
 }
 
 impl GraphView for Store<'_> {
+    type Id = Id;
     type Error = String;
+
+    fn id(&self, term: &Term) -> Option<Id> {
+        self.graph?.id_of(term)
+    }
+
+    fn term(&self, id: Id) -> Term {
+        let graph = self.graph.expect("ids come from a graph");
+        graph.dict().term(id)
+    }
 
     fn matches(
         &self,
-        pattern: TriplePattern,
-    ) -> impl Iterator<Item = Result<Option<Triple>, String>> + '_ {
+        pattern: [Option<Id>; 3],
+    ) -> impl Iterator<Item = Result<[Id; 3], String>> + '_ {
         let mut over = None;
-        let rows = self.ids(&pattern).and_then(|(graph, ids)| {
-            let scan = graph.store().scan(&ids);
+        let rows = self.graph.and_then(|graph| {
+            let scan = graph.store().scan(&pattern);
             // A borrowed range costs nothing to hold. A copied one is a working set.
             let held = matches!(scan.rows, Cow::Owned(_)).then_some(scan.rows.len());
             if self
@@ -195,23 +192,13 @@ impl GraphView for Store<'_> {
             }
             Some((0..scan.rows.len()).map(move |i| {
                 self.check()?;
-                let [s, p, o] = scan.to_spo(&scan.rows[i]).map(|id| graph.dict().term(id));
-                let subject: NamedOrBlankNode = match s {
-                    Term::NamedNode(s) => s.into(),
-                    Term::BlankNode(s) => s.into(),
-                    _ => return Err("stored subject is not a node".into()),
-                };
-                let Term::NamedNode(predicate) = p else {
-                    return Err("stored predicate is not an IRI".into());
-                };
-                Ok(Some(Triple::new(subject, predicate, o)))
+                Ok(scan.to_spo(&scan.rows[i]))
             }))
         });
         over.into_iter().chain(rows.into_iter().flatten())
     }
 
-    fn estimate(&self, pattern: &TriplePattern) -> usize {
-        self.ids(pattern)
-            .map_or(0, |(graph, ids)| graph.store().estimate(&ids))
+    fn estimate(&self, pattern: [Option<Id>; 3]) -> usize {
+        self.graph.map_or(0, |graph| graph.store().estimate(&pattern))
     }
 }
