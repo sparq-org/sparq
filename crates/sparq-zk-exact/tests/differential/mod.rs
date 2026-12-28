@@ -7,7 +7,7 @@ use generate::{generate, FAMILIES};
 use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_merkle_suite::{columns, poseidon::keypair_from_seed};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -114,28 +114,34 @@ impl Answer {
         if ordered {
             return;
         }
-        // The blank-node family projects a single blank per row in the
-        // first column. Compare the multiset of complete groups for each
-        // distinct label, preserving repeated and unbound cells.
-        let mut labels = BTreeMap::<String, Vec<Row>>::new();
-        for row in rows.iter_mut() {
-            if row[0].as_ref().is_some_and(|t| t.starts_with("_:")) {
-                let label = row[0].take().unwrap();
-                labels.entry(label).or_default().push(row.clone());
-            }
+        // Name every blank node by the rows it occurs in.
+        let mut names = BTreeMap::<String, String>::new();
+        for _ in 0..3 {
+            let blank = |c: &Option<String>| c.clone().filter(|t| t.starts_with("_:"));
+            let labels: BTreeSet<_> = rows.iter().flatten().filter_map(blank).collect();
+            names = labels
+                .into_iter()
+                .map(|label| {
+                    let mut seen: Vec<Row> = rows
+                        .iter()
+                        .filter(|row| row.contains(&Some(label.clone())))
+                        .map(|row| {
+                            let name = |t: &String| match names.get(t) {
+                                _ if *t == label => "_:self".into(),
+                                Some(name) => name.clone(),
+                                None => t.replace(|_: char| t.starts_with("_:"), "_"),
+                            };
+                            row.iter().map(|c| c.as_ref().map(name)).collect()
+                        })
+                        .collect();
+                    seen.sort();
+                    (label, format!("_:{seen:?}"))
+                })
+                .collect();
         }
-        if !labels.is_empty() {
-            let mut groups = labels.into_values().collect::<Vec<_>>();
-            for group in &mut groups {
-                group.sort();
-            }
-            groups.sort();
-            rows.retain(|row| row[0].is_some());
-            for (i, group) in groups.into_iter().enumerate() {
-                for mut row in group {
-                    row[0] = Some(format!("_:b{i}"));
-                    rows.push(row);
-                }
+        for cell in rows.iter_mut().flatten().flatten() {
+            if let Some(name) = names.get(cell) {
+                *cell = name.clone();
             }
         }
         rows.sort();
@@ -182,7 +188,8 @@ fn slice(graph: &Graph, query: &str, native: &Answer) -> Answer {
     Answer::Select(vars, expected)
 }
 
-type Evaluate = fn(&Request, &Plan, &[Imported]) -> (bool, Option<Select>);
+/// `None` stands for a query that needs more rows than its circuit has.
+type Evaluate = fn(&Request, &Plan, &[Imported]) -> Option<(bool, Option<Select>)>;
 
 pub(super) fn run(default_count: u64, evaluate: Evaluate) {
     let first = std::env::var("EXACT_FUZZ_SEED")
@@ -231,7 +238,10 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
         let (wallet, plain) = case.inputs();
         let graph = Graph::load_str(&plain, "ntriples").unwrap();
         let mut native = Answer::native(&graph, &case.query, ask);
-        let (bit, select) = evaluate(&req, &plan, &wallet);
+        let Some((bit, select)) = evaluate(&req, &plan, &wallet) else {
+            *refused += 1;
+            continue;
+        };
         let mut exact = Answer::released(bit, select);
         if case.family == "slice" {
             native = slice(&graph, &case.query, &native);

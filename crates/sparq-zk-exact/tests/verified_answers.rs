@@ -74,6 +74,6 @@ fn verified_answers() {
             stored.verify(&verifier, &bytes, &req.domain, &store),
             Err(Error::Replay)
         );
-        (answer.answer, answer.select)
+        Some((answer.answer, answer.select))
     });
 }

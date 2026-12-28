@@ -25,6 +25,11 @@ pub(super) const FAMILIES: &[&str] = &[
     "having",
     "coalesce",
     "not-exists",
+    "random",
+    "random",
+    "random",
+    "random",
+    "random",
 ];
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -60,6 +65,7 @@ pub(super) fn generate(seed: u64) -> Case {
         .unwrap();
     let zone = ["", "Z", "+02:00", "-05:30"].choose(&mut rng).unwrap();
     let body = match family {
+        "random" => random(&mut rng),
         "age" => format!(r#"ASK {{ ?driver schema:birthDate ?dob . FILTER(?dob <= "{date}"^^xsd:date) }}"#),
         "union" => format!("SELECT ?a {{ {{ ?s :account ?a }} UNION {{ ?s :account ?a FILTER(?s != <urn:s{n}>) }} }}"),
         "optional" => format!("SELECT ?s ?x ?y {{ ?s :p ?x OPTIONAL {{ ?s :q ?y FILTER(?y {cmp} {n} || {condition}) }} }}"),
@@ -91,6 +97,13 @@ pub(super) fn generate(seed: u64) -> Case {
     let schema = match family {
         "age" | "language" | "timezone" | "blank" | "date" => columns::SCHEMA,
         "unicode" => columns::TEXT_SCHEMA,
+        "random" => *[
+            columns::SCHEMA,
+            columns::NUMERIC_SCHEMA,
+            columns::NUMERIC_SCHEMA,
+        ]
+        .choose(&mut rng)
+        .unwrap(),
         _ => columns::NUMERIC_SCHEMA,
     };
     let mut facts = Vec::new();
@@ -136,5 +149,146 @@ pub(super) fn generate(seed: u64) -> Case {
         schema,
         query: format!("{PREFIX}{body}"),
         facts,
+    }
+}
+
+/// Facts whose object the random queries read, with the variable they bind.
+const FACTS: &[(&str, char)] = &[
+    (":p", 'x'),
+    (":q", 'y'),
+    (":account", 'a'),
+    (":category", 'c'),
+    (":returned", 'r'),
+];
+
+fn fact(rng: &mut StdRng, vars: &mut Vec<char>) -> String {
+    let (p, o) = *FACTS.choose(rng).unwrap();
+    let s = if rng.gen_bool(0.9) { "?s" } else { "?t" };
+    for v in [s.chars().nth(1).unwrap(), o] {
+        if !vars.contains(&v) {
+            vars.push(v);
+        }
+    }
+    format!("{s} {p} ?{o}")
+}
+
+fn value(rng: &mut StdRng, vars: &[char], depth: u8) -> String {
+    let v = if rng.gen_bool(0.05) {
+        'z'
+    } else {
+        *vars.choose(rng).unwrap()
+    };
+    if depth == 0 {
+        return match rng.gen_range(0..8) {
+            0 => rng.gen_range(0..4).to_string(),
+            1 => ["1.5", "\"a\"", "true", "<urn:a>"]
+                .choose(rng)
+                .unwrap()
+                .to_string(),
+            _ => format!("?{v}"),
+        };
+    }
+    let sub = |rng: &mut StdRng| value(rng, vars, depth - 1);
+    let a = sub(rng);
+    match rng.gen_range(0..10) {
+        0 => format!("({a} + {})", sub(rng)),
+        1 => format!("({a} * {})", sub(rng)),
+        2 => format!("({a} - {})", sub(rng)),
+        3 => format!("COALESCE({a}, {})", sub(rng)),
+        4 => format!("IF({}, {a}, {})", condition(rng, vars, 0), sub(rng)),
+        5 => format!("STR(?{v})"),
+        6 => format!("DATATYPE(?{v})"),
+        7 => format!("LANG(?{v})"),
+        8 => format!("ABS({a})"),
+        _ => a,
+    }
+}
+
+fn condition(rng: &mut StdRng, vars: &[char], depth: u8) -> String {
+    let v = *vars.choose(rng).unwrap();
+    if depth > 0 && rng.gen_bool(0.4) {
+        let a = condition(rng, vars, depth - 1);
+        let b = condition(rng, vars, depth - 1);
+        return match rng.gen_range(0..3) {
+            0 => format!("({a} && {b})"),
+            1 => format!("({a} || {b})"),
+            _ => format!("(!{a})"),
+        };
+    }
+    let d = u8::from(rng.gen_bool(0.3));
+    let a = value(rng, vars, d);
+    let b = value(rng, vars, 0);
+    match rng.gen_range(0..12) {
+        0 => format!("BOUND(?{v})"),
+        1 => format!("isIRI(?{v})"),
+        2 => format!("isLiteral(?{v})"),
+        3 => format!("SAMETERM({a}, {b})"),
+        4 => format!("({a} IN ({b}, 1, <urn:b>))"),
+        5 => format!("({a} NOT IN ({b}, 2))"),
+        _ => format!(
+            "({a} {} {b})",
+            ["=", "!=", "<", ">", "<=", ">="].choose(rng).unwrap()
+        ),
+    }
+}
+
+/// Compose operators at random. Admission refuses many of these.
+fn random(rng: &mut StdRng) -> String {
+    let mut vars = Vec::new();
+    let mut body = fact(rng, &mut vars);
+    for _ in 0..rng.gen_range(0..3) {
+        let mut inner = vars.clone();
+        let f = fact(rng, &mut inner);
+        let test = condition(rng, &inner, 0);
+        let test = if rng.gen_bool(0.4) {
+            format!(" FILTER({test})")
+        } else {
+            String::new()
+        };
+        let part = match rng.gen_range(0..8) {
+            0 => {
+                vars = inner;
+                format!(" . {f}")
+            }
+            1 => {
+                vars = inner;
+                format!(" OPTIONAL {{ {f}{test} }}")
+            }
+            2 => format!(" MINUS {{ {f}{test} }}"),
+            3 => format!(" FILTER NOT EXISTS {{ {f}{test} }}"),
+            4 => format!(" FILTER EXISTS {{ {f}{test} }}"),
+            5 => {
+                body = format!("{{ {body} }}");
+                vars = inner;
+                format!(" UNION {{ {f}{test} }}")
+            }
+            6 => {
+                let v = *vars.choose(rng).unwrap();
+                format!(" VALUES ?{v} {{ 1 <urn:a> <urn:s1> UNDEF }}")
+            }
+            _ => format!(" FILTER({})", condition(rng, &vars, 1)),
+        };
+        body += &part;
+    }
+    let v = *vars.choose(rng).unwrap();
+    let w = *vars.choose(rng).unwrap();
+    let distinct = if rng.gen_bool(0.3) { "DISTINCT " } else { "" };
+    match rng.gen_range(0..10) {
+        0 => format!("ASK {{ {body} }}"),
+        1 => format!(
+            "SELECT ?{v} ({} AS ?out) {{ {body} }}",
+            value(rng, &vars, 1)
+        ),
+        2 => format!("SELECT ({} AS ?out) {{ {body} }}", value(rng, &vars, 1)),
+        3 => {
+            let f = ["COUNT", "SUM", "AVG", "MIN", "MAX"].choose(rng).unwrap();
+            format!("SELECT ?{w} ({f}({distinct}?{v}) AS ?out) {{ {body} }} GROUP BY ?{w}")
+        }
+        4 => {
+            let f = ["COUNT", "SUM", "MIN", "MAX"].choose(rng).unwrap();
+            format!("SELECT ({f}({distinct}?{v}) AS ?out) {{ {body} }}")
+        }
+        _ if v == w => format!("SELECT {distinct}?{v} {{ {body} }}"),
+        _ => format!("SELECT {distinct}?{v} ?{w} {{ {body} }}"),
     }
 }

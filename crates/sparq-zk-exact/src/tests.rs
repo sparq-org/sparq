@@ -1305,14 +1305,17 @@ mod differential;
 fn generated_assignments() {
     differential::run(20, |req, plan, wallet| {
         let selected = wallet.iter().collect::<Vec<_>>();
-        let relation = Relation::select(req, plan, &selected, &Inputs::default()).unwrap();
+        let relation = match Relation::select(req, plan, &selected, &Inputs::default()) {
+            Err(Error::Capacity) => return None,
+            relation => relation.unwrap(),
+        };
         let answer = (
             relation.statement.answer,
             relation.statement.release.select.clone(),
         );
         let template = artifacts::local(req.shape_for(plan));
         assert!(checks::valid(&template, relation), "unsatisfied assignment");
-        answer
+        Some(answer)
     });
 }
 
