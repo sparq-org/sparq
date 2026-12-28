@@ -75,6 +75,14 @@ impl OfflineContexts {
             .ok_or_else(|| ApiError::new("URL is absent from the offline cache"))
     }
 
+    /// Every document with its URL.
+    pub(super) fn documents(&self) -> Vec<(&str, &[u8])> {
+        self.0
+            .iter()
+            .map(|(url, text)| (url.as_str(), text.as_bytes()))
+            .collect()
+    }
+
     pub(super) fn held_bytes(&self, url: &str) -> Option<&str> {
         self.0.get(url).map(String::as_str)
     }
