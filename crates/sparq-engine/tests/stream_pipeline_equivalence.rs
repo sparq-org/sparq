@@ -822,6 +822,8 @@ fn dropped_solutions_count_towards_the_limits() {
         // The estimate is too low, and each branch alone is below the cap.
         ("SELECT DISTINCT ?s ?o { { ?s :p ?o } UNION { ?o :in :f . ?s :topic ?o } } OFFSET 15000 LIMIT 500".into(), 1),
         ("SELECT DISTINCT ?s ?o { { ?o :in :f . ?s :topic ?o } UNION { ?s :p ?o FILTER(strlen(str(?s)) > 5) } }".into(), 1),
+        // The second branch only repeats the first, so the different solutions fit the cap.
+        ("SELECT DISTINCT ?s ?o { { ?o :in :f . ?s :topic ?o } UNION { ?o :in :f . ?s :topic ?o } }".into(), 1),
     ];
     let raw = scans_and_a_join(8000, 8000);
     let compressed = scans_and_a_join(8000, 8000).into_compressed();

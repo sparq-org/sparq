@@ -218,7 +218,7 @@ pub(super) fn try_emit(
         };
         branches.push(branch);
     }
-    // The caps see the whole result, so that all pages of a query are answered in one order.
+    // The caps see the whole result, so that all pages of one size are answered in one order.
     let est = branches.iter().map(|b| b.est).sum::<f64>() as usize;
     if est.min(limit) < config.min_rows || !budget::fits(est, variables.len()) {
         return Ok(false);
