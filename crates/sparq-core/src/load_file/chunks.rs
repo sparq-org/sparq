@@ -16,12 +16,9 @@ use std::os::unix::fs::FileExt;
 type Parsed = (Dict, Vec<[Id; 3]>);
 type Range = std::ops::Range<usize>;
 
-/// Interning is fast while the dictionary of a chunk fits in a core's own cache.
-const CHUNK_BYTES: usize = 1024 * 1024;
-
-/// More chunks per batch give the merge more to do in parallel but keep more
-/// partial dictionaries alive.
-const CHUNKS_PER_THREAD: usize = 32;
+/// Each chunk interns all of its terms, so larger chunks repeat fewer of them. Smaller
+/// ones keep less of the text in memory.
+const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// `None` when chunks do not suit the file, when a read fails, when the file has
 /// another size now and when anything in it is invalid. The caller then reads the
@@ -51,11 +48,12 @@ impl FileText<'_> {
         unchanged.then(|| merge.finish())
     }
 
-    fn read(&self, range: &Range) -> Option<Vec<u8>> {
-        let mut bytes = vec![0; range.len()];
+    /// Reads into `buffer`, which a worker keeps for its next chunk.
+    fn read<'b>(&self, range: &Range, buffer: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+        buffer.resize(range.len(), 0);
         let start = range.start as u64;
-        self.file.read_exact_at(&mut bytes, start).ok()?;
-        Some(bytes)
+        self.file.read_exact_at(buffer, start).ok()?;
+        Some(buffer)
     }
 
     /// The offset after the first newline at or after `from`, or the length. A
@@ -97,10 +95,10 @@ impl FileText<'_> {
     }
 
     fn ntriples(&self) -> Option<Merge> {
-        merge_chunks(&self.chunks(0), |chunk| {
-            let bytes = self.read(chunk)?;
+        merge_chunks(&self.chunks(0), |chunk, buffer| {
+            let bytes = self.read(chunk, buffer)?;
             let mut dict = Dict::with_capacity(nt_partial_capacity(bytes.len()));
-            let rows = nt::parse_chunk(&bytes, &mut dict).ok()?;
+            let rows = nt::parse_chunk(bytes, &mut dict).ok()?;
             Some((dict, rows))
         })
     }
@@ -116,49 +114,67 @@ impl FileText<'_> {
     /// scope. The caller scans every declined document as a whole.
     #[cfg(not(feature = "native-ttl"))]
     fn turtle(&self) -> Option<Merge> {
-        use crate::turtle_lines::{count_lines, leading_directives, parse_group};
+        use crate::turtle_lines::{count_chunk, leading_directives, parse_group};
+
+        // The first pass reads the file once more. With several threads the caller has the
+        // same line parser and needs one read.
+        if rayon::current_num_threads() > 1 {
+            return None;
+        }
 
         // The first statement must end within these bytes. Without one, the last
         // of them may be inside a comment.
-        let head = self.read(&(0..self.len.min(CHUNK_BYTES)))?;
-        let (directives, start) = leading_directives(&head)?;
+        let mut buffer = Vec::new();
+        let head = self.read(&(0..self.len.min(CHUNK_BYTES)), &mut buffer)?;
+        let (directives, start) = leading_directives(head)?;
         if start == head.len() || std::str::from_utf8(&head[..start]).is_err() {
             return None;
         }
-        drop(head);
-        let chunks = self
-            .chunks(start)
-            .into_par_iter()
-            .map(|chunk| {
-                let bytes = self.read(&chunk)?;
-                let newlines = count_lines(&bytes)?.into_iter().sum::<usize>();
-                Some((chunk, newlines + usize::from(!bytes.ends_with(b"\n"))))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        merge_chunks(&chunks, |(chunk, lines)| {
-            let bytes = self.read(chunk)?;
-            std::str::from_utf8(&bytes).ok()?;
-            parse_group(&directives, &bytes, *lines)
+        let chunks = self.chunks(start).into_iter().map(|chunk| {
+            let bytes = self.read(&chunk, &mut buffer)?;
+            let newlines = count_chunk(bytes)?;
+            Some((chunk, newlines + usize::from(!bytes.ends_with(b"\n"))))
+        });
+        let chunks = chunks.collect::<Option<Vec<_>>>()?;
+        merge_chunks(&chunks, |(chunk, lines), buffer| {
+            let bytes = self.read(chunk, buffer)?;
+            std::str::from_utf8(bytes).ok()?;
+            parse_group(&directives, bytes, *lines)
         })
     }
 }
 
-/// Parses chunks of about the same size and merges them in document order.
+/// Parses chunks of about the same size and merges them in document order. The next
+/// batch is parsed while one is merged, so that no worker waits for either. A batch has
+/// one chunk per thread, as all of its dictionaries and rows are in memory at once.
 fn merge_chunks<C: Sync>(
     chunks: &[C],
-    parse: impl Fn(&C) -> Option<Parsed> + Sync,
+    parse: impl Fn(&C, &mut Vec<u8>) -> Option<Parsed> + Sync,
 ) -> Option<Merge> {
+    let parse_batch = |batch: &[C]| -> Option<ChunkPartials> {
+        let chunks = batch.par_iter();
+        let partials = chunks.map_init(Vec::new, |buffer, chunk| parse(chunk, buffer));
+        partials.collect()
+    };
     let mut merge = Merge::new();
-    for batch in chunks.chunks(rayon::current_num_threads() * CHUNKS_PER_THREAD) {
-        let partials: ChunkPartials = batch.par_iter().map(&parse).collect::<Option<_>>()?;
-        if merge.rows.is_empty() {
-            let rows: usize = partials.iter().map(|(_, rows)| rows.len()).sum();
-            let expected = rows as f64 * chunks.len() as f64 / batch.len() as f64;
-            merge.rows.reserve(expected as usize);
+    let mut batches = chunks.chunks(rayon::current_num_threads());
+    let Some(first) = batches.next() else {
+        return Some(merge);
+    };
+    let mut partials = parse_batch(first)?;
+    let rows: usize = partials.iter().map(|(_, rows)| rows.len()).sum();
+    let expected = rows as f64 * chunks.len() as f64 / first.len() as f64;
+    merge.rows.reserve(expected as usize);
+    loop {
+        let next = batches.next();
+        let merged = || merge.add(partials);
+        let (merged, parsed) = rayon::join(merged, || next.map(parse_batch));
+        merged?;
+        match parsed {
+            Some(next) => partials = next?,
+            None => return Some(merge),
         }
-        merge.add(partials)?;
     }
-    Some(merge)
 }
 
 /// The document so far. With several threads the dictionary is sharded, and rows
@@ -254,7 +270,7 @@ mod tests {
                 "_:b{node} <urn:q> <<( <urn:s{n}> <urn:p> <urn:{i}> )>> .\n"
             ));
         }
-        let parse = |text: &String| {
+        let parse = |text: &String, _: &mut Vec<u8>| {
             let mut dict = Dict::new();
             let rows = nt::parse_chunk(text.as_bytes(), &mut dict).ok()?;
             Some((dict, rows))
@@ -298,7 +314,7 @@ mod tests {
         for text in [&text[..], "@prefix : <http://a/> .\n# note\n"] {
             std::fs::write(&path, text).unwrap();
             let (file, len) = (&File::open(&path).unwrap(), text.len());
-            assert!(FileText { file, len }.parse("ttl").is_none());
+            in_pool(1, || assert!(FileText { file, len }.parse("ttl").is_none()));
         }
     }
 
@@ -400,7 +416,8 @@ mod tests {
             }
             std::fs::write(&path, &text).unwrap();
             let (file, len) = (&File::open(&path).unwrap(), text.len());
-            in_pool([1, 3][round % 2], || {
+            in_pool(2, || assert!(FileText { file, len }.parse("ttl").is_none()));
+            in_pool(1, || {
                 let actual = FileText { file, len }.parse("ttl");
                 // The file has grown or shrunk.
                 assert!(FileText { file, len: len - 1 }.parse("ttl").is_none());

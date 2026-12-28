@@ -9,9 +9,9 @@ mod chunks;
 impl Graph {
     /// Loads one UTF-8 file with the same format names and default-graph semantics as
     /// [`load_str`](Self::load_str). Requires the `mmap` feature. On Unix with `parallel`,
-    /// a large regular file of N-Triples, or of Turtle with one statement per line, is
-    /// parsed in chunks and not held as a whole. Any other input is buffered first, and so
-    /// is invalid input. For streaming input, see [`load_reader`](Self::load_reader).
+    /// a large regular file of N-Triples is parsed in chunks and not held as a whole. On one
+    /// thread this includes Turtle with one statement per line. Any other input is buffered
+    /// first, and so is invalid input. For streaming input, see [`load_reader`](Self::load_reader).
     ///
     /// File errors propagate unchanged. Invalid UTF-8, unknown formats and RDF parse
     /// errors return [`io::ErrorKind::InvalidData`].
@@ -246,8 +246,18 @@ mod tests {
                 format!("{header}{rows}{tail}"),
                 format!("{header}{rows}{}\n{}", tail.trim_end(), row.repeat(20)),
             ];
-            for (j, text) in texts.iter().enumerate() {
-                pools[(i + j) % 2].install(|| {
+            let runs = texts.iter().enumerate().flat_map(|(j, text)| {
+                // Turtle always needs one thread for chunks.
+                let threads = if format.starts_with('t') {
+                    0..2
+                } else {
+                    (i + j) % 2..(i + j) % 2 + 1
+                };
+                threads.map(move |pool| (pool, text))
+            });
+            for (pool, text) in runs {
+                let chunked = chunked && !(pool == 1 && format.starts_with('t'));
+                pools[pool].install(|| {
                     std::fs::write(&path, text).unwrap();
                     WHOLE_READS.set(0);
                     let actual = Graph::load_file(&path, format);

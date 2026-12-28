@@ -1752,9 +1752,11 @@ enum Compression {
 }
 
 /// Whether the core loader can read the lines of `path` in chunks, several at a
-/// time. That takes positional reads of an uncompressed regular file.
+/// time. That takes positional reads of an uncompressed regular file. With one
+/// rayon thread the reader is better, as it parses beside the reads and the merge.
 fn reads_in_chunks(path: &str) -> bool {
     cfg!(unix)
+        && rayon::current_num_threads() > 1
         && split_compression(path).1.is_none()
         && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
@@ -2127,6 +2129,7 @@ mod post_load_tests {
         let triples = "<urn:s> <urn:p> \"猫\" .\n<urn:s> <urn:p> <urn:o> .\n";
         let turtle = "@prefix : <http://ex/> .\n:s :p \"é\" ; :q :o, :o .\n";
         let quad = "<urn:s> <urn:p> <urn:o> <urn:g> .\n";
+        let streams = !cfg!(unix) || rayon::current_num_threads() == 1;
         for (format, text, reader) in [
             ("turtle", turtle, false),
             ("ttl", turtle, false),
@@ -2134,8 +2137,8 @@ mod post_load_tests {
             ("application/turtle", turtle, false),
             ("nt", triples, false),
             ("application/n-triples", triples, false),
-            ("ntriples", triples, !cfg!(unix)),
-            ("n-triples", triples, !cfg!(unix)),
+            ("ntriples", triples, streams),
+            ("n-triples", triples, streams),
             ("nq", quad, false),
             ("application/n-quads", quad, false),
             ("nquads", quad, true),
@@ -2237,7 +2240,7 @@ mod post_load_tests {
             Ok("compressed") => StoreProfile::Compressed,
             other => panic!("unexpected child profile {other:?}"),
         };
-        // Whether a load uses the reader depends on the platform.
+        // Whether a load uses the reader depends on the platform and the threads.
         let events = || {
             let mut events = EVENTS.take();
             events.retain(|event| *event != Event::Reader);

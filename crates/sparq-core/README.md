@@ -53,8 +53,8 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 - **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from a `&str` or any
   `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML. With `mmap`,
   `Graph::load_file(path, format)` loads a UTF-8 file and folds named graphs into the
-  default graph. On Unix it reads large N-Triples files, and Turtle files with one
-  statement per line, in chunks. It buffers other files. For compressed input, pass a gzip, bzip2 or zstd decoder to `load_reader*`.
+  default graph. On Unix it reads large N-Triples files in chunks, and on one thread also
+  Turtle files with one statement per line. It buffers other files. For compressed input, pass a gzip, bzip2 or zstd decoder to `load_reader*`.
   There is no automatic detection or decompression ([guide](../../skills/data-formats/SKILL.md)).
 - **Opt-in validated fast ingest** — the `iri-fast` feature (OFF by default) has the byte-level
   N-Triples/N-Quads loader validate every IRI against RFC-3987 through a prefix-memoized fast

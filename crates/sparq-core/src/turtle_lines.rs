@@ -81,62 +81,70 @@ const BLOCK: usize = 64 * 1024;
 
 /// The LF count of each block of `body`, which starts at a line. `None` if a line
 /// does not look like one statement. [`parse_group`] detects what this overlooks.
-pub(super) fn count_lines(body: &[u8]) -> Option<Vec<usize>> {
-    body.par_chunks(BLOCK)
-        .enumerate()
-        .map(|(i, block)| {
-            let start = i * BLOCK;
-            // A comment ending in a dot can hide a continuation inside a
-            // triple term. Include one byte of overlap for a split opener.
-            let window = &body[start.saturating_sub(1)..start + block.len()];
-            if memchr::memmem::find(window, b"<<").is_some() {
-                return None;
-            }
-            let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
-            // A line cut inside a long string has no lexical context. Look
-            // past the block edge for delimiters and extra units after a dot.
-            for at in memchr::memchr3_iter(b'"', b'\'', b'.', block) {
-                let next = &body[start + at + 1..];
-                let marker = block[at];
-                if marker == b'.' {
-                    if matches!(next.first(), Some(b' ' | b'\t' | b'\r'))
-                        && !matches!(
-                            next.iter().copied().find(significant),
-                            None | Some(b'\n' | b'#')
-                        )
-                    {
-                        return None;
-                    }
-                } else if next.starts_with(&[marker, marker]) {
-                    return None;
-                }
-            }
-            let mut count = 0;
-            for lf in memchr::memchr_iter(b'\n', block) {
-                count += 1;
-                // Reject continuations before any group builds a dictionary.
-                let lf = start + lf;
-                let dot = body[..lf].iter().rposition(significant)?;
-                if body[dot] != b'.' || body[..dot].ends_with(b"\\") {
-                    return None;
-                }
-                let next = &body[lf + 1..];
-                if next.is_empty() {
-                    break; // A final LF just terminates the preceding line.
-                }
-                let first = next.iter().position(significant)?;
-                if matches!(next[first], b'\n' | b'#' | b'@')
-                    || is_sparql_directive_start(next, first)
-                {
-                    return None;
-                }
-            }
-            Some(count)
-        })
+fn count_lines(body: &[u8]) -> Option<Vec<usize>> {
+    (0..body.len().div_ceil(BLOCK))
+        .into_par_iter()
+        .map(|i| count_block(body, i))
         .collect()
 }
 
-/// Parses the `expected` lines of `group`, which were counted by [`count_lines`].
+/// [`count_lines`] on this thread.
+pub(super) fn count_chunk(body: &[u8]) -> Option<usize> {
+    (0..body.len().div_ceil(BLOCK))
+        .map(|i| count_block(body, i))
+        .sum()
+}
+
+fn count_block(body: &[u8], i: usize) -> Option<usize> {
+    let start = i * BLOCK;
+    let block = &body[start..body.len().min(start + BLOCK)];
+    // A comment ending in a dot can hide a continuation inside a
+    // triple term. Include one byte of overlap for a split opener.
+    let window = &body[start.saturating_sub(1)..start + block.len()];
+    if memchr::memmem::find(window, b"<<").is_some() {
+        return None;
+    }
+    let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
+    // A line cut inside a long string has no lexical context. Look
+    // past the block edge for delimiters and extra units after a dot.
+    for at in memchr::memchr3_iter(b'"', b'\'', b'.', block) {
+        let next = &body[start + at + 1..];
+        let marker = block[at];
+        if marker == b'.' {
+            if matches!(next.first(), Some(b' ' | b'\t' | b'\r'))
+                && !matches!(
+                    next.iter().copied().find(significant),
+                    None | Some(b'\n' | b'#')
+                )
+            {
+                return None;
+            }
+        } else if next.starts_with(&[marker, marker]) {
+            return None;
+        }
+    }
+    let mut count = 0;
+    for lf in memchr::memchr_iter(b'\n', block) {
+        count += 1;
+        // Reject continuations before any group builds a dictionary.
+        let lf = start + lf;
+        let dot = body[..lf].iter().rposition(significant)?;
+        if body[dot] != b'.' || body[..dot].ends_with(b"\\") {
+            return None;
+        }
+        let next = &body[lf + 1..];
+        if next.is_empty() {
+            break; // A final LF just terminates the preceding line.
+        }
+        let first = next.iter().position(significant)?;
+        if matches!(next[first], b'\n' | b'#' | b'@') || is_sparql_directive_start(next, first) {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// Parses the `expected` lines of `group`, which were counted as in [`count_lines`].
 pub(super) fn parse_group(
     directives: &[u8],
     group: &[u8],
