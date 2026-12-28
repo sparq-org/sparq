@@ -56,6 +56,8 @@ pub mod loader;
 #[cfg(feature = "html")]
 mod html;
 pub mod options;
+pub mod rdf_text;
+pub mod untrusted;
 
 // Document-level algorithms. Only the high-level `api` facade remains a placeholder.
 pub mod api;

@@ -39,8 +39,11 @@ impl Drop for WorkerGuard {
 
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn worker_install(snap: &Option<Arc<dyn SpatialProvider>>) -> WorkerGuard {
-    match snap {
-        None => WorkerGuard(None),
-        Some(idx) => WorkerGuard(Some(ACTIVE.with(|a| a.borrow_mut().replace(idx.clone())))),
-    }
+    ACTIVE.with(|a| {
+        // A worker can steal this item while it runs another query, so clear that query's too.
+        if snap.is_none() && a.borrow().is_none() {
+            return WorkerGuard(None);
+        }
+        WorkerGuard(Some(a.replace(snap.clone())))
+    })
 }

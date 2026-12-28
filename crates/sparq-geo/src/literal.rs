@@ -71,6 +71,22 @@ pub struct GeoGeometry {
     pub geometry: Geometry<f64>,
 }
 
+/// Coordinates and lengths above this magnitude are rejected, so that the geometry
+/// algorithms cannot overflow to infinity or NaN.
+const MAX_MAGNITUDE: f64 = 1e50;
+/// Smaller magnitudes are read as zero, so that squared lengths cannot underflow.
+const MIN_MAGNITUDE: f64 = 1e-50;
+
+/// The value the geometry algorithms can work with, or `None` if it is not finite or
+/// is above [`MAX_MAGNITUDE`].
+pub(crate) fn in_range(v: f64) -> Option<f64> {
+    match v.abs() {
+        m if m == 0.0 || (MIN_MAGNITUDE..=MAX_MAGNITUDE).contains(&m) => Some(v),
+        m if m < MIN_MAGNITUDE => Some(0.0),
+        _ => None,
+    }
+}
+
 /// Swaps x and y in every coordinate (EPSG:4326 lat/long <-> internal long/lat).
 /// `pub(crate)` so the GML path can normalise EPSG:4326 axis order identically.
 pub(crate) fn swap_xy(g: Geometry<f64>) -> Geometry<f64> {
@@ -101,7 +117,7 @@ pub fn parse_wkt_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     let geom = Geometry::<f64>::try_from_wkt_str(body.trim())
         .map_err(|e| GeoError::Parse(e.to_string()))?;
     let geometry = if crs == Crs::Epsg4326 { swap_xy(geom) } else { geom };
-    Ok(GeoGeometry { crs, geometry })
+    GeoGeometry { crs, geometry }.checked()
 }
 
 /// Parses a geometry literal by its DATATYPE: `geo:wktLiteral` lexical forms via
@@ -127,13 +143,27 @@ pub fn is_geometry_datatype(datatype: &str) -> bool {
 }
 
 impl GeoGeometry {
-    /// A geometry in the default CRS84.
+    /// A geometry in the default CRS84. The coordinates are not checked: the parsers accept
+    /// only finite ones, and a caller of the typed API has to pass only finite ones too.
     pub fn new(geometry: Geometry<f64>) -> GeoGeometry {
         GeoGeometry { crs: Crs::Crs84, geometry }
     }
 
     pub(crate) fn empty() -> Self {
         Self::new(Geometry::GeometryCollection(GeometryCollection(Vec::new())))
+    }
+
+    /// Checks every coordinate with [`in_range`]. Applied to each parsed geometry and
+    /// to each computed one that can leave the range.
+    pub(crate) fn checked(self) -> Result<Self, GeoError> {
+        let geometry = self.geometry.try_map_coords(|c| match (in_range(c.x), in_range(c.y)) {
+            (Some(x), Some(y)) => Ok(Coord { x, y }),
+            _ => Err(GeoError::Parse(format!(
+                "coordinate ({}, {}) is not finite or is out of range",
+                c.x, c.y
+            ))),
+        })?;
+        Ok(GeoGeometry { crs: self.crs, geometry })
     }
 
     /// Serialises back to the wktLiteral lexical form. CRS84 (the default) is
