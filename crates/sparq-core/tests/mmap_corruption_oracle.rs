@@ -59,6 +59,23 @@ fn sample_graph() -> Graph {
     Graph::load_str(&nt, "nt").expect("valid N-Triples")
 }
 
+/// Materialise every term of every triple — the UB site. `Dict::term` resolves the record
+/// and copies each component `&str` out of the mmap'd blob into an owned `Term`, so a
+/// non-UTF-8 byte or a hostile offset/varint is dereferenced HERE; on the pre-fix code this
+/// is UB (or an index-OOB panic). Strictly covers the id set `exercise`'s lookup loop
+/// re-touches, so it is the whole memory-safety surface of an opened graph.
+///
+/// The corruption sweeps assert ONLY that safety contract (see `assert_safe` — a
+/// successful-but-different decode is allowed), so they call this instead of `exercise`
+/// and skip building, N-Triples-formatting and sorting a dump they never compare.
+fn materialise(g: &Graph) {
+    for t in g.iter_ids() {
+        for &id in &t {
+            std::hint::black_box(g.dict().term(id));
+        }
+    }
+}
+
 /// FULLY exercise an opened graph: materialise every term of every triple (this is what
 /// dereferences the mmap'd dictionary blob — the UB site) and round-trip a lookup. Panics
 /// here on the pre-fix code if the blob held non-UTF-8 bytes. Returns a sorted term dump.
@@ -161,32 +178,55 @@ fn store_files(dir: &Path) -> Vec<std::path::PathBuf> {
 fn assert_safe(dir: &Path, _reference: &[[String; 3]], what: &str) {
     let dir = dir.to_path_buf();
     let outcome = catch_unwind(AssertUnwindSafe(|| match Graph::open(&dir) {
-        Err(_) => {}              // clean rejection — the desired response to a bad file
-        Ok(g) => {
-            let _ = exercise(&g); // opened: every term must materialise without UB / panic
-        }
+        // A clean rejection is the desired response to a bad file; an opened graph must
+        // materialise every term without UB / an OOB read / a panic.
+        Err(_) => {}
+        Ok(g) => materialise(&g),
     }));
     if outcome.is_err() {
         panic!("PANIC/UB: the mmap loader panicked or aborted on a corrupt store ({what})");
     }
 }
 
-/// Truncate `path` to `new_len` bytes in `dst_dir` (a fresh copy of the pristine store).
-fn corrupt_truncate(src_dir: &Path, dst_dir: &Path, file: &Path, new_len: u64) {
-    copy_dir(src_dir, dst_dir);
-    let target = dst_dir.join(file.file_name().unwrap());
-    let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
-    f.set_len(new_len).unwrap();
+/// A scratch store the corruption cases are applied to. The pristine directory is copied
+/// ONCE; a case then rewrites only the single file it corrupts, so the scratch store is at
+/// every point "pristine except this one file" — exactly what a fresh copy-then-mutate
+/// produced, for one file write per case instead of re-copying the whole store each time.
+///
+/// `restore_and_audit` puts the swept file back and then PROVES that premise: every other
+/// store file must still be byte-identical to the pristine one. Were `Graph::open` ever to
+/// rewrite a sidecar in place, cases would start drifting off the pristine base — so the
+/// audit turns that into a loud failure instead of a silently weakened sweep.
+struct Scratch {
+    dir: std::path::PathBuf,
 }
 
-/// XOR the byte at `pos` of `file` with `xor` in a fresh copy of the pristine store.
-fn corrupt_flip(src_dir: &Path, dst_dir: &Path, file: &Path, pos: usize, xor: u8) {
-    copy_dir(src_dir, dst_dir);
-    let target = dst_dir.join(file.file_name().unwrap());
-    let mut bytes = std::fs::read(&target).unwrap();
-    if pos < bytes.len() {
-        bytes[pos] ^= xor;
-        std::fs::write(&target, &bytes).unwrap();
+impl Scratch {
+    fn new(pristine: &Path, dir: std::path::PathBuf) -> Self {
+        copy_dir(pristine, &dir);
+        Self { dir }
+    }
+
+    /// Write `bytes` as the whole content of the store file named by `file`.
+    fn put(&self, file: &Path, bytes: &[u8]) {
+        std::fs::write(self.dir.join(file.file_name().unwrap()), bytes).unwrap();
+    }
+
+    fn restore_and_audit(&self, pristine: &Path, swept: &Path) {
+        for file in store_files(pristine) {
+            let name = file.file_name().unwrap();
+            let want = std::fs::read(&file).unwrap();
+            if file == swept {
+                std::fs::write(self.dir.join(name), &want).unwrap();
+                continue;
+            }
+            assert_eq!(
+                std::fs::read(self.dir.join(name)).unwrap(),
+                want,
+                "opening a corrupt store rewrote {} — the sweep is no longer running against the pristine base",
+                name.to_string_lossy()
+            );
+        }
     }
 }
 
@@ -206,7 +246,7 @@ fn corruption_sweep(mode: SaveMode) {
     let tmp = tempdir();
     let pristine = tmp.join("pristine");
     let reference = build_store(&pristine, mode);
-    let scratch = tmp.join("scratch");
+    let scratch = Scratch::new(&pristine, tmp.join("scratch"));
     let mode_tag = match mode {
         SaveMode::Raw => "raw",
         SaveMode::CompressedV1 => "compressed-v1",
@@ -218,7 +258,8 @@ fn corruption_sweep(mode: SaveMode) {
     assert!(files.iter().any(|p| p.ends_with("dict-terms.bin")), "the term blob must exist");
 
     for file in &files {
-        let len = std::fs::metadata(file).unwrap().len();
+        let pristine_bytes = std::fs::read(file).unwrap();
+        let len = pristine_bytes.len() as u64;
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
 
         // ---- TRUNCATION sweep: a spread of cut points incl. the boundaries ----
@@ -240,22 +281,28 @@ fn corruption_sweep(mode: SaveMode) {
             c
         };
         for &cut in &cuts {
-            corrupt_truncate(&pristine, &scratch, file, cut);
-            assert_safe(&scratch, &reference, &format!("truncate {name} -> {cut}/{len} (mode={mode_tag})"));
+            scratch.put(file, &pristine_bytes[..cut as usize]);
+            assert_safe(&scratch.dir, &reference, &format!("truncate {name} -> {cut}/{len} (mode={mode_tag})"));
         }
 
         // ---- BYTE-FLIP sweep: every position for small files; a stride for large ones,
         //      with the high-bit flip (0x80) and 0xFF both used so blob bytes go non-UTF-8.
         let stride = (len / 256).max(1) as usize;
+        let mut flipped = pristine_bytes.clone();
         let mut pos = 0usize;
         while pos < len as usize {
             for xor in [0x80u8, 0xFF, 0x01] {
-                corrupt_flip(&pristine, &scratch, file, pos, xor);
-                assert_safe(&scratch, &reference, &format!("flip {name}@{pos}^{xor:#x} (mode={mode_tag})"));
+                flipped[pos] = pristine_bytes[pos] ^ xor;
+                scratch.put(file, &flipped);
+                assert_safe(&scratch.dir, &reference, &format!("flip {name}@{pos}^{xor:#x} (mode={mode_tag})"));
             }
+            flipped[pos] = pristine_bytes[pos];
             pos += stride;
         }
+
+        scratch.restore_and_audit(&pristine, file);
     }
+    std::fs::remove_dir_all(&tmp).unwrap();
 }
 
 // Keep the corruption inventory on the current semantic cache version.
@@ -270,9 +317,9 @@ fn current_numeric_sidecar_is_in_corruption_inventory() {
         let reference = build_store(&pristine, mode);
         let numeric = pristine.join("numerics-v3.bin");
         assert!(store_files(&pristine).contains(&numeric));
-        let scratch = tmp.join("scratch");
-        corrupt_truncate(&pristine, &scratch, &numeric, 1);
-        let opened = Graph::open(&scratch).unwrap();
+        let scratch = Scratch::new(&pristine, tmp.join("scratch"));
+        scratch.put(&numeric, &std::fs::read(&numeric).unwrap()[..1]);
+        let opened = Graph::open(&scratch.dir).unwrap();
         assert_eq!(exercise(&opened), reference);
         drop(opened);
         std::fs::remove_dir_all(tmp).unwrap();
@@ -315,22 +362,22 @@ fn dict_blob_non_utf8_is_rejected_not_ub() {
     // and require that opening + materialising every term is SAFE (Err, or — impossible
     // here — a consistent decode). At least one such flip must land inside a string payload.
     let blob = pristine.join("dict-terms.bin");
-    let len = std::fs::metadata(&blob).unwrap().len() as usize;
-    let scratch = tmp.join("scratch");
+    let pristine_bytes = std::fs::read(&blob).unwrap();
+    let len = pristine_bytes.len();
+    let scratch = Scratch::new(&pristine, tmp.join("scratch"));
+    let mut flipped = pristine_bytes.clone();
     let mut saw_rejection = false;
     let mut pos = 0usize;
     while pos < len {
-        corrupt_flip(&pristine, &scratch, &blob, pos, 0xFF);
-        let scratch_p = scratch.clone();
+        flipped[pos] = pristine_bytes[pos] ^ 0xFF;
+        scratch.put(&blob, &flipped);
+        flipped[pos] = pristine_bytes[pos];
+        let scratch_p = scratch.dir.clone();
         let outcome = catch_unwind(AssertUnwindSafe(|| match Graph::open(&scratch_p) {
             Err(_) => "err",
             Ok(g) => {
                 // Materialise every term — this is the UB site on pre-fix code.
-                g.iter_ids().for_each(|t| {
-                    for &id in &t {
-                        let _ = g.dict().term(id).to_string();
-                    }
-                });
+                materialise(&g);
                 "ok"
             }
         }));
@@ -342,6 +389,8 @@ fn dict_blob_non_utf8_is_rejected_not_ub() {
         pos += 7; // stride so the test stays fast but still hits string payloads
     }
     assert!(saw_rejection, "no blob corruption was rejected — the oracle is vacuous");
+    scratch.restore_and_audit(&pristine, &blob);
+    std::fs::remove_dir_all(&tmp).unwrap();
 }
 
 /// sq-cvug — a graph containing RDF 1.2 quoted/triple terms `<<( s p o )>>` so
@@ -380,23 +429,30 @@ fn quoted_triple_wrong_kind_component_is_safe_not_panic() {
     assert!(reference.iter().any(|r| r[2].contains("<<")), "the reference dump must contain triple terms");
 
     let blob = pristine.join("dict-terms.bin");
-    let len = std::fs::metadata(&blob).unwrap().len() as usize;
-    let scratch = tmp.join("scratch");
+    let pristine_bytes = std::fs::read(&blob).unwrap();
+    let len = pristine_bytes.len();
+    let scratch = Scratch::new(&pristine, tmp.join("scratch"));
     // Flip each blob byte to a spread of values: this rewrites tag bytes (so a record's KIND
     // changes) and the inline u32 component ids inside tag-3 records (so a triple component
     // can come to point at a wrong-kind term). Every variant must be SAFE.
+    let mut flipped = pristine_bytes.clone();
     let mut pos = 0usize;
     while pos < len {
         for xor in [0x01u8, 0x02, 0x03, 0x80, 0xFF] {
-            corrupt_flip(&pristine, &scratch, &blob, pos, xor);
-            assert_safe(&scratch, &reference, &format!("star-blob flip @{pos}^{xor:#x}"));
+            flipped[pos] = pristine_bytes[pos] ^ xor;
+            scratch.put(&blob, &flipped);
+            assert_safe(&scratch.dir, &reference, &format!("star-blob flip @{pos}^{xor:#x}"));
         }
+        flipped[pos] = pristine_bytes[pos];
         pos += 1;
     }
+    scratch.restore_and_audit(&pristine, &blob);
+    std::fs::remove_dir_all(&tmp).unwrap();
 }
 
-// ---- tiny tempdir (no dev-dep): a unique scratch dir under the OS temp, cleaned on drop is
-// not needed (CI temp is ephemeral); we just need a unique path per run. ----
+// ---- tiny tempdir (no dev-dep): a unique scratch dir under the OS temp. CI temp is
+// ephemeral, so each sweep just removes its own on the way out (a panicking sweep leaves
+// its store behind, which is what you want when one of these fails). ----
 fn tempdir() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
