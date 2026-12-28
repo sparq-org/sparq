@@ -127,9 +127,12 @@ function literalKey(
   return `L${SEP}${value}${SEP}${datatype ?? XSD_STRING}`;
 }
 
-/** Key of an RDF 1.2 triple term from its three component keys (JSON keeps it injective). */
+/**
+ * Key of an RDF 1.2 triple term from its three component keys. The lengths keep it injective;
+ * escaping the parts instead would double the key with every level of nesting.
+ */
 function tripleTermKey(s: string, p: string, o: string): string {
-  return `T${SEP}${JSON.stringify([s, p, o])}`;
+  return `T${SEP}${s.length},${p.length},${o.length}:${s}${p}${o}`;
 }
 
 /** Canonical key of a parsed (verbatim-escaped) `RdfTerm` from {@link parseNTriples}. */
