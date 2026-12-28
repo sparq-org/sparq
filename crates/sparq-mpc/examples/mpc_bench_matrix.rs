@@ -71,7 +71,10 @@ fn main() {
 
 #[cfg(feature = "insecure-test-rng")]
 fn run_correctness_gates(join_scale: usize, shuffle_scale: usize) {
-    use sparq_mpc::bench::{check_aggregate, check_hidden_join, check_shuffle, check_sort};
+    use sparq_mpc::bench::{
+        check_aggregate, check_aggregate_tamper_evident, check_hidden_join,
+        check_hidden_join_tamper_evident, check_shuffle, check_sort,
+    };
     use sparq_mpc::ShamirBackend;
 
     println!("--- correctness gates (real primitives co-run; deterministic seed) ---");
@@ -92,6 +95,18 @@ fn run_correctness_gates(join_scale: usize, shuffle_scale: usize) {
             "n={n}: hidden join must find all matches"
         );
 
+        // The same two with IT-MACs.
+        assert_eq!(
+            check_aggregate_tamper_evident(&backend, &values).expect("checked aggregate runs"),
+            expected,
+            "n={n}: the checked sum must equal the plaintext sum"
+        );
+        assert_eq!(
+            check_hidden_join_tamper_evident(&backend, join_scale).expect("checked join runs"),
+            join_scale,
+            "n={n}: the checked join must find all matches"
+        );
+
         // Oblivious shuffle/sort over the same backend's dealer.
         let mut dealer = backend.dealer();
         let t = backend.threshold();
@@ -103,7 +118,7 @@ fn run_correctness_gates(join_scale: usize, shuffle_scale: usize) {
             check_sort(&mut dealer, t, shuffle_scale).expect("sort runs"),
             "n={n}: sort must produce an ascending permutation"
         );
-        println!("  n={n}: aggregate=OK join={joined}/{join_scale} shuffle=OK sort=OK");
+        println!("  n={n}: aggregate=OK join={joined}/{join_scale} checked=OK shuffle=OK sort=OK");
     }
     println!("all correctness gates passed.");
 }

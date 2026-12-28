@@ -22,7 +22,7 @@ const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const SHT: &str = "http://www.w3.org/ns/shacl-test#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
-/// Measured at 04ecbb4 (2026-11-12), with shacl-af enabled.
+/// Measured at the pinned revision, with shacl-af enabled.
 const BASELINE_PASS: usize = 8;
 
 fn suite_root() -> PathBuf {

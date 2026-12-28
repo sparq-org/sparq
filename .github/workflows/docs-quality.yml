@@ -360,6 +360,14 @@ jobs:
       - name: Self-test raw commitment signer inventory
         run: python3 scripts/tests/test_raw_commitment_signers.py
 
+      # Machine-readable data of the ZK SPARQL specifications (site/public/ns/vcq). The
+      # requirement list and the proof method declarations must match the Typst sources.
+      # Standard library only, no Typst, no network.
+      - name: vcq requirement list is current — GATING
+        run: python3 site/scripts/gen-vcq-requirements.py --check
+      - name: vcq proof method declarations match the specifications — GATING
+        run: python3 site/scripts/check-vcq-methods.py
+
       # ---- former job: readme-template (template) ----
       # sq-8ic6 (deferred half): PROMOTED to a HARD gate. The README-overhaul epic
       # (sq-9jw5) cleared the backlog — sq-inzv (#751) brought 20 publish=true crate READMEs to
@@ -574,15 +582,13 @@ jobs:
       # No compile / no files / no subprocess (mirrors perf-gate.py --self-test in bench.yml).
       - name: Self-test coverage-gate.py (ratchet + monotonicity aggregation logic)
         run: python3 scripts/coverage-gate.py --self-test
-      # sq-6vshe.6: the demotion auto-bead filer's PURE logic (id derivation +
-      # per-lane dedupe + append-only JSONL + log-tail truncation + issue-body assembly).
-      # It fires from fuzz.yml's randomized-run failure path (and any future demoted lane),
-      # so a regression in the filer must be caught HERE — on every PR — not only when a
-      # lane finally fails. Hermetic: no gh, no repo writes (mirrors coverage-gate.py
-      # --self-test; same stdlib-only, no-deps pattern as the differential filer's inline
-      # self-test in differential.yml).
-      - name: Self-test demoted-lane failure filer (id/dedupe/append/log-tail logic)
-        run: python3 scripts/ci-file-demoted-lane-failure.py --self-test
+      # The scripts that tell someone about a red nightly run only fire on a failure, so
+      # their logic is tested here, along with the rule that every `schedule:` workflow is
+      # on the nightly-alerts.yml list. Hermetic: the GitHub API is faked.
+      - name: Test the nightly failure alerts (every scheduled lane covered)
+        run: |
+          python3 scripts/tests/test_nightly_alerts.py
+          python3 scripts/bench-triage.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's
       # "Hard zone" step, which is guarded `github.event_name != 'schedule' && github.ref ==
@@ -813,9 +819,9 @@ jobs:
       # sq-gum8.13 (epic sq-gum8, paper factory F1): the fail-closed EVIDENCE-BINDING
       # verifier (scripts/verify-paper-evidence.py) upgrades every paper-evidence number's
       # source-trace from ASSERTED to MACHINE-VERIFIED — a canonical record's value must still
-      # MATCH its committed source (json-pointer / rust-anchor / doc-anchor) or sit on the
-      # shrink-only allowlist, else the paper build aborts (a ratchet rise or a rename can no
-      # longer silently republish a stale headline). The verifier is also wired into the paper
+      # MATCH its committed source through its `binding` (this self-test also requires the
+      # shrink-only allowlist to be empty), else the paper build aborts (a ratchet rise or a rename can no longer
+      # silently republish a stale headline). The verifier is also wired into the paper
       # build boundary (site/scripts/build-papers.mjs). Its --self-test is NON-VACUOUS: a
       # value-DRIFT fixture and a MISSING/renamed-anchor fixture each exit non-zero while the real
       # evidence file passes; it also proves the shrink-only ratchet (allowlist-grew / stale-entry)
