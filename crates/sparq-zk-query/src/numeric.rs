@@ -464,7 +464,8 @@ pub(crate) fn result(number: Number) -> Term {
 pub(crate) const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
 
 /// Casts have the sources of SPARQL 17.5. Every other term is an error, also
-/// an invalid literal and a language-tagged string.
+/// an invalid literal and a language-tagged string. Only the cast to
+/// `xsd:string` accepts each other literal and gives its lexical form.
 fn cast(op: Op, input: &Term) -> Result<Option<Term>, Error> {
     let l = match input {
         Term::Literal(l) => l,
@@ -549,7 +550,14 @@ fn string_text(l: &Literal) -> Option<String> {
     if plain(l) {
         return Some(exact_text(l.value(), false));
     }
-    Number::of(l).map(|n| float_string(n.num()))
+    if let Some(n) = Number::of(l) {
+        return Some(float_string(n.num()));
+    }
+    // An invalid literal is an error only for the datatypes above.
+    let dt = l.datatype();
+    let source = [xsd::BOOLEAN, xsd::DECIMAL, xsd::FLOAT, xsd::DOUBLE].contains(&dt)
+        || sparq_core::is_integer_datatype(dt.as_str());
+    (!source).then(|| l.value().to_owned())
 }
 
 impl crate::plan::Plan {

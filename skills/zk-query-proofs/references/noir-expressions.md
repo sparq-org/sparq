@@ -102,8 +102,10 @@ A cast reads the exact value of its source. `xsd:decimal` of a float or a double
 takes the closest value with 18 fractional digits, a tie the one closer to zero.
 `xsd:float` of a double rounds once to the nearest float, a tie to the even one. `xsd:string` prints an integral decimal
 as an integer and a float or a double from one millionth up to one million as a
-decimal. The sources are those of SPARQL 17.5. An invalid literal and a
-language-tagged string are errors.
+decimal. The sources are those of SPARQL 17.5. An invalid literal is an error.
+The cast to `xsd:string` also accepts a literal of any other datatype, such as an
+`xsd:date` or a language-tagged string, and gives its lexical form. The other
+casts reject it.
 
 The evaluator keeps intermediate arithmetic values in the circuit for
 numeric comparisons and expression lists such as `?x IN (1 / 0, 1)`.

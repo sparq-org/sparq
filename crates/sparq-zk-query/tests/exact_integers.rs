@@ -371,15 +371,29 @@ fn casts_read_the_exact_value() {
 #[test]
 fn casts_have_the_sources_of_sparql() {
     everywhere(&[
-        ("xsd:string({x})", "2024-01-01^date", "0", Unbound),
         (
             "xsd:string({x})",
-            "2024-01-01T00:00:00Z^dateTimeStamp",
+            "2024-01-01^date",
             "0",
-            Unbound,
+            Exact("2024-01-01^string"),
+        ),
+        ("xsd:string({x})", "x^date", "0", Exact("x^string")),
+        (
+            "xsd:string({x})",
+            "2024-01-01T24:00:00Z^dateTimeStamp",
+            "0",
+            Exact("2024-01-01T24:00:00Z^string"),
+        ),
+        (
+            "xsd:string({x})",
+            "P1D^dayTimeDuration",
+            "0",
+            Exact("P1D^string"),
         ),
         ("xsd:string({x})", "x^integer", "0", Unbound),
-        ("xsd:string({x})", "P1D^dayTimeDuration", "0", Unbound),
+        ("xsd:string({x})", "300^byte", "0", Unbound),
+        ("xsd:string({x})", "x^boolean", "0", Unbound),
+        ("xsd:string({x})", "x^dateTime", "0", Unbound),
         (
             "xsd:dateTime({x})",
             "2024-01-01T00:00:00Z^dateTimeStamp",

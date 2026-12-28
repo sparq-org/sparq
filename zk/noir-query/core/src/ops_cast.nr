@@ -9,7 +9,7 @@ use crate::ops_number::{
     empty, ieee_key, ieee_literal, interpret, Interpreted, parse_float_parts, Parsed, plain, truth_value,
 };
 use crate::ops_number_format::{canonical, digits, render, Scales, Shortest};
-use crate::suite_constants::{DT_BOOLEAN, DT_DATETIME, DT_DECIMAL, DT_STRING};
+use crate::suite_constants::{DT_BOOLEAN, DT_DATETIME, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_STRING};
 use crate::table::{Table, TermCell, unbound};
 use std::collections::bounded_vec::BoundedVec;
 
@@ -409,7 +409,11 @@ fn string_cast<let L: u32>(
             if yes { [116, 114, 117, 101, 0] } else { "false".as_bytes() }, if yes { 4 } else { 5 },
         ));
     } else if dated { text = date; }
-    if exact | real | boolean | dated | iri | (string & !crate::ops_text::ill_typed(value.text)) {
+    // A literal of another datatype keeps its lexical form.
+    let source = string | (dt == DT_BOOLEAN) | (dt == DT_DATETIME) | (dt == DT_DECIMAL) | (dt == DT_FLOAT)
+        | (dt == DT_DOUBLE) | crate::term_key::integer_datatype(dt);
+    let other = value.cell.bound & (value.cell.kind == 3) & !source;
+    if exact | real | boolean | dated | iri | other | (string & !crate::ops_text::ill_typed(value.text)) {
         crate::ops_lexical::string(text)
     } else { unbound() }
 }
@@ -591,7 +595,7 @@ fn casts_of_a_real_to_a_decimal_use_its_exact_value() {
 }
 
 #[test]
-fn a_string_cast_has_the_sources_of_a_cast() {
+fn a_string_cast_uses_the_value_or_the_lexical_form() {
     let string = |row| project::<1, 65, 1, 353>(row, [87], one_binade())[0][0];
     same(string(checked("007.50".as_bytes(), XSD_DECIMAL)), typed("7.5".as_bytes(), XSD_STRING));
     same(string(checked("-0.0".as_bytes(), XSD_DECIMAL)), typed("0".as_bytes(), XSD_STRING));
@@ -599,8 +603,12 @@ fn a_string_cast_has_the_sources_of_a_cast() {
     same(string(checked("1".as_bytes(), "http://www.w3.org/2001/XMLSchema#boolean".as_bytes())), typed("true".as_bytes(), XSD_STRING));
     same(string(checked("2024-02-28T24:00:00+00:00".as_bytes(), "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes())),
         typed("2024-02-29T00:00:00Z".as_bytes(), XSD_STRING));
-    same(string(checked("2024-02-28".as_bytes(), "http://www.w3.org/2001/XMLSchema#date".as_bytes())), unbound());
+    same(string(checked("2024-02-28".as_bytes(), "http://www.w3.org/2001/XMLSchema#date".as_bytes())), typed("2024-02-28".as_bytes(), XSD_STRING));
+    same(string(checked("x".as_bytes(), "http://www.w3.org/2001/XMLSchema#date".as_bytes())), typed("x".as_bytes(), XSD_STRING));
+    same(string(checked("2024-02-28T24:00:00Z".as_bytes(), "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes())),
+        typed("2024-02-28T24:00:00Z".as_bytes(), XSD_STRING));
     same(string(checked("x".as_bytes(), XSD_INTEGER)), unbound());
+    same(string(checked("300".as_bytes(), "http://www.w3.org/2001/XMLSchema#byte".as_bytes())), unbound());
     same(string(checked([97, 0], XSD_STRING)), unbound());
     same(string(checked([0xef, 0xbf, 0xbf], XSD_STRING)), unbound());
     same(string(checked([0xef, 0xbf, 0xbd], XSD_STRING)), typed([0xef, 0xbf, 0xbd], XSD_STRING));
