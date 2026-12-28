@@ -202,3 +202,49 @@ fn fresh_blinding_and_wrong_witness() {
     Arc::get_mut(plan).unwrap().a = msm::Query::new(&key.pk.a_query[1..]);
     assert_eq!(fast.blinded(&key, &z, &[Fr::ONE; 2]), Err(Error::Plan));
 }
+
+// Nested joins must neither deadlock nor depend on the number of threads,
+// with one caller or several sharing a pool.
+#[test]
+fn pools_of_any_size_agree() {
+    let setup = crate::Setup::generate().unwrap();
+    let owner = setup.verifier().unwrap();
+    let req = crate::tests::request(owner.digest());
+    let bytes = setup.encode();
+    let c = crate::tests::imported(1, &["2009-05-23"], false);
+    let coins = [Fr::from(3), -Fr::from(5)];
+    let mut expected = None;
+    for threads in [1, 2, 4, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let key = pool
+            .install(|| crate::HolderCache::default().prefetch(owner.digest(), &bytes))
+            .unwrap();
+        let relation = Relation::prepare(&req, &key.validated(&req).unwrap(), &c).unwrap();
+        // The commitment is freshly blinded. Fix it after the first pool.
+        let (z, public) = expected
+            .get_or_insert_with(|| {
+                let public = relation.statement.public();
+                let z = relation.assign_with(key.template.variables, true).unwrap();
+                let proof = Prover::Arkworks.blinded(&key, &z, &coins).unwrap();
+                ((z, public), proof)
+            })
+            .0
+            .clone();
+        let proof = &expected.as_ref().unwrap().1;
+        let fast = Prover::portable(&key.template, &key.pk, None).unwrap();
+        let run = || {
+            assert_eq!(&fast.blinded(&key, &z, &coins).unwrap(), proof);
+            assert!(owner.accepts(proof, &public).unwrap());
+        };
+        pool.install(run);
+        pool.install(|| (0..2 * threads).into_par_iter().for_each(|_| run()));
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| pool.install(run));
+            }
+        });
+    }
+}

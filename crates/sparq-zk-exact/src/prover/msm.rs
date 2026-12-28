@@ -235,12 +235,19 @@ where
 }
 const WIDTHS: std::ops::RangeInclusive<usize> = 8..=16;
 
-// Affine additions for this many half-size terms, plus the two sums of
-// each bucket in `weighted`. Size from public counts only.
+// Affine additions for this many half-size terms: one per term and one for
+// each occupied bucket of `weighted` in every window, and its projective
+// sums at their relative cost. A half has 127 bits, so the last window of
+// width 14 mostly reads zero. Size from public counts only. Larger bucket
+// sets leave the cache of one core.
 fn width(terms: usize) -> usize {
-    WIDTHS
-        .min_by_key(|&w| 128usize.div_ceil(w) * (5 * terms + (11 << (w - 1))))
-        .expect("range")
+    let cost = |w: usize| {
+        let buckets = 1 << (w - 1);
+        let sums = buckets * terms / (buckets + terms) + (8 << (w / 2));
+        let windows = 128usize.div_ceil(w);
+        windows * (terms + sums) - if w == 14 { terms / 2 } else { 0 }
+    };
+    (10..=14).min_by_key(|&w| cost(w)).expect("range")
 }
 fn combine<P: SWCurveConfig>(wins: &[Projective<P>], w: usize) -> Projective<P> {
     let mut total = Projective::<P>::zero();
@@ -387,17 +394,18 @@ mod tests {
         let g = G1Projective::generator().into_affine();
         // Wider windows only for more terms, across every size in use.
         let mut last = *WIDTHS.start();
-        for k in 0..20 {
+        for k in 10..20 {
             let w = width(1 << k);
             assert!(w >= last && WIDTHS.contains(&w), "{k}");
             last = w;
         }
-        assert!(width(1 << 6) < width(1 << 19));
+        assert!(width(1 << 10) < width(1 << 19));
         // Points at infinity do not count.
         let mut bases = vec![g; 1 << 13];
         assert_eq!(Query::new(&bases).w, width(bases.len() * 5 / 4));
-        bases[64..].fill(Affine::zero());
-        assert_eq!(Query::new(&bases).w, width(80));
+        bases[1024..].fill(Affine::zero());
+        assert_eq!(Query::new(&bases).w, width(1280));
+        assert_ne!(width(1280), width((1 << 13) * 5 / 4));
 
         macro_rules! doubles {
             ($group:ty) => {{
