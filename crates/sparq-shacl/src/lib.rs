@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 mod eval;
+mod expansion;
 mod functions;
 // (sq-uz0) sh:shapesGraph / owl:imports shapes-graph ASSEMBLY
 // (W3C SHACL §§3.1/3.3 (shapes-graph)) — OPT-IN behind the `imports` cargo feature so the base

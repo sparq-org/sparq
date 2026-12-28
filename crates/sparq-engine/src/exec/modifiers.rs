@@ -863,33 +863,14 @@ fn order_general(
     #[cfg(feature = "parallel")]
     let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // sq-6aefu: mirror FILTER/BIND worker_install because key_of can re-enter EXISTS,
-        // extension functions / spatial on rayon workers.
-        let fns = functions::snapshot();
-        let vw = view::snapshot();
-        let spx = spatial::snapshot();
-        // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-        // a worker that missed the registry would dial the IRI instead of answering it.
-        #[cfg(feature = "service-local")]
-        let lsv = local_services::snapshot();
-        #[cfg(not(target_arch = "wasm32"))]
-        let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-        let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-        b.rows
+        let state = WorkerState::capture();
+        let keyed = b
+            .rows
             .par_iter()
             .enumerate()
-            .map(|entry| {
-                let _fns = functions::worker_install(&fns);
-                let _vw = view::worker_install(&vw);
-                let _spx = spatial::worker_install(&spx);
-                #[cfg(feature = "service-local")]
-                let _lsv = local_services::worker_install(&lsv);
-                #[cfg(not(target_arch = "wasm32"))]
-                let _qn = query_now::worker_install(qn);
-                let _qb = query_base_worker_install(&qb);
-                key_of(entry)
-            })
-            .collect::<Result<_, String>>()?
+            .map_init(|| state.enter(), |_, entry| key_of(entry))
+            .collect::<Result<_, String>>();
+        state.finish(keyed)?
     } else {
         b.rows.iter().enumerate().map(key_of).collect::<Result<_, String>>()?
     };
