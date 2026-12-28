@@ -462,7 +462,7 @@ odrl-authz = ["solid-authz", "sparq-solid/odrl-bridge", "dep:sparq-policy"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.9" }
+sparq-core = { path = "../sparq-core", version = "0.1.9", features = ["untrusted-rdf"] }
 # (sq-o5bi, sq-0g6g) The swappable serving core (ring + writer) lives behind an
 # `ArcSwap` so an online restore can atomically install a rehydrated core while readers load
 # lock-free — the same arc-swap the ring uses internally. `backup`-feature ONLY: the default

@@ -455,8 +455,8 @@ fn model_aggregate(n: usize) -> Result<CommCounter, MpcError> {
 }
 
 /// Model the hidden-value all-pairs equi-join over `|L| = |R| = scale` rows/holder:
-/// `scale²` mutually-independent secret-shared equality tests, each = 3 deals
-/// (key_L, key_R, mask) + 1 multiplication + 1 open. This is the cost center: the
+/// `scale²` mutually-independent secret-shared equality tests, each = 4 deals
+/// (key_L, key_R, mask, random zero) + 1 multiplication + 1 open. This is the cost center: the
 /// opens / mults grow as the PRODUCT of the row counts (the round-count explosion
 /// the literature flags).
 /// `scale²` is a product of a caller-chosen number with itself, so it is counted
@@ -1229,6 +1229,22 @@ mod tests {
                 tamper_evident_cell(class, 3, 4),
                 Err(MpcError::NotYetImplemented { .. })
             ));
+        }
+    }
+
+    /// What `research/mpc-malicious-security-design.md` says about traffic: the checked join
+    /// sends more than twice the bytes from three parties on, and the ratio grows with `t`.
+    #[test]
+    fn the_checked_join_sends_more_than_twice_the_bytes_from_three_parties() {
+        for scale in [8usize, 16, 64] {
+            let ratio = |n| {
+                let class = QueryClass::HiddenValueEquiJoin;
+                let plain = cell(class, n, scale).unwrap();
+                let checked = tamper_evident_cell(class, n, scale).unwrap();
+                checked.bytes_per_party().unwrap() as f64 / plain.bytes_per_party().unwrap() as f64
+            };
+            assert!(ratio(2) < 2.0 && 2.0 < ratio(3));
+            assert!(ratio(3) < ratio(5) && ratio(5) < ratio(7));
         }
     }
 

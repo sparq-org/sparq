@@ -6,6 +6,10 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)] // [OPUS-4.8] sq-emay: crate has zero `unsafe`
 
+/// The stack of each thread that runs a query or an update, as large as the server's own threads
+/// have. Both recurse once per level of the request, which the parser limits.
+const THREAD_STACK: usize = 8 << 20;
+
 mod applier;
 /// [OPUS-4.8] sq-xa15c (#1248 items 1+2) — the **in-process embedding seam**: a small,
 /// documented facade over the engine's read/write/probe entry points

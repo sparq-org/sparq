@@ -197,8 +197,21 @@ use sparq_server::{bind_posture, router, AppState, AuthPosture, BindPosture, Ser
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// The stack of each worker and blocking thread, and of those that a large query is spread over.
+/// Reading and evaluating a query recurses once per level of its operators, which the parser limits.
+/// The default of 2 MiB is enough for that limit in a release build; this leaves a margin.
+const THREAD_STACK: usize = 8 << 20;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    sparq_engine::set_worker_stack_size(THREAD_STACK);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // sq-toze.36 (cert gap GX-13): the `--health-probe` subcommand is the
     // Dockerfile HEALTHCHECK's check. The runtime image is distroless (no shell, no curl/wget),
     // so the server probes its OWN loopback /health endpoint and exits 0 (healthy) / non-zero

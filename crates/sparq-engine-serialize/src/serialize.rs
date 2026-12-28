@@ -1756,6 +1756,7 @@ fn detect_lists(triples: &[Triple]) -> ListInfo {
     // Pass 2 — for every triple that points at a candidate head (a cell reached by a
     // non-`rdf:rest` predicate), walk and validate the whole chain before committing it.
     let mut info = ListInfo::default();
+    let mut lists = Vec::new();
     for t in triples {
         if t.predicate.as_str() == RDF_REST {
             continue; // interior link, not a head reference
@@ -1794,9 +1795,55 @@ fn detect_lists(triples: &[Triple]) -> ListInfo {
                 info.cells.insert(b.clone());
             }
             info.heads.insert(head.clone(), elems);
+            lists.push((&t.subject, head, chain));
         }
     }
+    bound_list_nesting(&mut info, lists);
     info
+}
+
+/// How many lists nest inside one another, the bound fromRdf in `sparq-jsonld` keeps.
+const MAX_LIST_NESTING: usize = 16;
+
+/// Leaves a list that nests deeper than [`MAX_LIST_NESTING`] as ordinary nodes; the count
+/// starts again inside it. A list that holds itself, or that only such a list refers to, stays
+/// ordinary nodes too, as no node would write it. `lists` has each head with its referring subject and its cells.
+fn bound_list_nesting(
+    info: &mut ListInfo,
+    lists: Vec<(&NamedOrBlankNode, &oxrdf::BlankNode, Vec<oxrdf::BlankNode>)>,
+) {
+    let mut chains = std::collections::HashMap::new();
+    let mut todo = Vec::new();
+    for (subject, head, chain) in lists {
+        if !matches!(subject, NamedOrBlankNode::BlankNode(b) if info.cells.contains(b)) {
+            todo.push((head.clone(), 1));
+        }
+        chains.insert(head, chain);
+    }
+    while let Some((head, depth)) = todo.pop() {
+        let chain = chains.remove(&head);
+        let keep = depth <= MAX_LIST_NESTING;
+        for element in &info.heads[&head] {
+            if let Term::BlankNode(b) = element {
+                if info.heads.contains_key(b) {
+                    todo.push((b.clone(), if keep { depth + 1 } else { 1 }));
+                }
+            }
+        }
+        if !keep {
+            info.heads.remove(&head);
+            for cell in chain.into_iter().flatten() {
+                info.cells.remove(&cell);
+            }
+        }
+    }
+    // Every other head has one referrer, so the walk misses only those behind a cycle.
+    for (head, chain) in chains {
+        info.heads.remove(head);
+        for cell in chain {
+            info.cells.remove(&cell);
+        }
+    }
 }
 
 /// Which JSON-LD 1.1 document form [`write_jsonld`] / [`graph_to_jsonld`] emits.
@@ -4792,6 +4839,66 @@ ex:bob
         }
         let g0 = Graph::load_str(&nt, "ntriples").unwrap();
         assert_compact_count_iso(&g0, r#"{"@vocab":"http://ex/"}"#);
+    }
+
+    // The direct writers bound how deep `@list`s nest and keep every triple.
+    #[test]
+    fn direct_writers_bound_list_nesting() {
+        let n = 20_000;
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let mut nt = String::from("<http://ex/s> <http://ex/p> _:l0 .\n");
+        for i in 0..n {
+            let first = if i + 1 < n { format!("_:l{}", i + 1) } else { "\"x\"".to_string() };
+            nt.push_str(&format!("_:l{i} <{rdf}first> {first} .\n_:l{i} <{rdf}rest> <{rdf}nil> .\n"));
+        }
+        let g0 = Graph::load_str(&nt, "ntriples").unwrap();
+        for form in [JsonLdForm::Expanded, JsonLdForm::Flattened, JsonLdForm::Compacted] {
+            let doc = graph_to_jsonld(&g0, form);
+            assert!(doc.contains(&"{\"@list\":[".repeat(MAX_LIST_NESTING)), "lists still nest");
+            assert!(!doc.contains(&"{\"@list\":[".repeat(MAX_LIST_NESTING + 1)));
+            let back = Graph::load_str(&doc, "jsonld").unwrap();
+            assert_eq!(triple_count(&back), triple_count(&g0));
+        }
+    }
+
+    // Lists that hold themselves or each other, and what hangs from them, keep every triple.
+    #[test]
+    fn direct_writers_keep_cyclic_lists() {
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let list = |head: &str, items: &[&str]| -> String {
+            let cell = |i: usize| if i == 0 { format!("_:{head}") } else { format!("_:{head}x{i}") };
+            (0..items.len())
+                .map(|i| {
+                    let rest = if i + 1 < items.len() { cell(i + 1) } else { format!("<{rdf}nil>") };
+                    format!("{0} <{rdf}first> {1} .\n{0} <{rdf}rest> {rest} .\n", cell(i), items[i])
+                })
+                .collect()
+        };
+        let ring: String = (0..40).map(|i| list(&format!("r{i}"), &[&format!("_:r{}", (i + 1) % 40)])).collect();
+        let nil_in_ring = format!("_:a <{rdf}first> 1 .\n_:a <{rdf}rest> _:b .\n_:b <{rdf}first> 2 .\n_:b <{rdf}rest> _:a .\n")
+            .replace(" 1 ", " \"1\" ")
+            .replace(" 2 ", " \"2\" ");
+        for cyclic in [
+            list("a", &["_:b"]) + &list("b", &["_:a"]),
+            list("a", &["_:a"]),
+            list("a", &["\"1\"", "_:a", "\"2\""]),
+            list("a", &["\"1\"", "_:b"]) + &list("b", &["_:a", "_:c"]) + &list("c", &["\"2\"", "\"3\""]),
+            nil_in_ring,
+            ring,
+        ] {
+            let nt = format!("{cyclic}<http://ex/s> <http://ex/p> _:l .\n{}", list("l", &["\"4\"", "\"5\""]));
+            let g0 = Graph::load_str(&nt, "ntriples").unwrap();
+            for form in [JsonLdForm::Expanded, JsonLdForm::Flattened, JsonLdForm::Compacted] {
+                let doc = graph_to_jsonld(&g0, form);
+                assert!(doc.contains("\"@list\":["), "the list outside the cycle is still one: {doc}");
+                let back = Graph::load_str(&doc, "jsonld").unwrap();
+                assert_eq!(triple_count(&back), triple_count(&g0), "{form:?}: {doc}");
+                let firsts = |g: &Graph| {
+                    graph_to_nquads(g).lines().filter(|l| l.contains("#first>")).count()
+                };
+                assert_eq!(firsts(&back), firsts(&g0), "{form:?}: {doc}");
+            }
+        }
     }
 
     // A framed chain embedded deeper than the walks allow falls back to the expanded
