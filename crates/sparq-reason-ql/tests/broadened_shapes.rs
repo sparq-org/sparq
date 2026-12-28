@@ -434,6 +434,30 @@ mod gated {
     /// TBox: :Employee rdfs:subClassOf :Intermediate  (role-sub approximation — avoids blank
     /// node in the N-Triples TBox fixture). We use a role-inclusion TBox that produces an
     /// extra disjunct only when the object is unbound (non-shared). sq-pbz04.3.6
+    /// `A ⊑ ∃p` gives each `A` a `p`-successor without a name, which is no witness for a blank
+    /// node that has to have an `r` too.
+    #[test]
+    fn a_shared_blank_node_is_not_an_unnamed_successor() {
+        let t = tbox(&[
+            "<http://example.org/test#A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:e .",
+            "_:e <http://www.w3.org/2002/07/owl#onProperty> <http://example.org/test#p> .",
+            "_:e <http://www.w3.org/2002/07/owl#someValuesFrom> \
+             <http://www.w3.org/2002/07/owl#Thing> .",
+        ]);
+        let data = abox(&[
+            &format!("<http://example.org/test#a> <{TYPE}> <http://example.org/test#A> ."),
+            "<http://example.org/test#z> <http://example.org/test#r> <http://example.org/test#y> .",
+        ]);
+        for shared in ["_:n", "?n"] {
+            let query = q(&format!("{PRE} SELECT ?x WHERE {{ ?x :p {shared} . {shared} :r ?y }}"));
+            let rewritten = rewrite(&query, &t).unwrap();
+            assert!(answers(&rewritten.query, &data).is_empty(), "{shared}");
+        }
+        let unshared = q(&format!("{PRE} SELECT ?x WHERE {{ ?x :p _:n }}"));
+        let rewritten = rewrite(&unshared, &t).unwrap();
+        assert_eq!(answers(&rewritten.query, &data), BTreeSet::from([vec![iri("a")]]));
+    }
+
     #[test]
     fn sparqldl08_shared_blank_node_blocks_existential_gen() {
         // TBox: :manages rdfs:subPropertyOf :p .
