@@ -49,7 +49,7 @@ fn site_transcripts_match_the_cli() {
     let json = match std::fs::read_to_string(&file) {
         Ok(json) => json,
         // Only the crate packaged for crates.io has no website next to it.
-        Err(_) if !manifest_dir.join("../../site").is_dir() => return,
+        Err(_) if !file.parent().is_some_and(Path::is_dir) => return,
         Err(e) => panic!("{}: {e}", file.display()),
     };
     let walkthroughs: Value = serde_json::from_str(&json).expect("valid JSON");
