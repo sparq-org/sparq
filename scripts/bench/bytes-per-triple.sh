@@ -6,7 +6,7 @@
 #                   dictionary / six-permutation store / literal-value caches, plus the
 #                   kernel's post-load VmRSS and peak VmHWM (allocator + parse transients);
 #                   measured in BOTH in-RAM storage modes — raw and the memory-bound
-#                   `into_compressed` (block-compressed perms + blob dict).
+#                   `into_compressed` (block-compressed perms).
 #   2. EXTERNAL   : on-disk index directory size (raw and block-compressed `save`), and the
 #                   peak RSS of the BOUNDED-RAM external `build` (sparq's pinned low-resource
 #                   story — a different axis from RDFox's in-memory numbers; measure both,
@@ -104,7 +104,7 @@ for SCALE in $SCALES; do
   LOAD_S=$(ms_field "$MS" load_s)
   GNU_HWM=$(time_hwm_bytes "$TV")            # cross-check of memstat's VmHWM
 
-  # In-RAM MEMORY-BOUND mode (block-compressed perms + blob dict, Graph::into_compressed) —
+  # In-RAM MEMORY-BOUND mode (block-compressed perms, Graph::into_compressed) —
   # the other end of the in-memory footprint/latency trade. Byte counts are deterministic.
   MSC="$SCRATCH/memstat-comp-$SCALE.tsv"
   log "scale=$SCALE: memstat compressed (memory-bound in-RAM mode)..."

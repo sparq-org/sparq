@@ -115,7 +115,7 @@ for c in sparq-core sparq-vectors sparq-cli sparq-zk-compose sparq-bench sparq-e
 # sparq-bench: 2  sparq-engine: 4  → ≥ each crate's source unsafe count
 ```
 For examples, see the `sparq-core` register rows for `from_utf8_unchecked` in
-`dict.rs` (`rd_str`) and the `Send` and `Sync` implementations for `SlotPtr` in
+`dict/arena.rs` (`TermArena::read`) and the `Send` and `Sync` implementations for `SlotPtr` in
 `dict.rs` and `dictspill.rs`. Each argument sits directly above the corresponding site.
 
 ## MS-6 — Miri lane

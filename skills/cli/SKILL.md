@@ -201,7 +201,7 @@ cargo run --release -p sparq-cli --features hdt-write -- \
 - **In-RAM encoding** — `SPARQ_STORE_PROFILE` applies to `query`, `bench`, `reason`
   and `scaling`. Unset or `raw` keeps the compiled indexes uncompressed.
   `compressed` re-encodes them after load with `Graph::into_compressed`
-  (block-compressed permutations and a blob dictionary). Unknown values,
+  (block-compressed permutations, the same packed dictionary). Unknown values,
   including `compact-index`, exit with code 2. Compression targets resident
   memory. Its load peak still includes the raw build. For a peak-bound load,
   use the external `build` with `SPARQ_BUILD_COMPRESSED=1` and `query-mmap`.
