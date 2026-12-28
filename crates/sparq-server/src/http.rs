@@ -636,7 +636,8 @@ pub struct ServerConfig {
     /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph in one
     /// pinned generation. The index is cached in [`AppState`] and rebuilt on the blocking pool
     /// by the first request after a write. Results are capped at 100 candidates. It cannot apply
-    /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false` (the default) leaves the endpoint off: `/complete` is `404`.
+    /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false`
+    /// (the default) leaves the endpoint off: `/complete` is `404`.
     ///
     /// This field exists only with the `complete` cargo feature. A build without that feature
     /// compiles no completion route, cache, or `sparq-text` dependency and pays zero cost. Set by
