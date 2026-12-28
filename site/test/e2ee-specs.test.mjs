@@ -74,7 +74,7 @@ test("a read secret is accepted only if the administrator signed its digest", ()
 
 test("the encryption spec fixes which objects and signatures are accepted", () => {
   assert.match(e2ee, /its decrypted length equals its field 9 and is one of the classes/);
-  assert.match(e2ee, /the level of the root is from 1 to 64/);
+  assert.match(e2ee, /operation object has a level of at most 64/);
   assert.match(e2ee, /A receiver #must accept every other object/);
   assert.match(e2ee, /These are rules for the sender only/);
   assert.match(e2ee, /The equation multiplied by the cofactor #mustnot be used/);

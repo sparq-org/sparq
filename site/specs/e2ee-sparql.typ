@@ -910,8 +910,8 @@ negative integers are allowed there and text strings #mustnot be checked for val
 A commit or transition record is invalid if it is longer than 262144 octets, names more than 1024
 parents, 4096 operation objects or 4096 publishers, has more than 64 entries in one map, including
 ignored ones, more than 4096 elements in one array, including ignored ones, or an item more than 16 levels
-inside an ignored value. The limits on maps, arrays and levels also hold for blocks and nodes, and an ignored
-string in a node has at most 262144 octets.
+inside an ignored value. The limits on maps, arrays and levels also hold for blocks and nodes. An ignored
+string has at most 262144 octets in a node and 4194320 in a block.
 
 An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more than 65536 entries in
 `adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
@@ -1006,17 +1006,18 @@ do not decode as a `block` match no digest, so that block has not been received 
 An object is a tree of blocks. The root is an inner block, and the leaves, taken in the order in which
 the nodes list them, hold consecutive parts of the plaintext. A receiver #must check that
 
-- every block opens (`CORE-6`), its decrypted length equals its field 9 and is one of the classes, and the
-  plaintext length fits in it;
+- every block opens: its key commitment (`CORE-6`) and tag match, its decrypted length equals its field 9 and
+  is one of the classes, and the plaintext length fits in it;
 - the root has position 0 and declares at least two blocks;
 - every other block has the object identifier and the number of blocks of the root, and the identifier,
   position and digest that its parent names;
 - no identifier or position occurs twice, every position is below the number of blocks, and the tree has
   exactly that number of blocks;
 - every inner block holds a `node` with at least one child, within the fixed limits;
-- the level of the root is from 1 to 64, and that of any other node is one below its parent's;
+- the level of the root is at least 1, and that of any other node is one below its parent's;
 - field 4 of every node is the number of plaintext octets below it; and
-- a commit object or operation object is within the fixed limits for its length and number of blocks.
+- the root of a commit object or operation object has a level of at most 64, and the object is within the
+  fixed limits for its length and number of blocks.
 
 A receiver #must accept every other object, apart from local limits (`CORE-4`). The sender #must choose the
 smallest class that is large enough, fill with zero octets, and give positions from 1 to the leaves and then
@@ -1065,7 +1066,8 @@ content digest.
 
 The content token is `sparq-crdt-delta/1`, or
 `urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for a transition commit. A commit with any other
-content token is invalid. A transition commit is valid only if:
+content token is invalid, and so is one whose repository, branch or epoch is not the one with which its
+object was opened. A transition commit is valid only if:
 
 - its author is the administrator key, and that key also signed the transition record;
 - its field 9 names exactly one object, whose plaintext is that record;
