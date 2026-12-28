@@ -4,9 +4,12 @@
 use super::{CredentialGraph, Rejected, VERIFIED_ISSUER, VERIFIED_ISSUERS};
 use crate::evaluate::{DatasetProfile, admit_query, literal};
 use crate::v3;
-use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term, Variable};
 use spargebra::Query;
-use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
+use spargebra::algebra::{
+    AggregateExpression, AggregateFunction, Expression, GraphPattern, OrderExpression,
+};
+use spargebra::term::{NamedNodePattern, TermPattern};
 use sparq_core::{Graph, dict::Dict};
 use sparq_engine::{EbvSemantics, PreparedQuery};
 use std::fmt::Write;
@@ -53,7 +56,26 @@ fn check_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {
     Ok(())
 }
 
-/// [`v3::query_shape`] under the rules of this relation; see [`check_query`].
+/// [`check_query`] for a query over the credential graphs and issuer graph.
+///
+/// # Errors
+/// As [`check_query`]. Also rejects a query with both `GRAPH` and `EXISTS`:
+/// graph names are blank nodes, and evaluation admits `EXISTS` only when no
+/// blank node can be substituted into its body.
+pub fn check_dataset_query(query: &str) -> Result<(), Rejected> {
+    check_graph_exists(&prepare(query)?)
+}
+
+fn check_graph_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {
+    let pattern = where_clause(prepared.query());
+    if contains_graph(pattern) && find(pattern, false, &|_, in_exists| in_exists) {
+        return Err(Rejected("EXISTS with GRAPH is not admitted"));
+    }
+    Ok(())
+}
+
+/// [`v3::query_shape`] under the rules of this relation; see
+/// [`check_dataset_query`].
 ///
 /// # Errors
 /// As [`v3::query_shape`].
@@ -61,7 +83,9 @@ fn check_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {
 pub fn query_shape(query: &str) -> Result<v3::QueryShape, v3::ShapeError> {
     v3::classify(query, |prepared| {
         check_version(prepared).map_err(|_| v3::ShapeError::Version)?;
-        check_exists(prepared).map_err(v3::ShapeError::NotAdmitted)
+        check_exists(prepared)
+            .and_then(|()| check_graph_exists(prepared))
+            .map_err(v3::ShapeError::NotAdmitted)
     })
 }
 
@@ -89,9 +113,77 @@ pub(super) fn evaluate(
             DatasetProfile::GraphResultsBlankFree
         },
     )?;
+    if blanks {
+        check_concatenation(pattern, credentials)?;
+    }
     let graph = build(credentials, &request.policy.dataset)?;
     built();
     v3::evaluate_prepared(&prepared, &graph, &request.policy)
+}
+
+/// Refuses `GROUP_CONCAT` over a variable that may hold a blank node. `STR` has
+/// no value for one, and the engine would concatenate its dataset label.
+///
+/// A variable holds no blank node when each of its occurrences is a predicate,
+/// the object of a constant predicate without blank objects in the credentials,
+/// or a constant binding. Admission leaves only variables and constants as
+/// operands.
+fn check_concatenation(
+    pattern: &GraphPattern,
+    credentials: &[CredentialGraph],
+) -> Result<(), Rejected> {
+    let blank_object = |predicate: &NamedNode| {
+        credentials.iter().any(|credential| {
+            credential.quads.iter().any(|quad| {
+                quad.predicate == *predicate && matches!(quad.object, Term::BlankNode(_))
+            })
+        })
+    };
+    let may_be_blank = |v: &Variable| {
+        let is = |t: &TermPattern| matches!(t, TermPattern::Variable(x) if x == v);
+        find(pattern, false, &|p, _| match p {
+            GraphPattern::Bgp { patterns } => patterns.iter().any(|t| {
+                is(&t.subject)
+                    || is(&t.object)
+                        && match &t.predicate {
+                            NamedNodePattern::NamedNode(p) => blank_object(p),
+                            NamedNodePattern::Variable(_) => true,
+                        }
+            }),
+            GraphPattern::Path {
+                subject, object, ..
+            } => is(subject) || is(object),
+            GraphPattern::Graph { name, .. } => {
+                matches!(name, NamedNodePattern::Variable(x) if x == v)
+            }
+            GraphPattern::Extend {
+                variable,
+                expression,
+                ..
+            } => {
+                variable == v
+                    && !matches!(
+                        expression,
+                        Expression::Literal(_) | Expression::NamedNode(_)
+                    )
+            }
+            GraphPattern::Group { aggregates, .. } => aggregates.iter().any(|(x, _)| x == v),
+            _ => false,
+        })
+    };
+    if find(pattern, false, &|p, _| match p {
+        GraphPattern::Group { aggregates, .. } => aggregates.iter().any(|(_, a)| {
+            matches!(a, AggregateExpression::FunctionCall {
+                name: AggregateFunction::GroupConcat { .. },
+                expr: Expression::Variable(v),
+                ..
+            } if may_be_blank(v))
+        }),
+        _ => false,
+    }) {
+        return Err(Rejected("GROUP_CONCAT over blank nodes is not admitted"));
+    }
+    Ok(())
 }
 
 fn where_clause(query: &Query) -> &GraphPattern {

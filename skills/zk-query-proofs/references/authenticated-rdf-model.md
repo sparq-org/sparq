@@ -120,7 +120,10 @@ together; a query attributes a claim to an issuer by joining `GRAPH ?g` with the
 issuer graph. The capacity checks count the credentials' own quads, not the
 issuer graph or the merged copy. `FILTER EXISTS` and `FILTER NOT EXISTS` are
 admitted only when no blank node can reach them: no credential has one and the
-query has no `GRAPH`. `authenticated_rdf::contains_graph` reports the latter.
+query has no `GRAPH`. `authenticated_rdf::contains_graph` reports the latter, and
+`authenticated_rdf::check_dataset_query` refuses the combination before evaluation.
+`GROUP_CONCAT` over a variable that may hold a blank node, including any graph
+name, is refused: `STR` has no value for one.
 
 Queries follow SPARQL 1.2. An ill-typed boolean or number has no effective
 boolean value, so `FILTER(!?x)` drops a row where `?x` is `"abc"^^xsd:boolean`.
@@ -128,7 +131,7 @@ A `VERSION` declaration must be `"1.2"` or `"1.2-basic"`. `MINUS` anywhere insid
 `EXISTS` or `NOT EXISTS` is refused, because the engine evaluates that combination
 under the 2013 substitution reading. `authenticated_rdf::check_query` applies these
 rules on the host and in the guest, and `authenticated_rdf::query_shape` applies
-them to a protocol request.
+them, with the `GRAPH` rule above, to a protocol request.
 
 Each credential's blank nodes get
 their own scope, so they never join across credentials. Signed literal lexical

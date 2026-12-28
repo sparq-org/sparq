@@ -223,6 +223,7 @@ impl ProofMethod for ZkVm {
         salt: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
+        auth::check_dataset_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         let witness = auth::Witness {
             request: guest_request(req, digest, self.suite),
             dataset: auth::PrivateCredentials {

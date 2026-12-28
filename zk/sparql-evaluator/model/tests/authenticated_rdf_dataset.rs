@@ -598,6 +598,13 @@ fn exists_is_admitted_only_when_no_blank_node_can_reach_it() {
         "ASK { { GRAPH vcq:verifiedIssuers { ?g ?p ?i } } FILTER EXISTS { ?g ?q ?r } }",
     ] {
         assert_eq!(run(query, vec![degree()]).unwrap_err(), refused, "{query}");
+        // The refusal depends on the query alone, so admission makes it too.
+        let query = format!("PREFIX vcq: <{VCQ}> PREFIX ex: <http://ex/> {query}");
+        assert_eq!(
+            auth::check_dataset_query(&query).unwrap_err(),
+            Rejected("EXISTS with GRAPH is not admitted")
+        );
+        auth::check_query(&query).unwrap();
     }
     let blank = university(&format!(
         "<urn:vc:university> <{CRED}credentialSubject> _:s .\n_:s <http://ex/degree> \"PhD\" .\n"
@@ -615,6 +622,53 @@ fn exists_is_admitted_only_when_no_blank_node_can_reach_it() {
         "ASK { GRAPH ?g { ?s ex:degree ?d } MINUS { GRAPH ?g { ?s ex:revoked ?r } } }",
         vec![degree()]
     ));
+}
+
+#[test]
+fn concatenation_never_uses_a_dataset_label() {
+    let refused = Rejected("GROUP_CONCAT over blank nodes is not admitted");
+    let named = |id: &str, name: &str| {
+        self_service(
+            id,
+            &format!(
+                "{}<did:example:holder> <http://ex/name> \"{name}\" .\n\
+                 <did:example:holder> <http://ex/address> _:a .\n",
+                subject(id, "did:example:holder")
+            ),
+        )
+    };
+    let credentials = || vec![named("urn:vc:one", "a"), named("urn:vc:two", "b")];
+    for query in [
+        "SELECT (GROUP_CONCAT(?g) AS ?x) { GRAPH ?g { ?s ex:name ?n } }",
+        "SELECT ?n (GROUP_CONCAT(DISTINCT ?g) AS ?x) { GRAPH ?g { ?s ex:name ?n } } GROUP BY ?n",
+        "SELECT (GROUP_CONCAT(?g) AS ?x) { GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i } }",
+        "SELECT (GROUP_CONCAT(?a) AS ?x) { ?s ex:address ?a }",
+        "SELECT (GROUP_CONCAT(?s) AS ?x) { ?s ex:name ?n }",
+        "SELECT (GROUP_CONCAT(?o) AS ?x) { ?s ?p ?o }",
+        "SELECT (GROUP_CONCAT(?a) AS ?x) { ?s ex:name/^ex:name/ex:address ?a }",
+        "SELECT (GROUP_CONCAT(?b) AS ?x) { ?s ex:address ?a BIND(?a AS ?b) }",
+        "SELECT ?n { ?s ex:name ?n } GROUP BY ?n HAVING (GROUP_CONCAT(?s) != \"\")",
+    ] {
+        assert_eq!(run(query, credentials()).unwrap_err(), refused, "{query}");
+    }
+    let literal = |text: &str| vec![vec![Some(format!("\"{text}\""))]];
+    for (query, expected) in [
+        (
+            "SELECT (GROUP_CONCAT(DISTINCT ?n) AS ?x) { ?s ex:name ?n FILTER(?n = \"a\") }",
+            "a",
+        ),
+        (
+            "SELECT (GROUP_CONCAT(DISTINCT ?i) AS ?x) \
+             { GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i } }",
+            SELF_SERVICE,
+        ),
+        (
+            "SELECT (GROUP_CONCAT(DISTINCT ?p) AS ?x) { ?s ?p \"a\" }",
+            "http://ex/name",
+        ),
+    ] {
+        assert_eq!(rows(query, credentials()), literal(expected), "{query}");
+    }
 }
 
 #[test]

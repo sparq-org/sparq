@@ -80,6 +80,13 @@ fn authenticated_shapes_follow_the_authenticated_relation() {
             "MINUS inside EXISTS is not admitted"
         )))
     );
+    let graph = "ASK { GRAPH ?g { ?s ?p ?o } FILTER NOT EXISTS { ?s ?p ?x } }";
+    assert_eq!(
+        authenticated(graph),
+        Err(ShapeError::NotAdmitted(Rejected(
+            "EXISTS with GRAPH is not admitted"
+        )))
+    );
     assert_eq!(authenticated("SELECT WHERE"), Err(ShapeError::Parse));
     // The exact relation keeps its own profile.
     assert_eq!(

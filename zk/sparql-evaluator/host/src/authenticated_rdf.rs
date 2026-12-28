@@ -55,7 +55,7 @@ use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_with_limit, verify
 use serde::{Deserialize, Serialize};
 use spargebra::Query;
 use sparq_proved_evaluator_model::authenticated_rdf::{
-    Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_query,
+    Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_dataset_query,
     check_revealed_signatures, contains_graph, dataset_commitment, validate_request,
 };
 use std::{
@@ -113,7 +113,7 @@ pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
 ///
 /// # Errors
 /// Rejects an unparsable query, `DESCRIBE`, dataset clauses and what the
-/// relation's [`check_query`] rejects.
+/// relation's [`check_dataset_query`] rejects.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
     let sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs =
         request.policy.mapping;
@@ -147,7 +147,7 @@ fn check_mapping(text: &str, named: bool) -> Result<(), Error> {
             "FROM and FROM NAMED are outside the V5 query profile",
         ));
     }
-    check_query(text).map_err(|error| Error(error.0))
+    check_dataset_query(text).map_err(|error| Error(error.0))
 }
 
 fn checked_journal(

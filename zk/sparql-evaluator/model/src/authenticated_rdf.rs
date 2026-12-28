@@ -133,7 +133,7 @@ mod mldsa;
 pub mod sd;
 #[cfg(not(target_os = "zkvm"))]
 pub use dataset::query_shape;
-pub use dataset::{EBV_SEMANTICS, check_query, contains_graph};
+pub use dataset::{EBV_SEMANTICS, check_dataset_query, check_query, contains_graph};
 pub use jwt::verify_vc_jwt;
 
 use crate::merkle_suite as merkle;

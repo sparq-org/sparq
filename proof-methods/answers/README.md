@@ -150,7 +150,8 @@ are RDF term strings or null. Backend admission and capacity limits also apply.
 Queries follow SPARQL 1.2: a `VERSION` must be `"1.2"` or `"1.2-basic"`, and the
 re-evaluating methods treat the effective boolean value of an ill-typed boolean
 or number as an error. Every method refuses `MINUS` inside `EXISTS` or
-`NOT EXISTS`.
+`NOT EXISTS`. The zkVM methods also refuse `EXISTS` together with `GRAPH`, and
+`GROUP_CONCAT` over a variable that may hold a blank node.
 Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
 `Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.
@@ -165,7 +166,8 @@ with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. All RDFC issuers use Appendix A for signature
+shares V5's salted commitment. That commitment covers the V5 dataset mapping, so
+one made before the credential-graph dataset no longer matches. All RDFC issuers use Appendix A for signature
 input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
 original V5 encoding. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.

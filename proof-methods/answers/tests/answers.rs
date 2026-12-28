@@ -818,6 +818,14 @@ fn every_method_refuses_another_sparql_version_and_minus_inside_exists() {
             );
         }
     }
+    // Graph names are blank nodes, which the relation keeps out of EXISTS.
+    let vm = ZkVm::development();
+    let query = "ASK { GRAPH ?g { ?s ?p ?o } FILTER NOT EXISTS { ?s <urn:absent> ?z } }";
+    let req = request(query, &keys, &[&vm]);
+    assert_eq!(
+        prove(&vm, &req, &wallet, &options()),
+        Err(Rejection::UnsupportedQuery)
+    );
     // MINUS outside EXISTS and EXISTS without MINUS stay available.
     for query in [
         "ASK { ?s ?p ?o MINUS { ?s <urn:absent> ?z } }",
