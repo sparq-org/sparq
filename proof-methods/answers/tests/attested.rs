@@ -319,6 +319,15 @@ fn relation_adapters_read_the_credential_and_issuer_graphs() {
                 method.declaration().iri
             );
         }
+        // Graph names are blank nodes, which the relation keeps out of EXISTS.
+        let query = "ASK { GRAPH ?g { ?s ?p ?o } FILTER NOT EXISTS { ?s <urn:absent> ?z } }";
+        let req = request(query, &keys, &[method]);
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery),
+            "{}",
+            method.declaration().iri
+        );
     }
 }
 

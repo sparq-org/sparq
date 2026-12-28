@@ -62,6 +62,7 @@ impl ProofMethod for DisclosedReevaluation {
         salt: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
+        auth::check_dataset_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         let expected = vm::guest_request(req, digest, self.suite);
         let credentials = wallet.disclosed_credentials(self.suite, &expected.nonce)?;
         let (statement, proof) = sparq_vcq_disclosed::present(&expected, credentials, salt)
@@ -257,6 +258,8 @@ impl ProofMethod for TeeAttestation {
             .enclave
             .as_deref()
             .ok_or(Rejection::BackendUnavailable)?;
+        // Refuse the query before any credential reaches the enclave.
+        auth::check_dataset_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         let expected = vm::guest_request(req, digest, self.suite);
         let input = EnclaveRequest {
             request: expected.clone(),

@@ -258,17 +258,19 @@ struct VerifiedView {
     canonical: String,
 }
 
-fn order(views: &mut [VerifiedView], method: Reevaluation) -> Outcome<()> {
+/// The issuer and canonical statements of one authenticated document.
+type Document = (NamedNode, Vec<Triple>);
+
+fn order(views: &mut [VerifiedView], suite: SdCryptosuite) -> Outcome<()> {
     // Each frame uses one suite. Baseline BBS has no proof-scoped key, so
     // each authenticated issuer can contribute only one credential.
     let mut identities = std::collections::HashSet::new();
     for view in views.iter() {
-        let identity: &[u8] = match method {
-            Reevaluation::Full(_) => &view.hash,
-            Reevaluation::Selective(SdCryptosuite::EcdsaSd2023) => {
+        let identity: &[u8] = match suite {
+            SdCryptosuite::EcdsaSd2023 => {
                 view.scoped_key.as_deref().ok_or(Rejection::Credential)?
             }
-            Reevaluation::Selective(SdCryptosuite::Bbs2023) => view.issuer.as_str().as_bytes(),
+            SdCryptosuite::Bbs2023 => view.issuer.as_str().as_bytes(),
         };
         if !identities.insert(identity) {
             return Err(Rejection::Credential);
@@ -287,32 +289,41 @@ fn evaluate(
     if data.salt == [0; 32] {
         return Err(Rejection::Credential);
     }
-    let (entries, full_commitment) = match method {
+    match method {
         Reevaluation::Full(suite) => {
-            // Use V5's authenticated graphs directly, including expanded vc+jwt payloads.
+            // Use V5's authenticated graphs directly, including expanded vc+jwt
+            // payloads. They have canonical labels and the commitment's order.
             let (commitment, documents) =
                 auth::disclosed_documents(data, &req.issuer_policy(suite), &digest)
                     .map_err(|_| Rejection::Credential)?;
-            let entries = documents
+            let documents = documents
                 .into_iter()
-                .map(|quads| {
-                    let doc: Vec<_> = quads.into_iter().map(Triple::from).collect();
-                    view(&doc, true, |_| Ok(None))
-                })
+                .map(|quads| whole(quads.into_iter().map(Triple::from).collect()))
                 .collect::<Outcome<_>>()?;
-            (entries, Some(commitment))
+            Ok((answer(req, digest, documents)?, commitment))
         }
         Reevaluation::Selective(suite) => {
             auth::check_rdf_sizes(&data.credentials).map_err(|_| Rejection::Capacity)?;
-            let entries = data
+            let views = data
                 .credentials
                 .iter()
                 .map(|credential| selective_view(req, credential, digest, suite))
                 .collect::<Outcome<_>>()?;
-            (entries, None)
+            answer_views(req, digest, data.salt, views, suite)
         }
-    };
-    answer(req, digest, data.salt, entries, method, full_commitment)
+    }
+}
+
+// A whole credential states at least one subject on its root.
+fn whole(doc: Vec<Triple>) -> Outcome<Document> {
+    let (root, issuer) = credential_root(&doc)?;
+    if !doc
+        .iter()
+        .any(|t| t.subject == root && t.predicate.as_str() == SUBJECT)
+    {
+        return Err(Rejection::Credential);
+    }
+    Ok((issuer, doc))
 }
 
 fn selective_view(
@@ -322,28 +333,9 @@ fn selective_view(
     suite: SdCryptosuite,
 ) -> Outcome<VerifiedView> {
     let doc = parse(&credential.document)?;
-    view(&doc, false, |issuer| {
-        verify_sd(req, credential, &doc, issuer, suite, digest)
-    })
-}
-
-// A `whole` credential states at least one subject on its root. A view can
-// leave it out.
-fn view(
-    doc: &[Triple],
-    whole: bool,
-    verify: impl FnOnce(&NamedNode) -> Outcome<Option<Vec<u8>>>,
-) -> Outcome<VerifiedView> {
-    let canonical = sd::canonical(doc)?;
-    let (root, issuer) = credential_root(doc)?;
-    if whole
-        && !doc
-            .iter()
-            .any(|t| t.subject == root && t.predicate.as_str() == SUBJECT)
-    {
-        return Err(Rejection::Credential);
-    }
-    let scoped_key = verify(&issuer)?;
+    let canonical = sd::canonical(&doc)?;
+    let (_, issuer) = credential_root(&doc)?;
+    let scoped_key = verify_sd(req, credential, &doc, &issuer, suite, digest)?;
     Ok(VerifiedView {
         hash: Sha256::digest(&canonical).into(),
         scoped_key,
@@ -352,35 +344,38 @@ fn view(
     })
 }
 
-fn answer(
+fn answer_views(
     req: &Request,
     digest: Digest,
     salt: Digest,
-    mut entries: Vec<VerifiedView>,
-    method: Reevaluation,
-    full_commitment: Option<Digest>,
+    mut views: Vec<VerifiedView>,
+    suite: SdCryptosuite,
 ) -> Outcome<(Answer, Digest)> {
-    order(&mut entries, method)?;
-    let commitment = if let Some(full) = full_commitment {
-        full
-    } else {
-        let mut hash = Sha256::new();
-        hash.update(b"sparq:selective-disclosure:v1\0");
-        hash.update(salt);
-        for entry in &entries {
-            hash.update(entry.hash);
-        }
-        hash.finalize().into()
-    };
+    order(&mut views, suite)?;
+    let mut hash = Sha256::new();
+    hash.update(b"sparq:selective-disclosure:v1\0");
+    hash.update(salt);
+    for view in &views {
+        hash.update(view.hash);
+    }
+    let documents = views
+        .into_iter()
+        .map(|view| Ok((view.issuer, parse(&view.canonical)?)))
+        .collect::<Outcome<_>>()?;
+    Ok((answer(req, digest, documents)?, hash.finalize().into()))
+}
+
+/// Evaluate the query over documents in the order of the input commitment.
+fn answer(req: &Request, digest: Digest, documents: Vec<Document>) -> Outcome<Answer> {
     let mut dataset = Graph::new();
     let mut issuers = Graph::new();
-    for (i, entry) in entries.into_iter().enumerate() {
+    for (i, (issuer, doc)) in documents.into_iter().enumerate() {
         let graph = credential_graph(digest, u32::try_from(i).map_err(|_| Rejection::Capacity)?)
             .map_err(|_| Rejection::Credential)?;
         let name = BlankNode::new(format!("g{}", multibase(&graph.enc)))
             .map_err(|_| Rejection::Credential)?;
         let mut claims = Graph::new();
-        for t in parse(&entry.canonical)? {
+        for t in doc {
             let scoped = relabel(&t, |b| {
                 BlankNode::new(format!("c{}_{}", graph.scope, b.as_str()))
                     .map_err(|_| Rejection::Credential)
@@ -399,7 +394,7 @@ fn answer(
             .add_named(name.clone().into(), claims)
             .map_err(|_| Rejection::Credential)?;
         issuers
-            .insert_triple(name, named(VERIFIED_ISSUER)?, entry.issuer)
+            .insert_triple(name, named(VERIFIED_ISSUER)?, issuer)
             .map_err(|_| Rejection::Credential)?;
     }
     dataset
@@ -413,17 +408,17 @@ fn answer(
         ebv_semantics: Some(auth::EBV_SEMANTICS),
         ..Default::default()
     };
-    let answer = if matches!(query, spargebra::Query::Ask { .. }) {
-        Answer::Ask(
+    if matches!(query, spargebra::Query::Ask { .. }) {
+        Ok(Answer::Ask(
             sparq_engine::ask_with_budget(&dataset, &req.query, &budget)
                 .map_err(|_| Rejection::UnsupportedQuery)?,
-        )
+        ))
     } else {
         let result = sparq_engine::query_with_budget(&dataset, &req.query, &budget)
             .map_err(|_| Rejection::UnsupportedQuery)?;
         let mut rows = result.rows;
         rows.sort_by_cached_key(|row| row_key(row));
-        Answer::Select {
+        Ok(Answer::Select {
             variables: result.vars.iter().map(|v| v.as_str().to_owned()).collect(),
             rows: rows
                 .iter()
@@ -433,9 +428,8 @@ fn answer(
                         .collect()
                 })
                 .collect(),
-        }
-    };
-    Ok((answer, commitment))
+        })
+    }
 }
 
 /// The canonical row order: cells in projection order, unbound first, then
@@ -527,7 +521,6 @@ fn select_bbs(
             .map(|(group, j)| group[j].derive_bbs(&digest, &select))
             .collect();
     }
-    let method = SELECTIVE_DISCLOSURE_BBS;
     // Derive and verify each credential once, when a choice first needs it.
     let mut derived: Vec<Vec<Option<Outcome<Derived>>>> =
         groups.iter().map(|group| vec![None; group.len()]).collect();
@@ -552,7 +545,7 @@ fn select_bbs(
             let (credentials, views): (Vec<_>, Vec<_>) = candidate.into_iter().unzip();
             auth::check_rdf_sizes(&credentials).map_err(|_| Rejection::Capacity)?;
             Ok((
-                answer(req, digest, salt, views, method, None)?.0,
+                answer_views(req, digest, salt, views, SdCryptosuite::Bbs2023)?.0,
                 credentials,
             ))
         });
@@ -733,19 +726,11 @@ mod tests {
             canonical: String::new(),
         };
         let mut entries = [entry(2, 1), entry(1, 3), entry(1, 2)];
-        order(&mut entries, SELECTIVE_DISCLOSURE).unwrap();
+        order(&mut entries, SdCryptosuite::EcdsaSd2023).unwrap();
         assert_eq!(entries.map(|e| e.scoped_key.unwrap()[0]), [2, 3, 1]);
         let mut repeated = [entry(1, 1), entry(2, 2), entry(3, 1)];
         assert_eq!(
-            order(&mut repeated, SELECTIVE_DISCLOSURE),
-            Err(Rejection::Credential)
-        );
-        let mut complete = [entry(2, 1), entry(2, 2)];
-        for e in &mut complete {
-            e.scoped_key = None;
-        }
-        assert_eq!(
-            order(&mut complete, FULL_DISCLOSURE),
+            order(&mut repeated, SdCryptosuite::EcdsaSd2023),
             Err(Rejection::Credential)
         );
     }

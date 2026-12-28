@@ -834,6 +834,59 @@ _:x <urn:record> <urn:item{i}> .
 }
 
 #[test]
+fn full_disclosure_numbers_credentials_in_commitment_order() {
+    let key = sparq_vc::SigningKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:key".into(),
+        key: Key::Ed25519(key.verifying_key().to_bytes()),
+    }];
+    // Appendix A escapes this character, so another text has another hash.
+    for trial in 0..8 {
+        let mut documents = [0, 1].map(|i| {
+            let doc = format!("{DOCUMENT}<urn:s> <urn:v> \"{trial}{i}\u{fffe}\" .\n");
+            let quads: Vec<_> = oxttl::NTriplesParser::new()
+                .for_slice(doc.as_bytes())
+                .map(|t| t.unwrap().in_graph(oxrdf::GraphName::DefaultGraph))
+                .collect();
+            let text =
+                sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None);
+            let hash = <sha2::Sha256 as sha2::Digest>::digest(text.unwrap());
+            (hash, format!("\"{trial}{i}\\uFFFE\""), doc)
+        });
+        documents.sort();
+        let wallet = Wallet {
+            ed25519: documents
+                .iter()
+                .map(|(_, _, doc)| credential(doc, &key, "urn:key"))
+                .collect(),
+            ..Default::default()
+        };
+        let req = request(
+            "SELECT ?v ?g WHERE { GRAPH ?g { <urn:s> <urn:v> ?v } }",
+            &keys,
+            &[&FullDisclosure],
+        );
+        let p = prove(&FullDisclosure, &req, &wallet, &options()).unwrap();
+        let Answer::Select { mut rows, .. } = p.result else {
+            panic!("SELECT expected")
+        };
+        let digest = req.digest().unwrap();
+        let mut expected: Vec<_> = (0..)
+            .zip(&documents)
+            .map(|(i, (_, value, _))| {
+                let graph = sparq_zk_query::credential::credential_graph(digest, i).unwrap();
+                let name = format!("_:gu{}", URL_SAFE_NO_PAD.encode(graph.enc));
+                vec![Some(value.clone()), Some(name)]
+            })
+            .collect();
+        rows.sort();
+        expected.sort();
+        assert_eq!(rows, expected, "{trial}");
+    }
+}
+
+#[test]
 fn an_ill_typed_literal_has_no_effective_boolean_value() {
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
     let key = sparq_vc::SigningKey::generate();
