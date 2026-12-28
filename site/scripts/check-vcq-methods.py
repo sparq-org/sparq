@@ -15,9 +15,10 @@ Checks:
      deprecation. Each method IRI that a specification names has a record.
   3. Each record equals the declaration in the method's specification: IRI, result kinds, query
      forms, supported suites with their policy forms and signature modes, credential checks,
-     agreed commitments, salt and in-proof hashes. A table that cannot be read is a failure.
+     agreed commitments, salt, in-proof hashes and unmet requirements. A table that cannot be read is a failure.
      `reuseModes`, the targets of `supersededBy` and `assurance`, and the choice between
-     `current` and `provisional` or between `superseded` and `reserved` are not compared.
+     `current` and `provisional` or between `superseded` and `reserved` are not compared. The
+     `condition` of an unmet requirement is text and not compared either.
   4. Each parameters schema has the members, suites, hashes and limits that the parameter tables
      of the method state, and each fixed string in it occurs in the specification.
      The conditions between members are tested by check 5 alone.
@@ -279,40 +280,52 @@ def variant(text):
     return m and m.group()
 
 
-def compatibility(src, supported, profile=None):
-    """Rows of the compatibility table that the document supports.
+def compatibility(src, profile=None, method=None):
+    """The compatibility table: (profile, suite, variant) -> (configurations, {(policy form, mode)}).
 
-    supported(cell) decides on the cell of the column for specified support. A row becomes
-    (profile, suite, variant) -> (cell, {(policy form, mode)}).
+    With `method`, only the rows that name it in the column Method count.
     """
     for t in src.tables():
         policy, mode = t.column(r"^Policy"), t.column(r"^Modes?$")
-        if policy is None or mode is None or not t.rows:
+        if policy is None or mode is None or t.column(r"[Ii]dentifier") is None or not t.rows:
             continue
-        said = t.column(r"^Specified$", r"^v\d+$")
-        if said is None:
-            continue
+        named, config = t.column(r"^Method$"), t.column(r"^Configurations$")
         out = {}
         for row in t.rows:
-            if not supported(row[said]):
+            if method and row[named] != method:
                 continue
-            name = " ".join(row[: said])
+            name = " ".join(row[:policy])
             suite = SUITE.search(name)
             prof = re.search(r"vcq:(\w+)", name)
             if not suite or not (prof or profile):
                 raise ReadError(f"{src.path.name}: no suite in the row {name!r}")
             key = (prof.group(1) if prof else profile, suite.group(), variant(name))
-            out[key] = (row[said], pairs(row[policy], row[mode]))
+            out[key] = (config is not None and row[config], pairs(row[policy], row[mode]))
         return out
     raise ReadError(f"{src.path.name}: no compatibility table")
 
 
-def yes(cell):
-    if re.match(r"Yes\b", cell):
-        return True
-    if cell in ("No", "—"):
-        return False
-    raise ReadError(f"unknown support value {cell!r}")
+def unmet(src):
+    """The requirements that the document declares unmet or does not claim, each with the adversary.
+
+    The two forms are "X, Y and Z are unmet for ... against quantum adversaries" and "makes no claim
+    under X, Y or Z" (or "make no claim"). A further case before "and for every configuration" is
+    one for all adversaries. A document with neither form states "The method meets X, Y and Z" for
+    exactly VCQ-STM-1, VCQ-STM-2 and VCQ-STM-4.
+    """
+    ref = r'#mreq\("(VCQ-STM-\d)"\)'
+    listed = rf"((?:{ref}(?:, | and | or )?)+)"
+    text = re.sub(r"\s+", " ", src.text)
+    found = {(q, "all") for m in re.finditer(rf"makes? no claim under {listed}", text)
+             for q in re.findall(ref, m.group(1))}
+    for m in re.finditer(rf"{listed} (?:is|are) unmet for ([^.]*?) against quantum adversaries", text):
+        found |= {(q, "quantum") for q in re.findall(ref, m.group(1))}
+        if " and for every" in m.group(3):
+            found |= {(q, "all") for q in re.findall(ref, m.group(1))}
+    met = [set(re.findall(ref, m.group(1))) for m in re.finditer(rf"[Tt]he method meets {listed}", text)]
+    if not found and {"VCQ-STM-1", "VCQ-STM-2", "VCQ-STM-4"} not in met:
+        raise ReadError(f"{src.path.name}: no sentence states the unmet requirements")
+    return found
 
 
 class Declaration:
@@ -403,7 +416,7 @@ def circuit(specs):
         for k in re.findall(r"K\w+", m.group(1)):
             checks[k] = what
     suites = {}
-    for key, (cell, modes) in compatibility(src, yes).items():
+    for key, (cell, modes) in compatibility(src).items():
         per_row = [checks[k] for k in re.findall(r"K\d\w*", cell)]
         if not per_row or any(c != per_row[0] for c in per_row):
             raise ReadError(f"the configurations of {key} differ in their checks")
@@ -411,9 +424,9 @@ def circuit(specs):
     table = find_table(src, "inputSuite", "planHash")
     members = {r[0]: "optional" not in r[2] for r in table.rows}
     definitions = src.tables(*src.section("sec-circ-config"))
-    sizes = re.search(r"Choose from ([^.]*) credentials, ([^.]*) quads per credential and ([^.]*) rows per table",
-                      " ".join(src.requirement("CIRC-10").split()))
-    credentials, quads, rows = ([int(n) for n in re.findall(r"\d+", g)] for g in sizes.groups())
+    plan = specs["zksparql-query-plan"]
+    credentials, quads, rows = ([int(n) for n in re.findall(r"\d+", g)]
+                                for g in re.findall(r"in \{([^}]*)\}", plan.requirement("PLAN-34"))[:3])
     document, config = map(int, re.findall(r"1…(\d+)", src.requirement("CIRC-42")))
     opening = re.search(r'^ *\[#bid\("openingProfile"\)\].*$', src.text, re.M).group()
     facts = {
@@ -428,7 +441,8 @@ def circuit(specs):
                    "documentBytes": document, "configBytes": config},
         "row bounds": rows,
         "values": {"openingProfile": set(re.findall(r"`([^`]+)`", opening))},
-        "sources": [src],
+        "sources": [src, plan],
+        "unmet": unmet(src),
     }
     yield decl.row("1"), facts
 
@@ -449,7 +463,7 @@ def circuit(specs):
         "bounds": {k: v for k, v in facts["bounds"].items() if k not in ("documentBytes", "configBytes")}
         | {"openedRun": int(re.search(r"`1…(\d+)`", ext.requirement("CIRC-38")).group(1))},
         "values": {"openingProfile": set(re.findall(r"`(indexed[\w-]*)`", ext.requirement("CIRC-38")))},
-        "sources": [src, ext],
+        "sources": [src, plan, ext],
         "schema suites": {"schnorr-poseidon2-merkle-pos-2026"},
     }
 
@@ -473,12 +487,13 @@ def zkvm(specs):
     yield decl.row("1"), {
         "kinds": kinds(decl.row("5")),
         "forms": forms(decl.row("4")),
-        "suites": {k: (checks, m) for k, (_, m) in compatibility(src, yes).items()},
+        "suites": {k: (checks, m) for k, (_, m) in compatibility(src).items()},
         "agreed": agreed(src),
         "salt": salted(commit_section(src)),
         "hashes": set(HASH.findall(src.requirement("ZKVM-34").split(".")[0])),
         "members": rows_as_members(find_table(src, "artifactDigest", "backend"), optional),
         "limits": limit_table(src),
+        "unmet": unmet(src),
         "values": {"backend": backends},
         "sources": [src],
     }
@@ -496,12 +511,13 @@ def tee(specs):
     yield decl.row("1"), {
         "kinds": kinds(decl.row("5")),
         "forms": forms(decl.row("4")),
-        "suites": {k: (checks, m) for k, (_, m) in compatibility(src, yes).items()},
+        "suites": {k: (checks, m) for k, (_, m) in compatibility(src).items()},
         "agreed": agreed(src),
         "salt": salted(base.requirement(re.search(r"ZKVM-\d+", decl.row("12")).group())),
         "hashes": {SHA256},
         "members": {r[0]: "required" in r[2] for r in table.rows},
         "limits": limit_table(base),
+        "unmet": unmet(src),
         "ranges": {"maxAge": (int(low), int(high))},
         "sources": [src, base],
     }
@@ -514,7 +530,7 @@ def disclosure(specs):
     table = find_table(src, "disclosure", "inProofHash", "suite")
     iris = dict(re.findall(r"(FD|SD) (urn:[\w:-]+)", decl.row("1")))
     for column, name in ((1, "FD"), (2, "SD")):
-        rows = compatibility(src, lambda cell: cell == name if cell in ("FD", "SD", "No") else yes(cell))
+        rows = compatibility(src, method=name)
         checks = no_checks(decl.row("8d", column))
         cells = {r[0]: r[column] for r in table.rows}
         yield iris[name], {
@@ -524,6 +540,7 @@ def disclosure(specs):
             "agreed": agreed(src, name),
             "salt": salted(commit_section(src)),
             "hashes": set(HASH.findall(cells["inProofHash"])),
+            "unmet": unmet(src),
             "members": {m: m != "inProofHash" for m in cells if m != "Member"},
             "values": {m: set(re.findall(r'"([^"]+)"', cells[m])) for m in ("disclosure", "mode", "profile")},
             "sources": [src],
@@ -556,9 +573,10 @@ def zkrdf(specs):
             "agreed": agreed(src),
             "salt": salted(commit_section(src)),
             "hashes": {SHA256},
+            "unmet": unmet(src),
             "members": {m: True for m in cells},
             "values": {m: set(re.findall(r'"([^"]+)"', cells[m])) for m in ("disclosure", "profile")}
-            | {"mode": {string["Mode string"][col]}, "resultKind": kinds(kind)},
+            | {"mode": {string["Fixed mode token (not the signature mode)"][col]}, "resultKind": kinds(kind)},
             "sources": [src],
         }
 
@@ -570,7 +588,7 @@ def exact(specs):
     absent = find_table(src, "validityTime, earliestCreated", "holderBinding", "statusPolicy")
     checks = {n for r in absent.rows for n in r[0].split(", ") if n in CHECKS}
     table = find_table(src, "columnSchema", "minCredentials")
-    rows = compatibility(src, yes, profile)
+    rows = compatibility(src, profile)
     capacity = next(r[1] for r in table.rows if r[0] == "maxCredentials")
     low, high = map(int, re.search(r"\((\d+)–(\d+)\)", capacity).groups())
     schema_words = [r[0] for r in find_table(col, "LICENCE3").rows]
@@ -582,13 +600,15 @@ def exact(specs):
         "suites": {k: (checks, m) for k, (_, m) in rows.items()},
         "agreed": "For an agreed k" in src.requirement("EXACT-28"),
         "salt": salted(src.requirement("EXACT-28")),
+        "unmet": unmet(src),
         "hashes": {SHA256},
         "members": {r[0]: True for r in table.rows},
         "ranges": {"maxCredentials": (low, high)},
         "words": schema_words,
         "sources": [src, col],
     }
-    yield IRI.search(entry).group(), facts
+    for iri in dict.fromkeys(IRI.findall(entry)):
+        yield iri, facts
 
     # The linkable method: COL-42 to COL-47 state the differences.
     request = col.requirement("COL-44")
@@ -596,10 +616,31 @@ def exact(specs):
         raise ReadError("cannot read the policy form and mode in COL-44")
     suites = find_table(col, "ed25519-columns-link-v3")
     linkable_words = re.search(r"[Tt]he linkable method \([^)]*\) requires? `(\w+)`", src.text).group(1)
-    yield IRI.search(request).group(), facts | {
-        "suites": {(profile, r[0], None): (checks, {("IssuerKeys", "revealed")}) for r in suites.rows},
-        "words": [linkable_words],
-        "sources": [src, col],
+    for iri in dict.fromkeys(IRI.findall(request)):
+        yield iri, facts | {
+            "suites": {(profile, r[0], None): (checks, {("IssuerKeys", "revealed")}) for r in suites.rows},
+            "words": [linkable_words],
+            "unmet": unmet(col),
+            "sources": [src, col],
+        }
+
+
+def exact_pq(specs):
+    """The post-quantum method states its differences from the exact method, whose facts it keeps."""
+    src = specs["zksparql-exact-pq-method"]
+    base = next(exact(specs))[1]
+    entry, commit = src.requirement("PQX-10"), src.requirement("PQX-25")
+    if "MUST follow" not in entry or "`parameters.inProofHash`" not in entry:
+        raise ReadError("PQX-10 no longer takes over the result kind of EXACT-2")
+    if "the `parameters` of" not in src.requirement("PQX-11"):
+        raise ReadError("PQX-11 no longer takes over the parameters of EXACT-3")
+    checks = next(iter(base["suites"].values()))[0]
+    yield IRI.search(entry).group(), base | {
+        "suites": {k: (checks, m) for k, (_, m) in compatibility(src, "Columns").items()},
+        "agreed": "For an agreed k" in commit,
+        "salt": "fresh uniform field element b" in commit,
+        "unmet": unmet(src),
+        "sources": [src, *base["sources"]],
     }
 
 
@@ -610,11 +651,12 @@ READERS = {
     "zksparql-disclosure-methods": disclosure,
     "zksparql-zkrdf-method": zkrdf,
     "zksparql-exact-method": exact,
+    "zksparql-exact-pq-method": exact_pq,
 }
 
 
 def registered_suites(specs):
-    """The suite names of Table 4 of the main specification and of the Merkle-root registry."""
+    """The suite names of Table 4 of Answers and of the Merkle-root registry."""
     src = specs["zksparql-answers"]
     out = set()
     for t in src.tables(*src.section("sec-profile-registry")):
@@ -642,6 +684,7 @@ def compare(name, rec, facts):
     equal(f"{name}: agreed commitment", rec["agreedCommitment"], facts["agreed"])
     equal(f"{name}: commitment salt", rec["commitmentSalt"], facts["salt"])
     equal(f"{name}: in-proof hashes", set(rec["inProofHashes"]), facts["hashes"])
+    equal(f"{name}: unmet requirements", {(u["requirement"], u["adversary"]) for u in rec["unmet"]}, facts["unmet"])
     ours, theirs = record_suites(rec), facts["suites"]
     check(len(ours) == len(rec["issuance"]), f"{name}: one issuance item per suite")
     equal(f"{name}: suites", set(ours), set(theirs))
@@ -739,7 +782,7 @@ def samples():
         "inputSuite": "schnorr-poseidon2-merkle-2026",
         "hash": "urn:sparq:vcq:noir-query:poseidon2-cells:v1",
         "backend": noir,
-        "generator": "0123456789abcdef0123456789abcdef01234567",
+        "generator": "https://example.org/generator#" + "0123456789abcdef" * 2 + "01234567",
         "planHash": DIGEST,
         "bounds": {"credentials": 2, "quadsPerCredential": 16, "rowsPerTable": 8},
         "credentialQuadBounds": [16, 9],
@@ -756,6 +799,9 @@ def samples():
             ecdsa,
             lms,
             change(lms, envelopeFeatures=0),
+            change(schnorr, openingProfile="wide", tableRowBounds=[64], bounds__rowsPerTable=64,
+                   bounds__quadsPerCredential=256, credentialQuadBounds=[256, 1]),
+            change(schnorr, generator="https://example.org/generator#" + "0123456789abcdef" * 4),
         ],
         [
             change(schnorr, inProofHash=poseidon),
@@ -782,7 +828,15 @@ def samples():
             change(schnorr, tableRowBounds=[3]),
             change(schnorr, envelopeFeatures=16),
             change(schnorr, envelopeFeatures=True),
-            change(schnorr, generator="0123456789ABCDEF0123456789abcdef01234567"),
+            change(schnorr, bounds__quadsPerCredential=257),
+            change(schnorr, bounds__rowsPerTable=65),
+            change(schnorr, tableRowBounds=[64], bounds__rowsPerTable=63),
+            change(schnorr, generator="0123456789abcdef" * 2 + "01234567"),
+            change(schnorr, generator="https://example.org/generator#" + "0123456789ABCDEF" * 2 + "01234567"),
+            change(schnorr, generator="https://example.org/generator#" + "0123456789abcdef" * 2),
+            change(schnorr, generator="http://example.org/generator#" + "0123456789abcdef" * 2 + "01234567"),
+            change(schnorr, generator="https://user@example.org/generator#" + "0123456789abcdef" * 2 + "01234567"),
+            change(schnorr, generator="https://example.org/generator?a#" + "0123456789abcdef" * 2 + "01234567"),
             change(schnorr, planHash="A" * 43),
             change(schnorr, planHash="u" + "A" * 42 + "B"),
             change(schnorr, planHash=DIGEST + "\n"),
@@ -849,6 +903,7 @@ def samples():
         ("zkrdf:v3", "contained", "zkrdf-bbs-sha256-v2", "disclosed", "hidden"),
         ("zkrdf-matches:ordered-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-ordered-v1", "disclosed", "hidden"),
         ("zkrdf-matches:typed-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-typed-v1", "hidden", "disclosed"),
+        ("zkrdf-matches:compact-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-compact-v1", "hidden", "disclosed"),
     ):
         good = change(masked, resultKind=kind, suite=suite, mode=mode)
         yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),
@@ -868,6 +923,11 @@ def samples():
     ]
     yield "exact-g16", (
         [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1)],
+        common + [change(columns, maxCredentials=0, minCredentials=0),
+                  change(columns, maxCredentials=3, minCredentials=4)],
+    )
+    yield "exact-whir", (
+        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4)],
         common + [change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )
@@ -1042,7 +1102,13 @@ def main():
         family = name if name in tries else name.rpartition(":")[0]
         check(family in tries, f"{name}: this script has sample parameters")
         if family in tries:
-            try_samples(name, schema, *tries[family])
+            # A method version fixes its own algebra profile, which replaces the one of the samples.
+            fixed = schema["properties"].get("profile", {}).get("const", "")
+            good, bad = tries[family]
+            if fixed.startswith("algebra-"):
+                good, bad = ([change(v, profile=fixed) if isinstance(v, dict) and v.get("profile") == "algebra-bn254-v12"
+                              else v for v in vs] for vs in (good, bad))
+            try_samples(name, schema, good, bad)
     extra = sorted(p.name for p in set((args.ns / "parameters").iterdir()) - used)
     check(not extra, "each file in parameters/ belongs to a method in use", str(extra))
 
