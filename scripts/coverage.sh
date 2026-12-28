@@ -210,6 +210,17 @@ PER_COMMIT_CRATES=(
   # `service`, so it MUST be measured WITH `service` (the `case` in measure() below names it).
   # Brings the moved client + its ~1.3k test LOC under the ratchet ("no crate silently dropped").
   sparq-engine-service
+  # #6121: the crates the floor file had drifted behind. A crate missing from
+  # bench/coverage-floor.json now fails `coverage-gate.py --check-tracked`. Those whose surface
+  # is feature-gated have a case arm in measure().
+  sparq-acbench sparq-arrow sparq-conformance-floors sparq-crdt sparq-difftest sparq-dl-wasm
+  sparq-e2ee-ng sparq-fedplan-mpc sparq-http3 sparq-jsonld-registry sparq-kb
+  sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi
+  sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-core sparq-lws-crypt
+  sparq-lws-wasm sparq-lws-ysync sparq-mcp sparq-merkle-suite sparq-metamorph
+  sparq-query-protocol sparq-reason-diff sparq-reason-dl sparq-secprop-vocab sparq-shaclc
+  sparq-terse sparq-trust sparq-vc sparq-wac-oracle sparq-wrapper sparq-zk-acir sparq-zk-query
+  sparq-zk-query-wasm sparq-zk-result-wasm sparq-zkrdf
 )
 # Crates whose HEAVY tests are only run in the nightly tier.
 NIGHTLY_ONLY_NOTE="sparq-vectors heavy 50k recall/diskann tests run only in nightly tier"
@@ -226,7 +237,7 @@ NIGHTLY_ONLY_NOTE="sparq-vectors heavy 50k recall/diskann tests run only in nigh
 # The groups are LPT-bin-packed by that measured per-crate wall time. sq-piapk:
 # the sparq-engine elephant (668s) — which WAS the slowest shard ALONE — is no longer here;
 # it moved to the dedicated cross-runner SPLIT pipeline (DEDICATED_PIPELINE_CRATES below),
-# so the slowest of these 3 remaining shards (~336s of measured work EACH, balanced) now sets
+# so the slowest of the remaining shards now sets
 # the SHARD_GROUPS wall-clock floor, and the engine split's merged wall-clock sits alongside
 # it (target: both well under the old ~668s engine pole). Each shard runs the IDENTICAL
 # coverage.sh + `coverage-gate.py --check-robust` over its subset, so the ratchet semantics
@@ -253,17 +264,21 @@ DEDICATED_PIPELINE_CRATES=(sparq-engine)
 # => floor unenforced), and a crate in BOTH a shard and the dedicated set (double-measured)
 # also fails loudly.
 SHARD_GROUPS=(
-  # sq-piapk: shard 1 (sparq-engine, ~668s ALONE) was REMOVED — engine now has the
-  # dedicated cross-runner split pipeline (DEDICATED_PIPELINE_CRATES). The 3 remaining shards
-  # are the old shards 2-4, unchanged. Their COVERAGE_SHARD indices renumber 1..3, but each
-  # shard's CRATE SET is byte-identical to before, so every non-engine floor is enforced by
-  # the SAME crate group as prior — only the shard NUMBER moved (the ci.yml matrix is [1,2,3]).
-  # shard 1 (was 2; ~336s measured)
-  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld"
-  # shard 2 (was 3; ~336s measured; + sparq-reason-el [EL rbox+hasse] + sparq-reason-ql [QL experimental], sq-qcnn.23)
-  "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-zk sparq-substrate sparq-introspect"
-  # shard 3 (was 4; ~336s measured; + sparq-engine-serialize [seam 1] + sparq-engine-service [seam A2], sq-6vshe.4)
-  "sparq-solid sparq-server sparq-wasm sparq-canon sparq-rsp sparq-prov sparq-parse sparq-algos sparq-engine-serialize sparq-engine-service sparq-forms"
+  # sparq-engine is absent: it has the dedicated split pipeline (sq-piapk). The ci.yml
+  # matrices hold one leg per entry (scripts/tests/test_coverage_shards.py). The second line
+  # of each entry is the #6121 crates, placed with the shard that builds most of their deps.
+  # shard 1
+  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld \
+   sparq-zkrdf sparq-reason-dl sparq-dl-wasm sparq-arrow sparq-metamorph sparq-difftest sparq-reason-diff sparq-wrapper sparq-acbench sparq-fedplan-mpc sparq-secprop-vocab sparq-jsonld-registry sparq-conformance-floors"
+  # shard 2
+  "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-zk sparq-substrate sparq-introspect \
+   sparq-zk-acir sparq-zk-query sparq-zk-query-wasm sparq-zk-result-wasm sparq-merkle-suite sparq-terse"
+  # shard 3
+  "sparq-solid sparq-server sparq-wasm sparq-canon sparq-rsp sparq-prov sparq-parse sparq-algos sparq-engine-serialize sparq-engine-service sparq-forms \
+   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-crypt sparq-lws-wasm sparq-lws-ysync sparq-http3 sparq-trust sparq-vc sparq-wac-oracle sparq-mcp sparq-kb sparq-shaclc sparq-crdt sparq-e2ee-ng sparq-query-protocol"
+  # shard 4 (#5139): the LWS server crate is as large as a shard by itself. In the nightly
+  # tier this shard also measures sparq-engine (see the COVERAGE_SHARD arm below).
+  "sparq-lws-core"
 )
 SHARD_TOTAL=${#SHARD_GROUPS[@]}
 
@@ -354,9 +369,9 @@ CONFORMANCE_MERGE="${CONFORMANCE_MERGE:-auto}"
 # ---- fixtures (idempotent; no-ops when already pinned) ----------------------
 if [ "$FETCH_FIXTURES" = "1" ]; then
   echo "==> Fetching pinned W3C fixtures (idempotent)…"
-  ./scripts/fetch-conformance.sh        || { echo "WARN: SPARQL fixture fetch failed"; }
-  ./scripts/fetch-inference-suites.sh   || { echo "WARN: inference fixture fetch failed"; }
-  ./crates/sparq-shacl/fetch-shacl-tests.sh || { echo "WARN: SHACL fixture fetch failed"; }
+  ./scripts/fetch-conformance.sh
+  ./scripts/fetch-inference-suites.sh
+  ./crates/sparq-shacl/fetch-shacl-tests.sh
 fi
 
 # ---- pick the crate list for this run --------------------------------------
@@ -365,7 +380,7 @@ fi
 #      re-measure of sub-floor crates; must win so a shard re-measures only ITS offenders).
 #   2. COVERAGE_SHARD=N — 1-based matrix shard index: measure SHARD_GROUPS[N-1] (the
 #      per-commit MATRIX leg). Validated against SHARD_TOTAL.
-#   3. neither          — the whole PER_COMMIT_CRATES set (single-job / nightly / local).
+#   3. neither          — the whole PER_COMMIT_CRATES set (local, or a job without shards).
 if [ -n "${COVERAGE_CRATES:-}" ]; then
   read -r -a CRATES <<<"$COVERAGE_CRATES"
 elif [ -n "${COVERAGE_SHARD:-}" ]; then
@@ -376,6 +391,11 @@ elif [ -n "${COVERAGE_SHARD:-}" ]; then
     echo "ERROR: COVERAGE_SHARD=$COVERAGE_SHARD out of range 1..$SHARD_TOTAL" >&2; exit 2
   fi
   read -r -a CRATES <<<"${SHARD_GROUPS[$((COVERAGE_SHARD - 1))]}"
+  # The dedicated pipelines exist only in the per-commit tier, so in the sharded nightly the
+  # last shard measures their crates. The shards then partition PER_COMMIT_CRATES exactly.
+  if [ "$TIER" != "per-commit" ] && [ "$COVERAGE_SHARD" -eq "$SHARD_TOTAL" ]; then
+    CRATES+=("${DEDICATED_PIPELINE_CRATES[@]}")
+  fi
   echo "==> shard $COVERAGE_SHARD/$SHARD_TOTAL: measuring ${#CRATES[@]} crate(s): ${CRATES[*]}"
 else
   CRATES=("${PER_COMMIT_CRATES[@]}")
@@ -675,6 +695,55 @@ measure() {
     sparq-engine-service)
       cargo_args+=(--features service)
       features+=("service") ;;
+    # #6121: each of these gates part or all of its surface behind default-off features.
+    sparq-arrow)
+      cargo_args+=(--features parquet,ipc,csv)
+      features+=("parquet" "ipc" "csv") ;;
+    sparq-fedplan-mpc)
+      cargo_args+=(--features fedplan-mpc)
+      features+=("fedplan-mpc") ;;
+    sparq-http3)
+      cargo_args+=(--features server)
+      features+=("server") ;;
+    sparq-kb)
+      cargo_args+=(--features close,literature)
+      features+=("close" "literature") ;;
+    sparq-lws-core)
+      cargo_args+=(--features http-sparq,http3,redis-replay,trust-graph,odrl-authz,authn-saml,crdt-sync,crypt-aws-kms,crypt-azure-kv,blob-object,test-support)
+      features+=("http-sparq" "http3" "redis-replay" "trust-graph" "odrl-authz" "authn-saml" "crdt-sync" "crypt-aws-kms" "crypt-azure-kv" "blob-object" "test-support") ;;
+    sparq-lws-crypt)
+      cargo_args+=(--features aws-kms,azure-kv)
+      features+=("aws-kms" "azure-kv") ;;
+    sparq-mcp)
+      cargo_args+=(--features stdio,nlq,solid,jsonld,templates,text,shacl)
+      features+=("stdio" "nlq" "solid" "jsonld" "templates" "text" "shacl") ;;
+    sparq-merkle-suite)
+      cargo_args+=(--features sha256-salted)
+      features+=("sha256-salted") ;;
+    sparq-reason-diff)
+      cargo_args+=(--features rl-oracle)
+      features+=("rl-oracle") ;;
+    sparq-reason-dl)
+      cargo_args+=(--features dispatch_ql,dl_transitive)
+      features+=("dispatch_ql" "dl_transitive") ;;
+    sparq-terse)
+      cargo_args+=(--features vectors)
+      features+=("vectors") ;;
+    sparq-trust)
+      cargo_args+=(--features store,cert-graph,expression,secprop-precheck,delegation-prov,status-list-flate2)
+      features+=("store" "cert-graph" "expression" "secprop-precheck" "delegation-prov" "status-list-flate2") ;;
+    sparq-vc)
+      cargo_args+=(--features did-web,vc-api)
+      features+=("did-web" "vc-api") ;;
+    sparq-wac-oracle)
+      cargo_args+=(--features odrl-bridge)
+      features+=("odrl-bridge") ;;
+    sparq-wrapper)
+      cargo_args+=(--features proposed-async-events,proposed-async-node,proposed-codecs,proposed-distinct,proposed-graph-scope-events,proposed-json,proposed-typed-focus)
+      features+=("proposed-async-events" "proposed-async-node" "proposed-codecs" "proposed-distinct" "proposed-graph-scope-events" "proposed-json" "proposed-typed-focus") ;;
+    sparq-zk-query)
+      cargo_args+=(--features ordered-json,provekit)
+      features+=("ordered-json" "provekit") ;;
   esac
 
   local start end rc=0 json="$WORK/$crate.json"

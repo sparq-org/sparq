@@ -20,7 +20,7 @@ name: site-preview
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
     paths:
       - "site/**"
       - "js/**"
@@ -53,7 +53,9 @@ jobs:
       # site/scripts/sync-benchmarks.mjs reads origin/benchmark-data:dev/bench/data.js, as on
       # main; without it the build keeps the committed snapshot, so a failed fetch is not fatal.
       - name: Fetch benchmark-data
-        run: git fetch --depth=1 origin benchmark-data:refs/remotes/origin/benchmark-data || true
+        run: |
+          # swallow-ok: the build falls back to the committed snapshot (above).
+          git fetch --depth=1 origin benchmark-data:refs/remotes/origin/benchmark-data || true
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -76,8 +78,9 @@ jobs:
       - name: Build sparq wasm bundle
         working-directory: js
         run: |
-          npm ci
+          # Neither needs js/'s npm dependencies, whose install would build both first.
           npm run build:wasm
+          npm run build:wasm:dl
 
       - name: Build W-reason wasm bundle
         working-directory: js

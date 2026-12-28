@@ -201,17 +201,20 @@ and fuzzing are complemented by [Kani](https://model-checking.github.io/kani/) b
 checking: for *every* byte buffer up to a small bound, the format validators return cleanly and
 never panic or read out of bounds, plus pure id-encoding invariants. The harnesses live behind
 `#[cfg(kani)]` in [`crates/sparq-core/src/dict.rs`](crates/sparq-core/src/dict.rs) and
-[`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs); they deliberately
-target the mmap-*free* seam that the real mmap path delegates to.
+[`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs) (its header-block
+parsers in `spqv_provenance.rs` and `fingerprint.rs`); they deliberately target the mmap-*free* seam that the real mmap path delegates to. The vector-file proofs replace
+error formatting and the two header-block parsers with stubs that return any result; each of those
+parsers has its own proof.
 
 - **See it run:** [`kani.yml`](.github/workflows/kani.yml), nightly + on demand. Locally:
-  `cargo kani -p <crate> --harness <name>`.
+  `cargo kani -p <crate> <features> --harness <name>`, with each suite's `features` from
+  [`ci/formal-verification.toml`](ci/formal-verification.toml).
 - **Green means:** every harness verified exhaustively **within its bound** — the "no input in
   the bounded domain was missed" guarantee a fuzz corpus cannot give.
 - **Limits (important):** these are **bounded** proofs over small buffers, informational
   (nightly, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. At the time of writing the
-  two slowest harnesses exceed the lane's time budget and are honestly reported as TIMEOUT
-  (bead `sq-og8u8`). Kani complements, never replaces, the fuzz/oracle/ASan coverage.
+  two dictionary-validator harnesses exceed the lane's time budget and are honestly reported as
+  TIMEOUT (bead `sq-og8u8`). Kani complements, never replaces, the fuzz/oracle/ASan coverage.
 
 ## 7. Test-quality ratchets: coverage floors + mutation ceilings
 
@@ -374,7 +377,7 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
 | Coverage floors hold | `bash scripts/coverage.sh` then `python3 scripts/coverage-gate.py --check-robust` |
 | No overclaiming docs | `bash scripts/check-privacy-claims.sh` |
 | Parsers survive hostile input | `cargo +nightly fuzz run parse_rdf_str` (from `fuzz/`) |
-| Bounded proofs | `cargo kani -p sparq-vectors --harness open_from_bytes_never_panics` |
+| Bounded proofs | `cargo kani -p sparq-vectors -Z stubbing --harness open_from_bytes_never_panics` |
 | Product journeys | `npx playwright test` (from `gui/e2e-playwright/`) |
 
 Questions this page doesn't answer are welcome as issues; security concerns go through
