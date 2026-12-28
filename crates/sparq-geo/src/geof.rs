@@ -846,9 +846,11 @@ fn collect_polygons(mut polygons: MultiPolygon<f64>) -> Geometry<f64> {
 }
 
 /// Polygon × polygon set operation on an integer lattice of cells no finer
-/// than `f64` (see [`lattice_scale`]), so writing the lattice result back as
-/// `f64` keeps its topology and needs no check. Only near-copies, a few last
-/// digits apart, can still leave slivers that overlap by less than a cell.
+/// than `f64` (see [`lattice_scale`]).
+///
+/// The result is not validated. Writing a decimal lattice back as `f64` moves a
+/// vertex by a small fraction of a cell, so when operands with more than about
+/// 10 digits nearly touch, a vertex can, rarely, end up across an edge.
 fn polygon_overlay(
     a: &MultiPolygon<f64>,
     b: &MultiPolygon<f64>,
@@ -866,16 +868,27 @@ fn polygon_overlay(
         },
         Default::default(),
     );
+    let mut rings: Vec<(Vec<[i64; 2]>, ShapeType)> = Vec::new();
     for (operand, role) in [(a, ShapeType::Subject), (b, ShapeType::Clip)] {
         for polygon in operand {
             for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
                 // Closing vertices are implicit.
-                let vertices = ring.0.iter().skip(1).map(|c| {
-                    IntPoint::new((c.x * scale).round() as i64, (c.y * scale).round() as i64)
-                });
-                overlay.add_path_iter(vertices, role);
+                let vertices = ring.0.iter().skip(1);
+                let cell = |v: f64| (v * scale).round() as i64;
+                rings.push((vertices.map(|c| [cell(c.x), cell(c.y)]).collect(), role));
             }
         }
+    }
+    let mut vertices: Vec<[i64; 2]> = rings.iter().flat_map(|(ring, _)| ring).copied().collect();
+    vertices.sort_unstable();
+    vertices.dedup();
+    let mut by_y = vertices.clone();
+    by_y.sort_unstable_by_key(|v| v[1]);
+    let sorted = [vertices, by_y];
+    for (ring, role) in &rings {
+        let edges = ring.iter().zip(ring.iter().cycle().skip(1));
+        let path = edges.flat_map(|(&a, &b)| std::iter::once(a).chain(vertices_on(a, b, &sorted)));
+        overlay.add_path_iter(path.map(|[x, y]| IntPoint::new(x, y)), *role);
     }
     let ring = |contour: Vec<IntPoint<i64>>| -> LineString<f64> {
         contour
@@ -897,6 +910,59 @@ fn polygon_overlay(
             })
             .collect(),
     )
+}
+
+/// The vertices strictly between `a` and `b` that lie on the edge `ab`, give or
+/// take two cells, in order. `sorted` holds all vertices, by x and by y.
+///
+/// Passing the edge through them makes edges that almost coincide share their
+/// vertices. The overlay would otherwise round the many crossings of such edges
+/// to cells that cross again, and return a result many times larger than its
+/// operands.
+fn vertices_on(
+    a: [i64; 2],
+    b: [i64; 2],
+    sorted: &[Vec<[i64; 2]>; 2],
+) -> impl Iterator<Item = [i64; 2]> {
+    const REACH: i64 = 2;
+    let mut found: Vec<(i128, [i64; 2])> = Vec::new();
+    let level_with_edge = |axis: usize| {
+        let (low, high) = (a[axis].min(b[axis]) - REACH, a[axis].max(b[axis]) + REACH);
+        let tail = &sorted[axis][sorted[axis].partition_point(|v| v[axis] < low)..];
+        &tail[..tail.partition_point(|v| v[axis] <= high)]
+    };
+    let mut near = level_with_edge(0);
+    // A long edge can have fewer vertices level with it on the other axis.
+    if near.len() > 32 {
+        let other = level_with_edge(1);
+        if other.len() < near.len() {
+            near = other;
+        }
+    }
+    let [dx, dy] = [0, 1].map(|i| i128::from(b[i] - a[i]));
+    let length_squared = dx * dx + dy * dy;
+    let length_squared_f64 = length_squared as f64;
+    for &v in near {
+        let offset = [0, 1].map(|i| v[i] - a[i]);
+        // Rounding costs this product a few cells, so it only rules out vertices
+        // well away from the edge.
+        let [fx, fy] = offset.map(|e| e as f64);
+        let across = fx * dy as f64 - fy * dx as f64;
+        if across * across > 1024.0 * length_squared_f64 {
+            continue;
+        }
+        let [ex, ey] = offset.map(i128::from);
+        let along = ex * dx + ey * dy;
+        // The distance to the line, times the length of the edge.
+        let across = (ex * dy - ey * dx) as f64;
+        if (1..length_squared).contains(&along)
+            && across * across <= (REACH * REACH) as f64 * length_squared_f64
+        {
+            found.push((along, v));
+        }
+    }
+    found.sort_unstable();
+    found.into_iter().map(|(_, v)| v)
 }
 
 /// Lattice cells per coordinate unit for overlaying `a` and `b`.

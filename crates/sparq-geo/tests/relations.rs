@@ -566,6 +566,45 @@ fn overlays_of_touching_polygons_are_valid() {
     }
 }
 
+/// A thin polygon along another's edge, with vertices on that edge up to rounding,
+/// gives edges that almost coincide. The overlay stays about as large as its operands.
+#[test]
+fn overlay_of_a_sliver_along_an_edge_stays_compact() {
+    use geo::{CoordsIter, Validation};
+    use rand::prelude::*;
+
+    let mut rng = StdRng::seed_from_u64(7458);
+    let mut overlaid = 0;
+    for round in 0..6000 {
+        let decimals = [11, 12, 17][round % 3];
+        let mut point = || [(); 2].map(|()| rng.random_range(-50.0..50.0));
+        let [p, q, r]: [[f64; 2]; 3] = [(); 3].map(|()| point());
+        let mut along: Vec<f64> = (0..rng.random_range(4..10)).map(|_| rng.random()).collect();
+        along.sort_by(f64::total_cmp);
+        let on_edge = |t: &f64| [0, 1].map(|i| p[i] + t * (q[i] - p[i]));
+        // Out along every other vertex and back along the rest.
+        let there = along.iter().step_by(2);
+        let back = along.iter().skip(1).step_by(2).rev();
+        let sliver: Vec<[f64; 2]> = there.chain(back).map(on_edge).collect();
+        let wkt = |ring: &[[f64; 2]]| {
+            let vertices = ring.iter().chain(&ring[..1]);
+            let vertices: Vec<String> =
+                vertices.map(|[x, y]| format!("{x:.decimals$} {y:.decimals$}")).collect();
+            format!("POLYGON(({}))", vertices.join(","))
+        };
+        let (a, b) = (wkt(&[p, q, r]), wkt(&sliver));
+        if !parse_wkt_literal(&b).unwrap().geometry.is_valid() {
+            continue;
+        }
+        overlaid += 1;
+        for (_, polygons) in valid_overlays(&a, &b) {
+            let count = polygons.coords_count();
+            assert!(count <= 20 * (sliver.len() + 3), "{count} vertices: {a} {b}");
+        }
+    }
+    assert!(overlaid > 200, "{overlaid}");
+}
+
 #[test]
 fn overlay_of_operands_with_full_precision_stays_within_rounding() {
     let (_, union) = &valid_overlays(
