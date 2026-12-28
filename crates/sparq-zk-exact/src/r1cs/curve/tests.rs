@@ -102,6 +102,54 @@ fn fixed_base_matches_native_for_edge_scalars() {
 }
 
 #[test]
+fn precomputed_inverses_change_no_wire() {
+    use ark_relations::gr1cs::SynthesisMode;
+    let k = (EdwardsProjective::generator() * Scalar::from(77u64)).into_affine();
+    let run = |hints: bool, wrong: bool, h: Fr| {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Prove {
+            construct_matrices: false,
+            generate_lc_assignments: true,
+        });
+        if hints {
+            super::hints::enable(&cs).unwrap();
+        }
+        let key = Point::new_witness(cs.clone(), || Ok(k)).unwrap();
+        let bits = bits_of(&cs, h);
+        INVERSIONS.set(0);
+        // A native point that disagrees with the wires is only a bad hint.
+        let point = if wrong { (k + k).into_affine() } else { k };
+        let a = variable(&key, point, &bits);
+        let b = fixed(BASES[1], &bits[..251]).unwrap();
+        if !wrong {
+            assert_eq!(a.unwrap().value().unwrap(), k * residue(h));
+        }
+        assert_eq!(
+            b.value().unwrap(),
+            fixed(
+                BASES[1],
+                &bits[..251]
+                    .iter()
+                    .map(|b| Bit::constant(b.value().unwrap()))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap()
+            .value()
+            .unwrap()
+        );
+        let wires = cs.borrow().unwrap().witness_assignment().unwrap().to_vec();
+        (wires, INVERSIONS.get())
+    };
+    for h in edges() {
+        let (plain, slow) = run(false, false, h);
+        let (hinted, fast) = run(true, false, h);
+        assert_eq!(plain, hinted, "h {h}");
+        assert!(slow > 400 && fast < 20, "h {h}: {slow} {fast}");
+        assert_eq!(run(false, true, h).0, run(true, true, h).0);
+    }
+}
+
+#[test]
 fn variable_base_matches_native_for_edge_challenges() {
     let mut rng = StdRng::seed_from_u64(9);
     let mut keys = vec![EdwardsAffine::generator(), BASES[0].into_affine()];
@@ -306,4 +354,27 @@ fn signature_rows_and_free_witnesses() {
     sig.verify(cs.clone(), &on, &c, pk, &msg, DOMAIN).unwrap();
     println!("signature rows {}", cs.num_constraints() - before);
     each_witness_is_bound(&cs, 0);
+}
+
+// Building a table uses the shared pool. If the builder held a lock while
+// every thread of the pool waited for it, neither could go on.
+#[test]
+fn tables_build_while_the_whole_pool_asks_for_them() {
+    use rayon::prelude::*;
+    let base = |i: u32| EdwardsProjective::generator() * Scalar::from(1000 + i);
+    std::thread::scope(|s| {
+        for k in 0..2 {
+            s.spawn(move || {
+                for i in 0..64 {
+                    assert_eq!(cached(base(2 * i + k), 8).xy.len(), 8);
+                }
+            });
+        }
+        s.spawn(|| {
+            (0..4096u32).into_par_iter().with_max_len(1).for_each(|i| {
+                let base = base(i % 128);
+                assert!(Arc::ptr_eq(&cached(base, 8), &cached(base, 8)));
+            })
+        });
+    });
 }

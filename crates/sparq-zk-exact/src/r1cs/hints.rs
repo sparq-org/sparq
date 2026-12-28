@@ -2,6 +2,7 @@
 //! belongs to one fresh constraint system. It cannot affect another proof,
 //! setup, matrix construction, or the independent gadget oracle.
 use super::*;
+use ark_ed_on_bn254::EdwardsAffine;
 use ark_ff::Field;
 use ark_relations::gr1cs::SynthesisError;
 use std::any::TypeId;
@@ -119,4 +120,71 @@ pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
         }
     }
     Err(SynthesisError::AssignmentMissing)
+}
+
+/// Inverses in the order that a run of incomplete additions divides. They
+/// only save inversions: the reader checks each one before using it.
+pub(super) type Inverses = std::vec::IntoIter<Fr>;
+
+// Each entry is a quotient n / d. Invert all of the d together.
+fn invert(quotients: Vec<(Fr, Fr)>) -> Inverses {
+    let (n, mut d): (Vec<_>, Vec<_>) = quotients.into_iter().unzip();
+    ark_ff::serial_batch_inversion_and_mul(&mut d, &Fr::ONE);
+    for (d, n) in d.iter_mut().zip(n) {
+        *d *= n;
+    }
+    d.into_iter()
+}
+
+// The Montgomery u-coordinate (Z + Y) / (Z - Y) as a fraction.
+fn fraction(p: &EdwardsProjective) -> (Fr, Fr) {
+    (p.z + p.y, p.z - p.y)
+}
+
+/// 1 / (u_q - u_p) for each chord of one segment of [`fixed`].
+pub(super) fn chain(
+    bits: &[Bit],
+    windows: &[[(Fr, Fr); 4]],
+    points: &[EdwardsAffine],
+) -> Result<Inverses> {
+    let mut acc: Option<EdwardsProjective> = None;
+    let mut quotients = Vec::with_capacity(windows.len());
+    for ((b, xy), points) in bits.chunks(2).zip(windows).zip(points.chunks(4)) {
+        let high = b.get(1).map_or(Ok(false), |b| b.value())?;
+        let i = usize::from(b[0].value()?) + 2 * usize::from(high);
+        acc = Some(match acc {
+            Some(p) => {
+                let (n, d) = fraction(&p);
+                quotients.push((d, xy[i].0 * d - n));
+                p + points[i]
+            }
+            None => points[i].into(),
+        });
+    }
+    Ok(invert(quotients))
+}
+
+/// The three divisors of each window of [`variable`]: 2 B v of [c]Q, then
+/// those of the two chords. `u` holds the coordinates of Q and 3Q.
+pub(super) fn ladder(q: EdwardsProjective, u: [Fr; 2], bits: &[Bit]) -> Result<Inverses> {
+    let b = <EdwardsConfig as ark_ec::twisted_edwards::MontCurveConfig>::COEFF_B.double();
+    let multiples = [q, q.double() + q];
+    let mut acc = q;
+    let mut quotients = Vec::with_capacity(3 * bits.len() / 2);
+    for w in bits.chunks_exact(2).rev() {
+        let (lo, hi) = (w[0].value()?, w[1].value()?);
+        // v = (Z + Y) Z / ((Z - Y) X).
+        let (n, d) = fraction(&acc);
+        quotients.push((d * acc.x, b * n * acc.z));
+        let two = acc.double();
+        let (n, d) = fraction(&two);
+        let k = usize::from(lo == hi);
+        quotients.push((d, u[k] * d - n));
+        let step = if hi { multiples[k] } else { -multiples[k] };
+        let sum = two + step;
+        let (m, e) = fraction(&sum);
+        quotients.push((d * e, n * e - m * d));
+        acc = sum + two;
+    }
+    Ok(invert(quotients))
 }

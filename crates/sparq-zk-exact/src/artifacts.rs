@@ -26,7 +26,7 @@ use ark_serialize::CanonicalDeserialize;
 use ark_serialize::CanonicalSerialize;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_ARTIFACT: usize = 128 * 1024 * 1024;
@@ -272,12 +272,21 @@ fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
 }
 
 // Only locally compiled matrices and the local reduction determine this template.
-static BASE_TEMPLATE: LazyLock<crate::Result<Arc<Template>>> =
-    LazyLock::new(|| synthesize(Shape::BASE).map(|cs| Arc::new(template(cs))));
+static BASE_TEMPLATE: OnceLock<Arc<Template>> = OnceLock::new();
+
+// Synthesis can wait for the thread pool, whose threads may want the same
+// template. Compile it before entering the cell, and keep the first.
+fn base_template() -> crate::Result<Arc<Template>> {
+    if let Some(t) = BASE_TEMPLATE.get() {
+        return Ok(t.clone());
+    }
+    let t = Arc::new(template(synthesize(Shape::BASE)?));
+    Ok(BASE_TEMPLATE.get_or_init(|| t).clone())
+}
 
 #[cfg(test)]
-pub(crate) static TEMPLATE: LazyLock<Arc<Template>> =
-    LazyLock::new(|| BASE_TEMPLATE.clone().expect("fixed test template"));
+pub(crate) static TEMPLATE: std::sync::LazyLock<Arc<Template>> =
+    std::sync::LazyLock::new(|| base_template().expect("fixed test template"));
 
 #[cfg(test)]
 thread_local! {
@@ -305,7 +314,7 @@ fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Resu
     // BASE is one fixed process-wide matrix, independent of peer input.
     // For any other shape reuse the checked synthesis for extraction.
     let local = if *shape == Shape::BASE {
-        BASE_TEMPLATE.clone()?
+        base_template()?
     } else {
         let cs = synthesize(shape.clone())?;
         Arc::new(match key {
@@ -932,11 +941,25 @@ impl Artifact {
                 return Err(Error::Key);
             }
         }
+        // Every check below is linear in the key, whose points are fixed
+        // before any coefficient is drawn. A false equation holds for at most
+        // one value of any one of its coefficients, so checks may share them:
+        // an invalid key passes no more often than its best false equation.
         let r = random(n);
-        // Independent sums of one check run together. Each still reads
-        // its own coefficients, and a check holds only if all of it holds.
-        let (high, low) = rayon::join(|| msm(&self.powers[1..], &r), || msm(&self.powers[..n], &r));
-        if Bn254::pairing(high?, q) != Bn254::pairing(low?, self.tau) {
+        let (high, (low, h)) = rayon::join(
+            || msm(&self.powers[1..], &r),
+            || {
+                rayon::join(
+                    || msm(&self.powers[..n - 1], &r[..n - 1]),
+                    || msm(&p.h_query, &r[..n - 1]),
+                )
+            },
+        );
+        let low = low?;
+        let all = low + self.powers[n - 1] * r[n - 1];
+        if Bn254::pairing(high?, q) != Bn254::pairing(all, self.tau)
+            || Bn254::pairing(h?, v.delta_g2) != Bn254::pairing(low, self.tau_n - q)
+        {
             return Err(Error::Key);
         }
         // Release each batch before allocating the next. Shadowing a
@@ -945,7 +968,8 @@ impl Artifact {
 
         // Interpolate the local row sums, including LibsnarkReduction's
         // input-consistency rows. Both provers use this monomial basis.
-        let eval = |i: usize, r: &[Fr]| {
+        let r = random(t.variables);
+        let sums = |i: usize| {
             let m = &t.matrices[i];
             let mut values = vec![Fr::zero(); n];
             for (out, row) in values.iter_mut().zip(m) {
@@ -954,52 +978,46 @@ impl Artifact {
             if i == 0 {
                 values[m.len()..m.len() + t.inputs].copy_from_slice(&r[..t.inputs])
             }
+            values
+        };
+        let eval = |mut values: Vec<Fr>| {
             t.domain.ifft_in_place(&mut values);
             msm(&self.powers[..n], &values)
         };
-        for (i, query) in [&p.a_query, &p.b_g1_query].into_iter().enumerate() {
-            let r = random(t.variables);
-            let (local, key) = rayon::join(|| eval(i, &r), || msm(query, &r));
-            if local? != key? {
-                return Err(Error::Plan);
-            }
+        // Both G1 queries against the local rows, joined by one more
+        // coefficient.
+        let join = random(1)[0];
+        let ((a, b1), local) = rayon::join(
+            || rayon::join(|| msm(&p.a_query, &r), || msm(&p.b_g1_query, &r)),
+            || {
+                let (mut left, right) = rayon::join(|| sums(0), || sums(1));
+                for (x, y) in left.iter_mut().zip(right) {
+                    *x += join * y;
+                }
+                eval(left)
+            },
+        );
+        let (a, b1) = (a?, b1?);
+        if a + b1 * join != local? {
+            return Err(Error::Plan);
         }
-        let r = random(t.variables);
-        let b2 = |r: &[Fr]| sum::checked(&p.b_g2_query, r);
-        let (b1, b2r) = rayon::join(|| msm(&p.b_g1_query, &r), || b2(&r));
-        if Bn254::pairing(b1?, q) != Bn254::pairing(g, b2r?) {
-            return Err(Error::Key);
-        }
-        drop(r);
-        for (range, query, divisor) in [
-            (t.inputs..t.variables, &p.l_query, v.delta_g2),
-            (0..t.inputs, &v.gamma_abc_g1, v.gamma_g2),
-        ] {
-            let mut r = vec![Fr::zero(); t.variables];
-            r[range.clone()].copy_from_slice(&random(range.len()));
-            #[cfg(test)]
-            sum::LAST_BATCH_TERMS.set(0);
-            let left = msm(query, &r[range])?;
-            // Capture this sum before any of the right-hand sums run.
-            #[cfg(test)]
-            if std::ptr::eq(query, &p.l_query) {
-                sum::L_BATCH_TERMS.set(sum::LAST_BATCH_TERMS.get());
-            }
-            let ((a, b), c) = rayon::join(
-                || rayon::join(|| msm(&p.a_query, &r), || b2(&r)),
-                || eval(2, &r),
-            );
-            if Bn254::pairing(left, divisor)
-                != Bn254::pairing(a?, v.beta_g2)
-                    + Bn254::pairing(v.alpha_g1, b?)
+        #[cfg(test)]
+        sum::LAST_BATCH_TERMS.set(0);
+        let l = msm(&p.l_query, &r[t.inputs..])?;
+        // Capture this sum before any of the right-hand sums run.
+        #[cfg(test)]
+        sum::L_BATCH_TERMS.set(sum::LAST_BATCH_TERMS.get());
+        let inputs = msm(&v.gamma_abc_g1, &r[..t.inputs])?;
+        let (b2, c) = rayon::join(|| sum::checked(&p.b_g2_query, &r), || eval(sums(2)));
+        let b2 = b2?;
+        // Every variable has its own coefficient, so one equation covers the
+        // private and the public ones with their separate divisors.
+        if Bn254::pairing(b1, q) != Bn254::pairing(g, b2)
+            || Bn254::pairing(l, v.delta_g2) + Bn254::pairing(inputs, v.gamma_g2)
+                != Bn254::pairing(a, v.beta_g2)
+                    + Bn254::pairing(v.alpha_g1, b2)
                     + Bn254::pairing(c?, q)
-            {
-                return Err(Error::Key);
-            }
-        }
-        let r = random(n - 1);
-        let (h, powers) = rayon::join(|| msm(&p.h_query, &r), || msm(&self.powers[..n - 1], &r));
-        if Bn254::pairing(h?, v.delta_g2) != Bn254::pairing(powers?, self.tau_n - q) {
+        {
             return Err(Error::Key);
         }
         Ok(())

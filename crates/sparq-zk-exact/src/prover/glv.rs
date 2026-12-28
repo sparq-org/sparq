@@ -1,9 +1,13 @@
-//! Fixed-key GLV for the BN254 H query. Only the x-coordinate changes
-//! under the endomorphism, so retain a single Fq per base.
-use super::{combine, Buckets, Scalar, BATCH};
+//! GLV halves for both groups. Only the x-coordinate changes under the
+//! endomorphism. The H query retains that single Fq per base.
+use super::{combine, window, Denominator, Scalar};
 use crate::{Error, Result};
 use ark_bn254::{g1::Config, Fq, Fr, G1Affine, G1Projective};
-use ark_ec::scalar_mul::glv::GLVConfig;
+use ark_bn254::{g2, Fq2};
+use ark_ec::{
+    scalar_mul::glv::GLVConfig,
+    short_weierstrass::{Affine, SWCurveConfig},
+};
 use rayon::prelude::*;
 
 // Rows (A,-B), (B,C) are the negatives of ark-bn254's G1 GLV lattice.
@@ -39,10 +43,10 @@ fn nearest<const N: usize>(x: [u64; 4], u: [u64; N]) -> Result<u128> {
 // rounding error. Both residuals are below 0.595*(B+C) < 2^127.
 // This lets us recover the signed answers from their low 128 bits.
 #[inline(always)]
-fn split(k: Scalar) -> Result<[i128; 2]> {
-    let a = nearest(k.0, UC)?;
-    let b = nearest(k.0, UB)?;
-    let lo = k.0[0] as u128 | ((k.0[1] as u128) << 64);
+pub(super) fn split(k: [u64; 4]) -> Result<[i128; 2]> {
+    let a = nearest(k, UC)?;
+    let b = nearest(k, UB)?;
+    let lo = k[0] as u128 | ((k[1] as u128) << 64);
     Ok([
         lo.wrapping_sub(a.wrapping_mul(A))
             .wrapping_sub(b.wrapping_mul(B)) as i128,
@@ -51,7 +55,7 @@ fn split(k: Scalar) -> Result<[i128; 2]> {
 }
 
 #[inline(always)]
-fn digit(x: i128, off: usize, w: usize) -> i32 {
+pub(super) fn digit(x: i128, off: usize, w: usize) -> i32 {
     let word = if off == 0 {
         (x as i32) << 1
     } else {
@@ -59,6 +63,34 @@ fn digit(x: i128, off: usize, w: usize) -> i32 {
     };
     let v = word & ((2 << w) - 1);
     ((v + 1) >> 1) - ((v >> w) << w)
+}
+
+/// Multiplication by the same `LAMBDA` in either group.
+pub(in crate::prover) trait Endomorphism:
+    SWCurveConfig<BaseField: Denominator, ScalarField = Fr>
+{
+    fn image(p: &Affine<Self>) -> Affine<Self>;
+}
+impl Endomorphism for Config {
+    #[inline]
+    fn image(p: &G1Affine) -> G1Affine {
+        // Copy the infinity flag as well as y.
+        let mut q = *p;
+        q.x *= Config::ENDO_COEFFS[0];
+        q
+    }
+}
+impl Endomorphism for g2::Config {
+    #[inline]
+    fn image(p: &Affine<Self>) -> Affine<Self> {
+        // The configured map on G2 has the other primitive cube root of
+        // one as its eigenvalue, so apply its square. β² = -1 - β.
+        const BETA: Fq = <g2::Config as GLVConfig>::ENDO_COEFFS[0].c0;
+        let mut q = *p;
+        let scale = |x: Fq| -(x + x * BETA);
+        q.x = Fq2::new(scale(p.x.c0), scale(p.x.c1));
+        q
+    }
 }
 
 pub(in crate::prover) struct Table {
@@ -84,32 +116,20 @@ impl Table {
         let z = zeroize::Zeroizing::new(
             x.par_iter()
                 .with_min_len(256)
-                .map(|&t| split(Scalar::from_fr(t)))
+                .map(|&t| Scalar::from_fr(t))
                 .collect::<Result<Vec<_>>>()?,
         );
         let wins = (0..128usize.div_ceil(w))
             .into_par_iter()
             .map(|k| {
-                let mut b = Buckets::<Config>::new(1 << (w - 1));
-                let mut insert = |pt: G1Affine, v: i128| {
-                    let d = digit(v, k * w, w);
-                    if d == 0 {
-                        return;
-                    }
-                    let q = if d < 0 { -pt } else { pt };
-                    Buckets::queue(&mut b.values, &mut b.work, d.unsigned_abs() as usize - 1, q);
-                    while b.work.len() >= BATCH {
-                        b.flush()
-                    }
-                };
-                for ((&pt, &bx), &[a, c]) in p.iter().zip(&self.beta_x).zip(z.iter()) {
-                    insert(pt, a);
+                let terms = p.iter().zip(&self.beta_x).zip(z.iter());
+                let halves = terms.flat_map(|((&pt, &bx), &Scalar([a, b]))| {
                     // Copy the infinity flag as well as y.
                     let mut image = pt;
                     image.x = bx;
-                    insert(image, c)
-                }
-                b.weighted(w)
+                    [(pt, a), (image, b)]
+                });
+                window(halves, w, k * w)
             })
             .collect::<Vec<_>>();
         Ok(combine(&wins, w))
@@ -119,7 +139,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ff::{AdditiveGroup, Field, UniformRand};
+    use ark_ff::{AdditiveGroup, Field, PrimeField, UniformRand};
     use rand::rngs::OsRng;
     #[test]
     fn h_query_across_window_sizes() {
@@ -136,7 +156,7 @@ mod tests {
         ];
         let mut table = Table::new(&points);
         let expected = G1Projective::msm(&points, &s).unwrap();
-        for w in [8, 10, 11, 12, 13, 14] {
+        for w in super::super::WIDTHS {
             table.w = w;
             assert_eq!(table.run(&points, &s).unwrap(), expected);
         }
@@ -192,7 +212,7 @@ mod tests {
         .into_iter()
         .chain((0..4096).map(|_| Fr::rand(&mut OsRng)))
         {
-            let pair = split(Scalar::from_fr(x)).unwrap();
+            let pair = split(x.into_bigint().0).unwrap();
             assert_eq!(
                 from_signed(pair[0]) + Config::LAMBDA * from_signed(pair[1]),
                 x

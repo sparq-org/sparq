@@ -137,8 +137,9 @@ impl Prover {
                 let rows = plan.rows.check(t, z)?;
                 let scalars = Zeroizing::new(
                     z.par_iter()
+                        .with_min_len(512)
                         .map(|&x| msm::Scalar::from_fr(x))
-                        .collect::<Vec<_>>(),
+                        .collect::<Result<Vec<_>>>()?,
                 );
                 // The quotient feeds only H. Overlap it with the other sums,
                 // which are independent and leave cores idle on their own.
