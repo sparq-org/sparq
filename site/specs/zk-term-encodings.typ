@@ -498,7 +498,7 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-51],[Empty leaf for snapshot padding of exact version 1],
   [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-51],[Internal node of a status snapshot of exact version 1],
   [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-51],[Status snapshot header digest of exact version 1],
-  [`EXACTSH2`],[`0x4558414354534832`],[`P`],[EXACT-27],[Status snapshot digest of exact version 2],
+  [`EXACTSH3`],[`0x4558414354534833`],[`pi` capacity word],[EXACT-27],[Status snapshot digest of exact version 2],
   [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
   [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
   [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-51, PQX-26],[Issuer authorization row digest of exact version 1],
@@ -727,7 +727,7 @@ identifier of the key leaf and took the scalar names, encoding and verification 
 #rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
 suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
 remaining labels with the same prefixes. Exact method version 2 (24 December 2026)
-added `EXACTAU2`, `EXACTSH2`, `EXACTPI1` and the prefix `sparq/exact-g16/matrices/v2`.
+added `EXACTAU2`, `EXACTSH3`, `EXACTPI1` and the prefix `sparq/exact-g16/matrices/v2`.
 
 = References <sec-enc-refs>
 
