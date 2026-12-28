@@ -23,8 +23,9 @@ come the folded RDF terms, member table indices and multiplicities, lexical
 read dimensions, disclosure and the common plan body. Each read records
 the consuming node and column, or the maximum unsigned 32-bit value for
 a shared operator layout, followed by lexical, datatype and language widths.
-The group record binds each operand's evaluation mode and optional missing
-binding marker. Use the pinned Rust toolchain when deriving plan hashes.
+The group record binds each operand's evaluation mode, followed by a zero
+byte for an evaluated operand. A path with an origins table has its own
+operator tag, separate from computed columns. Use the pinned Rust toolchain when deriving plan hashes.
 Only matching version 6, 7 and 18 shapes pass `recognizes_shape`.
 
 A derived term can use up to 8192 bytes per lexical form, datatype or
@@ -53,7 +54,9 @@ resolved IRI. An ambiguous relative path produces an expression error.
 The plan binds the standard library's Unicode mappings for private
 `UCASE` and `LCASE`. Both preserve the input language tag.
 For `REGEX` and `REPLACE`, supply a public pattern and optional flags.
-The plan commits to the compiled deterministic automaton. Replacement
+The plan binds the pattern, the flags and the replacement as RDF terms. The
+generator compiles the automaton from them and writes it into the program as
+constants, so the program and its key follow from the plan. Replacement
 strings are public literals without capture substitutions. Boolean search
 runs one unanchored automaton across the input. Replacement uses anchored
 searches for match boundaries. The public compilation limits are 4096
@@ -202,8 +205,6 @@ Totals use numeric promotion and check the returned RDF spellings. A sum of
 integers stays exact in the signed 128-bit range and refuses outside it. Even a
 constant operand
 or an operand from `VALUES` may repeat privately after a join. The
-accumulator accounts for the selected rows. A missing variable contributes
-no member to `SUM` or `AVG`. A failed operand expression makes the total
-unbound. The optional `GroupAggregate::missing` column identifies a
-missing binding selected by an `IF` argument. Extrema skip failed
-expressions.
+accumulator accounts for the selected rows. Members add in canonical table order. An
+unbound operand or a failed operand expression makes `SUM` and `AVG`
+unbound. `SUM` over no rows is zero, and `AVG` is zero when no row has a value. Extrema skip failed expressions.

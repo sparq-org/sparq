@@ -305,6 +305,17 @@ pub(super) enum Consumer {
     Arithmetic,
 }
 
+/// Where the prepared columns are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Site {
+    /// By a filter, which opens both operands of a comparison itself.
+    Filter,
+    /// By a binding, which has no operands of its own.
+    Column,
+    /// By an OPTIONAL condition that reads the left row alone.
+    Merge,
+}
+
 /// Whether a filter tree orders a pair of columns of which one is `is_text`.
 fn uses_text(e: &E, is_text: &impl Fn(&Variable) -> bool) -> bool {
     match e {
@@ -319,40 +330,6 @@ impl Builder {
     pub(super) fn call(&mut self, op: TermOp, args: Vec<Expr>) -> Expr {
         self.plan.scalar_program = true;
         Expr::Call(op, args)
-    }
-
-    // A missing variable or exhausted COALESCE yields Unbound. A
-    // separate marker lets SUM and AVG skip that result while treating
-    // arithmetic or IF condition errors as errors of the entire group.
-    pub(super) fn missing_member(&mut self, e: &E, value: &Expr) -> Option<Expr> {
-        let missing = Expr::Term(Slot::Variable(self.variable("#expression-error")));
-        match (e, value) {
-            (E::Variable(_) | E::Coalesce(_), _) => {
-                let bound = self.call(TermOp::Bound, vec![value.clone()]);
-                let yes = Expr::Term(Slot::Parameter(
-                    self.folded(oxrdf::Literal::from(true).into()),
-                ));
-                Some(self.call(TermOp::If, vec![bound, missing, yes]))
-            }
-            (E::If(_, yes, no), Expr::Call(TermOp::If, args)) => {
-                let a = self.missing_member(yes, &args[1]);
-                let b = self.missing_member(no, &args[2]);
-                if a.is_none() && b.is_none() {
-                    return None;
-                }
-                // Reuse the lowered condition including its parameter
-                // slots and any materialized private subexpressions.
-                Some(self.call(
-                    TermOp::If,
-                    vec![
-                        args[0].clone(),
-                        a.unwrap_or_else(|| missing.clone()),
-                        b.unwrap_or(missing),
-                    ],
-                ))
-            }
-            _ => None,
-        }
     }
 
     pub(super) fn computed_value(&mut self, input: &mut NodeId, e: &E) -> Result<Expr, Error> {
@@ -717,6 +694,18 @@ impl Builder {
         })
     }
 
+    /// Names of the query by code point, after the internal ones in the order
+    /// of their numbers.
+    fn sort_names(&self, names: &mut Vec<String>) {
+        let key = |n: &String| {
+            super::normal::internal(n)
+                .then(|| self.plan.variable_names.iter().position(|v| v == n))
+                .map_or((true, 0), |id| (false, id.unwrap_or(usize::MAX)))
+        };
+        names.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.cmp(b)));
+        names.dedup();
+    }
+
     fn captured_predicate(
         &mut self,
         mut input: NodeId,
@@ -739,8 +728,7 @@ impl Builder {
         }
         let mut reads = Vec::new();
         closed::expression_variables(expr, &mut reads);
-        reads.sort();
-        reads.dedup();
+        self.sort_names(&mut reads);
         if reads.is_empty() {
             if !undecided {
                 return Ok(None);
@@ -792,7 +780,12 @@ impl Builder {
         e: &E,
         usage: Consumer,
     ) -> Result<(NodeId, E), Error> {
-        self.prepare_columns(input, context, e, false, usage)
+        let site = if usage == Consumer::Term {
+            Site::Column
+        } else {
+            Site::Filter
+        };
+        self.prepare_columns(input, context, e, site, usage)
     }
 
     pub(super) fn prepare_columns(
@@ -800,7 +793,7 @@ impl Builder {
         mut input: NodeId,
         context: Option<NodeId>,
         e: &E,
-        merged: bool,
+        site: Site,
         usage: Consumer,
     ) -> Result<(NodeId, E), Error> {
         let mut prepared;
@@ -816,12 +809,14 @@ impl Builder {
         };
         let numeric = match context {
             Some(outer) => self.captured_predicate(input, outer, e, usage)?,
-            None if merged && parameter_comparison(e) => {
+            None if site == Site::Merge && parameter_comparison(e) => {
                 self.value_predicate(e, input).map(|v| (input, v))
             }
-            None => match self.filter_leaf(&mut input, e)? {
+            None => match self.filter_leaf(&mut input, e, site)? {
                 Some(expr) => Some((input, expr)),
-                None => self.opened_leaf(&mut input, e, usage)?.map(|v| (input, v)),
+                None => self
+                    .opened_leaf(&mut input, e, usage, site)?
+                    .map(|v| (input, v)),
             },
         };
         if let Some((table, expr)) = numeric {
@@ -849,7 +844,7 @@ impl Builder {
         }
         let mut child = |arg: &E| -> Result<Box<E>, Error> {
             let (table, expr) =
-                self.prepare_columns(input, context, arg, merged, Consumer::Boolean)?;
+                self.prepare_columns(input, context, arg, site, Consumer::Boolean)?;
             input = table;
             Ok(Box::new(expr))
         };
@@ -991,7 +986,7 @@ impl Builder {
             return Ok(None);
         }
         if op.pattern() {
-            constants.push(crate::pattern::bind(op, &constants)?);
+            crate::pattern::check(op, &constants)?;
         }
         let mut operands: Vec<_> = columns
             .into_iter()
@@ -1127,6 +1122,7 @@ impl Builder {
         table: &mut NodeId,
         e: &E,
         usage: Consumer,
+        site: Site,
     ) -> Result<Option<Expr>, Error> {
         let input = *table;
         if matches!(e, E::And(..) | E::Or(..) | E::Not(..))
@@ -1138,7 +1134,7 @@ impl Builder {
         }
         // The filter opens both operands of a comparison of concatenations.
         let (concatenated, _) = self.text_columns(input)?;
-        if uses_text(e, &|v| self.names(&concatenated, v)) {
+        if site == Site::Filter && uses_text(e, &|v| self.names(&concatenated, v)) {
             return Ok(None);
         }
         self.scalar(e, table, usage).map(Some)
@@ -1276,7 +1272,12 @@ impl Builder {
             .any(|&id| self.plan.variable_names[id as usize] == v.as_str())
     }
 
-    fn filter_leaf(&mut self, table: &mut NodeId, e: &E) -> Result<Option<Expr>, Error> {
+    fn filter_leaf(
+        &mut self,
+        table: &mut NodeId,
+        e: &E,
+        site: Site,
+    ) -> Result<Option<Expr>, Error> {
         // Preserve an entire logical subtree containing a comparison
         // of concatenated strings for the filter's shared read-site map.
         // Otherwise NOT can materialize an independent numeric predicate
@@ -1291,7 +1292,11 @@ impl Builder {
                 return Ok(self.value_predicate(e, *table));
             }
             if uses_text(e, &|v| self.names(&concatenated, v)) {
-                return Ok(None);
+                return Ok(match site {
+                    Site::Filter => None,
+                    // A binding has no read-site map to share.
+                    _ => self.value_predicate(e, *table),
+                });
             }
         }
         if let Some(value) = self.private_leaf(e, *table, false)? {
@@ -1320,9 +1325,9 @@ impl Builder {
     ) -> Result<Option<NodeId>, Error> {
         let schema = self.schema(input);
         let mut table = input;
-        let leaf = match self.filter_leaf(&mut table, e)? {
+        let leaf = match self.filter_leaf(&mut table, e, Site::Filter)? {
             Some(value) => Some(value),
-            None => self.opened_leaf(&mut table, e, Consumer::Boolean)?,
+            None => self.opened_leaf(&mut table, e, Consumer::Boolean, Site::Filter)?,
         };
         let predicate = if let Some(value) = leaf {
             self.materialize(&mut table, value)?
@@ -1384,8 +1389,7 @@ impl Builder {
         }
         let mut reads = Vec::new();
         closed::expression_variables(e, &mut reads);
-        reads.sort();
-        reads.dedup();
+        self.sort_names(&mut reads);
         let vars: Vec<_> = reads.iter().map(|v| self.variable(v)).collect();
         let Some(cases) = self.domain(input, &vars) else {
             return direct;
@@ -1613,7 +1617,52 @@ impl Builder {
         let empty = public_graph()?;
         let mut names = variables.clone();
         names.extend(aggregates.iter().map(|(v, _)| v.clone()));
-        let rows = self.exact_group(&empty, names.clone(), group)?;
+        let mut group = group.clone();
+        let G::Group { aggregates, .. } = &mut group else {
+            unreachable!()
+        };
+        // The engine skips an unbound variable of SUM and AVG. Here it is an
+        // error like any other operand that is not a number. A count of the
+        // values of each AVG finds the groups without any.
+        let mut counts = vec![];
+        for (at, (_, agg)) in aggregates.iter_mut().enumerate() {
+            if let FunctionCall {
+                name: name @ (Sum | Avg),
+                expr,
+                ..
+            } = agg
+            {
+                if *name == Avg {
+                    counts.push((variables.len() + at, expr.clone()));
+                }
+                *expr = E::If(
+                    Box::new(E::FunctionCall(F::IsNumeric, vec![expr.clone()])),
+                    Box::new(expr.clone()),
+                    Box::new(E::Literal("".into())),
+                );
+            }
+        }
+        let mut selected = names.clone();
+        for (at, expr) in &counts {
+            let count = Variable::new_unchecked(format!("#count-{at}"));
+            selected.push(count.clone());
+            let count_values = FunctionCall {
+                name: Count,
+                expr: expr.clone(),
+                distinct: false,
+            };
+            aggregates.push((count, count_values));
+        }
+        let mut rows = self.exact_group(&empty, selected, &group)?;
+        let zero = oxrdf::Term::from(oxrdf::Literal::from(0_i64));
+        for row in &mut rows {
+            for (i, (at, _)) in counts.iter().enumerate() {
+                if row[names.len() + i].as_ref() == Some(&zero) {
+                    row[*at] = Some(zero.clone());
+                }
+            }
+            row.truncate(names.len());
+        }
         self.plan.scalar_program = true;
         let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
         let values = rows

@@ -1751,6 +1751,11 @@ fn host_fixture(
     plan: &sparq_zk_query::plan::Plan,
 ) -> (Vec<CredentialCells>, Trace, Option<Credential>) {
     let query = fixture["query"].as_str().unwrap();
+    // A fixture with a named difference from the engine carries the query whose
+    // engine answer is the answer that this method defines.
+    let engine = fixture
+        .get("engine_query")
+        .map_or(query, |query| query.as_str().unwrap());
     let rdf = fixture
         .get("dataset")
         .and_then(Value::as_str)
@@ -1800,7 +1805,7 @@ fn host_fixture(
             answer.encode_for_plan(plan).unwrap(),
             trace.witness_result(plan).unwrap()
         );
-        fixture_support::assert_engine_graph(query, &rdf, &answer);
+        fixture_support::assert_engine_graph(engine, &rdf, &answer);
         return (cells, trace, signed);
     }
     if is_expression_case(fixture) {
@@ -1834,7 +1839,7 @@ fn host_fixture(
             released.result = answer.encode(&FixtureEncoder).unwrap();
             assert_expected(&released, fixture);
             if fixture["expected"]["result"]["Select"]["engine_rows"].is_null() {
-                fixture_support::assert_engine_sequence(query, &rdf, &answer);
+                fixture_support::assert_engine_sequence(engine, &rdf, &answer);
             }
         }
     }
@@ -1849,11 +1854,11 @@ fn host_fixture(
             quads.push_str(&format!("\n{} _:g0 .", triple.unwrap()));
         }
         let graph = sparq_core::Graph::load_dataset(&quads, "nquads").unwrap();
-        fixture_support::assert_engine_on_graph(query, &graph, &trace.result, &FixtureEncoder);
+        fixture_support::assert_engine_on_graph(engine, &graph, &trace.result, &FixtureEncoder);
     } else if let Some(rows) = fixture["expected"]["result"]["Select"]["engine_rows"].as_array() {
-        assert_engine_deviation(query, &rdf, rows, fixture);
+        assert_engine_deviation(engine, &rdf, rows, fixture);
     } else {
-        fixture_support::assert_engine(query, &rdf, &trace.result);
+        fixture_support::assert_engine(engine, &rdf, &trace.result);
     }
     (cells, trace, signed)
 }

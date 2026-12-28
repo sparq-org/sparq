@@ -1708,9 +1708,6 @@
                   "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
                 ],
                 [
-                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
-                ],
-                [
                   "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
                 ],
                 [
@@ -1719,7 +1716,8 @@
               ]
             }
           }
-        }
+        },
+        "engine_query": "SELECT DISTINCT ?v { ?s <urn:amount> ?v }"
       }
     },
     {
@@ -2892,7 +2890,7 @@
               "rows": [
                 [
                   "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
                   "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
                   null
@@ -2900,7 +2898,8 @@
               ]
             }
           }
-        }
+        },
+        "engine_query": "SELECT (COUNT(?missing) AS ?n) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?s) (IF(COUNT(?missing) = 0, 0, AVG(IF(isNumeric(?missing), ?missing, \"\"))) AS ?a) (MIN(?missing) AS ?lo) (MAX(?missing) AS ?hi) WHERE { VALUES ?v { 1 } }"
       }
     },
     {
@@ -2929,15 +2928,16 @@
               "rows": [
                 [
                   "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                  "\"2.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                  null,
+                  null,
                   "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
                 ]
               ]
             }
           }
-        }
+        },
+        "engine_query": "SELECT (COUNT(?v) AS ?n) (SUM(IF(isNumeric(?v), ?v, \"\")) AS ?s) (IF(COUNT(?v) = 0, 0, AVG(IF(isNumeric(?v), ?v, \"\"))) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { 1 UNDEF 3 } }"
       }
     },
     {
@@ -3289,15 +3289,16 @@
                   "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
                   null,
-                  null,
-                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                  null
                 ]
               ]
             }
           }
-        }
+        },
+        "engine_query": "SELECT (COUNT(?v) AS ?members) (COUNT(?v + 1 > 2) AS ?n) (SUM(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\")) AS ?s) (IF(COUNT(?v + 1 > 2) = 0, 0, AVG(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\"))) AS ?a) (MIN(?v + 1 > 2) AS ?lo) (MAX(?v + 1 > 2) AS ?hi) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?zero) WHERE { VALUES ?v { \"invalid\" } }"
       }
     }
   ],

@@ -522,7 +522,7 @@ fn check_pattern<'a>(
             // The graph name must be compatible with the child's binding.
             check_pattern(inner, usage.read_bindings(), reads)?;
         }
-        G::Distinct { inner } if usage == PatternUse::Cardinality => {
+        G::Distinct { inner } | G::Reduced { inner } if usage == PatternUse::Cardinality => {
             check_pattern(inner, usage.read_bindings(), reads)?;
         }
         G::Graph { inner, .. }

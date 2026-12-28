@@ -274,7 +274,7 @@ fn tee(reps: usize, credentials: &[&Credential], text: &str, line: &mut serde_js
 }
 
 fn circuit(n: usize, text: &str, line: &mut serde_json::Value) {
-    line["method"] = "urn:sparq:vcq:method:noir-query:v1".into();
+    line["method"] = "urn:sparq:vcq:method:noir-query:v2".into();
     line["stage"] = "planner".into();
     let bounds = sparq_zk_query::capacity::Bounds {
         credentials: n as u32,

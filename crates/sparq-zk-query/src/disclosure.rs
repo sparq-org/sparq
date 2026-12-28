@@ -3,7 +3,7 @@
 use crate::{
     interp::{self, row_key, Cell, ResultValue, Row},
     interp_closed_order::OrderKey,
-    plan::{Expr, Operator, Parameter, Plan, ResultForm, Slot, Var},
+    plan::{CanonicalOrder, Expr, Operator, Parameter, Plan, ResultForm, Slot, Var},
     plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
@@ -22,7 +22,7 @@ pub(crate) struct Disclosure {
 /// A Slice or a subquery is a barrier even if today's parameters seem benign.
 pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
     let project = match pattern {
-        G::Distinct { inner } | G::Reduced { inner } => inner.as_mut(),
+        G::Distinct { inner } => inner.as_mut(),
         _ => pattern,
     };
     let G::Project { inner, variables } = project else {
@@ -56,6 +56,16 @@ pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
 impl Plan {
     /// The terminal DISTINCT proves set equality. The verifier checks uniqueness.
     pub fn released_set(&self) -> bool {
+        self.released_distinct()
+            && matches!(
+                self.nodes[self.result as usize].operator,
+                Operator::Distinct(_)
+            )
+    }
+
+    /// No two released rows are equal. The circuit proves this below a slice
+    /// or a sort, and the verifier checks it in every case.
+    pub fn released_distinct(&self) -> bool {
         self.disclosure.distinct
     }
 
@@ -72,21 +82,43 @@ impl Plan {
         if self.form != ResultForm::Select {
             return;
         }
-        let project = match self.nodes[self.result as usize].operator {
-            Operator::Distinct(id) => {
-                self.disclosure.distinct = true;
-                id
+        // The outermost level ends in Project or Ordered, then DISTINCT,
+        // then a slice. Ordered applies its own projection and slice.
+        let mut head = self.result;
+        let mut modifiers = 0;
+        let mut input = loop {
+            match &self.nodes[head as usize].operator {
+                Operator::Slice { input, .. } => head = *input,
+                Operator::Distinct(input) => {
+                    self.disclosure.distinct = true;
+                    head = *input;
+                }
+                Operator::Project(input) => break *input,
+                Operator::Ordered {
+                    input, distinct, ..
+                } => {
+                    self.disclosure.distinct |= distinct;
+                    break *input;
+                }
+                _ => return,
             }
-            _ => self.result,
+            modifiers += 1;
         };
-        let Operator::Project(mut input) = self.nodes[project as usize].operator else {
+        if self.result - head != modifiers {
             return;
-        };
+        }
         let projection = self.result_schema().variables.clone();
+        let sorted: Vec<Option<Var>> = match &self.nodes[head as usize].operator {
+            Operator::Ordered { input, keys, .. } => {
+                let schema = &self.nodes[*input as usize].output.variables;
+                keys.iter().map(|k| k.column.map(|c| schema[c])).collect()
+            }
+            _ => vec![],
+        };
         let mut columns = projection.clone();
         // The lowered graph is topological. Peel a contiguous tail only, so
         // no other consumer (including a captured EXISTS) can refer to it.
-        while input + 1 + self.disclosure.bindings.len() as u32 == project {
+        while input + 1 + self.disclosure.bindings.len() as u32 == head {
             let Operator::Closed(op) = &self.nodes[input as usize].operator else {
                 break;
             };
@@ -116,6 +148,7 @@ impl Plan {
             };
             if source + 1 != input
                 || !projection.contains(&target)
+                || sorted.contains(&Some(target))
                 || self
                     .disclosure
                     .order
@@ -137,15 +170,46 @@ impl Plan {
         }
         self.disclosure.bindings.reverse();
         self.disclosure.projection = projection;
-        self.nodes.drain(input as usize + 1..project as usize);
-        self.result -= self.disclosure.bindings.len() as u32;
-        let project = input + 1;
-        self.nodes[project as usize].operator = Operator::Project(input);
-        self.nodes[project as usize].output.variables = columns.clone();
-        if self.disclosure.distinct {
-            self.nodes[self.result as usize].operator = Operator::Distinct(project);
-            self.nodes[self.result as usize].output.variables = columns;
+        let removed = self.disclosure.bindings.len() as u32;
+        self.nodes.drain(input as usize + 1..head as usize);
+        self.result -= removed;
+        // Every later node belongs to the outermost level, and each reads the
+        // node before it.
+        let schema = self.nodes[input as usize].output.variables.clone();
+        for id in input + 1..=self.result {
+            let node = &mut self.nodes[id as usize];
+            node.output.variables.clone_from(&columns);
+            match &mut node.operator {
+                Operator::Project(source)
+                | Operator::Distinct(source)
+                | Operator::Slice { input: source, .. } => *source = id - 1,
+                Operator::Ordered {
+                    input: source,
+                    keys,
+                    ..
+                } => {
+                    *source = id - 1;
+                    for (key, var) in keys.iter_mut().zip(&sorted) {
+                        key.column = var.map(|v| {
+                            schema
+                                .iter()
+                                .position(|&x| x == v)
+                                .expect("sort key below the split")
+                        });
+                    }
+                }
+                _ => unreachable!("outermost solution modifiers"),
+            }
         }
+        let domains = std::mem::take(&mut self.member_domains);
+        self.member_domains = domains
+            .into_iter()
+            .filter(|(id, _)| *id <= input as usize || *id >= head as usize)
+            .map(|(id, bound)| {
+                let shift = if id >= head as usize { removed } else { 0 };
+                (id - shift as usize, bound)
+            })
+            .collect();
     }
 
     /// Rebuild each expression solely from the proved columns, in dependency
@@ -236,7 +300,9 @@ impl Plan {
     pub(crate) fn project_result(&self, rows: &[Row]) -> ResultValue {
         let base = &self.result_schema().variables;
         let mut rows: Vec<Row> = rows.iter().map(|r| self.base_row(r)).collect();
-        if !self.disclosure.bindings.is_empty() || !self.disclosure.order.is_empty() {
+        if self.result_schema().order == CanonicalOrder::TermEncoding
+            && (!self.disclosure.bindings.is_empty() || !self.disclosure.order.is_empty())
+        {
             rows.sort_by_key(|r| row_key(r));
         }
         ResultValue::Select {

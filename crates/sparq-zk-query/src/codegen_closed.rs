@@ -1110,14 +1110,18 @@ fn group_source(
     for (m, a) in aggregates.iter().enumerate() {
         let c = a.operand.map(column).unwrap_or(sentinel);
         let spec = aggregate_spec(a, c);
-        let missing = a.missing.map(column).unwrap_or(sentinel);
+        let fails = a.fails_unbound();
         let id = *shared
-            .entry((c, a.distinct, a.evaluated, missing, a.total(), a.lexical))
+            .entry((c, a.distinct, fails, a.total(), a.lexical))
             .or_insert(m);
         let selection = format!("selection_{i}_{id}");
         let value = format!("value_{i}_{id}");
         if id == m {
-            writeln!(out, "    let {selection} = {group}::members(t{input}, {columns}, {spec}, {}, {missing});", a.evaluated).unwrap();
+            writeln!(
+                out,
+                "    let {selection} = {group}::members(t{input}, {columns}, {spec}, {fails});"
+            )
+            .unwrap();
             if a.total() {
                 writeln!(out, "    let {value} = core::ops_number::accumulate(number_{i}_{c}, {selection}, groups_{i});").unwrap();
             } else if !a.lexical {

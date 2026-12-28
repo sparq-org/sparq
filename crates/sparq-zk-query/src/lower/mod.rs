@@ -23,6 +23,7 @@ mod expr_test_support;
 #[cfg(test)]
 mod expr_tests;
 mod n0;
+mod normal;
 mod order;
 mod paths;
 mod public;
@@ -85,6 +86,7 @@ pub(crate) fn lower_with_table_rows(
         }
         spargebra::Query::Describe { .. } => return Err(Error::Excluded("DESCRIBE".into())),
     };
+    normal::normalize(&mut pattern, query);
     n0::check_exclusions(&pattern)?;
     let mut disclosure = crate::disclosure::Disclosure::default();
     if form == ResultForm::Select {
@@ -108,6 +110,7 @@ pub(crate) fn lower_with_table_rows(
             credential_quad_bounds: vec![],
             member_domains: Default::default(),
             member_scans: Default::default(),
+            row_buckets: false,
             nodes: vec![],
             parameters: vec![],
             variable_names: vec![],
@@ -165,7 +168,7 @@ pub(crate) fn lower_with_table_rows(
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
     }
-    builder.plan.size_member_scans(false)?;
+    builder.plan.size_member_scans()?;
     builder.plan.read_capacities()?;
     builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
@@ -425,7 +428,6 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), schema)
             }
-            G::Reduced { inner } => self.pattern(inner, outer),
             G::Distinct { inner } => {
                 let input = self.member_input(|b| b.pattern(inner, outer))?;
                 self.push(Operator::Distinct(input), self.schema(input))

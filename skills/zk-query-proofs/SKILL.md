@@ -130,8 +130,8 @@ identity. The Noir compiler accepts
 `OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
 `NOT EXISTS` variant. The condition sees both the left binding of `?x` and
 the candidate `?y`. It can combine these tests with other supported filters.
-Subqueries under GRAPH keep the active graph. REDUCED keeps duplicate
-occurrences through release. An ordered slice or a hidden ORDER BY column
+Subqueries under GRAPH keep the active graph. REDUCED removes
+every duplicate, as DISTINCT does. An ordered slice or a hidden ORDER BY column
 uses private key openings and a checked permutation before projection,
 DISTINCT and slicing. Complete ties use the projected row in canonical
 identity order (bound flag, encoding, kind and scope), then occurrence
@@ -143,17 +143,21 @@ GROUP_CONCAT sorts private members by the operand’s UTF-8 bytes. Direct
 inline VALUES keep their public source order. The engine may concatenate
 the same bag of members in a different order. Use
 `trace.release(&plan, &vocabulary, &SuiteEncoder)?` to resolve GROUP_CONCAT
-literals. An absent grouping variable gives one unbound key on nonempty input.
+literals. SUM and AVG add their members in canonical table order. This decides the
+result when a floating-point sum rounds or an integer sum overflows on the
+way. An absent grouping variable gives one unbound key on nonempty input.
 A blank GROUP_CONCAT member leaves that group’s result unbound.
 ORDER BY, MIN and MAX compare credential blank nodes by their raw labels. The released
 order can reveal how those labels compare even when the key stays private.
 COUNT(DISTINCT *) compares solution variables, excluding query blank labels.
-COUNT, SUM, AVG, MIN, MAX and GROUP_CONCAT skip absent variable arguments.
-For a supported BIND expression such as `COUNT(?v + 1 > 2)`, the compiler
-sets `GroupAggregate::evaluated`. Its optional `missing` column distinguishes
-a selected missing variable from an expression error. COUNT and extrema
-skip failed operands. SUM and AVG skip missing variables, return zero on
-empty input and become unbound on errors or bound nonnumeric members.
+COUNT, MIN, MAX, SAMPLE and GROUP_CONCAT skip unbound and failed operands.
+SUM and AVG treat an unbound operand as an error, as SPARQL 1.1 does, so
+one such row leaves the total unbound. A bound nonnumeric member does the
+same. SUM of no rows is zero, and so is AVG when no row has a value. The
+engine skips an unbound variable in both, and leaves AVG unbound when an
+expression fails in every row, so use `SUM(COALESCE(?v, 0))` or `FILTER(BOUND(?v))` for one answer
+from both. For a supported BIND expression such as `COUNT(?v + 1 > 2)`, the
+compiler sets `GroupAggregate::evaluated`.
 Private groups open each lexical operand and follow the engine's numeric
 promotion for integer subtypes, decimals, floats and doubles. Exact totals
 [never round](references/noir-expressions.md#differences-from-the-engine).
@@ -500,7 +504,7 @@ lowering can compute the alternatives in advance. For predicates it checks wheth
 all public candidates fit the comparison keys. If any need extra precision,
 the plan records the engine's Boolean results and errors for the domain.
 Scalar plans bind folded RDF results and mark expression operands in groups.
-`SUM` and `AVG` skip missing variables and propagate expression errors.
+`SUM` and `AVG` are unbound when an operand is unbound or its expression fails, except that `AVG` without any value is zero.
 A join can select rows privately from that domain. The generated
 program checks each selection by RDF identity and represents an expression
 error as an unbound term. Term tests, `IF` and `COALESCE` can also consume

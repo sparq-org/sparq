@@ -533,11 +533,11 @@ fn optional_condition_and_later_bind_need_different_captures() {
 }
 
 #[test]
-fn reduced_subqueries_preserve_duplicates_for_offset_and_count() {
+fn reduced_subqueries_remove_duplicates_before_offset_and_count() {
     let rdf = "<urn:a> <urn:p> <urn:issuer> .";
     let (data, _) = fixtures::dataset(rdf);
     let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
-    for (modifier, duplicates) in [("REDUCED", true), ("DISTINCT", false), ("", true)] {
+    for (modifier, duplicates) in [("REDUCED", false), ("DISTINCT", false), ("", true)] {
         let projected =
             format!("SELECT {modifier} ?g WHERE {{ ?g <urn:p> ?i VALUES ?x {{ 1 2 }} }}");
         for (test, expected) in [("EXISTS", duplicates), ("NOT EXISTS", !duplicates)] {
@@ -556,34 +556,39 @@ fn reduced_subqueries_preserve_duplicates_for_offset_and_count() {
                 let plan = lower(&query, B).unwrap();
                 let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
                 assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
-                assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
-                fixtures::assert_engine(&query, rdf, &trace.result);
+                // The engine keeps the duplicates of REDUCED.
+                let engine = query.replace("REDUCED", "DISTINCT");
+                assert_eq!(sparq_engine::ask(&graph, &engine), Ok(expected), "{query}");
+                fixtures::assert_engine(&engine, rdf, &trace.result);
             }
         }
     }
 }
 
 #[test]
-fn reduced_select_keeps_engine_multiplicity_at_every_scope() {
+fn reduced_select_is_distinct_at_every_scope() {
     let body = "?g WHERE { VALUES (?g ?x) { (1 1) (1 2) } }";
     for (scope, count) in [
-        (format!("SELECT REDUCED {body}"), 2),
+        (format!("SELECT REDUCED {body}"), 1),
         (
             format!("SELECT ?g WHERE {{ {{ SELECT REDUCED {body} }} }}"),
-            2,
+            1,
         ),
-        (format!("SELECT REDUCED {body} OFFSET 1"), 1),
+        (format!("SELECT REDUCED {body} OFFSET 1"), 0),
     ] {
         let plan = lower(&scope, B).unwrap();
-        let plain = lower(&scope.replace("REDUCED", ""), B).unwrap();
+        let distinct = lower(&scope.replace("REDUCED", "DISTINCT"), B).unwrap();
         let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
         let ResultValue::Select { rows, .. } = trace.result else {
             panic!("expected SELECT");
         };
         assert_eq!(rows.len(), count, "{scope}");
-        assert!(!plan.released_set(), "{scope}");
-        assert_eq!(plan.canonical_bytes(), plain.canonical_bytes(), "{scope}");
-        assert_eq!(generate(&plan).unwrap(), generate(&plain).unwrap());
+        assert_eq!(
+            plan.canonical_bytes(),
+            distinct.canonical_bytes(),
+            "{scope}"
+        );
+        assert_eq!(generate(&plan).unwrap(), generate(&distinct).unwrap());
     }
 }
 

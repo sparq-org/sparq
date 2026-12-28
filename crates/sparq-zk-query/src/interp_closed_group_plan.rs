@@ -1,5 +1,5 @@
 //! Complete grouping over checked RDF operands. Every generated group
-//! uses the same membership, DISTINCT and missing-expression rules.
+//! uses the same membership, DISTINCT and failed-operand rules.
 use crate::{
     credential::SuiteEncoder,
     interp::{Cell, EncodeTerm, Table},
@@ -25,9 +25,7 @@ pub(crate) fn evaluate(
             aggregates
                 .iter()
                 .map(|a| {
-                    a.evaluated
-                        && a.operand.as_ref().is_some_and(|v| !row[column(v)].bound)
-                        && a.missing.as_ref().is_none_or(|v| !row[column(v)].bound)
+                    a.fails_unbound() && a.operand.as_ref().is_some_and(|v| !row[column(v)].bound)
                 })
                 .collect()
         })
@@ -57,7 +55,13 @@ pub(crate) fn evaluate(
                     .filter(|v| v.bound)
                     .min_by_key(|&v| crate::interp::row_key(&[v]))
                     .unwrap_or_default(),
-                _ if aggregate.total() && selected.iter().any(|&i| errors[i][m]) => Cell::default(),
+                // AVG of no values is zero, whatever the operands failed on.
+                _ if aggregate.total()
+                    && selected.iter().any(|&i| errors[i][m])
+                    && (item.kind == AggregateKind::Sum || cells.clone().any(|v| v.bound)) =>
+                {
+                    Cell::default()
+                }
                 _ => lexical.aggregate(aggregate, cells)?,
             };
             row.push(result);

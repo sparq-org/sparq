@@ -61,11 +61,10 @@ impl Builder {
         let mut output = keys.clone();
         let mut specs = vec![];
         let mut concatenations = vec![];
-        // Reuse the same operand and missing-value marker across totals.
+        // Totals reuse one operand column, and other aggregates another.
         // DISTINCT changes group membership only after projection.
         let mut operands = std::collections::HashMap::new();
         for (v, agg) in aggregates {
-            let mut missing = None;
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
                 AggregateExpression::FunctionCall {
@@ -98,24 +97,16 @@ impl Builder {
                     let key = (expr, matches!(kind, K::Sum | K::Avg));
                     let operand = if let Expression::Variable(arg) = expr {
                         self.variable(arg.as_str())
-                    } else if let Some(&(var, marker)) = operands.get(&key) {
-                        missing = marker;
+                    } else if let Some(&var) = operands.get(&key) {
                         var
                     } else {
                         let var = self.variable(&format!("#operand-{}-{}", input, specs.len()));
                         let value = self.computed_value(&mut input, expr)?;
-                        let flag = if matches!(kind, K::Sum | K::Avg) {
-                            self.missing_member(expr, &value)
-                        } else {
-                            None
-                        };
-                        input = self.bind_column(input, var, value)?;
-                        if let Some(flag) = flag {
-                            let bit = self.variable(&format!("#missing-{var}"));
-                            input = self.bind_column(input, bit, flag)?;
-                            missing = Some(bit);
+                        if key.1 {
+                            self.variable("#expression-error");
                         }
-                        operands.insert(key, (var, missing));
+                        input = self.bind_column(input, var, value)?;
+                        operands.insert(key, var);
                         var
                     };
                     (kind, Some(operand), *distinct)
@@ -130,7 +121,6 @@ impl Builder {
                 evaluated: matches!(agg, AggregateExpression::FunctionCall { expr, .. }
                     if !matches!(expr, Expression::Variable(_))),
                 lexical: lexical && matches!(kind, K::Sum | K::Avg | K::Min | K::Max),
-                missing,
                 distinct,
             });
         }

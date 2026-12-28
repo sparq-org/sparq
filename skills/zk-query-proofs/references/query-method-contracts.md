@@ -261,6 +261,11 @@ original plan identity. Uniform buckets using the independent ceiling check
 have a distinct identity and share a program across ceilings that use that check.
 Reissue stored requests whose uniform independent ceiling previously shared
 the exact-bucket identity.
+Per-table buckets equal to the default buckets give the default plan, byte for
+byte. Otherwise the result capacity of the plan is the capacity of its result
+table. The compiler chooses between the pairwise and the indexed join from the
+final table capacities. Plan versions 6 and 7 with other buckets keep their
+published choice, the indexed join above four rows.
 
 ### Property paths
 
@@ -750,8 +755,9 @@ credential boundaries and request-scoped graph names; use the witness digest.
 relations check every active candidate, including rejected NOT EXISTS rows and
 non-minimum aggregate operands. Boolean BIND leaves errors unbound. Private SUM and AVG
 use the [promoting accumulator](noir-expressions.md#aggregates), including
-in keyed groups. Missing inputs contribute no member. A failed expression,
-a blank member or a nonnumeric literal makes the affected total unbound.
+in keyed groups. An unbound operand, a failed expression,
+a blank member or a nonnumeric literal makes the affected total unbound. AVG is
+zero when no member has a value.
 Other aggregates keep their own selections. MIN and MAX preserve the chosen
 RDF term. COUNT and extrema skip failed expressions.
 
@@ -786,9 +792,9 @@ merge. Each left occurrence with no passing merge survives once, with any
 right-only variables unbound. For a plain basic graph pattern in the default
 graph, a semi-join can avoid building a capture for every pair of slots.
 Unbound shared variables remain free to match. Scoped subqueries keep the
-active graph for the condition and its EXISTS body. REDUCED keeps all projected occurrences through release, so OFFSET and
-COUNT see the same multiplicity as in the engine.
-DISTINCT removes duplicates before those consumers. When the full expansion
+active graph for the condition and its EXISTS body. REDUCED and DISTINCT
+both remove every duplicate before OFFSET, COUNT and release. The engine keeps
+the duplicates of REDUCED. When the full expansion
 would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
@@ -824,7 +830,9 @@ tie in a different order, so a slice through it can select different rows.
 Use another explicit ORDER BY key to resolve such ties across implementations.
 MIN and MAX use the same total order on bound operands. For complete ties,
 MIN takes the first occurrence in canonical input order and MAX the last. A sorted
-CONSTRUCT uses template variables in order of first appearance. GROUP_CONCAT
+CONSTRUCT uses template variables in order of first appearance. SUM and AVG
+add in canonical table order, which decides the result when a floating-point
+sum rounds or an integer sum overflows on the way. GROUP_CONCAT
 visits direct inline VALUES in source order. For other inputs it checks a
 permutation sorted by the operand's UTF-8 bytes. Its DISTINCT test uses RDF
 identity and unbound arguments contribute neither text nor a separator.
@@ -842,7 +850,7 @@ slice, including matches in the issuer graph when the pattern admits it.
 COUNT(DISTINCT *) ignores query blank labels when comparing solutions.
 A variable absent from all solutions is an unbound group key or argument.
 On nonempty input this key produces a single group. COUNT of an absent
-variable is zero and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
+variable is zero, SUM is unbound, AVG is zero, and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
 group with at most N members, L bytes per member and S bytes per separator,
 the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
 this bound through aliases and takes the larger width at a union. The request
@@ -889,7 +897,10 @@ capacities. The result bucket still bounds a released slice.
 A signed literal keeps its spelling in BIND. A separate unary plus preserves
 the operand and a separate unary minus computes a numeric RDF term.
 Expression errors leave the target unbound. A Boolean expression binds a
-Boolean. Unsupported value computations such as `BIND(?x + 1 AS ?n)` refuse.
+Boolean. Inside an EXISTS body or a GRAPH with a variable name, BIND stores the
+value of its expression as a term. This covers constant expressions, `IF`,
+`COALESCE`, comparisons and string functions. Arithmetic over variables, such as
+`BIND(?x + 1 AS ?n)`, refuses there with `Error::Unsupported`.
 
 Each candidate table, body and combined output must fit. Keep the unrolled
 left input's row bucket fixed when using

@@ -90,18 +90,18 @@ pub struct Members<let A: u32> {
     pub(crate) errors: [bool; A],
 }
 
+// `strict` is a public plan flag. It makes an unbound operand an error of
+// the group, as for every SUM, every AVG and each computed operand.
 pub fn members<let A: u32, let V: u32, let G: u32>(
     input: Table<A, V>, columns: [u32; G], spec: Aggregate,
-    expression: bool, missing: u32,
+    strict: bool,
 ) -> Members<A> {
-    assert((missing <= V) & (spec.column <= V));
+    assert(spec.column <= V);
     let mut values = [crate::table::unbound(); A];
     let mut errors = [false; A];
     for i in 0..A {
         if spec.column < V { values[i] = input.rows[i][spec.column]; }
-        let absent = if missing < V { input.rows[i][missing].bound } else { false };
-        assert(!absent | !values[i].bound, "bound member marked missing");
-        errors[i] = expression & !values[i].bound & !absent;
+        errors[i] = strict & !values[i].bound;
     }
     let selected = crate::ops_closed_group::selection(input, columns, values, errors, spec);
     Members { selected, errors }

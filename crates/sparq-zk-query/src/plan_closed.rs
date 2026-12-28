@@ -31,13 +31,10 @@ pub struct GroupAggregate {
     pub variable: Var,
     pub kind: crate::interp_closed_group::AggregateKind,
     pub operand: Option<Var>,
-    /// Companion Compute column bound when the expression selected a missing variable.
-    pub missing: Option<Var>,
     /// Open RDF terms for totals and extrema beyond the comparison key.
     pub lexical: bool,
     pub distinct: bool,
-    /// An absent computed value signals expression failure. Absent
-    /// variable bindings are skipped without an error.
+    /// The operand is a computed column. Its absence is a failed evaluation.
     pub evaluated: bool,
 }
 
@@ -45,6 +42,12 @@ impl GroupAggregate {
     pub(crate) fn total(&self) -> bool {
         use crate::interp_closed_group::AggregateKind as K;
         matches!(self.kind, K::Sum | K::Avg)
+    }
+
+    /// SUM and AVG have no value for a group with an unbound operand. COUNT,
+    /// MIN, MAX and SAMPLE skip an unbound variable.
+    pub(crate) fn fails_unbound(&self) -> bool {
+        self.evaluated || self.total()
     }
 }
 
@@ -267,7 +270,7 @@ impl ClosedOperator {
                 scope,
             } => {
                 if let Some((input, column)) = origins {
-                    w.byte(20);
+                    w.byte(21);
                     w.id(*input);
                     w.id(*column);
                 } else {
@@ -360,7 +363,7 @@ impl ClosedOperator {
                     );
                     w.optional(a.operand);
                     if a.evaluated {
-                        w.optional(a.missing);
+                        w.byte(0);
                     }
                     w.byte(u8::from(a.distinct));
                 }
@@ -672,6 +675,26 @@ pub fn with_row_bounds(
         };
         captures.push((input as usize, plan.nodes[input as usize].output.capacity));
     }
+    // Undo the reservations made for other buckets, so that only the final
+    // ones decide which tables grow.
+    let reserved = std::mem::take(&mut plan.member_domains);
+    for (&index, &(_, bucket)) in &reserved {
+        plan.nodes[index].output.capacity = bucket;
+    }
+    if bounds == plan.bounds
+        && plan
+            .nodes
+            .iter()
+            .map(|n| n.output.capacity)
+            .eq(rows.iter().copied())
+    {
+        // These are the buckets of the plan without row bounds.
+        plan.member_domains = reserved;
+        plan.size_member_scans()?;
+        plan.read_capacities()?;
+        plan.check_graph_capacity()?;
+        return Ok(plan);
+    }
     for (node, &r) in plan.nodes.iter_mut().zip(rows) {
         let rounded = Bounds {
             rows_per_table: r,
@@ -684,13 +707,18 @@ pub fn with_row_bounds(
             return Err(Error::Capacity("per-table row bucket".into()));
         }
         node.output.capacity = rounded;
+        // The other buckets chose this join. Choose again below.
+        if let Operator::Closed(ClosedOperator::Join { left, right }) = node.operator {
+            node.operator = Operator::Join(left, right);
+        }
     }
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;
-    for (&index, (_, original)) in &mut plan.member_domains {
-        *original = plan.nodes[index].output.capacity;
+    plan.row_buckets = true;
+    for &index in reserved.keys() {
+        plan.reserve_members(index as NodeId);
     }
-    plan.size_member_scans(true)?;
+    plan.size_member_scans()?;
     if captures
         .iter()
         .any(|&(input, width)| plan.nodes[input].output.capacity != width)

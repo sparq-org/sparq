@@ -31,7 +31,9 @@ fn release(query: &str, rdf: &str) -> (Plan, Answer) {
         terms.clone(),
     )
     .unwrap();
-    fixture::assert_engine(query, rdf, &trace.result);
+    // REDUCED removes every duplicate.
+    let expected = query.replace("REDUCED", "DISTINCT");
+    fixture::assert_engine(&expected, rdf, &trace.result);
     let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
     let ResultValue::Select { variables, rows } = answer.encode_for_plan(&plan).unwrap() else {
         panic!()
@@ -137,8 +139,9 @@ fn set_semantics_apply_only_at_release() {
             answer.encode_for_plan(&plan),
             Err(Error::Invalid("duplicate released binding".into()))
         );
+        // The circuit proves DISTINCT below a slice. The release still says so.
         let sliced = lower(&format!("{query} LIMIT 1"), B).unwrap();
-        assert!(!sliced.released_set());
+        assert!(!sliced.released_set() && sliced.released_distinct());
     }
     let (plan, mut answer) = release(
         "SELECT DISTINCT ?s (?s AS ?again) WHERE { ?s <urn:p> ?o }",
@@ -156,8 +159,9 @@ fn private_consumers_and_windows_are_barriers() {
         "SELECT ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)}",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y) FILTER(?y)}",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y) ?s <urn:q> ?y}",
-        "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} LIMIT 1",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} ORDER BY ?y",
+        "SELECT ?x ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} ORDER BY ?y LIMIT 1",
+        "SELECT ?y WHERE {?s ?p ?x BIND(?x >= 18 AS ?y)} ORDER BY ?x LIMIT 1",
         "SELECT ?x ?y WHERE {?s ?p ?x BIND(EXISTS {?s <urn:q> ?x} AS ?y)}",
         "ASK {?s ?p ?x BIND(?x >= 18 AS ?y)}",
     ] {
@@ -348,6 +352,85 @@ fn hidden_columns_do_not_break_ties_or_order_concat_members() {
             );
         }
     }
+}
+
+#[test]
+fn a_window_or_a_hidden_sort_keeps_the_released_suffix() {
+    let rdf = [("a", 19), ("b", 17), ("c", 19), ("d", 3)]
+        .map(|(s, n)| {
+            format!("<urn:{s}> <urn:p> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+        })
+        .concat();
+    let columns = "?ok ?x ?again";
+    let body = "{ ?s <urn:p> ?x BIND(?x >= 18 AS ?ok) BIND(?x AS ?again) }";
+    for (query, distinct, sequence) in [
+        (format!("SELECT {columns} {body} LIMIT 4"), false, false),
+        (
+            format!("SELECT DISTINCT {columns} {body} LIMIT 4"),
+            true,
+            false,
+        ),
+        (
+            format!("SELECT REDUCED {columns} {body} LIMIT 4"),
+            true,
+            false,
+        ),
+        (
+            format!("SELECT {columns} {body} ORDER BY ?x LIMIT 3"),
+            false,
+            true,
+        ),
+        (format!("SELECT {columns} {body} ORDER BY ?s"), false, true),
+        (
+            format!("SELECT {columns} {body} ORDER BY ?s OFFSET 1"),
+            false,
+            true,
+        ),
+        (
+            format!("SELECT DISTINCT {columns} {body} ORDER BY DESC(?x) LIMIT 2"),
+            true,
+            true,
+        ),
+        (
+            format!("SELECT DISTINCT {columns} {body} ORDER BY DESC(?x) OFFSET 1"),
+            true,
+            true,
+        ),
+    ] {
+        let expected = query.replace("REDUCED", "DISTINCT");
+        let (plan, mut answer) = release(&query, &rdf);
+        assert_eq!(plan.released_distinct(), distinct, "{query}");
+        // Only the operand stays in the circuit.
+        assert_eq!(plan.result_schema().variables.len(), 1, "{query}");
+        assert!(!plan.nodes().iter().any(|n| matches!(
+            n.operator,
+            Operator::Closed(ClosedOperator::BindBoolean { .. } | ClosedOperator::Extend { .. })
+        )));
+        if sequence {
+            fixture::assert_engine_sequence(&expected, &rdf, &answer);
+        }
+        generate(&plan).unwrap();
+        let mut altered = answer.clone();
+        rows(&mut altered)[0][0] = None;
+        assert_eq!(
+            altered.encode_for_plan(&plan),
+            Err(Error::Invalid("released expression".into())),
+            "{query}"
+        );
+        let table = rows(&mut answer);
+        table[1] = table[0].clone();
+        assert_eq!(
+            answer.encode_for_plan(&plan).err(),
+            distinct.then(|| Error::Invalid("duplicate released binding".into())),
+            "{query}"
+        );
+    }
+    // A blank node keeps its label in a released alias.
+    let (_, mut answer) = release(
+        "SELECT ?copy ?o ?s { ?s <urn:p> ?o BIND(?s AS ?copy) } ORDER BY ?o LIMIT 2",
+        "_:a <urn:p> <urn:2> .\n_:b <urn:p> <urn:1> .\n_:b <urn:p> <urn:3> .\n",
+    );
+    assert!(rows(&mut answer).iter().all(|row| row[0] == row[2]));
 }
 
 #[test]

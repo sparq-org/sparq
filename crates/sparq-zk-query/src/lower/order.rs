@@ -16,7 +16,6 @@ impl Builder {
         };
         let (inner, distinct) = match inner {
             G::Distinct { inner } => (inner.as_ref(), true),
-            G::Reduced { inner } => (inner.as_ref(), false),
             _ => (inner, false),
         };
         let (inner, projection) = match inner {
