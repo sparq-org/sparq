@@ -326,10 +326,13 @@ fn expand_to_triples(
     })?;
 
     // The expanded text has no `@context`, so this parser loads nothing.
+    sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes()).map_err(|e| {
+        VcBridgeError::JsonLdExpansion(format!("the expanded {what} is refused: {e}"))
+    })?;
     let parser = oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes());
 
     let mut triples = Vec::new();
-    for quad in parser {
+    for quad in sparq_jsonld::untrusted::limited(expanded.len(), parser) {
         let quad = quad.map_err(|e| {
             VcBridgeError::JsonLdExpansion(format!("expanding the {}: {}", what, e))
         })?;
@@ -959,6 +962,26 @@ mod tests {
         assert!(matches!(
             parse_vc_json(vc, &[]),
             Err(VcBridgeError::NamedGraphUnsupported)
+        ));
+    }
+
+    /// A document or supplied context that would make the JSON-LD parser recurse too deeply
+    /// (a long chain of term definitions, at nesting depth 2) is a fail-closed `Err`, never a
+    /// stack overflow.
+    #[test]
+    fn over_deep_term_chains_are_refused() {
+        let terms: String = (0..2_000).map(|i| format!("\"t{}\":\"t{}:x\",", i, i + 1)).collect();
+        let chain = format!("{{{}\"t2000\":\"https://example.org/\"}}", terms);
+        let vc = vc_json(&chain, "eddsa-rdfc-2022", "z111");
+        assert!(matches!(
+            parse_vc_json(&vc, &[]),
+            Err(VcBridgeError::JsonLdExpansion(why)) if why.contains("chain")
+        ));
+        let in_context = format!(r#"{{"@context": {}}}"#, chain);
+        let vc = vc_json(&format!("\"{}\"", CONTEXT_URL), "eddsa-rdfc-2022", "z111");
+        assert!(matches!(
+            parse_vc_json(&vc, &[(CONTEXT_URL, &in_context)]),
+            Err(VcBridgeError::JsonLdExpansion(why)) if why.contains(CONTEXT_URL)
         ));
     }
 }

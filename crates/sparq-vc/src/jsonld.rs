@@ -15,7 +15,9 @@ use std::cell::RefCell;
 use serde_json::Value;
 use sparq_jsonld::{
     context::{ActiveContext, TermDefinition},
+    json::MAX_UNTRUSTED_NESTING,
     loader::RemoteDocument,
+    untrusted::{check_untrusted_jsonld, check_untrusted_jsonld_with_contexts},
     DocumentLoader, Json, JsonLdError, JsonLdErrorCode, JsonLdOptions,
 };
 
@@ -25,9 +27,6 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_VALUES: usize = 65_536;
 /// The most bytes of inline `@context` definitions [`check`] accepts.
 pub const MAX_INLINE_CONTEXT_BYTES: usize = 64 * 1024;
-/// The largest product of those bytes and the number of values. Expansion can copy a name
-/// from an inline context into every value, so this bounds the expanded size.
-pub const MAX_INLINE_CONTEXT_USE: usize = 64 * 1024 * 1024;
 
 // Expansion maps an otherwise unmapped term into this vocabulary, which marks it.
 const UNMAPPED: &str = "urn:sparq:unmapped-term:";
@@ -124,6 +123,7 @@ impl DocumentLoader for Supplied<'_> {
 /// assert!(matches!(check(&document, &[]), Err(JsonLdRefusal::Dropped(_))));
 /// ```
 pub fn check(document: &Value, contexts: &[(&str, &str)]) -> Result<(), JsonLdRefusal> {
+    check_cost(document, contexts)?;
     let loader = Supplied {
         contexts,
         missing: RefCell::new(None),
@@ -164,7 +164,7 @@ pub(crate) fn expand_with(
     Ok(text)
 }
 
-/// [`check`] with the contexts held by `loader`.
+/// [`check`] with the contexts held by `loader`, whose cost the caller has bounded.
 pub(crate) fn check_with(
     document: &Value,
     loader: &dyn DocumentLoader,
@@ -223,8 +223,33 @@ fn check_limits(document: &Value) -> Result<(), JsonLdRefusal> {
             _ => (),
         }
     }
-    if values * context_bytes > MAX_INLINE_CONTEXT_USE {
-        return Err(JsonLdRefusal::Limit("inline context use"));
+    Ok(())
+}
+
+/// Bound the recursion, memory and text that `document` and all of `contexts` can cost,
+/// before anything follows a context.
+fn check_cost(document: &Value, contexts: &[(&str, &str)]) -> Result<(), JsonLdRefusal> {
+    let refused =
+        |whose: &str, why: &str| JsonLdRefusal::Expansion(format!("{} is refused: {}", whose, why));
+    let mut total = 0;
+    for (url, text) in contexts {
+        total += check_untrusted_jsonld(text.as_bytes())
+            .map_err(|e| refused(&format!("remote @context <{}>", url), &e.message))?
+            .total();
+    }
+    let remote: Vec<_> = contexts
+        .iter()
+        .map(|(url, text)| (*url, text.as_bytes()))
+        .collect();
+    total += check_untrusted_jsonld_with_contexts(document.to_string().as_bytes(), 0, &remote)
+        .map_err(|e| refused("the document", &e.message))?
+        .total();
+    // A remote context is processed inside the context that names it.
+    if total > 2 * MAX_UNTRUSTED_NESTING {
+        return Err(refused(
+            "the document with its contexts",
+            "nested or chained too deeply",
+        ));
     }
     Ok(())
 }
@@ -699,6 +724,9 @@ mod tests {
         let term = format!("urn:{}", "x".repeat(MAX_INLINE_CONTEXT_BYTES / 2));
         let uses = |count| json!({"@context": {"a": term}, "a": vec![json!({"a": 1}); count]});
         assert_eq!(check(&uses(100), &[]), Ok(()));
-        limit(uses(2_000));
+        assert!(matches!(
+            check(&uses(2_000), &[]),
+            Err(JsonLdRefusal::Expansion(why)) if why.contains("too much text")
+        ));
     }
 }
