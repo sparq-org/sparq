@@ -304,7 +304,7 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
 fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPattern, capped: bool) -> PlanNode {
     use spargebra::algebra::GraphPattern as G;
     if exec::is_conjunctive(p) {
-        let mut operator = exec::trace_label(p, !capped);
+        let mut operator = exec::trace_label(p, true);
         let estimated = match graphs.active {
             Some(graph) => exec::bgp_estimate(graph, p, &[], capped, Some(&mut operator)).ok(),
             None => {
@@ -321,7 +321,7 @@ fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPatter
             children: Vec::new(),
         };
     }
-    let label = exec::trace_label(p, !capped);
+    let label = exec::trace_label(p, true);
     let (first, second) = crate::explain::capped_inputs(p, capped);
     let children = match p {
         G::Graph { name, inner } => vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))],

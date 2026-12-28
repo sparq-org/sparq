@@ -59,10 +59,9 @@ fn eval_modifiers(
             // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
-            // A value join's cost is linear in its inputs and output, whereas the
-            // capped path probes seed blocks against the whole cross product.
+            // ANALYZE runs a value join in full to report complete row counts.
             #[cfg(feature = "value-join")]
-            let value_join = eq_component_join_shape(local, inner);
+            let value_join = trace::enabled() && eq_component_join_shape(local, inner);
             #[cfg(not(feature = "value-join"))]
             let value_join = false;
             if let (Some(len), false) = (length, value_join) {
@@ -1552,6 +1551,10 @@ fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
+            #[cfg(feature = "value-join")]
+            if let Some(b) = eqjoin::try_capped_component_join(graph, local, p, &patterns, &filters, cap)? {
+                return Ok(Some(b));
+            }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
             // capped join chain.
             if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
@@ -2741,7 +2744,7 @@ fn eval_graph_pattern_traced(
     r
 }
 
-/// Shared by the dry plan and the execution trace. Capped and externally
+/// Shared by the dry plan and the execution trace. Externally
 /// seeded evaluations bypass the component-join dispatch.
 pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
     if is_conjunctive(p) {

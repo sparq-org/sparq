@@ -66,13 +66,19 @@ pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 /// Filter pushdown can change intermediate sizes and which operands are
 /// evaluated. Retain the original plan when either is observable.
-#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
+#[cfg(feature = "algebra-rewrite")]
 fn filter_reordering_allowed() -> bool {
+    !budget::working_set_limited() && filter_operands_free()
+}
+
+/// Whether a plan can choose which operands a filter evaluates.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
+fn filter_operands_free() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
     }
-    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+    !budget::evaluation_capacity_active()
 }
 
 #[path = "numeric_capacity.rs"]

@@ -318,17 +318,15 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
     #[cfg(feature = "value-join")]
-    if !capped {
-        if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
-            let _ = writeln!(out, "{}BGP [component value join]", indent(d));
-            for component in plan.components {
-                render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
-            }
-            for f in plan.residual {
-                let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
-            }
-            return Ok(());
+    if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
+        let _ = writeln!(out, "{}BGP [component value join]", indent(d));
+        for component in plan.components {
+            render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
         }
+        for f in plan.residual {
+            let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
+        }
+        return Ok(());
     }
     render_flat(graph, &patterns, &filters, out, d, capped)
 }

@@ -1458,13 +1458,18 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
-  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
-  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
+  proof trace. The component join runs under any `QueryBudget`: it polls the deadline and the
+  cancellation flag, and charges each component and each join output to the row and byte
+  limits. Values without a hash key (such as dates and floats) are compared pair by pair, and
+  each comparison counts as a row. Literal seeding declines under a row or byte limit.
+  It also declines correlated evaluation and constants
   without a safe key, including floats and dates. ASK can probe from one anchor through a
   shared endpoint to the other anchor before evaluating both components. A candidate
   must pass SPARQL value comparison. A miss resumes the component plan because distinct
-  RDF terms can denote equal values. LIMIT retains the value join.
+  RDF terms can denote equal values. ASK and LIMIT, including below UNION, OPTIONAL and BIND,
+  stop the join at the row they need. A small LIMIT first joins only the leading rows of each
+  large component and evaluates them in full if that finds too few solutions.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory

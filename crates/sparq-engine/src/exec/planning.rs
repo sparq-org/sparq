@@ -126,7 +126,7 @@ pub(crate) fn bgp_estimate(
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
     #[cfg(feature = "value-join")]
-    if !_capped && seeds.is_empty() {
+    if seeds.is_empty() {
         if let Some(plan) = component_join_plan(&patterns, &filters) {
             // As in GOO, disconnected inputs multiply before residual filters.
             // Only the filters of each component can seed its scans.

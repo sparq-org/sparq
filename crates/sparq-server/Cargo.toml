@@ -102,7 +102,7 @@ dp-planner = ["sparq-engine/dp-planner"]
 # `value-join` (default ON): forwards sparq-engine's equality-FILTER value join, so
 # `FILTER(?a = ?b)` across otherwise disconnected pattern groups runs as a hash join
 # instead of a cross product. The engine library default stays OFF. It runs under the
-# server's query deadline and declines under `--max-query-rows` / `--max-query-bytes`.
+# server's query deadline, `--max-query-rows` and `--max-query-bytes`.
 value-join = ["sparq-engine/value-join"]
 # (sq-vpx4) Compiles internal TEST SEAMS — currently the durable-write
 # failure-injection hook on the `--persist` seal path, exposed via
