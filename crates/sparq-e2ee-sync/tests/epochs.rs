@@ -343,3 +343,54 @@ fn an_edit_after_a_long_lost_history_still_counts() {
     assert_eq!(rows(&a).len(), 1);
     assert!(a.gaps().is_empty());
 }
+
+/// A competing transition that is learnt when a later epoch has begun.
+#[test]
+fn a_rival_of_an_earlier_epoch_is_found_late() {
+    let mut outcomes = [0, 0];
+    while outcomes.contains(&0) {
+        assert!(outcomes.iter().sum::<u32>() < 50, "{outcomes:?}");
+        let mut world = World::new(2);
+        let broker = broker();
+        let (mut a, mut twin) = (world.client(0), world.client(0));
+        insert(&mut a, 1, 1);
+        sync(&mut a, &broker);
+        sync(&mut twin, &broker);
+        let keys = [world.add_epoch(1), world.add_epoch(2), world.add_epoch(1)];
+        for keys in &keys[..2] {
+            world.begin(&mut a, *keys, &[0, 1], REKEYED).unwrap();
+            insert(&mut a, 2, 2);
+            sync(&mut a, &broker);
+        }
+        // This member starts from the first snapshot of the one side.
+        let branch = Branch {
+            trust: world.trust,
+            first: None,
+        };
+        let access = [0, 1].map(|i| world.publisher(keys[i], 1));
+        let store = MemoryStore::default();
+        let mut joiner = Client::open(store, branch, &access, Settings::default()).unwrap();
+        sync(&mut joiner, &broker);
+        assert_eq!(rows(&joiner), rows(&a));
+
+        world.begin(&mut twin, keys[2], &[0, 1], REKEYED).unwrap();
+        insert(&mut twin, 3, 3);
+        sync(&mut twin, &broker);
+
+        a.import(&world.publisher(keys[2], 0)).unwrap();
+        twin.import(&world.publisher(keys[0], 0)).unwrap();
+        twin.import(&world.publisher(keys[1], 0)).unwrap();
+        joiner.import(&world.publisher(keys[2], 1)).unwrap();
+        for client in [&mut a, &mut twin, &mut joiner] {
+            let report = sync(client, &broker);
+            assert!(report.complete, "{report:?}");
+        }
+        for client in [&twin, &joiner] {
+            assert_eq!(rows(&a), rows(client));
+            assert_eq!(a.frontier(), client.frontier());
+        }
+        assert_eq!(a.conflicting_transitions().len(), 1);
+        assert_eq!(a.conflicting_transitions(), twin.conflicting_transitions());
+        outcomes[usize::from(a.lost_writes().unwrap().is_empty())] += 1;
+    }
+}

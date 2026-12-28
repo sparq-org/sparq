@@ -148,11 +148,23 @@ impl<S: Store> Client<S> {
         self.subscribe(conn)
     }
 
-    /// Whether a topic can hold anything of interest. One of an earlier epoch cannot,
-    /// unless something is missing there.
+    /// Whether a topic can hold anything of interest. One of an earlier epoch can if
+    /// something is missing there, or if the transition to it is not here: it may
+    /// win against the one that this client followed.
     fn concerns(&self, key: &TopicKey) -> bool {
-        let current = self.current_topic().map(|(epoch, _)| epoch);
-        current.is_none_or(|epoch| key.0 >= epoch)
+        let Some((current, _)) = self.current_topic() else {
+            return true;
+        };
+        // A client that started from a snapshot knows of no epoch before it.
+        let started = self.transitions.values().map(|t| t.new_epoch).min();
+        let first = if self.branch.first.is_some() {
+            Some(Epoch(1))
+        } else {
+            started
+        };
+        let known = || self.transitions.values().any(|t| t.new_topic == key.1);
+        key.0 >= current
+            || (first.is_some_and(|first| key.0 >= first) && !known())
             || self.topics.get(key).is_some_and(|t| !t.wanted.is_empty())
     }
 
