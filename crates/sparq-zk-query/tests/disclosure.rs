@@ -686,7 +686,7 @@ fn closed_folding_covers_graph_and_bind_but_preserves_table_reads() {
 }
 
 #[test]
-fn released_comparisons_use_lexical_fallback_for_opaque_terms() {
+fn released_order_of_language_tagged_strings_has_no_value() {
     let query = "SELECT ?k WHERE { VALUES ?k { 'opaque'^^<urn:type> } } ORDER BY ?k";
     let plan = lower(query, B).unwrap();
     let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
@@ -697,8 +697,14 @@ fn released_comparisons_use_lexical_fallback_for_opaque_terms() {
             format!("SELECT ?k (?k > {later} AS ?later) WHERE {{ VALUES ?k {{ 'b'@en }} }}");
         let plan = lower(&query, B).unwrap();
         let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
-        let answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
-        fixture::assert_engine_sequence(&query, "", &answer);
+        let mut answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
+        // The operator table orders no such pair. The engine compares the text.
+        assert_eq!(rows(&mut answer)[0][1], None, "{query}");
+        rows(&mut answer)[0][1] = Some(Literal::from(true).into());
+        assert_eq!(
+            answer.encode_for_plan(&plan),
+            Err(Error::Invalid("released expression".into()))
+        );
     }
 }
 

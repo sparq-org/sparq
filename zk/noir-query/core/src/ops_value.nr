@@ -2,11 +2,11 @@
 //! openings feed arithmetic, EBV and the direct members of an IN list.
 use crate::expr_core::{Lane, truth, FLOAT};
 use crate::expr_compare::{relation, EQ};
-use crate::ops_calendar::{fraction_order, is_stamp, moment, Moment};
+use crate::ops_calendar::{fraction_order, moment, Moment};
 use crate::ops_lexical::Opened;
-use crate::ops_number::{amount, plain, truth_value, Parsed};
+use crate::ops_number::{plain, truth_value, Parsed};
 use crate::suite_constants::{
-    DT_BOOLEAN, DT_DATE, DT_DATETIME, DT_DOUBLE, DT_FLOAT, DT_LANGSTRING,
+    DT_BOOLEAN, DT_DATE, DT_DATETIME, DT_DATETIMESTAMP, DT_DOUBLE, DT_FLOAT, DT_LANGSTRING, DT_STRING,
 };
 use crate::table::{same_term, TermCell};
 use std::collections::bounded_vec::BoundedVec;
@@ -14,20 +14,14 @@ use std::collections::bounded_vec::BoundedVec;
 pub struct Value<let L: u32> {
     cell: TermCell,
     number: Parsed<L>,
-    stamp: bool,
-    xsd: bool,
+    // The spelling contains a character that no string value has.
+    ill_typed: bool,
 }
 
 pub fn read<let L: u32, let D: u32, let G: u32>(
     opened: Opened<L, D, G>, number: Parsed<L>,
 ) -> Value<L> {
-    let dt = crate::expr_term_contract::read(opened).datatype;
-    let prefix = "http://www.w3.org/2001/XMLSchema#".as_bytes();
-    let mut xsd = true;
-    for i in 0..prefix.len() {
-        xsd = xsd & (crate::term_key::at(dt, i) == prefix[i]);
-    }
-    Value { cell: opened.original, number, stamp: is_stamp(dt), xsd }
+    Value { cell: opened.original, number, ill_typed: crate::ops_text::ill_typed(number.text) }
 }
 
 pub fn constant<let L: u32, let D: u32, let G: u32>(opened: Opened<L, D, G>) -> Value<L> {
@@ -41,28 +35,30 @@ fn magnitude<let L: u32>(n: Parsed<L>) -> (u64, u64) {
     else { (n.ieee.bits & 0x7fffffffffffffff, 0x7ff0000000000000) }
 }
 
+// The effective Boolean value. A resource, a literal of another datatype and
+// a literal without a value have none.
 pub fn ebv<let L: u32>(x: Value<L>) -> (Lane<bool>, bool) {
     let n = x.number;
     let dt = x.cell.dt;
     if !x.cell.bound | (x.cell.kind != 3) { truth(false, true) }
-    else if crate::ops_text::is_string(dt) { truth(n.text.len() != 0, false) }
-    else if dt == DT_BOOLEAN { truth(truth_value(n.text).0, false) }
-    else if n.exact {
+    else if dt == DT_STRING { truth(n.text.len() != 0, x.ill_typed) }
+    else if dt == DT_BOOLEAN {
+        let (yes, valid) = truth_value(n.text);
+        truth(yes, !valid)
+    } else if n.exact {
         let mut nonzero = false;
         for i in 0..L {
             let b = n.text.get_unchecked(i);
             nonzero = nonzero | ((i < n.text.len()) & (b >= 49) & (b <= 57));
         }
-        truth(plain(n) & nonzero, false)
+        truth(nonzero, !plain(n))
     } else if floating(dt) {
         let (size, infinity) = magnitude(n);
-        truth(n.valid & (size != 0) & (size <= infinity), false)
+        truth((size != 0) & (size <= infinity), !n.valid)
     } else { truth(false, true) }
 }
 
-fn temporal<let L: u32>(x: Value<L>) -> bool {
-    (x.cell.dt == DT_DATE) | (x.cell.dt == DT_DATETIME) | x.stamp
-}
+fn clock(c: TermCell) -> bool { (c.dt == DT_DATETIME) | (c.dt == DT_DATETIMESTAMP) }
 
 fn compare_instants<let L: u32, let M: u32>(
     x: BoundedVec<u8, L>, a: Moment, y: BoundedVec<u8, M>, b: Moment, op: u8,
@@ -70,50 +66,67 @@ fn compare_instants<let L: u32, let M: u32>(
     assert(a.valid & b.valid, "calendar range");
     let (equal, before) = fraction_order(x, a.fraction, a.end, y, b.fraction, b.end);
     crate::expr_compare::time_relation(
-        a.second, b.second, equal, before, a.zoned != b.zoned, 50400, op,
+        a.second, b.second, equal, before, op,
     )
-}
-
-fn compare_time<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lane<bool>, bool) {
-    let a = moment(x.number.text, x.cell.dt == DT_DATE, x.stamp);
-    let b = moment(y.number.text, y.cell.dt == DT_DATE, y.stamp);
-    let tagged = (x.cell.dt == DT_LANGSTRING) | (y.cell.dt == DT_LANGSTRING);
-    if (temporal(x) & !formed(a)) | (temporal(y) & !formed(b)) { truth(false, true) }
-    else if !temporal(x) | !temporal(y) { truth(false, !tagged | (op != EQ)) }
-    else if (x.cell.dt == DT_DATE) != (y.cell.dt == DT_DATE) { truth(false, op != EQ) }
-    else { compare_instants(x.number.text, a, y.number.text, b, op) }
 }
 
 fn formed(a: Moment) -> bool { a.valid | a.beyond }
 
+// The operator table of SPARQL on two opened terms: a value comparison for
+// two numbers, booleans, dates or dateTimes, and for two strings. Two other
+// literals with values are different and have no order. A literal without a
+// value compares only with itself.
 pub fn compare<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lane<bool>, bool) {
     let a = x.cell;
     let b = y.cell;
     let u = x.number;
     let v = y.number;
     let same = same_term(a, b);
-    let tagged = (a.dt == DT_LANGSTRING) | (b.dt == DT_LANGSTRING);
+    let (left, boolean_a) = truth_value(u.text);
+    let (right, boolean_b) = truth_value(v.text);
+    let boolean_a = boolean_a & (a.dt == DT_BOOLEAN);
+    let boolean_b = boolean_b & (b.dt == DT_BOOLEAN);
+    let number_a = plain(u) | (floating(a.dt) & u.valid);
+    let number_b = plain(v) | (floating(b.dt) & v.valid);
+    let date_a = a.dt == DT_DATE;
+    let date_b = b.dt == DT_DATE;
+    let at = moment(u.text, date_a, a.dt == DT_DATETIMESTAMP);
+    let to = moment(v.text, date_b, b.dt == DT_DATETIMESTAMP);
+    let time_a = (date_a | clock(a)) & formed(at);
+    let time_b = (date_b | clock(b)) & formed(to);
+    let string_a = (a.dt == DT_STRING) & !x.ill_typed;
+    let string_b = (b.dt == DT_STRING) & !y.ill_typed;
     if !a.bound | !b.bound { truth(false, true) }
     else if (a.kind != 3) | (b.kind != 3) { truth(same, op != EQ) }
     else if (op == EQ) & same {
         let (size, infinity) = magnitude(u);
         truth(!(floating(a.dt) & u.valid & (size > infinity)), false)
-    } else if temporal(x) | temporal(y) { compare_time(x, y, op) }
-    else if tagged & ((a.dt != b.dt) | (a.lang != b.lang)) { truth(false, op != EQ) }
-    else if (a.dt == DT_BOOLEAN) | (b.dt == DT_BOOLEAN) {
-        let (left, valid_a) = truth_value(u.text);
-        let (right, valid_b) = truth_value(v.text);
-        truth(relation(left == right, !left & right, left & !right, op),
-            !valid_a | !valid_b | (a.dt != b.dt))
-    } else if plain(u) & plain(v) {
-        truth(crate::ops_decimal::lexical_relation(u.text, v.text, op), false)
-    } else if u.valid & v.valid {
-        if (L <= 72) & (M <= 72) {
-            crate::ops_number::compare_bounded::<72>(amount(u), amount(v), op)
-        } else { crate::ops_number::compare(amount(u), amount(v), op) }
-    } else if (a.dt == b.dt) & (tagged | (x.xsd & !u.exact & !floating(a.dt))) {
+    } else if number_a & number_b { crate::ops_number::compare_direct(u, v, op) }
+    else if boolean_a & boolean_b {
+        truth(relation(left == right, !left & right, left & !right, op), false)
+    } else if time_a & time_b & (date_a == date_b) {
+        // A term has its own order also outside the timeline.
+        if same { truth(relation(true, false, false, op), false) }
+        else { compare_instants(u.text, at, v.text, to, op) }
+    } else if string_a & string_b {
         truth(crate::ops_text::relation(u.text, v.text, op), false)
-    } else { truth(false, true) }
+    } else {
+        let valued_a = number_a | boolean_a | time_a | string_a | (a.dt == DT_LANGSTRING);
+        let valued_b = number_b | boolean_b | time_b | string_b | (b.dt == DT_LANGSTRING);
+        truth(false, (op != EQ) | !valued_a | !valued_b)
+    }
+}
+
+// Whether an opened literal has a value that is not a number.
+pub(crate) fn other_value<let L: u32>(cell: TermCell, text: BoundedVec<u8, L>) -> bool {
+    let date = cell.dt == DT_DATE;
+    let stamp = cell.dt == DT_DATETIMESTAMP;
+    cell.bound & (cell.kind == 3) & (
+        (cell.dt == DT_LANGSTRING)
+            | ((cell.dt == DT_STRING) & !crate::ops_text::ill_typed(text))
+            | ((cell.dt == DT_BOOLEAN) & truth_value(text).1)
+            | ((date | stamp | (cell.dt == DT_DATETIME)) & formed(moment(text, date, stamp)))
+    )
 }
 
 // Parse a keyless needle once for the entire public list. Moment
@@ -131,7 +144,7 @@ pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
 ) -> TimeOperand<L> {
     let text = lexical(raw);
     let date = cell.dt == DT_DATE;
-    let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
+    let stamp = cell.dt == DT_DATETIMESTAMP;
     let mut at = moment(text, date, stamp);
     let typed = date | stamp | (cell.dt == DT_DATETIME);
     at.valid = at.valid & typed;
@@ -161,7 +174,9 @@ pub(crate) fn time_parameter<let L: u32>(
     } else if (op == EQ) & same_term(x.cell, parameter) { truth(true, false) }
     else if !formed(x.at) { truth(false, true) }
     else if !date & !datetime {
-        truth(false, (op != EQ) | (parameter.dt != DT_LANGSTRING))
+        let valued = crate::ops_core_expr::valued(parameter);
+        assert(!valued | !crate::ops_core_expr::keyless_time(parameter), "comparison without a lexical form");
+        truth(false, (op != EQ) | !valued)
     } else if date != (x.cell.dt == DT_DATE) { truth(false, op != EQ) }
     else {
         assert(x.at.valid, "calendar range");
@@ -179,8 +194,7 @@ pub(crate) fn time_parameter<let L: u32>(
             else { time / 1000 - before_epoch as i64 };
         crate::expr_compare::time_relation(
             x.at.second, (whole as u64) ^ 0x8000000000000000,
-            (x.at.millis == ms) & !x.tail, x.at.millis < ms,
-            x.at.zoned != (parameter.key_class == 3), 50400, op,
+            (x.at.millis == ms) & !x.tail, x.at.millis < ms, op,
         )
     }
 }
@@ -192,7 +206,6 @@ pub(crate) fn time_parameter<let L: u32>(
 pub(crate) struct DecimalImages {
     single: Field,
     double: Field,
-    valid: bool,
 }
 
 fn lexical<let L: u32, let D: u32, let G: u32>(
@@ -205,27 +218,25 @@ fn lexical<let L: u32, let D: u32, let G: u32>(
 pub(crate) fn decimal_images<let L: u32, let D: u32, let G: u32>(
     raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
 ) -> DecimalImages {
-    let (n, valid) = crate::ops_decimal::parse(lexical(raw), crate::suite_constants::DT_DECIMAL);
-    // Keep one conversion call site until Noir unrolls the two precisions.
-    // Inlining both before specializing the expression can exhaust the compiler stack.
-    let mut keys = [0; 2];
-    for i in 0..2 {
-        let single = i == 0;
-        let bits = crate::ops_decimal::ieee::<L>(n, single);
-        let wide = if single { crate::expr_arith::widen_float(bits) } else { bits };
-        keys[i] = crate::term_key::float_key(true, false, wide).1;
+    // Every spelling has both images, also one outside the exact tower.
+    let parts = crate::term_float::parts(lexical(raw));
+    let (_, _, bits, position) = crate::term_float::ranked_parts(parts, false);
+    let single = crate::expr_arith::widen_float(
+        crate::expr_arith::narrow_float(bits, position) as u64,
+    );
+    DecimalImages {
+        single: crate::term_key::float_key(true, false, single).1,
+        double: crate::term_key::float_key(true, false, bits).1,
     }
-    DecimalImages { single: keys[0], double: keys[1], valid }
 }
 
 pub(crate) fn decimal_parameter(x: DecimalImages, other: TermCell) -> (Lane<bool>, bool) {
     if !other.bound { truth(false, true) }
-    else if (other.kind != 3) | (other.dt == DT_LANGSTRING) | (other.key_class == 1) {
-        truth(false, false)
-    } else if other.key_class == 2 {
+    else if other.kind != 3 { truth(false, false) }
+    else if other.key_class == 2 {
         let key = if other.dt == DT_FLOAT { x.single } else { x.double };
-        truth(key == other.key, !x.valid)
-    } else { truth(false, !x.valid | !crate::ops_key_number::nan(other)) }
+        truth(key == other.key, false)
+    } else { truth(false, !crate::ops_core_expr::valued(other)) }
 }
 
 pub(crate) fn decimal_equality<let L: u32, let D: u32, let G: u32>(
@@ -243,7 +254,9 @@ pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
     parameter: TermCell, family: u8, op: u8,
 ) -> (Lane<bool>, bool) {
     if (op == EQ) & crate::ops_core_expr::keyless_exact(cell) {
-        truth(false, (family != 1) | (parameter.key_class != 1))
+        assert(parameter.key_class != 2, "comparison without a lexical form");
+        truth(false, !parameter.bound
+            | ((parameter.kind == 3) & !crate::ops_core_expr::valued(parameter)))
     } else if (op == EQ) | (family == 2) | (family == 3) {
         time_parameter(read_time(cell, raw), parameter, op)
     } else if family == 1 { compare_rank(cell, decimal_rank(raw), parameter, op) }
@@ -286,7 +299,7 @@ fn decimal_images_round_in_both_public_widths() {
     let a = decimal_images(narrow);
     let b = decimal_images(wide);
     let zero = crate::term_key::float_key(true, false, 0).1;
-    assert(a.valid & b.valid & (a.single == zero) & (b.single == zero));
+    assert((a.single == zero) & (b.single == zero));
     assert_eq(a.double, crate::term_key::float_key(true, false, 0x316615e91d8f359d).1);
     assert_eq(b.double, crate::term_key::float_key(true, false, 0x30c69d9abe034955).1);
 }
@@ -322,7 +335,7 @@ fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
     target.key_class = parts.class;
     target.key = parts.key;
     assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
-    cell.dt = crate::suite_constants::DT_DATETIMESTAMP;
+    cell.dt = DT_DATETIMESTAMP;
     cell.key_class = 0;
     assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
     earlier.lexical_len = 24;

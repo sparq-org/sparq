@@ -620,6 +620,6 @@ fn fixed_operand_package_is_identical_with_ordered_json() {
     let digest = Sha256::digest(serde_json::to_vec(&package.files).unwrap());
     assert_eq!(
         format!("{digest:x}"),
-        "b052f47f2393032b45e5be404e90253dfed12d4ca9dc5963b95b30fc7cbc6ef1"
+        "7b1cb20aacc2d84b852b95b244c712c63aa0bfde52dab52f8378114270b76705"
     );
 }

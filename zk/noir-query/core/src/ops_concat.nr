@@ -145,7 +145,11 @@ pub fn compare_openings<let A: u32, let L: u32, let D: u32, let T: u32>(
     let mut result = [crate::ops_core::Boolean { value: false, is_error: true }; A];
     for i in 0..A {
         let (lt, eq) = crate::ops_sequence::lexical_order(left[i], right[i]);
-        let valid = left[i].bound & right[i].bound;
+        // A string without a value has no order.
+        let valued = |raw: BoundedTermOpening<L,D,T>| raw.bound & !crate::ops_text::ill_typed(
+            BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len),
+        );
+        let valid = valued(left[i]) & valued(right[i]);
         let value = if eq { inclusive } else { lt != descending };
         result[i] = crate::ops_core::Boolean { value: valid & value, is_error: !valid };
     }

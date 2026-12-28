@@ -588,9 +588,9 @@ fn negated_literal_comparisons_check_cross_family_openings() {
         quads_per_credential: 4,
         rows_per_table: 2,
     };
-    for (condition, comparable) in [
-        ("!(?x = 1)", false),
-        ("?x NOT IN ('1970-01-01T00:00:00Z'^^xsd:dateTime)", true),
+    for condition in [
+        "!(?x = 1)",
+        "?x NOT IN ('1970-01-01T00:00:00Z'^^xsd:dateTime)",
     ] {
         let query = format!("PREFIX xsd: <{XSD}> ASK {{ ?s <urn:p> ?x FILTER({condition}) }}");
         let plan = graphs::bind_issuer_registry(
@@ -609,11 +609,7 @@ fn negated_literal_comparisons_check_cross_family_openings() {
                 3,
             )];
             let trace = graphs::evaluate(&plan, &credentials).unwrap();
-            assert_eq!(
-                trace.result,
-                ResultValue::Ask(valid && comparable),
-                "{query} {value}"
-            );
+            assert_eq!(trace.result, ResultValue::Ask(valid), "{query} {value}");
             let witness = witness_closed::prover_toml(
                 &plan,
                 &credentials,

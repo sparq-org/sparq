@@ -63,17 +63,16 @@ fn evaluate_rows<let R:u32,let V:u32,let P:u32,let E:u32>(input:Table<R,V>,param
                     c=parameters[step.parameter];
                 }
                 values[s]=integer(c);
-                nonnumeric[s] = c.bound & crate::expr_compare::identity_only(
-                    c.kind, c.dt == crate::suite_constants::DT_LANGSTRING,
-                );
+                nonnumeric[s] = c.bound & ((c.kind != 3)
+                    | (crate::ops_core_expr::valued(c) & !crate::ops_core_expr::numeric_class(c)));
             }
             else {assert((step.a<s)&(step.b<s),"integer topology");let a=values[step.a];let b=values[step.b];
                 if step.op==2 {values[s]=add(a,b);}else if step.op==3 {values[s]=subtract(a,b);}else {assert(step.op==4,"integer opcode");values[s]=multiply(a,b);}}
         }
         assert((left<E)&(right<E),"integer roots");
         let numeric=compare(values[left],values[right],op);
-        // A different literal family raises an error, even under negation.
-        // Only resources and language-tagged strings compare by identity.
+        // A number differs from a resource and from a literal with another kind
+        // of value. A literal without a value raises an error.
         let unlike=(nonnumeric[left] & !values[right].1) | (nonnumeric[right] & !values[left].1);
         output[r]=if (op==crate::expr_compare::EQ) & unlike {
             Boolean{value:false,is_error:false}
@@ -130,13 +129,23 @@ fn resource(kind:u8)->TermCell {
 }
 
 #[test]
-fn language_tagged_equality_is_false() {
+fn equality_with_another_kind_of_value_is_false() {
     let mut c=crate::table::unbound();
     c.bound=true;
     c.kind=3;
     c.dt=crate::suite_constants::DT_LANGSTRING;
     let eq=compare_term(int_operand(),c,crate::expr_compare::EQ);
     assert(!eq.value & !eq.is_error);
+    // A string with a value differs too. A literal without one is an error.
+    c.dt=crate::suite_constants::DT_STRING;
+    c.key_class=6;
+    let eq=compare_term(int_operand(),c,crate::expr_compare::EQ);
+    assert(!eq.value & !eq.is_error);
+    assert(compare_term(int_operand(),c,crate::expr_compare::LT).is_error);
+    assert(compare_term(int_operand(),crate::ops_core_expr::marked(c),crate::expr_compare::EQ).is_error);
+    c.key_class=0;
+    c.dt=crate::suite_constants::DT_BOOLEAN;
+    assert(compare_term(int_operand(),c,crate::expr_compare::EQ).is_error);
 }
 
 #[test]

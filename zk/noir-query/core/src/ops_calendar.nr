@@ -77,13 +77,13 @@ pub(crate) fn fraction_order<let L: u32, let M: u32>(
 
 fn parse_one<let L: u32, let D: u32, let G: u32>(source: Opened<L, D, G>) -> Parsed<L> {
     let opening = crate::expr_term_contract::read(source);
-    let stamp = is_stamp(opening.datatype);
-    let typed = (opening.cell.datatype() == DT_DATETIME) | stamp;
+    // A dateTimeStamp is not an operand of these functions.
+    let typed = opening.cell.datatype() == DT_DATETIME;
     let simple = opening.cell.datatype() == DT_STRING;
     let text = if simple { crate::expr_date::trim(opening.lexical) } else { opening.lexical };
     let parts = calendar(text, false);
     let (_, fits) = instant(parts);
-    let formed = (typed | simple) & (!stamp | parts.zoned) & (parts.class != 0);
+    let formed = (typed | simple) & (parts.class != 0);
     Parsed { text, parts, typed, valid: formed & fits, beyond: formed & !fits }
 }
 
@@ -95,17 +95,90 @@ pub fn parse<let R: u32, let L: u32, let D: u32, let G: u32>(
     out
 }
 
+// Midnight at the end of a day belongs to the next day.
+struct Rollover {
+    month: bool,
+    year: bool,
+}
+
+fn rollover(c: Calendar) -> Rollover {
+    let month = (c.hour == 24) & (c.day == c.month_days);
+    Rollover { month, year: month & (c.month == 12) }
+}
+
+// The canonical dateTime of a year of any length, and whether the text is a
+// valid dateTime. It keeps the timezone.
+pub(crate) fn canonical<let L: u32, let W: u32>(
+    text: BoundedVec<u8, L>,
+) -> (BoundedVec<u8, W>, bool) {
+    std::static_assert(W > L, "canonical dateTime capacity");
+    let c = calendar(text, false);
+    let valid = c.class != 0;
+    // The point of the seconds, or their end without one.
+    let point = c.fraction - 1;
+    let stop = if valid { point - 15 } else { 0 };
+    let next = rollover(c);
+    let signed = text.get_unchecked(0) == 45;
+    let start = signed as u32;
+    let mut nonzero = false;
+    for i in 0..L { nonzero = nonzero | ((i >= start) & (i < stop) & (text.get_unchecked(i) != 48)); }
+    // Add one to the year, away from zero or towards it.
+    let below = signed & nonzero;
+    let mut bytes = text.storage();
+    let mut carry = next.year;
+    let mut remains = false;
+    let mut last = point;
+    for k in 0..L {
+        let i = L - 1 - k;
+        let b = text.get_unchecked(i);
+        if (i >= start) & (i < stop) {
+            let turns = b == if below { 48 } else { 57 };
+            if carry { bytes[i] = if below { if turns { 57 } else { b - 1 } } else if turns { 48 } else { b + 1 }; }
+            carry = carry & turns;
+            remains = remains | (bytes[i] != 48);
+        }
+        if (last == point) & (i > point) & (i < c.zone) & (b != 48) { last = i + 1; }
+    }
+    let day = if next.month { 1 } else { c.day + (c.hour == 24) as u32 };
+    let month = if next.year { 1 } else { c.month + next.month as u32 };
+    if valid {
+        let fields = [month, day, if c.hour == 24 { 0 } else { c.hour }];
+        for j in 0..3 {
+            bytes[stop + 3 * j + 1] = (fields[j] / 10) as u8 + 48;
+            bytes[stop + 3 * j + 2] = (fields[j] % 10) as u8 + 48;
+        }
+    }
+    // A shorter negative year loses its leading zero, a longer one gains a one.
+    let drop = valid & below & (c.year_len > 4) & (bytes[start] == 48);
+    let minus = below & remains;
+    let prefix = minus as u32 + carry as u32;
+    let first = start + drop as u32;
+    let body = if valid { prefix + last - first } else { 0 };
+    let utc = c.zoned & (c.offset == 0);
+    let zone = if !c.zoned { 0 } else if utc { 1 } else { 6 };
+    let len = body + if valid { zone } else { 0 };
+    let mut out = [0; W];
+    for i in 0..W {
+        let clock = (i >= prefix) & (i < body);
+        let zoned = (i >= body) & (i < len);
+        let index = if clock { first + i - prefix } else if zoned { c.zone + i - body } else { 0 };
+        let b = bytes[index];
+        out[i] = if clock { b } else if zoned { if utc { 90 } else { b } }
+            else if i < len { if minus & (i == 0) { 45 } else { 49 } } else { 0 };
+    }
+    (BoundedVec::from_parts_unchecked(out, len), valid)
+}
+
 fn component(c: Calendar, op: u8) -> TermCell {
     let midnight = c.hour == 24;
-    let next_month = midnight & (c.day == c.month_days);
-    let next_year = next_month & (c.month == 12);
-    let year = c.year + next_year as i64;
+    let next = rollover(c);
+    let year = c.year + next.year as i64;
     let value = if op == 40 {
         (if year < 0 { -year } else { year }) as u64 as Field
     } else if op == 41 {
-        (if next_year { 1 } else { c.month + next_month as u32 }) as Field
+        (if next.year { 1 } else { c.month + next.month as u32 }) as Field
     } else if op == 42 {
-        (if next_month { 1 } else { c.day + midnight as u32 }) as Field
+        (if next.month { 1 } else { c.day + midnight as u32 }) as Field
     } else if op == 43 {
         (if midnight { 0 } else { c.hour }) as Field
     } else { c.minute as Field };
@@ -117,18 +190,17 @@ fn seconds<let L: u32>(date: Parsed<L>) -> TermCell {
     let mut text: BoundedVec<u8, L> = BoundedVec::new();
     if c.second >= 10 { text.push((c.second / 10) as u8 + 48); }
     text.push((c.second % 10) as u8 + 48);
-    // Retain one fractional digit if and only if the input had a point.
-    let mut end = c.fraction + (c.zone > c.fraction) as u32;
+    text.push(46);
+    let mut end = c.fraction;
     for i in 0..L {
         if (i >= c.fraction) & (i < c.zone) & (date.text.get_unchecked(i) != 48) {
             end = i + 1;
         }
     }
-    if end > c.fraction {
-        text.push(46);
-        for i in 0..L {
-            if (i >= c.fraction) & (i < end) { text.push(date.text.get_unchecked(i)); }
-        }
+    // A decimal has at least one fractional digit.
+    if end == c.fraction { text.push(48); }
+    for i in 0..L {
+        if (i >= c.fraction) & (i < end) { text.push(date.text.get_unchecked(i)); }
     }
     let (_, key) = crate::term_key::decimal(text, DT_DECIMAL, false);
     literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key)
@@ -195,4 +267,22 @@ fn calendar_rollover_and_large_years() {
     assert(instant(bce).1 & crate::table::equal_cell(component(bce, 40), integer(true, 1)));
     let large = calendar(BoundedVec::<u8, 32>::from_array("500000000000-01-01T00:00:00".as_bytes()), false);
     assert(!instant(large).1);
+}
+
+fn assert_canonical<let N: u32, let M: u32>(text: [u8; N], expected: [u8; M]) {
+    let (result, valid) = canonical::<48, 49>(BoundedVec::from_array(text));
+    assert(valid & crate::term_key::equals(result, expected));
+}
+
+#[test]
+fn canonical_date_times_have_any_year() {
+    assert_canonical("2024-02-28T24:00:00".as_bytes(), "2024-02-29T00:00:00".as_bytes());
+    assert_canonical("1999-12-31T24:00:00.0+00:00".as_bytes(), "2000-01-01T00:00:00Z".as_bytes());
+    assert_canonical("9999-12-31T24:00:00-00:00".as_bytes(), "10000-01-01T00:00:00Z".as_bytes());
+    assert_canonical("-0001-12-31T24:00:00".as_bytes(), "0000-01-01T00:00:00".as_bytes());
+    assert_canonical("-10000-12-31T24:00:00".as_bytes(), "-9999-01-01T00:00:00".as_bytes());
+    assert_canonical("-0000-12-31T24:00:00-05:30".as_bytes(), "0001-01-01T00:00:00-05:30".as_bytes());
+    assert_canonical("-0000-06-30T24:00:00".as_bytes(), "0000-07-01T00:00:00".as_bytes());
+    assert_canonical("-100000000000000000000-12-31T24:00:00".as_bytes(), "-99999999999999999999-01-01T00:00:00".as_bytes());
+    assert_canonical("0044-03-15T09:08:07.12300+14:00".as_bytes(), "0044-03-15T09:08:07.123+14:00".as_bytes());
 }

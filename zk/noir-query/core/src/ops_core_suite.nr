@@ -294,17 +294,23 @@ pub global READ_NUMERIC_VALID:u32=64;
 /// does not need a value-key interpretation. ISNUMERIC consumes only lexical
 /// validity, including for out-of-range keys.
 /// `number` is `read_number` of the same opening and profile.
+/// The second result marks a literal whose key alone does not tell whether it
+/// has a value: a string without one, and a dateTimeStamp with one.
 pub(crate) fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,
-    profile:u32,number:crate::term_number::Number<L>) -> TermCell {
+    profile:u32,number:crate::term_number::Number<L>) -> (TermCell, bool) {
     let opened=crate::term::open_literal_for_key_check(raw,0);
     let actual=table_cell(opened.cell());
     let text=BoundedVec::from_parts_unchecked(raw.lexical,raw.lexical_len);
+    let mut marked=false;
     if (profile & READ_NUMERIC_VALID)!=0 {
         let valid=crate::expr_term::numeric_lexical(actual.dt,text,true);
         assert(valid==crate::ops_core_expr::numeric_class(actual),"numeric class disagrees with lexical form");
     }
     if (profile & READ_STRING)!=0 {
-        if cell.dt==DT_STRING {let _checked=crate::term::check_literal_key_for(opened,DT_STRING);}
+        if cell.dt==DT_STRING {
+            let _checked=crate::term::check_literal_key_for(opened,DT_STRING);
+            marked=crate::ops_text::ill_typed(text);
+        }
     }
     if (profile & (READ_INTEGER | READ_DECIMAL)) != 0 {
         // Use the actual integer facet and IEEE width. A single
@@ -318,9 +324,18 @@ pub(crate) fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermC
         }
     }
     if (profile & READ_DATE)!=0 {if cell.dt==DT_DATE {let _checked=crate::term::check_literal_key_for(opened,DT_DATE);}}
-    if (profile & READ_DATETIME)!=0 {if cell.dt==DT_DATETIME {let _checked=crate::term::check_literal_key_for(opened,DT_DATETIME);}}
+    if (profile & READ_DATETIME)!=0 {
+        // A stamp has no compact comparison key.
+        let stamp=cell.dt==crate::suite_constants::DT_DATETIMESTAMP;
+        if stamp | (cell.dt==DT_DATETIME) {
+            let parts=crate::term_key::calendar(text,false);
+            assert(actual.dt==cell.dt,"datatype specialization differs");
+            assert(stamp | (actual.key==parts.key),"key disagrees with lexical form");
+            marked=stamp & (parts.class!=0) & parts.zoned;
+        }
+    }
     if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {let _checked=crate::term::check_literal_key_for(opened,DT_BOOLEAN);}}
-    actual
+    (actual, marked)
 }
 /// The number in the lexical form, for a profile with number keys. Call it for
 /// every row outside the row's condition: later readers of the same bytes then
@@ -646,7 +661,7 @@ fn bounded_scalar_uses_the_whole_opening() {
     raw.lexical = [48; 65];
     raw.lexical[64] = 49;
     raw.lexical_len = 65;
-    let checked = checked_profiled_literal(table_cell(expected), raw, READ_ALL, read_number(raw, READ_ALL));
+    let checked = checked_profiled_literal(table_cell(expected), raw, READ_ALL, read_number(raw, READ_ALL)).0;
     assert(checked.key == table_cell(expected).key);
 }
 
@@ -656,7 +671,7 @@ fn bounded_scalar_rechecks_digits_beyond_the_compact_key() {
     raw.lexical = [48; 65];
     raw.lexical[64] = 50;
     raw.lexical_len = 65;
-    let _checked = checked_profiled_literal(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, READ_ALL, read_number(raw, READ_ALL));
+    let _checked = checked_profiled_literal(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, READ_ALL, read_number(raw, READ_ALL)).0;
 }
 
 #[test(should_fail_with="key disagrees with lexical form")]

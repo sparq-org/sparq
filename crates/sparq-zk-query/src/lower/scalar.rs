@@ -37,7 +37,7 @@ pub(super) fn computed(e: &E) -> bool {
     )
 }
 
-fn comparison(e: &E) -> Option<(Compare, &E, &E)> {
+pub(super) fn comparison(e: &E) -> Option<(Compare, &E, &E)> {
     match e {
         E::Equal(a, b) => Some((Compare::Equal, a, b)),
         E::Less(a, b) => Some((Compare::Less, a, b)),
@@ -432,57 +432,7 @@ impl Builder {
         let [E::Variable(variable), extra @ ..] = args.as_slice() else {
             return None;
         };
-        let op = match function {
-            F::Abs => TermOp::Abs,
-            F::Round => TermOp::Round,
-            F::Ceil => TermOp::Ceil,
-            F::Floor => TermOp::Floor,
-            F::Str => TermOp::Str,
-            F::Lang => TermOp::Lang,
-            F::Datatype => TermOp::Datatype,
-            F::StrLen => TermOp::StrLen,
-            F::EncodeForUri => TermOp::EncodeForUri,
-            F::Iri => TermOp::MakeIri,
-            F::UCase => TermOp::UCase,
-            F::LCase => TermOp::LCase,
-            F::Regex => TermOp::Regex,
-            F::Replace => TermOp::Replace,
-            F::StrStarts => TermOp::StrStarts,
-            F::StrEnds => TermOp::StrEnds,
-            F::Contains => TermOp::Contains,
-            F::StrBefore => TermOp::StrBefore,
-            F::StrAfter => TermOp::StrAfter,
-            F::Concat => TermOp::Concat,
-            F::LangMatches => TermOp::LangMatches,
-            F::StrLang => TermOp::StrLang,
-            F::StrDt => TermOp::StrDt,
-            F::SubStr => TermOp::SubStr,
-            F::Sha256 => TermOp::Sha256,
-            F::Sha384 => TermOp::Sha384,
-            F::Sha512 => TermOp::Sha512,
-            F::Year => TermOp::Year,
-            F::Month => TermOp::Month,
-            F::Day => TermOp::Day,
-            F::Hours => TermOp::Hours,
-            F::Minutes => TermOp::Minutes,
-            F::Seconds => TermOp::Seconds,
-            F::Tz => TermOp::Tz,
-            F::Timezone => TermOp::Timezone,
-            F::Custom(iri) => {
-                use oxrdf::vocab::xsd;
-                match iri.as_ref() {
-                    xsd::INTEGER => TermOp::CastInteger,
-                    xsd::DECIMAL => TermOp::CastDecimal,
-                    xsd::FLOAT => TermOp::CastFloat,
-                    xsd::DOUBLE => TermOp::CastDouble,
-                    xsd::BOOLEAN => TermOp::CastBoolean,
-                    xsd::STRING => TermOp::CastString,
-                    xsd::DATE_TIME => TermOp::DateTime,
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
+        let op = super::public::function(function)?;
         Some((op, variable, extra))
     }
 
@@ -650,13 +600,7 @@ impl Builder {
     /// Whether `e` has a comparison that its operands' keys cannot decide on
     /// rows of `input`, below an optional substitution. Uses only the query
     /// and the plan built so far, and leaves the builder unchanged.
-    fn undecided(
-        &mut self,
-        e: &E,
-        usage: Consumer,
-        access: Access,
-        row: impl Fn(&Families, Var) -> Family,
-    ) -> bool {
+    fn undecided(&mut self, e: &E, access: Access, row: impl Fn(&Families, Var) -> Family) -> bool {
         let sizes = (
             self.plan.parameters.len(),
             self.plan.folded_terms.len(),
@@ -667,11 +611,7 @@ impl Builder {
         let result = self.expression(e).is_ok_and(|expr| {
             let families = Families::of(&self.plan);
             let lookup = |v| row(&families, v);
-            if usage == Consumer::Term {
-                families.exposed_term(&expr, &lookup, access)
-            } else {
-                families.exposed_boolean(&expr, &lookup, access)
-            }
+            families.exposed_term(&expr, &lookup, access)
         });
         self.plan.parameters.truncate(sizes.0);
         self.plan.folded_terms.truncate(sizes.1);
@@ -689,9 +629,7 @@ impl Builder {
         right: NodeId,
         context: Option<NodeId>,
     ) -> bool {
-        self.undecided(e, Consumer::Boolean, Access::Keys, |f, v| {
-            f.condition(left, right, context, v)
-        })
+        self.undecided(e, Access::Keys, |f, v| f.condition(left, right, context, v))
     }
 
     /// Names of the query by code point, after the internal ones in the order
@@ -715,7 +653,7 @@ impl Builder {
     ) -> Result<Option<(NodeId, Expr)>, Error> {
         // A Boolean tree is split first, so each leaf is judged on its own.
         let undecided = !matches!(expr, E::And(..) | E::Or(..) | E::Not(..))
-            && self.undecided(expr, usage, Access::Keys, |f, v| {
+            && self.undecided(expr, Access::Keys, |f, v| {
                 f.overlay(input, Some(context), v)
             });
         let numeric = numeric_predicate(expr);
@@ -958,8 +896,7 @@ impl Builder {
                 }
             }
             [] if op == TermOp::MakeIri => {
-                let base = self.scalar_query.base_iri().map_or("", |iri| iri.as_str());
-                constants.push(oxrdf::Literal::new_simple_literal(base).into());
+                constants.push(oxrdf::Literal::new_simple_literal(self.base()).into());
             }
             [E::Variable(other)]
                 if (op.text_pair() && op != TermOp::StrDt) || op.binary_number() =>
@@ -1103,9 +1040,7 @@ impl Builder {
                 if !matches!(e, E::In(..))
                     && comparison(e).is_none()
                     && self.open_operand(table, e)
-                    && self.undecided(e, Consumer::Term, Access::Keys, |f, v| {
-                        f.overlay(table, None, v)
-                    })
+                    && self.undecided(e, Access::Keys, |f, v| f.overlay(table, None, v))
                 {
                     let lifted = self.lift(e, input)?;
                     return self.scalar_expression(&lifted, *input, usage);
@@ -1128,7 +1063,7 @@ impl Builder {
         if matches!(e, E::And(..) | E::Or(..) | E::Not(..))
             || closed::has_exists(e)
             || !self.open_operand(input, e)
-            || !self.undecided(e, usage, Access::Columns, |f, v| f.overlay(input, None, v))
+            || !self.undecided(e, Access::Columns, |f, v| f.overlay(input, None, v))
         {
             return Ok(None);
         }
@@ -1374,16 +1309,15 @@ impl Builder {
             Consumer::Arithmetic => self.closed_arithmetic(e).map(Predicate::Arithmetic),
             _ => self.expression(e).map(Predicate::Expression),
         };
-        // The engine decides a public comparison that needs more than keys.
+        // The expression evaluator decides one that needs more than keys.
         let access = match usage {
             Consumer::Term => Some(Access::Keys),
             Consumer::Boolean => Some(Access::Columns),
-            // Every candidate is compared with the engine below.
+            // Every candidate is compared with the exact value below.
             Consumer::Arithmetic => None,
         };
-        let undecided = access.is_some_and(|access| {
-            self.undecided(e, usage, access, |f, v| f.overlay(input, None, v))
-        });
+        let undecided = access
+            .is_some_and(|access| self.undecided(e, access, |f, v| f.overlay(input, None, v)));
         if !pure(e) || (usage == Consumer::Term && direct.is_ok() && !undecided) {
             return direct;
         }
@@ -1430,7 +1364,6 @@ impl Builder {
         use crate::{credential::SuiteEncoder, interp};
         let params = interp::parameter_cells(&self.plan.parameters, &SuiteEncoder)?;
         let arithmetic = matches!(predicate, Predicate::Arithmetic(_));
-        let oracle = arithmetic.then(public_graph).transpose()?;
         let variables = names
             .iter()
             .map(Variable::new_unchecked)
@@ -1448,11 +1381,11 @@ impl Builder {
             };
             match values.value(predicate, 0, vars, &row) {
                 Ok((value, error)) => {
-                    // Even when a key fits, overflow can change the XSD
-                    // tier. Keep the parameterized path only if the engine
-                    // agrees on every candidate, including its error bit.
-                    if let Some(graph) = &oracle {
-                        let result = self.public_scalar(graph, expression, &variables, keys)?;
+                    // Keys have a smaller range than exact arithmetic.
+                    // Keep the parameterized path only if it has the exact
+                    // value of every candidate, including its error bit.
+                    if arithmetic {
+                        let result = self.public_scalar(expression, &variables, keys)?;
                         if result != (!error).then(|| oxrdf::Literal::from(value).into()) {
                             return Ok(false);
                         }
@@ -1548,7 +1481,7 @@ impl Builder {
     // relation proves neither membership nor multiplicity. Only a literal
     // VALUES bag has both. Preserve the group and its witness checks for
     // ordinary integer columns, using the same accumulator as a scan.
-    // Other fully public expressions can be specialized by the engine.
+    // Other fully public groups are folded.
     pub(super) fn aggregate_evaluation(
         &mut self,
         group: &G,
@@ -1705,7 +1638,6 @@ impl Builder {
 
     fn public_scalar(
         &self,
-        empty: &sparq_core::Graph,
         expression: &E,
         variables: &[Variable],
         keys: &[Option<ParameterId>],
@@ -1721,14 +1653,12 @@ impl Builder {
                 })
             })
             .collect();
-        self.exact_value(
-            expression,
-            super::public::Row {
-                graph: empty,
-                variables,
-                values: &values,
-            },
-        )
+        super::public::Row {
+            variables,
+            values: &values,
+            base: self.base(),
+        }
+        .value(expression)
     }
 
     fn specialize(
@@ -1742,9 +1672,8 @@ impl Builder {
         let missing = Slot::Variable(self.variable("#expression-error"));
         let mut result = Expr::Term(missing.clone());
         let variables: Vec<_> = reads.into_iter().map(Variable::new_unchecked).collect();
-        let empty = public_graph()?;
         for keys in cases {
-            let row = self.public_scalar(&empty, &expression, &variables, &keys)?;
+            let row = self.public_scalar(&expression, &variables, &keys)?;
             let value = Expr::Term(match row {
                 Some(term) => Slot::Parameter(self.folded(term)),
                 None => missing.clone(),

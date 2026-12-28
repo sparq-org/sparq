@@ -93,7 +93,7 @@ fn a_far_value_is_refused_wherever_its_instant_matters() {
         ] {
             refused(&query, &rdf);
         }
-        if datatype != "date" {
+        if datatype == "dateTime" {
             for f in [
                 "YEAR", "MONTH", "DAY", "HOURS", "MINUTES", "SECONDS", "TZ", "TIMEZONE",
             ] {
@@ -134,7 +134,8 @@ fn a_far_value_answers_every_question_that_needs_no_instant() {
             (format!("?x < {other}"), None),
             ("?x = \"a\"@en".into(), Some(false)),
             ("?x = ?y".into(), Some(false)),
-            ("?x = \"a\"".into(), None),
+            ("?x = \"a\"".into(), Some(false)),
+            ("?x = \"a\\uFFFE\"".into(), None),
             ("?x > 1".into(), None),
             (format!("?x = {}", typed("2024-13-01", "date")), None),
             ("isLiteral(?x)".into(), Some(true)),

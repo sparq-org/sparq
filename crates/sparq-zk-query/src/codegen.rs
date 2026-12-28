@@ -243,6 +243,19 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     let mut source = String::new();
     writeln!(source,") {{\n    ops_core::check_parameters(parameters, {});\n    ops_core::check_indices(indices, {});",term_ids.len(),index_ids.len()).unwrap();
+    let marked = plan.marked_terms();
+    if !marked.is_empty() {
+        let positions = array(marked.iter().map(|p| {
+            let position = term_ids.iter().position(|id| id == p);
+            position.expect("term parameter").to_string()
+        }));
+        writeln!(
+            source,
+            "    let operands = ops_core_expr::operands(parameters, {positions});"
+        )
+        .unwrap();
+    }
+    let operands = operands(plan);
     let needs_dataset = plan.nodes.iter().any(|n| {
         matches!(
             n.operator,
@@ -519,12 +532,18 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
             Operator::Filter(a, expr) => {
                 let read_columns = read_columns(expr, &plan.nodes[*a as usize].output.variables);
-                if authenticated && !read_columns.is_empty() {
+                let checked = authenticated && !read_columns.is_empty();
+                let view = if checked {
+                    format!("view_{i}")
+                } else {
+                    format!("t{a}")
+                };
+                if checked {
                     let profiles = filter_read_profiles(plan, *a, expr, &read_columns);
                     let columns = array(read_columns.iter().map(usize::to_string));
                     writeln!(
                         source,
-                        "    core::ops_core_reads::check_profiled(t{a}, reads_{i}, {columns}, {}, parameters);",
+                        "    let {view} = core::ops_core_reads::check_profiled(t{a}, reads_{i}, {columns}, {}, {operands});",
                         array(profiles.iter().map(u32::to_string))
                     )
                     .unwrap();
@@ -543,10 +562,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     .flatten();
                 let call = if let Some(reads) = opened {
                     format!(
-                        "{evaluator}::evaluate_opened(t{a}, parameters, indices, {program}, reads_{i}, {reads})"
+                        "{evaluator}::evaluate_opened({view}, {operands}, indices, {program}, reads_{i}, {reads})"
                     )
                 } else {
-                    format!("{evaluator}::evaluate_indexed(t{a}, parameters, indices, {program})")
+                    format!("{evaluator}::evaluate_indexed({view}, {operands}, indices, {program})")
                 };
                 writeln!(source, "    let predicate_{i} = {call};").unwrap();
                 writeln!(source, "    ops_core::filter(t{a}, predicate_{i}, t{i});").unwrap();
@@ -874,8 +893,20 @@ pub(crate) fn filter_read_profiles(
         .collect()
 }
 
-// Plain strings use identity only when every use is term equality/membership.
-// Typed literals still require value keys under this mode.
+/// The parameter array of the evaluators. It marks the constants whose
+/// comparison keys alone give the wrong comparison.
+pub(crate) fn operands(plan: &Plan) -> &'static str {
+    if plan.marked_terms().is_empty() {
+        "parameters"
+    } else {
+        "operands"
+    }
+}
+
+/// Plain strings use identity only when every use is a term equality or a
+/// membership whose error and false are the same to the FILTER. A string
+/// without a value is an error against another literal, so a negation reads it.
+/// Typed literals still require value keys under this mode.
 pub(crate) fn identity_string_reads(expr: &Expr) -> bool {
     match expr {
         Expr::Compare(Compare::Equal, a, b) => {
@@ -886,7 +917,6 @@ pub(crate) fn identity_string_reads(expr: &Expr) -> bool {
             matches!(&**value, Expr::Term(_)) && list.iter().all(|e| matches!(e, Expr::Term(_)))
         }
         Expr::And(a, b) | Expr::Or(a, b) => identity_string_reads(a) && identity_string_reads(b),
-        Expr::Not(a) => identity_string_reads(a),
         _ => false,
     }
 }

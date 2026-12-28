@@ -6,6 +6,7 @@ use crate::expr_arith::{ADD, SUB, MUL};
 use crate::suite_constants::{CLASS_NONE, DT_DECIMAL};
 use crate::term_key::{at, decimal, digit};
 use std::collections::bounded_vec::BoundedVec;
+use std::ops::{WrappingAdd, WrappingMul};
 
 pub(crate) struct Value {
     pub(crate) integer: bool,
@@ -29,12 +30,6 @@ fn limit(negative: bool) -> u128 {
 
 pub(crate) fn fits(x: Value) -> bool {
     x.magnitude <= limit(x.negative)
-}
-
-// Some cast spellings differ between the engine's 64-bit integers and all
-// other exact values. The value itself never depends on this bound.
-pub(crate) fn short_integer(x: Value) -> bool {
-    x.magnitude <= 0x7fffffffffffffff + x.negative as u128
 }
 
 pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (Value, bool) {
@@ -95,20 +90,6 @@ pub(crate) fn from_parts<let L: u32>(
     (if good { v } else { zero() }, good, key, class != CLASS_NONE)
 }
 
-// Dec::parse removes only fractional trailing zeroes. Do this before
-// checking the mantissa bound, since even the discarded suffix can make
-// a representable decimal exceed that bound.
-pub(crate) fn normalized<let L: u32>(text: BoundedVec<u8, L>, valid: bool) -> (Value, bool) {
-    let mut len = 0;
-    let mut fraction = false;
-    for i in 0..L {
-        let b = text.get_unchecked(i);
-        if (i < text.len()) & (!fraction | (b != 48)) { len = i + 1; }
-        fraction = fraction | (b == 46);
-    }
-    mantissa(text, len, false, valid)
-}
-
 fn mantissa<let L: u32>(
     text: BoundedVec<u8, L>, len: u32, integer: bool, mut valid: bool,
 ) -> (Value, bool) {
@@ -131,10 +112,29 @@ fn mantissa<let L: u32>(
     (if valid { v } else { zero() }, valid)
 }
 
+comptime fn powers<let N: u32>() -> [Field; N] {
+    let mut out = [1; N];
+    for i in 1..N { out[i] = out[i - 1] * 10; }
+    out
+}
+
+// The powers of ten below 2^128, and the largest magnitude that keeps each
+// product within 2^127. That bound holds for either sign, as no positive
+// power of ten divides 2^127.
+global POWERS: [u128; 39] = comptime {
+    let field = powers::<39>();
+    let mut out: [u128; 39] = [1; 39];
+    for i in 0..39 { out[i] = field[i] as u128; }
+    out
+};
+global LIMITS: [u128; 39] = comptime {
+    let mut out: [u128; 39] = [0x80000000000000000000000000000000; 39];
+    for i in 1..39 { out[i] = 0x80000000000000000000000000000000 / powers::<39>()[i] as u128; }
+    out
+};
+
 fn power(scale: u32) -> u128 {
-    let mut factors: [u128; 39] = [1; 39];
-    for i in 1..39 { factors[i] = factors[i - 1] * 10; }
-    if scale <= 38 { factors[scale] } else { 0 }
+    if scale <= 38 { POWERS[scale] } else { 0 }
 }
 
 pub(crate) fn truncate(mut x: Value) -> Value {
@@ -161,33 +161,39 @@ pub(crate) fn unary(mut x: Value, op: u8) -> (Value, bool) {
     (x, !fits(x))
 }
 
-global MAX: u128 = 0xffffffffffffffffffffffffffffffff;
+// The magnitude at a scale larger by k, and whether it leaves 2^127.
+fn scaled(magnitude: u128, k: u32) -> (u128, bool) {
+    let i = if k <= 38 { k } else { 38 };
+    let lost = (magnitude != 0) & ((k > 38) | (magnitude > LIMITS[i]));
+    ((if lost { 0 } else { magnitude }) * POWERS[i], lost)
+}
 
+// The product, and whether it leaves 2^127. Two factors of more than 64
+// bits always do. Otherwise the product is below 2^192.
 fn product(a: u128, b: u128) -> (u128, bool) {
-    let overflow = (b == 0) | (a > MAX / (if b == 0 { 1 } else { b }));
-    ((if overflow { 0 } else { a }) * b, overflow)
+    let short = (a < 0x10000000000000000) | (b < 0x10000000000000000);
+    let value = if short { a as Field * b as Field } else { 0 };
+    let lost = !short | crate::term::bounded_lt::<240>(0x80000000000000000000000000000000, value);
+    ((if lost { 0 } else { value }) as u128, lost)
 }
 
 fn align(x: Value, y: Value) -> (u32, u128, u128, bool, bool) {
     let scale = if x.scale >= y.scale { x.scale } else { y.scale };
-    let (a, bad_a) = product(x.magnitude, power(scale - x.scale));
-    let (b, bad_b) = product(y.magnitude, power(scale - y.scale));
+    let (a, bad_a) = scaled(x.magnitude, scale - x.scale);
+    let (b, bad_b) = scaled(y.magnitude, scale - y.scale);
     (scale, a, b, bad_a, bad_b)
 }
 
-// Report signed alignment failure for the checked arithmetic fast path.
-// The promoted operands can still be exact. Only one magnitude can be
-// scaled up, so any nonzero product beyond u128 strictly exceeds the
-// other (signed, unscaled) magnitude. Zero stays zero at every scale.
-pub(crate) fn compare(x: Value, y: Value, op: u8) -> (bool, bool) {
+// Only one magnitude can be scaled up. A product beyond 2^127 strictly
+// exceeds the other magnitude, so a comparison needs no wider integer.
+pub(crate) fn compare(x: Value, y: Value, op: u8) -> bool {
     let (_, a, b, bad_a, bad_b) = align(x, y);
-    let overflow = bad_a | bad_b | (a > limit(x.negative)) | (b > limit(y.negative));
-    let a = if bad_a & (x.magnitude != 0) { MAX } else { a };
-    let b = if bad_b & (y.magnitude != 0) { MAX } else { b };
-    let eq = (a == b) & (x.negative == y.negative);
+    let eq = !bad_a & !bad_b & (a == b) & (x.negative == y.negative);
+    let above = bad_a | (!bad_b & (a > b));
+    let below = bad_b | (!bad_a & (a < b));
     let lt = if x.negative != y.negative { x.negative }
-        else if x.negative { a > b } else { a < b };
-    (crate::expr_compare::relation(eq, lt, !eq & !lt, op), overflow)
+        else if x.negative { above } else { below };
+    crate::expr_compare::relation(eq, lt, !eq & !lt, op)
 }
 
 #[test]
@@ -197,38 +203,32 @@ fn ordered_decimal_alignment_keeps_exact_digits() {
     a.scale = 1;
     let mut b = zero();
     b.magnitude = a.magnitude / 10 + 1;
-    let (less, overflow) = compare(a, b, crate::expr_compare::LT);
-    assert(less & overflow);
-    assert(!compare(a, b, crate::expr_compare::EQ).0);
+    assert(compare(a, b, crate::expr_compare::LT));
+    assert(!compare(a, b, crate::expr_compare::EQ));
     b.magnitude = a.magnitude;
-    assert(compare(b, a, crate::expr_compare::GT).0);
-    assert(compare(a, b, crate::expr_compare::LT).0);
+    assert(compare(b, a, crate::expr_compare::GT));
+    assert(compare(a, b, crate::expr_compare::LT));
     a.negative = true;
     b.negative = true;
-    assert(compare(b, a, crate::expr_compare::LT).0);
+    assert(compare(b, a, crate::expr_compare::LT));
     a.scale = 39;
-    assert(compare(b, a, crate::expr_compare::LT).0);
-    assert(compare(a, b, crate::expr_compare::GT).0);
-    assert(compare(a, zero(), crate::expr_compare::LT).0);
+    assert(compare(b, a, crate::expr_compare::LT));
+    assert(compare(a, b, crate::expr_compare::GT));
+    assert(compare(a, zero(), crate::expr_compare::LT));
     a.negative = false;
     a.magnitude = 0;
-    assert(compare(zero(), a, crate::expr_compare::EQ).0);
-    assert(compare(a, zero(), crate::expr_compare::EQ).0);
+    assert(compare(zero(), a, crate::expr_compare::EQ));
+    assert(compare(a, zero(), crate::expr_compare::EQ));
 }
 
+// Both integers must stay in range at the common scale.
 fn sum(x: Value, y: Value, subtract: bool) -> (Value, bool) {
     let (scale, a, b, bad_a, bad_b) = align(x, y);
-    // On addition, the substrate permits cancellation after an alignment
-    // overflow and a zero coarse operand at any scale. Subtraction is strict.
-    let mut overflow = (bad_a & (subtract | (x.magnitude != 0)))
-        | (bad_b & (subtract | (y.magnitude != 0)));
-    if subtract {
-        overflow = overflow | (a > limit(x.negative)) | (b > limit(y.negative));
-    }
+    let mut overflow = bad_a | bad_b | (a > limit(x.negative)) | (b > limit(y.negative));
     let same = x.negative == (y.negative ^ subtract);
     let negative = if a >= b { x.negative } else { y.negative ^ subtract };
     let magnitude = if same {
-        overflow = overflow | (a > MAX - b);
+        overflow = overflow | (a > limit(true) - b);
         (if overflow { 0 } else { a }) + b
     } else if a >= b { a - b } else { b - a };
     (Value {
@@ -236,35 +236,108 @@ fn sum(x: Value, y: Value, subtract: bool) -> (Value, bool) {
     }, overflow)
 }
 
-// Start at one fractional place. A terminating quotient keeps its first
-// exact scale, otherwise round halves away from zero at scale eighteen.
-fn divide(x: Value, y: Value) -> (Value, bool) {
-    let mut result = zero();
-    // Keep the substitution for the constrained division safe, but
-    // propagate an invalid denominator even when the numerator is zero.
-    let mut overflow = y.magnitude == 0;
-    let mut finished = false;
-    for i in 1..19 {
-        let left = i + y.scale;
-        let positive = left >= x.scale;
-        let diff = if positive { left - x.scale } else { x.scale - left };
-        let factor = power(diff);
-        let (n, bad_n) = product(x.magnitude, if positive { factor } else { 1 });
-        let (d, bad_d) = product(y.magnitude, if positive { 1 } else { factor });
-        let safe = if d == 0 { 1 } else { d };
-        let remainder = n % safe;
-        if !finished {
-            overflow = overflow | bad_n | bad_d;
-            if (remainder == 0) | (i == 18) {
-                let magnitude = n / safe + (remainder >= safe - remainder) as u128;
-                result = Value {
-                    integer: false, negative: (x.negative ^ y.negative) & (magnitude != 0),
-                    magnitude, scale: i,
-                };
-                overflow = overflow | (magnitude > limit(false));
-                finished = true;
-            }
+// Ten to the power of at most 76, exactly in the field and modulo 2^128.
+global SHIFTS: [Field; 77] = comptime { powers::<77>() };
+global LOW_SHIFTS: [u128; 77] = comptime {
+    let mut out: [u128; 77] = [1; 77];
+    for i in 1..77 { out[i] = out[i - 1].wrapping_mul(10); }
+    out
+};
+
+struct Quotient {
+    lost: bool,
+    scale: u32,
+    quotient: u128,
+    remainder: u128,
+}
+
+// Schoolbook division of a * 10^shift by d, digit by digit.
+unconstrained fn long_division(a: u128, shift: u32, d: u128) -> (u128, u128, bool) {
+    let mut quotient = a / d;
+    let mut remainder = a % d;
+    let mut lost = false;
+    for _ in 0..shift {
+        let mut digit: u128 = 0;
+        let mut rest: u128 = 0;
+        // 10 * remainder can exceed 128 bits. Add it up below d.
+        for _ in 0..10 {
+            if rest >= d - remainder { rest = rest - (d - remainder); digit = digit + 1; }
+            else { rest = rest + remainder; }
         }
+        remainder = rest;
+        lost = lost | (quotient > (limit(true) - digit) / 10);
+        quotient = if lost { 0 } else { quotient * 10 + digit };
+    }
+    (quotient, remainder, lost)
+}
+
+unconstrained fn quotient_hint(x: Value, y: Value, d: u128) -> Quotient {
+    let mut out = Quotient { lost: true, scale: 1, quotient: 0, remainder: 0 };
+    let mut found = false;
+    for s in 1..19 {
+        if !found {
+            let up = y.scale + s;
+            let (a, exact, shift) = if up >= x.scale { (x.magnitude, true, up - x.scale) }
+                else { (tail(x.magnitude, x.scale - up).0, tail(x.magnitude, x.scale - up).1 == 0, 0) };
+            let (quotient, remainder, lost) = if shift > 76 { (0, 0, x.magnitude != 0) }
+                else { long_division(a, shift, d) };
+            // Beyond 2^127 no larger scale can help.
+            found = (exact & (remainder == 0)) | (s == 18) | lost;
+            out = Quotient { lost, scale: s, quotient, remainder };
+        }
+    }
+    // Zero has the least scale for every divisor.
+    if x.magnitude == 0 { out = Quotient { lost: false, scale: 1, quotient: 0, remainder: 0 }; }
+    out
+}
+
+// The magnitude without its last k digits, and those digits.
+pub(crate) fn tail(magnitude: u128, k: u32) -> (u128, u128) {
+    let divisor = power(k);
+    if divisor == 0 { (0, magnitude) } else { (magnitude / divisor, magnitude % divisor) }
+}
+
+// The quotient at the least scale from 1 to 18 that is exact, or else at 18,
+// rounded half away from zero. Only the operands and the quotient have a
+// range, never the scaled numerator.
+fn divide(x: Value, y: Value) -> (Value, bool) {
+    // Keep the division safe, but propagate a zero divisor.
+    let d = if y.magnitude == 0 { 1 } else { y.magnitude };
+    // Safety: every quotient is checked below. A claim that it is out of
+    // range can only refuse a value or repeat the error of an operand.
+    let hint = unsafe { quotient_hint(x, y, d) };
+    let mut result = zero();
+    let mut overflow = (y.magnitude == 0) | hint.lost;
+    if !overflow {
+        let s = hint.scale;
+        assert((s >= 1) & (s <= 18), "quotient scale");
+        let up = y.scale + s;
+        let grows = up >= x.scale;
+        let k = if grows { 0 } else { x.scale - up };
+        // Split off the digits of the numerator below the last place.
+        let (a, cut) = tail(x.magnitude, k);
+        let q = hint.quotient;
+        let r = hint.remainder;
+        assert(r < d, "quotient remainder");
+        // Zero needs no shift, and its own scale can be of any size.
+        let shift = if grows & (a != 0) { up - x.scale } else { 0 };
+        assert(shift <= 76, "quotient shift");
+        // Both sides are below 2^380. They agree if they agree modulo the
+        // field and modulo 2^128, which have a larger product.
+        assert(a as Field * SHIFTS[shift] == q as Field * d as Field + r as Field, "quotient");
+        assert(a.wrapping_mul(LOW_SHIFTS[shift]) == q.wrapping_mul(d).wrapping_add(r), "quotient");
+        let exact = (r == 0) & (cut == 0);
+        assert(if exact { (s == 1) | (q % 10 != 0) } else { s == 18 }, "quotient scale");
+        // At least half of the divisor remains. The digits that were split
+        // off decide only if one half of a unit is missing.
+        let gap = d - r;
+        let half = power(k) / 2;
+        let round = (r >= gap) | ((r + 1 == gap) & (cut >= half) & (half != 0));
+        let magnitude = q + round as u128;
+        result = Value {
+            integer: false, negative: (x.negative ^ y.negative) & (magnitude != 0), magnitude, scale: s,
+        };
+        overflow = !fits(result);
     }
     (result, overflow)
 }
@@ -284,7 +357,7 @@ pub(crate) fn binary(x: Value, y: Value, op: u8) -> (Value, bool) {
             (Value {
                 integer: x.integer & y.integer, negative: (x.negative ^ y.negative) & (magnitude != 0),
                 magnitude, scale: x.scale + y.scale,
-            }, failed & (y.magnitude != 0))
+            }, failed)
         } else { divide(x, y) };
     (v, overflow | !fits(v))
 }

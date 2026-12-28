@@ -1,5 +1,6 @@
-//! Live programs for numbers and instants outside a range. Each program
-//! accepts the honest witness and refuses the answer of a different reading.
+//! Live programs for comparisons, truth values, and numbers and instants
+//! outside a range. Each program accepts the honest witness and refuses the
+//! answer of a different reading.
 #[path = "support/authenticated.rs"]
 mod authenticated;
 #[path = "support/fixture.rs"]
@@ -16,7 +17,7 @@ use sparq_zk_query::{
     credential::{Credential, SuiteEncoder},
     interp::{evaluate, Cell, EncodeTerm, ResultValue, Trace},
     lower::lower,
-    plan::Plan,
+    plan::{Plan, Var},
     witness::prover_toml_suite_fixture,
 };
 
@@ -40,17 +41,26 @@ fn data(objects: &[&Term]) -> String {
     objects.iter().enumerate().map(triple).collect()
 }
 
+/// A released row has no comparison keys.
+fn released(mut cell: Cell) -> Cell {
+    cell.key_class = 0;
+    cell.key = [0; 32];
+    cell
+}
+
 /// Replace every occurrence of one cell in the tables and in the answer.
 fn replace(trace: &mut Trace, from: Cell, to: Cell) {
     let ResultValue::Select { rows, .. } = &mut trace.result else {
         panic!("SELECT program")
     };
-    let tables = trace.tables.iter_mut().flat_map(|t| &mut t.rows);
+    let tables = trace.tables.iter_mut().map(|t| (&mut t.rows, to));
     let mut found = false;
-    for cell in tables.chain(rows).flat_map(|row| row.iter_mut()) {
-        if cell.bound && cell.same_term(from) {
-            *cell = to;
-            found = true;
+    for (rows, to) in tables.chain([(rows, released(to))]) {
+        for cell in rows.iter_mut().flat_map(|row| row.iter_mut()) {
+            if cell.bound && cell.same_term(from) {
+                *cell = to;
+                found = true;
+            }
         }
     }
     assert!(found, "the trace has no such term");
@@ -115,6 +125,67 @@ impl Program {
         );
     }
 
+    /// The BIND of `?r` gives a boolean or, for an error, no value. Neither of
+    /// the two other results is accepted. A query must not select the operands
+    /// too, since the verifier then evaluates the BIND itself.
+    fn reads(&self, objects: &[&Term], expected: Option<bool>) {
+        let (credential, trace) = self.trace(objects);
+        let cell = |value: Option<bool>| {
+            let term = |v: bool| SuiteEncoder.encode(&Literal::from(v).into()).unwrap();
+            value.map_or(Cell::default(), term)
+        };
+        for result in [expected, None, Some(true), Some(false)] {
+            let mut trace = trace.clone();
+            let mut found = false;
+            let nodes = self.plan.nodes().iter().map(|n| &n.output.variables);
+            let names = self.plan.variable_names();
+            let column = |v: &[Var]| v.iter().position(|&v| names[v as usize] == "r");
+            let tables = trace.tables.iter_mut().zip(nodes);
+            let tables = tables.map(|(t, v)| (&mut t.rows, column(v), cell(result)));
+            let ResultValue::Select { variables, rows } = &mut trace.result else {
+                panic!("SELECT program")
+            };
+            let answer = variables.iter().position(|v| v == "r");
+            let answer = [(rows, answer, released(cell(result)))];
+            for (rows, column, value) in tables.chain(answer) {
+                let Some(column) = column else { continue };
+                for row in rows {
+                    let same = row[column].same_term(cell(expected));
+                    assert!(same, "{} {objects:?} {expected:?}", self.query);
+                    row[column] = value;
+                    found = true;
+                }
+            }
+            assert!(found, "no result");
+            let input = self.input(&credential, &trace);
+            let run = self.prover.execute(&input, "result");
+            assert_eq!(
+                run.is_ok(),
+                result == expected,
+                "{} {objects:?} {result:?}: {:?}",
+                self.query,
+                run.err()
+            );
+        }
+    }
+
+    /// The honest witness is accepted. The rows that the query gives the other
+    /// objects are refused with the actual ones in their place.
+    fn separates(&self, actual: &[&Term], other: &[&Term]) {
+        let (credential, honest) = self.trace(actual);
+        self.prover
+            .execute(&self.input(&credential, &honest), "honest")
+            .unwrap_or_else(|e| panic!("{} {actual:?}: {e}", self.query));
+        let (_, mut trace) = self.trace(other);
+        for (from, to) in other.iter().zip(actual).filter(|(a, b)| a != b) {
+            let cell = |term| SuiteEncoder.encode(term).unwrap();
+            replace(&mut trace, cell(from), cell(to));
+        }
+        assert_ne!(trace.result, honest.result, "{}", self.query);
+        let altered = self.input(&credential, &trace);
+        assert_execution_refused(&self.prover, &altered, "altered", "");
+    }
+
     /// A witness cannot answer as if an unsupported value were malformed.
     fn refuses(&self, valid: &Term, malformed: &Term, other: &[&Term], diagnostic: &str) {
         let objects = |first| [&[first], other].concat();
@@ -124,7 +195,7 @@ impl Program {
         let cells = credential.cells(0).unwrap();
         assert!(matches!(
             evaluate(&self.plan, std::slice::from_ref(&cells), &SuiteEncoder),
-            Err(sparq_zk_query::Error::Capacity(_))
+            Err(sparq_zk_query::Error::Capacity(_) | sparq_zk_query::Error::Unsupported(_))
         ));
         let cell = |term| SuiteEncoder.encode(term).unwrap();
         let actual = cells
@@ -137,6 +208,100 @@ impl Program {
         let input = self.input(&credential, &trace);
         assert_execution_refused(&self.prover, &input, "forged", diagnostic);
     }
+}
+
+fn text(value: &str) -> Term {
+    Literal::new_simple_literal(value).into()
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn different_kinds_of_values_differ() {
+    let Some(gate) = support::gate("different_kinds_of_values_differ", &["nargo", "bb"]) else {
+        return;
+    };
+    let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(?x != \"abc\" AS ?r) }");
+    program.reads(&[&typed("1", "integer")], Some(true));
+    program.reads(&[&text("abc")], Some(false));
+    // A literal without a value differs only from itself.
+    program.reads(&[&typed("x", "integer")], None);
+    program.reads(&[&text("ab\u{fffe}")], None);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn a_missing_timezone_is_utc() {
+    let Some(gate) = support::gate("a_missing_timezone_is_utc", &["nargo", "bb"]) else {
+        return;
+    };
+    let program = Program::new(
+        "SELECT ?r { ?s <urn:p> ?x BIND(?x >= \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> AS ?r) }",
+    );
+    program.reads(&[&typed("2024-01-01T00:00:00", "dateTime")], Some(true));
+    program.reads(&[&typed("2023-12-31T23:59:59", "dateTime")], Some(false));
+    program.reads(&[&typed("2024-01-01", "date")], None);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn columns_compare_by_the_operator_table() {
+    let Some(gate) = support::gate("columns_compare_by_the_operator_table", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program =
+        Program::new("SELECT ?r { <urn:s0> <urn:p> ?x . <urn:s1> <urn:p> ?y BIND(?x < ?y AS ?r) }");
+    program.reads(
+        &[
+            &typed("2024-01-01T00:00:00", "dateTime"),
+            &typed("2024-01-01T00:00:00.0001Z", "dateTime"),
+        ],
+        Some(true),
+    );
+    program.reads(&[&text("b"), &text("a")], Some(false));
+    program.reads(&[&typed("1", "integer"), &text("a")], None);
+    program.reads(&[&text("a"), &text("b\0")], None);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn an_optional_condition_compares_by_the_operator_table() {
+    let Some(gate) = support::gate(
+        "an_optional_condition_compares_by_the_operator_table",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let program = Program::new(
+        "SELECT ?x ?y { <urn:s0> <urn:p> ?x OPTIONAL { <urn:s1> <urn:p> ?y FILTER(?x != \"b\") } }",
+    );
+    let y = text("y");
+    program.separates(&[&text("a\u{fffe}"), &y], &[&text("a"), &y]);
+    program.separates(&[&typed("1", "integer"), &y], &[&typed("x", "integer"), &y]);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn only_some_literals_have_a_truth_value() {
+    let Some(gate) = support::gate("only_some_literals_have_a_truth_value", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(!(?x && true) AS ?r) }");
+    program.reads(&[&text("a")], Some(false));
+    program.reads(&[&typed("x", "boolean")], None);
+    program.reads(&[&text("\u{ffff}")], None);
+    program.refuses(
+        &typed("0.0000000000000000001", "decimal"),
+        &typed("0.000000000000000000x", "decimal"),
+        &[],
+        "effective Boolean value without a key",
+    );
+    support::complete(gate);
 }
 
 #[test]
@@ -249,6 +414,143 @@ fn a_date_outside_the_timeline_has_no_position() {
         &typed(&FAR.replace("01-01", "13-01"), "date"),
         &[&near],
         "calendar range",
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn quotients_are_canonical_or_refused() {
+    let Some(gate) = support::gate("quotients_are_canonical_or_refused", &["nargo", "bb"]) else {
+        return;
+    };
+    let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(?x / 3 AS ?r) }");
+    for (value, datatype, result, other) in [
+        ("6", "integer", "2.0", "2"),
+        (
+            "-10",
+            "integer",
+            "-3.333333333333333333",
+            "-3.333333333333333334",
+        ),
+        ("3e3", "double", "1.0E3", "1000"),
+    ] {
+        let of = if datatype == "integer" {
+            "decimal"
+        } else {
+            datatype
+        };
+        program.exact(
+            &[&typed(value, datatype)],
+            &typed(result, of),
+            &typed(other, of),
+        );
+    }
+    // The quotient has 18 fractional digits.
+    let large = "1000000000000000000000";
+    program.refuses(
+        &typed(large, "integer"),
+        &typed(&large.replace('1', "x"), "integer"),
+        &[],
+        "exact number range",
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn casts_read_the_exact_value_of_their_sources() {
+    let Some(gate) = support::gate(
+        "casts_read_the_exact_value_of_their_sources",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let cast = |name| format!("BIND(<http://www.w3.org/2001/XMLSchema#{name}>(?x) AS ?{name})");
+    let program = Program::new(&format!(
+        "SELECT ?decimal ?float ?string {{ ?s <urn:p> ?x {} {} {} }}",
+        cast("decimal"),
+        cast("float"),
+        cast("string")
+    ));
+    let float = typed("1.1", "float");
+    program.exact(
+        &[&float],
+        &typed("1.10000002384185791", "decimal"),
+        &typed("1.1", "decimal"),
+    );
+    // A tie between two floats goes to the even one.
+    let tie = typed("1.000000059604644775390625", "double");
+    program.exact(
+        &[&tie],
+        &typed("1.0E0", "float"),
+        &typed("1.0000001E0", "float"),
+    );
+    program.exact(
+        &[&typed("1e6", "double")],
+        &Literal::new_simple_literal("1.0E6").into(),
+        &Literal::new_simple_literal("1000000").into(),
+    );
+    // A date and an invalid number have no cast.
+    let string: Term = Literal::new_simple_literal("5").into();
+    program.separates(&[&typed("2024-02-28", "date")], &[&string]);
+    program.separates(&[&typed(" 5", "integer")], &[&typed("5", "integer")]);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn calendar_functions_read_a_date_time() {
+    let Some(gate) = support::gate("calendar_functions_read_a_date_time", &["nargo", "bb"]) else {
+        return;
+    };
+    let program =
+        Program::new("SELECT ?d ?s { ?a <urn:p> ?x BIND(DAY(?x) AS ?d) BIND(SECONDS(?x) AS ?s) }");
+    let midnight = typed("2024-02-28T24:00:00Z", "dateTime");
+    program.exact(
+        &[&midnight],
+        &typed("29", "integer"),
+        &typed("28", "integer"),
+    );
+    program.exact(
+        &[&midnight],
+        &typed("0.0", "decimal"),
+        &typed("0", "decimal"),
+    );
+    // 24:00:00.1 is not a time.
+    program.separates(
+        &[&typed("2024-02-28T24:00:00.1Z", "dateTime")],
+        &[&typed("2024-02-28T00:00:00.1Z", "dateTime")],
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn string_functions_have_the_errors_of_sparql() {
+    let Some(gate) = support::gate(
+        "string_functions_have_the_errors_of_sparql",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    // A datatype of language-tagged strings, and a pattern that matches the
+    // empty string.
+    for call in [
+        "STRDT(?x, <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>)",
+        "REPLACE(?x, \"z*\", \"-\")",
+    ] {
+        let program = Program::new(&format!(
+            "SELECT ?r {{ ?s <urn:p> ?x BIND({call} AS ?e) BIND(BOUND(?e) AS ?r) }}"
+        ));
+        program.reads(&[&Literal::new_simple_literal("a").into()], Some(false));
+    }
+    // A string has a length even when XSD does not allow its characters.
+    let program = Program::new("SELECT ?n { ?s <urn:p> ?x BIND(STRLEN(?x) AS ?n) }");
+    program.exact(
+        &[&Literal::new_simple_literal("a\u{fffe}").into()],
+        &typed("2", "integer"),
+        &typed("1", "integer"),
     );
     support::complete(gate);
 }

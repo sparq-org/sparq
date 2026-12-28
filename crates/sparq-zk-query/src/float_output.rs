@@ -1,4 +1,4 @@
-//! Exact public scale factors for shortest-round-trip IEEE serialization.
+//! Exact public scale factors for the canonical serialization of IEEE values.
 //!
 //! Write the value as 4m * 2^(e-54) with m the 53-bit significand and
 //! e the unbiased exponent. Its two midpoints have the same scale. For
@@ -73,8 +73,9 @@ pub(crate) fn digest() -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_substrate::numeric::Num;
 
-    fn shortest(bits: u64, single: bool) -> String {
+    fn canonical(bits: u64, single: bool) -> (String, i32) {
         let (precision, bias, shift) = if single { (23, 127, 29) } else { (52, 1023, 0) };
         let exp = (bits >> precision) as i32;
         let fraction = bits & ((1 << precision) - 1);
@@ -92,20 +93,18 @@ mod tests {
         let centre = mul(8 * mantissa).0;
         for digits in (0..=19).rev() {
             let unit = 10u128.pow(digits);
-            let left = lo.div_ceil(unit);
-            let right = hi / unit;
-            if left <= right {
-                let n = (centre / unit).div_ceil(2).clamp(left, right).to_string();
+            let near = (centre / unit).div_ceil(2);
+            if (lo.div_ceil(unit)..=hi / unit).contains(&near) {
+                let n = near.to_string();
                 let e = (tag / 2) as i32 - 325 + digits as i32 + n.len() as i32 - 1;
-                let dot = if n.len() > 1 { "." } else { "" };
-                return format!("{}{dot}{}E{e}", &n[..1], &n[1..]);
+                return (n.trim_end_matches('0').to_owned(), e);
             }
         }
         panic!("no integer in the rounding interval");
     }
 
     #[test]
-    fn midpoint_intervals_recover_rust_shortest_mantissas() {
+    fn midpoint_intervals_recover_the_canonical_digits() {
         for single in [false, true] {
             let (end, precision) = if single { (255u64, 23) } else { (2047u64, 52) };
             let mask = (1 << precision) - 1;
@@ -117,12 +116,13 @@ mod tests {
                     if bits == 0 {
                         continue;
                     }
-                    let expected = if single {
-                        format!("{:E}", f32::from_bits(bits as u32))
+                    let value = if single {
+                        Num::Float(f32::from_bits(bits as u32))
                     } else {
-                        format!("{:E}", f64::from_bits(bits))
+                        Num::Double(f64::from_bits(bits))
                     };
-                    assert_eq!(shortest(bits, single), expected, "bits={bits:x}");
+                    let expected = crate::numeric::significant(value);
+                    assert_eq!(canonical(bits, single), expected, "bits={bits:x}");
                 }
             }
         }

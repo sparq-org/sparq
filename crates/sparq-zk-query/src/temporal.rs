@@ -28,6 +28,26 @@ pub(crate) fn place<'a>(
     }
 }
 
+/// The order of two well-formed values of one family by their instants. A
+/// missing timezone is UTC.
+pub(crate) fn order(a: &Literal, b: &Literal) -> Result<std::cmp::Ordering, Error> {
+    if a == b {
+        return Ok(std::cmp::Ordering::Equal);
+    }
+    let [x, y] = [a, b].map(|l| {
+        let text = l.value();
+        let sign = text.len().checked_sub(6).map(|i| text.as_bytes()[i]);
+        // A date without a zone has a sign there, but no colon.
+        let zoned = text.ends_with('Z') || matches!(sign, Some(b'+' | b'-')) && text.contains(':');
+        format!("{text}{}", if zoned { "" } else { "Z" })
+    });
+    let place = |text, l: &Literal| place(text, l.datatype().as_str());
+    let order = place(&x, a)?
+        .zip(place(&y, b)?)
+        .and_then(|(x, y)| x.compare(y));
+    Ok(order.expect("well-formed calendar literals"))
+}
+
 /// Whether a literal belongs to its calendar datatype, whatever its year.
 /// The Gregorian calendar repeats after 400 years, so check a short year
 /// with the same leap status.

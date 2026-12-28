@@ -760,10 +760,9 @@ mod literal_tests {
             .encode(&zero.into())
             .unwrap()
             .key;
-        let expr = include_str!("../../../zk/noir-query/core/src/ops_core_expr.nr");
         let numeric = include_str!("../../../zk/noir-query/core/src/ops_closed_numeric.nr");
         let tests = include_str!("../../../zk/noir-query/core/src/ops_core_tests.nr");
-        let prefix = noir_field(expr, "let prefix: Field = cell.key_class as Field * ");
+        let prefix = noir_field(numeric, "pub global PREFIX:Field=");
         let bias = noir_field(numeric, "pub global OFFSET:Field=");
         let zero = field(expected).unwrap();
         assert_eq!(zero, prefix + bias);

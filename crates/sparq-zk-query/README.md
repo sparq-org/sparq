@@ -23,10 +23,11 @@ Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/refe
 Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering any authenticated witness. It fixes the statement's result digest. For a graph it returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 128 pairs. Approve the plan with a custom bucket policy.
 
 OPTIONAL with EXISTS or NOT EXISTS keeps every passing merge or falls back once. BIND preserves signed numeric terms and leaves errors unbound.
-Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Temporal ordering checks both date and dateTime keys and returns an expression error for mixed pairs. Identity uses RDF term encoding.
+Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Dates and dateTimes compare by instant, and one without a timezone counts as UTC. Ordering a date against a dateTime is an expression error. Identity uses RDF term encoding.
 Exact numbers never round to a double: see [the differences from the engine](../../skills/zk-query-proofs/references/noir-expressions.md#differences-from-the-engine).
-Equality promotes numbers and compares language strings by text and tag. Comparing a plain string with a number, date or boolean raises an expression error in FILTER, IN and released expressions.
-For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error.
+Equality promotes numbers and compares language strings by text and tag. Values of two kinds, such as a string and a number, are unequal, and ordering them is an expression error.
+For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. So does an `xsd:string` that contains U+0000, U+FFFE or U+FFFF.
+Invalid literals and language-tagged strings have no effective boolean value.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
 Present one suite in holder order. Each default graph needs one VerifiableCredential root with one issuer IRI and at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.

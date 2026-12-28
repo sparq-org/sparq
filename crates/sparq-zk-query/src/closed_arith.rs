@@ -88,7 +88,7 @@ impl Integer {
         else {
             return;
         };
-        let Ok(Operand::Number(n)) = self.evaluate(&[], &[], &params) else {
+        let Ok(Operand::Number(n)) = self.evaluate(&[], &[], &params, None) else {
             return;
         };
         let magnitude = Fr::from(n.unsigned_abs());
@@ -122,6 +122,7 @@ impl Integer {
         vars: &[Var],
         row: &[Cell],
         params: &[Option<Cell>],
+        terms: Option<&crate::lexical::Terms>,
     ) -> Result<Operand, Error> {
         Ok(match self {
             Self::Term(s) => {
@@ -141,12 +142,17 @@ impl Integer {
                 if c.key_class == key_class::DOUBLE {
                     return Err(Error::Unsupported("floating-point arithmetic".into()));
                 }
-                if c.identity_only() {
-                    return Ok(Operand::NonNumeric);
-                }
                 let integer = INTEGER_DATATYPES.contains(&c.dt);
-                if c.key_class != key_class::DECIMAL || !(integer || c.dt == *DECIMAL_DATATYPE) {
-                    return Ok(Operand::Error);
+                let number = integer || c.dt == *DECIMAL_DATATYPE;
+                if c.kind != 3 || c.key_class != key_class::DECIMAL || !number {
+                    // The key does not always show whether a literal has a value.
+                    let distinct = c.kind != 3
+                        || crate::value::distinct_from_numbers(&*crate::interp::spelled(c, terms)?);
+                    return Ok(if distinct {
+                        Operand::NonNumeric
+                    } else {
+                        Operand::Error
+                    });
                 }
                 let mut key = c.key;
                 if key[0] != 0 || key[1] != 1 {
@@ -162,8 +168,8 @@ impl Integer {
                 Operand::Number(n)
             }
             Self::Add(a, b) | Self::Subtract(a, b) | Self::Multiply(a, b) => {
-                let a = a.evaluate(vars, row, params)?;
-                let b = b.evaluate(vars, row, params)?;
+                let a = a.evaluate(vars, row, params, terms)?;
+                let b = b.evaluate(vars, row, params, terms)?;
                 let (Operand::Number(a), Operand::Number(b)) = (a, b) else {
                     return Ok(Operand::Error);
                 };
@@ -218,9 +224,10 @@ impl Comparison {
         vars: &[Var],
         row: &[Cell],
         params: &[Option<Cell>],
+        terms: Option<&crate::lexical::Terms>,
     ) -> Result<(bool, bool), Error> {
-        let a = self.left.evaluate(vars, row, params)?;
-        let b = self.right.evaluate(vars, row, params)?;
+        let a = self.left.evaluate(vars, row, params, terms)?;
+        let b = self.right.evaluate(vars, row, params, terms)?;
         let (a, b) = match (a, b) {
             (Operand::Number(a), Operand::Number(b)) => (a, b),
             (Operand::NonNumeric, Operand::Number(_))

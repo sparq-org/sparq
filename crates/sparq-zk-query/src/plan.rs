@@ -171,6 +171,117 @@ pub enum Expr {
     },
 }
 
+/// What an expression reads of an operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Term,
+    Truth,
+    Equality,
+    Order,
+}
+
+impl Reads {
+    fn comparison(op: Compare) -> Self {
+        if op == Compare::Equal {
+            Self::Equality
+        } else {
+            Self::Order
+        }
+    }
+}
+
+struct Marks<'a> {
+    plan: &'a Plan,
+    ids: Vec<ParameterId>,
+}
+
+impl Marks<'_> {
+    // A FILTER drops an error and a false alike. There, the equality of a
+    // string without a value and another literal needs no mark. A negation, a
+    // conditional or a bound result shows the error.
+    fn constant(&mut self, id: ParameterId, reads: Reads, visible: bool) {
+        let Parameter::Term(oxrdf::Term::Literal(literal)) = &self.plan.parameters[id as usize]
+        else {
+            return;
+        };
+        let read = match reads {
+            Reads::Term => false,
+            Reads::Order => true,
+            Reads::Truth => crate::value::ill_typed_string(literal),
+            Reads::Equality => visible || !crate::value::ill_typed_string(literal),
+        };
+        if read && crate::value::marked(literal) {
+            self.ids.push(id);
+        }
+    }
+
+    fn expression(&mut self, e: &Expr, reads: Reads, visible: bool) {
+        match e {
+            Expr::Term(Slot::Parameter(id)) => self.constant(*id, reads, visible),
+            Expr::Term(Slot::Variable(_)) => {}
+            Expr::Compare(op, a, b) => {
+                // A nested result shows its own errors.
+                self.operand(a, Reads::comparison(*op), visible);
+                self.operand(b, Reads::comparison(*op), visible);
+            }
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.expression(a, Reads::Truth, visible);
+                self.expression(b, Reads::Truth, visible);
+            }
+            Expr::Not(a) => self.expression(a, Reads::Truth, true),
+            Expr::In(value, list) => {
+                for e in std::iter::once(&**value).chain(list) {
+                    self.operand(e, Reads::Equality, visible);
+                }
+            }
+            Expr::InList { value, start, .. } => {
+                self.operand(value, Reads::Equality, visible);
+                for id in *start..*start + IN_CAPACITY as u32 {
+                    self.constant(id, Reads::Equality, visible);
+                }
+            }
+            Expr::Call(op, args) => {
+                for (i, e) in args.iter().enumerate() {
+                    let reads = match op {
+                        TermOp::If if i == 0 => Reads::Truth,
+                        TermOp::If | TermOp::Coalesce => reads,
+                        _ => Reads::Term,
+                    };
+                    self.expression(e, reads, true);
+                }
+            }
+        }
+    }
+
+    fn operand(&mut self, e: &Expr, reads: Reads, visible: bool) {
+        self.expression(e, reads, visible || !matches!(e, Expr::Term(_)));
+    }
+
+    fn predicate(&mut self, p: &crate::plan_closed::Predicate, visible: bool) {
+        use crate::{closed_arith::Integer, plan_closed::Predicate as P};
+        match p {
+            P::Expression(e) => self.expression(e, Reads::Truth, visible),
+            P::Arithmetic(c) => {
+                for side in [&c.left, &c.right] {
+                    if let Integer::Term(Slot::Parameter(id)) = side {
+                        // Only the equality of a number and another kind
+                        // of literal is no error, and it is false.
+                        if visible && c.op == Compare::Equal {
+                            self.constant(*id, Reads::Equality, true);
+                        }
+                    }
+                }
+            }
+            P::Not(p) => self.predicate(p, true),
+            P::And(a, b) | P::Or(a, b) => {
+                self.predicate(a, visible);
+                self.predicate(b, visible);
+            }
+            P::Exists(_) | P::SemiJoin(_) | P::Membership { .. } => {}
+        }
+    }
+}
+
 impl Expr {
     pub(crate) fn lexical(&self) -> Option<(TermOp, Var)> {
         if let Self::Call(op, args) = self {
@@ -1277,17 +1388,60 @@ impl Plan {
     // A keyless public term can be an operand at an ordinary value-read
     // site, even when it also appears in the verifier's parameter table.
     pub(crate) fn needs_vocabulary(&self) -> bool {
-        self.lexical_reads()
-            || !self.disclosure.bindings.is_empty()
-            || self
-                .nodes
-                .iter()
-                .enumerate()
-                .any(|(i, node)| match &node.operator {
-                    Operator::Filter(_, _) => true,
-                    Operator::Closed(_) => !crate::reads_closed::sites(self, i, None).is_empty(),
-                    _ => false,
-                })
+        self.lexical_reads() || !self.disclosure.bindings.is_empty() || self.evaluates()
+    }
+
+    /// Whether an expression reads values here.
+    fn evaluates(&self) -> bool {
+        use crate::plan_closed::ClosedOperator as C;
+        self.nodes.iter().any(|node| {
+            matches!(
+                &node.operator,
+                Operator::Filter(..)
+                    | Operator::Closed(
+                        C::Filter { .. }
+                            | C::BindBoolean { .. }
+                            | C::Compute { .. }
+                            | C::Group { .. }
+                            | C::LeftJoin {
+                                condition: Some(_),
+                                ..
+                            }
+                    )
+            )
+        })
+    }
+
+    /// The constants whose comparison key alone gives the wrong result at a
+    /// place that reads it: a string without a value and a dateTimeStamp. The
+    /// program is specific to them.
+    pub(crate) fn marked_terms(&self) -> Vec<ParameterId> {
+        use crate::plan_closed::ClosedOperator as C;
+        let mut marks = Marks {
+            plan: self,
+            ids: Vec::new(),
+        };
+        for node in &self.nodes {
+            match &node.operator {
+                Operator::Filter(_, e)
+                | Operator::Closed(C::LeftJoin {
+                    condition: Some(e), ..
+                }) => marks.expression(e, Reads::Truth, false),
+                Operator::Closed(C::Filter { predicate, .. }) => marks.predicate(predicate, false),
+                Operator::Closed(C::BindBoolean { predicate, .. }) => {
+                    marks.predicate(predicate, true)
+                }
+                Operator::Closed(C::Compute { bindings, .. }) => {
+                    for (_, e) in bindings {
+                        marks.expression(e, Reads::Term, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        marks.ids.sort_unstable();
+        marks.ids.dedup();
+        marks.ids
     }
 
     pub(crate) fn lexical_reads(&self) -> bool {

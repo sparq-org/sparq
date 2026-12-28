@@ -142,7 +142,7 @@ fn signed_string_uses_the_shared_equality_rule() {
     for (rhs, expected) in [
         (r#""The School of Examples""#, false),
         (r#""Another school""#, true),
-        ("1", false),
+        ("1", true),
     ] {
         let query = QUERY.replace(" }", &format!(" FILTER(!(?school = {rhs})) }}"));
         let plan = lower(&query, BOUNDS)

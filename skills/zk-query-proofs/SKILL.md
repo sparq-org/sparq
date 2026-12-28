@@ -92,11 +92,13 @@ Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCre
 for equal issuer IRIs and canonical quads, regardless of salt or signing key.
 Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
 alone cannot detect reissuance with a different salt.
-Equality compares compatible values, including promoted numbers. A language
-string compares unequal to a plain string or number. Comparing a plain string to
-a number, boolean or date raises an expression error, including under negation.
-For two distinct literal terms, an ill-typed literal or
-an unsupported datatype causes an expression error in FILTER, IN and released expressions.
+Equality compares numbers after promotion. Values of two kinds, such as a
+string and a number, are unequal. Ordering them is an expression error, and so is
+ordering two language-tagged strings.
+For two distinct literal terms, an ill-typed literal, an unsupported datatype or
+an `xsd:string` with U+0000, U+FFFE or U+FFFF causes an expression error in FILTER,
+IN and released expressions. Invalid literals and language-tagged strings have no
+effective boolean value. Dates and dateTimes without a timezone count as UTC.
 Ordering an `xsd:date` against an `xsd:dateTime` produces an expression error
 in either direction. Negating the comparison preserves that error.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
