@@ -71,45 +71,77 @@ fn the_documented_order_is_the_instance() {
 }
 
 #[test]
-fn a_wide_result_proves_against_one_folded_input() {
+fn a_wide_result_keeps_a_prefix_and_folds_the_tail() {
     let r = req(WIDE, 1);
     let t = local(r.shape().unwrap());
-    assert_eq!(t.inputs, 2);
+    assert_eq!(t.inputs, 1 + MAX_INPUTS);
     let c = Imported::import(&payments(1, 7)).unwrap();
     let p = evaluate(&r, &[&c]);
     assert!(!p.statement.release.select.as_ref().unwrap().rows.is_empty());
-    assert_eq!(p.statement.public().len(), 1);
+    let s = &p.statement;
+    let public = s.public();
+    assert_eq!(public.len(), MAX_INPUTS);
+    // The documented order, as for a narrow shape.
+    let mut words = vec![s.digest()];
+    words.extend(s.times);
+    words.push(Fr::from(s.minimum));
+    words.extend(s.authorizations());
+    words.extend(&s.release.words);
+    words.push(Fr::from(s.answer));
+    words.extend([s.commitment.x, s.commitment.y]);
+    let prefix = MAX_INPUTS - 1;
+    assert!(words.len() > MAX_INPUTS);
+    assert_eq!(public[..prefix], words[..prefix]);
     assert!(valid(&t, p.clone()));
     let z = p.clone().assign(t.variables).unwrap();
-    for change in [
-        |s: &mut Statement| s.release.words[1] += Fr::from(1),
-        |s: &mut Statement| s.context[0] += Fr::from(1),
-        |s: &mut Statement| s.schema_digest[1] += Fr::from(1),
-        |s: &mut Statement| s.keys[1][5] += Fr::from(1),
-        |s: &mut Statement| s.commitment.y += Fr::from(1),
-        |s: &mut Statement| *s.release.words.last_mut().unwrap() += Fr::from(1),
-    ] {
+    assert_eq!(z[1..t.inputs], public[..]);
+    // A word of the prefix is an input of its own, which the key ties to
+    // the proof like any narrow input. A word of the tail moves the fold.
+    type Change = fn(&mut Statement);
+    let changes: [(Change, bool); 6] = [
+        (|s| s.release.words[1] += Fr::from(1), false),
+        (|s| s.context[0] += Fr::from(1), false),
+        (|s| s.schema_digest[1] += Fr::from(1), false),
+        (|s| s.keys[1][5] += Fr::from(1), false),
+        (|s| s.commitment.y += Fr::from(1), true),
+        (
+            |s| *s.release.words.last_mut().unwrap() += Fr::from(1),
+            true,
+        ),
+    ];
+    for (k, (change, tail)) in changes.into_iter().enumerate() {
         let mut other = p.statement.clone();
         change(&mut other);
-        let mut bad = z.clone();
-        bad[1] = other.public()[0];
-        assert_ne!(bad[1], z[1]);
-        assert!(t.check(&bad).is_err());
+        let moved = other.public();
+        assert_ne!(moved[..prefix], public[..prefix], "change {k}");
+        assert_eq!(moved[prefix] != public[prefix], tail, "change {k}");
+        if tail {
+            let mut bad = z.clone();
+            bad[1..t.inputs].copy_from_slice(&moved);
+            assert!(t.check(&bad).is_err(), "change {k}");
+        }
     }
-    // The words come first among the private wires. Their sponge ties them,
-    // padding included, to the only public input. Sample all three lanes.
-    let inputs = p.statement.inputs();
-    let words = 7 + inputs.issuers.len() + inputs.release.len();
-    assert!(words > MAX_INPUTS);
-    assert_eq!(z[2], inputs.binding);
-    assert_eq!(z[words], inputs.commitment[0]);
-    assert_eq!(z[1 + words], inputs.commitment[1]);
+    // The tail words come first among the private wires. Their sponge ties
+    // them, padding included, to the last input. Sample all three lanes.
+    let tail = &words[prefix..];
+    assert_eq!(z[t.inputs..t.inputs + tail.len()], tail[..]);
     let mut bad = z.clone();
-    for i in (2..words).step_by(7).chain([words, 1 + words]) {
-        bad[i] += Fr::from(1);
-        assert!(t.check(&bad).is_err(), "word {i}");
-        bad[i] = z[i];
+    let n = tail.len();
+    for i in (0..n).step_by(7).chain([n - 3, n - 2, n - 1]) {
+        bad[t.inputs + i] += Fr::from(1);
+        assert!(t.check(&bad).is_err(), "tail word {i}");
+        bad[t.inputs + i] = z[t.inputs + i];
     }
+    // A forged tail with a recomputed fold opens the hash, but the relation
+    // still reads every word of it.
+    let mut forged = z.clone();
+    forged[t.inputs + n - 1] += Fr::from(1);
+    forged[t.inputs - 1] = {
+        let mut tagged = vec![Fr::from(u64::from_be_bytes(*b"EXACTPI2"))];
+        tagged.extend(&forged[t.inputs..t.inputs + n]);
+        sparq_zk::poseidon2::hash(&tagged)
+    };
+    assert!(t.check(&forged).is_err());
 }
 
 // Report rows, public inputs and domain of one circuit for each family of
