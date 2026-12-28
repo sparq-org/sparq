@@ -206,13 +206,18 @@ impl<S: Store> Client<S> {
         Ok(())
     }
 
-    /// Go on under a new replica id if the branch has seen changes under the present
-    /// one that this store does not know: it was copied, or replaced by an old copy.
+    /// Go on under a new replica id if the branch does not have exactly the changes
+    /// made under the present one. If it has more, this store was copied or replaced by
+    /// an old copy. If it lacks some, each later edit would have to list what it does
+    /// have, until that no longer fits.
     fn check_lineage(&mut self) -> Result<(), Error> {
         let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
         let crdt = self.data.state().crdt();
+        let context = crdt.state().context();
+        let unbroken = context.clock().get(&self.replica).copied().unwrap_or(0);
         if crdt.frontier().max_counter(&self.replica) > sequence
-            || crdt.state().context().max_counter(&self.replica) > counter
+            || context.max_counter(&self.replica) > counter
+            || unbroken < counter
         {
             self.renew_replica()?;
         }
@@ -335,16 +340,10 @@ impl<S: Store> Client<S> {
         Ok(commits)
     }
 
-    /// Give up the [lost writes](Self::lost_writes). Later edits get a new replica
-    /// id, since they would otherwise refer to changes that nobody has.
+    /// Give up the [lost writes](Self::lost_writes).
     pub fn discard_lost(&mut self) -> Result<(), Error> {
         self.check_usable()?;
-        let lost = self.lost()?;
-        if lost.is_empty() {
-            return Ok(());
-        }
-        self.renew_replica()?;
-        for (id, _) in lost {
+        for (id, _) in self.lost()? {
             let mut record = self.record(&id)?;
             if let Some(own) = &mut record.own {
                 own.discarded = true;

@@ -544,10 +544,10 @@ fn a_topic_is_filled_again_when_its_log_is_new() {
     }
 }
 
-/// Two copies of a store make the same edit. It is one commit with two ids, and
-/// later commits can name either.
+/// Two copies of a store make the same edit. That is one change in two commits, and
+/// it is applied once.
 #[test]
-fn a_commit_that_was_sealed_twice_counts_once() {
+fn an_edit_that_two_copies_make_counts_once() {
     let world = World::new(3);
     let (broker, disk) = (broker(), Disk::default());
     let mut a = world.open(disk.clone(), 0);

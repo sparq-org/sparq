@@ -530,8 +530,43 @@ impl<S: Store> Client<S> {
 
     /// Take one commit into the history, and store what counts.
     pub(crate) fn admit(&mut self, held: Held, changes: &mut Changes) -> Result<(), Error> {
+        let parents = held.opened.commit().map(|c| c.parents.clone());
+        if self.admit_one(held, changes)? == Some(Status::Quarantined) {
+            // The history does not remember every id of a commit that was sealed
+            // more than once, so a parent can be here and missing all the same.
+            for parent in parents.into_iter().flatten() {
+                if let Some(parent) = self.find(&parent)? {
+                    self.admit_one(parent, changes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A commit that was admitted before.
+    fn find(&self, id: &CommitId) -> Result<Option<Held>, Error> {
+        if let Some(held) = self.held.get(id) {
+            return Ok(Some(held.clone()));
+        }
+        let Some(kept) = self.kept.get(id).filter(|k| k.content.is_some()) else {
+            return Ok(None);
+        };
+        let Some(topic) = self.topics.get(&kept.topic) else {
+            return Ok(None);
+        };
+        let sealed = self.record(id)?.sealed;
+        let opened = sealed.open(&topic.k_read, &self.scope(kept.topic.0))?;
+        let topic = kept.topic;
+        Ok(Some(Held {
+            topic,
+            sealed,
+            opened,
+        }))
+    }
+
+    fn admit_one(&mut self, held: Held, changes: &mut Changes) -> Result<Option<Status>, Error> {
         let Some(repo) = &mut self.repo else {
-            return Ok(());
+            return Ok(None);
         };
         let id = held.opened.id();
         let report = repo.admit(held.opened.clone());
@@ -542,7 +577,8 @@ impl<S: Store> Client<S> {
             // It takes the place of the transition this client started from.
             self.entries.insert(id, held.clone());
         }
-        // Anyone can seal a commit again, and others may name either as a parent.
+        // Anyone can seal a commit again, and others may name either as a parent. The
+        // history cannot be read again without both.
         let store = report.status == Status::Duplicate || held.opened.transition().is_some();
         self.held.insert(id, held);
         for id in report.superseded {
@@ -566,7 +602,7 @@ impl<S: Store> Client<S> {
                 self.evicted.insert(id, held.topic);
             }
         }
-        match report.status {
+        match &report.status {
             Status::Quarantined => self.want_parents(&id),
             Status::Accepted | Status::Evicted | Status::Rejected(_) => {}
             _ if store => self.keep_with_parents(id)?,
@@ -579,7 +615,7 @@ impl<S: Store> Client<S> {
                 self.held.remove(&id);
             }
         }
-        Ok(())
+        Ok(Some(report.status))
     }
 
     fn want_parents(&mut self, id: &CommitId) {
@@ -840,18 +876,89 @@ pub(crate) fn random_replica() -> ReplicaId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MemoryStore;
     use sparq_e2ee_ng::capability::{base_grant, Validity};
-    use sparq_e2ee_ng::ids::{BranchId, RepoId};
+    use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
+    use sparq_e2ee_ng::epoch::HistoryPolicy;
+    use sparq_e2ee_ng::ids::{BranchId, ObjectId, RepoId};
+    use sparq_e2ee_ng::object::seal_object;
+
+    /// A branch with one member, who has the admin key.
+    struct Keys {
+        admin: SecretSigningKey,
+        member: SecretSigningKey,
+        branch: Branch,
+        /// Of epochs 0 and 1.
+        epochs: [(TopicId, Secret32); 2],
+    }
+
+    impl Keys {
+        fn new() -> Self {
+            let admin = SecretSigningKey::generate();
+            let trust = BranchTrust {
+                repo: RepoId::random(),
+                branch: BranchId::random(),
+                admin: admin.public(),
+            };
+            let mut keys = Keys {
+                admin,
+                member: SecretSigningKey::generate(),
+                branch: Branch { trust, first: None },
+                epochs: [0; 2].map(|_| (TopicId::random(), Secret32::random())),
+            };
+            let grants = [keys.access(0).capability.grant.clone()];
+            let topic = keys.epochs[0].0;
+            let first = EpochAuthority::from_grants(&trust, Epoch(0), topic, &grants);
+            keys.branch.first = Some(first.unwrap());
+            keys
+        }
+
+        fn grant(&self, epoch: usize) -> PublicGrant {
+            let BranchTrust { repo, branch, .. } = self.branch.trust;
+            let validity = Validity {
+                not_before: 0,
+                not_after: 1,
+            };
+            let (epoch, topic) = (Epoch(epoch as u64), self.epochs[epoch].0);
+            base_grant(repo, branch, epoch, topic, validity, vec![])
+        }
+
+        fn access(&self, epoch: usize) -> Access {
+            let k_read = self.epochs[epoch].1.clone();
+            Access::issue(&self.admin, self.grant(epoch), k_read, Some(&self.member)).unwrap()
+        }
+
+        fn open(&self, store: MemoryStore) -> Client<MemoryStore> {
+            let admin = Access::admin(&self.admin, self.grant(0)).unwrap();
+            let access = [self.access(0), admin];
+            Client::open(store, self.branch.clone(), &access, Settings::default()).unwrap()
+        }
+    }
+
+    fn update(client: &mut Client<MemoryStore>, request: &str) -> CommitRecord {
+        let id = client.update(request, &QueryBudget::unlimited()).unwrap();
+        client.record(&id.unwrap()).unwrap()
+    }
+
+    fn admit(client: &mut Client<MemoryStore>, record: &CommitRecord) {
+        let topic = (record.epoch, record.topic);
+        let sealed = record.sealed.clone();
+        let scope = client.scope(record.epoch);
+        let opened = sealed.open(&client.topics[&topic].k_read, &scope).unwrap();
+        let held = Held {
+            topic,
+            sealed,
+            opened,
+        };
+        client.admit(held, &mut Changes::default()).unwrap();
+        client.refresh().unwrap();
+    }
 
     #[test]
     fn invented_announcements_do_not_fill_the_memory() {
-        let (repo, branch, k_read) = (RepoId::random(), BranchId::random(), Secret32::random());
-        let validity = Validity {
-            not_before: 0,
-            not_after: 1,
-        };
-        let grant = base_grant(repo, branch, Epoch(0), TopicId::random(), validity, vec![]);
-        let mut topic = Topic::new(k_read, grant, Inbox::new(repo, branch, 1 << 20));
+        let keys = Keys::new();
+        let mut client = keys.open(MemoryStore::default());
+        let topic = client.topics.values_mut().next().unwrap();
         let first = CommitId::random();
         topic.announce(first, [0; 32]);
         for _ in 0..MAX_ANNOUNCED + 9 {
@@ -860,5 +967,75 @@ mod tests {
         topic.announce(first, [1; 32]);
         assert_eq!(topic.wanted.len(), MAX_ANNOUNCED);
         assert_eq!(topic.wanted[&first].len(), 2);
+    }
+
+    /// Whoever can read a commit can seal it again, and then it has another id that
+    /// later commits may name. A client needs both to read its store again.
+    #[test]
+    fn a_commit_sealed_twice_is_read_again_in_every_order() {
+        let keys = Keys::new();
+        let k_read = &keys.epochs[0].1;
+        let mut a = keys.open(MemoryStore::default());
+        let mut b = keys.open(MemoryStore::default());
+        let one = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 1 }");
+        let two = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 2 }");
+        let scope = a.scope(Epoch(0));
+        let context = BlockContext {
+            repo: scope.repo,
+            branch: scope.branch,
+            epoch: scope.epoch,
+            kind: ObjectKind::Commit,
+        };
+        let opened = two.sealed.open(k_read, &scope).unwrap();
+        let plain = opened.commit().unwrap().encode();
+        let mut again = two.clone();
+        again.sealed.commit = seal_object(k_read, &context, &ObjectId::random(), &plain).unwrap();
+        assert_ne!(again.sealed.id().unwrap(), two.sealed.id().unwrap());
+        admit(&mut b, &one);
+        admit(&mut b, &again);
+        let three = update(&mut b, "INSERT DATA { <urn:s> <urn:p> 3 }");
+        admit(&mut b, &two);
+
+        let commits = [one, two, again, three];
+        // Which of two ids is settled first can also depend on the order in a hash map.
+        for order in (0..256).cycle().take(4 * 256) {
+            let order = [order % 4, order / 4 % 4, order / 16 % 4, order / 64];
+            if (0..4).any(|i| !order.contains(&i)) {
+                continue;
+            }
+            let mut c = keys.open(MemoryStore::default());
+            order.iter().for_each(|i| admit(&mut c, &commits[*i]));
+            for _ in 0..2 {
+                assert_eq!(c.graph().len(), 3, "{order:?}");
+                assert_eq!(c.frontier(), b.frontier(), "{order:?}");
+                assert!(c.gaps().is_empty(), "{order:?}");
+                c = keys.open(c.store.clone());
+            }
+        }
+    }
+
+    /// An envelope identity names one change for ever, also if that change stopped
+    /// counting and left no trace in the dataset.
+    #[test]
+    fn a_lost_edit_keeps_its_sequence_number() {
+        let keys = Keys::new();
+        let mut a = keys.open(MemoryStore::default());
+        let mut b = keys.open(MemoryStore::default());
+        let one = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 1 }");
+        a.acknowledged.insert(one.sealed.id().unwrap());
+        admit(&mut b, &one);
+        let lost = update(&mut b, "DELETE DATA { <urn:s> <urn:p> 1 }");
+
+        let publishers = vec![keys.member.public().to_bytes()];
+        let policy = HistoryPolicy::ForwardOnly;
+        let id = a.begin_epoch(&keys.access(1), publishers, policy).unwrap();
+        b.import(&keys.access(1)).unwrap();
+        admit(&mut b, &a.record(&id).unwrap());
+        assert_eq!(b.lost_writes().unwrap().len(), 1);
+
+        let next = update(&mut b, "INSERT DATA { <urn:s> <urn:p> 2 }");
+        let (lost, next) = (lost.own.unwrap(), next.own.unwrap());
+        assert_eq!(next.replica, lost.replica);
+        assert_eq!(next.sequence, lost.sequence + 1);
     }
 }

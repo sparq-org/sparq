@@ -91,7 +91,7 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
 - A joining member compares nothing with the admin's snapshot, so it relies on the admin for
   what came before.
 - A branch takes edits under at most 4096 replica ids. Each store has one, and gets another
-  after `discard_lost`, and after it was copied or restored.
+  when it edits after an edit was lost, or after it was copied or restored.
 - Every edit is one commit, published at the next sync. The broker sees when and how much.
 - Members see which replica made which edit. IRIs that stand for blank nodes contain the ids of
   the repository, the branch and the replica, so mind where you export them to.

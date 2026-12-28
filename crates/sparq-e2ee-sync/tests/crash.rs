@@ -101,7 +101,10 @@ fn an_edit_that_may_not_be_stored_blocks_the_client_and_uses_up_nothing_twice() 
 }
 
 /// Members 0 and 1, and an edit of member 1 that the second epoch closed out.
-fn lost_edit(disk: &Disk) -> (World, SharedBroker, Client<sparq_e2ee_sync::MemoryStore>) {
+fn lost_edit(
+    disk: &Disk,
+    insert_it: bool,
+) -> (World, SharedBroker, Client<sparq_e2ee_sync::MemoryStore>) {
     let mut world = World::new(2);
     let broker = broker();
     let mut a = world.client(0);
@@ -109,7 +112,11 @@ fn lost_edit(disk: &Disk) -> (World, SharedBroker, Client<sparq_e2ee_sync::Memor
     sync(&mut a, &broker);
     let mut b = world.open(disk.clone(), 1);
     sync(&mut b, &broker);
-    insert(&mut b, 2, 2);
+    if insert_it {
+        insert(&mut b, 2, 2);
+    } else {
+        b.edit([], [quad(1, 1)]).unwrap();
+    }
     let keys = world.add_epoch(1);
     world
         .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
@@ -125,9 +132,9 @@ fn reopen(world: &World, disk: &Disk) -> Client<Disk> {
 
 #[test]
 fn identities_of_an_edit_that_stopped_counting_are_not_used_again() {
-    for again in [false, true] {
+    for (again, insert_it) in [(false, false), (false, true), (true, false), (true, true)] {
         let disk = Disk::default();
-        let (world, broker, mut a) = lost_edit(&disk);
+        let (world, broker, mut a) = lost_edit(&disk, insert_it);
         let mut b = reopen(&world, &disk);
         sync(&mut b, &broker);
         assert_eq!(rows(&b).len(), 1);
@@ -138,15 +145,38 @@ fn identities_of_an_edit_that_stopped_counting_are_not_used_again() {
         sync(&mut b, &broker);
         sync(&mut a, &broker);
         assert_eq!(rows(&a), rows(&b));
-        assert_eq!(rows(&a).len(), 3);
+        assert_eq!(rows(&a).len(), if insert_it { 3 } else { 1 });
         assert!(a.gaps().is_empty(), "{:?}", a.skipped());
+    }
+}
+
+/// What a member lost once must not make all its later edits longer: they would have
+/// to say which of its changes are there.
+#[test]
+fn edits_after_a_lost_one_get_a_new_replica_id() {
+    for reissue in [false, true] {
+        let disk = Disk::default();
+        let (world, broker, _) = lost_edit(&disk, true);
+        let mut b = reopen(&world, &disk);
+        sync(&mut b, &broker);
+        let replica = || disk.read("client").unwrap();
+        let before = replica();
+        if reissue {
+            // Now nothing is lacking.
+            b.reissue_lost().unwrap();
+        }
+        insert(&mut b, 3, 3);
+        let after = replica();
+        assert_eq!(before == after, reissue);
+        insert(&mut b, 4, 4);
+        assert_eq!(replica(), after);
     }
 }
 
 #[test]
 fn discarded_edits_stay_discarded() {
     let disk = Disk::default();
-    let (world, broker, mut a) = lost_edit(&disk);
+    let (world, broker, mut a) = lost_edit(&disk, true);
     let mut b = reopen(&world, &disk);
     sync(&mut b, &broker);
     b.discard_lost().unwrap();
