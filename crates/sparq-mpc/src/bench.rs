@@ -1240,7 +1240,7 @@ mod tests {
 
     #[test]
     fn hidden_join_batched_rounds_below_sequential() {
-        // The all-pairs equalities are independent → the batched lower bound is far
+        // The all-pairs equalities are independent → the batched logical rounds are far
         // below the sequential upper bound (the design record's round-batching point).
         let c = cell(QueryClass::HiddenValueEquiJoin, 5, 4).unwrap();
         assert!(

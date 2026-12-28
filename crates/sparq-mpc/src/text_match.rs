@@ -28,7 +28,7 @@
 //! prefix always matches. Equality still compares a padded empty pattern at positive capacity.
 //!
 //! Testing `k` packed values for zero takes a number of local field multiplications that
-//! grows with `k²`. All four functions check [`MAX_PACKED_VALUES`] and [`MAX_TEST_WORK`]
+//! grows with `k²`. All four functions check [`MAX_PACKED_SHARES`] and [`MAX_TEST_WORK`]
 //! across the batch before starting a session. Each candidate position is one test.
 //! Prefix and equality use one test per text that can fit the pattern.
 //!
@@ -61,9 +61,10 @@ pub const PAD: u64 = 256;
 /// Places packed into one field element. Nine bits each stay clear of the modulus.
 pub const CHUNK: usize = 6;
 
-/// Maximum total packed values in a batch. A test of `m` symbols uses `⌈m / CHUNK⌉` values.
+/// Maximum packed values in a batch times the number of parties, since the dealer gives every
+/// party its shares of the masks of each value. A test of `m` symbols uses `⌈m / CHUNK⌉` values.
 /// Equality includes padding to capacity. A nonempty suffix includes one trailing [`PAD`].
-pub const MAX_PACKED_VALUES: usize = 1 << 13;
+pub const MAX_PACKED_SHARES: usize = 1 << 15;
 
 /// Maximum sum of `k²` over the batch, where `k` counts packed values in one zero test.
 pub const MAX_TEST_WORK: usize = 1 << 20;
@@ -117,10 +118,13 @@ pub struct TextMatches {
 
 /// Check the public shape of the whole batch before packing differences or dealing masks.
 /// Each pair gives the number of positions and the width in symbols of each comparison.
-fn check_limits(tests: impl Iterator<Item = (usize, usize)>) -> Result<(), MpcError> {
+fn check_limits(
+    parties: usize,
+    tests: impl Iterator<Item = (usize, usize)>,
+) -> Result<(), MpcError> {
     let too_many = || {
         MpcError::Protocol(format!(
-            "text match: more than MAX_PACKED_VALUES = {MAX_PACKED_VALUES} packed values"
+            "text match: packed values times parties exceed MAX_PACKED_SHARES = {MAX_PACKED_SHARES}"
         ))
     };
     let mut packed = 0usize;
@@ -130,7 +134,7 @@ fn check_limits(tests: impl Iterator<Item = (usize, usize)>) -> Result<(), MpcEr
         let values = positions.checked_mul(k).ok_or_else(too_many)?;
         packed = packed
             .checked_add(values)
-            .filter(|&sum| sum <= MAX_PACKED_VALUES)
+            .filter(|&sum| sum <= MAX_PACKED_SHARES / parties)
             .ok_or_else(too_many)?;
         work = values
             .checked_mul(k)
@@ -195,10 +199,14 @@ fn occurrences(
         0 => 0,
         len => text.capacity().saturating_sub(len - 1),
     };
-    let width = pattern.len().checked_add(pads).ok_or_else(|| {
-        MpcError::Protocol("text match: suffix width overflows usize".into())
-    })?;
-    check_limits(texts.iter().map(|text| (places(text), width)))?;
+    let width = pattern
+        .len()
+        .checked_add(pads)
+        .ok_or_else(|| MpcError::Protocol("text match: suffix width overflows usize".into()))?;
+    check_limits(
+        backend.parties(),
+        texts.iter().map(|text| (places(text), width)),
+    )?;
 
     let mut session = Session::new(backend)?;
     let mut wanted = Vec::new();
@@ -261,6 +269,7 @@ fn matches(
         }
     };
     check_limits(
+        backend.parties(),
         texts
             .iter()
             .filter(|text| fits(text))
@@ -474,10 +483,10 @@ mod tests {
         let backend = ShamirBackend::new_seeded(3, 18).unwrap();
         let text = SharedText::share(&mut backend.dealer(), "", 128).unwrap();
         // 128 places each.
-        let texts = vec![text; MAX_PACKED_VALUES / 128 + 1];
+        let texts = vec![text; MAX_PACKED_SHARES / 3 / 128 + 1];
         for find in [contains, ends_with] {
             let refusal = find(&backend, &texts, "a").unwrap_err().to_string();
-            assert!(refusal.contains("MAX_PACKED_VALUES"), "{refusal}");
+            assert!(refusal.contains("MAX_PACKED_SHARES"), "{refusal}");
         }
     }
 
@@ -492,18 +501,21 @@ mod tests {
     fn packed_limit_precedes_all_four_searches() {
         let backend = ShamirBackend::new_seeded(3, 18).unwrap();
         // One packed value per test, well below the quadratic work limit.
-        let texts = vec![shape(1); 8193];
+        let texts = vec![shape(1); 10923];
         for find in [starts_with, equals, contains, ends_with] {
             let error = find(&backend, &texts, "a").unwrap_err();
-            assert!(error.to_string().contains("MAX_PACKED_VALUES"), "{error}");
+            assert!(error.to_string().contains("MAX_PACKED_SHARES"), "{error}");
         }
         // A single text can have too many positions.
         for find in [contains, ends_with] {
-            let error = find(&backend, &[shape(8193)], "a").unwrap_err();
-            assert!(error.to_string().contains("MAX_PACKED_VALUES"), "{error}");
+            let error = find(&backend, &[shape(10923)], "a").unwrap_err();
+            assert!(error.to_string().contains("MAX_PACKED_SHARES"), "{error}");
         }
-        assert!(check_limits([(8192, 6)].into_iter()).is_ok());
-        assert!(check_limits([(usize::MAX, 7)].into_iter()).is_err());
+        assert!(check_limits(3, [(10922, 6)].into_iter()).is_ok());
+        assert!(check_limits(3, [(usize::MAX, 7)].into_iter()).is_err());
+        // More parties leave room for fewer values.
+        assert!(check_limits(1024, [(32, 6)].into_iter()).is_ok());
+        assert!(check_limits(1024, [(33, 6)].into_iter()).is_err());
     }
 
     #[test]
@@ -516,8 +528,8 @@ mod tests {
             let error = find(&backend, &texts, &pattern).unwrap_err();
             assert!(error.to_string().contains("MAX_TEST_WORK"), "{error}");
         }
-        assert!(check_limits([(4, 3072)].into_iter()).is_ok());
-        assert!(check_limits([(1, 6144)].into_iter()).is_ok());
+        assert!(check_limits(3, [(4, 3072)].into_iter()).is_ok());
+        assert!(check_limits(3, [(1, 6144)].into_iter()).is_ok());
         // Equality pads even a short pattern. A suffix adds one symbol before packing.
         let error = equals(&backend, &[shape(6145)], "x").unwrap_err();
         assert!(error.to_string().contains("MAX_TEST_WORK"), "{error}");
