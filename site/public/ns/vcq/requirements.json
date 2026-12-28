@@ -376,7 +376,6 @@
     {"id": "EXACT-43", "document": "zksparql-exact-method", "section": "sec-exact-prove", "classes": ["H"], "level": "MUST"},
     {"id": "EXACT-44", "document": "zksparql-exact-method", "section": "sec-exact-verify", "classes": ["V"], "level": "MUST"},
     {"id": "EXACT-45", "document": "zksparql-exact-method", "section": "sec-exact-errors", "classes": ["H", "V"], "level": "MUST"},
-    {"id": "EXACT-51", "document": "zksparql-exact-method", "section": "sec-exact-v1", "classes": ["H", "V"], "level": "MUST"},
     {"id": "PQX-1", "document": "zksparql-exact-pq-method", "section": "sec-pqx-conformance", "classes": ["I", "H", "V"], "level": "MUST"},
     {"id": "PQX-2", "document": "zksparql-exact-pq-method", "section": "sec-pqx-credential", "classes": ["I", "H"], "level": "MUST"},
     {"id": "PQX-3", "document": "zksparql-exact-pq-method", "section": "sec-pqx-credential", "classes": ["I", "H"], "level": "MUST"},

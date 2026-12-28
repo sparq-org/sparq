@@ -995,7 +995,7 @@ Under #rref("ZKVM-24"), G satisfies #rref("ZKVM-8") through G2. P and V check po
 
 This section is non-normative.
 
-The first method draft dates to 14 December 2026. On 28 December 2026 version 6 replaced `urn:sparq:vcq:method:risc0-authenticated-rdf:v5`, whose queries read only the default graph (@sec-zkvm-dataset, #rref("ZKVM-4"), #rref("ZKVM-7") case 10, #rref("ZKVM-15") step 3). The v5 IRI is reserved and defined by this document at commit `6b6611d43c0e9803ff6eb8c3441521b3772c09fa`. Version 6 keeps guest input version 5 and the other tags. The table lists changes made to version 5 before any approval.
+The first method draft dates to 14 December 2026. On 28 December 2026 version 6 replaced `urn:sparq:vcq:method:risc0-authenticated-rdf:v5`, whose queries read only the default graph (@sec-zkvm-dataset, #rref("ZKVM-4"), #rref("ZKVM-7") case 10, #rref("ZKVM-15") step 3). The v5 IRI is reserved and defined by this document at commit `94b00a51ed7b1296ee57d8d57a18b98eba30e943`. Version 6 keeps guest input version 5 and the other tags. The table lists changes made to version 5 before any approval.
 
 #table(columns:(1fr,1fr),
   [Admission, budgets and counting],[#rref("ZKVM-4"), Table~2, #rref("ZKVM-35"), #rref("ZKVM-26"), Table~8],

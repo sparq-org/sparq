@@ -1473,9 +1473,9 @@ The specifications below define the methods. #cite("ZKSPARQL-IMPL") reports impl
     [#link("../zksparql-zkvm-method/#sec-zkvm-queries")[zkVM Proof Method]],[#rref("VCQ-STM-1") (quantum, and open issuers without a bound on accepted keys)],[#link("../zksparql-zkvm-method/#sec-zkvm-pq")[Table 13] (provisional)],
     [#link("../zksparql-zkrdf-method/#sec-zkrdf-methods")[zkRDF Proof Methods]],[#rref("VCQ-STM-1") (quantum)],[#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 15]],
     [#link("../zksparql-disclosure-methods/#sec-disc-queries")[Disclosure Proof Methods (full and selective)]],[#rref("VCQ-STM-1") (quantum)],[#link("../zksparql-disclosure-methods/#sec-disc-sec-table")[Table 7]],
-    [#link("../zksparql-exact-method/#sec-exact-declaration")[Exact Proof Method, versions 1 and 2]],[#rref("VCQ-STM-1"), #rref("VCQ-STM-2") and #rref("VCQ-STM-4") (no claim)],[#link("../zksparql-exact-method/#sec-exact-security")[Security considerations]],
+    [#link("../zksparql-exact-method/#sec-exact-declaration")[Exact Proof Method]],[#rref("VCQ-STM-1"), #rref("VCQ-STM-2") and #rref("VCQ-STM-4") (no claim)],[#link("../zksparql-exact-method/#sec-exact-security")[Security considerations]],
     [#link("../zksparql-exact-pq-method/#sec-pqx-declaration")[Post-Quantum Exact Proof Method]],[As for the Exact Proof Method],[#link("../zksparql-exact-pq-method/#sec-pqx-security")[Security considerations] (provisional)],
-    [#link("../zk-columnar-credentials/#sec-col-link")[Exact Proof Method, linkable (`compact:v2`, `compact:v3`)]],[As for the Exact Proof Method],[#link("../zk-columnar-credentials/#sec-col-security")[Security considerations] (provisional)],
+    [#link("../zk-columnar-credentials/#sec-col-link")[Exact Proof Method, linkable (`compact:v3`)]],[As for the Exact Proof Method],[#link("../zk-columnar-credentials/#sec-col-security")[Security considerations] (provisional)],
     [#link("../zksparql-tee-method/#sec-tee-platforms")[Trusted Execution Proof Method]],[#rref("VCQ-STM-1") (quantum)],[#link("../zksparql-tee-method/#sec-tee-pq")[Table 9]],
   )
 }

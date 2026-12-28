@@ -61,7 +61,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
 
 == Conformance <sec-pqx-conformance>
 
-#rid("PQX-1") Issuers (I), Holders (H) and Verifiers (V) MUST meet the requirements that Appendix C assigns to them. References to EXACT mean its version 2 with the profile `algebra-bn254-v13`. #exact("EXACT-51") does not apply. Every requirement of EXACT and COL applies to this method and suite except as Table 1 states. The named rule takes the place of a *replaced* requirement and of the parts of an *amended* requirement that it restates. Capitalized keywords follow BCP 14 (#cite("RFC2119"), #cite("RFC8174")). Each identifier governs the text, steps and tables up to the next identifier or heading. Conformance claims MUST name the items of #exact("EXACT-1").
+#rid("PQX-1") Issuers (I), Holders (H) and Verifiers (V) MUST meet the requirements that Appendix C assigns to them. Every requirement of EXACT and COL applies to this method and suite except as Table 1 states. The named rule takes the place of a *replaced* requirement and of the parts of an *amended* requirement that it restates. Capitalized keywords follow BCP 14 (#cite("RFC2119"), #cite("RFC8174")). Each identifier governs the text, steps and tables up to the next identifier or heading. Conformance claims MUST name the items of #exact("EXACT-1").
 
 == Differences <sec-pqx-differences>
 
@@ -84,6 +84,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-26")],[Holder secret],[Replaced],[#rref("PQX-24")],
   [#exact("EXACT-28")],[Hash commitment],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-34")],[Selection by MIN, MAX and LIMIT 1],[Amended],[#rref("PQX-15")],
+  [#exact("EXACT-34"), family 7 identities],[Compared strings],[Not applicable],[],
   [#exact("EXACT-40")–#exact("EXACT-42")],[Statement, public inputs],[Amended],[#rref("PQX-26")],
   [#exact("EXACT-43")],[Prove],[Replaced],[#rref("PQX-27")],
   [#exact("EXACT-44"), #exact("EXACT-45")],[Verify, errors],[Amended],[#rref("PQX-28"), #rref("PQX-29")],
