@@ -1,13 +1,17 @@
 # [FABLE-5] sq-63ups + registry jeswr/agent-account-registry#563 item 2. 🤖 SPARQ agent.
 #
-# TWO profiles are configured here:
+# THREE profiles are configured here:
 #   • `default-miri` — the profile nextest selects AUTOMATICALLY when running under
 #     `cargo miri nextest run` (verified on the work box: "Nextest run ID … with
 #     nextest profile: default-miri"). Miri-lane only.
 #   • `ci` — the profile ci.yml's sharded `cargo nextest run --archive-file …` legs
-#     select EXPLICITLY via `--profile ci`. Local `cargo nextest run` invocations keep
-#     the built-in `default` profile (no retries), so a locally-reproducible flake
-#     stays loudly red on the work box.
+#     select EXPLICITLY via `--profile ci`, and the one ci-fast's required job selects
+#     for its FULL tier. It runs EVERY test; nothing is filtered out here.
+#   • `quick` — the profile ci-fast's required job selects for its QUICK tier (an
+#     ordinary diff that touches no audited full-tier surface). It is `ci` plus the
+#     `[sparq.slow-tests]` list below taken out.
+# Local `cargo nextest run` invocations keep the built-in `default` profile (no
+# retries), so a locally-reproducible flake stays loudly red on the work box.
 
 # [FABLE-5] registry#563 item 2 (maintainer-approved OSS adoption): CI retry profile.
 #
@@ -31,6 +35,43 @@ retries = 2
 # in the final summary, so an upstream default change can never silently drop the flaky
 # signal this profile is obligated to surface.
 final-status-level = "flaky"
+
+# ---------------------------------------------------------------------------
+# THE SLOW LIST — the ONE place a test is declared too slow for ci-fast's quick tier.
+#
+# nextest ignores this table (an unknown top-level table is accepted: verified on the
+# work box against cargo-nextest 0.9.108). TWO readers:
+#   • `profile.quick.default-filter` below leaves exactly these tests out. nextest
+#     intersects every `-E` filterset with the profile's default filter
+#     (`--ignore-default-filter` is the only override), so the quick tier cannot run
+#     them by accident.
+#   • scripts/ci_fast_scope.py renders the same list into the FULL tier's `-E`
+#     expression, because `main_step` already runs those tests there.
+# `main_step` names the ci-fast step that still runs the test on main — nothing on
+# this list may stop being run before a merge. scripts/check-nextest-slow-list.py
+# proves all three stay in step, and FAILS if an entry has no reason, if the quick
+# profile's filter and this list disagree, or if `main_step` is not a step of
+# ci-fast.yml that runs on a push to main.
+#
+# An entry is justified by MEASUREMENT, not by guesswork. The two below are the tests
+# ci-fast already segregates into a step of their own because they fork real Unix
+# processes and must run single-threaded; the quick tier is the first tier that can
+# leave them out entirely.
+# ---------------------------------------------------------------------------
+[sparq.slow-tests]
+entries = [
+  { filter = "binary(durable_restart)", reason = "forks a real server, SIGKILLs it and restarts it in each protocol mode; must run with --test-threads=1, so ci-fast has always run it outside nextest", main_step = "Durable restart, SIGKILL and offline restore (Solid and LWS)" },
+  { filter = "binary(backup_restore)", reason = "takes a backup and restores it offline against a stopped server; same single-threaded real-process constraint as durable_restart", main_step = "Durable restart, SIGKILL and offline restore (Solid and LWS)" },
+]
+
+# The quick tier. `inherits` is deliberately NOT used: the retry policy is repeated
+# verbatim from `profile.ci` so the two can be compared without resolving nextest's
+# inheritance, and check-nextest-slow-list.py FAILS if they ever differ.
+[profile.quick]
+retries = 2
+final-status-level = "flaky"
+# Exactly the union of the `[sparq.slow-tests]` filters above.
+default-filter = 'not (binary(durable_restart) + binary(backup_restore))'
 
 [profile.default-miri]
 # The nightly miri lane (.github/workflows/miri.yml) was cancelled at its 90-minute job

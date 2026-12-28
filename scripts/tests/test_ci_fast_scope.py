@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""ci-fast may skip a test only when the change provably cannot affect it.
+"""ci-fast is ONE job on a pull request, and it may narrow only what it can prove.
 
-`ci_select.py`'s own suite covers the selection. This one covers the ci-fast wrapper
-(when it must select everything) and how ci-fast.yml uses its outputs.
+`ci_select.py`'s own suite covers the selection math. This one covers
+`ci_fast_scope.py` — the role / Rust / tier decision and the step outputs — and how
+`.github/workflows/ci-fast.yml` wires them.
 """
 
 import contextlib
@@ -23,6 +24,10 @@ from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
 WORKFLOW = ci_fast_scope.ROOT / ".github/workflows/ci-fast.yml"
+#: Every job that exists only for main / merge_group / dispatch.
+MAIN_ONLY = ["lint", "test", "test-zkrdf", "test-reason", "conformance",
+             "evaluator-docs", "test-backing"]
+EVENT_CONDITION = "github.event_name != 'pull_request'"
 CRATES = ["core", "engine", "server"]
 
 
@@ -42,7 +47,9 @@ def metadata(root: Path) -> dict:
     }
 
 
-class Scope(unittest.TestCase):
+class Plan(unittest.TestCase):
+    """The role / Rust / tier decision, over a real two-parent test merge."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -78,32 +85,95 @@ class Scope(unittest.TestCase):
         self.commit("main moved")
         self.git("merge", "-q", "--no-ff", "-m", "merge", "pr")
 
-    def affected(self, event: str = "pull_request", sha: str | None = None, base: str = "main") -> list[str]:
+    def plan(self, event: str = "pull_request", sha: str | None = None, base: str = "main"):
         env = {"GITHUB_EVENT_NAME": event, "GITHUB_BASE_REF": base,
                "GITHUB_SHA": sha or self.git("rev-parse", "HEAD")}
         with patch.dict(os.environ, env):
-            return ci_fast_scope.scope(CRATES, self.root)[0]
+            return ci_fast_scope.plan(self.root)
 
-    def test_a_change_selects_the_crate_and_its_dependents_only(self):
+    # -- role -----------------------------------------------------------------
+    def test_a_pull_request_is_the_gate_and_every_other_event_only_aggregates(self):
         self.make_merge("crates/engine/src/lib.rs")
-        self.assertEqual(self.affected(), ["engine", "server"])
-
-    def test_unrelated_and_safe_changes_select_nothing(self):
-        self.make_merge("crates/leaf/src/lib.rs", "notes/a.md")
-        self.assertEqual(self.affected(), [])
-
-    def test_everything_runs_off_pull_requests(self):
-        self.make_merge("crates/leaf/src/lib.rs")
+        self.assertEqual(self.plan().role, "gate")
         for event in ("push", "merge_group", "workflow_dispatch", ""):
             with self.subTest(event):
-                self.assertEqual(self.affected(event), CRATES)
+                p = self.plan(event)
+                self.assertEqual((p.role, p.tier, p.rust), ("aggregate", "none", False))
 
-    def test_a_stacked_pull_request_runs_everything(self):
+    # -- tier -----------------------------------------------------------------
+    def test_an_ordinary_crate_change_takes_the_quick_tier_and_its_own_crate(self):
+        self.make_merge("crates/engine/src/lib.rs")
+        p = self.plan()
+        self.assertEqual((p.tier, p.rust), ("quick", True))
+        self.assertEqual(p.changed, ["engine"])
+        self.assertEqual(p.affected, ["engine", "server"])
+        self.assertEqual(p.scope, ["engine"])  # quick tests the DIRECTLY changed crates
+
+    def test_every_audited_full_tier_path_takes_the_full_tier(self):
+        """A `_FULL_TIER` entry that matched nothing would silently narrow the check."""
+        samples = {
+            "crates/sparq-core/src/store.rs", "crates/sparq-substrate/src/join.rs",
+            "crates/sparq-lws-authn/src/lib.rs", "crates/sparq-lws-authn-saml/src/lib.rs",
+            "crates/sparq-lws-authn-openid/src/lib.rs", "crates/sparq-lws-authn-ssi/src/lib.rs",
+            "crates/sparq-policy/src/lib.rs", "crates/sparq-trust/src/lib.rs",
+            "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-lws-core/src/auth.rs", "crates/sparq-lws-core/src/auth_cache.rs",
+            "crates/sparq-lws-core/src/auth_wasm.rs", "crates/sparq-lws-core/src/acl_cache.rs",
+            "crates/sparq-lws-core/src/authz/wac.rs", "crates/sparq-lws-core/src/identity.rs",
+            "crates/sparq-lws-core/src/pop/cert_bound.rs",
+            "crates/sparq-lws-core/src/lws/access.rs",
+            "crates/sparq-lws-core/src/lws/authz_server.rs",
+            "crates/sparq-lws-core/src/lws/tokens.rs",
+            "crates/sparq-lws-core/src/ldp/public_read_skip.rs",
+            "crates/sparq-solid/src/authindex.rs", "crates/sparq-solid/src/credentials.rs",
+            "crates/sparq-solid/src/decide.rs", "crates/sparq-solid/src/odrl_bridge.rs",
+            "crates/sparq-solid/src/odrl_enforce.rs", "crates/sparq-solid/src/pattern_scope.rs",
+            "crates/sparq-solid/src/trust_wire.rs", "crates/sparq-solid/src/wac_conformance.rs",
+            "crates/sparq-server/src/access_audit.rs", "crates/sparq-server/src/solid_authz.rs",
+            "crates/sparq-server/src/cors_config.rs",
+            "crates/sparq-zk/src/lib.rs", "crates/sparq-zk-compose/src/lib.rs",
+            "crates/sparq-zkrdf/src/lib.rs", "crates/sparq-merkle-suite/src/lib.rs",
+            "crates/sparq-vc/src/lib.rs", "crates/sparq-canon/src/lib.rs",
+            "crates/sparq-query-protocol/src/lib.rs", "crates/sparq-mpc/src/lib.rs",
+            "zk/sparql-evaluator/host/src/lib.rs", "vendor/spargebra/src/lib.rs",
+            "Cargo.toml", "crates/sparq-geo/Cargo.toml", "Cargo.lock",
+            "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml",
+            ".github/workflows/ci-fast.yml", "scripts/ci_fast_scope.py",
+            "scripts/ci_select.py", "scripts/ci_exact_evaluator_paths.py",
+            "scripts/ci_audit_inputs.py", "scripts/unsafe-gate.py",
+            "ci/path-ownership.toml", ".config/nextest.toml",
+        }
+        for path in sorted(samples):
+            with self.subTest(path):
+                self.assertIsNotNone(ci_fast_scope.full_tier_match(path))
+        # Every entry of the list must be exercised by one of those samples, so a new
+        # surface cannot be added here without a case that proves it matches.
+        matched = {ci_fast_scope.full_tier_match(path) for path in samples}
+        self.assertEqual({reason for _, reason in ci_fast_scope._FULL_TIER} - matched, set())
+
+    def test_an_ordinary_crate_path_is_not_on_the_full_tier_list(self):
+        """The list must not be so wide that every diff is a full run."""
+        for path in ("crates/sparq-geo/src/lib.rs", "crates/sparq-engine/src/exec.rs",
+                     "crates/sparq-lws-core/src/store/blob.rs",
+                     "crates/sparq-solid/src/loader.rs", "crates/sparq-server/src/http.rs",
+                     "docs/x.md", "README.md"):
+            with self.subTest(path):
+                self.assertIsNone(ci_fast_scope.full_tier_match(path))
+
+    def test_a_full_tier_path_forces_the_full_tier_through_the_plan(self):
+        self.make_merge("crates/engine/src/lib.rs", "crates/core/src/store.rs")
+        with patch.object(ci_fast_scope, "_FULL_TIER", [("crates/core/**", "the substrate")]):
+            p = self.plan()
+        self.assertEqual(p.tier, "full")
+        self.assertIn("the substrate", p.reason)
+        self.assertEqual(p.scope, ["core", "engine", "server"])  # full tests the CLOSURE
+
+    def test_everything_runs_for_a_stacked_pull_request(self):
         """Its green check would survive on the commit after retargeting to main."""
         self.make_merge("crates/leaf/src/lib.rs")
         for base in ("claude/parent", ""):
             with self.subTest(base):
-                self.assertEqual(self.affected(base=base), CRATES)
+                self.assertEqual(self.plan(base=base).tier, "full")
 
     def test_shared_and_unowned_paths_run_everything(self):
         for path in (".github/workflows/x.yml", "scripts/x.py", "Cargo.lock", "unowned/file",
@@ -111,109 +181,239 @@ class Scope(unittest.TestCase):
             with self.subTest(path):
                 self.setUp()
                 self.make_merge("crates/leaf/src/lib.rs", path)
-                self.assertEqual(self.affected(), CRATES)
+                self.assertEqual(self.plan().tier, "full")
 
     def test_an_empty_diff_runs_everything(self):
         self.make_merge()
-        self.assertEqual(self.affected(), CRATES)
+        self.assertEqual(self.plan().tier, "full")
 
     def test_an_unexpected_checkout_or_error_runs_everything(self):
         self.make_merge("crates/leaf/src/lib.rs")
-        self.assertEqual(self.affected(sha="0" * 40), CRATES)
+        self.assertEqual(self.plan(sha="0" * 40).tier, "full")
         with patch.object(ci_select, "load_metadata", side_effect=ci_select.SelectorError("x")):
-            self.assertEqual(self.affected(), CRATES)
+            self.assertEqual(self.plan().tier, "full")
         self.git("checkout", "-q", "pr")
-        self.assertEqual(self.affected(), CRATES)
+        self.assertEqual(self.plan().tier, "full")
 
-    def test_a_crate_that_does_not_exist_is_an_error(self):
-        self.make_merge("crates/leaf/src/lib.rs")
-        env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main",
-               "GITHUB_SHA": self.git("rev-parse", "HEAD")}
-        with patch.dict(os.environ, env), self.assertRaises(SystemExit):
-            ci_fast_scope.scope(["renamed"], self.root)
+    # -- no Rust effect --------------------------------------------------------
+    def test_a_diff_with_no_rust_effect_needs_no_cargo_at_all(self):
+        """Requirement: no toolchain, no cache restore, no cargo. `cargo metadata` would
+        be all three, so the decision must be reached before `select()` is called."""
+        self.make_merge("notes/a.md")
+        with patch.object(ci_select, "load_metadata",
+                          side_effect=AssertionError("cargo metadata was called")):
+            p = self.plan()
+        self.assertEqual((p.tier, p.rust, p.role), ("none", False, "gate"))
 
-    def test_outputs(self):
-        for affected, want in (
-            (["core", "engine"], ["affected=core engine", "any=true",
-                                  "filterset=package(=core) + package(=engine)"]),
-            ([], ["affected=", "any=false", "filterset="]),
-        ):
-            out = self.root / "output"
-            out.write_text("")
-            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
-                    patch.object(ci_fast_scope, "scope", return_value=(affected, "")), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(ci_fast_scope.main(["-p", "core", "-p", "engine"]), 0)
-            self.assertEqual(out.read_text().splitlines(), want)
+    def test_an_unrelated_crate_still_counts_as_a_rust_change(self):
+        self.make_merge("crates/leaf/src/lib.rs", "notes/a.md")
+        p = self.plan()
+        self.assertEqual((p.tier, p.rust), ("quick", True))
+        self.assertEqual(p.changed, ["leaf"])
+
+    # -- outputs ---------------------------------------------------------------
+    def test_outputs_are_written_for_every_gated_step(self):
+        out = self.root / "output"
+        out.write_text("")
+        plan = ci_fast_scope.Plan("gate", "quick", True, "", ["leaf"], ["leaf"])
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                patch.object(ci_fast_scope, "plan", return_value=plan), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci_fast_scope.main(), 0)
+        written = dict(line.split("=", 1) for line in out.read_text().splitlines())
+        self.assertEqual(written["role"], "gate")
+        self.assertEqual(written["tier"], "quick")
+        self.assertEqual(written["profile"], "quick")
+        self.assertEqual(written["packages"], "-p leaf")
+        self.assertEqual(written["filterset"], "package(=leaf)")
+        self.assertEqual(written["tests_any"], "true")
+        self.assertEqual(written["durable"], "false")
+
+    def test_the_aggregate_role_asks_for_no_work_at_all(self):
+        values = ci_fast_scope.outputs(ci_fast_scope.Plan("aggregate", "none", False, ""))
+        self.assertEqual(values["role"], "aggregate")
+        for key in ("clippy_any", "tests_any", "lws_saml", "durable", "merkle", "zkrdf",
+                    "conformance", "rust"):
+            with self.subTest(key):
+                self.assertEqual(values[key], "false")
+
+    def test_the_full_tier_builds_the_whole_core_package_set_and_narrows_with_a_filter(self):
+        plan = ci_fast_scope.Plan("gate", "full", True, "",
+                                  changed=["sparq-core"],
+                                  affected=["sparq-core", "sparq-engine", "sparq-geo"])
+        values = ci_fast_scope.outputs(plan)
+        packages = values["packages"].split()
+        for crate in ci_fast_scope.CORE_CRATES:
+            self.assertIn(crate, packages, "a smaller package set resolves other features")
+        self.assertEqual(values["filterset"],
+                         "(package(=sparq-core) + package(=sparq-engine)) and "
+                         "not (binary(durable_restart) + binary(backup_restore))")
+        self.assertEqual(values["profile"], "ci")
+
+    def test_the_quick_tier_tests_and_lints_the_directly_changed_crate(self):
+        plan = ci_fast_scope.Plan("gate", "quick", True, "",
+                                  changed=["sparq-geo"], affected=["sparq-geo", "sparq-cli"])
+        values = ci_fast_scope.outputs(plan)
+        self.assertEqual(values["packages"], "-p sparq-geo")
+        self.assertEqual(values["filterset"], "package(=sparq-geo)")
+        # clippy still covers the affected crates among this check's own set.
+        self.assertEqual(values["clippy"].split(), ["-p", "sparq-cli", "-p", "sparq-geo"])
+        self.assertEqual(values["durable"], "false")
+
+    def test_the_ratchet_keys_on_the_closure_in_both_tiers(self):
+        """An engine change is a quick tier but must still run the W3C ratchet."""
+        for tier in ("quick", "full"):
+            with self.subTest(tier):
+                plan = ci_fast_scope.Plan("gate", tier, True, "", changed=["sparq-engine"],
+                                          affected=["sparq-engine", "sparq-conformance"])
+                self.assertEqual(ci_fast_scope.outputs(plan)["conformance"], "true")
+
+    def test_the_slow_list_is_read_from_the_nextest_config(self):
+        entries = ci_fast_scope.slow_tests()
+        self.assertTrue(entries)
+        for entry in entries:
+            with self.subTest(entry["filter"]):
+                self.assertTrue(entry["reason"].strip())
+                self.assertTrue(entry["main_step"].strip())
+        self.assertEqual(ci_fast_scope.slow_filterset(),
+                         " + ".join(e["filter"] for e in entries))
 
 
 class Wiring(unittest.TestCase):
     def setUp(self):
-        self.workflow = yaml.safe_load(WORKFLOW.read_text())
+        self.text = WORKFLOW.read_text()
+        self.workflow = yaml.safe_load(self.text)
         self.jobs = self.workflow["jobs"]
+        self.gate = self.jobs["ci-fast"]
 
-    def test_every_gated_step_runs_exactly_when_its_crates_are_affected(self):
-        """A misspelt id, output or crate would make a condition false forever."""
-        gated = 0
-        for name, job in self.jobs.items():
-            named = {}
-            for step in job["steps"]:
-                run = str(step.get("run", ""))
-                if "ci_fast_scope.py" in run:
-                    self.assertNotIn("if", step)
-                    named[step["id"]] = self.crates(run.split("ci_fast_scope.py", 1)[1])
-                    self.assertEqual(job["steps"][0]["with"]["fetch-depth"], 2, name)
-                    continue
-                tested = self.crates(run) if re.search(r"cargo (clippy|nextest|test|run) ", run) else []
-                condition = str(step.get("if", ""))
-                with self.subTest(job=name, step=step.get("name")):
-                    for step_id, output in re.findall(r"steps\.(\w+)\.outputs\.(\w+)", str(step)):
-                        if step_id in named:
-                            self.assertIn(output, ("affected", "any", "filterset"))
-                    if any_of := re.fullmatch(r"steps\.(\w+)\.outputs\.any == 'true'", condition):
-                        gated += 1
-                        scope = named[any_of[1]]
-                        self.assertLessEqual(set(tested), set(scope))
-                        if name != "lint" and tested:
-                            self.assertEqual(tested, scope)
-                    elif one := re.fullmatch(
-                            r"contains\(format\(' \{0\} ', steps\.(\w+)\.outputs\.affected\), ' (\S+) '\)", condition):
-                        gated += 1
-                        self.assertIn(one[2], named[one[1]])
-                        self.assertEqual(tested, [one[2]])
-                    else:
-                        self.assertEqual(tested, [], "tests crates without asking the scope")
-        self.assertGreater(gated, 15)
+    def test_exactly_one_job_is_named_ci_fast_and_it_is_never_skipped(self):
+        """A skipped job reads as SATISFIED to branch protection, and two jobs of this
+        name on one commit would let one shadow the other."""
+        named = [name for name, job in self.jobs.items() if job.get("name") == "ci-fast"]
+        self.assertEqual(named, ["ci-fast"])
+        self.assertEqual(self.gate["if"], "always()")
+        # The only swallowed step anywhere here is the non-blocking formatter.
+        swallowing = [s.get("name") for job in self.jobs.values() for s in job["steps"]
+                      if s.get("continue-on-error")]
+        self.assertEqual(set(swallowing),
+                         {"rustfmt (non-blocking until the workspace reformat lands)"})
 
-    def crates(self, command: str) -> list[str]:
-        """The crates a command line names, with $CORE_CRATES expanded."""
-        words = re.split(r"\s", command.replace("$CORE_CRATES", self.workflow["env"]["CORE_CRATES"]))
-        if "cargo" in words:
-            return [crate for flag, crate in zip(words, words[1:]) if flag == "-p"]
-        return [word for word in words if word and word != "-p"]
+    def test_every_other_job_is_skipped_without_a_runner_on_a_pull_request(self):
+        self.assertEqual(sorted(set(self.jobs) - {"ci-fast"}), sorted(MAIN_ONLY))
+        for name in MAIN_ONLY:
+            with self.subTest(name):
+                self.assertEqual(self.jobs[name]["if"], EVENT_CONDITION)
 
-    def test_the_core_tests_run_the_affected_filterset(self):
-        step = next(s for s in self.jobs["test"]["steps"] if s.get("name") == "Tests (nextest)")
-        self.assertEqual(step["env"], {"AFFECTED": "${{ steps.core.outputs.filterset }}"})
-        self.assertIn('-E "($AFFECTED) and ', step["run"])
+    def test_the_verdict_requires_every_job_this_event_ran(self):
+        """On main the required check is only as good as the jobs it waits for."""
+        needs = self.gate["needs"]
+        # The backing matrix has never been in the required set (it is documented as
+        # main-only); everything else main runs must be.
+        self.assertEqual(sorted(needs), sorted(set(MAIN_ONLY) - {"test-backing"}))
+        script = next(s for s in self.gate["steps"]
+                      if s.get("name") == "Verdict of the jobs this event ran")
+        self.assertEqual(script["if"], "steps.plan.outputs.role == 'aggregate'")
+        for status in ("failure", "cancelled", "skipped"):
+            for job in needs:
+                with self.subTest(job=job, status=status):
+                    results = {n: {"result": status if n == job else "success"} for n in needs}
+                    import json
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", script["run"]], capture_output=True, text=True,
+                        env=dict(os.environ, NEEDS=json.dumps(results)))
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(f"{job}: {status}", result.stdout)
 
-    def test_the_scopes_cover_the_crates_this_check_has_always_tested(self):
-        scopes = {name: [self.crates(s["run"].split("ci_fast_scope.py", 1)[1])
-                         for s in job["steps"] if "ci_fast_scope.py" in str(s.get("run", ""))]
-                  for name, job in self.jobs.items()}
-        core = self.crates("$CORE_CRATES")
-        self.assertEqual({name: found for name, found in scopes.items() if found}, {
-            "lint": [[*core, "sparq-reason"]],
-            "test": [core, ["sparq-merkle-suite"]],
-            "test-zkrdf": [["sparq-zkrdf"]],
-            "test-backing": [["sparq-core"]],
-            "test-reason": [["sparq-reason"]],
-            "conformance": [["sparq-conformance"]],
-        })
+    def test_the_gate_and_the_aggregator_are_complementary_halves_of_one_job(self):
+        """Every step either belongs to the pull-request gate or to main's verdict."""
+        gate_steps = aggregate_steps = 0
+        for step in self.gate["steps"]:
+            condition = str(step.get("if", ""))
+            if "role == 'aggregate'" in condition:
+                aggregate_steps += 1
+            elif ("steps.plan.outputs" in condition or "steps.docs.outputs" in condition
+                  or "steps.unsafe.outputs" in condition
+                  or condition == "github.event_name == 'pull_request'"):
+                gate_steps += 1
+            else:  # checkout and the plan step itself run for both
+                with self.subTest(step=step.get("name") or step.get("uses")):
+                    self.assertIn(step.get("id", ""), ("", "plan"))
+        self.assertEqual(aggregate_steps, 1)
+        self.assertGreater(gate_steps, 15)
 
-    def test_the_input_audit_gates_the_lint_job(self):
-        step = next(s for s in self.jobs["lint"]["steps"] if "ci_audit_inputs.py" in str(s.get("run", "")))
-        self.assertEqual((step["if"], step.get("continue-on-error")), ("!cancelled()", None))
+    def test_no_cargo_runs_before_the_plan_says_the_diff_touches_rust(self):
+        """Requirement: a diff with no Rust effect installs no toolchain, restores no
+        cache and runs no cargo."""
+        seen_plan = False
+        for step in self.gate["steps"]:
+            name = step.get("name") or step.get("uses", "")
+            if step.get("id") == "plan":
+                seen_plan = True
+                continue
+            body = str(step.get("run", "")) + str(step.get("uses", ""))
+            touches_rust = ("cargo " in body or "rust-cache" in body
+                            or "install-action" in body or "zk-exact-setup" in body)
+            if not touches_rust:
+                continue
+            with self.subTest(step=name):
+                self.assertTrue(seen_plan, "runs cargo before the plan step")
+                self.assertNotEqual(str(step.get("if", "")), "",
+                                    "every cargo step must be gated on the plan")
+
+    def test_the_gate_restores_a_cache_that_main_actually_saves(self):
+        """rust-cache keys carry the JOB id, and on main this job runs no cargo — without
+        a shared key nothing it restores could ever have been written."""
+        gate_cache = next(s for s in self.gate["steps"] if "rust-cache" in str(s.get("uses", "")))
+        key = gate_cache["with"]["shared-key"]
+        savers = [name for name, job in self.jobs.items()
+                  if any(s.get("with", {}).get("shared-key") == key
+                         for s in job["steps"] if "rust-cache" in str(s.get("uses", "")))]
+        self.assertEqual(sorted(savers), ["ci-fast", "test"])
+        # …and that saver must build every leg the gate can run, or a pull request pays
+        # for a cold build of whatever it did not.
+        warm = next(s for s in self.jobs["test"]["steps"]
+                    if str(s.get("name", "")).startswith("Warm the required job's cache"))
+        for command in ("-p sparq-conformance", "-p sparq-zkrdf", "-p sparq-reason"):
+            with self.subTest(command):
+                self.assertIn(command, warm["run"])
+
+    def test_the_core_crate_set_cannot_drift_from_the_selector(self):
+        env = self.workflow["env"]["CORE_CRATES"].split()
+        self.assertEqual([c for flag, c in zip(env, env[1:]) if flag == "-p"],
+                         ci_fast_scope.CORE_CRATES)
+
+    def test_the_ratchet_and_its_floor_are_unchanged_in_both_shapes(self):
+        """The conformance block is duplicated between the gate and main's own job; the
+        command and the floor must be identical in both."""
+        runs = [s["run"] for job in self.jobs.values() for s in job["steps"]
+                if "RATCHET=" in str(s.get("run", ""))]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0], runs[1])
+        self.assertIn("RATCHET=1229", runs[0])
+        suites = [s["run"] for job in self.jobs.values() for s in job["steps"]
+                  if "sparq-conformance --bin sparq-conformance" in str(s.get("run", ""))]
+        self.assertEqual(len(suites), 2)
+        self.assertEqual(suites[0], suites[1])
+
+    def test_the_quick_tier_selects_the_quick_profile_and_the_full_tier_ci(self):
+        step = next(s for s in self.gate["steps"] if s.get("name") == "Tests (nextest)")
+        self.assertIn("--profile ${{ steps.plan.outputs.profile }}", step["run"])
+        self.assertEqual(step["env"], {"FILTERSET": "${{ steps.plan.outputs.filterset }}"})
+        self.assertIn('-E "$FILTERSET"', step["run"])
+
+    def test_the_slow_list_still_runs_on_main(self):
+        """The dedicated step for the slow list must be in main's layout, not only in the
+        gate's full tier."""
+        for entry in ci_fast_scope.slow_tests():
+            with self.subTest(entry["filter"]):
+                self.assertIn(entry["main_step"],
+                              [s.get("name") for s in self.jobs["test"]["steps"]])
+
+    def test_marking_a_draft_ready_does_not_repeat_the_run(self):
+        trigger = self.workflow.get("on", self.workflow.get(True))
+        self.assertEqual(trigger["pull_request"]["types"], ["opened", "synchronize", "reopened"])
+        for event in ("push", "merge_group", "workflow_dispatch"):
+            self.assertIn(event, trigger)
 
 
 if __name__ == "__main__":

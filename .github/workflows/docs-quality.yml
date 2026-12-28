@@ -938,6 +938,14 @@ jobs:
         run: python3 scripts/tests/test_ci_fast_scope.py
       - name: ci-fast replaces superseded runs without waiting for them
         run: python3 scripts/tests/test_ci_fast_concurrency.py
+      # ci-fast's quick tier leaves the `[sparq.slow-tests]` list out. This proves the
+      # list, the `quick` nextest profile and the ci-fast step that still runs every
+      # entry on main cannot drift apart, so nothing on the list can quietly stop being
+      # run before a merge. Carries a hermetic --self-test step of its own.
+      - name: Self-test nextest slow-list checker
+        run: python3 scripts/check-nextest-slow-list.py --self-test
+      - name: nextest slow list still runs on main — GATING
+        run: python3 scripts/check-nextest-slow-list.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s

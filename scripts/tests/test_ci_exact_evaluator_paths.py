@@ -144,8 +144,10 @@ class EvaluatorDocumentationGate(unittest.TestCase):
         self.assertTrue(selector.requires_execution("workflow_dispatch", "", "", "evaluator-docs"))
 
     def test_pull_request_classifies_the_test_merge_against_its_first_parent(self):
-        docs = workflow_jobs(CI_FAST)["evaluator-docs"]
-        step = next(s for s in docs.split("\n      - ")
+        # On a pull request the required check is the single `ci-fast` job, so the
+        # first-parent shell lives there; `evaluator-docs` only runs off that path.
+        gate = workflow_jobs(CI_FAST)["ci-fast"]
+        step = next(s for s in gate.split("\n      - ")
                     if s.startswith("name: Classify evaluator documentation inputs\n"))
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,7 +181,8 @@ esac
     def test_required_job_runs_both_strict_builds_and_html_check_when_selected(self):
         docs = workflow_jobs(CI_FAST)["evaluator-docs"]
         header, body = docs.split("    steps:\n", 1)
-        self.assertNotIn("    if:", header)
+        # Main-only: on a pull request the single `ci-fast` job runs these same steps.
+        self.assertIn("    if: github.event_name != 'pull_request'\n", header)
         self.assertNotIn("continue-on-error:", docs)
         steps = body.split("\n      - ")
         self.assertIn("fetch-depth: 2", steps[0])
@@ -192,7 +195,7 @@ esac
         )
         self.assertEqual(docs.count("        if:"), 2)
         self.assertIn("        id: changes\n", classify)
-        self.assertIn("          python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs\n", classify)
+        self.assertIn("        run: python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs\n", classify)
         self.assertIn("          EXACT_HEAD_SHA: ${{ github.sha }}\n", classify)
         self.assertIn("          EXACT_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}\n", classify)
         self.assertIn("          DOCS_REQUIRED: ${{ steps.changes.outputs.required }}\n", guard)
@@ -222,27 +225,32 @@ esac
                                         env=dict(os.environ, DOCS_REQUIRED=output))
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
-    def test_native_zkrdf_and_published_exchange_run_together_in_parallel(self):
+    def test_native_zkrdf_and_published_exchange_run_together(self):
         jobs = workflow_jobs(CI_FAST)
         job = jobs["test-zkrdf"]
         self.assertNotIn("    needs:", job)
         self.assertNotIn("continue-on-error:", job)
-        # The only condition is the affected-crate scope, which test_ci_fast_scope.py checks.
+        # Main-only; on a pull request the gate runs the same two commands, gated on the
+        # plan's zkRDF output, which test_ci_fast_scope.py checks.
         self.assertEqual(set(re.findall(r"(?m)^ +if: .*$", job)),
-                         {"        if: steps.scope.outputs.any == 'true'"})
-        self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", job)
-        self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", job)
-        self.assertIn('--ignored --exact "$test_name"', job)
-        self.assertIn("grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'", job)
-        self.assertNotIn("sparq-zkrdf", jobs["test"])
+                         {"    if: github.event_name != 'pull_request'"})
+        for body in (job, jobs["ci-fast"]):
+            self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", body)
+            self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", body)
+            self.assertIn('--ignored --exact "$test_name"', body)
+            self.assertIn("grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'", body)
+        self.assertNotIn("cargo test --locked -p sparq-zkrdf\n", jobs["test"])
 
     def test_documentation_and_zkrdf_results_control_required_check(self):
-        aggregate = workflow_jobs(CI_FAST)["ci-fast"]
-        self.assertIn("    name: ci-fast\n", aggregate)
-        self.assertEqual(re.findall(r"^    if: .+$", aggregate, re.M), ["    if: always()"])
-        self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", aggregate)
-        needs = re.search(r"^    needs: \[(.+)\]$", aggregate, re.M).group(1).split(", ")
-        script = textwrap.dedent(aggregate.split("        run: |\n", 1)[1])
+        """On main the required check is only as good as the jobs it waits for."""
+        gate = workflow_jobs(CI_FAST)["ci-fast"]
+        self.assertIn("    name: ci-fast\n", gate)
+        self.assertEqual(re.findall(r"^    if: .+$", gate, re.M), ["    if: always()"])
+        self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", gate)
+        needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M).group(1).split(", ")
+        script = textwrap.dedent(
+            gate.split("name: Verdict of the jobs this event ran\n", 1)[1]
+                .split("        run: |\n", 1)[1])
         for required in ("evaluator-docs", "test-zkrdf"):
             self.assertIn(required, needs)
             for status in ("success", "failure", "cancelled", "skipped"):
