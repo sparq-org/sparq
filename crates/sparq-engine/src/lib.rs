@@ -241,6 +241,15 @@ pub mod anchor_incidence_testing {
     }
 }
 
+/// Test-only: runs `f` with the plans whose intermediate results row and byte
+/// caps have always measured, so a differential test can compare them with the
+/// plans that [`QueryBudget`] caps normally try first. Queries without such a
+/// cap are unaffected. NOT part of the stable query API.
+#[doc(hidden)]
+pub fn with_ordinary_plans<T>(f: impl FnOnce() -> T) -> T {
+    exec::budget::with_ordinary_plans(f)
+}
+
 /// Test/measurement hooks for the correlated (theta) anti-join — the
 /// `OPTIONAL … FILTER(!bound(?nb))` negation idiom with a correlated inner FILTER
 /// (bead sq-7d3dj.30.9, SP2Bench q06). A semantics-preserving perf optimisation that
@@ -314,6 +323,8 @@ pub struct QueryBudget {
     /// Upper bound on the rows of any materialised (intermediate or final) result.
     /// This is a *working-set* bound: a query whose intermediate result exceeds it
     /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
+    /// If a faster plan exceeds this or `max_bytes`, the query is evaluated once
+    /// more with a more conservative plan, and only that outcome is final.
     pub max_rows: Option<usize>,
     /// [OPUS-4.8] (sq-s5is) Upper bound, in BYTES, on the estimated working-set size of
     /// any materialised (intermediate or final) result — the byte-accounted twin of
@@ -1474,6 +1485,10 @@ pub fn query_json_stream_prepared_with_budget(
     let active = active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
+    let mut sink = |chunk| {
+        exec::budget::commit_output();
+        sink(chunk)
+    };
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {

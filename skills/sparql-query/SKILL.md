@@ -165,7 +165,9 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   literals, so a few very wide rows or a huge computed literal is bounded where the row cap is
   blind. Both are coarse cooperative ceilings (checked at operator entry / per outer loop), a
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
-  `query budget exceeded (max-rows|max-bytes)`. `with_cancel(Arc<AtomicBool>)` adds a cross-thread
+  `query budget exceeded (max-rows|max-bytes)`. Both measure the plan that runs: if a faster plan
+  exceeds one, the query is evaluated once more with a more conservative plan, which decides.
+  The deadline spans both attempts. `with_cancel(Arc<AtomicBool>)` adds a cross-thread
   cancellation handle; a `Relaxed` store of `true` aborts cooperatively at the next coarse poll with
   `query budget exceeded (cancelled)`. `cancelled_by(flag)` creates an otherwise-unlimited budget.
 
@@ -1452,9 +1454,9 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
-  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
-  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
+  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
+  flag. Literal seeding declines correlated evaluation and constants
   without a safe key, including floats and dates. ASK can probe from one anchor through a
   shared endpoint to the other anchor before evaluating both components. A candidate
   must pass SPARQL value comparison. A miss resumes the component plan because distinct

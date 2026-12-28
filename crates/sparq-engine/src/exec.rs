@@ -65,14 +65,15 @@ mod filter_probe;
 pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 /// Filter pushdown can change intermediate sizes and which operands are
-/// evaluated. Retain the original plan when either is observable.
+/// evaluated. Retain the original plan when either is observable and the
+/// query cannot start over.
 #[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
     }
-    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+    !budget::evaluation_capacity_active() && !budget::keep_ordinary_plan()
 }
 
 #[path = "numeric_capacity.rs"]
@@ -941,6 +942,17 @@ mod order_bindings_worker_reinstall;
 // Actual public-query path and physical RHS-work witness for #3105.
 #[cfg(test)]
 mod capped_rhs_tests;
+
+// Row and byte caps around what each plan holds.
+#[cfg(all(
+    test,
+    feature = "algebra-rewrite",
+    feature = "dp-planner",
+    feature = "value-join",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+mod limited_plans_tests;
 
 // Nullable path semantics have an independent bottom-up test oracle.
 #[cfg(test)]

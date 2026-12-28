@@ -590,6 +590,7 @@ fn object_filtered_seed_forces_hash_and_charges_the_whole_join() {
     check_join_budget(&g, query, 26, 3, 22, 0);
 }
 
+/// Checks the join of the ordinary plan, which runs once even beyond a cap.
 fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usize, scans: usize) {
     let bytes = rows * width * std::mem::size_of::<Id>();
     for query in [query, &format!("{query} LIMIT 1")] {
@@ -598,7 +599,10 @@ fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usi
             max_bytes: Some(bytes),
             ..crate::QueryBudget::unlimited()
         };
-        assert_eq!(crate::query_with_budget(g, query, &limit).unwrap().len(), 1);
+        let run = |limit: &_| {
+            crate::with_ordinary_plans(|| crate::query_with_budget(g, query, limit))
+        };
+        assert_eq!(run(&limit).unwrap().len(), 1);
         for (max_rows, max_bytes, cause) in [
             (Some(cap), None, "max-rows"),
             (None, Some(cap * std::mem::size_of::<Id>()), "max-bytes"),
@@ -607,7 +611,7 @@ fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usi
             limit.max_rows = max_rows;
             limit.max_bytes = max_bytes;
             take_observed();
-            let err = crate::query_with_budget(g, query, &limit).unwrap_err();
+            let err = run(&limit).unwrap_err();
             assert_eq!(err, format!("query budget exceeded ({cause})"));
             assert_eq!(take_observed().1, scans);
         }
@@ -621,10 +625,14 @@ fn sparql_join_budget_fails_instead_of_returning_a_partial_bag() {
         max_rows: Some(40),
         ..crate::QueryBudget::unlimited()
     };
+    // Count the work of the ordinary plan, which does not start over.
+    let run = |g: &Graph, query: &str| {
+        crate::with_ordinary_plans(|| crate::query_with_budget(g, query, &limit)).unwrap_err()
+    };
     let seed_sorts = usize::from(!BUILT.contains(&Perm::Pso));
     for (query, sorts) in [(SORTED_QUERY, seed_sorts), (FILTER_QUERY, 1)] {
         take_observed();
-        let err = crate::query_with_budget(&g, query, &limit).unwrap_err();
+        let err = run(&g, query);
         assert_eq!(err, "query budget exceeded (max-rows)");
         assert_eq!(take_observed(), (sorts, 21));
         assert_eq!(
@@ -637,7 +645,7 @@ fn sparql_join_budget_fails_instead_of_returning_a_partial_bag() {
     // Two rows per probe. The poll after crossing 40 must stop the next probe.
     let compressed = g.into_compressed();
     take_observed();
-    let err = crate::query_with_budget(&compressed, FILTER_QUERY, &limit).unwrap_err();
+    let err = run(&compressed, FILTER_QUERY);
     assert_eq!(err, "query budget exceeded (max-rows)");
     assert_eq!(take_observed(), (1, 21));
 }

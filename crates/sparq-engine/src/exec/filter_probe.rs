@@ -247,7 +247,9 @@ impl<'a> Arm<'a> {
                 // subtree can also use the preceding subtree's bindings.
                 let left = self.eval(graph, key, l, sibling);
                 let right = self.eval(graph, key, r, Some(&left));
-                join_bindings(left, right)
+                let out = join_bindings(left, right);
+                budget::charge_intermediate(out.rows.len(), out.vars.len());
+                out
             }
         }
     }
@@ -388,6 +390,7 @@ pub(super) fn try_root(
     } else {
         join_bindings(prefix, eval_graph_pattern(graph, local, right)?)
     };
+    budget::check_with_width(joined.rows.len(), joined.vars.len())?;
     let mut b = project_bindings(joined, variables);
     if distinct {
         distinct_bindings(&mut b);

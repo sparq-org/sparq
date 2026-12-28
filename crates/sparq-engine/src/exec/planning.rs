@@ -905,6 +905,7 @@ fn try_root_leaf(
     #[cfg(target_arch = "wasm32")]
     let keyed = None;
     let driver = keyed.unwrap_or_else(|| eval_join_tree(graph, prepared, child, &[], None));
+    budget::charge_intermediate(driver.rows.len(), driver.vars.len());
     budget::check(0)?;
     let n = driver.rows.len();
     if n == 0 {
@@ -935,6 +936,7 @@ fn try_root_leaf(
     } else {
         join_projected(driver, other, vars)
     };
+    budget::charge_intermediate(out.rows.len(), out.vars.len());
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_work(out.rows.len());
     Ok(Some(out))
@@ -1276,10 +1278,12 @@ fn eval_plain_tree(
 fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
     budget::check(0)?;
     // Compact indexes can decline a requested scan order.
-    Ok(match driver.sorted_by.as_ref() {
+    let out = match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
         _ => hash_join_with_parallelism(&driver, &other, !budget::active()),
-    })
+    };
+    budget::charge_intermediate(out.rows.len(), out.vars.len());
+    Ok(out)
 }
 
 /// Evaluate the chosen join tree. Project matching rows directly for ordered
@@ -1311,9 +1315,10 @@ fn eval_subtree(
             bind_join_run_grouping::observe_dp_join(false);
             bind_join_run_grouping::observe_dp_work(out.rows.len());
         }
+        budget::charge_intermediate(out.rows.len(), out.vars.len());
         return out;
     }
-    match tree {
+    let out = match tree {
         crate::dp::JoinTree::Leaf(i) => {
             let p = &prepared[*i];
             scan_to_bindings(
@@ -1342,7 +1347,9 @@ fn eval_subtree(
             bind_join_run_grouping::observe_dp_work(result.rows.len());
             result
         }
-    }
+    };
+    budget::charge_intermediate(out.rows.len(), out.vars.len());
+    out
 }
 
 pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {

@@ -117,6 +117,7 @@ fn select_bindings(
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let Some(b) = predicate_bind_filter(graph, inner)? {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
             #[cfg(test)]
             IRI_FILTER_USED.set(true);
             return Ok(project_bindings(b, variables));
@@ -361,7 +362,7 @@ fn seek_predicate(
     let mut rest = subjects.rows.as_ref();
     let mut rows = Vec::new();
     'blocks: for block in matches.rows.chunks(1024) {
-        budget::check(0)?;
+        budget::check_with_width(rows.len(), 3)?;
         #[cfg(all(
             feature = "dp-planner",
             feature = "parallel",

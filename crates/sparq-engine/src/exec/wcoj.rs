@@ -504,6 +504,7 @@ pub(super) fn scan_to_bindings_from(
     if limit.is_none() && scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
         let rows: Vec<Row> = scan_rows.par_iter().filter_map(build_row).collect();
+        budget::charge_intermediate(rows.len(), vars.len());
         return Bindings::new(vars, rows, sorted_by);
     }
 
@@ -526,6 +527,7 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
+    budget::charge_intermediate(rows.len(), vars.len());
     Bindings::new(vars, rows, sorted_by)
 }
 

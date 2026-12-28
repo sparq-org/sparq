@@ -354,7 +354,7 @@ algebra-rewrite = []
 # collisions eliminated by the same sq-lr2ii machinery that runs today). Only the component
 # hash join requires a cross-component equality. Separately, a mandatory residual literal
 # equality can seed indexed scans of one or two patterns. Both paths decline non-total
-# filters (function calls), triple-term patterns and an armed budget or zk trace.
+# filters (function calls), triple-term patterns and an armed zk trace.
 # OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
