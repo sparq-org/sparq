@@ -26,17 +26,18 @@ pub(crate) fn check(
         method.iri == sparq_zk_exact::METHOD && method.suite == sparq_merkle_suite::columns::SUITE;
     // Original ASK also passed the carrier's positive algebra checks at
     // both endpoints. In particular, they exclude unary sign expressions.
-    let extended = method.is_extended_zkrdf();
+    let profile = zkrdf::extended_profile(method);
+    let extended = profile.is_some();
     if exact {
         sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
             sparq_zk_exact::Error::Capacity => Rejection::Capacity,
             _ => Rejection::UnsupportedQuery,
         })?;
-    } else if extended {
+    } else if let Some(profile) = profile {
         if req.max_result_size == 0 {
             return Err(Rejection::ResultSize);
         }
-        zkrdf::admit(method, &req.query)?;
+        zkrdf::admit(profile, &req.query)?;
     }
     let query = if exact || extended {
         SparqlParser::new()

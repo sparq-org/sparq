@@ -155,7 +155,9 @@ impl BatchedShares {
 /// length `k` (the positional row-binding requires aligned columns); every batch
 /// [`RowBinding::Positional`]. A length / binding mismatch is an
 /// [`MpcError::Protocol`], never a silent wrong answer. The result carries the
-/// `k`-row positional binding. Zero communication rounds (pure local addition),
+/// `k`-row positional binding. Sums are taken in the field, so the caller keeps every
+/// true row sum below `p`; batches from [`ShamirBackend`]'s `share_private_inputs`, at
+/// most one per party, already do. Zero communication rounds (pure local addition),
 /// the honest-majority Shamir sweet spot.
 pub fn per_row_sum(batches: &[BatchedShares]) -> Result<BatchedShares, MpcError> {
     let first = batches
