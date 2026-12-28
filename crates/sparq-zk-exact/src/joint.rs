@@ -6,7 +6,7 @@
 //! open the result and make one Groth16 proof, all on shares. The evidence has
 //! the form that a single holder makes, and [`VerifierKey::verify`] checks it.
 //!
-//! What this gives and what it does not is in the README.
+//! What this gives and what it does not is in `skills/zk-answers/references/exact-joint.md`.
 mod link;
 mod shares;
 pub(crate) mod tape;
@@ -65,7 +65,7 @@ pub struct Session<'a> {
 
 impl Approved {
     /// Prepare a joint answer. Fails for requests whose answer the parties
-    /// cannot compute on shares, see the README.
+    /// cannot compute on shares.
     pub fn joint<'a>(&'a self, req: &'a Request, origin: &str) -> Result<Session<'a>> {
         if origin != req.domain {
             return Err(Error::Refused);

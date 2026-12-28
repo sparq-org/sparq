@@ -463,6 +463,11 @@ The routing driver includes both native schemes alongside hidden age,
 join-absence, payment-bag and group-count. `Approved::constraints()` reports
 the matrix size. Linkable proof bytes include all digest and signature pairs.
 
+### Joint exact answers
+
+Several holders can answer one request without showing each other their credentials. Three computing parties make the proof on secret shares with `Approved::joint`, `joint::Session::contribute`, `joint::Session::compute` and `StoredRequest::present_joint`. The verifier's code and the presentation are the ordinary ones.
+Soundness does not depend on the parties. Privacy needs at least two honest parties and a third that follows the protocol. Read [how to run it, what it covers and who learns what](references/exact-joint.md).
+
 ### General exact queries
 
 The [v13 upgrade](#exact-bounded-answers) applies to every schema, including closed
