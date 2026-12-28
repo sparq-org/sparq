@@ -1,7 +1,10 @@
 # Direct ACIR for authenticated query plans
 
 **Experimental, research grade and externally unaudited.** This record describes the opt-in
-`sparq-zk-acir` crate and the conditions under which its claims apply. It is neither a
+`sparq-zk-acir` crate and the conditions under which its claims apply. The crate serves
+benchmarks and cross-checks. It is not a registered configuration of the circuit method
+`urn:sparq:vcq:method:noir-query:v2`, because it cannot prove every input that the
+method admits. This record is neither a
 cryptographic review nor a claim of complete SPARQL support.
 
 ## Backend and statement

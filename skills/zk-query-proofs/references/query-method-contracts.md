@@ -237,6 +237,12 @@ cached outputs where available, and checks them against the pins. The Node
 package accepts only queries that lower to a catalogued plan. The standalone
 native `method::Compiler` compiles the plan and derives the key locally.
 
+To derive a key from a checkout of a repository commit, install the pinned `nargo`
+and `bb` and fetch the Noir libraries with `nargo check` in `zk/noir-query/core`.
+Then run `python3 scripts/check-noir-dependency-aliases.py`. It compares each
+library with the commit in `zk/noir-query/dependencies.lock.json`, because `nargo`
+selects libraries by tag alone. Derive the key only after this check passes.
+
 The credential suite now authenticates proof metadata. `Credential::metadata`,
 `Credential::signed_message` and `credential::dataset_commitment` return `Result`;
 propagate their errors. Witness generation carries creation and verification
@@ -1030,6 +1036,9 @@ Set `SPARQ_PROVEKIT_CLI` to the trusted executable path for that test only
 `cargo test -p sparq-zk-query --features provekit --test proofs -- independent_ask_proofs_and_witness_controls --ignored --exact`.
 
 ## Direct ACIR
+
+This backend serves benchmarks and cross-checks. It is not a configuration of the
+published circuit method, because it refuses some inputs that the method proves.
 
 The opt-in, unpublished `sparq-zk-acir` crate is research grade and externally unaudited.
 Construct `let compiler = sparq_zk_acir::compiler(work_dir, crs_dir)?;` with a private
