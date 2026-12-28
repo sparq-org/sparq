@@ -482,8 +482,9 @@ pub use oblivious_join::{
     MAX_SLOT_LIMBS, MAX_SLOT_WORK,
 };
 pub use dp::{
-    dp_join_output, dp_set_output_to_recipient, BudgetAccount, BudgetLedger, DpOutputCost,
-    DpParams, DpRelease, Ratio, MAX_NOISE_SHIFT,
+    dp_join_output, dp_join_output_through, dp_set_output_to_recipient,
+    dp_set_output_to_recipient_through, BitProofCost, BudgetAccount, BudgetLedger, DpOutputCost,
+    DpParams, DpRelease, FixedReleases, Ratio, MAX_FIXED_RELEASES, MAX_NOISE_SHIFT,
 };
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.

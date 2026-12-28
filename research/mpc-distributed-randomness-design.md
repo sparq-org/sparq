@@ -449,7 +449,8 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      element, and the shuffle via `oblivious_shuffle`.
 
    *Public entry points that take a source:* `pipeline::run_federated_through`,
-   `HiddenValueJoin::batched_join_through` and `fully_oblivious_batched_join_through`,
+   `HiddenValueJoin::batched_join_through` and `fully_oblivious_batched_join_through`, the three
+   `dp` entry points that end in `_through` (`dp_batched_join_through` and two for own candidates),
    `ShamirBackend::share_private_input_through` and `share_private_inputs_through`, and
    `compare::disclose_threshold_verdict_through`. With the coin-toss source they mint no dealer.
    The entry points without a source argument still use the simulated dealer.

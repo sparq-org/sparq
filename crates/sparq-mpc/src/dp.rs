@@ -49,10 +49,36 @@
 //! drawer would need. With `n < 3` parties `t` is zero, no group is tolerated, and the release
 //! is refused.
 //!
-//! In this crate the draws are made in one process, and a simulated dealer turns each one into
-//! shares ([`crate::randomness::RandomnessModel::TrustedDealerSim`]). That dealer sees every
-//! draw, as it sees every other secret. The parties need a way to share their own values
-//! without a dealer before the statement above holds in a deployment.
+//! The draws have to be shared before they can be added. Who does this decides who else sees them:
+//!
+//! - **Entry points without a source argument**, and any entry point that gets the simulated
+//!   dealer as its source. The dealer turns each draw into shares, so it sees all of them, as it
+//!   sees every other secret. With the opened size it knows `c`. The statement about `t` parties
+//!   holds for everyone but the dealer.
+//! - **Entry points ending in `_through`, with [`crate::coin_toss::CoinTossRandomness`].** There is
+//!   no dealer. Each party shares its own padding, and only this party knows it. The shares that
+//!   any `t` others receive have the same distribution whatever the padding is. The parties learn
+//!   the released size and their own draws, and the relying party learns the rows.
+//!
+//! In both cases one process plays all the parties and so holds every value. The second case
+//! describes what each party would see if it ran its own part over the channels that
+//! [`crate::coin_toss`] assumes: private and authenticated, with an authenticated broadcast.
+//!
+//! # A party that deviates
+//!
+//! The guarantee is for parties that follow the protocol. With the coin-toss source, this is what
+//! changes when up to `t` of them do not:
+//!
+//! - **It chooses its padding instead of drawing it.** Nothing detects this. It does not weaken the
+//!   guarantee, because that rests on the draw of one honest party alone. It can make the released
+//!   size larger or smaller, within the `2k` slots of each party.
+//! - **It shares a padding value that is not a bit.** The `_through` entry points check a proof from
+//!   each party that its padding values are bits. The proof shows nothing else about them. A wrong
+//!   value passes with a probability of at most `2^-51`. Otherwise the release stops
+//!   before the size is opened, and the error names the party.
+//! - **It stops the run.** Any party can do this at any time. The release stays charged.
+//! - **It sends wrong values in any other step**, such as a multiplication or the shuffle. Nothing
+//!   detects this in general, and then neither the guarantee nor the rows can be relied on.
 //!
 //! # One draw
 //!
@@ -93,10 +119,15 @@
 //! # The budget
 //!
 //! [`BudgetLedger`] holds an account for each relying party, the party that asks for the
-//! release and receives the rows. Charges add up (basic composition): `epsilon` with `epsilon`,
-//! `delta` with `delta`. A charge that would exceed the budget is refused before any noise is
-//! drawn. A charge is recorded before the protocol starts, so a release that fails halfway
-//! stays charged.
+//! release and receives the rows. In the usual account, charges add up (basic composition):
+//! `epsilon` with `epsilon`, `delta` with `delta`. A charge that would exceed the budget is refused
+//! before any noise is drawn. A charge is recorded before the protocol starts, so a release that
+//! fails halfway stays charged.
+//!
+//! An account can instead be opened for a number of releases that is fixed in advance, all with the
+//! same limits on `epsilon` and `delta` ([`BudgetLedger::open_fixed_account`]). The optimal
+//! composition theorem then gives a smaller total, so the same budget can allow more releases.
+//! [`FixedReleases`] states the bound and its conditions.
 //!
 //! The plan of a release is public, and the relying party knows the exact rows of earlier
 //! releases. A bound, `epsilon` or `sensitivity` that is chosen from those rows can show their
@@ -108,13 +139,20 @@
 //! over those accounts. The ledger lives in memory only. A caller that needs the budget to
 //! survive a restart has to store it.
 
+mod composition;
 mod ledger;
 mod noise;
 mod output;
+mod padding;
 
+pub use composition::{FixedReleases, MAX_FIXED_RELEASES};
 pub use ledger::{BudgetAccount, BudgetLedger};
 pub use noise::{DpParams, Ratio, MAX_NOISE_SHIFT};
-pub use output::{dp_join_output, dp_set_output_to_recipient, DpOutputCost, DpRelease};
+pub use output::{
+    dp_join_output, dp_join_output_through, dp_set_output_to_recipient,
+    dp_set_output_to_recipient_through, DpOutputCost, DpRelease,
+};
+pub use padding::BitProofCost;
 
 #[cfg(doc)]
 use crate::oblivious_join::{MatchBit, PayloadWidths};
