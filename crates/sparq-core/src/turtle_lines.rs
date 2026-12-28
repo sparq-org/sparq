@@ -3,7 +3,7 @@
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
 use super::{
-    is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
+    has_bare_cr, is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
     turtle_chunk_capacity, turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id,
     TurtleParser, TurtleUnit,
 };
@@ -72,7 +72,7 @@ pub(super) fn leading_directives(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         directives.push(b'\n');
         start = skip_ws_comments(bytes, end);
     }
-    Some((directives, start))
+    (!has_bare_cr(bytes, 0..start)).then_some((directives, start))
 }
 
 // Count in fixed byte blocks. Only revisit blocks containing a cut,
@@ -149,16 +149,14 @@ pub(super) fn parse_group(
     // A language tag or escape can require the full parser in just
     // this group. Check the proposed cut before giving it that input.
     let block = scan_turtle_block(group, 0)?;
-    let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
-        (block.units.first()?, block.units.last()?)
-    else {
+    let TurtleUnit::Statement(first) = block.units.first()? else {
         return None;
     };
     // Any intervening directive would add a unit without a statement.
     if block.statements != expected || block.units.len() != expected {
         return None;
     }
-    parse_turtle_body(directives, &group[first.start..last.end]).ok()
+    parse_turtle_body(directives, &group[first.start..]).ok()
 }
 
 pub(super) fn parse(

@@ -272,6 +272,23 @@ mod tests {
     }
 
     #[test]
+    fn small_files_and_other_formats_are_not_chunked() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "formats").unwrap();
+        let path = dir.path().join("data");
+        // Valid in each of the formats.
+        let row = "<urn:s> <urn:p> <urn:o> .\n";
+        let text = row.repeat(PARALLEL_MIN_BYTES.div_ceil(row.len()));
+        for (len, chunked) in [(text.len(), true), (row.len() * 3, false)] {
+            std::fs::write(&path, &text[..len]).unwrap();
+            let file = File::open(&path).unwrap();
+            assert_eq!(parse(&file, "nt").is_some(), chunked);
+            for format in ["nq", "nquads", "trig", "n3", "unsupported"] {
+                assert!(parse(&file, format).is_none(), "{format}");
+            }
+        }
+    }
+
+    #[test]
     fn a_long_leading_comment_is_not_cut() {
         let dir = ScratchDir::create(&std::env::temp_dir(), "comment").unwrap();
         let path = dir.path().join("data");
@@ -333,6 +350,7 @@ mod tests {
             "<http://a/s> :p x:dotted.name .",
             ":s :p :o, 1 ; x:p true .",
             "[] :p [ :p _:a ] .",
+            ":s :p :a\\.b.",
             ":s :p :o . # note",
             ":s :p\n _:a .",
             "@prefix : <http://b/> .",
@@ -346,6 +364,8 @@ mod tests {
             ":s :p <<( :a :b _:a )>> .",
             ":s :p :o . :t :p :o .",
             "# note",
+            "# note\r:s :p :o .",
+            ":s :p :o . # note\r@prefix : <http://b/> .",
             "",
             ":s :p .",
         ];
@@ -356,8 +376,15 @@ mod tests {
         };
         let mut chunked = 0;
         for round in 0..400 {
-            let kinds = [8, 12, rows.len()][round % 3];
+            let kinds = [9, 13, rows.len()][round % 3];
             let mut text = String::from("@prefix : <http://a/> .\nPREFIX x: <http://x/>\n");
+            // More of the header, some of it on the line of the first statement.
+            text += match random(8) {
+                0 => "@prefix y: <http://y/> .[] :p 1 .\n",
+                1 => "@base <http://base/> . ",
+                2 => "# note\r@prefix : <http://c/> .\n",
+                _ => "",
+            };
             for i in 0..1 + random(40) {
                 // Mostly plain rows, so that a change is far from the start.
                 let row = rows[if random(8) == 0 {
