@@ -2,7 +2,7 @@
 use super::Affine;
 use blstrs::{Bls12, G2Affine, G2Prepared, G2Projective};
 use ff::Field;
-use group::{prime::PrimeCurveAffine, Curve, Group};
+use group::{prime::PrimeCurveAffine, Curve, Group, GroupEncoding};
 use pairing::{MillerLoopResult, MultiMillerLoop};
 use std::sync::LazyLock;
 
@@ -18,6 +18,12 @@ pub(crate) fn hash_to_curve(message: &[u8], dst: &[u8]) -> Point {
 // Hashing is quick here, so there is no table.
 pub(crate) fn message_generator(_: usize) -> Option<Point> {
     None
+}
+
+pub(super) fn decompress(bytes: &[u8; 48]) -> Option<Point> {
+    let mut encoding = <Point as GroupEncoding>::Repr::default();
+    encoding.as_mut().copy_from_slice(bytes);
+    Point::from_bytes(&encoding).into()
 }
 
 pub(crate) fn scalar_from_bytes(bytes: &[u8; 32]) -> Option<Scalar> {

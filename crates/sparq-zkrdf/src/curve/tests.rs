@@ -88,7 +88,7 @@ fn both_backends_produce_the_same_bytes() {
         }
     }
     assert!(other::normalize(&[]).is_empty() && backend::normalize(&[]).is_empty());
-    assert!(other::large_sum(&[], &[]).is_none());
+    assert!(other::large_sum(&[], &[]).is_some_and(|p| bool::from(p.is_identity())));
     // Reduction of a wide hash.
     for wide in [[0; 48], [255; 48], std::array::from_fn(|i| i as u8)] {
         let expected = bls12_381_plus::Scalar::from_okm(&wide);

@@ -2203,6 +2203,7 @@ dependencies = [
  "oxttl 0.2.3",
  "pairing",
  "rand_core 0.6.4",
+ "risc0-bigint2",
  "serde",
  "serde_json",
  "sha2 0.10.9",

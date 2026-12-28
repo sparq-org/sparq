@@ -62,9 +62,7 @@ pub(crate) fn scalar_bytes(value: &Scalar) -> [u8; 32] {
 
 /// Decode a point in the prime-order subgroup.
 pub(crate) fn decompress(bytes: &[u8; 48]) -> Option<Point> {
-    let mut encoding = <Point as GroupEncoding>::Repr::default();
-    encoding.as_mut().copy_from_slice(bytes);
-    Point::from_bytes(&encoding).into()
+    backend::decompress(bytes)
 }
 
 fn affine_bytes(point: &Affine) -> [u8; 48] {
@@ -254,8 +252,7 @@ fn sparse_digits(words: [u64; 5]) -> Vec<(usize, i8)> {
     digits
 }
 
-fn halves(scalar: &Scalar) -> [[u64; 5]; 2] {
-    let bytes = scalar_bytes(scalar);
+fn halves(bytes: &[u8; 32]) -> [[u64; 5]; 2] {
     let [high, low] =
         [&bytes[..16], &bytes[16..]].map(|b| u128::from_be_bytes(b.try_into().expect("half")));
     let (mut rest, mut quotient) = (high, 0u128);
@@ -312,7 +309,7 @@ impl Odd {
         };
         for (index, scalar) in terms {
             if backend::TIMES_SQUARE.is_some() {
-                let [own, image] = halves(&scalar);
+                let [own, image] = halves(&scalar_bytes(&scalar));
                 plan(2 * index, own);
                 plan(2 * index + 1, image);
             } else {
