@@ -71,13 +71,19 @@ pub(super) fn generate(seed: u64) -> Case {
         "optional" => format!("SELECT ?s ?x ?y {{ ?s :p ?x OPTIONAL {{ ?s :q ?y FILTER(?y {cmp} {n} || {condition}) }} }}"),
         "minus" => format!("SELECT ?a ?s {{ ?t :account ?a VALUES ?s {{ UNDEF <urn:s{n}> }} MINUS {{ ?s :returned true }} }}"),
         "slice" => format!("SELECT ?x {{ ?s :p ?x }} ORDER BY {direction}(?x) OFFSET {offset} LIMIT {limit}"),
-        "order" => format!("SELECT ?s ?a {{ ?s :account ?a }} ORDER BY {direction}(?s) ?a"),
+        "order" => [
+            format!("SELECT ?s {{ ?s :account ?a }} ORDER BY {direction}(?s)"),
+            format!("SELECT ?x {{ ?s :p ?x }} ORDER BY {direction}(?x)"),
+            format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {direction}(?x) ?s"),
+            format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {direction}(?s) ?x"),
+            format!("SELECT ?a (COUNT(*) AS ?n) {{ ?s :account ?a }} GROUP BY ?a ORDER BY {direction}(?n) ?a"),
+        ].choose(&mut rng).unwrap().clone(),
         "join" => format!("SELECT ?x ?y {{ ?s :p ?x . ?s :q ?y FILTER(?x {cmp} ?y) }}"),
         "distinct" => format!("SELECT DISTINCT ?x {{ ?s :p ?x FILTER(?x {cmp} {n}) }}"),
         "language" => format!(r#"SELECT ?v {{ ?s :category ?v FILTER(LANG(?v) = "{tag}") }}"#),
         "unicode" => {
             let f = ["UCASE", "LCASE", "STRLEN"].choose(&mut rng).unwrap();
-            format!("SELECT ?v ({f}(?v) AS ?out) {{ ?s schema:name ?v }}")
+            format!("SELECT ({f}(?v) AS ?out) {{ ?s schema:name ?v }}")
         }
         "timezone" => {
             let f = ["TZ", "TIMEZONE", "HOURS", "SECONDS"].choose(&mut rng).unwrap();
