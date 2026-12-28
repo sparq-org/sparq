@@ -147,7 +147,7 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
-Queries follow SPARQL 1.2: a `VERSION` must be `"1.2"` or `"1.2-basic"`, and the
+Queries follow SPARQL 1.2: a `VERSION` must be `"1.2"`, and the
 re-evaluating methods treat the effective boolean value of an ill-typed boolean
 or number as an error. Every method refuses `MINUS` inside `EXISTS` or
 `NOT EXISTS`. The zkVM methods also refuse `EXISTS` together with `GRAPH`, and

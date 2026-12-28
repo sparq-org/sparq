@@ -127,7 +127,7 @@ name, is refused: `STR` has no value for one.
 
 Queries follow SPARQL 1.2. An ill-typed boolean or number has no effective
 boolean value, so `FILTER(!?x)` drops a row where `?x` is `"abc"^^xsd:boolean`.
-A `VERSION` declaration must be `"1.2"` or `"1.2-basic"`. `MINUS` anywhere inside
+A `VERSION` declaration must be `"1.2"`. `MINUS` anywhere inside
 `EXISTS` or `NOT EXISTS` is refused, because the engine evaluates that combination
 under the 2013 substitution reading. `DESCRIBE` and dataset clauses (`FROM`,
 `FROM NAMED`) are refused, because the relation defines the dataset. `ORDER BY`

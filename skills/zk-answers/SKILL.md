@@ -48,7 +48,7 @@ Selecting by (method IRI, cryptosuite) pair is a local extension. The comparison
 allows the same IRI for different suites and rejects duplicate pairs.
 Choose the trusted adapter matching both `method` and `suite` in the local presentation.
 
-Write the query in SPARQL 1.2. A `VERSION` other than `"1.2"` or `"1.2-basic"`, or
+Write the query in SPARQL 1.2. A `VERSION` other than `"1.2"`, or
 `MINUS` inside `EXISTS` or `NOT EXISTS`, returns `Rejection::UnsupportedQuery`.
 
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
