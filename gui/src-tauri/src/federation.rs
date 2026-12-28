@@ -1,26 +1,33 @@
-// sq-ixc3.14 — native federated SERVICE query execution for the Query tool.
+// [FABLE-5] sq-ixc3.14 — native federated SERVICE query execution for the Query tool.
 //
 // The GUI's query path runs in the in-tab WASM engine, which fundamentally cannot evaluate a
 // SPARQL 1.1 `SERVICE` clause: the browser has no blocking cross-origin HTTP (CORS), so the
 // engine's federation client (`sparq-engine-service`, the `service` feature) is native-only by
 // design. This module is the DELIBERATE, reviewed native query surface (see the lib.rs note on
-// the removed pre-wired commands), scoped to the one job the webview cannot do itself:
-// `query_service` evaluates a SERVICE-bearing SELECT/ASK/CONSTRUCT/DESCRIBE over a snapshot of
-// the live workspace store, joining local rows with rows fetched from remote SPARQL endpoints,
-// and `cancel_service_query` asks one such run to stop.
+// the removed pre-wired commands): exactly ONE query command, `query_service`, scoped to the one
+// job the webview cannot do itself — evaluate a SERVICE-bearing query over a snapshot of the
+// live workspace store, joining local rows with rows fetched from remote SPARQL endpoints —
+// plus `cancel_service_query`, which asks one such run to stop.
 //
 // OPT-IN: the whole capability sits behind this crate's non-default `federation` cargo feature
 // (which forwards to `sparq-engine/service`). A lean build compiles a stub that fails LOUDLY
 // with a rebuild hint — never a silent no-op — so the default build's dependency graph gains no
 // HTTP/TLS stack (the same discipline as the `hdt` feature).
 //
-// EGRESS (threat-model B4): every call installs the engine's strict egress policy
-// (`with_service_egress_policy(true, …)`, the same call sparq-server makes for `--service-allow`)
-// with the user's per-workspace allowlist, empty by default. A refusal is a typed error carrying
-// `SERVICE_EGRESS_REFUSED_MARKER`.
+// SECURITY — FAIL-CLOSED EGRESS (threat-model B4, the SERVICE SSRF primitive): every call
+// installs the engine's STRICT allowlist-only egress policy (`with_service_egress_policy(true,
+// …)` — the SAME policy the network-exposed sparq-server wires to `--service-allow`). Only the
+// endpoints on the per-workspace allowlist the user explicitly configured in the GUI are
+// reachable; EVERYTHING else — including public hosts — is refused PRE-HTTP with a typed error
+// carrying `SERVICE_EGRESS_REFUSED_MARKER` (a clean refusal, never a hang, no socket is ever
+// dialed). An empty allowlist therefore refuses every SERVICE endpoint: the default is closed.
 // The allowlist is the user's explicit per-workspace configuration (the GUI equivalent of the
 // server operator's `--service-allow`); the webview passes it per-call because the setting
 // lives with the workspace record the frontend owns.
+//
+// HONESTY: no performance number is asserted. Remote round-trips are bounded by the transport's
+// own finite default timeout (sparq-engine-service `HttpTransport`), so a slow endpoint errors
+// rather than hanging the command indefinitely.
 //
 // SCHEDULING AND CANCELLATION: a synchronous Tauri command blocks the main thread, so the run
 // goes to a blocking worker thread. Cancellation is cooperative: the engine sees the flag at its
@@ -117,13 +124,13 @@ impl Drop for LiveRun {
     }
 }
 
-/// Evaluate a (typically SERVICE-bearing) SELECT/ASK/CONSTRUCT/DESCRIBE query over a snapshot of
-/// the live workspace store, with the engine's strict egress policy installed. `dataset` is the
-/// whole workspace dataset as N-Quads (the same wire format the native loader returns); `allow`
-/// is the per-workspace egress allowlist (`host` / `host:port` / `*.suffix` entries — the same
-/// grammar as sparq-server's `--service-allow`); `run_id` is the caller's fresh id for
-/// [`cancel_service_query`]. The body has the same shape the in-tab WASM engine produces, so the
-/// existing multi-view result panel renders it unchanged.
+/// Evaluate a (typically SERVICE-bearing) query over a snapshot of the live
+/// workspace store, under the STRICT fail-closed egress allowlist. `dataset` is the whole
+/// workspace dataset as N-Quads (the same wire format the native loader returns); `allow` is
+/// the per-workspace egress allowlist (`host` / `host:port` / `*.suffix` entries — the same
+/// grammar as sparq-server's `--service-allow`). `run_id` is the caller's fresh id for
+/// [`cancel_service_query`]. The answer has the same shape the in-tab WASM engine produces, so
+/// the existing multi-view result panel renders it unchanged.
 #[tauri::command]
 pub async fn query_service(
     runs: tauri::State<'_, ServiceRuns>,
@@ -175,9 +182,9 @@ impl LiveRun {
         };
         self.check()?;
         let budget = sparq_engine::QueryBudget::cancelled_by(Arc::clone(&self.cancel));
-        // Evaluate with the engine's strict egress policy set to the user's per-workspace
-        // allowlist (empty by default). Each branch is the entry point the matching wasm
-        // binding calls.
+        // STRICT allowlist-only egress for the whole evaluation: any SERVICE endpoint not on the
+        // user's per-workspace allowlist is refused pre-HTTP (fail-closed; empty list = refuse
+        // all). Each branch is the entry point the matching wasm binding calls.
         let answer = sparq_engine::with_service_egress_policy(true, allow, || {
             if graph_form {
                 sparq_engine::construct_ntriples_with_budget(&graph, query, &budget)

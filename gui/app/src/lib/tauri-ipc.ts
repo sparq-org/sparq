@@ -162,14 +162,14 @@ export function hasNativeFederation(): boolean {
 }
 
 /**
- * sq-ixc3.14 — evaluate a SERVICE-bearing SELECT / ASK / CONSTRUCT / DESCRIBE over the NATIVE
- * engine (`query_service`, gui/src-tauri/src/federation.rs): `dataset` is the live workspace
- * store's whole-dataset N-Quads snapshot, `allow` the per-workspace federation egress allowlist
- * passed to the engine's egress policy (a refusal carries the stable `SERVICE egress refused`
- * marker, see lib/federation.ts), and `runId` a fresh id
- * {@link cancelNativeServiceQuery} can name. Returns the answer tagged with the form the engine
- * parsed, or `null` outside the desktop shell (the web target degrades honestly in the Query
- * tool instead). Throws the native error string on refusal / parse / HTTP failure.
+ * [FABLE-5] sq-ixc3.14 — evaluate a SERVICE-bearing query over the NATIVE engine
+ * (`query_service`, gui/src-tauri/src/federation.rs): `dataset` is the live workspace store's
+ * whole-dataset N-Quads snapshot, `allow` the per-workspace federation egress allowlist the
+ * engine enforces STRICTLY (fail-closed: an endpoint off the list is refused pre-HTTP with the
+ * stable `SERVICE egress refused` marker — see lib/federation.ts). `runId` is a fresh id
+ * that {@link cancelNativeServiceQuery} can name. Returns the answer tagged with the form the
+ * engine parsed, or `null` outside the desktop shell (the web target degrades honestly
+ * instead). Throws the native error string on refusal / parse / HTTP failure.
  */
 export async function nativeServiceQuery(args: {
   runId: string;

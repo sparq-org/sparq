@@ -110,15 +110,16 @@ records a `WorkspaceSourceMeta` + a workspace snapshot (the `sq-atb0` save/open 
 on-disk workspace persistence path activates once the shell grants the `fs` capability
 (`sq-ixc3.6`).
 
-For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK/CONSTRUCT/DESCRIBE routes to the
+For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK in the Query tool routes to the
 native `query_service` command (behind the crate's opt-in `federation` feature, which forwards to
 `sparq-engine/service`): the live store's N-Quads snapshot is evaluated natively, joining remote
-SPARQL endpoints. Each run sets the engine's **strict egress policy** from the per-workspace
-`Federation` control's entries (host / host:port / `*.suffix`, the same grammar as sparq-server's
-`--service-allow`; empty by default), and a refusal comes back as a typed error.
-**Stop** ends the wait at once (`cancel_service_query`); a request already sent cannot be recalled,
-so the native run ends when it returns or times out and the late answer is dropped. The browser
-build labels SERVICE **native-only** (CORS) instead of pretending.
+SPARQL endpoints under the engine's **strict fail-closed egress allowlist** — a SERVICE clause may
+dial ONLY the per-workspace `Federation` control's entries (host / host:port / `*.suffix`, the
+same grammar as sparq-server's `--service-allow`); everything else, including public hosts, is
+refused pre-HTTP. The browser build labels SERVICE **native-only** (CORS) instead of pretending.
+CONSTRUCT and DESCRIBE take the same path, also from the Graph view tool. **Stop** ends the wait at
+once (`cancel_service_query`); a request already sent cannot be recalled, so the native run ends
+when it returns or times out and the late answer is dropped.
 
 For **usage control** (`sq-ixc3.15`), the **Policies (ODRL) tool** runs its whole round-trip in
 one native command (`odrl_preview`, behind the crate's opt-in `odrl` feature, pulling the
@@ -139,7 +140,8 @@ sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory
 vocabulary of common words and to the position phrases the engine writes: a new error text reads as
 `[removed]` until its words are added there. Ordinary words from the user's data can be in the
 vocabulary too, so the dialog asks for the text to be read before it is shared. On desktop,
-`open_project_page` hands the link to the system browser and refuses any address but this repository's issue form and `SECURITY.md`.
+`open_project_page` hands the link to the system browser and refuses any address but this
+repository's issue form and `SECURITY.md`.
 
 ## File ingest library (`lib/file-ingest.ts`, sq-vnh1v)
 

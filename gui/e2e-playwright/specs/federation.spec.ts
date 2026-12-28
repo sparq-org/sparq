@@ -1,4 +1,4 @@
-// sq-ixc3.14 — federated SERVICE execution journey (mocked-desktop persona).
+// [FABLE-5] sq-ixc3.14 — federated SERVICE execution journey (mocked-desktop persona).
 //
 // Exercises the Query tool's FEDERATED path end-to-end through the real frontend: SERVICE
 // detection → the honest run-location badge → the per-workspace egress-allowlist control →

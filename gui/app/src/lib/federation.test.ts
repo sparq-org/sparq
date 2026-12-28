@@ -1,4 +1,4 @@
-// sq-ixc3.14 — unit tests for federation.ts pure helpers.
+// [FABLE-5] sq-ixc3.14 — unit tests for federation.ts pure helpers.
 //
 // Covers: queryUsesService (the SERVICE routing detector), describeServiceRefusal (the
 // fail-closed refusal classifier), parseServiceResults (the native-result parse + row cap),

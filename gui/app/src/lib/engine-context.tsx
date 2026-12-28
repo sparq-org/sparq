@@ -47,8 +47,8 @@ import {
   nativeServiceQuery,
   type LoadedDocument,
 } from "@/lib/tauri-ipc";
-// sq-ixc3.14 — federated SERVICE routing: the pure detector + native-result parse + abortable
-// wait + fail-closed refusal classifier (see lib/federation.ts for the design note).
+// [FABLE-5] sq-ixc3.14 — federated SERVICE routing: the pure detector + native-result parse +
+// fail-closed refusal classifier (see lib/federation.ts for the design note).
 import {
   describeServiceRefusal,
   parseServiceAnswer,
@@ -442,8 +442,8 @@ export interface EngineContextValue {
    * [FABLE-5] sq-ixc3.14 — push the active workspace's FEDERATION egress allowlist to the
    * engine, so a SERVICE-bearing run hands the native `query_service` command exactly the
    * endpoints the user allowlisted for THIS workspace. Kept in lockstep with the persisted
-   * workspace setting by `FederationBridge` (mirrors the inference-mode bridge). Empty until
-   * pushed.
+   * workspace setting by `FederationBridge` (mirrors the inference-mode bridge). FAIL-CLOSED:
+   * until pushed (or when empty), every SERVICE endpoint is refused by the native engine.
    */
   setServiceAllowlist: (hosts: string[]) => void;
   /**
@@ -1037,7 +1037,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
 
   // [FABLE-5] sq-ixc3.14 — push the active workspace's federation egress allowlist. A plain
   // ref write: the next SERVICE-bearing run() hands exactly this list to the native engine's
-  // egress policy. Called by FederationBridge + the workspace lifecycle (switch /
+  // strict fail-closed policy. Called by FederationBridge + the workspace lifecycle (switch /
   // restore), mirroring setInferenceMode's lockstep discipline.
   const setServiceAllowlist = React.useCallback((hosts: string[]) => {
     serviceAllowRef.current = hosts;
@@ -1266,14 +1266,15 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       let outcome: QueryOutcome;
       try {
         if (mode === "run" && form !== "update" && queryUsesService(query)) {
-          // sq-ixc3.14 — FEDERATED path. The in-tab WASM engine cannot evaluate a SERVICE clause
-          // (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing query routes to
-          // the desktop shell's NATIVE engine over IPC: a whole-dataset N-Quads snapshot of the
-          // (possibly reasoned) target store + the query + the per-workspace egress allowlist,
-          // evaluated with the engine's egress policy set from that list; a refusal comes back
-          // as a typed error. On the web build this degrades
-          // HONESTLY with the native-only message instead of running. Stop returns at once and
-          // drops the late answer; the native run ends at its next engine check.
+          // [FABLE-5] sq-ixc3.14 — FEDERATED path. The in-tab WASM engine cannot evaluate a
+          // SERVICE clause (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing
+          // query routes to the desktop shell's NATIVE engine over IPC: a whole-dataset
+          // N-Quads snapshot of the (possibly reasoned) target store + the query + the
+          // per-workspace egress allowlist, evaluated under the engine's STRICT fail-closed
+          // policy (an endpoint off the list is refused pre-HTTP — a typed error, never a
+          // hang). On the web build this degrades HONESTLY with the native-only message
+          // instead of running. Stop returns at once and drops the late answer; the native run
+          // ends at its next engine check.
           if (!hasNativeFederation()) {
             outcome = { kind: "error", message: WEB_FEDERATION_MESSAGE };
           } else {
