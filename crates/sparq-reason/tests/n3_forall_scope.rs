@@ -40,21 +40,31 @@ fn vars(t: &Term, out: &mut Vec<String>) {
 const QUANTIFIER_ERROR: &str = "N3: universally quantified antecedents are unsupported (@forAll in a rule premise or scoped body pattern)";
 
 /// Rules whose premise declares its own universal where no engine matches it soundly: a
-/// builtin operand, a quoted value, a variable predicate, a list relation, a backward
-/// rule, or a document with backward rules (GH #6882 supports the rest).
+/// builtin operand, a quoted value, a list term walked as a list relation's subject, a
+/// backward rule, or a premise that backward rules can prove (GH #6882 supports the rest).
 fn premise_cases() -> Vec<String> {
     [
         "{ @forAll :x. ( 1 2 ) math:sum :x } => { :hit :by :rule }.",
         "@forAll :z. :z :p :b. { @forAll :x. :x :p :b. :x log:notEqualTo :c } => { :hit :by :rule }.",
         // In a quoted formula of a stored-predicate atom.
         "@forAll :z. :a :says { :z :p :b }. { @forAll :x. :a :says { :x :p :b } } => { :hit :by :rule }.",
-        // A variable predicate and the list relations evaluate list terms too.
-        "@forAll :z. :z :p :b. { @forAll :x. :x ?p :b } => { :hit :by :rule }.",
+        // The same mention under a list and a triple term.
+        "@forAll :z. :a :says ( { :z :p :b } ). { @forAll :x. :a :says ( { :x :p :b } ) } => { :hit :by :rule }.",
+        "@forAll :z. :a :says <<( :c :is { :z :p :b } )>>. { @forAll :x. :a :says <<( :c :is { :x :p :b } )>> } => { :hit :by :rule }.",
+        // A written list is computed over by these predicates, not matched.
         "{ @forAll :x. ( :x ) rdf:first :x } => { :hit :by :rule }.",
+        "@forAll :z. ( :z ) :p :b. { @forAll :x. ( :x ) ?p :b } => { :hit :by :rule }.",
         // Backward rules have the same unsupported antecedent.
         "{ :hit :by :rule } <= { @forAll :x. :x :p :b }.",
         // A backward proof would read a store universal in a goal as a variable.
-        "@forAll :z. :z :p :b. { @forAll :x. :x :p :b } => { :hit :by :rule }. { :c :q :d } <= { :c :p :b }.",
+        "@forAll :z. :z :p :b. { @forAll :x. :x :p :b } => { :hit :by :rule }. { :c :p :d } <= { :c :q :b }.",
+        // The goal can also be the atom that binds an ordinary variable.
+        "@forAll :z. :z :p :b. { @forAll :x. :x :p ?y. ?y :q :d } => { :hit :by :rule }. { :c :q :d } <= { :c :r :b }.",
+        // A variable predicate on either side can meet any goal.
+        "@forAll :z. :z :p :b. { @forAll :x. :x :p :b } => { :hit :by :rule }. { :c ?q :d } <= { :c :r ?q }.",
+        "@forAll :z. :z :p :b. { @forAll :x. :x ?p :b } => { :hit :by :rule }. { :c :q :d } <= { :c :r :b }.",
+        // A clause over the store resolves its own atoms as goals.
+        "@forAll :z. :z :p :b. { @forAll :x. :x :p :b. ?g log:notIncludes { :c :q :d } } => { :hit :by :rule }. { :c :q :d } <= { :c :r :b }.",
     ].iter().map(|src| format!("@prefix : <{EX}>. {src}")).collect()
 }
 
@@ -222,14 +232,15 @@ fn query_alias_does_not_prove_an_independent_universal() {
 #[test]
 fn query_binding_must_not_hold_the_universal_at_any_depth() {
     for value in ["( ( :z ) )", "{ :a :q ( :z ) }", "<<( :a :q ( :z ) )>>"] {
-        let data = format!("@forAll :z. :z :p :b. :a :q {value}.");
-        let implicit = data.replace("@forAll :z.", "").replace(":z", "?z");
-        for premise in [
-            "@forAll :x. :x :p :b. :a :q ?v",
-            "@forAll :x. :a :q ?v. :x :p :b",
+        for (facts, premise, holds) in [
+            (format!(":z :p {value}."), ":x :p ?v", false),
+            // The other statement has its own binder.
+            (format!(":z :p :b. :a :q {value}."), ":x :p :b. :a :q ?v", true),
+            (format!(":z :p :b. :a :q {value}."), ":a :q ?v. :x :p :b", true),
         ] {
-            query_parity(&data, premise, false);
-            query_parity(&implicit, premise, false);
+            let premise = format!("@forAll :x. {premise}");
+            query_parity(&format!("@forAll :z. {facts}"), &premise, holds);
+            query_parity(&facts.replace(":z", "?z"), &premise, holds);
         }
     }
 }
@@ -282,8 +293,8 @@ fn query_refuses_unsupported_quantifier_placements() {
 }
 
 #[test]
-fn query_refuses_data_with_backward_rules() {
-    let data = format!("@prefix : <{EX}>. @forAll :z. :z :p :b. {{ :a :q :b }} <= {{ :a :r :b }}.");
+fn query_refuses_a_premise_the_data_s_backward_rules_can_prove() {
+    let data = format!("@prefix : <{EX}>. @forAll :z. :z :p :b. {{ :a :p :b }} <= {{ :a :r :b }}.");
     let query = format!("@prefix : <{EX}>. {{ @forAll :x. :x :p :b }} => {{ :hit :by :rule }}.");
     let result = sparq_reason::reason_n3_query_terms(&data, &query);
     assert_eq!(result.err().as_deref(), Some(QUANTIFIER_ERROR));
@@ -294,7 +305,7 @@ fn query_refuses_data_with_backward_rules() {
         Some(QUANTIFIER_ERROR)
     );
     // Unquantified queries keep their existing backward-rule support.
-    let plain = format!("@prefix : <{EX}>. {{ :a :q :b }} => {{ :hit :by :rule }}.");
+    let plain = format!("@prefix : <{EX}>. {{ :a :p :b }} => {{ :hit :by :rule }}.");
     let result = sparq_reason::reason_n3_query_terms(
         &format!("{data} <http://ex/a> <http://ex/r> <http://ex/b>."),
         &plain,
@@ -303,11 +314,89 @@ fn query_refuses_data_with_backward_rules() {
 }
 
 #[test]
-fn query_refuses_its_own_backward_rules_with_premise_universals() {
+fn query_refuses_a_premise_its_own_backward_rules_can_prove() {
     let data = format!("@prefix : <{EX}>. @forAll :z. :z :p :b.");
-    let query = format!("@prefix : <{EX}>. {{ @forAll :x. :x :p :b }} => {{ :hit :by :rule }}. {{ :a :q :b }} <= {{ :a :r :b }}.");
+    let query = format!("@prefix : <{EX}>. {{ @forAll :x. :x :p :b }} => {{ :hit :by :rule }}. {{ :a :p :b }} <= {{ :a :r :b }}.");
     let result = sparq_reason::reason_n3_query_terms(&data, &query);
     assert_eq!(result.err().as_deref(), Some(QUANTIFIER_ERROR));
+}
+
+// EYE (eyereasoner npm) agrees with the cases of the next three tests, except those marked
+// `EYE fires` or `EYE does not`.
+#[test]
+fn backward_rules_on_other_predicates_leave_a_quantified_premise_alone() {
+    let backward = "{ :c :q :d } <= { :c :r :b }.";
+    for (fact, expected) in [("@forAll :z. :z :p :b.", true), (":c :p :b.", false)] {
+        // The backward rule still answers the ordinary rule beside the quantified one.
+        let data = format!("{fact} :c :r :b. {backward} {{ :c :q :d }} => {{ :plain :rule :fires }}.");
+        query_parity(&data, "@forAll :x. :x :p :b", expected);
+        query_parity(&data, "@forAll :x. :x :p :b. :plain :rule :fires", expected);
+    }
+    // The query's own backward rule.
+    query_rule_parity(
+        "@forAll :z. :z :p :b.",
+        &format!("{{ @forAll :x. :x :p :b }} => {{ :hit :by :rule }}. {backward}"),
+        true,
+    );
+    // The implication lookup reads the asserted rules and no goals.
+    let data = format!("{{ ?z :p :b }} => {{ ?z :s :b }}. {backward}");
+    query_parity(&data, "@forAll :x. { :x :p :b } => { :x :s :b }", true);
+}
+
+#[test]
+fn atoms_can_be_proved_by_separately_quantified_statements() {
+    // A statement's universal is its own, whatever name the document gave it.
+    for (data, premise, expected) in [
+        ("@forAll :z, :w. :z :p :b. :w :q :r.", "@forAll :x. :x :p :b. :x :q :r", true),
+        ("?z :p :b. ?w :q :r.", "@forAll :x. :x :p :b. :x :q :r", true),
+        ("@forAll :z. :z :p :b. :c :q :r.", "@forAll :x. :x :p :b. :x :q :r", false),
+        ("@forAll :z. :z :p :b. :z :q :b.", "@forAll :x, :y. :x :p :b. :y :q :b", true),
+        // Within one statement the universals stay apart and ordinary variables free of them.
+        ("@forAll :z, :w. :w :q :b. :z :p :z.", "@forAll :x, :y. :x :p :y. :x :q :b", false),
+        // EYE fires.
+        ("@forAll :z, :w. :z :p :c. :w :q :w.", "@forAll :x. :x :p :c. :x :q ?y", false),
+        ("@forAll :z, :w. :z :p :c. :w :q :c.", "@forAll :x. :x :p ?y. :x :q ?y", true),
+    ] {
+        query_parity(data, premise, expected);
+    }
+    // The document's quickvars name each asserted rule's own universals too.
+    let rules = |last: &str| format!("{{ ?z :p :b }} => {{ ?z :q :b }}. {{ {last} :r :b }} => {{ {last} :s :b }}.");
+    let premise = "@forAll :x. { :x :p :b } => { :x :q :b }. { :x :r :b } => { :x :s :b }";
+    query_parity(&rules("?w"), premise, true);
+    // EYE fires.
+    query_parity(&rules(":c"), premise, false);
+}
+
+#[test]
+fn a_variable_predicate_or_list_relation_matches_stored_universals() {
+    for (data, premise, expected) in [
+        ("@forAll :z. :z :p :b.", "@forAll :x. :x ?p :b", true),
+        (":c :p :b.", "@forAll :x. :x ?p :b", false),
+        // EYE fires.
+        ("@forAll :z. :z :p :z.", "@forAll :x. :x ?p ?o", false),
+        ("@forAll :z. :l rdf:first :z.", "@forAll :x. :l rdf:first :x", true),
+        // A bound list supplies its member, which the list itself mentions. EYE fires.
+        ("@forAll :z. :a :q ( :z :c ).", "@forAll :x. :a :q ?l. ?l rdf:first :x", false),
+        // The universal can be the predicate. EYE does not fire.
+        ("@forAll :z. :a :z :b.", "@forAll :x. :a :x :b", true),
+        (":a :c :b.", "@forAll :x. :a :x :b", false),
+        // A builtin reached through the predicate variable is not evaluated. EYE fires.
+        ("@forAll :z. :z :p :b. :a :q log:notEqualTo.", "@forAll :x. :x :p :b. :a :q ?p. :x ?p :c", false),
+    ] {
+        query_parity(data, premise, expected);
+    }
+}
+
+#[test]
+fn ground_rows_of_a_quantified_atom_are_not_joined_further() {
+    let ground: String = (0..20).map(|i| format!(":g{i} :p :b. :g{i} :q :r. ")).collect();
+    let src = format!(
+        "@prefix : <{EX}>. {ground} @forAll :z, :w. :z :p :b. :w :q :r.
+         {{ @forAll :x. :x :p :b. :x :q :r }} => {{ :hit :by :rule }}."
+    );
+    // Each atom reads its predicate once. Their product would not fit.
+    let closed = with_join_limit(&src, 60).expect("within the allowance");
+    assert!(has(&closed.facts, "hit", "by", "rule"));
 }
 
 // These verbatim W3C inputs at 23ccf3d56b25cb60a68878a04aae0d52493080f0
@@ -443,14 +532,80 @@ fn an_ordinary_variable_must_not_alias_the_store_universal() {
 fn an_ordinary_variable_must_not_carry_the_store_universal_in_a_value() {
     // ?l binds a list, a quoted formula or a quoted triple that mentions `:z`.
     for value in ["( :z )", "{ :z :r :s }", "<<( :z :r :s )>>"] {
-        let src = format!("@forAll :z. :z :p :b. :a :q {value}. {{ @forAll :x. :x :p :b. :a :q ?l }} => {{ :hit :by :rule }}.");
+        let src = format!("@forAll :z. :z :p {value}. {{ @forAll :x. :x :p ?l }} => {{ :hit :by :rule }}.");
         assert!(!hits(&src), "{src}");
-        // With the ordinary variable matched first.
-        let src = format!("@forAll :z. :z :p :b. :a :q {value}. {{ @forAll :x. :a :q ?l. :x :p :b }} => {{ :hit :by :rule }}.");
-        assert!(!hits(&src), "{src}");
+        // In another statement `:z` has its own binder: `∀z. :a :q ( :z )` gives a ?l
+        // that does not depend on `:x`. In either order of the atoms.
+        let facts = format!("@forAll :z. :z :p :b. :a :q {value}.");
+        for premise in [":x :p :b. :a :q ?l", ":a :q ?l. :x :p :b"] {
+            let src = format!("{facts} {{ @forAll :x. {premise} }} => {{ :hit :by :rule }}.");
+            assert!(hits(&src), "{src}");
+        }
     }
     // A value with no store universal in it is fine.
     assert!(hits("@forAll :z. :z :p :b. :a :q ( :c ). { @forAll :x. :x :p :b. :a :q ?l } => { :hit :by :rule }."));
+}
+
+/// The matches of one atom are not paired with those of the next.
+#[test]
+fn atoms_with_separate_variables_do_not_multiply_the_rows() {
+    let names: Vec<String> = (0..300).map(|i| format!(":z{i}")).collect();
+    let facts: String = (0..300)
+        .map(|i| format!(":z{i} :p0 :c{i}. :z{i} :p1 :c{i}. :z{i} :p2 :c{i}. "))
+        .collect();
+    let src = format!(
+        "@forAll {}. {facts} {{ @forAll :x. :x :p0 ?a. :x :p1 ?b. :x :p2 ?c }} => {{ :hit :by ?c }}.",
+        names.join(", ")
+    );
+    let derived = closure(&src);
+    assert_eq!(derived.iter().filter(|f| f[0] == iri("hit")).count(), 300);
+}
+
+/// The rule is seeded from the derived `:r` fact, whose ?o the later atom needs.
+#[test]
+fn a_derived_fact_keeps_the_variables_that_later_atoms_read() {
+    let facts = closure(
+        "@forAll :z. :z :p :b. :c :r0 :d. :d :s :e. :other :s :wrong. \
+         { ?s :r0 ?o } => { ?s :r ?o }. \
+         { @forAll :x. ?s :r ?o. :x :p :b. ?o :s ?t } => { :hit ?s ?t }.",
+    );
+    let hit: Vec<_> = facts.iter().filter(|f| f[0] == iri("hit")).collect();
+    assert_eq!(hit, [&[iri("hit"), iri("c"), iri("e")]]);
+}
+
+/// A blank node is fine where the premise claims nothing for all values.
+#[test]
+fn a_blank_node_may_be_held_by_an_atom_without_universals() {
+    assert!(hits("@forAll :z. :z :p :b. :a :q _:n. { @forAll :x. :x :p :b. :a :q ?y } => { :hit :by :rule }."));
+    assert!(!hits("@forAll :z. :z :p _:n. :a :q _:n. { @forAll :x. :x :p ?y. :a :q ?y } => { :hit :by :rule }."));
+}
+
+/// A clause held by a variable reads the row's `?v` by name, as in a rule without a universal.
+#[test]
+fn a_clause_held_by_a_variable_sees_the_whole_row() {
+    let hit = |universal: &str| {
+        let facts = closure(&format!(
+            "@prefix log: <http://www.w3.org/2000/10/swap/log#>. @forAll :z. :z :p :b. \
+             :a :k :c. :cfg :clause {{ ?v :q ?w }}. \
+             {{ {universal} :a :k ?v. :cfg :clause ?f. \
+                ( :t ?f ?l ) log:collectAllIn {{ :c :q :one. :d :q :two }} }} => {{ :hit :l ?l }}."
+        ));
+        facts.into_iter().find(|f| f[0] == iri("hit"))
+    };
+    let one = [iri("hit"), iri("l"), Term::List(vec![iri("t")])];
+    assert_eq!(hit("").as_ref(), Some(&one));
+    assert_eq!(hit("@forAll :x. :x :p :b."), Some(one));
+}
+
+/// The join of a predicate held by a variable has the same check.
+#[test]
+fn a_predicate_variable_join_needs_a_stored_universal() {
+    let rule = "{ @forAll :x. ?p :maps ?q. :x ?p ?o } => { :hit ?q ?o }.";
+    let hit = |facts: &str| {
+        has(&closure(&format!("{facts} {rule}")), "hit", "q", "b")
+    };
+    assert!(!hit(":p :maps :q. :c :p :b."));
+    assert!(hit(":p :maps :q. @forAll :z. :z :p :b."));
 }
 
 #[test]

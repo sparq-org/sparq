@@ -213,11 +213,11 @@ pub fn statement_keys(f: &[Term; 3]) -> [String; 3];      // structural identity
 // as data; its `<=` rules ARE available to the premise. No forward rule => error, not "".
 // Stratification covers the evaluated set (data rules + both documents' `<=` rules + query
 // premises): a negation cycle a query-supplied `<=` rule closes is an error.
-// A query premise's own @forAll is supported in stored-predicate subjects/objects
-// (including lists and triple terms) and in nested forward implications. Only data
-// rules supply evidence. Forward firing and query projection both check independence.
-// Backward rules in EITHER document or unsupported placements give the same quantified-
-// antecedent error as forward rules. Compiled/incremental APIs have no N3 query surface.
+// A query premise's own @forAll is supported where a forward rule's is (GH #6882, below).
+// Only data rules supply evidence for a quantified implication.
+// Unsupported placements give the same quantified-antecedent error as in forward rules, and
+// so does a backward rule in EITHER document that concludes a predicate the premise reads.
+// Compiled/incremental APIs have no N3 query surface.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id;3]>, String>;
 pub fn reason_n3_query_terms(data: &str, query: &str) -> Result<Vec<[Term;3]>, String>; // term-level
 pub enum RuleVars { N3, VarIris }  // `?x` (re-parses as the same rule, so re-running is a
@@ -1196,15 +1196,17 @@ the profile.
   { @forAll :x. :x :p :b } => { :hit :by :rule }.
   ```
 
-  Each premise binder (`__up.<iri>`) needs a distinct universal of the current run.
+  Each premise binder (`__up.<iri>`) needs a universal of the current run, and the
+  binders of one atom need different ones.
   Document quickvars and document-level declarations qualify at top level.
   In `log:conclusion` and `log:supports` only the formula's own universals qualify.
-  No other binding may contain the chosen universal, even in a list, formula or triple
-  term. A blank node may depend on the universal, so such bindings are excluded too.
+  No other variable of that atom may hold the chosen universal, even in a list, formula or
+  triple term. A blank node may depend on the universal, so none of them may hold one.
   A ground instance or `@forAll :z. :z :p :z.` cannot prove
-  `{ @forAll :x. :x :p ?y }`. Repeated mentions require the same stored universal
-  across all atoms. This can miss entailments that require combining separately
-  quantified facts.
+  `{ @forAll :x. :x :p ?y }`. Each atom may use a different statement:
+  `@forAll :z, :w. :z :p :b. :w :q :r.` proves `{ @forAll :x. :x :p :b. :x :q :r }`.
+  A stored universal is matched and never given a value, so `@forAll :z, :w. :z :p :w.`
+  does not prove `{ @forAll :x. :x :p :x }`, although it entails it.
 
   `log:conclusion` and `log:supports` first substitute outer bindings throughout
   an inline subject. A formula received through a variable keeps its stored
@@ -1212,9 +1214,10 @@ the profile.
   stay fixed during the closure, including on both sides of an implication.
   Variables introduced by the inner rule can still bind locally.
 
-  Forward rules and queries support these binders in the subject or object of a
-  stored-predicate atom, including lists and triple terms, and across the two sides
-  of an implication. For example, `{ ?z :p :b } => { ?z :q :b }.` proves
+  Forward rules and queries support these binders in any position of an atom matched
+  against stored facts, including lists and triple terms, and across the two sides
+  of an implication. The predicate can be stored, a variable, `rdf:first` or `rdf:rest`.
+  For example, `{ ?z :p :b } => { ?z :q :b }.` proves
   `{ @forAll :x. { :x :p :b } => { :x :q :b } }`. Only asserted data rules
   supply rule evidence. Query rules and derived `log:implies` facts cannot prove
   a quantified implication. The empty premise in `{} => { :x :p :b }` matches
@@ -1238,10 +1241,14 @@ the profile.
   the compiler checks the rule document once. Compiled rules still require
   every head variable to be bound by the premise, including in evidence rules.
 
-  A premise binder in a builtin, a variable predicate, `rdf:first` or `rdf:rest`,
-  an arbitrary quoted value or a scoped clause is unsupported. The same applies
-  when the quantified premise contains a blank constant or either document has
-  backward rules. These cases return a quantified-antecedent error.
+  A premise binder in a builtin, an arbitrary quoted value or a scoped clause is
+  unsupported, and so is one in an atom whose subject is a written list when its
+  predicate is a variable, `rdf:first` or `rdf:rest`. The same applies when the
+  quantified premise contains a blank constant. With backward rules in either
+  document, every predicate of the quantified premise must be an IRI that no backward
+  rule concludes, and the premise can hold no scoped clause; a backward rule with a
+  variable predicate in its conclusion can meet any goal. These cases return a
+  quantified-antecedent error.
 - **Quoted universals are rigid.** In a value or inline `log:includes`,
   `log:notIncludes` or `log:supports` pattern, the formula's own universal matches
   only itself. A ground instance cannot satisfy that pattern. A pattern blank can

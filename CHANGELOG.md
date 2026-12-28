@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
+  atoms can be proved by separately quantified statements, its predicate can be a
+  variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
+  none of the premise's predicates. The refusals that remain (builtin operands, quoted
+  values, scoped clauses, blank constants) are unchanged. (#6882)
+
 ### Changed
 
 - **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
