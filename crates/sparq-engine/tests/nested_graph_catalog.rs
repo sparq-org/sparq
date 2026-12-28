@@ -139,3 +139,32 @@ fn nested_graph_evaluation_obeys_row_budget_and_expression_reentry() {
         .unwrap()
     );
 }
+
+#[test]
+fn a_graph_without_a_solution_does_not_hide_variables_of_later_graphs() {
+    let person = |graph: &str, n: u32, pay: u32| {
+        format!(
+            "<http://ex/p{n}> <http://ex/pay> \"{pay}\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://ex/{graph}> .\n\
+             <http://ex/p{n}> <http://ex/group> <http://ex/x{n}> <http://ex/{graph}> .\n\
+             <http://ex/p{n}> <http://ex/employer> <http://ex/e{n}> <http://ex/{graph}> .\n"
+        )
+    };
+    // The filter leaves nothing of one graph. It is the first, the middle or the last one.
+    for none in 1..=3 {
+        let data: String = (1..=3)
+            .map(|n| person(&format!("g{n}"), n, if n == none { 10 } else { 20 }))
+            .collect();
+        let graph = Graph::load_dataset(&data, "nquads").unwrap();
+        let pattern = "{ GRAPH ?w { ?p ex:pay ?v . ?p ex:group ?g . ?p ex:employer ?e FILTER(?v > 10) } }";
+        let expected: Vec<Vec<Option<String>>> = (1..=3)
+            .filter(|&n| n != none)
+            .map(|n| ["g", "p", "x", "e"].map(|k| iri(&format!("{k}{n}"))).to_vec())
+            .collect();
+        assert_eq!(select(&graph, &format!("SELECT ?w ?p ?g ?e {pattern}")), expected);
+        let counted = select(&graph, &format!("SELECT (COUNT(?e) AS ?n) {pattern}"));
+        assert!(counted[0][0].as_ref().unwrap().starts_with("\"2\""), "{counted:?}");
+        let all = query(&graph, &format!("PREFIX ex: <http://ex/> SELECT * {pattern}")).unwrap();
+        assert_eq!(all.vars.len(), 5);
+        assert!(all.rows.iter().flatten().all(Option::is_some));
+    }
+}
