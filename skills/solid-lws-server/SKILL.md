@@ -906,12 +906,12 @@ generation without holding up writes while it evaluates. Under sustained writes,
 optimistic attempts to a fair assembly barrier. The barrier covers enumeration,
 authorization and reads; parsing, dataset construction and evaluation run in
 one blocking task after release. Both modes share `SparqlLimits` (`LwsConfig::sparql`,
-`LdpState::set_sparql_limits`) and the `SOLID_SERVER_LWS_SPARQL_*` variables. Its
-`barrier_budget` defaults to 500 ms for waiting and reads together; set it with
-`SOLID_SERVER_LWS_SPARQL_BARRIER_MS`. Exhaustion returns `503`
-with `Retry-After`. The request timeout bounds the whole query (`504`), the resource
-and byte limits its view (`507`, `413`), and the working limit its evaluation and
-response (`413`). A listing, authorization check or body that cannot be read fails the
+`LdpState::set_sparql_limits`) and the `SOLID_SERVER_LWS_SPARQL_*` variables. The request
+timeout bounds the whole query (`504`), and the working limit what each stage holds in
+memory, from collecting the view to the response (`413`). LWS also bounds the
+readable resources (`507`), the RDF bytes (`413`) and the `barrier_budget`, which is 500 ms
+for waiting and reads together (`503` with `Retry-After`). Solid has no default for these three:
+a barrier then lasts until the view is collected or the request times out. A listing, authorization check or body that cannot be read fails the
 query instead of leaving a graph out. Independent LWS mutations retain shared leases.
 Recovery publishes restored resource visibility through the same generation gate.
 
@@ -1089,10 +1089,10 @@ cargo run -p sparq-lws-core
 | `SOLID_SERVER_LWS_MOUNT_BASE_PATH` | Native LWS mode only: `1`, `true`, `True`, `TRUE` mount the router at the path in `SOLID_SERVER_BASE_URL`; unset, empty, `0`, `false`, `False`, `FALSE` are off (default, proxy-relative request paths). Whitespace is trimmed; any other value fails startup. See [request mapping](#native-lws-request-mapping). |
 | `SOLID_SERVER_LWS_OWNER` | Agent IRI allowed every action on the storage, and the only one who may list or issue grants. |
 | `SOLID_SERVER_LWS_OPEN` (or `SOLID_SERVER_OPEN_MODE`) | `1` disables authorization entirely and implies `SOLID_SERVER_LWS_ALLOW_INSECURE_FETCH`. Test-suite use only. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000. With `sparql-endpoint`, bounds readable resources assembled by one query, in Solid mode too; exceeding it returns `507`. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB). With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query, in Solid mode too; exceeding it returns `413`. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; default 1073741824 (1 GiB). With `sparql-endpoint`, bounds the engine's working set estimate and a SELECT response per query, in Solid mode too; exceeding either returns `413`. |
-| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Applies in Solid mode too. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000 in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds readable resources assembled by one query; exceeding it returns `507`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB) in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query; exceeding it returns `413`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; default 17179869184 (16 GiB). With `sparql-endpoint`, bounds what each stage of one query holds in memory, in both modes; exceeding it returns `413`. The process needs more than this, so set it well below what the host can spare. |
+| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in LWS mode, no limit but the request timeout in Solid mode. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
 | `SOLID_SERVER_LWS_PAGE_SIZE` | Container and type-search page size (default 100). |
 | `SOLID_SERVER_LWS_AS_KEY_FILE`, `SOLID_SERVER_LWS_NOTIFY_KEY_FILE` | P-256 private JWKs for access tokens and webhook signatures. A missing file is created with a fresh key (mode 0600); a generated access-token key's `kid` is its RFC 7638 thumbprint (the webhook key's is `notify-key`). Without a file a key lives only for the process. |
 | `SOLID_SERVER_LWS_AS_PREVIOUS_KEY_FILE` | Key rotation: the P-256 JWK (public or private; only the public part is used) the access-token key replaced. It must exist and be a different key from the current one. Keys generated by older builds all carry `kid` `lws-as-1`; when both keys do, the current key goes by its thumbprint instead and the previous key keeps `lws-as-1`, so its tokens still verify. Startup still fails when both files hold the same key, or when the kids collide even after that. It is published in the JWKS, and tokens whose `kid` names it still validate until they expire. To rotate, move the old key file here and point `SOLID_SERVER_LWS_AS_KEY_FILE` at a new path; drop this variable once the token lifetime has passed. |

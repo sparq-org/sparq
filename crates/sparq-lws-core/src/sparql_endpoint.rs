@@ -97,7 +97,8 @@ impl<S: Store> ViewSource for WacView<'_, S> {
         // Every LDP mutation holds the same gate, so target bytes, ACLs and containment come
         // from one server generation or the attempt is discarded.
         let snapshot = self.state.writes.snapshot(barrier).await;
-        let view = assemble(self.state, self.token, self.origin, deadline).await;
+        let stopped = || deadline.passed() || !snapshot.unchanged();
+        let view = assemble(self.state, self.token, self.origin, stopped).await;
         snapshot.unchanged().then_some(view)
     }
 }
@@ -107,14 +108,15 @@ async fn assemble<S: Store>(
     state: &LdpState<S>,
     token: &VerifiedToken,
     origin: Option<&str>,
-    deadline: Deadline,
+    stopped: impl Fn() -> bool,
 ) -> Result<View, QueryRefusal> {
     let root = format!("{}/", state.base_url().trim_end_matches('/'));
     let mut queue = vec![root.clone()];
     let mut contained = BTreeSet::new();
+    let mut view = View::new(&state.sparql_limits);
 
     while let Some(resource) = queue.pop() {
-        if deadline.passed() {
+        if stopped() {
             return Err(QueryRefusal::Timeout);
         }
         if !resource.starts_with(&root) || !contained.insert(resource.clone()) {
@@ -122,18 +124,17 @@ async fn assemble<S: Store>(
         }
         if resource.ends_with('/') {
             let children = sparql_view::read(|| state.store.list_children(&resource)).await?;
-            queue.extend(
-                children
-                    .into_iter()
-                    .flatten()
-                    .map(|child| child.as_str().to_owned())
-                    .filter(|child| child.starts_with(&root))
-                    // A record of the LWS surface is no member, and is never read here.
-                    .filter(|child| {
-                        !crate::ldp::target::names_linkset_record(child)
-                            && !crate::ldp::target::names_lws_service_record(child, &root)
-                    }),
-            );
+            for child in children.into_iter().flatten() {
+                let child = child.as_str();
+                // A record of the LWS surface is no member, and is never read here.
+                if child.starts_with(&root)
+                    && !crate::ldp::target::names_linkset_record(child)
+                    && !crate::ldp::target::names_lws_service_record(child, &root)
+                {
+                    view.hold(child.len())?;
+                    queue.push(child.to_owned());
+                }
+            }
         }
     }
 
@@ -147,9 +148,8 @@ async fn assemble<S: Store>(
     }
 
     let wac = WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
-    let mut view = View::new(&state.sparql_limits);
     for resource in candidates {
-        if deadline.passed() {
+        if stopped() {
             return Err(QueryRefusal::Timeout);
         }
         // Each attempt plans and authorizes afresh: a version that replaced the planned one may

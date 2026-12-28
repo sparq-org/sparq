@@ -608,7 +608,7 @@ async fn grants_are_live_and_apply_client_date_format_type_and_purpose_constrain
 
 #[tokio::test]
 async fn caps_are_problem_responses_and_count_only_the_visible_view() {
-    let h = Harness::new(|c| c.sparql.max_resources = 1).await;
+    let h = Harness::new(|c| c.sparql.max_resources = Some(1)).await;
     h.create("r1", "text/turtle", "<urn:r1> <urn:p> \"one\" .")
         .await;
     h.grant(A, &["/r1"], json!([])).await;
@@ -626,7 +626,7 @@ async fn caps_are_problem_responses_and_count_only_the_visible_view() {
         "application/problem+json"
     );
     assert_eq!(body_json(response).await["status"], 507);
-    let h = Harness::new(|c| c.sparql.max_bytes = 1).await;
+    let h = Harness::new(|c| c.sparql.max_bytes = Some(1)).await;
     h.create("r1", "text/turtle", "<urn:r1> <urn:p> \"one\" .")
         .await;
     assert!(h.graphs(A).await.is_empty());

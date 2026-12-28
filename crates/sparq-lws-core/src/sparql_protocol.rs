@@ -282,7 +282,7 @@ pub(crate) fn dataset(
 
 /// The refusal an engine failure stands for. The engine reports causes as text.
 fn failure(error: String) -> QueryRefusal {
-    if error.contains("query budget exceeded (max-bytes)") {
+    if error.contains("query budget exceeded (max-") {
         return QueryRefusal::TooMuchWork;
     }
     ServerError::BadRequest(format!("query failed: {error}")).into()

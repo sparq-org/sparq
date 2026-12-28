@@ -91,7 +91,8 @@ impl<S: Store + 'static> ViewSource for AgentView<'_, S> {
         deadline: Deadline,
     ) -> Option<Result<View, QueryRefusal>> {
         let snapshot = self.state.store.snapshot(barrier).await?;
-        let view = assemble(self.state, self.agent, deadline).await;
+        let stopped = || deadline.passed() || !snapshot.unchanged();
+        let view = assemble(self.state, self.agent, stopped).await;
         snapshot.unchanged().then_some(view)
     }
 }
@@ -99,14 +100,14 @@ impl<S: Store + 'static> ViewSource for AgentView<'_, S> {
 async fn assemble<S: Store + 'static>(
     state: &LwsState<S>,
     agent: &Agent,
-    deadline: Deadline,
+    stopped: impl Fn() -> bool,
 ) -> Result<View, QueryRefusal> {
     let root = state.cfg.storage();
     let mut queue = vec![root.clone()];
     let mut seen = BTreeSet::new();
     let mut view = View::new(&state.cfg.sparql);
     while let Some(uri) = queue.pop() {
-        if deadline.passed() {
+        if stopped() {
             return Err(QueryRefusal::Timeout);
         }
         if !uri.starts_with(&root)
@@ -127,12 +128,10 @@ async fn assemble<S: Store + 'static>(
         // is never emitted, and a child may have its own independent grant.
         if uri.ends_with('/') {
             let children = sparql_view::read(|| state.store.list_children(&uri)).await?;
-            queue.extend(
-                children
-                    .into_iter()
-                    .flatten()
-                    .map(|child| child.as_str().to_string()),
-            );
+            for child in children.into_iter().flatten() {
+                view.hold(child.as_str().len())?;
+                queue.push(child.as_str().to_string());
+            }
         }
         let resource = sparql_view::read(|| authorized_resource(state, agent, &uri)).await?;
         let Some(document) = resource.flatten() else {
@@ -390,7 +389,7 @@ mod tests {
     async fn writes_complete_when_barrier_assembly_spends_its_budget() {
         let budget = Duration::from_millis(100);
         let (state, app) = fixture_with(Duration::from_secs(4), |cfg| {
-            cfg.sparql.barrier_budget = budget;
+            cfg.sparql.barrier_budget = Some(budget);
         })
         .await;
         let body = Arc::new(Semaphore::new(0));
@@ -492,7 +491,7 @@ mod tests {
     #[tokio::test]
     async fn barrier_budget_includes_waiting_for_changes_to_drain() {
         let (state, app) = fixture_with(Duration::from_secs(3), |cfg| {
-            cfg.sparql.barrier_budget = Duration::from_millis(100);
+            cfg.sparql.barrier_budget = Some(Duration::from_millis(100));
         })
         .await;
         let gate = Arc::new(Semaphore::new(0));
@@ -545,25 +544,28 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_barrier_budgets_are_refused_before_storage_startup() {
-        for budget in [
-            Duration::ZERO,
-            records::LOCK_WAIT,
-            records::LOCK_WAIT + Duration::from_millis(1),
+        for (budget, refusal) in [
+            (Some(Duration::ZERO), "SOLID_SERVER_LWS_SPARQL_BARRIER_MS"),
+            (
+                Some(records::LOCK_WAIT),
+                "SOLID_SERVER_LWS_SPARQL_BARRIER_MS",
+            ),
+            (None, "an LWS query needs a barrier budget"),
         ] {
             let mut cfg = LwsConfig::new(BASE);
             cfg.sparql.barrier_budget = budget;
             let store = FlakyStore::new();
             let result = super::super::router(store.clone(), cfg).await;
             let error = result.expect_err("invalid barrier budget must prevent startup");
-            assert!(error.contains("SOLID_SERVER_LWS_SPARQL_BARRIER_MS"));
+            assert!(error.contains(refusal), "{error}");
             assert!(!store.exists(&format!("{BASE}/")).await.unwrap());
         }
-        assert_eq!(
-            LwsConfig::new(BASE).sparql.barrier_budget,
-            Duration::from_millis(500)
-        );
+        let defaults = LwsConfig::new(BASE).sparql;
+        assert_eq!(defaults.barrier_budget, Some(Duration::from_millis(500)));
+        assert_eq!(defaults.max_resources, Some(10_000));
+        assert_eq!(defaults.max_bytes, Some(64 << 20));
         let shortest = SparqlLimits {
-            barrier_budget: Duration::from_nanos(1),
+            barrier_budget: Some(Duration::from_nanos(1)),
             ..Default::default()
         };
         assert!(shortest.validate().is_ok());
@@ -579,13 +581,13 @@ mod tests {
                 "unset" | "empty" | "whitespace" => {
                     assert_eq!(
                         cfg.unwrap().sparql.barrier_budget,
-                        Duration::from_millis(500)
+                        Some(Duration::from_millis(500))
                     );
                 }
                 "custom" => {
                     assert_eq!(
                         cfg.unwrap().sparql.barrier_budget,
-                        Duration::from_millis(125)
+                        Some(Duration::from_millis(125))
                     );
                 }
                 "zero" => assert!(cfg.expect_err("zero must still be refused").contains(KEY)),

@@ -57,8 +57,8 @@ reported.
 ## One generation, within bounds
 
 Both modes collect the view, then parse and evaluate it, through one implementation with
-one set of limits (`SparqlLimits`: `LwsConfig::sparql` in LWS mode,
-`LdpState::set_sparql_limits` in Solid mode). They differ in what admits a change. LWS lets
+one type of limits (`SparqlLimits`: `LwsConfig::sparql` in LWS mode,
+`LdpState::set_sparql_limits` in Solid mode). They differ in [defaults](#limits) and in what admits a change. LWS lets
 independent mutations run together; Solid runs one LDP mutation at a time in every feature
 profile, so a conditional write's check and its commit are one step. The rest of this section
 applies to both, with the LWS mutation leases described where they matter.
@@ -68,8 +68,8 @@ and reads. Changes to resource data or metadata mark activity and advance
 the generation; grant publication, settlement and
 restored resource visibility do the same. Queries start only between
 logical changes and validate the generation immediately after assembly. An
-overlapping change discards the whole attempt, including any error, and the
-query rebuilds after activity settles. After two unsuccessful optimistic attempts, a query
+overlapping change discards the whole attempt, including any error, before its next
+resource is read, and the query rebuilds after activity settles. After two unsuccessful optimistic attempts, a query
 queues a fair barrier: existing changes finish, new top-level changes wait,
 and the query collects its authorized resource view while holding the barrier.
 A Solid attempt begins when the mutation in progress ends.
@@ -80,12 +80,15 @@ and owned RDF bodies. Parse outside the assembly barrier: RDF parsing, dataset
 construction, named-graph restriction and evaluation run together in a single
 blocking task after release. Blank node scoping follows the collected document
 order. Concurrent changes do not invalidate that collected view.
-Memory retained for document bodies stays within the existing byte cap because
-these are exactly the RDF bytes counted during authorized reads.
+Memory retained for listed names and document bodies stays within the working limit, which counts
+both as they are read.
 
 `SparqlLimits::barrier_budget` bounds waiting for in-flight changes to drain
 and enumeration, authorization and reads under the barrier together. It defaults
-to 500 ms; `SparqlLimits::from_env` reads `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` as positive integer
+to 500 ms in LWS mode, which requires one. Solid mode has no default: a barrier ends when the
+view is collected or the request deadline passes, because a large storage takes longer to
+collect than any short budget, and changes wait for it meanwhile. `SparqlLimits::with_env` reads
+`SOLID_SERVER_LWS_SPARQL_BARRIER_MS` as positive integer
 milliseconds; an empty value means unset. The value must be shorter than the
 existing mutation admission wait of two seconds, for both environment and
 embedded configurations; invalid values prevent startup. When this budget is spent, the query releases its queued
@@ -105,26 +108,34 @@ an owner's whole-listing conditional-create window; that guard precedes the fres
 lease, so waiting for it retains no query admission. A service-record fence
 resolves its private record before publication and contributes no data graph.
 
-With `sparql-endpoint`, `SparqlLimits::max_resources` defaults to 10000 and
-`SparqlLimits::max_bytes` to 67108864 bytes. `SparqlLimits::from_env` reads
-`SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` and `SOLID_SERVER_LWS_SPARQL_MAX_BYTES`,
-respectively; both require a positive integer. Only admitted resources and
-admitted RDF bytes count, including malformed RDF bytes. Crossing the resource
-cap returns `507`; crossing the byte cap returns `413`. Neither returns a partial query
-result. LWS refusals are `application/problem+json`; Solid ones are plain text. A Solid
-view holds readable RDF documents only, a container's stored RDF body among them, so other
-resources count in LWS mode alone.
+### Limits
 
-`SparqlLimits::max_working_bytes` (`SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES`, a positive
-integer) defaults to 1073741824 bytes, and to 268435456 in the WebAssembly build. It bounds
-the engine's estimate of what a query holds while it is evaluated, and separately the bytes of
-a SELECT response. Past either, the query gets `413`. The estimate leaves allocator overhead
-out, so a process needs more memory than the limit. Reading a graph copies its terms, so keep
-this limit several times `max_bytes`.
+| Field | Variable | LWS default | Solid default | Past it |
+|---|---|---|---|---|
+| `max_resources` | `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | 10000 | none | `507` |
+| `max_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | 64 MiB | none | `413` |
+| `max_working_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | 16 GiB | 16 GiB | `413` |
+| `barrier_budget` | `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | 500 ms | none | `503` |
+| `timeout` | `SOLID_SERVER_REQUEST_TIMEOUT_SECS` | 30 s | 30 s | `504` |
 
-`SparqlLimits::timeout` defaults to the server request timeout. `from_env`
-uses `SOLID_SERVER_REQUEST_TIMEOUT_SECS` (default 30 seconds; `0` disables it).
-Embedders may set an optional duration directly. The deadline covers snapshot
+`SparqlLimits::default()` holds the Solid defaults and `SparqlLimits::lws()` the LWS ones;
+`with_env` replaces each limit whose variable is set. The variables take positive integers (for
+the timeout, `0` disables it). No refusal returns a partial query result. LWS refusals are
+`application/problem+json`; Solid ones are plain text.
+
+Only admitted resources and admitted RDF bytes count against `max_resources` and `max_bytes`,
+malformed RDF bytes included. A Solid view holds readable RDF documents only, a container's
+stored RDF body among them, so other resources count in LWS mode alone.
+
+`max_working_bytes` applies to each stage of a query separately: the names listed and the
+documents collected; the N-Quads made of them; the rows and computed terms that one step of the
+evaluation holds; and a SELECT response. Rows count at their size in memory. In a 32-bit address
+space, such as the WebAssembly build, the default is 2 GiB, the largest single allocation there.
+The default is a ceiling for queries that could not complete anyway, not a fit for the host:
+allocator overhead, the indexed dataset and concurrent queries come on top, so set it well below
+the memory the server can spare.
+
+`SparqlLimits::timeout` defaults to the server request timeout. Embedders may set an optional duration directly. The deadline covers snapshot
 waiting, assembly, and evaluation and is also passed to the engine's cooperative
 query budget. RDF parsing, dataset construction and query evaluation run in one
 blocking task after snapshot release, so the asynchronous deadline can end the
@@ -133,4 +144,4 @@ evaluation is cancelled at the engine's next budget check. Expiry returns `504`.
 
 The server binary applies the environment in both modes; the `SOLID_SERVER_LWS_` names are
 shared. The WebAssembly build has neither a clock nor an environment: its `/sparql` keeps the
-default resource, byte and working limits and runs without a deadline or a barrier budget.
+default working limit and runs without a deadline.

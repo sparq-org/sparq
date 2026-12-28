@@ -20,50 +20,67 @@ use crate::store::READ_RACE_RETRIES;
 /// How often a query collects its view beside concurrent changes before it makes them wait.
 const OPTIMISTIC_ATTEMPTS: usize = 2;
 
-/// What one query may use, in either protocol mode.
+/// The least a materialized row occupies in the engine, whatever its width. The engine's own byte
+/// estimate prices the ids alone, which are a fraction of a narrow row.
+const ROW_BYTES: usize = if usize::BITS == 64 { 32 } else { 24 };
+
+/// What one query may use. `Default` holds the defaults of the Solid mode, [`lws`](Self::lws)
+/// those of the LWS mode.
 #[derive(Debug, Clone)]
 pub struct SparqlLimits {
-    /// Maximum readable resources assembled by one query (default 10000; 507 past it).
-    pub max_resources: usize,
-    /// Maximum authorized RDF bytes parsed by one query (default 64 MiB; 413 past it).
-    pub max_bytes: usize,
-    /// Maximum bytes the engine estimates a query's working set to hold, and maximum bytes of a
-    /// SELECT response (default 1 GiB, 256 MiB on `wasm32`; 413 past either). A query over the
-    /// whole view keeps its terms several times over, so this is a multiple of `max_bytes`.
+    /// Maximum readable resources assembled by one query (507 past it). `None`, the Solid default,
+    /// does not count them; the LWS default is 10000.
+    pub max_resources: Option<usize>,
+    /// Maximum authorized RDF bytes parsed by one query (413 past it). `None`, the Solid default,
+    /// leaves them to `max_working_bytes`; the LWS default is 64 MiB.
+    pub max_bytes: Option<usize>,
+    /// Maximum bytes each stage of a query may hold (413 past it): the names and RDF documents
+    /// collected, the N-Quads made of them, the rows and computed terms of one step of the
+    /// evaluation, and a SELECT response. The default is 16 GiB, or the largest allocation where
+    /// addresses are 32 bits wide (2 GiB). Allocator overhead and the indexed dataset come on top,
+    /// so set it well below what the host can spare.
     pub max_working_bytes: usize,
     /// Query assembly and evaluation deadline (default: server request timeout).
     /// `None` disables it; embedders may supply a shorter duration.
     #[cfg(not(target_arch = "wasm32"))]
     pub timeout: Option<std::time::Duration>,
-    /// Maximum time a query may keep changes waiting while it assembles its view (default 500 ms),
+    /// Maximum time a query may keep changes waiting while it assembles its view (503 past it),
     /// its own wait for the change in progress included. Must be positive and shorter than the
-    /// two-second mutation admission wait of the LWS mode.
+    /// two-second mutation admission wait of the LWS mode, whose default is 500 ms. `None`, the
+    /// Solid default, leaves it to `timeout`; the LWS mode refuses it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub barrier_budget: std::time::Duration,
+    pub barrier_budget: Option<std::time::Duration>,
 }
 
 impl Default for SparqlLimits {
     fn default() -> Self {
         Self {
-            max_resources: 10_000,
-            max_bytes: 64 * 1024 * 1024,
-            max_working_bytes: if cfg!(target_arch = "wasm32") {
-                256 << 20
-            } else {
-                1 << 30
-            },
+            max_resources: None,
+            max_bytes: None,
+            max_working_bytes: (16_u64 << 30).min(isize::MAX as u64) as usize,
             #[cfg(not(target_arch = "wasm32"))]
             timeout: Some(std::time::Duration::from_secs(
                 crate::overload::DEFAULT_REQUEST_TIMEOUT_SECS,
             )),
             #[cfg(not(target_arch = "wasm32"))]
-            barrier_budget: std::time::Duration::from_millis(500),
+            barrier_budget: None,
         }
     }
 }
 
 impl SparqlLimits {
-    /// Read the environment, over the defaults:
+    /// The defaults of the LWS mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lws() -> Self {
+        Self {
+            max_resources: Some(10_000),
+            max_bytes: Some(64 << 20),
+            barrier_budget: Some(std::time::Duration::from_millis(500)),
+            ..Self::default()
+        }
+    }
+
+    /// These limits, with each one that the environment sets replaced:
     /// - `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES`, `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` and
     ///   `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES`: positive integers;
     /// - `SOLID_SERVER_LWS_SPARQL_BARRIER_MS`: positive and less than 2000;
@@ -71,39 +88,33 @@ impl SparqlLimits {
     ///
     /// Both protocol modes read the same variables. An empty value means unset.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn from_env() -> Result<Self, String> {
-        Self::from_vars(&|key| std::env::var(key).ok())
+    pub fn with_env(self) -> Result<Self, String> {
+        self.with_vars(&|key| std::env::var(key).ok())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn from_vars(var: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let positive = |key: &str, default: usize| match var(key).as_deref().map(str::trim) {
-            None | Some("") => Ok(default),
+    fn with_vars(self, var: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let positive = |key: &str| match var(key).as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
             Some(value) => value
-                .parse()
+                .parse::<usize>()
                 .ok()
                 .filter(|n| *n > 0)
+                .map(Some)
                 .ok_or(format!("{key} must be a positive integer")),
         };
-        let default = Self::default();
-        let barrier_ms = positive(
-            "SOLID_SERVER_LWS_SPARQL_BARRIER_MS",
-            default.barrier_budget.as_millis() as usize,
-        )?;
         let limits = Self {
-            max_resources: positive(
-                "SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES",
-                default.max_resources,
-            )?,
-            max_bytes: positive("SOLID_SERVER_LWS_SPARQL_MAX_BYTES", default.max_bytes)?,
-            max_working_bytes: positive(
-                "SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES",
-                default.max_working_bytes,
-            )?,
+            max_resources: positive("SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES")?
+                .or(self.max_resources),
+            max_bytes: positive("SOLID_SERVER_LWS_SPARQL_MAX_BYTES")?.or(self.max_bytes),
+            max_working_bytes: positive("SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES")?
+                .unwrap_or(self.max_working_bytes),
             timeout: crate::overload::parse_request_timeout(var(
                 crate::overload::ENV_REQUEST_TIMEOUT_SECS,
             )),
-            barrier_budget: std::time::Duration::from_millis(barrier_ms as u64),
+            barrier_budget: positive("SOLID_SERVER_LWS_SPARQL_BARRIER_MS")?
+                .map(|ms| std::time::Duration::from_millis(ms as u64))
+                .or(self.barrier_budget),
         };
         limits.validate()?;
         Ok(limits)
@@ -111,7 +122,10 @@ impl SparqlLimits {
 
     pub(crate) fn validate(&self) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.barrier_budget.is_zero() || self.barrier_budget >= crate::lws::LOCK_WAIT {
+        if self
+            .barrier_budget
+            .is_some_and(|budget| budget.is_zero() || budget >= crate::lws::LOCK_WAIT)
+        {
             return Err(
                 "SOLID_SERVER_LWS_SPARQL_BARRIER_MS must be positive and less than 2000 ms"
                     .to_string(),
@@ -208,7 +222,9 @@ impl IntoResponse for QueryRefusal {
 pub(crate) struct View {
     max_resources: usize,
     max_bytes: usize,
+    max_working_bytes: usize,
     rdf_bytes: usize,
+    held_bytes: usize,
     graph_names: Vec<String>,
     documents: Vec<Document>,
 }
@@ -223,12 +239,23 @@ struct Document {
 impl View {
     pub(crate) fn new(limits: &SparqlLimits) -> Self {
         Self {
-            max_resources: limits.max_resources,
-            max_bytes: limits.max_bytes,
+            max_resources: limits.max_resources.unwrap_or(usize::MAX),
+            max_bytes: limits.max_bytes.unwrap_or(usize::MAX),
+            max_working_bytes: limits.max_working_bytes,
             rdf_bytes: 0,
+            held_bytes: 0,
             graph_names: Vec::new(),
             documents: Vec::new(),
         }
+    }
+
+    /// Count `bytes` that collecting the view keeps in memory.
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), QueryRefusal> {
+        self.held_bytes = self.held_bytes.saturating_add(bytes);
+        if self.held_bytes > self.max_working_bytes {
+            return Err(QueryRefusal::TooMuchWork);
+        }
+        Ok(())
     }
 
     /// Admit a resource the caller may read as the named graph `name`, with its RDF document when
@@ -245,6 +272,7 @@ impl View {
         if self.graph_names.len() >= self.max_resources {
             return Err(QueryRefusal::TooManyResources);
         }
+        self.hold(bytes)?;
         self.rdf_bytes += bytes;
         let scope = self.graph_names.len();
         self.graph_names.push(name.as_str().to_owned());
@@ -283,6 +311,9 @@ impl View {
             };
             for triple in protocol::scope_blank_nodes(triples, scope) {
                 protocol::write_quad(&mut nquads, &triple, &name);
+                if nquads.len() > self.max_working_bytes {
+                    return Err(QueryRefusal::TooMuchWork);
+                }
             }
         }
         if surface == Surface::Solid {
@@ -308,7 +339,8 @@ pub(crate) trait ViewSource: Sync {
     const SURFACE: Surface;
 
     /// Collect the caller's view; `None` when a change overlapped, which discards the attempt,
-    /// its error included. With `barrier`, further changes wait until this returns.
+    /// its error included, as soon as it is noticed. With `barrier`, further changes wait until
+    /// this returns.
     async fn collect(
         &self,
         barrier: bool,
@@ -350,6 +382,7 @@ pub(crate) async fn answer<V: ViewSource>(
         let mut budget = deadline.budget();
         budget.cancel = Some(Arc::clone(&cancelled));
         budget.max_bytes = Some(limits.max_working_bytes);
+        budget.max_rows = Some(limits.max_working_bytes / ROW_BYTES);
         let answer = platform::blocking(move || {
             #[cfg(test)]
             CpuGate::wait(gates.parsing);
@@ -372,7 +405,7 @@ pub(crate) async fn answer<V: ViewSource>(
 }
 
 /// The caller's view of one storage generation. Changes proceed beside the first attempts; when
-/// they keep overlapping, a barrier holds them for at most the barrier budget.
+/// they keep overlapping, a barrier holds them for at most the barrier budget, if there is one.
 async fn collect(
     source: &impl ViewSource,
     limits: &SparqlLimits,
@@ -451,7 +484,10 @@ mod platform {
         limits: &SparqlLimits,
         work: impl Future<Output = T>,
     ) -> Option<T> {
-        tokio::time::timeout(limits.barrier_budget, work).await.ok()
+        match limits.barrier_budget {
+            Some(budget) => tokio::time::timeout(budget, work).await.ok(),
+            None => Some(work.await),
+        }
     }
 
     /// Run CPU work off the request's worker thread; `None` when it panicked.
@@ -464,8 +500,8 @@ mod platform {
     pub(super) use tokio::task::yield_now;
 }
 
-/// The portable profile has no clock to wait on and one thread: a query is bounded by its
-/// resource and byte limits only, and its CPU work runs in place.
+/// The portable profile has no clock to wait on and one thread: a query is bounded by its working
+/// limit only, and its CPU work runs in place.
 #[cfg(target_arch = "wasm32")]
 mod platform {
     use super::SparqlLimits;
@@ -536,7 +572,7 @@ mod tests {
     use std::time::Duration;
 
     fn read(key: &str, value: &str) -> Result<SparqlLimits, String> {
-        SparqlLimits::from_vars(&|name| (name == key).then(|| value.to_owned()))
+        SparqlLimits::default().with_vars(&|name| (name == key).then(|| value.to_owned()))
     }
 
     #[test]
@@ -546,8 +582,8 @@ mod tests {
         const WORKING: &str = "SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES";
         const BARRIER: &str = "SOLID_SERVER_LWS_SPARQL_BARRIER_MS";
         const TIMEOUT: &str = "SOLID_SERVER_REQUEST_TIMEOUT_SECS";
-        assert_eq!(read(RESOURCES, " 7 ").unwrap().max_resources, 7);
-        assert_eq!(read(BYTES, "8").unwrap().max_bytes, 8);
+        assert_eq!(read(RESOURCES, " 7 ").unwrap().max_resources, Some(7));
+        assert_eq!(read(BYTES, "8").unwrap().max_bytes, Some(8));
         assert_eq!(read(WORKING, "9").unwrap().max_working_bytes, 9);
         assert_eq!(
             read(TIMEOUT, "9").unwrap().timeout,
@@ -556,10 +592,10 @@ mod tests {
         assert_eq!(read(TIMEOUT, "0").unwrap().timeout, None);
         for ms in [1, 150, 500, 1999] {
             let limits = read(BARRIER, &ms.to_string()).unwrap();
-            assert_eq!(limits.barrier_budget, Duration::from_millis(ms));
+            assert_eq!(limits.barrier_budget, Some(Duration::from_millis(ms)));
         }
         for key in [RESOURCES, BYTES, WORKING, BARRIER] {
-            assert_eq!(read(key, " ").unwrap().max_resources, 10_000);
+            assert_defaults(read(key, " ").unwrap());
             for invalid in ["0", "-1", "1.5", "x"] {
                 assert!(read(key, invalid).unwrap_err().contains(key));
             }
@@ -567,6 +603,48 @@ mod tests {
         for invalid in ["2000", "2500"] {
             assert!(read(BARRIER, invalid).unwrap_err().contains(BARRIER));
         }
+    }
+
+    /// The Solid defaults: the deadline and the working limit alone bound a query.
+    fn assert_defaults(limits: SparqlLimits) {
+        assert_eq!(limits.max_resources, None);
+        assert_eq!(limits.max_bytes, None);
+        assert_eq!(limits.max_working_bytes, 16 << 30);
+        assert_eq!(limits.timeout, Some(Duration::from_secs(30)));
+        assert_eq!(limits.barrier_budget, None);
+    }
+
+    #[test]
+    fn an_unset_variable_keeps_the_default_of_the_mode() {
+        assert_defaults(SparqlLimits::default());
+        let lws = SparqlLimits::lws().with_vars(&|_| None).unwrap();
+        assert_eq!(lws.max_resources, Some(10_000));
+        assert_eq!(lws.max_bytes, Some(64 << 20));
+        assert_eq!(lws.max_working_bytes, 16 << 30);
+        assert_eq!(lws.barrier_budget, Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn what_a_view_holds_counts_against_the_working_limit() {
+        let limits = SparqlLimits {
+            max_working_bytes: 100,
+            ..Default::default()
+        };
+        let name = || NamedNode::new_unchecked("urn:g");
+        let document = |body: String| Some((RdfFormat::Turtle, Bytes::from(body)));
+        let mut view = View::new(&limits);
+        view.hold(60).unwrap();
+        view.admit(name(), document(" ".repeat(40))).unwrap();
+        assert!(matches!(view.hold(1), Err(QueryRefusal::TooMuchWork)));
+
+        // Few bytes to read, many once each abbreviated IRI is written out.
+        let mut view = View::new(&limits);
+        let expanding = format!("@prefix p: <urn:{}> . p:s p:p p:o .", "x".repeat(40));
+        view.admit(name(), document(expanding)).unwrap();
+        assert!(matches!(
+            view.parse(Surface::Solid, || false),
+            Err(QueryRefusal::TooMuchWork)
+        ));
     }
 
     #[test]

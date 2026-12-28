@@ -56,8 +56,8 @@ console.log(response.status);
   WebID before passing it to wasm.
 - The default-off `sparql-endpoint` feature adds query-only GET/POST `/sparql`
   over the resources that the supplied WebID may read. SELECT/ASK return
-  SPARQL-results JSON; CONSTRUCT returns N-Triples. A query past the default
-  resource limit gets 507, and one past the RDF byte or working limit 413.
+  SPARQL-results JSON; CONSTRUCT returns N-Triples. A query past the
+  [working limit](../../skills/solid-lws-server/references/query.md#limits) gets 413.
 - A `console_error_panic_hook` is installed at module init so any
   Rust panic emits a diagnostic to `console.error` before the wasm `unreachable`
   trap propagates to the host as `WebAssembly.RuntimeError`.

@@ -271,7 +271,7 @@ impl LwsConfig {
             allow_insecure_fetch: false,
             max_body: crate::body_limit::DEFAULT_MAX_BODY_BYTES,
             #[cfg(feature = "sparql-endpoint")]
-            sparql: Default::default(),
+            sparql: crate::SparqlLimits::lws(),
             delivery: notify::DeliveryLimits::default(),
             reset_subscription_clock: false,
             suites: default_suites(),
@@ -325,7 +325,7 @@ impl LwsConfig {
     ///   ids to their keys, which offers the SAML 2.0 suite (set when that suite is not offered,
     ///   it is an error; `saml` in `SOLID_SERVER_LWS_AUTHN` without it is an error too);
     /// - `SOLID_SERVER_MAX_BODY_BYTES`: the request body ceiling shared with the Solid surface.
-    /// - with `sparql-endpoint`, the query limits (see [`crate::SparqlLimits::from_env`]).
+    /// - with `sparql-endpoint`, the query limits (see [`crate::SparqlLimits::with_env`]).
     /// - `SOLID_SERVER_CORS_ORIGINS`: an optional comma-separated exact-origin allowlist.
     pub fn from_env(base_url: &str) -> Result<Self, String> {
         let mut cfg = Self::new(base_url);
@@ -333,7 +333,7 @@ impl LwsConfig {
         cfg.max_body = crate::body_limit::max_body_bytes_from_env();
         #[cfg(feature = "sparql-endpoint")]
         {
-            cfg.sparql = crate::SparqlLimits::from_env()?;
+            cfg.sparql = cfg.sparql.with_env()?;
         }
         let var = |k: &str| {
             std::env::var(k)
@@ -756,7 +756,12 @@ impl<S: Store + 'static> LwsState<S> {
         additional: crate::describe::ServiceCatalog,
     ) -> Result<Self, String> {
         #[cfg(feature = "sparql-endpoint")]
-        cfg.sparql.validate()?;
+        {
+            cfg.sparql.validate()?;
+            if cfg.sparql.barrier_budget.is_none() {
+                return Err("an LWS query needs a barrier budget".into());
+            }
+        }
         store
             .exclusive()
             .map_err(|e| format!("the storage cannot be served over this store: {e}"))?;

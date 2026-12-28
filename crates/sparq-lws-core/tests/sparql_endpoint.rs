@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use sparq_lws_core::auth::AuthContext;
 use sparq_lws_core::ldp::handler::LdpState;
 use sparq_lws_core::store::{
     BlobEntry, BlobError, BlobStore, BodyCache, CompositeStore, DeleteOutcome, InMemoryBlobStore,
-    InMemorySparqClient, ResourceMeta, SparqClient, SparqError, Store,
+    InMemorySparqClient, InMemoryStoreLimits, ResourceMeta, SparqClient, SparqError, Store,
 };
 use sparq_lws_core::SparqlLimits;
 use tokio::sync::Semaphore;
@@ -877,9 +877,11 @@ async fn a_governing_acl_that_keeps_changing_fails_the_query_instead_of_dropping
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// Holds each read of a body that names `<urn:held>` until it is released.
+/// Holds each read of a body that names `<urn:held>` until it is released, and counts the reads of
+/// `<urn:later>`, which a query reaches next.
 struct Holding {
     armed: AtomicBool,
+    later: AtomicUsize,
     entered: Semaphore,
     release: Semaphore,
 }
@@ -898,6 +900,7 @@ impl Default for Holding {
     fn default() -> Self {
         Self {
             armed: AtomicBool::new(false),
+            later: AtomicUsize::new(0),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
         }
@@ -916,6 +919,9 @@ impl BlobStore for HoldingBlob {
         if self.holding.armed.load(Ordering::SeqCst) && body.starts_with(b"<urn:held>") {
             self.holding.entered.add_permits(1);
             self.holding.release.acquire().await.unwrap().forget();
+        }
+        if body.starts_with(b"<urn:later>") {
+            self.holding.later.fetch_add(1, Ordering::SeqCst);
         }
         Ok(body)
     }
@@ -1033,6 +1039,75 @@ async fn an_evaluation_or_response_past_the_working_limit_is_refused() {
 }
 
 #[tokio::test]
+async fn narrow_rows_count_against_the_working_limit_at_their_size_in_memory() {
+    // A million rows of at most four ids: up to 16 MB of ids, 32 MB of rows.
+    let count =
+        format!("SELECT (COUNT(*) AS ?n) FROM <{UNION}> WHERE {{ ?a <urn:p> ?b . ?c <urn:p> ?d }}");
+    for (max_working_bytes, status) in [
+        (24 << 20, StatusCode::PAYLOAD_TOO_LARGE),
+        (64 << 20, StatusCode::OK),
+    ] {
+        let limits = SparqlLimits {
+            max_working_bytes,
+            ..Default::default()
+        };
+        let harness = Harness::with_limits(Harness::seeded().await, limits);
+        write_many(&harness).await;
+        assert_eq!(harness.direct_query(&count).await.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn collecting_a_view_counts_the_listed_names_against_the_working_limit() {
+    for (length, status) in [(1, StatusCode::OK), (2000, StatusCode::PAYLOAD_TOO_LARGE)] {
+        let store = Harness::seeded().await;
+        // Not RDF, so no document of the view.
+        let image = format!("{ROOT}{}", "n".repeat(length));
+        store
+            .create_in_container(ROOT, &image, Bytes::from_static(b"\x89"), "image/png")
+            .await
+            .unwrap();
+        let limits = SparqlLimits {
+            max_working_bytes: 2000,
+            ..Default::default()
+        };
+        let harness = Harness::with_limits(store, limits);
+        assert_eq!(harness.direct_query("ASK {}").await.status(), status);
+    }
+}
+
+/// No count of resources or RDF bytes refuses a query unless the operator sets one.
+#[tokio::test]
+async fn a_default_query_answers_over_any_number_of_resources_and_bytes() {
+    let room = InMemoryStoreLimits::new(256 << 20, 20_000);
+    let store = CompositeStore::new(
+        InMemorySparqClient::with_limits(room),
+        InMemoryBlobStore::with_limits(room),
+    );
+    Harness::seed(&store).await;
+    // More than the LWS defaults admit of either.
+    let large = format!("#{}\n<urn:b> <urn:p> 1 .", " ".repeat(64 << 20));
+    let documents = std::iter::once(large).chain((0..10_000).map(|_| String::new()));
+    for (n, body) in documents.enumerate() {
+        store
+            .create_in_container(ROOT, &format!("{ROOT}d{n}"), body.into(), "text/turtle")
+            .await
+            .unwrap();
+    }
+    let limits = SparqlLimits {
+        // The deadline is not what this is about, and a test build is slow.
+        timeout: None,
+        ..Default::default()
+    };
+    let harness = Harness::with_limits(store, limits);
+    let rows = json(harness.direct_query(VISIBLE).await).await;
+    assert_eq!(
+        binding_values(&rows, "g"),
+        ["https://pod.example/a", "https://pod.example/d0"]
+    );
+}
+
+#[tokio::test]
 async fn a_query_overlapped_by_writes_answers_from_one_generation() {
     let (harness, holding) = Harness::holding(SparqlLimits::default()).await;
     let query = harness.spawn_query(GENERATIONS);
@@ -1048,7 +1123,7 @@ async fn a_query_overlapped_by_writes_answers_from_one_generation() {
 #[tokio::test]
 async fn a_repeatedly_overlapped_query_holds_writes_for_its_barrier_budget_only() {
     let limits = SparqlLimits {
-        barrier_budget: Duration::from_millis(200),
+        barrier_budget: Some(Duration::from_millis(200)),
         ..Default::default()
     };
     let (harness, holding) = Harness::holding(limits).await;
@@ -1074,19 +1149,57 @@ async fn a_repeatedly_overlapped_query_holds_writes_for_its_barrier_budget_only(
 }
 
 #[tokio::test]
+async fn by_default_an_overlapped_query_holds_writes_until_its_view_is_collected() {
+    let (harness, holding) = Harness::holding(SparqlLimits::default()).await;
+    let query = harness.spawn_query(GENERATIONS);
+    for generation in 1..=2 {
+        holding.read_started().await;
+        harness.write_generation("first", generation).await;
+        holding.release.add_permits(1);
+    }
+    holding.read_started().await;
+    // Past what the LWS mode lets a query hold writes for.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    holding.release.add_permits(1);
+    let rows = json(query.await.unwrap()).await;
+    assert_eq!(binding_values(&rows, "n"), ["2", "0"]);
+}
+
+/// A view of a large storage takes long to collect: an attempt that a write overlapped must not
+/// read the rest of it.
+#[tokio::test]
+async fn an_overlapped_attempt_ends_at_its_next_resource() {
+    let (harness, holding) = Harness::holding(SparqlLimits::default()).await;
+    holding.armed.store(false, Ordering::SeqCst);
+    harness.write_generation("later", 0).await;
+    holding.armed.store(true, Ordering::SeqCst);
+    let query = harness.spawn_query(GENERATIONS);
+    holding.read_started().await;
+    harness.write_generation("first", 1).await;
+    let before = holding.later.load(Ordering::SeqCst);
+    holding.release.add_permits(1);
+    // The next attempt has reached the same resource.
+    holding.read_started().await;
+    assert_eq!(holding.later.load(Ordering::SeqCst), before);
+    holding.release.add_permits(1);
+    let rows = json(query.await.unwrap()).await;
+    assert_eq!(binding_values(&rows, "n"), ["1", "0", "0"]);
+}
+
+#[tokio::test]
 async fn a_view_past_its_resource_or_byte_limit_is_refused() {
     for (limits, status) in [
         (
             // The root ACL, the root and `/a` are readable documents.
             SparqlLimits {
-                max_resources: 2,
+                max_resources: Some(2),
                 ..Default::default()
             },
             StatusCode::INSUFFICIENT_STORAGE,
         ),
         (
             SparqlLimits {
-                max_bytes: 16,
+                max_bytes: Some(16),
                 ..Default::default()
             },
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1097,7 +1210,7 @@ async fn a_view_past_its_resource_or_byte_limit_is_refused() {
         assert_eq!(response.status(), status);
     }
     let exact = SparqlLimits {
-        max_resources: 3,
+        max_resources: Some(3),
         ..Default::default()
     };
     let harness = Harness::with_limits(Harness::seeded().await, exact);
@@ -1129,7 +1242,7 @@ fn an_out_of_range_barrier_budget_is_refused() {
     let mut ldp = LdpState::new(store, BASE_URL);
     for barrier_budget in [Duration::ZERO, Duration::from_secs(2)] {
         let limits = SparqlLimits {
-            barrier_budget,
+            barrier_budget: Some(barrier_budget),
             ..Default::default()
         };
         assert!(ldp.set_sparql_limits(limits).is_err());
