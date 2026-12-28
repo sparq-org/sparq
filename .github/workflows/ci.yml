@@ -1303,7 +1303,7 @@ jobs:
     # --nocapture and re-checks the printed `pass N / fail M (floor F)` line as the
     # same belt-and-braces `>= floor` gate the SHACL/SPARQL jobs use. Never lower
     # the floor (raise OGC_RATCHET_FLOOR as the corpus grows).
-    name: W3C/OGC GeoSPARQL conformance (ratchet — topology >= 119, query-rewrite >= 38)
+    name: W3C/OGC GeoSPARQL conformance (ratcheted topology, query-rewrite and benchmark)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -1367,7 +1367,7 @@ jobs:
           done
       - name: Enforce ratchet (topology pass count must not regress)
         run: |
-          GEO_FLOOR=119
+          GEO_FLOOR=$(sed -nE 's/^ *pub const OGC_TOPOLOGY_FLOOR: usize = ([0-9]+);/\1/p' crates/sparq-conformance-floors/src/lib.rs)
           # sq-shacl-flake (generalized from #1236): distinguish
           # "scoreboard never produced" (an infra/compile flake left the .out with no
           # pass line) from a GENUINE regression, so an empty scoreboard is never
@@ -1413,7 +1413,7 @@ jobs:
           done
       - name: Enforce ratchet (query-rewrite pass count must not regress)
         run: |
-          GEO_QR_FLOOR=38
+          GEO_QR_FLOOR=$(sed -nE 's/^ *pub const OGC_QUERY_REWRITE_FLOOR: usize = ([0-9]+);/\1/p' crates/sparq-conformance-floors/src/lib.rs)
           if ! grep -qE 'pass [0-9]+ / fail' geo-query-rewrite.out; then
             echo "::error::OGC GeoSPARQL query-rewrite scoreboard is missing/empty — the test step produced no 'pass N / fail M' line. This is an INFRA/build failure, NOT a conformance regression. Re-run the job."
             exit 1
@@ -1460,6 +1460,7 @@ jobs:
     # `<WAC|ACP> scenarios pass N / fail M (floor F)` line as the same
     # belt-and-braces `>= floor` gate the SHACL/geo jobs use. Never lower the floor
     # (raise WAC_SCENARIO_FLOOR / ACP_SCENARIO_FLOOR as the corpus grows).
+    # The job also runs the vendored Solid SPARQL query suite, which asserts its own floor.
     name: Solid WAC/ACP conformance (ratchet — wac >= 13, acp >= 13)
     runs-on: ubuntu-latest
     steps:
@@ -1496,7 +1497,7 @@ jobs:
           while true; do
             echo "::group::Solid WAC/ACP conformance — attempt $attempt/$MAX_ATTEMPTS"
             rc=0
-            cargo test -p sparq-solid --test conformance_wac --test conformance_acp -- --nocapture \
+            cargo test -p sparq-solid --test conformance_wac --test conformance_acp --test conformance_solid_sparql_query -- --nocapture \
               | tee solid-conformance.out
             rc=${PIPESTATUS[0]}
             echo "::endgroup::"
@@ -1557,12 +1558,10 @@ jobs:
     # the pinned suite, runs the runner with --nocapture, and re-checks the printed
     # `ODRL suite scenarios pass N / fail M / not-implemented K (floor F)` line as
     # the same belt-and-braces `>= floor` gate the other ratchet jobs use. The
-    # runner's own `assert!(pass >= ODRL_SUITE_FLOOR)` is the primary gate. Honest
-    # baseline: 59/68 pass; the 9 remaining are a documented not-implemented bucket
-    # (LogicalConstraint/odrl:and, party/asset collections, the odrl:use
-    # umbrella-action divergence, duty-unknown) that never fails the gate. Never
+    # runner's own `assert!(pass >= ODRL_SUITE_FLOOR)` is the primary gate. The
+    # rest is a documented not-implemented bucket that never fails the gate. Never
     # lower the ratchet (raise ODRL_SUITE_FLOOR as the fragment grows).
-    name: SolidLab ODRL conformance (ratchet — pass >= 59)
+    name: SolidLab ODRL conformance (ratcheted pass count)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -1617,7 +1616,7 @@ jobs:
           done
       - name: Enforce ratchet (pass count must not regress)
         run: |
-          ODRL_FLOOR=59
+          ODRL_FLOOR=$(sed -nE 's/^ *pub const ODRL_SUITE_FLOOR: usize = ([0-9]+);/\1/p' crates/sparq-conformance-floors/src/lib.rs)
           # sq-shacl-flake (generalized from #1236): distinguish "scoreboard
           # never produced" (an infra/compile flake) from a GENUINE regression, so an
           # empty scoreboard is never mis-reported as "regressed below the ratchet".
@@ -1892,7 +1891,7 @@ jobs:
           while true; do
             echo "::group::JSON-LD conformance — attempt $attempt/$MAX_ATTEMPTS"
             rc=0
-            cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite -- --nocapture \
+            cargo test -p sparq-conformance --features jsonld-suite --lib --test jsonld_suite -- --nocapture \
               | tee jsonld-conformance.out
             rc=${PIPESTATUS[0]}
             echo "::endgroup::"
@@ -2055,7 +2054,7 @@ jobs:
       # `service-loopback`). HERMETIC — needs NO fetched W3C data: it stands up the real
       # `sparq_server::serve` over an in-memory fixture and drives RAW HTTP at the bound port,
       # exercising the SPARQL Protocol request/response contract (GET/POST query+update, the
-      # QUERY method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/415).
+      # QUERY method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/406/415).
       - name: Clippy the SPARQL-Protocol lane (http-protocol feature ON)
         run: cargo clippy -p sparq-conformance --all-targets --features http-protocol -- -D warnings
       - name: Run SPARQL 1.1 Protocol (HTTP) lane (http-protocol feature ON) + enforce floor
@@ -2092,7 +2091,7 @@ jobs:
         # line re-grepped here. `--nocapture` so the TOTAL line reaches stdout.
         run: |
           set -o pipefail
-          cargo test -p sparq-conformance --features federation-descriptors --test sd_gsp_suite -- --nocapture \
+          cargo test -p sparq-conformance --features federation-descriptors --lib --test sd_gsp_suite -- --nocapture \
             | tee sd-gsp-conformance.out
           if ! grep -qE '^TOTAL sd-gsp ' sd-gsp-conformance.out; then
             echo "::error::SD/GSP lane produced no 'TOTAL sd-gsp' line — infra/build issue, not a conformance change. Re-run the job."
@@ -2309,7 +2308,7 @@ jobs:
             echo "::error::RIF WG Core lane produced no 'TOTAL rif-wg-core' line — infra/build issue (or the fetched Core_v1.22 archive is absent), not a conformance change. Re-run the job."
             exit 1
           fi
-          FLOOR=0
+          FLOOR=$(sed -nE 's/^ *pub const RIF_WG_CORE_FLOOR: usize = ([0-9]+);/\1/p' crates/sparq-conformance/tests/rif_wg_core_suite.rs)
           PASS=$(grep -E '^TOTAL rif-wg-core ' rif-wg-core-conformance.out | awk '{print $3}' | head -1)
           echo "RIF WG Core pass: ${PASS:-unknown} (floor: $FLOOR)"
           [ -n "$PASS" ] && [ "$PASS" -ge "$FLOOR" ] || { echo "::error::RIF WG Core regressed below the ratchet ($PASS < $FLOOR)"; exit 1; }
@@ -2333,7 +2332,7 @@ jobs:
             echo "::error::RIF-Core lane produced no 'RIF-Core expressivity assertions' line — infra/build issue, not a conformance change. Re-run the job."
             exit 1
           fi
-          FLOOR=47
+          FLOOR=$(sed -nE 's/^ *pub const RIF_CORE_FLOOR: usize = ([0-9]+);/\1/p' crates/sparq-conformance/tests/rif_core_suite.rs)
           ASSERTS=$(grep -E '^RIF-Core expressivity assertions ' rif-core-conformance.out | awk '{print $4}' | head -1)
           echo "RIF-Core expressivity assertions: ${ASSERTS:-unknown} (floor: $FLOOR)"
           [ -n "$ASSERTS" ] && [ "$ASSERTS" -ge "$FLOOR" ] || { echo "::error::RIF-Core expressivity regressed below the ratchet ($ASSERTS < $FLOOR)"; exit 1; }
@@ -2392,7 +2391,7 @@ jobs:
         # `--nocapture` so the ratchet lines reach stdout.
         run: |
           set -uo pipefail
-          cargo test -p sparq-conformance --features ql-experimental --test ql_entailment_floor --test ql_dllite_suite --test ql_experimental_arm -- --nocapture \
+          cargo test -p sparq-conformance --features ql-experimental --lib --test ql_entailment_floor --test ql_dllite_suite --test ql_experimental_arm -- --nocapture \
             | tee ql-conformance.out
           rc=${PIPESTATUS[0]}
           [ "$rc" -eq 0 ] || { echo "::error::OWL 2 QL lane tests failed (exit $rc)"; exit "$rc"; }
@@ -2442,7 +2441,7 @@ jobs:
         # optimization level changes, never the assertions or the fail-closed behavior.
         run: |
           set -uo pipefail
-          cargo test --profile release-fast -p sparq-conformance --features dl-direct --test dl_suite -- --nocapture \
+          cargo test --profile release-fast -p sparq-conformance --features dl-direct --lib --test dl_suite -- --nocapture \
             | tee dl-direct-conformance.out
           rc=${PIPESTATUS[0]}
           [ "$rc" -eq 0 ] || { echo "::error::OWL 2 Direct-Semantics arm test failed (exit $rc)"; exit "$rc"; }
