@@ -136,8 +136,7 @@ fn native_circuit_comparison() {
     );
     let mut bad = p.clone();
     edit_proof(&mut bad, |proof| {
-        let b = &mut proof["signatures"][0][1][0];
-        *b = serde_json::json!(b.as_u64().unwrap() ^ 1);
+        change_message(&mut proof["signatures"][0]);
     });
     let store = Store::default();
     assert!(verify(&revealed, &req, &bad.encode(), &verifier(&store)).is_err());
@@ -153,6 +152,12 @@ fn proof_bytes(p: &AnswerPresentation) -> Vec<u8> {
     URL_SAFE_NO_PAD
         .decode(p.proof.strip_prefix('u').unwrap())
         .unwrap()
+}
+
+/// Change one byte of the message in a revealed signature record.
+fn change_message(record: &mut serde_json::Value) {
+    let byte = &mut record["message"][0];
+    *byte = serde_json::json!(byte.as_u64().unwrap() ^ 1);
 }
 
 fn edit_proof(p: &mut AnswerPresentation, edit: impl FnOnce(&mut serde_json::Value)) {
@@ -898,8 +903,7 @@ fn native_ecdsa_lender() {
     let store = Store::default();
     let mut bad = p.clone();
     edit_proof(&mut bad, |frame| {
-        let b = &mut frame["signatures"][0][1][0];
-        *b = serde_json::json!(b.as_u64().unwrap() ^ 1);
+        change_message(&mut frame["signatures"][0]);
     });
     assert!(verify(&revealed, &req, &bad.encode(), &verifier(&store)).is_err());
 
@@ -916,10 +920,13 @@ fn native_ecdsa_lender() {
     edit_proof(&mut substituted, |frame| {
         let disclosure = &mut frame["signatures"][0];
         let point = signer.verifying_key().to_encoded_point(true);
-        assert_eq!(disclosure[0], format!("u{}", URL_SAFE_NO_PAD.encode(point)));
-        assert_ne!(disclosure[1], serde_json::json!(data.as_slice()));
-        disclosure[1] = serde_json::json!(data.as_slice());
-        disclosure[2] = format!("u{}", URL_SAFE_NO_PAD.encode(raw)).into();
+        assert_eq!(
+            disclosure["key"],
+            format!("u{}", URL_SAFE_NO_PAD.encode(point))
+        );
+        assert_ne!(disclosure["message"], serde_json::json!(data.as_slice()));
+        disclosure["message"] = serde_json::json!(data.as_slice());
+        disclosure["signature"] = format!("u{}", URL_SAFE_NO_PAD.encode(raw)).into();
     });
     assert_eq!(
         verify(&revealed, &req, &substituted.encode(), &verifier(&store)),
