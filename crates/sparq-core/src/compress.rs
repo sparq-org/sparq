@@ -1372,7 +1372,7 @@ mod byte_attribution {
     #[test]
     fn attribution_total_equals_real_encoded_length() {
         for &n_terms in &[100_000u64, 1_000_000, 5_000_000] {
-            let triples = synth_watdiv(20_000, n_terms, 0xA5A5);
+            let triples = synth_watdiv(if cfg!(miri) { 300 } else { 20_000 }, n_terms, 0xA5A5); // Three blocks or more.
             for (_, order) in PERM_ORDERS {
                 let rows = perm_rows(&triples, order);
                 // Real encoded block-stream length.
@@ -1796,7 +1796,7 @@ mod tests {
     /// block ranges, the empty / inverted range, and the exact boundary keys.
     #[test]
     fn count_range_equals_materialised_range_len() {
-        let rows = sample(5000);
+        let rows = sample(if cfg!(miri) { 1000 } else { 5000 });
         let c = CompressedPerm::encode(&rows);
         assert!(rows.len() > 3 * BLOCK, "need several blocks to exercise the interior arithmetic");
 

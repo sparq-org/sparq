@@ -75,7 +75,7 @@
 # so a pure timeout there is recorded LOUDLY (step summary + `::warning::`) but is NON-FATAL —
 # otherwise the whole `kani` workflow can never conclude `success` and stays red forever on
 # pre-existing, already-tracked solver-budget debt while
-# the 3 HEALTHY suites (25 substrate order-law proofs + 5 dict id-partition proofs + 6 engine
+# the 3 HEALTHY suites (25 substrate order-law proofs + 5 dict id-partition proofs + 8 engine
 # reducer proofs) DO verify green. Flip `debt` off the instant sq-j3u6o bounds those harnesses so
 # they gate normally again. No larger GitHub-hosted runner class or self-hosted runner is available
 # to this repo (`gh api /repos/sparq-org/sparq/actions/runners` == 0; every other workflow uses
@@ -239,7 +239,7 @@ jobs:
           # sq-63ups: the two Phase-1 suites (sq-sqtk2.3 / sq-sqtk2.4) that ran
           # in no CI lane since merge. Local evidence (61 GB aarch64 work box, Kani 0.67,
           # suites run concurrently so wall times are upper bounds): every reducer harness
-          # PASSes (slowest ~10 min), every compare harness PASSes (most in seconds).
+          # PASSes, every compare harness PASSes (most in seconds).
           - name: "sparq-engine (vectorized reducer kernels)"
             crate: sparq-engine
             features: "--features vectorized"
@@ -249,7 +249,9 @@ jobs:
               reduce_min_id_equals_reference
               reduce_max_id_equals_reference
               narrow_sum_to_i64_iff_in_range
-              domain_reducer_slice_is_adversarial_and_survives_the_bound
+              domain_reducer_slice_is_adversarial
+              domain_reaches_a_full_inline_slice
+              domain_reaches_a_slice_with_only_a_late_non_inline_id
           - name: "sparq-substrate (compare ORDER laws)"
             crate: sparq-substrate
             features: "--features compare"
@@ -282,7 +284,7 @@ jobs:
               witness_nan_now_totalised_first
           # sq-39kps: domain-coverage self-check for the wac-oracle POST-Slug
           # `.acl` escalation corpus — pins that the static CORPUS genuinely contains a
-          # surviving escalation (exact-image asserts + a kani::cover! witness), so a
+          # surviving escalation (exact-image asserts), so a
           # future re-scope cannot empty the interesting inputs vacuously. Proof cone is
           # the corpus file itself (static data + pure classifier fns); solves in seconds.
           - name: "sparq-wac-oracle (.acl escalation corpus domain coverage)"

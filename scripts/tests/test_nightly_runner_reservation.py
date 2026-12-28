@@ -453,7 +453,7 @@ class TestMutationOfTheRealFiles(unittest.TestCase):
     def test_raising_both_real_caps_past_the_budget_reds(self) -> None:
         docs = copy.deepcopy(self.docs)
         docs["miri.yml"]["jobs"]["miri"]["strategy"]["max-parallel"] = 5
-        docs["kani.yml"]["jobs"]["kani"]["strategy"]["max-parallel"] = 3
+        docs["kani.yml"]["jobs"]["kani"]["strategy"]["max-parallel"] = 4
         self.assertTrue(any(p.startswith("R3:") for p in audit(docs)))
 
 

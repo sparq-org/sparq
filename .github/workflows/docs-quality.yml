@@ -961,7 +961,7 @@ jobs:
       - name: "wasm-pack install posture (prebuilt + pinned + one version + hints — sq-khm3f, #5771, #5776, #5777)"
         run: python3 scripts/tests/test_js_wasm_pack_install.py
       # issue #6349 — HOSTED-RUNNER RESERVATION for the scheduled safety lanes.
-      # miri.yml (24 shards + a doctest job) and kani.yml (per-suite proofs) used to admit
+      # miri.yml (its shards + a doctest job) and kani.yml (per-suite proofs) used to admit
       # their WHOLE matrices at once, and their jobs are long-lived by construction, so a
       # nightly burst parked most of the account's standard-runner admissions while current
       # PR-head checks queued waiting for a runner. Both strategies now declare a bounded

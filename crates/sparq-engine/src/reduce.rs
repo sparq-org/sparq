@@ -235,15 +235,15 @@ mod tests {
     }
 }
 
-// (sq-sqtk2.3) Kani result-equivalence harnesses for the columnar reducer
+// (sq-sqtk2.3, sq-2qltl) Kani result-equivalence harnesses for the columnar reducer
 // kernels (SUM/COUNT/MIN/MAX + narrow). Each harness checks that the REAL implementation
 // function (reduce_sum / reduce_count / reduce_min_id / reduce_max_id / narrow_sum_to_i64)
 // equals an INDEPENDENT in-harness reference written as a plain scalar fold — the reference
 // intentionally does NOT call the columnar code to produce the expected value (that would be
 // vacuously true), and it does NOT call the exec.rs scalar path (to keep the TCB small).
 //
-// TIER: PROVED (bounded, slice length ≤ MAX_SLICE = 8; element values fully symbolic in
-// their stated domains). Kani/CBMC explores ALL inputs within the stated bounds exhaustively.
+// TIER: PROVED (bounded, slice length ≤ MAX_SLICE = 8; element values fully symbolic).
+// Kani/CBMC explores ALL inputs within the stated bounds exhaustively.
 // TCB: Kani/CBMC + slice-length bound + in-harness reference-as-spec.
 //
 // STATED BOUNDS (document honestly; "proved beyond bound" means extrapolated by induction
@@ -252,10 +252,9 @@ mod tests {
 //     count at query time — production groups can be larger; 8 is a pragmatic Kani bound,
 //     not a completeness claim: behavior beyond this length is not model-checked — for
 //     example, reduce_sum's i128 accumulation can exceed i64::MAX at large cardinality).
-//   * reduce_sum / reduce_min_id / reduce_max_id: each element value is fully symbolic in
-//     [0, INLINE_MAX_I64] (= [0, 2^30 - 1]); the id encoding is id = INLINE_BASE + value.
-//   * reduce_count: each element is fully symbolic over the entire u32 domain (no assume on
-//     values; the count only tests id != NO_ID which covers all three partitions).
+//   * All four slice reducers: each element is symbolic over the ENTIRE u32 domain, so one
+//     proof covers all-inline slices, slices with a non-inline id at any position (the
+//     reducer must decline, or skip only `NO_ID` for COUNT) and the empty slice.
 //   * narrow_sum_to_i64: the input `sum: i128` is FULLY SYMBOLIC over the complete i128
 //     domain — no assume, no loop, proved without a bound (complete domain).
 //
@@ -265,14 +264,12 @@ mod tests {
 // under all other builds it is stripped to zero bytes — the default build and wasm bundle are
 // byte-identical to before this bead.
 //
-// NON-VACUITY (documented): locally perturbing one accumulation step — e.g. changing
-// `acc += i128::from(id - INLINE_BASE)` to `acc += 1` in `reduce_sum` — causes
-// `reduce_sum_equals_reference_fold` to go RED (counterexample: any non-unit value in the
-// slice). This mutation spot-check is documented in the PR body per the bead requirement.
+// NON-VACUITY (checked by mutating the reducers): dropping the `is_inline` guard, and
+// narrowing it to `id < INLINE_BASE` or to the slice's first element, each turn that
+// reducer's harness RED, as does replacing the SUM accumulation step with `acc += 1`.
 #[cfg(all(kani, feature = "vectorized"))]
 mod kani_proofs {
     use super::*;
-    use sparq_core::dict::{is_inline, Id, INLINE_BASE, NO_ID};
 
     /// Maximum slice length for the bounded proofs. CBMC symbolic exploration is exponential
     /// in slice length, so 8 is chosen as a pragmatic bound; properties are verified
@@ -280,60 +277,48 @@ mod kani_proofs {
     /// behavior beyond MAX_SLICE is not model-checked.
     const MAX_SLICE: usize = 8;
 
-    /// Build a symbolic Vec of `len` inline ids, each constrained to
-    /// `[INLINE_BASE, INLINE_BASE + INLINE_MAX_I64]` so every element is a valid inline
-    /// integer id. Values (offsets from INLINE_BASE) are fully symbolic in [0, INLINE_MAX_I64].
-    fn symbolic_inline_ids(len: usize) -> Vec<Id> {
-        let mut v = vec![0u32; len];
-        for id in v.iter_mut() {
-            let raw: u32 = kani::any();
-            kani::assume(raw <= INLINE_MAX_I64 as u32);
-            *id = INLINE_BASE + raw;
-        }
-        v
+    /// Any ids, each one inline, a dict id, a local id or `NO_ID`. The harnesses take the
+    /// first `symbolic_len()` of them: a slice of a fixed array, because a heap buffer of
+    /// symbolic size is much harder for the solver.
+    fn symbolic_ids() -> [Id; MAX_SLICE] {
+        kani::any()
     }
 
-    /// PROPERTY: `reduce_sum` on an all-inline slice equals the independent scalar reference
-    /// fold sum-of-decoded-values over the same slice.
-    ///
-    /// The reference is written fresh here — it does NOT call `reduce_sum` (no vacuity) and
-    /// does NOT call the exec.rs scalar path (to keep TCB minimal).
-    ///
-    /// Bound: slice length 0..=MAX_SLICE = 8; values symbolic in [0, INLINE_MAX_I64].
+    fn symbolic_len() -> usize {
+        let len = kani::any();
+        kani::assume(len <= MAX_SLICE);
+        len
+    }
+
+    /// The inline region, spelled out so that the references do not share `is_inline` with
+    /// the reducers.
+    fn inline(id: Id) -> bool {
+        (INLINE_BASE..=INLINE_BASE + INLINE_MAX_I64 as Id).contains(&id)
+    }
+
+    /// PROPERTY: `reduce_sum` returns the sum of the decoded values when every id is inline
+    /// (0 for an empty slice), and `None` when any id is not.
     #[kani::proof]
     #[kani::unwind(12)]
     fn reduce_sum_equals_reference_fold() {
-        let len: usize = kani::any();
-        kani::assume(len <= MAX_SLICE);
-        let ids = symbolic_inline_ids(len);
-
-        // Independent reference: a fresh scalar fold over decoded values.
-        let mut ref_sum: i128 = 0;
+        let ids = symbolic_ids();
+        let ids = &ids[..symbolic_len()];
+        let mut expected = Some(0_i128);
         for &id in ids.iter() {
-            // is_inline holds by construction; assert defensively so Kani can confirm it.
-            assert!(is_inline(id), "all ids must be inline by construction");
-            ref_sum += i128::from(id - INLINE_BASE);
+            expected = match expected {
+                Some(sum) if inline(id) => Some(sum + i128::from(id - INLINE_BASE)),
+                _ => None,
+            };
         }
-
-        // The implementation must return Some(ref_sum) for any all-inline slice.
-        assert_eq!(reduce_sum(&ids), Some(ref_sum));
+        assert_eq!(reduce_sum(ids), expected);
     }
 
-    /// PROPERTY: `reduce_count` on any id slice (symbolic over the full u32 domain) equals
-    /// the independent scalar reference count of non-NO_ID elements.
-    ///
-    /// Bound: slice length 0..=MAX_SLICE = 8; element values symbolic over all of u32.
+    /// PROPERTY: `reduce_count` equals the independent scalar count of non-`NO_ID` elements.
     #[kani::proof]
     #[kani::unwind(12)]
     fn reduce_count_equals_reference() {
-        let len: usize = kani::any();
-        kani::assume(len <= MAX_SLICE);
-        let mut ids = vec![0u32; len];
-        for id in ids.iter_mut() {
-            *id = kani::any(); // fully symbolic: inline, dict id, or NO_ID
-        }
-
-        // Independent reference: count non-NO_ID elements.
+        let ids = symbolic_ids();
+        let ids = &ids[..symbolic_len()];
         let mut ref_count: usize = 0;
         for &id in ids.iter() {
             if id != NO_ID {
@@ -341,55 +326,44 @@ mod kani_proofs {
             }
         }
 
-        assert_eq!(reduce_count(&ids), ref_count);
+        assert_eq!(reduce_count(ids), ref_count);
     }
 
-    /// PROPERTY: `reduce_min_id` on a non-empty all-inline slice returns the id with the
-    /// minimum decoded value (equivalently, the minimum id, since all share the same
-    /// INLINE_BASE offset and the mapping id → value is strictly monotone).
-    ///
-    /// Bound: slice length 1..=MAX_SLICE = 8; values symbolic in [0, INLINE_MAX_I64].
+    /// PROPERTY: `reduce_min_id` returns the smallest id (equivalently the smallest decoded
+    /// value, since id = INLINE_BASE + value) of a non-empty all-inline slice, and `None`
+    /// when the slice is empty or any id is not inline.
     #[kani::proof]
     #[kani::unwind(12)]
     fn reduce_min_id_equals_reference() {
-        let len: usize = kani::any();
-        kani::assume(len >= 1 && len <= MAX_SLICE);
-        let ids = symbolic_inline_ids(len);
-
-        // Independent reference: linear scan for the minimum id.
-        // Initialise to u32::MAX (> any inline id: max inline id =
-        // INLINE_BASE + INLINE_MAX_I64 = 3_221_225_471 < u32::MAX = 4_294_967_295).
-        let mut ref_min: Id = u32::MAX;
+        let ids = symbolic_ids();
+        let ids = &ids[..symbolic_len()];
+        let mut all_inline = true;
+        let mut smallest = None;
         for &id in ids.iter() {
-            if id < ref_min {
-                ref_min = id;
+            all_inline &= inline(id);
+            if smallest.is_none_or(|s| id < s) {
+                smallest = Some(id);
             }
         }
-
-        assert_eq!(reduce_min_id(&ids), Some(ref_min));
+        assert_eq!(reduce_min_id(ids), if all_inline { smallest } else { None });
     }
 
-    /// PROPERTY: `reduce_max_id` on a non-empty all-inline slice returns the id with the
-    /// maximum decoded value (equivalently, the maximum id).
-    ///
-    /// Bound: slice length 1..=MAX_SLICE = 8; values symbolic in [0, INLINE_MAX_I64].
+    /// PROPERTY: `reduce_max_id` returns the largest id of a non-empty all-inline slice, and
+    /// `None` when the slice is empty or any id is not inline.
     #[kani::proof]
     #[kani::unwind(12)]
     fn reduce_max_id_equals_reference() {
-        let len: usize = kani::any();
-        kani::assume(len >= 1 && len <= MAX_SLICE);
-        let ids = symbolic_inline_ids(len);
-
-        // Independent reference: linear scan for the maximum id.
-        // Initialise to 0 (= NO_ID < INLINE_BASE <= any inline id), updated on first element.
-        let mut ref_max: Id = 0;
+        let ids = symbolic_ids();
+        let ids = &ids[..symbolic_len()];
+        let mut all_inline = true;
+        let mut largest = None;
         for &id in ids.iter() {
-            if id > ref_max {
-                ref_max = id;
+            all_inline &= inline(id);
+            if largest.is_none_or(|l| id > l) {
+                largest = Some(id);
             }
         }
-
-        assert_eq!(reduce_max_id(&ids), Some(ref_max));
+        assert_eq!(reduce_max_id(ids), if all_inline { largest } else { None });
     }
 
     /// PROPERTY: `narrow_sum_to_i64(s)` returns `Some(s as i64)` exactly when
@@ -408,35 +382,13 @@ mod kani_proofs {
         }
     }
 
-    /// DOMAIN-COVERAGE SELF-CHECK (the sq-og8u8 anti-vacuity pattern). Lesson of sq-sqtk2.1
-    /// (2026-07-04): a too-tight `#[kani::unwind]` on an `assume`-bounded generator can
-    /// SILENTLY `assume(false)`-prune the very inputs a harness means to cover, so the harness
-    /// passes VACUOUSLY while reporting nothing wrong (there, the 32–39-byte security-relevant
-    /// principals were pruned; a mutation spot-check cannot catch it — the mutant is pruned
-    /// too). Every harness suite must therefore ship a self-check proving its interesting
-    /// inputs genuinely survive the bounds. Two obligations here:
-    ///
-    ///   1. **The reducer value domain is genuinely ADVERSARIAL** — `MAX_SLICE >= 2` (a
-    ///      multi-element fold, not a degenerate singleton), `INLINE_MAX_I64 > 0` (a
-    ///      non-trivial value range, so `min != max` and a multi-term sum are reachable), and
-    ///      the id encoding classes correctly at BOTH ends of the inline range (`is_inline`
-    ///      on `INLINE_BASE` and on `INLINE_BASE + INLINE_MAX_I64`) but NOT on the `NO_ID`
-    ///      sentinel (`reduce_count` keys on `id != NO_ID`). These are concrete assertions
-    ///      over the domain constants — no loop, no unwind, so nothing here can itself be
-    ///      pruned; they go red if a future re-scope collapses the value/id domain.
-    ///
-    ///   2. **The MAXIMAL-length slice SURVIVES the `unwind(12)` bound** — a `kani::cover!`
-    ///      that a full `len == MAX_SLICE` slice with two DISTINCT endpoint values is
-    ///      reachable. If a future bound tightening pruned the full-length varied slice (the
-    ///      sq-sqtk2.1 failure mode), this cover becomes UNREACHABLE and goes red, rather than
-    ///      the equivalence harnesses silently proving the reducers ≡ a reference over only
-    ///      the short slices the bound still admits.
-    ///
-    /// Cost: one small harness at the same `unwind(12)` the reducer harnesses use.
+    /// DOMAIN-COVERAGE SELF-CHECK (the sq-og8u8 anti-vacuity pattern). A bound or an `assume`
+    /// that prunes the interesting inputs makes a harness pass VACUOUSLY (lesson of
+    /// sq-sqtk2.1), and a mutation spot-check cannot catch it: the mutant is pruned too.
+    /// These concrete assertions pin the constants that the domain is built from. The two
+    /// `should_panic` harnesses below pin what the generator reaches.
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn domain_reducer_slice_is_adversarial_and_survives_the_bound() {
-        // (1) The domain constants are adversarial (concrete — cannot be unwind-pruned).
+    fn domain_reducer_slice_is_adversarial() {
         assert!(MAX_SLICE >= 2, "a singleton domain would not exercise the multi-element fold");
         assert!(INLINE_MAX_I64 > 0, "a zero-width value range makes min == max == sum trivial");
         assert!(INLINE_BASE > NO_ID, "the inline region must sit above the NO_ID sentinel");
@@ -446,13 +398,29 @@ mod kani_proofs {
             "INLINE_BASE + INLINE_MAX_I64 is the high end of the inline region"
         );
         assert!(!is_inline(NO_ID), "NO_ID must not be classed inline (reduce_count keys on it)");
+    }
 
-        // (2) The maximal-length, value-varied slice SURVIVES unwind(12): a full MAX_SLICE
-        // slice whose endpoints can differ is reachable, i.e. NOT assume(false)-pruned.
-        let ids = symbolic_inline_ids(MAX_SLICE);
-        kani::cover!(
-            ids[0] != ids[MAX_SLICE - 1],
-            "a full-length slice with distinct endpoint values survives the unwind bound"
-        );
+    /// REACHABILITY GATE. An unsatisfiable `kani::cover!` is only reported, it does not fail
+    /// verification. A `should_panic` harness fails unless its assertion can be violated, so
+    /// this one is green only while a full-length all-inline slice with different ends exists.
+    #[kani::proof]
+    #[kani::should_panic]
+    #[kani::unwind(12)]
+    fn domain_reaches_a_full_inline_slice() {
+        let ids = symbolic_ids();
+        let ids = &ids[..symbolic_len()];
+        let full_inline = ids.len() == MAX_SLICE && ids.iter().all(|&id| inline(id));
+        assert!(!(full_inline && ids[0] != ids[MAX_SLICE - 1]));
+    }
+
+    /// REACHABILITY GATE (see above) for the decline direction: a full-length slice whose
+    /// only non-inline id is the last one.
+    #[kani::proof]
+    #[kani::should_panic]
+    #[kani::unwind(12)]
+    fn domain_reaches_a_slice_with_only_a_late_non_inline_id() {
+        let ids = symbolic_ids();
+        let ids = &ids[..symbolic_len()];
+        assert!(ids.iter().position(|&id| !inline(id)) != Some(MAX_SLICE - 1));
     }
 }

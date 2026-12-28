@@ -2110,9 +2110,11 @@ mod tests {
             st ^= st << 5;
             st
         };
+        // Each regime alone picks the passes that run, so short sets suffice under Miri.
+        let (sets, max) = if cfg!(miri) { (3, 200) } else { (40, 3000) };
         for regime in 0..4 {
-            for _ in 0..40 {
-                let n = (rng() % 3000) as usize;
+            for _ in 0..sets {
+                let n = (rng() % max) as usize;
                 let mut rows: Vec<[Id; 3]> = Vec::with_capacity(n);
                 for _ in 0..n {
                     // Three raw draws, then shape per regime: tiny (byte 0 only), two low
@@ -2683,7 +2685,8 @@ mod tests {
     /// of the store). Runs across both index sets (`compact-index` builds three perms).
     #[test]
     fn from_triples_perms_match_reference_sort() {
-        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] {
+        // Under Miri, only the parallel side: the random builds below are all serial there.
+        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS].into_iter().skip(usize::from(cfg!(miri))) {
             let triples: Vec<[Id; 3]> = (0..n as Id)
                 .rev()
                 .map(|i| [i, i % 17, i % 257])
@@ -2707,8 +2710,9 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for _ in 0..8 {
-            let n = 500 + (rng() % 4000) as usize;
+        let (builds, spread) = if cfg!(miri) { (2, 100) } else { (8, 4000) };
+        for _ in 0..builds {
+            let n = 500 + (rng() % spread) as usize;
             let mut triples: Vec<[Id; 3]> = Vec::with_capacity(n);
             for _ in 0..n {
                 triples.push([1 + rng() % 300, 1 + rng() % 20, 1 + rng() % 1500]);
@@ -2803,7 +2807,9 @@ mod tests {
     /// and the id-space boundaries.
     #[test]
     fn derived_perms_match_radix_all_build() {
-        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] {
+        // Under Miri, only `from_triples_perms_match_reference_sort` builds at this limit.
+        let boundary: &[usize] = if cfg!(miri) { &[] } else { &[SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] };
+        for &n in boundary {
             let triples: Vec<[Id; 3]> = (0..n as Id)
                 .rev()
                 .map(|i| [i, i % 17, i % 257])
@@ -3071,9 +3077,11 @@ mod tests {
     fn scan_batches_match_rebuilt_ranges_and_honor_break() {
         use crate::compress::BLOCK;
 
-        let base: Vec<_> = (0..1200).map(|i| [i * 2, i % 5, i % 17]).collect();
+        // Four base blocks under Miri, the last one partial.
+        let (rows, more) = if cfg!(miri) { (400, 500) } else { (1200, 1500) };
+        let base: Vec<_> = (0..rows).map(|i| [i * 2, i % 5, i % 17]).collect();
         let deleted: Vec<_> = base.iter().step_by(7).copied().collect();
-        let added: Vec<_> = (0..1500).map(|i| [i * 2 + 1, i % 6, i % 19]).collect();
+        let added: Vec<_> = (0..more).map(|i| [i * 2 + 1, i % 6, i % 19]).collect();
         let mut live: Vec<_> = base
             .iter()
             .copied()
@@ -3223,7 +3231,7 @@ mod tests {
         let base: [[Id; 3]; 5] = [[3, 1, 9], [1, 2, 2], [1, 2, 8], [7, 4, 4], [3, 1, 5]];
         let mut triples: Vec<[Id; 3]> = Vec::new();
         // Repeat the whole set 4000× (20 000 rows, only 5 distinct) plus one lone triple.
-        for _ in 0..4000 {
+        for _ in 0..if cfg!(miri) { 100 } else { 4000 } {
             triples.extend_from_slice(&base);
         }
         triples.push([9, 9, 9]);
@@ -3288,7 +3296,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for _ in 0..40_000 {
+        for _ in 0..if cfg!(miri) { 600 } else { 40_000 } {
             triples.push([1 + rng() % 800, 1 + rng() % 12, 1 + rng() % 5000]);
         }
         let raw = TripleStore::from_triples(triples.clone());
@@ -3627,7 +3635,7 @@ mod tests {
         triples.sort_unstable();
         triples.dedup();
         let deletes: Vec<[Id; 3]> = triples.iter().step_by(7).copied().chain([[9999, 9999, 9999]]).collect();
-        let mut inserts: Vec<[Id; 3]> = (0..500).map(|_| [401 + rng() % 50, 10 + rng() % 3, 2001 + rng() % 100]).collect();
+        let mut inserts: Vec<[Id; 3]> = (0..if cfg!(miri) { 60 } else { 500 }).map(|_| [401 + rng() % 50, 10 + rng() % 3, 2001 + rng() % 100]).collect();
         inserts.push(triples[3]); // already in the base
         store.apply_delta(&inserts, &deletes);
         assert!(store.has_overlay());
@@ -3692,7 +3700,7 @@ mod tests {
         // pending insertion retracts it, the `added.remove` path), so a stale cache would
         // surface retracted rows and miss new ones. Re-running the identical sweep against a
         // fresh rebuild of the twice-updated set is what catches that.
-        let more_inserts: Vec<[Id; 3]> = (0..300).map(|_| [451 + rng() % 50, 13 + rng() % 3, 2101 + rng() % 100]).collect();
+        let more_inserts: Vec<[Id; 3]> = (0..if cfg!(miri) { 40 } else { 300 }).map(|_| [451 + rng() % 50, 13 + rng() % 3, 2101 + rng() % 100]).collect();
         // Retract a sample of the FIRST batch's pending insertions, and delete more base triples.
         let pending: Vec<[Id; 3]> = inserts.iter().copied().filter(|t| triples.binary_search(t).is_err()).collect();
         let more_deletes: Vec<[Id; 3]> =
