@@ -1296,7 +1296,7 @@ fn calendar_agreement() {
     }
 }
 
-mod bags;
+pub(crate) mod bags;
 mod checks;
 
 mod linkable;

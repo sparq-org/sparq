@@ -1,5 +1,6 @@
 use crate::{
     admission::Shape,
+    joint::tape::{mark, Part},
     r1cs::*,
     statement::{policy_tag, Statement, BASES, DATASET},
     status::{self, Path},
@@ -268,6 +269,7 @@ struct Prior {
 impl ConstraintSynthesizer<Fr> for Relation {
     fn generate_constraints(self, cs: Cs) -> Result<()> {
         let x = &self.statement;
+        mark(&cs, Part::Public);
         let public = x.inputs().allocate(&cs)?;
         let alloc = |v| private(&cs, v);
         let pair =
@@ -299,7 +301,9 @@ impl ConstraintSynthesizer<Fr> for Relation {
         let mut answer = Bit::FALSE;
         let zero = constant(0);
         for slot in &self.slots {
+            mark(&cs, Part::Public);
             let live = boolean(slot.selected)?;
+            mark(&cs, Part::Slot(prior.len()));
             let off = !&live;
             if let Some(prev) = prior.last() {
                 live.conditional_enforce_equal(&Bit::FALSE, &!&prev.live)?;
@@ -486,12 +490,15 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 holder,
             });
         }
+        mark(&cs, Part::Public);
         let _ = (&n - &public.minimum).to_bits_le_with_top_bits_zero(3)?;
         let live = prior.iter().map(|p| p.live.clone()).collect::<Vec<_>>();
         let d = dataset(x.shape.message_domain(), &n, &live, &messages)?;
         if let Some(plan) = &x.shape.program {
             // The digest covers every signed table that `open` read.
+            mark(&cs, Part::Program);
             answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
+            mark(&cs, Part::Public);
         }
         let bits = d.to_bits_le()?;
         // Any integer representative of the blinder commits to the same K.

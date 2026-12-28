@@ -3,6 +3,7 @@
 
 mod admission;
 mod artifacts;
+mod joint;
 mod plan;
 mod prover;
 mod r1cs;
