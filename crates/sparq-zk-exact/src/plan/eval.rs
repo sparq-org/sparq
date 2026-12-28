@@ -1242,7 +1242,7 @@ impl Database {
         let mut tuples = vec![];
         for (i, x) in values.iter().enumerate() {
             let on = &group[i] & &first[i] & x.bound()?;
-            let mut tuple = vec![order::key(x, &on, &self.iri_scope())?];
+            let mut tuple = vec![self.sort_key(x, &on)?];
             if let Some(keys) = keys {
                 tuple.extend(keys[i].iter().cloned());
             } else if !agg.encounter_ties {
