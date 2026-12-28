@@ -230,8 +230,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   skips such rows. They cannot contribute to the answer or fill a limit.
 - For matches combine triples with joins, UNION, VALUES, a static term in
   BIND or OPTIONAL with a witnessed right match in each returned row.
-  Each row needs a signed triple. Use conjunctive variable-versus-constant
-  FILTERs. In addition
+  Each row needs a signed triple. A blank node label belongs to one basic
+  graph pattern, so use a variable to join across BIND or VALUES. Use
+  conjunctive variable-versus-constant FILTERs. In addition
   to ordered datatypes, integer constants can use `xsd:int`, `xsd:short`,
   `xsd:byte`, `xsd:unsignedShort`, `xsd:unsignedByte`, `xsd:nonNegativeInteger`
   and `xsd:positiveInteger` in range. String constants can be cast with
