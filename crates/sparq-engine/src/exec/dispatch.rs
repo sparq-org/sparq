@@ -118,6 +118,10 @@ fn eval_modifiers(
                     }
                 }
             }
+            #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+            if let Some(b) = id_groups::try_group_scan(graph, local, inner, variables, aggregates)? {
+                return Ok(b);
+            }
             let b = eval_graph_pattern(graph, local, inner)?;
             group_aggregate(graph, local, b, variables, aggregates)
         }

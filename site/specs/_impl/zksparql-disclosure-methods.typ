@@ -9,6 +9,7 @@ one accepted exchange with intermediate values from the document or view hashes
 to the method proof, and a rejection for each failing step of the
 #link("../zksparql-disclosure-methods/#sec-disc-algorithms")[algorithms] and each binding row of Table 6.
 
+- *Signature modes.* Expect `revealed` for full disclosure and selective `ecdsa-sd-2023`, and `hidden` for selective `bbs-2023`. Reject a mismatched entry or presentation mode and any `revealedSignature` records.
 - *Queries.* The cases for #link("../zksparql-disclosure-methods/#req-disc-3")[DISC-3]
   include `ASK {}`, `ASK { ?s ?p ?o }` and a correlated `FILTER EXISTS`.
   For a `FILTER` over literals of an unrecognized datatype, only the specified
@@ -84,7 +85,7 @@ See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing
   [Local offers], [The adapter uses v1 method IRIs, one offer per method and suite, and distinct verification method IRIs.
     The digest binds each issuer key to its suite and covers `disclosure`, `mode`, `parameters`,
     `profile`, `resultKind` and `suite`. Verification compares the presentation’s kind with
-    the declaration. The v2 #link("../zksparql-disclosure-methods/#req-disc-9")[DISC-9] format has five required fields.],
+    the declaration. The v3 #link("../zksparql-disclosure-methods/#req-disc-9")[DISC-9] format has five required fields.],
   [#link("../zksparql-disclosure-methods/#sec-disc-proof")[Credentials and frame]], [The outer fields are `request_digest` and `dataset`. The dataset contains `credentials` and `salt`. The digest and salt are 32-byte arrays.
     Each credential has two strings, `document` and `proof_config`, and a `signature` byte array.
     For RDF, `document` holds document or view N-Quads and `proof_config` holds configuration N-Quads.
