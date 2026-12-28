@@ -81,7 +81,7 @@ The evidence supports the expected order, with three corrections:
 |---|---|---|
 | Solid write preconditions | Read metadata, check, then write, as separate actor jobs under a lock in the process (`ldp/handler.rs`) | Two processes cannot both accept writes without moving the check into the commit |
 | LWS mode | Per-resource locks in the process, plus journaled intents | Same |
-| Blob plane | Bytes first under a new random key, then the index commit; the object backend is shared, the filesystem one is not | Bytes under a key never change. A replica on another host needs the object backend |
+| Blob plane | Bytes first under a new random key, then the index commit; the object backend is shared, the filesystem one is not | Bytes under a key never change. Replicas need the object backend: opening the filesystem one clears its `tmp/`, which would break the writer's uploads |
 | Blob reclaim | Right after the commit: a marker commit, the delete, and a commit that withdraws the marker (`reclaim_blob`, `store/mod.rs`) | An index that is behind can name bytes that are gone |
 | `/sparql` | Reads every readable RDF body while it holds a lock that LDP writes also take (`sparql_endpoint.rs`; both exist only with the `sparql-endpoint` feature). It leaves out a graph whose bytes cannot be read | The lock does not reach the writer's host, so a rewrite there could remove a graph from a `200` |
 | Reconciler | Deletes unreferenced bytes, judged by upload time, not by when they were dropped (`store/reconcile.rs`) | Only the writer may run it, only from an index that is current, and not ahead of a reclaim that waits |
@@ -94,8 +94,8 @@ The evidence supports the expected order, with three corrections:
 | LWS grants, subscriptions | Loaded at start, then kept in memory | A replica must refresh them from applied frames |
 | ODRL policy gate | Attached to the handler, outside the index | Not covered by the index position |
 | Encryption key records | Seal counts reserved in the index | An index promoted without a clean handover must retire its write keys, as restore does (`retire_write_keys`) |
-| Snapshot | A barrier job compacts and copies the index, lists the blob keys, publishes by rename and pins the blobs (`store/embedded/snapshot.rs`) | This is the bootstrap image for a replica |
-| Directory format | `format.json` names the blob URL; the store marker in the index directory names a role, and a build refuses a role that it does not know | A copied directory is a complete, writable store that points at the same blobs |
+| Snapshot | A barrier job compacts and copies the index, lists the blob keys, publishes by rename and pins the blobs (`store/embedded/snapshot.rs`). The pins are read from `<data>/snapshots` at start | This is the bootstrap image for a replica. A writer without that directory would delete bytes that only a snapshot names (§6.9) |
+| Directory format | `format.json` names the blob URL and whether bodies are encrypted, and can change at a restart; the store marker in the index directory names a role, and a build refuses a role that it does not know | A copied directory is a complete, writable store that points at the same blobs. A change of `format.json` is in no frame |
 | Remote index mode | N servers may use one `sparq-server` over HTTP, with a writer-epoch record in each update (`store/sparql.rs`) | Fencing by a checked epoch already has a precedent here. The index server is still one process |
 
 `crates/sparq-serve/src/change_stream.rs` already has segments, sequence numbers, retention
@@ -214,20 +214,22 @@ them. None of the four merges independent writes afterwards.
 | Loss window | A lost host loses its unshipped tail; no automatic promotion | **Tail, and §4.2** | None for acknowledged writes | None with a majority |
 | Rolled-back disk | New timeline; replicas ahead of the branch start again | Not detected | The shared log is ahead, so the writer catches up first | Can break the vote if state is lost |
 | Writes outside the protocol | The directory's role refuses them or ends the history | Not detected | As D, and the shared log decides | As the log |
-| Storage | One index per replica, one capped log, one shared copy of the blobs, replaced bytes for the reclaim delay | Same | Plus the shared log, and one small object per takeover for ever. Requests grow with **commit groups**, not with writes | One index and log per node |
+| Storage | One index per replica, one capped log, one shared copy of the blobs, replaced bytes for the reclaim delay | Same | Plus the shared log, and one small object per writer start for ever. Requests grow with **commit groups**, not with writes | One index and log per node |
 
 **Two writers on one blob store lose acknowledged data.** In stage 1 this takes a byte copy of the
 writer's directory, or a volume detached by force while its writer still runs. Replicas refuse to
 cross between the two histories, but the blobs are shared, and each writer deletes bytes that only
 the other names. A replica cannot tell a replaced writer from a slow one before it has seen the new
 timeline. So stage 1 requires that the old writer is known to be stopped before its volume moves.
-Task 10 adds an owner object in the blob store that stops the older of the two; only stage 2
+Task 11 adds an owner object in the blob store that stops the older of the two; only stage 2
 removes the case.
 
 ## 6. Stage 1, the first slice
 
-Scope: Solid mode, embedded index, object blob plane (or a volume that all instances mount),
-one writer named in the configuration, strict reads, planned handover only.
+Scope: Solid mode, embedded index, object blob backend, one writer named in the configuration,
+strict reads. The slice is shipping, the feed and read replicas. A replica never becomes the
+writer in it; planned handover is a later task (§6.9). A shipping writer and a replica refuse to
+start on the filesystem blob backend. A `file:` blob URL is only for tests on one host.
 
 ### 6.1 Position and history
 
@@ -255,9 +257,10 @@ transaction applies them. No caller has to remember, and:
 - a replica's applied position changes atomically with the data;
 - after a crash, the index says exactly which frame came last.
 
-An update that changes nothing writes no frame and takes no position. A frame refused before it
-is written leaves the position as it was, so no number is ever skipped. An update that names
-the reserved graph is refused, which includes `DROP ALL`.
+Only an update without any operation writes no frame and takes no position. One that inserts a
+triple already there still writes a frame, as today, and takes one. A frame refused before it is
+written leaves the position as it was, so no number is ever skipped. An update that names the
+reserved graph is refused, which includes `DROP ALL`.
 
 A timeline has one `#branch` record: the position at which it left its parent, or no parent.
 The opening frame of a timeline adds it, and drops the oldest records above a fixed number.
@@ -301,12 +304,13 @@ for `child-wal`. Compaction keeps the marker. Anything that replaces the content
 | Event | What happens | Replicas |
 |---|---|---|
 | Shipping turned on for `root` | Delete the ship log. Commit an opening frame that drops the reserved graph and starts a timeline **with no parent**. Then write `root-writer`. In that order: a crash in between leaves `root`, and the next start does it again | `409`, start from a new snapshot |
-| Writer restarted | Repair the ship log (§6.3), then start a timeline whose parent is the index position | Continue |
+| Writer restarted | Repair the ship log (§6.3), then start a timeline whose parent is the index position | Continue. `410` if a damaged log lost their next entry |
+| Encryption turned on at a restart | `format.json` changes; no frame says so | Not ready until they run with the same setting (§6.7) |
 | Started with shipping off | `root` is written before the first commit | Not ready. If shipping is turned on again, `409` |
-| Return to an older build | Start this build once with shipping off, stop it, start the older build. Without that step the older build refuses the directory. It cannot restore a `root-image` | As above |
+| Return to an older build | Start this build once with shipping off, wait until the reclaim queue is empty (§6.6), stop it, start the older build and take a new snapshot. Without the first step the older build refuses the directory. It never clears a reclaim marker left in Solid mode, and cannot restore a `root-image` | As above |
 | Snapshot restored | `root`. This also covers an encrypted restore, which changes key records and so produces a state that the snapshot's position does not name | `409` |
-| Older copy of the whole data directory put back | Opens normally; its position is the parent | Those ahead of it get `409`; the others continue |
-| Planned handover | See §6.5 | Continue |
+| Older copy of the whole data directory put back | **Not a way to recover; restore a snapshot.** It opens, with its position as the parent. But it may name bytes deleted since, and its seal counts are behind, so an encrypted store must not write before its write keys are retired. Only `restore-snapshot` does that | Those ahead of it get `409`; the others continue |
+| Planned handover | Not in the first slice, see §6.9 | Those named continue |
 | Upgrade | Replicas first. A replica stops at a frame format that it does not know | Continue |
 
 The opening frame without a parent is never put in the ship log, and it has no delete record
@@ -349,22 +353,25 @@ frames. `Pending::flush` syncs the ship log before it truncates `txn.log`. A seg
 when it is closed, and the directory is synced when a segment is created.
 
 A failed ship write or sync poisons the tree, as a failed WAL write does. Writes that bypass
-the journal are refused before they change anything, in the gate that all durable writes share
-(`begin_durable_write`). A forgotten path then fails, instead of leaving replicas wrong.
+the journal are refused before they change anything, at the point where each of them finds that
+no journaled transaction is being applied (`materializing()`): `apply_delta`, `ensure_named`,
+`drop_named_durable`, `drop_all_named_durable`, and the clears that call them. The gate `begin_durable_write` is too
+early for this: journaled commits and compaction pass it too.
 
 **Repair at open**, under the directory lock, for a `root-writer` directory:
 
-1. Replay the WALs and the journal as today, but keep the journal's frames. Read the index
-   position `P`.
+1. Replay the WALs and the journal as today. Read the index position `P`. Keep the journal's
+   **tail**: the longest run of frames at its end in which each applies to the state that the
+   one before it produced. A frame that names no old position, such as an opening frame
+   without a parent, is never in the tail.
 2. Read the ship log from its first segment. Cut it at the first entry that is torn, has a bad
    checksum, or does not have the `seq` after the previous entry, **across segments as well as
    within one**. Remove a last segment that has no whole entry; the next one may need its name.
-3. If the last entry left produces `P`, the log is complete. Otherwise find the journal frame
-   that applies to exactly the state that entry produces, and append it and all that follow.
-   This also covers a crash between the opening frame of a timeline and its ship write. A crash
-   can only damage entries written since the last checkpoint, and the journal still has those.
-4. If no such frame exists, or the log still does not end at `P`, delete the log. That is
-   always safe. Replicas at `P` continue and the others get `410`.
+3. If the last entry left produces `P`, the log is complete. If a frame of the tail applies to
+   the state that this entry produces, append that frame and all that follow. A crash can only
+   damage entries written since the last checkpoint, and the journal still has those.
+4. Otherwise, and when the log is empty, start it again with the tail. That is always safe:
+   replicas at a state that the new log starts from or passes continue, the others get `410`.
 5. Sync, checkpoint, and commit the opening frame of the new timeline.
 
 **Retention.** The log has a configured **size cap**. The oldest closed segments are deleted
@@ -375,12 +382,14 @@ report both, so an operator can size the cap to outlast a bootstrap.
 
 ### 6.4 On the wire
 
-Two routes, off unless a token is configured, using the same bearer check as `/admin/snapshot`:
+Two routes, off unless their own token is configured, with the bearer check of `/admin/snapshot`.
+Like that route they take only `POST`, with the parameters in the body, so a resource at either
+path can still be read:
 
 | Request | Answer |
 |---|---|
-| `GET /admin/ship/head` | The published position, the reclaim delay (§6.6) and a value from the DPoP replay store (§6.7). Reads memory only, never queues behind the actor |
-| `GET /admin/ship?timeline=T&after=S` | `200`: entries from `S + 1`, in the format of §6.3. Waits for a bounded time when there is nothing new, then `204` |
+| `POST /admin/ship/head` | The published position, the store fingerprint and a value from the DPoP replay store (§6.7), and the reclaim delay (§6.6). Reads memory only, never queues behind the actor |
+| `POST /admin/ship`, timeline `T`, after `S` | `200`: entries from `S + 1`, in the format of §6.3. Waits for a bounded time when there is nothing new, then `204` |
 | The same, `(T, S)` older than what is kept | `410` |
 | The same, `(T, S)` not on this writer's history | `409` |
 
@@ -389,21 +398,22 @@ offset. An entry is in the file before the commit has finished, and a checkpoint
 fail the rest. Without this limit one replica could serve a state that the head route denies,
 and the same client's next read elsewhere would go back.
 
-The feed carries the whole index, private metadata and ACLs included. The client requires TLS,
-except to a loopback address, and the token grants as much as a snapshot does.
+The feed carries the whole index, private metadata and ACLs included. So its token must differ
+from the snapshot token, which only starts a snapshot and returns a timestamp. The client requires
+TLS, except to a loopback address.
 
 What the history check does not catch is a virtual machine whose **memory** was rolled back.
 Stage 2 does.
 
 ### 6.5 Replica
 
-**Bootstrap.** Take an online snapshot on the writer and copy its directory to the replica. A
-command verifies the image and its marker, forks it into the replica's data directory and marks
-that `root-replica`. Start it with `SOLID_SERVER_REPLICA_OF=<writer URL>`. A replica directory
-without that setting refuses to start. The operator makes the copy in this slice. So when a
-replica gets `409` or `410`, or a check fails, it **stops serving, reports not ready with the
-reason, and keeps its directory**. Task 7 adds a download and a bootstrap while the process
-runs.
+**Bootstrap.** Take an online snapshot on the writer and copy its directory to the replica by
+hand. A command verifies the image and saves a fork of it into the replica's data directory. The
+role `root-replica` is the first file written there, as `claim_store` does for `root`, so an
+interrupted copy is never a directory that a writer may open. Start the replica with
+`SOLID_SERVER_REPLICA_OF=<writer URL>`; without that setting it refuses to start. When it gets
+`409` or `410`, or a check fails, it **stops serving, reports not ready with the reason, and keeps
+its directory**. Task 8 adds a download and a bootstrap while the process runs.
 
 **Apply.** For each batch of entries:
 
@@ -436,14 +446,6 @@ call), append folding, reclaim, reconciler, history sweep, snapshots, `restore-s
 webhook delivery, subscription expiry, and start-up writes (the seed flags, and in LWS mode the
 recovery of intents, holds and reclaims).
 
-**Handover.** A command on the writer drains writes and keeps the feed open until a replica
-asks for entries after the published position, which shows that it has applied them all. The
-writer then marks its own directory `root-replica`, closes its routes, prints the position and
-exits. `promote --at <position>` runs on the stopped replica. It refuses any other position,
-and marks the directory `root-writer`. Its next start opens a timeline from there, and the
-other replicas continue once they are pointed at it. If something goes wrong in between, the
-same command promotes the old directory again. An operator must not promote both.
-
 ### 6.6 Bytes wait before they are deleted
 
 Today the writer deletes replaced bytes right after the commit. One process can do that,
@@ -455,15 +457,15 @@ So this comes before replica mode, not after it.
 `begin_reclaim` already commits a marker that names the key, and no record can name the key
 again after that. Every deletion now goes through one queue: marker commit, **wait for the
 reclaim delay**, check snapshot pins, delete, withdraw the marker. This includes failed writes,
-folds, history, the start-up pass, and the **reconciler**. The reconciler judges by upload time
-and would delete an old body the moment it is replaced. At start, markers found in the index
-join the queue and wait from that moment.
+folds, history, and the **reconciler**, which judges by upload time and would delete an old body
+the moment it is replaced. At start, markers found in the index join the queue and wait from
+that moment. Solid mode has no such start-up pass today (`finish_reclaims` runs only in LWS mode).
 
-The delay is zero with shipping off, which is today's behaviour. With shipping on, it must be
-longer than the strict wait plus the query deadline. A strict read uses a state at or after the
-head at its arrival, so bytes that it needs are dropped later than that, and deleted later
-still by the delay. The head answer carries the delay, and a replica whose own limits do not
-fit is not ready.
+The delay is zero with shipping off, so deletion then happens when it does today. With shipping
+on, it must be longer than the strict wait plus the query deadline. A strict read uses a state
+at or after the head at its arrival, so bytes that it needs are dropped later than that, and
+deleted later still by the delay. The head answer carries the delay, and a replica whose own
+limits do not fit is not ready.
 
 The delay uses the clocks of two machines, but safety does not depend on it. **Bytes that are
 missing on a replica refuse the request; they never change its answer.** Under an unchanged
@@ -472,13 +474,16 @@ reports an inconsistency. A `GET` then retries and ends in `503`, and `/sparql` 
 instead of leaving out a graph. ACL bodies take the same path, so a missing ACL is never read
 as a denial inside a `200`.
 
+Today `/sparql` also leaves out a graph after any **other** storage error on a body or an ACL, such
+as a short failure of the object store. Task 6 makes that a `503` too, on every instance.
+
 ### 6.7 What a replica may answer
 
 | Request | Answer |
 |---|---|
 | `GET`, `HEAD`, `OPTIONS` on resources; SPARQL queries | Served, in the mode below |
 | Any method that may write | `421 Misdirected Request`, before the body is read. The proxy should route by method |
-| Subscriptions and notification channels | `421`; the writer serves them until task 9 of §12 |
+| Subscriptions and notification channels | `421`; the writer serves them until task 10 of §12 |
 | Admin routes | Not served, except health and readiness |
 
 **Strict mode, the default.** When a request arrives, the replica asks for the writer's head
@@ -497,9 +502,10 @@ wait**), the answer is `503` with `Retry-After`. Strict mode takes query, serial
 body work off the writer. It does **not** keep reads available when the writer is down.
 
 **Bounded mode, opt-in, not in the first slice.** The operator sets a maximum age. The replica
-remembers when it **started** the last head call whose position its state includes; the time
-since then is its age. The reclaim delay must exceed the maximum age plus the query deadline.
-Within the limit it serves and adds:
+remembers when it **started** the last head call that answered on the replica's own timeline
+with a position that its state includes; the time since then is its age. An answer on an
+ancestor timeline does not count, as in strict mode. The reclaim delay must exceed the maximum
+age plus the query deadline. Within the limit it serves and adds:
 
 - `Sparq-Index-Age`: whole seconds, rounded up;
 - `Sparq-Index-Position`: a sealed token. The writer returns it too, after a write. It does not
@@ -515,12 +521,11 @@ Beyond the age limit every read is `503` and readiness fails. In this mode a **r
 may still be served until the age limit**, and a client without the token may miss its own
 write. The mode must say so where it is configured.
 
-The age compares no clocks of two machines, but it does need a clock that keeps running. A
-monotonic clock can stop while a machine is suspended, and in a paused virtual machine every
-clock may stop. The replica takes the **larger** of the monotonic and the wall-clock
-difference. That covers a suspend; a wall clock that jumps ahead only causes refusals. A pause
-that neither clock shows is not covered until the wall clock is corrected, and the
-configuration text says so. Strict mode does not measure age.
+The age compares no clocks of two machines, but it does need a clock that keeps running, and
+one may stop while a machine is suspended. The replica takes the **larger** of the monotonic and
+the wall-clock difference; a wall clock that jumps ahead only causes refusals. A pause that
+neither clock shows is not covered, and the configuration text says so. Strict mode does not
+measure age.
 
 **Order of checks.** The position check comes **before** authentication. Authentication
 consumes the DPoP `jti`. If the replica consumed it and then sent the request elsewhere, the
@@ -531,6 +536,15 @@ asks a proxy to retry; the client makes a new proof.
 checks through the value in the head answer that the writer uses the same one. It also refuses
 to start with an ODRL gate attached: that policy lives outside the index, so C4 would not cover
 it.
+
+Every head answer carries a **store fingerprint**: a hash over the values in `format.json` (blob
+backend, URL and encryption) and the settings that decide how a record is read (base URL,
+protocol mode, encryption pod scope). If it differs from the replica's own, the replica serves
+nothing and is not ready. Otherwise a writer restarted with encryption would make a replica
+without keys send ciphertext as a `200`, since the frames apply cleanly. As a second barrier, a
+blob store without a decoder refuses an `e1-` key instead of returning its bytes. Settings for
+authentication and authorization are not in the fingerprint; the deployment guide must list the
+ones that have to be equal.
 
 ### 6.8 Tests
 
@@ -544,12 +558,14 @@ it.
    turning on.
 3. With shipping never turned on, the bytes of `txn.log`, `wal.log` and the base are the same
    as today.
-4. Refused frames, updates with no effect, and groups that mix both. No `seq` is skipped or
-   repeated.
-5. Every write that bypasses the journal is refused and changes nothing.
+4. Refused frames, empty updates, updates that restate what is there, and groups that mix them.
+   No `seq` is skipped or repeated, and only an empty update takes none.
+5. Each entry point of §6.3 that bypasses the journal is refused and changes nothing. Journaled
+   commits, compaction and vacuum still work.
 6. Crash at each step of §6.3, at every byte of the ship write, between opening a timeline and
-   its first entry, and with **a hole in a closed segment while the next one is intact**. After
-   reopening, the log ends at the index position, or was deleted.
+   its first entry, with an empty ship log, and with **a hole in a closed segment while the next
+   one is intact**. After reopening, the log is empty or ends at the index position, and a
+   replica at the last published position can continue.
 7. A ship write or sync that fails, then a client retry.
 8. A checkpoint stalled between the ship write and publication, and one that fails there. The
    feed never returns that entry before the head shows it.
@@ -566,14 +582,14 @@ it.
 12. Crash at every fault point during apply. The reopened position matches the data.
 13. Duplicated, reordered, missing, truncated, bit-flipped and foreign entries. None is
     applied.
-14. Handover, promotion at a wrong position, promotion of the old directory again, and a
-    history that continues after each and still equals a writer that never moved.
+14. A bootstrap stopped at every step. No writer, of this build or an older one, opens what is
+    left.
 
 **Reclaim** (`sparq-lws-core`, task 4):
 
 15. Every path that deletes bytes, the reconciler included, against a controlled clock: no
-    delete before the delay, none lost across a restart, none of a pinned key, and no change
-    with a delay of zero.
+    delete before the delay, none lost across a restart, none of a pinned key. With a delay of
+    zero, no change except the new start-up pass in Solid mode.
 
 **Server** (`sparq-lws-core`, tasks 5 and 6):
 
@@ -590,19 +606,75 @@ it.
     ready, directory kept.
 21. A blob deleted too early, for a body, an ACL and one insert of an append chain, read by
     `GET` and by `/sparql`: the right answer or `503`, never a missing graph, a wrong body or a
-    `500`.
+    `500`. For `/sparql`, the same with one failed read, also on the writer.
 22. A query that overlaps many rewrites completes, and apply continues after its deadline.
 23. One DPoP proof sent to the writer and a replica at once: exactly one is accepted. A `503`
     from the position check leaves the proof usable.
 24. A replica writes nothing of its own: a long append chain is read, each start-up flag is
     set, and the frames equal the writer's.
+25. The writer restarted with encryption while a replica has no keys, then new and old bodies read
+    on the replica: not ready, never ciphertext. A store without a decoder refuses an `e1-` key.
+    The filesystem blob backend is refused on a shipping writer and on a replica.
 
-A throwaway state explorer was run over §6.2 to §6.5 while this record was written: shipping on
-and off, an older build, crashes and lost ship writes at each step, restore, an older directory
-copy, feed limits and handover. It explored every order of steps up to a fixed depth. A replica
-at the writer's position always held the writer's content. Removing the marker, keeping it
-through a restore, writing it before the opening frame, or promoting at any position each
-produced a violation.
+**Model.** A throwaway state explorer ran §6.2 to §6.5, §6.9 and strict reads with one writer and
+two replicas, in every order of steps up to a fixed depth. That is a bounded search, not a proof.
+Journal, ship and publish are separate steps with crashes between them, and a power loss drops
+the unsynced log or only its first entry. It covers shipping on and off, an older build, restore,
+an older directory copy, retention and two handovers. It checked that:
+
+- equal positions mean equal content, and no replica holds an entry that the head does not include;
+- a strict read has every write acknowledged and every state served before it arrived, except
+  writes that the operator discarded by a restore;
+- no promotion loses an acknowledged write, and no named replica starts again after a handover.
+
+It found one error in this record, now fixed in step 4 of the repair. Each of these produced a
+violation: no marker, a marker kept through a restore or written before the opening frame, an
+opening frame that names the old position, no contiguity check, no feed limit, a head call from
+before the request, a read that does not wait, promotion at any position, and a handover that
+waits for one of two replicas. **Not modelled:** blobs, snapshot lists, the reclaim delay, the
+fingerprint, clocks, several entries published at once, a crash inside one apply (taken as
+atomic, as the group commit provides), and an old writer that still runs.
+
+### 6.9 Planned handover, after the first slice
+
+Until this is built, the writer moves by a clean stop and a move of its whole data directory. A
+replica at the published position could take over, but two things are not in its index.
+
+**Snapshot pins.** The writer knows from its own `snapshots/` directory which bytes a retained
+snapshot needs. A new writer without them would delete those bytes, and the snapshots could never
+be restored. So the pins move to where any writer can read them. From this task on, every writer
+on the object backend, shipping or not, stores the checksummed key list of a snapshot as
+`pins/<id>` in the blob store, which the blob listing already passes over, **before** the snapshot
+is acknowledged. At start it stores the lists that its local snapshots still lack, then pins every
+list found there. If it cannot read them all it refuses to start. Only `forget-snapshot <id>`, run
+after the snapshot directory is moved away, removes a list, with effect from the next start. The
+directories stay on the old host; to restore one on the new host, copy it there. An older build
+reads only its own directory, so copy all of them before a return to one.
+
+**The other replicas.** The new writer has no ship log, so its first entry applies to the published
+position, and a replica behind that gets `410`. So the operator names those that must survive.
+
+1. `handover --wait-for <names> --time-limit <t>` on the writer: refuse new writes, finish running
+   ones, and stop background commits and snapshots. Then take the published position `P`.
+2. Wait until each named replica has asked the feed for entries after `P`; the request carries its
+   name. A replica asks only after its last apply is durable. If the time limit for steps 1 and 2
+   passes, **resume writes** and report who is missing. A second flag goes on without them; they
+   then start from a new snapshot.
+3. Check that every retained snapshot has its list; a failure resumes writes too. Then mark the
+   directory `root-replica`, close the routes, print the **handover token** and exit. The token is
+   `P` and a digest of all lists. After a crash before the marker, the directory is still the
+   writer. After the marker, `handover-token` prints the token again.
+4. `promote --at <token>` on one stopped replica. It refuses unless its position is `P` and the
+   lists that it reads have that digest. It marks the directory `root-writer`, and the next start
+   opens a timeline from there. Point the other replicas at the new writer.
+
+If the chosen replica cannot start, the same command promotes the old directory. That is allowed
+only while no promoted directory has started as a writer: two would delete each other's bytes.
+
+Tests: a snapshot, a handover, an overwrite and a reconciler pass on the new writer, then a restore
+of the old snapshot; `promote` with a missing or changed list and at another position; two replicas
+with one behind, at the time limit and with the second flag; a crash at each step; and a history
+that continues after two handovers and still equals a writer that never moved.
 
 ## 7. Stage 2, automatic failover
 
@@ -637,7 +709,8 @@ seal: magic "SPQSEAL1", this epoch, next epoch, checksum
 A writer creates only in its own epoch's stream, at the slot after its last one. A seal has no
 position and no entry; it says which epoch continues the log. The chain of streams joined by
 seals **is** the history. A paused writer finds either its own entry or the seal in its slot,
-for ever. The cost is one small permanent object per takeover.
+for ever. The cost is one small permanent object per writer start, restarts included, and now
+and then a useless one (§7.2, step 4).
 
 Alternatives rejected: read the lease again after every create (safe, but one more round trip
 per group); a permanent tombstone per slot (one object per group for ever); a waiting time
@@ -645,12 +718,14 @@ before deletion (safety would rest on clocks).
 
 ### 7.2 Taking over
 
-1. Raise the epoch by compare and swap. Call it `e`.
+1. Raise the epoch by compare and swap. Call it `e`. Then read the retained snapshots' key lists
+   (§6.9), and stop if one cannot be read.
 2. Read the snapshot pointer: the image, and the epoch and slot from which the log continues.
    If its epoch is above `e`, stop. The candidate's own index may take the place of the image
    if its position is on the chain at or after the pointer.
 3. Read the chain from there, applying entries. At a seal that names a higher epoch than `e`,
-   **stop**: another candidate has the lease. At a seal that names a lower epoch, continue in
+   **stop**: another candidate has the lease. At a seal that names `e`, the end is sealed
+   already, by an earlier pass: go to step 4. At a seal that names a lower epoch, continue in
    that stream at slot zero. At an empty slot, create a seal that names `e`. If that fails,
    read the slot and go on.
 4. Read the snapshot pointer again. If it has moved past the place where step 3 began,
@@ -663,13 +738,17 @@ before deletion (safety would rest on clocks).
 A candidate that stalls after step 1 can do nothing later: either its seal comes first and the
 next candidate reads its entries, or it finds a seal with a higher epoch.
 
+An operator's snapshot is acknowledged only after its list is stored **and** a lease check (§7.3)
+that starts after that. A writer that takes over later therefore reads the list in step 1.
+
 **Retention.** Snapshots go to the object store. The writer then moves the snapshot pointer by
 compare and swap, only forward, and only then may anyone delete entries before the pointer.
 Seals stay. A garbage entry from a late duplicate create is before the pointer too, so the next
 pass removes it.
 
 **A follower** that finds an empty slot below the pointer has fallen behind retention, as with
-`410`. It must read the pointer before it treats an empty slot as the end.
+`410`. It must read the pointer before it treats an empty slot as the end, and before it follows
+a seal, which may be a useless one.
 
 ### 7.3 Reads
 
@@ -709,15 +788,15 @@ requests grow with groups. This is why stage 2 is a separate mode. A quorum of l
 
 A throwaway state explorer was run over §7.1 to §7.3 while this record was written: one writer,
 two candidates, creates that arrive late or twice, unknown outcomes, snapshots, pointer moves,
-deletion at any allowed moment, and head calls. Small histories were explored completely;
-larger ones up to a limit and with random schedules. It checked that every acknowledged write
-is in the history of each later writer, that histories never fork, and that no head answer
-misses an acknowledged write. It found no violation. Each of these changes produced one: a
-single stream, deletable seals, no second pointer read, a candidate that passes a higher epoch,
-a pointer written without compare and swap, and head answers without the lease check. It did
-not model clocks, blob contents or a store that breaks its contract.
+deletion at any allowed moment, and head calls. Small histories were explored completely, larger
+ones up to a limit and with random schedules. Every acknowledged write was in the history of each
+later writer, histories never forked, and no head answer missed an acknowledged write. Each of
+these produced a violation: a single stream, deletable seals, no second pointer read, a candidate
+that passes a higher epoch, a pointer written without compare and swap, and head answers without
+the lease check. **Not modelled:** clocks, blob contents, snapshot lists, a store that breaks its
+contract, restarts of a writer, a follower, and a candidate that starts from its own index.
 
-Task 12 starts by committing such a model. Further tests: the same steps run on the real code
+Task 13 starts by committing such a model. Further tests: the same steps run on the real code
 with a scripted store that returns `409`, `412`, timeouts after success and delayed writes; a
 writer paused at every step of commit, head call, snapshot and reclaim; and a history checker
 for C1 to C5 while writers are killed.
@@ -737,26 +816,25 @@ C5 stay inside one partition. An LWS storage must not be split.
 |---|---|---|
 | Shared DPoP replay | Stage 1 | Has a consumer: replicas that authenticate. The existing `redis-replay` store is enough; only the start checks are new |
 | Cache invalidation | Stage 1 | **No message bus is needed.** The ACL and body caches are checked against the local index. The LWS in-memory registries refresh from applied frames |
-| Notification fan-out | Stage 1, task 9 of §12 | Each instance derives events from the frames that it applies and sends them after apply, so C6 holds locally. Webhooks stay with the writer |
+| Notification fan-out | Stage 1, task 10 of §12 | Each instance derives events from the frames that it applies and sends them after apply, so C6 holds locally. Webhooks stay with the writer |
 | Reconciler leader lease | Stage 2 | It is the writer lease, not a second one |
 | Automatic failover, rolling upgrade without a drain | Stage 2 | §7 |
 | Routing for several writers | Stage 3 | §8 |
 
-So `sparq-lws-coord` does not need to be a general Redis coordination layer. Stage 1 uses the
-replay store that exists, and stage 2 needs a lease and log over an object store.
-
-This replaces two points of the older ADR for the LWS server: replicas come before pod
-sharding, and the transport question is answered by shipping the journal instead of a
-separate change format.
+So `sparq-lws-coord` does not need to be a general Redis coordination layer: stage 1 uses the
+replay store that exists, and stage 2 needs a lease and log over an object store. For the LWS
+server this replaces two points of the older ADR: replicas come before pod sharding, and the
+journal is shipped instead of a separate change format.
 
 ## 10. Out of scope
 
 - Writes accepted by more than one instance for the same storage.
 - Automatic or forced promotion in stage 1. After an unplanned loss, the operator restores a
-  snapshot, as today.
+  snapshot that was copied off the host, as today. Until task 7, copy **every** retained snapshot
+  to the new data directory: a writer deletes bytes that only a missing one names.
 - LWS mode on replicas in the first slice. Some LWS operations are several commits under a
   lock in the process. A replica could show a state between them, so they must be listed first.
-- Filesystem blob directories that are not shared, and replication of blob bytes.
+- The filesystem blob backend, on a shared volume or not, and replication of blob bytes.
 - Point-in-time recovery (#918). The ship log and snapshots are the parts it needs, but its
   retention rules are different.
 - Regions, encrypted segments and `sparq-server`.
@@ -783,18 +861,19 @@ others and may start at any time, but must be merged before task 5.
 
 | # | Crate | Task | Needs |
 |---|---|---|---|
-| 1 | `sparq-core` | Directory roles and position: the markers of §6.2, position and history in every frame, turning on and off, refusal of writes that bypass the journal, marking a copy as an image. Answers open question 1. Behind a feature, off by default; every build knows the markers. Tests 1 to 5, with the history function in place of the feed | – |
+| 1 | `sparq-core` | Directory roles and position: the markers of §6.2, position and history in every frame, turning on and off, refusal of writes at the entry points of §6.3 that bypass the journal, marking a copy as an image. Answers open question 1. Behind a feature, off by default; every build knows the markers. Tests 1 to 5, with the history function in place of the feed | – |
 | 2 | `sparq-core` | Ship log: segments, append, publication, repair at open, size cap, and a reader that stops at the published position. Tests 6 to 9 | 1 |
-| 3 | `sparq-core` | Apply and change of role: `apply_shipped`, a replica directory from an image, demotion and promotion. Tests 10 to 14 | 2 |
-| 4 | `sparq-lws-core` | One reclaim queue with a delay for **every** byte deletion, the reconciler's and the start-up pass included. Default zero. Test 15 | – |
-| 5 | `sparq-lws-core` | Writer side: the setting, the two routes, snapshots marked as images, restore, metrics, the handover command. Tests 2 and 8 again, over HTTP | 2, 3, 4 |
-| 6 | `sparq-lws-core` | Replica mode: bootstrap command, pull loop, strict reads, refusal of writes, query deadline, missing-bytes rule, start-up checks, `promote`, deployment guide and `SKILL.md`. Tests 16 to 24 | 3, 4, 5 |
-| 7 | `sparq-lws-core` | Snapshot download route, and a bootstrap into a new directory while the process runs | 6 |
-| 8 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
-| 9 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
-| 10 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server. First use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
-| 11 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
-| 12 | `sparq-lws-core` | Stage 2: committed model first, then lease, epoch streams, snapshot pointer, takeover and promotion | 6, 10 |
+| 3 | `sparq-core` | `apply_shipped`, and a replica directory made from an image. Tests 10 to 14 | 2 |
+| 4 | `sparq-lws-core` | One reclaim queue with a delay for **every** byte deletion, the reconciler's included, and a start-up pass in Solid mode. Default zero. Test 15 | – |
+| 5 | `sparq-lws-core` | Writer side: the setting, the two routes with their own token, the fingerprint, snapshots marked as images, restore, metrics. Tests 2 and 8 again, over HTTP | 2, 4 |
+| 6 | `sparq-lws-core` | Replica mode on the object backend: bootstrap command, pull loop, strict reads, refusal of writes, fingerprint check, `e1-` refusal, query deadline, `503` for missing bytes and failed reads, start-up checks, deployment guide and `SKILL.md`. Tests 16 to 25 | 3, 4, 5 |
+| 7 | `sparq-core`, `sparq-lws-core`, `sparq-lws-blob-object` | Planned handover: snapshot lists in the blob store **first**, then the commands of §6.9 with the tests there | 6 |
+| 8 | `sparq-lws-core` | Snapshot download route, and a bootstrap into a new directory while the process runs | 6 |
+| 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
+| 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
+| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server. First use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
+| 12 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
+| 13 | `sparq-lws-core` | Stage 2: committed model first, then lease, epoch streams, snapshot pointer, takeover and promotion | 7, 11 |
 
 ## 13. Sources
 
@@ -809,7 +888,8 @@ All accessed 2026-12-24, except RFC 9449 on 2026-12-28. Sources marked † were 
 - [pgha][pgha]: PostgreSQL, high availability (documentation source)
 - [pgtl][pgtl]: PostgreSQL, timelines (documentation source)
 - [neon][neon]: Neon safekeeper protocol
-- [raft][raft]: Ongaro and Ousterhout, "In Search of an Understandable Consensus Algorithm (Extended Version)", §8
+- [raft][raft]: Ongaro and Ousterhout, "In Search of an Understandable Consensus Algorithm
+  (Extended Version)", §8
 - [etcd][etcd]: etcd, notes on the use of leases and locks
 - [k8s][k8s]: Kubernetes leader election client
 - [k8spv][k8spv]: Kubernetes, persistent volume access modes
