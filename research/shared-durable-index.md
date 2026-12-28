@@ -310,7 +310,7 @@ for `child-wal`. Compaction keeps the marker. Anything that replaces the content
 | Return to an older build | Start this build once with shipping off, wait until the reclaim queue is empty (§6.6), stop it, start the older build and take a new snapshot. Without the first step the older build refuses the directory. It never clears a reclaim marker left in Solid mode, and cannot restore a `root-image` | As above |
 | Snapshot restored | `root`. This also covers an encrypted restore, which changes key records and so produces a state that the snapshot's position does not name | `409` |
 | Older copy of the whole data directory put back | **Not a way to recover; restore a snapshot.** It opens, with its position as the parent. But it may name bytes deleted since, and its seal counts are behind, so an encrypted store must not write before its write keys are retired. Only `restore-snapshot` does that | Those ahead of it get `409`; the others continue |
-| Planned handover | Not in the first slice, see §6.9 | Those named continue |
+| Planned handover | Not in the first slice, see §6.9 | Those named continue, retention apart |
 | Upgrade | Replicas first. A replica stops at a frame format that it does not know | Continue |
 
 The opening frame without a parent is never put in the ship log, and it has no delete record
@@ -399,7 +399,8 @@ fail the rest. Without this limit one replica could serve a state that the head 
 and the same client's next read elsewhere would go back.
 
 The feed carries the whole index, private metadata and ACLs included. So its token must differ
-from the snapshot token, which only starts a snapshot and returns a timestamp. The client requires
+from the snapshot token, which only starts a snapshot and returns a timestamp; start-up refuses
+two equal tokens. The client requires
 TLS, except to a loopback address.
 
 What the history check does not catch is a virtual machine whose **memory** was rolled back.
@@ -542,7 +543,8 @@ backend, URL and encryption) and the settings that decide how a record is read (
 protocol mode, encryption pod scope). If it differs from the replica's own, the replica serves
 nothing and is not ready. Otherwise a writer restarted with encryption would make a replica
 without keys send ciphertext as a `200`, since the frames apply cleanly. As a second barrier, a
-blob store without a decoder refuses an `e1-` key instead of returning its bytes. Settings for
+blob store without a decoder refuses an encrypted key, pooled (`$pool$e1-`) or not, as told by the
+key parser, instead of returning its bytes. Settings for
 authentication and authorization are not in the fingerprint; the deployment guide must list the
 ones that have to be equal.
 
@@ -613,8 +615,8 @@ ones that have to be equal.
 24. A replica writes nothing of its own: a long append chain is read, each start-up flag is
     set, and the frames equal the writer's.
 25. The writer restarted with encryption while a replica has no keys, then new and old bodies read
-    on the replica: not ready, never ciphertext. A store without a decoder refuses an `e1-` key.
-    The filesystem blob backend is refused on a shipping writer and on a replica.
+    on the replica: not ready, never ciphertext. A store without a decoder refuses an `e1-` key
+    and a `$pool$e1-` key. Equal feed and snapshot tokens fail start-up. The filesystem blob backend is refused on a shipping writer and on a replica.
 
 **Model.** A throwaway state explorer ran §6.2 to §6.5, §6.9 and strict reads with one writer and
 two replicas, in every order of steps up to a fixed depth. That is a bounded search, not a proof.
@@ -625,7 +627,8 @@ an older directory copy, retention and two handovers. It checked that:
 - equal positions mean equal content, and no replica holds an entry that the head does not include;
 - a strict read has every write acknowledged and every state served before it arrived, except
   writes that the operator discarded by a restore;
-- no promotion loses an acknowledged write, and no named replica starts again after a handover.
+- no promotion loses an acknowledged write, and no named replica starts again after a handover while
+  the new writer keeps the entries after `P`.
 
 It found one error in this record, now fixed in step 4 of the repair. Each of these produced a
 violation: no marker, a marker kept through a restore or written before the opening frame, an
@@ -647,8 +650,9 @@ on the object backend, shipping or not, stores the checksummed key list of a sna
 `pins/<id>` in the blob store, which the blob listing already passes over, **before** the snapshot
 is acknowledged. At start it stores the lists that its local snapshots still lack, then pins every
 list found there. If it cannot read them all it refuses to start. Only `forget-snapshot <id>`, run
-after the snapshot directory is moved away, removes a list, with effect from the next start. The
-directories stay on the old host; to restore one on the new host, copy it there. An older build
+after the snapshot directory is moved away, removes a list, with effect from the next start. It is
+also how to remove the list of a snapshot that failed after the list was stored. It refuses a
+`root-replica` directory, so no list goes between a handover and `promote`. The directories stay on the old host; to restore one on the new host, copy it there. An older build
 reads only its own directory, so copy all of them before a return to one.
 
 **The other replicas.** The new writer has no ship log, so its first entry applies to the published
