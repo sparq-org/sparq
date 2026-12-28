@@ -38,12 +38,39 @@
 use std::collections::HashMap;
 
 use oxjsonld::{JsonLdParser, JsonLdRemoteDocument};
+
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
+
+/// Bound what `oxjsonld` can be made to do before it parses anything: the recursion (nesting and
+/// term-definition chains) of each of the document and the supplied contexts, on its own and all
+/// together, since remote contexts are processed inside the context that names them, and the memory
+/// and work that they take together. Returns the size of them all.
+fn check_untrusted(text: &str, contexts: &HashMap<String, String>) -> Result<usize, String> {
+    use sparq_jsonld::untrusted::{check_untrusted_jsonld, check_untrusted_jsonld_with_contexts};
+    let mut total = 0;
+    let mut remote = Vec::with_capacity(contexts.len());
+    for (url, document) in contexts {
+        total += check_untrusted_jsonld(document.as_bytes())
+            .map_err(|e| format!("remote @context <{url}> is refused: {e}"))?
+            .total();
+        remote.push((url.as_str(), document.as_bytes()));
+    }
+    total += check_untrusted_jsonld_with_contexts(text.as_bytes(), 0, &remote)
+        .map_err(|e| format!("invalid JSON-LD: {e}"))?
+        .total();
+    let budget = 2 * sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+    if total > budget {
+        return Err(format!(
+            "the document and its supplied contexts together nest or chain term definitions more than {budget} deep"
+        ));
+    }
+    Ok(remote.iter().fold(text.len(), |sum, (_, document)| sum + document.len()))
+}
 
 /// Turns the JS `contexts` argument — an ordered `[[url, documentText], …]` array, the same
 /// pair-array shape `Store::serialize`'s `prefixes` argument uses — into the lookup map the
@@ -90,6 +117,9 @@ pub(crate) fn parse_jsonld_with_contexts(
     let mut dict = Dict::new();
     let mut triples: Vec<[Id; 3]> = Vec::new();
 
+    // `oxjsonld` recurses per nesting level and per term-definition link, so bound the document
+    // and every context (which the host fetched from a URL the document named) first.
+    let length = check_untrusted(text, &contexts)?;
     let parser = JsonLdParser::new()
         .for_slice(text.as_bytes())
         .with_load_document_callback(move |url, _options| {
@@ -108,8 +138,8 @@ pub(crate) fn parse_jsonld_with_contexts(
             }
         });
 
-    for quad in parser {
-        let quad = quad.map_err(|e| e.to_string())?;
+    for quad in sparq_jsonld::untrusted::limited(length, parser) {
+        let quad = quad?;
         let subject = match &quad.subject {
             oxrdf::NamedOrBlankNode::NamedNode(n) => oxrdf::Term::NamedNode(n.clone()),
             oxrdf::NamedOrBlankNode::BlankNode(b) => oxrdf::Term::BlankNode(b.clone()),
@@ -294,6 +324,59 @@ mod tests {
         );
         let g = parse_jsonld_with_contexts(doc, contexts).unwrap();
         assert_eq!(g.len(), 2, "both the inner- and outer-defined terms resolved");
+    }
+
+    /// Over-deep input is an `Err`, never a stack overflow: the parser recurses per nesting
+    /// level, so the document and every context the host fetched for it are bounded first.
+    #[test]
+    fn over_deep_document_or_context_is_err() {
+        let deep = format!("{}1{}", r#"{"http://e.example/p":"#.repeat(1_000), "}".repeat(1_000));
+        let Err(err) = parse_jsonld_with_contexts(&deep, HashMap::new()) else {
+            panic!("an over-deep document must be refused");
+        };
+        assert!(err.contains("nest too deeply"), "{}", err);
+
+        let url = "https://example.org/deep.jsonld";
+        let doc = r#"{"@context": "https://example.org/deep.jsonld", "@id": "http://example.org/a"}"#;
+        let mut contexts = HashMap::new();
+        contexts.insert(
+            url.to_string(),
+            format!(r#"{{"@context": {{"x": {}1{}}}}}"#, "[".repeat(1_000), "]".repeat(1_000)),
+        );
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+            panic!("an over-deep context must be refused");
+        };
+        assert!(err.contains(url) && err.contains("too deeply"), "{}", err);
+
+        // A chain of term definitions recurses per link at nesting depth 2, in the document or
+        // in a context.
+        let chain: String = (0..2_000).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
+        let chain = format!("{{\"@context\":{{{chain}\"t2000\":\"http://e.example/\"}}}}");
+        let Err(err) = parse_jsonld_with_contexts(&chain, HashMap::new()) else {
+            panic!("a long term-definition chain must be refused");
+        };
+        assert!(err.contains("chain"), "{}", err);
+        let mut contexts = HashMap::new();
+        contexts.insert(url.to_string(), chain);
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+            panic!("a long term-definition chain in a context must be refused");
+        };
+        assert!(err.contains(url) && err.contains("chain"), "{}", err);
+
+        // Contexts that are each within the bound but add up past it are refused together.
+        let mut contexts = HashMap::new();
+        let links = sparq_jsonld::json::MAX_UNTRUSTED_NESTING - 10;
+        for n in 0..3 {
+            let terms: String = (0..links).map(|i| format!("\"c{n}t{i}\":\"c{n}t{}:x\",", i + 1)).collect();
+            contexts.insert(
+                format!("https://example.org/c{n}.jsonld"),
+                format!("{{\"@context\":{{{terms}\"c{n}t{links}\":\"http://e.example/\"}}}}"),
+            );
+        }
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+            panic!("contexts adding up past the budget must be refused");
+        };
+        assert!(err.contains("together"), "{}", err);
     }
 
     /// Malformed JSON is still an `Err` (the loader changes context resolution only, not

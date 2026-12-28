@@ -377,6 +377,55 @@ impl Request {
         self
     }
 
+    /// This request, with the *presumptive* evidence of `earlier` that it leaves out.
+    ///
+    /// Most evidence a request omits is Unknown to a constraint. Three kinds instead read
+    /// as a definite no when omitted: membership edges, subsumption edges, and an explicit
+    /// `odrl:recipient` (which then defaults to the party). So a later request that merely
+    /// says nothing about them would look like proof that a prohibition no longer applies.
+    /// A consumer that must tell the two apart evaluates both requests.
+    ///
+    /// The edges of a party, asset or value that this request states any edge for are
+    /// taken as complete and are not added to.
+    ///
+    /// ```
+    /// use sparq_policy::Request;
+    /// let read = Request::new("http://www.w3.org/ns/odrl/2/read").on("urn:n1");
+    /// let earlier = read.clone().with_asset_membership("urn:n1", "urn:notes");
+    /// assert!(read.clone().with_unstated_evidence(&earlier).asset_matches("urn:notes"));
+    /// let moved = read.with_asset_membership("urn:n1", "urn:archive");
+    /// assert!(!moved.with_unstated_evidence(&earlier).asset_matches("urn:notes"));
+    /// ```
+    #[must_use]
+    pub fn with_unstated_evidence(mut self, earlier: &Request) -> Request {
+        fn fill(edges: &mut BTreeSet<(String, String)>, earlier: &BTreeSet<(String, String)>) {
+            let unstated: Vec<_> = earlier
+                .iter()
+                .filter(|(member, _)| !edges.iter().any(|(stated, _)| stated == member))
+                .cloned()
+                .collect();
+            edges.extend(unstated);
+        }
+        fill(&mut self.party_memberships, &earlier.party_memberships);
+        fill(&mut self.asset_memberships, &earlier.asset_memberships);
+        fill(&mut self.purpose_subsumes, &earlier.purpose_subsumes);
+        if let Some(recipient) = earlier.context.get(ODRL_RECIPIENT) {
+            self.context
+                .entry(ODRL_RECIPIENT.to_owned())
+                .or_insert_with(|| recipient.clone());
+        }
+        self
+    }
+
+    /// Whether this request and `other` state the same presumptive evidence, as
+    /// [`Request::with_unstated_evidence`] defines it.
+    pub fn states_same_evidence(&self, other: &Request) -> bool {
+        self.party_memberships == other.party_memberships
+            && self.asset_memberships == other.asset_memberships
+            && self.purpose_subsumes == other.purpose_subsumes
+            && self.context.get(ODRL_RECIPIENT) == other.context.get(ODRL_RECIPIENT)
+    }
+
     /// Whether the request's party is `target` or a member of the collection `target`
     /// (`party odrl:partOf target`) under the supplied membership evidence.
     /// sq-k7itg.
