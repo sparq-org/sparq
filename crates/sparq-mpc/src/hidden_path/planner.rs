@@ -277,7 +277,7 @@ impl BoundedPathPlan {
     ///
     /// 1. **The `k×`-join secure equalities.** Each internal-hop equality is one
     ///    secret-shared `secure_equal_to_bit` — modelled here as one independent
-    ///    secure equality (3 deals + 1 mult + 1 open), exactly as the hidden-join
+    ///    secure equality (4 deals + 1 mult + 1 open), exactly as the hidden-join
     ///    cost cell models its all-pairs equalities. There are
     ///    [`Self::secure_equalities`] of them across the whole enumeration.
     /// 2. **The `O(k)`-depth AND/OR reduction rounds.** The `ℓ−1` hop bits of a
