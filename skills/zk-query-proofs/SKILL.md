@@ -193,7 +193,8 @@ for witness generation and `Compiler::verify` for acceptance. The Rust and
 Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
 order specified by the disclosure plan, and checks uniqueness when
 `Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
-released columns uses the engine's term order with canonical row ties.
+released columns compares values within the canonical result's groups and breaks
+ties by canonical term order.
 Rebuild requests when folding public arithmetic changes the plan. See the
 [disclosure rules](../../research/zk-minimal-disclosure.md).
 
@@ -209,11 +210,16 @@ For an authenticated Noir query, use
 `request.with_signature_mode(SignatureMode::Revealed)?` to bind revealed mode
 into the verifier's request digest. `Compiler::prove` and
 `Compiler::prove_with_envelope` then disclose the issuer Schnorr signature,
-signed digest word and signer public key for each credential, in slot order.
+signed digest word, signer public key and `RecordIdentifiers` (securing mechanism,
+cryptosuite, verification method, and the issuer under open issuers) for each
+credential, in slot order.
 These values link repeated presentations of the credential. `Compiler::verify`
-uses the stored request and checks those signatures outside the circuit. The
-proof binds the signed words and signer keys to the credential openings and the
-stored issuer root. Hidden is the default. It keeps signatures and per-slot
+uses the stored request, resolves each issuer from the policy entry with the
+record's verification method (or from the issuer evidence under open issuers),
+refuses a record that disagrees and checks those signatures outside the circuit.
+The proof binds the signed words, signer keys, verification methods and issuers
+slot by slot to the credential openings and the stored issuer root. A request
+that names no issuers refuses revealed mode. Hidden is the default. It keeps signatures and per-slot
 signer keys as private witnesses, with signed digests computed inside the same
 circuit for signature verification. Both modes keep credential openings,
 presentation salts and query traces in the witness. The released answer or trust
@@ -557,8 +563,9 @@ refused with these members; holder binding is a hash-preimage key.
   credential carries `credential_pq::holder_key_quads` under its subject.
 * `HashBased` verifies the issuer signature inside the proof (hidden signature
   mode). `MlDsa44` uses the revealed signature mode: the proof releases each
-  signed message and key encoding, and the verifier calls
-  `credential_pq::verify_released(&released_signatures)` before accepting.
+  signed message, key encoding, verification method and issuer, and the verifier
+  calls `credential_pq::verify_released(&released_signatures, &members)` with its
+  own trust set before accepting.
   Released messages recur across presentations of one credential and link them.
 * Public request path: `credential_pq::PqPolicy { suite, members, envelope }`
   is the verifier's suite, listed trust set and optional holder or freshness

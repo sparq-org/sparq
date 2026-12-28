@@ -71,6 +71,8 @@ let (triples, outcome) = parse(source, DEFAULT_BASE, profile)?;
 
 `ShaclcError` exposes 1-based `line` and byte-counted `column`, an optional
 stable `code` such as `UNDECLARED_PREFIX`, and a human-readable `message`.
+`MAX_NESTING` is the bracket nesting every parse accepts; deeper input can fail
+with code `MAXDEPTH`.
 
 ## Write compact syntax
 
@@ -90,7 +92,9 @@ let compact = write(
 
 Writing is all-or-nothing. `ShaclcWriteError::residual` contains exact triples
 that the selected profile cannot express; `missing_ontology` identifies a graph
-without the required ontology subject. Never treat the error as partial output.
+without the required ontology subject (an IRI without a fragment). An IRI that
+would not parse back unchanged and nesting beyond `MAX_NESTING` are refused in both
+profiles. Never treat the error as partial output.
 
 ## Stream generated terms
 

@@ -4749,11 +4749,11 @@ fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<
         Some(BodyFormat::Core(format)) => {
             let text = std::str::from_utf8(body)
                 .map_err(|_| bad_request("shapes body is not valid UTF-8"))?;
-            Graph::load_str(text, format).map_err(|e| {
+            load_untrusted(text, format).map_err(|e| {
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-parse",
-                    "malformed RDF shapes body",
+                    rdf_error(&e, "malformed RDF shapes body"),
                     &e,
                     redact,
                 )
@@ -4764,7 +4764,7 @@ fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-rdfxml-parse",
-                    "malformed RDF/XML shapes body",
+                    rdf_error(&e, "malformed RDF/XML shapes body"),
                     &e,
                     redact,
                 )
@@ -9380,11 +9380,11 @@ fn body_to_ntriples(
             // (sq-cz89/sq-j9zs) `oxttl` echoes the offending body token verbatim
             // (e.g. an invalid subject quotes the loaded term) — withhold it; the operator
             // gets the full parse error in the server log.
-            let graph = Graph::load_str(text, format).map_err(|e| {
+            let graph = load_untrusted(text, format).map_err(|e| {
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "rdf-body-parse",
-                    "malformed RDF body",
+                    rdf_error(&e, "malformed RDF body"),
                     &e,
                     redact,
                 )
@@ -9402,7 +9402,7 @@ fn body_to_ntriples(
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "rdfxml-body-parse",
-                    "malformed RDF/XML body",
+                    rdf_error(&e, "malformed RDF/XML body"),
                     &e,
                     redact,
                 )
@@ -10555,6 +10555,19 @@ fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str
     // operator's opt-in subscriber — never into the response body.
     tracing::warn!(target: "sparq_server", class = class, detail = %detail, "request error (detail withheld from client)");
     json_error(status, safe_msg)
+}
+
+/// Parses an RDF body in a `sparq-core` format, refusing one that would take memory out of proportion
+/// to its size, or overflow the stack, before it is parsed.
+fn load_untrusted(text: &str, format: &str) -> Result<Graph, String> {
+    sparq_core::untrusted::check_untrusted(text.as_bytes(), format, None)?;
+    Graph::load_str(text, format)
+}
+
+/// What a client is told about a refused RDF body. A limit is named, since the document may be well
+/// formed. Any other parser message can quote the body, so `malformed` replaces it.
+fn rdf_error<'a>(detail: &'a str, malformed: &'a str) -> &'a str {
+    if sparq_core::untrusted::is_limit(detail) { detail } else { malformed }
 }
 
 /// [`sanitized_error`] for a detail drawn from the request or the data (a query, a term, a body,

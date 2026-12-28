@@ -32,6 +32,7 @@
 //!   therefore structural (one writer, one code path), not a property a test has to police.
 
 use oxrdf::Triple;
+use sparq_core::untrusted::TextBudget;
 
 /// RDF/XML media type (graph syntax) — request body **and** response.
 pub const RDF_XML_MEDIA: &str = "application/rdf+xml";
@@ -216,15 +217,21 @@ fn buffer(hint: usize, render: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>)
 /// Parses an **RDF/XML** document into a triple list (the GSP write-body reader for
 /// `Content-Type: application/rdf+xml`). A syntax error is reported as `Err(message)`; the
 /// caller maps that to a `400`. `base` resolves relative IRIs / `rdf:ID` fragments — the GSP
-/// graph IRI is a sensible base so a relative reference resolves predictably.
+/// graph IRI is a sensible base so a relative reference resolves predictably. A document that
+/// expands out of proportion to its size is refused ([`sparq_core::untrusted`]).
 pub fn parse_rdfxml(bytes: &[u8], base: Option<&str>) -> Result<Vec<Triple>, String> {
+    sparq_core::untrusted::rdfxml::check_rdfxml(bytes, base.map_or(0, str::len))?;
     let mut parser = oxrdfxml::RdfXmlParser::new();
     if let Some(base) = base {
         parser = parser.with_base_iri(base).map_err(|e| format!("invalid base IRI '{base}': {e}"))?;
     }
+    let mut budget = TextBudget::for_document(bytes.len());
     let mut triples = Vec::new();
     for t in parser.for_slice(bytes) {
-        triples.push(t.map_err(|e| e.to_string())?);
+        let t = t.map_err(|e| e.to_string())?;
+        budget.count(&t)?;
+        // The parser makes room for the base in every IRI, and a copy does not keep that room.
+        triples.push(t.clone());
     }
     Ok(triples)
 }
