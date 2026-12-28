@@ -28,7 +28,7 @@
 // Every test here but the SHACL one is wasm-FREE and runs on the light site-e2e CI lane. Locally:
 //   npx playwright install chromium \
 //     && npx playwright test a11y-keyboard.spec.ts --repeat-each=5 --retries=0
-import { type Locator, type Page } from "@playwright/test";
+import { type FileChooser, type Locator, type Page } from "@playwright/test";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test, expect, BasePage, gotoAppReady } from "./support";
@@ -304,19 +304,22 @@ test.describe("whole-area controls", () => {
   test("the credential drop zone opens the file picker by keyboard and by a click on its edge", async ({
     page,
   }) => {
+    // One listener for the whole test: the browser reports the picker only once interception is on,
+    // and a `waitForEvent` next to the key press turns it on too late in some runs.
+    const choosers: FileChooser[] = [];
+    page.on("filechooser", (chooser) => choosers.push(chooser));
     await gotoAppReady(page, "showcase/verifiable-credentials/");
     const button = page.getByRole("button", { name: "Drop a VC file here, or click to choose", exact: true });
     await expect(button).toHaveAccessibleDescription(/JSON-LD VC, Turtle.*@context/);
 
     await button.focus();
-    for (const key of ["Enter", "Space"]) {
-      const chooser = page.waitForEvent("filechooser");
-      await page.keyboard.press(key);
-      expect((await chooser).isMultiple()).toBe(true);
-    }
-    const chooser = page.waitForEvent("filechooser");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => choosers.length).toBe(1);
+    await page.keyboard.press("Space");
+    await expect.poll(() => choosers.length).toBe(2);
     await page.locator("[data-vc-dropzone]").click({ position: { x: 8, y: 8 } });
-    await chooser;
+    await expect.poll(() => choosers.length).toBe(3);
+    expect(choosers.every((chooser) => chooser.isMultiple())).toBe(true);
   });
 
   test("an example card is one link, named by its title and described by its outcome", async ({
