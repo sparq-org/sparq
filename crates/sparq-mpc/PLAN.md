@@ -10,8 +10,10 @@ attested source. Privacy-first.
 
 **The two design forks everything fork-dependent waits on:**
 - **Q1 (research risk):** distributed signature / commitment-opening inside the
-  collaborative proof over a *secret-shared* witness — unsolved in the
-  literature. "The join nobody has built." (architecture §5.2 Q1)
+  collaborative proof over a *secret-shared* witness. We know of no published
+  construction. Each holder can compute its own part of the witness locally, which may
+  make this easier than it sounds, but no cryptographer has confirmed that (#7380).
+  (architecture §5.2 Q1)
 - **Q2 (trust model):** honest-majority vs dishonest-majority — reshapes the MPC
   primitive, round structure, and preprocessing. (architecture §5.2 Q2)
 
@@ -172,9 +174,9 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     at exactly `t+1` shares (no redundancy) tampering is information-theoretically
     undetectable; and the degree-`2t` equality/mult open has zero redundancy at
     the honest-majority minimum `n = 2t+1` (odd `n`), so a forged product share is
-    undetectable there. A true fix at those no-redundancy points needs an
-    information-theoretic MAC (the deferred SPDZ-style seam below, bead sq-6d6g),
-    not RS redundancy. **Cheater *attribution* in the abort message is best-effort
+    undetectable there. A fix at those no-redundancy points needs an
+    information-theoretic MAC, not RS redundancy: `auth_join.rs` has it for the
+    equality test, and `auth_disclose.rs` for the threshold verdict. **Cheater *attribution* in the abort message is best-effort
     (heuristic) when correction is impossible — detection is sound; sharpening
     blame is bead sq-6u6b.**
   - Robust *with guaranteed output* still assumes an honest majority; a
@@ -274,8 +276,8 @@ The contribution AND the principal research risk (architecture §5.2 Q1, §3.4).
 secret-shared computation, but NOT correctness-proof (B) or attestation (C) to a
 relying party. Those are M4, and M4 is the Q1 dependency:
 - **SPIKE, not routine engineering:** distributed signature/commitment-opening
-  over secret-shared witnesses inside a collaborative proof — **Q1, unsolved in
-  the literature** ("the join nobody has built"). M3's secret-sharing layer is
+  over secret-shared witnesses inside a collaborative proof — **Q1**, for which
+  we know of no published construction. M3's secret-sharing layer is
   the substrate the collaborative witness would be shared over, but verifying a
   BBS+/EdDSA signature over that shared witness inside one emitted proof is the
   open research problem; M3 does NOT touch it.
@@ -307,7 +309,9 @@ runnable `examples/mpc_bench_matrix.rs`. Because the crate is an in-process
 simulation, the load-bearing metric is the **deterministic modelled
 communication** (bytes/party, rounds, multiplications) — NOT a single-process
 wall-clock, which is not an MPC latency. Each cost cell co-runs the real
-primitive so correctness gates cost. The harness emits the numbers (a structured
+primitive so correctness gates cost. The SUM aggregate and the hidden equi-join
+also have cells for their form with IT-MACs (`bench::Integrity`, sq-km34.9). The
+harness emits the numbers (a structured
 JSON schema + a table); per the no-hard-coded-perf rule they are not baked into
 any doc.
 
@@ -337,7 +341,7 @@ credentialed host, so the measured envelope is not baked into any doc.
 
 ## Decision-point / dependency summary
 - **Q1** decided/spiked at **M4** (gates the collaborative proof + attestation) —
-  **the principal thing that remains.** Unsolved in the literature; SPIKE.
+  **the principal thing that remains.** We know of no published construction; SPIKE.
 - **Q2** ✅ DECIDED at **M3**: honest-majority Shamir for v1 (configurable behind
   the trait long-term). Done.
 - **Guarantee (D), malicious security** — **NOT delivered.** What **M3**
@@ -345,10 +349,10 @@ credentialed host, so the measured envelope is not baked into any doc.
   honest-majority, redundancy-present regime: RS / Berlekamp–Welch
   detect-and-abort / robust-correct on every reconstruction path, surfaced via
   the `MaliciousSecurity` enum. That checks opened shares only — a cheat inside a
-  re-sharing round is undetected. The IT-MAC paths (`auth_compare`, `auth_disclose`)
-  do verify every multiplication gate, but in the trusted-dealer model and without
-  external review, so the registry still reports `OperatorClass::Comparison` as
-  semi-honest-only. Remaining seams (no-redundancy
+  re-sharing round is undetected. The IT-MAC paths (`auth_compare`, `auth_disclose`,
+  `auth_join`) do verify every multiplication gate, but in the trusted-dealer model and
+  without external review, so the registry still reports `OperatorClass::Comparison` and
+  the minimal-`n` `OperatorClass::EqualityJoin` as semi-honest-only. Remaining seams (no-redundancy
   points + dishonest majority via an IT-MAC backend; M4 attestation commitments)
   are deferred and
   documented under M3 "Deferred malicious-security seams" (bead sq-6d6g);
