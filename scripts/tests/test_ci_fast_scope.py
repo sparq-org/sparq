@@ -243,8 +243,10 @@ class Plan(unittest.TestCase):
                                   affected=["sparq-core", "sparq-engine", "sparq-geo"])
         values = ci_fast_scope.outputs(plan)
         packages = values["packages"].split()
+        clippy = values["clippy"].split()
         for crate in ci_fast_scope.CORE_CRATES:
             self.assertIn(crate, packages, "a smaller package set resolves other features")
+            self.assertIn(crate, clippy, "clippy unifies features over its package set too")
         self.assertEqual(values["filterset"],
                          "(package(=sparq-core) + package(=sparq-engine)) and "
                          "not (binary(durable_restart) + binary(backup_restore))")

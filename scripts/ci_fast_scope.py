@@ -272,6 +272,17 @@ def _filterset(crates: list[str]) -> str:
     return " + ".join(f"package(={crate})" for crate in crates)
 
 
+def _widen(crates: set[str]) -> set[str]:
+    """The FULL tier's package set: the whole core set once any core crate is in it.
+
+    Cargo unifies features over the packages on one command line, so a narrower set can
+    resolve a dependency's features differently from the workspace build. The full tier
+    pays for the whole core set to keep that question out of it; the quick tier does not,
+    which is one of the things docs/branch-protection.md records it as giving up.
+    """
+    return crates | set(CORE_CRATES) if crates & set(CORE_CRATES) else crates
+
+
 def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     """Every step output ci-fast.yml's single `ci-fast` job reads."""
     scope = set(p.scope)
@@ -281,7 +292,11 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     # none can be named with `-p` here) and every non-host feature leg (the wasm32-target
     # clippy runs). Every workspace member does build on a plain Linux runner with its
     # default features — that is what ci.yml's `clippy --workspace --all-targets` is.
-    clippy = sorted({*(c for c in NEXTEST_TODAY if c in set(p.affected)), *p.changed}) if p.rust else []
+    clippy: set[str] = set()
+    if p.rust:
+        clippy = (set(p.affected) & NEXTEST_TODAY) | set(p.changed)
+        if p.tier == "full":
+            clippy = _widen(clippy)
     # nextest: in `full` always BUILD the whole core package set, as this check does
     # today — a smaller set resolves different dependency features — and narrow with -E.
     if p.tier == "full":
@@ -294,7 +309,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         packages: list[str] = []
         expression = ""
     elif p.tier == "full":
-        packages = sorted(tested | set(CORE_CRATES)) if tested & set(CORE_CRATES) else tested_sorted
+        packages = sorted(_widen(tested))
         expression = f"({_filterset(tested_sorted)}) and not ({slow_filterset(root)})"
     else:
         packages = tested_sorted
@@ -304,7 +319,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "tier": p.tier,
         "rust": str(p.rust).lower(),
         "profile": "ci" if p.tier == "full" else "quick",
-        "clippy": _packages(clippy),
+        "clippy": _packages(sorted(clippy)),
         "clippy_any": str(bool(clippy)).lower(),
         "packages": _packages(packages),
         "filterset": expression,
