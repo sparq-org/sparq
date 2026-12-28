@@ -31,3 +31,8 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 # Headless wasm tests (`wasm-pack test --node`, tests/web.rs) of the real #[wasm_bindgen]
 # export. Dev-only: it must NOT enter the non-dev wasm graph.
 wasm-bindgen-test = "0.3"
+
+[package.metadata.wasm-pack.profile.custom]
+# `js build:fedplan-wasm` passes `--profile release-wasm`, for which wasm-pack reads this block.
+# The level matches sparq-wasm; see the note there (#3081).
+wasm-opt = ["-O"]
