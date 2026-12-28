@@ -185,15 +185,17 @@ issue per failing workflow, and `scripts/main_health.py` reports every suite's n
 run on main, the commit it ran on, and the merges since that suite last passed. Run it before
 merging anything else.
 
-**Stop merging** until main is green again. Then either fix forward, if the cause is obvious
-and the fix is small, or revert: take the suspects `main_health.py` names, `git revert -m 1
-<merge commit>` the one that fits (newest first when more than one fits), open that revert as
-a pull request with `ci-fast` as its only required check, and merge it. Re-run the suite on
-main with `gh api -X POST repos/sparq-org/sparq/actions/workflows/<workflow>/dispatches -f
-ref=main` and confirm `scripts/main_health.py` exits 0. Reverting is preferred to fixing
-forward while other work is queued, because a release tag is refused from any commit whose
-suites are not green: `release-plz.yml` and `release.yml` both run `main_health.py --commit`
-and fail closed.
+**While `ci-fast` is red on main, merge only the fix.** Fix forward if the cause is obvious
+and the fix is small. Otherwise revert: take the suspects `main_health.py` names, `git revert
+<squash commit>` the one that fits (newest first when more than one fits), and merge that as a
+pull request like any other. Reverting is preferred while other work is queued.
+
+**While another suite is red,** hold the pull requests that touch what it tests, and fix or
+revert the same way. Other work may go on merging, but nothing can be released: `release-plz.yml`
+and `release.yml` both run `main_health.py --commit` and refuse a commit whose suites are not
+green. Re-run a suite on main with `gh api -X POST
+repos/sparq-org/sparq/actions/workflows/<workflow>/dispatches -f ref=main`, and confirm that
+`scripts/main_health.py` exits 0.
 
 **An unknown is not green.** If a suite has no finished run on the commit, the gate refuses and
 names the workflow to dispatch on main.

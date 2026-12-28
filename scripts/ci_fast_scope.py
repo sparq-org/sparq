@@ -190,8 +190,7 @@ def _evaluator_input(path: str) -> bool:
     like. Read from that selector rather than copied, so its list stays the one place.
     """
     ep = ci_exact_evaluator_paths
-    return (path.startswith(ep.EXACT_PREFIXES) or path in ep.EXACT_FILES
-            or path.startswith(ep.PR_PREFIXES) or path in ep.PR_FILES)
+    return path.startswith(ep.EXACT_PREFIXES) or path in ep.EXACT_FILES
 
 
 def ci_only_inert(path: str, map_entries: list[dict]) -> bool:

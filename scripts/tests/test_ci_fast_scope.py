@@ -246,9 +246,9 @@ class Plan(unittest.TestCase):
         """Those steps are keyed on the role, not the tier, so such a path still sets up
         toolchains and builds — calling it inert would contradict `rust=false`."""
         import ci_exact_evaluator_paths as ep
-        files = [p for p in sorted(set(ep.EXACT_FILES) | set(ep.PR_FILES))
+        files = [p for p in sorted(ep.EXACT_FILES)
                  if ci_fast_scope._under_ci_only_root(p)]
-        prefixes = [p for p in sorted(set(ep.EXACT_PREFIXES) | set(ep.PR_PREFIXES))
+        prefixes = [p for p in sorted(ep.EXACT_PREFIXES)
                     if ci_fast_scope._under_ci_only_root(p)]
         self.assertTrue(files and prefixes)
         for path in files + [f"{p}x.yml" for p in prefixes]:
