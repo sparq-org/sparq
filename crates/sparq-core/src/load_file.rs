@@ -3,10 +3,15 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+#[cfg(all(unix, feature = "parallel"))]
+mod chunks;
+
 impl Graph {
     /// Loads one UTF-8 file with the same format names and default-graph semantics as
-    /// [`load_str`](Self::load_str). Requires the `mmap` feature. This buffers the entire
-    /// input in memory. For streaming input, see [`load_reader`](Self::load_reader).
+    /// [`load_str`](Self::load_str). Requires the `mmap` feature. On Unix with `parallel`,
+    /// a large regular file of N-Triples, or of Turtle with one statement per line, is
+    /// parsed in chunks and not held as a whole. Any other input is buffered first, and so
+    /// is invalid input. For streaming input, see [`load_reader`](Self::load_reader).
     ///
     /// File errors propagate unchanged. Invalid UTF-8, unknown formats and RDF parse
     /// errors return [`io::ErrorKind::InvalidData`].
@@ -18,6 +23,12 @@ impl Graph {
 
 fn parse_file(mut file: File, format: &str) -> io::Result<(Dict, Vec<[Id; 3]>)> {
     let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    #[cfg(all(unix, feature = "parallel"))]
+    if let Some(parsed) = chunks::parse(&file, format) {
+        return Ok(parsed);
+    }
+    #[cfg(test)]
+    tests::WHOLE_READS.set(tests::WHOLE_READS.get() + 1);
     #[cfg(all(unix, feature = "parallel"))]
     if let Some(bytes) = read_parallel(&file) {
         use rayon::prelude::*;
@@ -76,10 +87,18 @@ mod tests {
     use super::*;
     use crate::ScratchDir;
 
+    thread_local! {
+        /// Loads on this thread that buffered the whole text.
+        pub(super) static WHOLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn check_file(path: &Path, text: &str, format: &str) {
         std::fs::write(path, text).unwrap();
         let actual = Graph::load_file(path, format).unwrap();
-        let expected = Graph::load_str(text, format).unwrap();
+        assert_same(&actual, &Graph::load_str(text, format).unwrap());
+    }
+
+    fn assert_same(actual: &Graph, expected: &Graph) {
         assert!(actual.iter_ids().eq(expected.iter_ids()));
         assert_eq!(actual.dict().len(), expected.dict().len());
         for id in 1..=expected.dict().len() as Id {
@@ -157,6 +176,105 @@ mod tests {
                         assert_eq!(error.to_string(), expected.to_string());
                     }
                 });
+        }
+    }
+
+    #[cfg(all(unix, feature = "parallel"))]
+    #[test]
+    fn large_files_of_lines_load_in_chunks_with_the_same_graph_and_errors() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "chunks").unwrap();
+        let path = dir.path().join("data");
+        // A few long literals make the file large.
+        let long = "é".repeat(PARALLEL_MIN_BYTES / 8);
+        let mut rows = String::new();
+        for i in 0..300 {
+            let value = if i % 60 == 7 { &long } else { "value" };
+            rows += &format!("<urn:s{}> <urn:p> \"{value}{i}\" .\n", i / 3);
+            rows += &format!("_:b{} <urn:q> <urn:o{}> .\n", i % 7, i % 11);
+        }
+        let header = "# note\n@prefix : <http://a/> .\nPREFIX x: <http://x/>\n";
+        let chunked = cfg!(not(feature = "native-ttl"));
+        // (format, header, tail, whether the file is parsed in chunks)
+        let cases = [
+            ("nt", "# note\n\n", "", true),
+            ("ntriples", "", "<urn:end> <urn:p> _:b3 .", true),
+            ("n-triples", "", "\r\n# note", true),
+            (
+                "application/n-triples",
+                "",
+                "<urn:s> <urn:p>\n<urn:o> .\n",
+                false,
+            ),
+            ("nt", "", "<urn:s> <urn:p> \"unfinished", false),
+            ("ttl", header, "", chunked),
+            ("turtle", header, ":s x:p _:b3 .", chunked),
+            ("text/turtle", header, "_:b3 x:p \"a\"@en .\r\n", chunked),
+            ("ttl", header, ":s x:p\n _:b3 .\n", false),
+            (
+                "ttl",
+                header,
+                "@prefix : <http://b/> .\n:s x:p _:b3 .\n",
+                false,
+            ),
+            ("ttl", header, "PREFIX : <http://b/>\n:s x:p _:b3 .", false),
+            (
+                "ttl",
+                header,
+                ":s x:p _:b3 .@prefix : <http://b/> .\n:s x:p :o .",
+                false,
+            ),
+            (
+                "ttl",
+                header,
+                "@base <http://b/> .\n<s> x:p _:b3 .\n",
+                false,
+            ),
+            ("ttl", header, ":s x:p <relative> .\n", false),
+            ("ttl", header, ":s x:p :o", false),
+        ];
+        let pools = [1, 3].map(|threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap()
+        });
+        for (i, (format, header, tail, chunked)) in cases.into_iter().enumerate() {
+            let row = match header.contains('@') {
+                true => ":s x:p :o .\n",
+                false => "<urn:s> <urn:p> <urn:o> .\n",
+            };
+            // The tail is in the last chunk or between others.
+            let texts = [
+                format!("{header}{rows}{tail}"),
+                format!("{header}{rows}{}\n{}", tail.trim_end(), row.repeat(20)),
+            ];
+            for (j, text) in texts.iter().enumerate() {
+                pools[(i + j) % 2].install(|| {
+                    std::fs::write(&path, text).unwrap();
+                    WHOLE_READS.set(0);
+                    let actual = Graph::load_file(&path, format);
+                    // An empty line in the middle is no Turtle statement.
+                    if !(tail.is_empty() && format == "ttl") {
+                        assert_eq!(WHOLE_READS.get() == 0, chunked, "{format} {tail:?}");
+                    }
+                    match (actual, Graph::load_str(text, format)) {
+                        (Ok(actual), Ok(expected)) => assert_same(&actual, &expected),
+                        (Err(actual), Err(expected)) => {
+                            assert_eq!(actual.kind(), io::ErrorKind::InvalidData);
+                            assert_eq!(actual.to_string(), expected);
+                        }
+                        _ => panic!("changed acceptance of {tail:?}"),
+                    }
+                });
+            }
+        }
+        // Invalid UTF-8 in a comment, a literal and beside a language tag.
+        let text = format!("{header}{rows}:s x:p \"a\"@en . # note");
+        for at in [3, text.find("value").unwrap(), text.len() - 1] {
+            let mut invalid = text.clone().into_bytes();
+            invalid[at] = 0xff;
+            std::fs::write(&path, invalid).unwrap();
+            let expected = std::fs::read_to_string(&path).unwrap_err();
+            let error = pools[1].install(|| Graph::load_file(&path, "ttl").err().unwrap());
+            assert_eq!(error.to_string(), expected.to_string());
         }
     }
 }

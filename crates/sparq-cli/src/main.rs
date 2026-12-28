@@ -1751,6 +1751,14 @@ enum Compression {
     Zstd,
 }
 
+/// Whether the core loader can read the lines of `path` in chunks, several at a
+/// time. That takes positional reads of an uncompressed regular file.
+fn reads_in_chunks(path: &str) -> bool {
+    cfg!(unix)
+        && split_compression(path).1.is_none()
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn split_compression(path: &str) -> (&str, Option<Compression>) {
     match path.rsplit_once('.') {
         Some((stem, "gz")) => (stem, Some(Compression::Gzip)),
@@ -1942,6 +1950,12 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
     // N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); other
     // formats need the whole document buffered for the parallel statement-splitter.
     if matches!(format, "ntriples" | "n-triples") {
+        if reads_in_chunks(path) {
+            // The reader below reports any error.
+            if let Ok(graph) = sparq_core::Graph::load_file(path, format) {
+                return graph;
+            }
+        }
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
         sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
     } else {
@@ -2120,8 +2134,8 @@ mod post_load_tests {
             ("application/turtle", turtle, false),
             ("nt", triples, false),
             ("application/n-triples", triples, false),
-            ("ntriples", triples, true),
-            ("n-triples", triples, true),
+            ("ntriples", triples, !cfg!(unix)),
+            ("n-triples", triples, !cfg!(unix)),
             ("nq", quad, false),
             ("application/n-quads", quad, false),
             ("nquads", quad, true),
@@ -2223,12 +2237,18 @@ mod post_load_tests {
             Ok("compressed") => StoreProfile::Compressed,
             other => panic!("unexpected child profile {other:?}"),
         };
-        let mut expected = vec![Event::Reader, Event::Ready(profile)];
+        // Whether a load uses the reader depends on the platform.
+        let events = || {
+            let mut events = EVENTS.take();
+            events.retain(|event| *event != Event::Reader);
+            events
+        };
+        let mut expected = vec![Event::Ready(profile)];
         #[cfg(feature = "mimalloc")]
         expected.push(Event::Collected);
 
         let graph = load_quiet(file, "ntriples");
-        assert_eq!(EVENTS.take(), expected, "query load");
+        assert_eq!(events(), expected, "query load");
         let data = std::fs::read_to_string(file).unwrap();
         let rows = data.lines().map(str::to_owned).collect();
         assert_eq!(diff_triples(&graph), rows);
@@ -2253,10 +2273,10 @@ mod post_load_tests {
         assert_eq!(actual, scan_bytes(&oracle));
         // N3 reads its source directly, bypassing open_reader in both profiles.
         let closure_events = match profile {
-            StoreProfile::Raw => &expected[2..],
-            StoreProfile::Compressed => &expected[1..],
+            StoreProfile::Raw => &expected[1..],
+            StoreProfile::Compressed => &expected[..],
         };
-        assert_eq!(EVENTS.take(), closure_events, "standalone closure");
+        assert_eq!(events(), closure_events, "standalone closure");
 
         let mut args = vec![
             String::new(),
@@ -2266,12 +2286,12 @@ mod post_load_tests {
         ];
         expected.push(Event::Sampled);
         cmd_memstat(&args);
-        assert_eq!(EVENTS.take(), expected, "memstat");
+        assert_eq!(events(), expected, "memstat");
 
         args.push("compressed".into());
-        expected[1] = Event::Ready(StoreProfile::Compressed);
+        expected[0] = Event::Ready(StoreProfile::Compressed);
         cmd_memstat(&args);
-        assert_eq!(EVENTS.take(), expected, "memstat with positional override");
+        assert_eq!(events(), expected, "memstat with positional override");
     }
 
     #[test]

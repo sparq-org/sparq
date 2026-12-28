@@ -20,6 +20,44 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
     if target < 2 {
         return None;
     }
+    let (directives, start) = leading_directives(bytes)?;
+    let body = &bytes[start..];
+    let counts = count_lines(body)?;
+    let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
+    let per = turtle_group_size(lines, target)?;
+    let mut cuts = vec![0];
+    let mut before = 0;
+    for (i, count) in counts.into_iter().enumerate() {
+        // The first cut in this block completes the preceding partial group.
+        let skip = per - 1 - before % per;
+        if skip < count {
+            let start = i * BLOCK;
+            let block = &body[start..body.len().min(start + BLOCK)];
+            cuts.extend(
+                memchr::memchr_iter(b'\n', block)
+                    .skip(skip)
+                    .step_by(per)
+                    .map(|j| start + j + 1),
+            );
+        }
+        before += count;
+    }
+    if cuts.last() != Some(&body.len()) {
+        cuts.push(body.len());
+    }
+    cuts.par_windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let group = &body[pair[0]..pair[1]];
+            let expected = per.min(lines - i * per);
+            parse_group(&directives, group, expected)
+        })
+        .collect()
+}
+
+/// The directives before the first statement and the offset of that statement,
+/// or the end. `None` if the statement has several lines.
+pub(super) fn leading_directives(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut directives = Vec::new();
     let mut start = skip_ws_comments(bytes, 0);
     while start < bytes.len() {
@@ -34,12 +72,17 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
         directives.push(b'\n');
         start = skip_ws_comments(bytes, end);
     }
-    let body = &bytes[start..];
-    // Count in fixed byte blocks. Only revisit blocks containing a cut,
-    // retaining one count per block instead of a range per statement.
-    const BLOCK: usize = 64 * 1024;
-    let counts = body
-        .par_chunks(BLOCK)
+    Some((directives, start))
+}
+
+// Count in fixed byte blocks. Only revisit blocks containing a cut,
+// retaining one count per block instead of a range per statement.
+const BLOCK: usize = 64 * 1024;
+
+/// The LF count of each block of `body`, which starts at a line. `None` if a line
+/// does not look like one statement. [`parse_group`] detects what this overlooks.
+pub(super) fn count_lines(body: &[u8]) -> Option<Vec<usize>> {
+    body.par_chunks(BLOCK)
         .enumerate()
         .map(|(i, block)| {
             let start = i * BLOCK;
@@ -90,53 +133,32 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
             }
             Some(count)
         })
-        .collect::<Option<Vec<_>>>()?;
-    let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
-    let per = turtle_group_size(lines, target)?;
-    let mut cuts = vec![0];
-    let mut before = 0;
-    for (i, count) in counts.into_iter().enumerate() {
-        // The first cut in this block completes the preceding partial group.
-        let skip = per - 1 - before % per;
-        if skip < count {
-            let start = i * BLOCK;
-            let block = &body[start..body.len().min(start + BLOCK)];
-            cuts.extend(
-                memchr::memchr_iter(b'\n', block)
-                    .skip(skip)
-                    .step_by(per)
-                    .map(|j| start + j + 1),
-            );
-        }
-        before += count;
-    }
-    if cuts.last() != Some(&body.len()) {
-        cuts.push(body.len());
-    }
-    cuts.par_windows(2)
-        .enumerate()
-        .map(|(i, pair)| {
-            let group = &body[pair[0]..pair[1]];
-            let expected = per.min(lines - i * per);
-            // Successful simple parsing consumes one complete triple per line.
-            if let Some(partial) = parse(&directives, group, Some(expected)) {
-                return Some(partial);
-            }
-            // A language tag or escape can require the full parser in just
-            // this group. Check the proposed cut before giving it that input.
-            let block = scan_turtle_block(group, 0)?;
-            let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
-                (block.units.first()?, block.units.last()?)
-            else {
-                return None;
-            };
-            // Any intervening directive would add a unit without a statement.
-            if block.statements != expected || block.units.len() != expected {
-                return None;
-            }
-            parse_turtle_body(&directives, &group[first.start..last.end]).ok()
-        })
         .collect()
+}
+
+/// Parses the `expected` lines of `group`, which were counted by [`count_lines`].
+pub(super) fn parse_group(
+    directives: &[u8],
+    group: &[u8],
+    expected: usize,
+) -> Option<(Dict, Vec<[Id; 3]>)> {
+    // Successful simple parsing consumes one complete triple per line.
+    if let Some(partial) = parse(directives, group, Some(expected)) {
+        return Some(partial);
+    }
+    // A language tag or escape can require the full parser in just
+    // this group. Check the proposed cut before giving it that input.
+    let block = scan_turtle_block(group, 0)?;
+    let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
+        (block.units.first()?, block.units.last()?)
+    else {
+        return None;
+    };
+    // Any intervening directive would add a unit without a statement.
+    if block.statements != expected || block.units.len() != expected {
+        return None;
+    }
+    parse_turtle_body(directives, &group[first.start..last.end]).ok()
 }
 
 pub(super) fn parse(

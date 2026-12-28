@@ -1,0 +1,397 @@
+//! Parses large files of one-line statements without holding their text. Each
+//! worker reads the chunk that it is about to parse, and the dictionaries of one
+//! batch of chunks are merged before the next batch is parsed. Term ids follow
+//! first occurrences, so they do not depend on the chunks.
+
+use super::PARALLEL_MIN_BYTES;
+use crate::{
+    default_shards, dict::ShardedDict, finish_sharded, nt, nt_partial_capacity, remap_extend,
+    sharded_extend, ChunkPartials, Dict, Id,
+};
+use rayon::prelude::*;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+
+type Parsed = (Dict, Vec<[Id; 3]>);
+type Range = std::ops::Range<usize>;
+
+/// Interning is fast while the dictionary of a chunk fits in a core's own cache.
+const CHUNK_BYTES: usize = 1024 * 1024;
+
+/// More chunks per batch give the merge more to do in parallel but keep more
+/// partial dictionaries alive.
+const CHUNKS_PER_THREAD: usize = 32;
+
+/// `None` when chunks do not suit the file, when a read fails, when the file has
+/// another size now and when anything in it is invalid. The caller then reads the
+/// whole text and reports its error.
+pub(super) fn parse(file: &File, format: &str) -> Option<Parsed> {
+    let meta = file.metadata().ok()?;
+    let len = usize::try_from(meta.len()).ok()?;
+    if !meta.is_file() || len < PARALLEL_MIN_BYTES {
+        return None;
+    }
+    FileText { file, len }.parse(format)
+}
+
+struct FileText<'a> {
+    file: &'a File,
+    len: usize,
+}
+
+impl FileText<'_> {
+    fn parse(&self, format: &str) -> Option<Parsed> {
+        let merge = match format {
+            "ntriples" | "n-triples" | "nt" | "application/n-triples" => self.ntriples()?,
+            _ if crate::is_turtle_format(format) => self.turtle()?,
+            _ => return None,
+        };
+        let unchanged = matches!(self.file.read_at(&mut [0], self.len as u64), Ok(0));
+        unchanged.then(|| merge.finish())
+    }
+
+    fn read(&self, range: &Range) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; range.len()];
+        let start = range.start as u64;
+        self.file.read_exact_at(&mut bytes, start).ok()?;
+        Some(bytes)
+    }
+
+    /// The offset after the first newline at or after `from`, or the length. A
+    /// failed read only makes the chunk longer.
+    fn line_end(&self, mut from: usize) -> usize {
+        let mut bytes = [0; 4096];
+        while from < self.len {
+            match self.file.read_at(&mut bytes, from as u64) {
+                Ok(n) if n > 0 => {
+                    if let Some(at) = memchr::memchr(b'\n', &bytes[..n]) {
+                        return (from + at + 1).min(self.len);
+                    }
+                    from += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                _ => break,
+            }
+        }
+        self.len
+    }
+
+    /// The number of chunks after `start`.
+    fn count(&self, start: usize) -> usize {
+        let len = self.len - start;
+        (rayon::current_num_threads() * 4).max(len.div_ceil(CHUNK_BYTES))
+    }
+
+    /// Cuts the file from `start` on into chunks of whole lines.
+    fn chunks(&self, mut start: usize) -> Vec<Range> {
+        let count = self.count(start);
+        let size = (self.len - start).div_ceil(count);
+        let mut chunks = Vec::with_capacity(count);
+        while start < self.len {
+            let end = self.line_end(start + size - 1);
+            chunks.push(start..end);
+            start = end;
+        }
+        chunks
+    }
+
+    fn ntriples(&self) -> Option<Merge> {
+        merge_chunks(&self.chunks(0), |chunk| {
+            let bytes = self.read(chunk)?;
+            let mut dict = Dict::with_capacity(nt_partial_capacity(bytes.len()));
+            let rows = nt::parse_chunk(&bytes, &mut dict).ok()?;
+            Some((dict, rows))
+        })
+    }
+
+    #[cfg(feature = "native-ttl")]
+    fn turtle(&self) -> Option<Merge> {
+        None
+    }
+
+    /// Takes leading directives and then one statement per line. The first pass
+    /// declines most other documents before any dictionary is built. The second
+    /// one checks that each chunk ends at a statement boundary with unchanged
+    /// scope. The caller scans every declined document as a whole.
+    #[cfg(not(feature = "native-ttl"))]
+    fn turtle(&self) -> Option<Merge> {
+        use crate::turtle_lines::{count_lines, leading_directives, parse_group};
+
+        // The first statement must end within these bytes. Without one, the last
+        // of them may be inside a comment.
+        let head = self.read(&(0..self.len.min(CHUNK_BYTES)))?;
+        let (directives, start) = leading_directives(&head)?;
+        if start == head.len() || std::str::from_utf8(&head[..start]).is_err() {
+            return None;
+        }
+        drop(head);
+        let chunks = self
+            .chunks(start)
+            .into_par_iter()
+            .map(|chunk| {
+                let bytes = self.read(&chunk)?;
+                let newlines = count_lines(&bytes)?.into_iter().sum::<usize>();
+                Some((chunk, newlines + usize::from(!bytes.ends_with(b"\n"))))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        merge_chunks(&chunks, |(chunk, lines)| {
+            let bytes = self.read(chunk)?;
+            std::str::from_utf8(&bytes).ok()?;
+            parse_group(&directives, &bytes, *lines)
+        })
+    }
+}
+
+/// Parses chunks of about the same size and merges them in document order.
+fn merge_chunks<C: Sync>(
+    chunks: &[C],
+    parse: impl Fn(&C) -> Option<Parsed> + Sync,
+) -> Option<Merge> {
+    let mut merge = Merge::new();
+    for batch in chunks.chunks(rayon::current_num_threads() * CHUNKS_PER_THREAD) {
+        let partials: ChunkPartials = batch.par_iter().map(&parse).collect::<Option<_>>()?;
+        if merge.rows.is_empty() {
+            let rows: usize = partials.iter().map(|(_, rows)| rows.len()).sum();
+            let expected = rows as f64 * chunks.len() as f64 / batch.len() as f64;
+            merge.rows.reserve(expected as usize);
+        }
+        merge.add(partials)?;
+    }
+    Some(merge)
+}
+
+/// The document so far. With several threads the dictionary is sharded, and rows
+/// hold temporary ids until [`finish`](Self::finish). On one thread sharding would
+/// only add work.
+struct Merge {
+    shards: Option<ShardedDict>,
+    dict: Dict,
+    rows: Vec<[Id; 3]>,
+}
+
+impl Merge {
+    fn new() -> Self {
+        let sharded = rayon::current_num_threads() > 1;
+        Merge {
+            shards: sharded.then(|| ShardedDict::new(default_shards())),
+            dict: Dict::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, partials: ChunkPartials) -> Option<()> {
+        if let Some(shards) = &mut self.shards {
+            return sharded_extend(shards, partials, &mut self.rows).ok();
+        }
+        for (dict, rows) in partials {
+            let remap = self.dict.merge_remap(&dict);
+            remap_extend(&mut self.rows, rows, &remap);
+        }
+        Some(())
+    }
+
+    fn finish(self) -> Parsed {
+        match self.shards {
+            Some(shards) => finish_sharded(shards, self.rows),
+            None => (self.dict, self.rows),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{merge_partials, parse_turtle_chunk, ScratchDir};
+
+    fn in_pool(threads: usize, test: impl FnOnce() + Send) {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        pool.build().unwrap().install(test);
+    }
+
+    fn assert_same(actual: &Parsed, expected: &Parsed) {
+        assert_eq!(actual.1, expected.1);
+        assert_eq!(actual.0.len(), expected.0.len());
+        for id in 1..=expected.0.len() as Id {
+            assert_eq!(actual.0.term(id), expected.0.term(id));
+        }
+    }
+
+    #[test]
+    fn chunks_end_after_the_next_newline() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "line-end").unwrap();
+        let path = dir.path().join("data");
+        // Long lines need several reads. The last one has no newline.
+        let text = format!("\na\n\n{}\n{}", "b".repeat(9000), "c".repeat(5000));
+        std::fs::write(&path, &text).unwrap();
+        let (file, len) = (&File::open(&path).unwrap(), text.len());
+        let text_file = FileText { file, len };
+        for from in 0..len {
+            let next = text[from..].find('\n').map(|at| from + at + 1);
+            assert_eq!(text_file.line_end(from), next.unwrap_or(len));
+        }
+        in_pool(3, || {
+            for start in [0, 1, 3, 5000] {
+                let chunks = text_file.chunks(start);
+                assert_eq!(chunks[0].start, start);
+                assert_eq!(chunks[chunks.len() - 1].end, len);
+                assert!(chunks.windows(2).all(|pair| pair[0].end == pair[1].start));
+            }
+            // The size of a chunk of a long file does not depend on the file.
+            let len = 5000 * CHUNK_BYTES;
+            assert_eq!(FileText { file, len }.chunks(len - 7).len(), 1);
+            assert_eq!(FileText { file, len }.count(0), 5000);
+        });
+    }
+
+    #[test]
+    fn batches_give_the_ids_of_one_chunk() {
+        let mut lines = Vec::new();
+        for i in 0..400 {
+            let (s, node, n) = (i / 3, i % 11, i % 101);
+            lines.push(format!("<urn:s{s}> <urn:p{}> \"v{i}\"@en .\n", i % 5));
+            lines.push(format!(
+                "_:b{node} <urn:q> <<( <urn:s{n}> <urn:p> <urn:{i}> )>> .\n"
+            ));
+        }
+        let parse = |text: &String| {
+            let mut dict = Dict::new();
+            let rows = nt::parse_chunk(text.as_bytes(), &mut dict).ok()?;
+            Some((dict, rows))
+        };
+        for threads in [1, 2, 3] {
+            in_pool(threads, || {
+                let whole = merge_chunks(&[lines.concat()], parse).unwrap().finish();
+                assert_same(&merge_chunks(&lines, parse).unwrap().finish(), &whole);
+                let mut invalid = lines.clone();
+                invalid.push("<urn:s> .".to_owned());
+                assert!(merge_chunks(&invalid, parse).is_none());
+            });
+        }
+        assert!(merge_chunks(&[], parse).unwrap().finish().1.is_empty());
+    }
+
+    #[test]
+    fn a_long_leading_comment_is_not_cut() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "comment").unwrap();
+        let path = dir.path().join("data");
+        let mut text = String::from("@prefix : <http://a/> .\n#");
+        text += &"x".repeat(CHUNK_BYTES - text.len());
+        text += ":s :p :hidden .\n:s :p :o .\n";
+        for text in [&text[..], "@prefix : <http://a/> .\n# note\n"] {
+            std::fs::write(&path, text).unwrap();
+            let (file, len) = (&File::open(&path).unwrap(), text.len());
+            assert!(FileText { file, len }.parse("ttl").is_none());
+        }
+    }
+
+    #[cfg(not(feature = "native-ttl"))]
+    #[test]
+    fn a_line_at_the_start_of_a_chunk_can_decline_the_file() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "scope").unwrap();
+        let path = dir.path().join("data");
+        in_pool(1, || {
+            for line in [
+                "@prefix : <http://b/> .",
+                "PREFIX : <http://b/>",
+                "# note",
+                "",
+            ] {
+                let mut starts = 0;
+                for at in 1..39 {
+                    let mut lines = vec![":s :p :o ."; 40];
+                    lines[0] = "@prefix : <http://a/> .";
+                    lines[at] = line;
+                    let text = lines.join("\n");
+                    std::fs::write(&path, &text).unwrap();
+                    let (file, len) = (&File::open(&path).unwrap(), text.len());
+                    let file = FileText { file, len };
+                    // A line before the first statement belongs to the header.
+                    assert_eq!(file.parse("ttl").is_some(), at == 1, "{line} {at}");
+                    let offset = lines[..at].iter().map(|line| line.len() + 1).sum();
+                    let chunks = file.chunks(lines[0].len() + 1);
+                    starts += usize::from(chunks.iter().any(|chunk| chunk.start == offset));
+                }
+                assert!(starts > 1);
+            }
+        });
+    }
+
+    #[test]
+    fn random_documents_match_the_whole_text() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "random").unwrap();
+        let path = dir.path().join("data");
+        // Rows that may be lines of a chunk, then rows that may change its scope.
+        let rows = [
+            ":s :p :o .",
+            "_:a x:p _:b .",
+            "\t_:b\ta  \"é . #\" . ",
+            ":s x:p \"1\"^^x:int.",
+            "_:a :p \"text\"@en-GB .",
+            "_:b :p \"escaped \\n\\\"\" .",
+            ":s :p :a\\~b .",
+            "<http://a/s> :p x:dotted.name .",
+            ":s :p :o, 1 ; x:p true .",
+            "[] :p [ :p _:a ] .",
+            ":s :p :o . # note",
+            ":s :p\n _:a .",
+            "@prefix : <http://b/> .",
+            "PREFIX x: <http://y/>",
+            "@base <http://base/> .",
+            "BASE<http://base/>",
+            ":s :p _:a .@prefix : <http://b/> .",
+            ":s :p <o>.PREFIX x: <http://y/>",
+            "<relative> :p _:a .",
+            ":s :p \"\"\"long .\n:s :p :hidden .\n\"\"\" .",
+            ":s :p <<( :a :b _:a )>> .",
+            ":s :p :o . :t :p :o .",
+            "# note",
+            "",
+            ":s :p .",
+        ];
+        let mut state = 0x5eed_u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % below
+        };
+        let mut chunked = 0;
+        for round in 0..400 {
+            let kinds = [8, 12, rows.len()][round % 3];
+            let mut text = String::from("@prefix : <http://a/> .\nPREFIX x: <http://x/>\n");
+            for i in 0..1 + random(40) {
+                // Mostly plain rows, so that a change is far from the start.
+                let row = rows[if random(8) == 0 {
+                    random(kinds)
+                } else {
+                    random(4)
+                }];
+                text += &row.replace(":s ", &format!(":s{} ", i / 4));
+                text += if random(9) == 0 { "\r\n" } else { "\n" };
+            }
+            if random(3) == 0 {
+                text.truncate(text.trim_end().len());
+            }
+            std::fs::write(&path, &text).unwrap();
+            let (file, len) = (&File::open(&path).unwrap(), text.len());
+            in_pool([1, 3][round % 2], || {
+                let actual = FileText { file, len }.parse("ttl");
+                // The file has grown or shrunk.
+                assert!(FileText { file, len: len - 1 }.parse("ttl").is_none());
+                assert!(FileText { file, len: len + 1 }.parse("ttl").is_none());
+                if let Some(actual) = &actual {
+                    chunked += 1;
+                    let mut dict = Dict::new();
+                    let rows = parse_turtle_chunk(text.as_bytes(), &mut dict).unwrap();
+                    let expected = merge_partials(vec![(dict, rows)]);
+                    if text.contains('[') {
+                        assert_eq!(actual.1.len(), expected.1.len(), "{text}");
+                    } else {
+                        assert_same(actual, &expected);
+                    }
+                }
+            });
+        }
+        let expected = if cfg!(feature = "native-ttl") { 0 } else { 100 };
+        assert!(chunked >= expected, "{chunked}");
+    }
+}
