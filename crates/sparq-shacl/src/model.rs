@@ -890,12 +890,14 @@ impl ShapesModel {
                         continue;
                     }
                     // Declarations can share a list, and each reads it.
-                    let members = ["datatype", "nodeKind", "languageIn", "in"]
+                    let within_limit = ["datatype", "nodeKind", "languageIn", "in"]
                         .iter()
                         .flat_map(|list| g.objects(node, &sh(list)))
-                        .map(|list| g.list(&list).len())
-                        .sum();
-                    if !crate::expansion::count(&mut members_read, members, g) {
+                        .all(|list| {
+                            let members = g.list(&list).len();
+                            crate::expansion::count(&mut members_read, members, g)
+                        });
+                    if !within_limit {
                         self.ill_formed.push(IllFormedConstruct {
                             node: node.clone(),
                             predicate: sh("parameter"),
