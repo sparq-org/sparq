@@ -46,8 +46,8 @@ const ADVERTISED_HEADER: &str =
     "checks that a response carries a header (`WAC-Allow` present, `Link: rel=acl` target)";
 const HIDDEN_TARGET: &str =
     "DELETE of an absent target or of a container, with Write on it and on its parent but \
-     without Read: WAC's modes for DELETE are held, and the refusal keeps the server from \
-     disclosing whether the target exists or is empty";
+     without Read: WAC's modes for DELETE are held, and the expected status depends on the \
+     target's state, which an access decision does not report";
 const NO_CONTROL_IN_ACP: &str =
     "needs Control: the harness writes it for ACP as an `acp:access` policy, a property the \
      ACP draft no longer defines";

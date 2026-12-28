@@ -309,9 +309,8 @@ The refactor was looked at again and left out, because it is not small:
   ledger fixtures, so opening the predicate space changes a stored format too.
 - No known deployment defines a mode.
 
-One limit follows from this: a deny of a custom mode is not reported anywhere. That is safe
-only because no decision about the custom mode can be asked for. If the refactor is done
-later, an unknown mode must stay a separate term, never mapped to one of the four.
+If the refactor is done later, an unknown mode must stay a separate term, never mapped to one
+of the four.
 
 ---
 
