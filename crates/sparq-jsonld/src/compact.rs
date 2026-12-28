@@ -226,12 +226,13 @@ fn root_ctx(
     let ctx = Rc::new(Ctx::new(active, options.processing_mode));
     if cacheable {
         ROOT_CACHE.with(|cache| {
-            cache.borrow_mut().insert(RootContext {
+            let entry = RootContext {
                 local: ctx_value.clone(),
                 base: base.map(str::to_string),
                 options: options.clone(),
                 ctx: Rc::clone(&ctx),
-            });
+            };
+            cache.borrow_mut().insert(entry, ctx_value.size());
         });
     }
     Ok(ctx)
@@ -2187,21 +2188,27 @@ mod tests {
         assert!(same_entries(&back, &doc), "round trip changed the data: {back:?}");
     }
 
-    // Expansion's own scoped-context processing is charged to the same per-call budget.
+    // Expansion's own context processing is charged to the same per-call budget.
     #[test]
     fn expansion_is_budgeted() {
         let defs: Vec<String> = (0..1024).map(|i| format!(r#""u{i}":"http://ex/u{i}""#)).collect();
-        let nodes: Vec<String> = (0..budget::WORK_BUDGET / 1024 + 2)
-            .map(|i| format!(r#"{{"@id":"http://ex/s{i}","p":{{"@id":"http://ex/o"}}}}"#))
-            .collect();
-        let doc = Json::parse(&format!(
-            r#"{{"@context":{{"p":{{"@id":"http://ex/p","@context":[{{{}}},null]}}}},"@graph":[{}]}}"#,
-            defs.join(","),
-            nodes.join(",")
-        ))
-        .unwrap();
-        let err = expand(&doc, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        let expand_nodes = |node: &dyn Fn(usize) -> String| {
+            let nodes: Vec<String> = (0..budget::WORK_BUDGET / 1024 + 2).map(node).collect();
+            let doc = Json::parse(&format!(
+                r#"{{"@context":{{"p":{{"@id":"http://ex/p","@context":[{{{}}},null]}},{}}},"@graph":[{}]}}"#,
+                defs.join(","),
+                defs.join(","),
+                nodes.join(",")
+            ))
+            .unwrap();
+            expand(&doc, &JsonLdOptions::default(), &NoopLoader)
+        };
+        // Each node adds a term of its own, so each needs a copy of the term table.
+        let err = expand_nodes(&|i| format!(r#"{{"@context":{{"x":"http://ex/x{i}"}},"x":"v"}}"#)).unwrap_err();
         assert_eq!(err.code(), E::ContextOverflow);
+        // A context that every node applies counts once, scoped or embedded.
+        expand_nodes(&|i| format!(r#"{{"@id":"http://ex/s{i}","p":{{"@id":"http://ex/o"}}}}"#)).unwrap();
+        expand_nodes(&|_| r#"{"@context":{"x":"http://ex/x"},"x":"v"}"#.to_string()).unwrap();
     }
 
     // A type-map item's leftover entry is read under the item's own context: a scoped
@@ -2505,7 +2512,7 @@ mod tests {
         }
         let repeat = |index: usize| {
             let mut doc = nodes.clone();
-            doc.extend(std::iter::repeat_n(nodes[index].clone(), 800));
+            doc.extend(std::iter::repeat_n(nodes[index].clone(), 2000));
             compact_expanded(
                 &Json::Arr(doc),
                 &ctx,

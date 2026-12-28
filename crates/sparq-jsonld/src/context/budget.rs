@@ -1,7 +1,8 @@
 //! A per-call bound on context-processing work. Each public entry point (`expand`,
 //! `compact`, `compact_expanded`, `frame`, `frame_match`, `ActiveContext::process`) runs
 //! under [`with_budget`];
-//! context processing charges every term table it copies and every definition it creates,
+//! context processing charges every term table it copies, every definition it creates and
+//! every long IRI it builds,
 //! including definitions loaded from remote contexts or later discarded by a `null`, and
 //! fails with `context overflow` once the call's budget is spent. Nested entry points
 //! share the outermost budget.
@@ -21,14 +22,19 @@ pub(crate) const WORK_BUDGET: usize = 1 << 19;
 
 thread_local! {
     static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Whether [`spend_long`] has spent more than was left.
+    static OVERSPENT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn exceeded() -> JsonLdError {
+    JsonLdError::limit(crate::error::CONTEXT_WORK)
 }
 
 /// Spends `n` units of the current call's budget (a no-op outside any entry point).
 pub(crate) fn charge(n: usize) -> Result<(), JsonLdError> {
+    check()?;
     LEFT.with(|left| match left.get() {
-        Some(rem) if rem < n => Err(JsonLdError::limit(
-            "context processing exceeds the per-call work budget",
-        )),
+        Some(rem) if rem < n => Err(exceeded()),
         Some(rem) => {
             left.set(Some(rem - n));
             Ok(())
@@ -37,34 +43,79 @@ pub(crate) fn charge(n: usize) -> Result<(), JsonLdError> {
     })
 }
 
+/// Spends the units of `times` copies of `bytes` bytes of text. Only long texts count: the
+/// charge per term covers the others.
+pub(crate) fn charge_text(bytes: usize, times: usize) -> Result<(), JsonLdError> {
+    if bytes < 4096 {
+        return Ok(());
+    }
+    charge((bytes / 64).saturating_mul(times))
+}
+
+/// The units of an IRI of `len` bytes that is built, or resolved against. Only long ones
+/// count: a document can refer to one again and again in a few bytes each.
+fn long(len: usize) -> usize {
+    if len < 512 {
+        0
+    } else {
+        len / 16
+    }
+}
+
+/// Spends the units of a long IRI.
+pub(crate) fn charge_long(len: usize) -> Result<(), JsonLdError> {
+    charge(long(len))
+}
+
+/// Like [`charge_long`], for code that cannot fail: the next [`check`] or [`charge`] does.
+pub(crate) fn spend_long(len: usize) {
+    if long(len) > 0 && charge(long(len)).is_err() {
+        OVERSPENT.set(true);
+    }
+}
+
+/// Fails if [`spend_long`] has spent more than was left.
+pub(crate) fn check() -> Result<(), JsonLdError> {
+    if OVERSPENT.get() {
+        return Err(exceeded());
+    }
+    Ok(())
+}
+
 /// Runs `f` with a fresh budget, unless one is already running on this thread.
 pub(crate) fn with_budget<T>(f: impl FnOnce() -> T) -> T {
+    with_fresh_budget(WORK_BUDGET, f)
+}
+
+fn with_fresh_budget<T>(budget: usize, f: impl FnOnce() -> T) -> T {
     struct Disarm;
     impl Drop for Disarm {
         fn drop(&mut self) {
             LEFT.with(|left| left.set(None));
+            OVERSPENT.set(false);
         }
     }
     if LEFT.with(|left| left.get().is_some()) {
         return f();
     }
-    LEFT.with(|left| left.set(Some(WORK_BUDGET)));
+    LEFT.with(|left| left.set(Some(budget)));
     let _disarm = Disarm;
     f()
 }
 
-/// Restrict a conversion to its own allowance without replenishing an outer
-/// call's budget (a document loader can itself call the processor).
+/// Give a conversion its own allowance, without replenishing an outer call's budget (a
+/// document loader can itself call the processor).
 pub(crate) fn with_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(usize);
+    struct Restore(usize, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             LEFT.set(Some(remaining() + self.0));
+            OVERSPENT.set(self.1);
         }
     }
-    with_budget(|| {
+    with_fresh_budget(limit, || {
         let left = remaining();
-        let _restore = Restore(left.saturating_sub(limit));
+        let _restore = Restore(left.saturating_sub(limit), OVERSPENT.get());
         LEFT.set(Some(left.min(limit)));
         f()
     })
@@ -103,7 +154,7 @@ pub(crate) fn nest() -> Result<Nested, JsonLdError> {
     NESTING.with(|n| {
         let depth = n.get();
         if depth >= MAX_NESTING {
-            return Err(JsonLdError::limit("the document nests too deeply"));
+            return Err(JsonLdError::limit(crate::error::DOCUMENT_TOO_DEEP));
         }
         n.set(depth + 1);
         Ok(Nested(()))

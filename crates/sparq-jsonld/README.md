@@ -5,12 +5,10 @@ Expansion, Flattening, Compaction, Framing, and RDF conversion over JSON trees.
 It has zero mandatory dependencies and forbids unsafe code.
 
 The JSON-LD EARL report measures this crate's JSON-LD 1.1 API operations (expand,
-compact, flatten, frame, toRdf, fromRdf). `sparq-core`'s Graph JSON-LD ingest uses
-oxjsonld and is not what EARL measures. A separate non-EARL `TOTAL toRdf-ingest`
-ratchet runs the same toRdf manifest through Graph acceptance and oxjsonld dataset
-comparison: 429 passes, 38 failures, no skips (floor 429, failure ceiling 38).
-The native API toRdf lane has 454 passes, 11 failures and two skips including
-legacy 1.0-only entries; its 1.1 EARL subset passes 448 / 448.
+compact, flatten, frame, toRdf, fromRdf). `sparq-core`'s Graph loads a document held in
+memory through the same conversion, and each toRdf entry must load to the same dataset.
+The toRdf lane has 460 passes, 5 failures and two skips including legacy 1.0-only entries;
+its 1.1 EARL subset passes 448 / 448.
 
 [JSON-LD 1.1]: https://www.w3.org/TR/json-ld11/
 
@@ -56,6 +54,8 @@ expanded.write(&mut output);
   repeated indexes per item. Loader validation shares context work but has a separate
   payload. Exceeding a limit returns a diagnostic without a partial dataset.
   `to_rdf_sink` hands each quad to an `RdfSink` instead, in the sink's own terms.
+  `to_rdf_sink_str` reads a top-level array from its text one item at a time, and also the
+  `@graph` array of an object that has only a `@context` before it.
 
 ### Document loading
 

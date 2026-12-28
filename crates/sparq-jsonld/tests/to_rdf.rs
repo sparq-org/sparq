@@ -1,6 +1,6 @@
 use sparq_jsonld::from_rdf::RdfTerm;
-use sparq_jsonld::to_rdf::{to_rdf, to_rdf_sink, RdfSink, ToRdfLimits};
-use sparq_jsonld::{Json, JsonLdOptions, NoopLoader, RdfDirection};
+use sparq_jsonld::to_rdf::{to_rdf, to_rdf_sink, to_rdf_sink_str, RdfSink, ToRdfLimits};
+use sparq_jsonld::{DocumentLoader, Json, JsonLdError, JsonLdOptions, NoopLoader, RdfDirection};
 
 fn convert(text: &str) -> Vec<sparq_jsonld::from_rdf::RdfQuad> {
     to_rdf(
@@ -739,13 +739,13 @@ mod limits {
         let input = Json::Str("urn:doc".into());
         let opts = JsonLdOptions::default();
         let call = |limits| to_rdf_with_limits(&input, &opts, &loader, limits);
-        // Each application copies a context and defines one term.
+        // Each application applies one context and defines one term.
         let mut limits = ToRdfLimits {
-            max_context_work: 4,
+            max_context_work: 6,
             ..Default::default()
         };
         assert_eq!(call(limits).unwrap().len(), 1);
-        limits.max_context_work = 3;
+        limits.max_context_work = 5;
         overflow(call(limits).unwrap_err(), "work budget");
     }
 
@@ -873,17 +873,167 @@ impl RdfSink for Recorder {
     }
 }
 
-fn record(doc: &str) -> Vec<String> {
-    let mut sink = Recorder::default();
-    to_rdf_sink(
+/// Converts the text and its parsed tree, which must agree, and returns the calls made.
+fn try_record(
+    doc: &str,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+    limits: ToRdfLimits,
+) -> Result<Vec<String>, JsonLdError> {
+    let (mut tree, mut text) = (Recorder::default(), Recorder::default());
+    let from_tree = to_rdf_sink(
         &Json::parse(doc).unwrap(),
-        &JsonLdOptions::default(),
-        &NoopLoader,
-        ToRdfLimits::default(),
-        &mut sink,
-    )
-    .unwrap();
-    sink.quads
+        options,
+        loader,
+        limits,
+        &mut tree,
+    );
+    let from_text = to_rdf_sink_str(doc, options, loader, limits, &mut text);
+    assert_eq!(
+        from_text.as_ref().map_err(JsonLdError::code),
+        from_tree.as_ref().map_err(JsonLdError::code),
+        "{doc}"
+    );
+    from_text?;
+    assert_eq!(text.quads, tree.quads, "{doc}");
+    Ok(text.quads)
+}
+
+fn record(doc: &str) -> Vec<String> {
+    let limits = ToRdfLimits::default();
+    try_record(doc, &JsonLdOptions::default(), &NoopLoader, limits).unwrap_or_else(|e| panic!("{doc}: {e}"))
+}
+
+#[test]
+fn a_top_level_array_converts_item_by_item() {
+    for (doc, quads) in [
+        ("[]", 0),
+        (" [ ] ", 0),
+        (r#"[1, "http://ex/a", null, [], {}, {"@value":1}]"#, 0),
+        (r#"[{"@id":"_:a","urn:p":1}, [{"@id":"_:a","urn:p":{}}], {"urn:p":2}]"#, 3),
+        // Only a document that is one such object is its default graph.
+        (r#"{"@graph":[{"urn:p":1}]}"#, 1),
+        (r#"[{"@graph":[{"urn:p":1}]}]"#, 1),
+        // A context belongs to its own item.
+        (r#"[{"@context":{"p":"urn:p"},"p":1},{"p":2}]"#, 1),
+    ] {
+        assert_eq!(record(doc).len(), quads, "{doc}");
+    }
+    assert!(record(r#"[{"@graph":[{"urn:p":1}]}]"#)[0].ends_with(" fresh1"));
+
+    // The base and the expansion context reach every item.
+    let mut options = JsonLdOptions::default();
+    options.base = Some("http://ex/dir/".into());
+    options.expand_context = Some(Json::parse(r#"{"p":"urn:p"}"#).unwrap());
+    let doc = r#"[{"@id":"a","p":1},{"@id":"b","p":1}]"#;
+    let quads = try_record(doc, &options, &NoopLoader, ToRdfLimits::default()).unwrap();
+    assert_eq!(quads[1], "<http://ex/dir/b> <urn:p> '1'^^integer default");
+}
+
+#[test]
+fn a_graph_after_its_context_converts_item_by_item() {
+    let two = r#"[{"@id":"_:a","p":1},{"@id":"_:a","p":{"p":"x"}}]"#;
+    for (context, graph, quads) in [
+        (r#"{"p":"urn:p"}"#, two, 3),
+        (r#" {"p":"urn:p"} "#, " [ ] ", 0),
+        ("null", two, 0),
+        (r#"[{"}],\\\"{[":"urn:p"},null,{"p":"urn:p"}]"#, two, 3),
+        (r#"{"@vocab":"urn:"}"#, r#"[1,"a",null,[],{},{"@id":"urn:s"},[{"p":2},{"@value":"]"}]]"#, 1),
+        (r#"{"p":"urn:p","g":"@graph"}"#, r#"[{"g":[{"p":1}]},{"@id":"urn:g","g":[{"p":1}]}]"#, 2),
+        // A context that does not propagate leaves the nodes in the graph.
+        (r#"{"@propagate":false,"p":"urn:p"}"#, two, 0),
+        (r#"{"p":"urn:p"}"#, r#"{"p":1}"#, 1),
+        (r#"{"p":"urn:p"}"#, "3", 0),
+    ] {
+        for doc in [
+            format!(r#"{{"@context":{context},"@graph":{graph}}}"#),
+            format!(r#" {{ "@context" : {context} , "@graph" : {graph} }} "#),
+            format!(r#"{{"@graph":{graph},"@context":{context}}}"#),
+        ] {
+            assert_eq!(record(&doc).len(), quads, "{doc}");
+        }
+    }
+    // More members, or a second one with the same key, make it another document.
+    for (rest, quads) in [
+        (r#""@id":"urn:g""#, ["_:a <urn:p> '1'^^integer <urn:g>"]),
+        (r#""@graph":[{"@id":"_:b","p":1}]"#, ["_:b <urn:p> '1'^^integer default"]),
+        (r#""@context":{"p":"urn:q"}"#, ["_:a <urn:q> '1'^^integer default"]),
+    ] {
+        let doc = format!(r#"{{"@context":{{"p":"urn:p"}},"@graph":[{{"@id":"_:a","p":1}}],{rest}}}"#);
+        assert_eq!(record(&doc), quads, "{doc}");
+    }
+
+    let (options, default) = (JsonLdOptions::default(), ToRdfLimits::default());
+    let refused = |context: &str, graph: &str, limits| {
+        let doc = format!(r#"{{"@context":{context},"@graph":{graph}}}"#);
+        try_record(&doc, &options, &NoopLoader, limits).is_err()
+    };
+    assert!(refused(r#"{"p":1}"#, two, default));
+    assert!(refused(r#""urn:not-loaded""#, two, default));
+    assert!(refused("{}", r#"[{"@id":"urn:a","@index":"x"},{"@id":"urn:a","@index":"y"}]"#, default));
+    // The object and its array are levels of their own.
+    let limits = ToRdfLimits { max_depth: 3, ..default };
+    assert!(!refused("{}", r#"[{"urn:p":1}]"#, limits));
+    assert!(refused("{}", r#"[{"urn:p":[1]}]"#, limits));
+    assert!(refused(r#"{"p":{"@id":"urn:p","@context":{"q":{}}}}"#, "[]", limits));
+}
+
+#[test]
+fn items_of_an_array_share_the_limits_and_the_index_check() {
+    let options = JsonLdOptions::default();
+    let default = ToRdfLimits::default();
+    let array = |item: &str, n| format!("[{}]", vec![item; n].join(","));
+    let refused = |doc: &str, limits| try_record(doc, &options, &NoopLoader, limits).is_err();
+
+    let quad = r#"{"@id":"urn:s","urn:p":1}"#;
+    for (limits, fits) in [
+        (ToRdfLimits { max_quads: 8, ..default }, 8),
+        (ToRdfLimits { max_bytes: 400, ..default }, 4),
+    ] {
+        assert!(!refused(&array(quad, fits), limits));
+        assert!(refused(&array(quad, 200), limits));
+    }
+    let with_context = r#"{"@context":{"a":"urn:a","b":"urn:b"},"a":1}"#;
+    let limits = ToRdfLimits { max_context_work: 100, ..default };
+    assert!(!refused(&array(with_context, 2), limits));
+    assert!(refused(&array(with_context, 200), limits));
+    // The array is a level of its own.
+    let limits = ToRdfLimits { max_depth: 2, ..default };
+    assert!(!refused(&array(quad, 2), limits));
+    assert!(refused(&array(r#"{"urn:p":[1]}"#, 2), limits));
+
+    assert!(refused(r#"[{"@id":"urn:a","@index":"x"},{"@id":"urn:a","@index":"y"}]"#, default));
+}
+
+#[test]
+fn malformed_text_has_the_whole_parsers_error() {
+    let quad = r#"{"@id":"urn:s","urn:p":1}"#;
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    let deep_graph = format!(r#"{{"@context":{{}},"@graph":{deep}}}"#);
+    let graph = |rest: &str| format!(r#"{{"@context":{{}},"@graph":{rest}"#);
+    let graphs = ["", "[", "[1", "[1}", "[1]", "[1]]", "[1]}}", "[1}]", "[1,]}", "[1 2]}", "[,]}", "[1]} x", "[\"}"]
+        .map(graph);
+    let arrays = ["", "[", "[,]", "[1,]", "[1 2]", "[1", "[1]]", "[1] x", "[] ]", "[1}", "{", &deep, &deep_graph];
+    let contexts = [r#"{"@context":{,"@graph":[1]}"#, r#"{"@context":x,"@graph":[1]}"#, r#"{"@context":,"@graph":[1]}"#,
+        r#"{"@context":nullx,"@graph":[1]}"#, r#"{"@context":null"a","@graph":[1]}"#, r#"{"@context":null{,"@graph":[1]}"#,
+        r#"{"@context":1-,"@graph":[1]}"#, r#"{"@context":{"a":1},"@graph":[{"@id":"urn:s","p":1},]}"#];
+    for text in arrays.into_iter().chain(contexts).chain(graphs.iter().map(String::as_str)) {
+        for doc in [text.to_string(), text.replacen('1', quad, 1)] {
+            let whole = Json::parse(&doc).unwrap_err();
+            let mut sink = Recorder::default();
+            let limits = ToRdfLimits::for_input_len(doc.len());
+            let options = JsonLdOptions::default();
+            let error = to_rdf_sink_str(&doc, &options, &NoopLoader, limits, &mut sink).unwrap_err();
+            let expected = match error.limit_message() {
+                Some(limit) => {
+                    assert!(doc.contains(&deep), "{doc}: {limit}");
+                    whole.message.clone()
+                }
+                None => whole.to_string(),
+            };
+            assert!(error.to_string().ends_with(&expected), "{doc}: {error} / {whole}");
+        }
+    }
 }
 
 #[test]

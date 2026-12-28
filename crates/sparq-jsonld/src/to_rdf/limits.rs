@@ -1,6 +1,9 @@
 use super::{budget, DocumentLoader, Json, JsonLdError, JsonLdOptions};
+use crate::json::ArrayItems;
+use crate::loader::LoadedContext;
 use crate::RemoteDocument;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 /// Per-conversion ceilings. Context processing also shares the processor's fixed
 /// work and recursion budgets, including imported and property-scoped contexts.
@@ -8,12 +11,14 @@ use std::cell::Cell;
 pub struct ToRdfLimits {
     /// Input container depth, capped at the processor ceiling even for hand-built trees.
     pub max_depth: usize,
-    /// Context processing work (term definitions and copies), capped at the
-    /// shared processor budget. Reusing a context replays its original cost.
+    /// Context processing work: term definitions, copies of a term table, and long IRIs that
+    /// contexts build or references resolve to. A context that several nodes apply to the same
+    /// active context counts once, while the conversion remembers it. A conversion that a
+    /// document loader runs shares what is left of the outer call's budget.
     pub max_context_work: usize,
     /// Separate ceilings for input, expanded JSON, and RDF term payloads.
     /// JSON charges one unit per value plus key and scalar bytes. Input includes
-    /// the expansion context, base and raw loader response bodies.
+    /// the expansion context, base and raw loader response bodies, each URL once.
     pub max_bytes: usize,
     /// Emitted quads, including list and compound-literal triples. One that the document states
     /// repeatedly can count, here and in `max_bytes`, each time.
@@ -31,10 +36,28 @@ impl Default for ToRdfLimits {
     }
 }
 
+impl ToRdfLimits {
+    /// Limits for loading a document of `len` bytes, however large, into a sink that
+    /// [interns](super::RdfSink::INTERNS) its terms. They grow with it, and no smaller document
+    /// gets less than the defaults allow. So they refuse none for its size alone, but still one
+    /// whose contexts expand it far beyond that, or that applies a large context, or the scoped
+    /// contexts of its terms, in very many different ways. Nesting is limited only by the
+    /// processor's ceiling.
+    pub fn for_input_len(len: usize) -> Self {
+        let default = Self::default();
+        Self {
+            max_depth: usize::MAX,
+            max_context_work: default.max_context_work.max(len.saturating_mul(4)),
+            max_bytes: default.max_bytes.max(len.saturating_mul(64)),
+            max_quads: usize::MAX,
+        }
+    }
+}
+
 pub(super) fn charge(left: &mut usize, n: usize) -> Result<(), JsonLdError> {
     *left = left
         .checked_sub(n)
-        .ok_or_else(|| JsonLdError::limit("toRdf size limit exceeded"))?;
+        .ok_or_else(|| JsonLdError::limit(crate::error::TO_RDF_SIZE))?;
     Ok(())
 }
 
@@ -46,7 +69,7 @@ pub(super) fn check_tree(value: &Json, depth: usize, left: &mut usize) -> Result
     }
     let depth = depth
         .checked_sub(1)
-        .ok_or_else(|| JsonLdError::limit("toRdf depth limit exceeded"))?;
+        .ok_or_else(|| JsonLdError::limit(crate::error::TO_RDF_DEPTH))?;
     match value {
         Json::Arr(items) => {
             for item in items {
@@ -126,6 +149,29 @@ pub(crate) fn materialize_value(value: &Json) -> Result<(), JsonLdError> {
 struct MeteredLoader<'a> {
     inner: &'a dyn DocumentLoader,
     left: Cell<usize>,
+    /// The bytes charged for each URL, which counts once.
+    charged: RefCell<BTreeMap<String, usize>>,
+    contexts: RefCell<KeptContexts>,
+}
+
+/// The contexts loaded so far, by URL and whether one was imported.
+#[derive(Default)]
+struct KeptContexts {
+    entries: BTreeMap<(String, bool), LoadedContext>,
+    bytes: usize,
+}
+
+/// The bytes of loaded contexts that one conversion keeps. Above it, it starts again from empty.
+const MAX_CONTEXTS: usize = 64 << 20;
+
+impl MeteredLoader<'_> {
+    /// Charges a part of the document to the ceiling that loaded documents share with it.
+    fn check_input(&self, value: &Json, depth: usize) -> Result<(), JsonLdError> {
+        let mut left = self.left.get();
+        check_tree(value, depth, &mut left)?;
+        self.left.set(left);
+        Ok(())
+    }
 }
 
 impl DocumentLoader for MeteredLoader<'_> {
@@ -141,9 +187,33 @@ impl DocumentLoader for MeteredLoader<'_> {
             error
         })?;
         let mut left = self.left.get();
-        charge(&mut left, response.document.len())?;
+        let mut charged = self.charged.borrow_mut();
+        let charged = charged.entry(url.to_string()).or_default();
+        if *charged > 0 {
+            budget::charge(response.document.len() / 64)?;
+        }
+        charge(&mut left, response.document.len().saturating_sub(*charged))?;
+        *charged = response.document.len().max(*charged);
         self.left.set(left);
         Ok(response)
+    }
+
+    fn load_context(&self, url: &str, import: bool) -> Result<LoadedContext, JsonLdError> {
+        let key = (url.to_string(), import);
+        if let Some(loaded) = self.contexts.borrow().entries.get(&key) {
+            return Ok(loaded.clone());
+        }
+        let loaded = crate::context::process::load_context(self, url, import)?;
+        let bytes = loaded.context.held();
+        if bytes <= MAX_CONTEXTS {
+            let mut kept = self.contexts.borrow_mut();
+            if kept.bytes + bytes > MAX_CONTEXTS {
+                *kept = Default::default();
+            }
+            kept.bytes += bytes;
+            kept.entries.insert(key, loaded.clone());
+        }
+        Ok(loaded)
     }
 }
 
@@ -154,9 +224,51 @@ impl ToRdfLimits {
         options: &JsonLdOptions,
         loader: &dyn DocumentLoader,
     ) -> Result<Json, JsonLdError> {
+        self.metered(options, loader, |depth, loader| {
+            loader.check_input(input, depth)?;
+            crate::expand(input, options, loader)
+        })
+    }
+
+    /// Expands and converts the items one at a time, under the limits that the whole document
+    /// has.
+    pub(super) fn expand_items(
+        self,
+        items: &mut ArrayItems<'_>,
+        options: &JsonLdOptions,
+        loader: &dyn DocumentLoader,
+        mut each: impl FnMut(Json) -> Result<(), JsonLdError>,
+    ) -> Result<(), JsonLdError> {
+        let mut expanded_left = self.max_bytes;
+        let context = items.context.take();
+        self.metered(options, loader, |depth, loader| {
+            let mut depth = depth.saturating_sub(1);
+            if let Some(context) = &context {
+                loader.check_input(context, depth)?;
+                depth = depth.saturating_sub(1);
+            }
+            let next = || {
+                let item = items.next().map_err(super::invalid_json)?;
+                if let Some(item) = &item {
+                    loader.check_input(item, depth)?;
+                }
+                Ok(item)
+            };
+            crate::expand::expand_items(options, loader, context.as_ref(), next, |item| {
+                check_tree(&item, crate::json::MAX_DEPTH, &mut expanded_left)?;
+                each(item)
+            })
+        })
+    }
+
+    fn metered<T>(
+        self,
+        options: &JsonLdOptions,
+        loader: &dyn DocumentLoader,
+        expand: impl FnOnce(usize, &MeteredLoader<'_>) -> Result<T, JsonLdError>,
+    ) -> Result<T, JsonLdError> {
         let depth = self.max_depth.min(budget::MAX_NESTING);
         let mut left = self.max_bytes;
-        check_tree(input, depth, &mut left)?;
         if let Some(context) = &options.expand_context {
             check_tree(context, depth, &mut left)?;
         }
@@ -166,6 +278,8 @@ impl ToRdfLimits {
         let loader = MeteredLoader {
             inner: loader,
             left: Cell::new(left),
+            charged: RefCell::default(),
+            contexts: RefCell::default(),
         };
         let state = Expansion {
             depth,
@@ -173,7 +287,7 @@ impl ToRdfLimits {
         };
         with_expansion(Some(state), || {
             budget::with_work_limit(self.max_context_work, || {
-                crate::expand(input, options, &loader)
+                expand(depth, &loader)
             })
         })
     }

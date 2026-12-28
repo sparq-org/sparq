@@ -9,10 +9,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use super::process::{create_term_definition, Env};
+use super::process::{create_term_definition, Env, LocalContext};
 use super::{has_keyword_form, is_keyword, ActiveContext};
 use crate::error::JsonLdError;
-use crate::json::Json;
 
 /// True iff `s` is a blank node identifier (`_:` prefix).
 pub(crate) fn is_blank_node(s: &str) -> bool {
@@ -375,7 +374,13 @@ impl ActiveContext {
 
     /// Whether `key` expands to `keyword`, as an entry of a map does.
     pub(crate) fn key_is(&self, key: &str, keyword: &str) -> bool {
-        self.expand_key(key).as_deref() == Some(keyword)
+        // No other key does, since neither a vocabulary mapping nor a prefix starts with `@`.
+        // Building its IRI to find that out could cost much more than reading the key.
+        if is_keyword(key) {
+            return key == keyword;
+        }
+        let def = self.term_definitions.get(key);
+        def.is_some_and(|def| def.iri.as_deref() == Some(keyword))
     }
 
     /// IRI expansion of a map entry's key: vocabulary-relative.
@@ -433,6 +438,7 @@ impl ActiveContext {
                     if let Some(pdef) = self.term_definitions.get(prefix) {
                         if pdef.prefix {
                             if let Some(piri) = &pdef.iri {
+                                spend_iri(piri);
                                 return Some(Cow::Owned(format!("{}{}", piri, suffix)));
                             }
                         }
@@ -445,17 +451,27 @@ impl ActiveContext {
         // step 7: a vocabulary reference with a `@vocab` mapping.
         if vocab {
             if let Some(vocab_iri) = &self.vocabulary_mapping {
+                spend_iri(vocab_iri);
                 return Some(Cow::Owned(format!("{}{}", vocab_iri, value)));
             }
         }
         // step 8: a document-relative reference resolved against the base IRI.
         if document_relative {
             if let Some(base) = &self.base_iri {
+                spend_iri(base);
                 return Some(Cow::Owned(resolve_iri(base, value)));
             }
         }
         // step 9: return unchanged.
         Some(Cow::Borrowed(value))
+    }
+}
+
+/// Counts a long IRI that a short reference builds on. Only conversions do so: the other
+/// entry points have one budget for documents of every size.
+fn spend_iri(iri: &str) {
+    if crate::to_rdf::limits::active() {
+        super::budget::spend_long(iri.len());
     }
 }
 
@@ -469,7 +485,7 @@ pub(crate) fn expand_iri_in_context(
     value: &str,
     document_relative: bool,
     vocab: bool,
-    local: &Json,
+    local: &LocalContext<'_>,
     defined: &mut BTreeMap<String, bool>,
     env: &mut Env,
 ) -> Result<Option<String>, JsonLdError> {
@@ -500,7 +516,7 @@ pub(crate) fn expand_iri_in_context(
 fn ensure_defined(
     active: &mut ActiveContext,
     term: &str,
-    local: &Json,
+    local: &LocalContext<'_>,
     defined: &mut BTreeMap<String, bool>,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
@@ -555,25 +571,25 @@ fn split_uri(input: &str) -> UriRef<'_> {
 
 /// Removes `.` and `..` complete path segments (RFC 3986 §5.2.4).
 fn remove_dot_segments(path: &str) -> String {
-    let mut input = path.to_string();
-    let mut output = String::new();
+    let mut input = path;
+    let mut output = String::with_capacity(path.len());
     while !input.is_empty() {
         if let Some(r) = input.strip_prefix("../") {
-            input = r.to_string();
+            input = r;
         } else if let Some(r) = input.strip_prefix("./") {
-            input = r.to_string();
-        } else if let Some(r) = input.strip_prefix("/./") {
-            input = format!("/{}", r);
+            input = r;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
         } else if input == "/." {
-            input = "/".to_string();
-        } else if let Some(r) = input.strip_prefix("/../") {
-            input = format!("/{}", r);
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
             remove_last_segment(&mut output);
         } else if input == "/.." {
-            input = "/".to_string();
+            input = "/";
             remove_last_segment(&mut output);
         } else if input == "." || input == ".." {
-            input.clear();
+            input = "";
         } else {
             let start = usize::from(input.starts_with('/'));
             let next = match input[start..].find('/') {
@@ -581,7 +597,7 @@ fn remove_dot_segments(path: &str) -> String {
                 None => input.len(),
             };
             output.push_str(&input[..next]);
-            input = input[next..].to_string();
+            input = &input[next..];
         }
     }
     output

@@ -9,14 +9,16 @@
 //! Spec: <https://www.w3.org/TR/json-ld11-api/#context-processing-algorithm> and
 //! <https://www.w3.org/TR/json-ld11-api/#create-term-definition>.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::iri::{expand_iri_in_context, is_absolute_iri, is_blank_node, resolve_iri};
-use super::{has_keyword_form, is_keyword, ActiveContext, Direction, Override, TermDefinition};
+use super::{has_keyword_form, is_keyword, ActiveContext, Direction, Override, ScopedContext, TermDefinition};
 use crate::cache::Lru;
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
+use crate::fx::FxMap;
 use crate::json::Json;
-use crate::loader::DocumentLoader;
+use crate::loader::{DocumentLoader, LoadedContext};
 use crate::options::{JsonLdOptions, ProcessingMode};
 use crate::to_rdf::limits;
 
@@ -35,6 +37,66 @@ fn context_error(code: E, error: JsonLdError) -> JsonLdError {
         JsonLdError::new(code)
     } else {
         JsonLdError::with_detail(code, error.to_string())
+    }
+}
+
+/// Loads the context document at `url`. That of an `@import` is always read as JSON.
+pub(crate) fn load_context(
+    loader: &(impl DocumentLoader + ?Sized),
+    url: &str,
+    import: bool,
+) -> Result<LoadedContext, JsonLdError> {
+    let doc = loader
+        .load_document(url)
+        .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
+    let invalid = |e: &dyn std::fmt::Display| {
+        JsonLdError::with_detail(E::InvalidRemoteContext, format!("<{url}>: {e}"))
+    };
+    let (parsed, document_url) = if import {
+        let parsed = Json::parse(&doc.document)
+            .map_err(|e| invalid(&e))?;
+        limits::check_loaded(&parsed)?;
+        (parsed, doc.document_url)
+    } else {
+        let (parsed, doc) = crate::loader::parse_document(doc, url, &JsonLdOptions::default())
+            .map_err(|e| match limits::active() && e.is_limit {
+                true => e,
+                false => invalid(&e),
+            })?;
+        (parsed, doc.document_url)
+    };
+    let context = match parsed {
+        Json::Obj(members) => members.into_iter().find(|(name, _)| name == "@context"),
+        _ => None,
+    };
+    let (_, context) = context.ok_or_else(|| JsonLdError::new(E::InvalidRemoteContext))?;
+    Ok(LoadedContext { context: std::sync::Arc::new(context), document_url })
+}
+
+/// The members of the context definition being processed, whose terms refer to each other.
+pub(crate) struct LocalContext<'a> {
+    context: &'a Json,
+    /// By key, if there are too many to scan.
+    index: Option<FxMap<&'a str, &'a Json>>,
+}
+
+impl<'a> LocalContext<'a> {
+    fn new(context: &'a Json) -> Self {
+        let index = match context {
+            Json::Obj(members) if members.len() > 16 => {
+                // The first of two members of the same name counts, as in `Json::get`.
+                Some(members.iter().rev().map(|(k, v)| (k.as_str(), v)).collect())
+            }
+            _ => None,
+        };
+        Self { context, index }
+    }
+
+    pub(crate) fn get(&self, term: &str) -> Option<&'a Json> {
+        match &self.index {
+            Some(index) => index.get(term).copied(),
+            None => self.context.get(term),
+        }
     }
 }
 
@@ -101,7 +163,7 @@ impl ActiveContext {
         let result = result?;
         if cacheable {
             PROCESSED_CACHE.with(|cache| {
-                cache.borrow_mut().insert(ProcessedContext {
+                let entry = ProcessedContext {
                     depth,
                     base: self.base_iri.clone(),
                     base_url: base_url.map(str::to_string),
@@ -109,7 +171,8 @@ impl ActiveContext {
                     work,
                     local: local_context.clone(),
                     result: result.clone(),
-                });
+                };
+                cache.borrow_mut().insert(entry, local_context.size() + result.size());
             });
         }
         Ok(result)
@@ -190,8 +253,10 @@ pub(crate) fn process_inner(
 ) -> Result<ActiveContext, JsonLdError> {
     // Recurses for remote contexts, @import and nested scoped contexts.
     let _nested = super::budget::nest()?;
-    // step 1: result is a copy of the input active context.
-    super::budget::charge(active.term_count() + 1)?;
+    // step 1: result is a copy of the input active context, sharing its term table until one
+    // of them changes.
+    super::budget::charge(1)?;
+    super::budget::charge_text(active.defaults_size() + local_context.size(), 1)?;
     let mut result = active.clone();
 
     // step 2: a top-level @propagate overrides the inherited value.
@@ -203,27 +268,30 @@ pub(crate) fn process_inner(
 
     // step 3: when not propagating, remember the input context to revert to.
     if !propagate && result.previous_context.is_none() {
-        super::budget::charge(active.term_count() + 1)?;
-        result.previous_context = Some(std::sync::Arc::new(active.clone()));
+        super::budget::charge_text(active.defaults_size(), 1)?;
+        result.set_previous(active.clone())?;
     }
 
     // step 4: normalise to an array of contexts.
-    let contexts: Vec<Json> = match local_context {
-        Json::Arr(items) => items.clone(),
-        other => vec![other.clone()],
+    let contexts = match local_context {
+        Json::Arr(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
     };
 
+    super::budget::charge(contexts.len() / 4)?;
+
     // step 5: fold each context in turn.
-    for context in &contexts {
+    for context in contexts {
         // 5.1: a null context resets the active context.
         if context.is_null() {
+            super::budget::charge(result.term_count() / 8)?;
             if !override_protected && result.has_protected_terms() {
                 return Err(JsonLdError::new(E::InvalidContextNullification));
             }
             let mut fresh = ActiveContext::new(active.original_base_url.as_deref());
             if !propagate {
-                super::budget::charge(result.term_count() + 1)?;
-                fresh.previous_context = Some(std::sync::Arc::new(result.clone()));
+                super::budget::charge_text(result.defaults_size(), 1)?;
+                fresh.set_previous(result)?;
             }
             result = fresh;
             continue;
@@ -245,17 +313,7 @@ pub(crate) fn process_inner(
             }
             env.remote_contexts.push(resolved.clone());
             // 5.2.5: dereference through the loader (deny-by-default).
-            let doc = env
-                .loader
-                .load_document(&resolved)
-                .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
-            let (parsed, doc) =
-                crate::loader::parse_document(doc, &resolved, &JsonLdOptions::default())
-                    .map_err(|e| context_error(E::InvalidRemoteContext, e))?;
-            let loaded_ctx = match parsed.get("@context") {
-                Some(c) => c.clone(),
-                None => return Err(JsonLdError::new(E::InvalidRemoteContext)),
-            };
+            let loaded = env.loader.load_context(&resolved, false)?;
             // 5.2.7: recurse using the retrieved document URL as the base. `remote_contexts`
             // behaves as a properly-scoped stack: `resolved` is visible to the recursion
             // (so nested self-references are detected and the recursion's own `@base` is
@@ -264,9 +322,9 @@ pub(crate) fn process_inner(
             // `remote contexts` copy semantics).
             let saved_base = env.base_url.take();
             let saved_validate = env.validate_scoped;
-            env.base_url = Some(doc.document_url.clone());
+            env.base_url = Some(loaded.document_url);
             env.validate_scoped = false;
-            let recursed = process_inner(&result, &loaded_ctx, override_protected, propagate, env);
+            let recursed = process_inner(&result, &loaded.context, override_protected, propagate, env);
             env.base_url = saved_base;
             env.validate_scoped = saved_validate;
             env.remote_contexts.pop();
@@ -302,21 +360,15 @@ pub(crate) fn process_inner(
                 Some(b) => resolve_iri(b, imp_iri),
                 None => imp_iri.clone(),
             };
-            let doc = env
-                .loader
-                .load_document(&resolved)
-                .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
-            let parsed = Json::parse(&doc.document)
-                .map_err(|e| JsonLdError::with_detail(E::InvalidRemoteContext, e.to_string()))?;
-            limits::check_loaded(&parsed)?;
-            let import_members = match parsed.get("@context") {
-                Some(Json::Obj(m)) => m.clone(),
-                _ => return Err(JsonLdError::new(E::InvalidRemoteContext)),
+            let loaded = env.loader.load_context(&resolved, true)?;
+            let Json::Obj(import_members) = &*loaded.context else {
+                return Err(JsonLdError::new(E::InvalidRemoteContext));
             };
             if import_members.iter().any(|(k, _)| k == "@import") {
                 return Err(JsonLdError::new(E::InvalidContextEntry));
             }
-            merged = merge_import(&import_members, context);
+            super::budget::charge_text(loaded.context.copy_size(), 1)?;
+            merged = merge_import(import_members, context);
             &merged
         } else {
             context
@@ -331,6 +383,7 @@ pub(crate) fn process_inner(
                     if is_absolute_iri(s) {
                         result.base_iri = Some(s.clone());
                     } else if let Some(cur) = result.base_iri.clone() {
+                        super::budget::charge_long(cur.len())?;
                         result.base_iri = Some(resolve_iri(&cur, s));
                     } else {
                         return Err(JsonLdError::new(E::InvalidBaseIri));
@@ -346,6 +399,7 @@ pub(crate) fn process_inner(
             if v.is_null() {
                 result.vocabulary_mapping = None;
             } else if let Json::Str(s) = v {
+                super::budget::charge_long(result.iris_size())?;
                 // sq-gzsky — §4.1.2 step 5.8 tests the RAW value: "if value is
                 // neither an IRI nor a blank node identifier, an invalid vocab mapping
                 // error". A RELATIVE reference (including the empty string) resolved
@@ -411,14 +465,22 @@ pub(crate) fn process_inner(
             None => false,
         };
         let mut defined: BTreeMap<String, bool> = BTreeMap::new();
+        let local = LocalContext::new(context);
         if let Json::Obj(members) = context {
+            // The first change copies a term table that another context shares.
+            if std::sync::Arc::strong_count(&result.term_definitions) > 1
+                && members.iter().any(|(key, _)| !is_context_keyword(key))
+            {
+                super::budget::charge(result.term_count())?;
+                super::budget::charge_text(result.size(), 1)?;
+            }
             for (key, _) in members {
                 if is_context_keyword(key) {
                     continue;
                 }
                 create_term_definition(
                     &mut result,
-                    context,
+                    &local,
                     key,
                     &mut defined,
                     protected,
@@ -443,16 +505,19 @@ fn is_context_keyword(key: &str) -> bool {
 /// Merges an imported context under the local one: the imported entries provide defaults,
 /// which the local context's entries override (`@import` itself is dropped).
 fn merge_import(import_members: &[(String, Json)], context: &Json) -> Json {
-    let mut merged = Json::Obj(import_members.to_vec());
+    let mut merged = import_members.to_vec();
     if let Json::Obj(members) = context {
+        let positions: FxMap<_, _> =
+            import_members.iter().enumerate().map(|(i, (k, _))| (k, i)).collect();
         for (k, v) in members {
-            if k == "@import" {
-                continue;
+            match positions.get(k) {
+                _ if k == "@import" => {}
+                Some(&i) => merged[i].1 = v.clone(),
+                None => merged.push((k.clone(), v.clone())),
             }
-            merged.set(k, v.clone());
         }
     }
-    merged
+    Json::Obj(merged)
 }
 
 /// The **Create Term Definition** algorithm (JSON-LD 1.1 API §4.2.2). Builds (or validates)
@@ -460,7 +525,7 @@ fn merge_import(import_members: &[(String, Json)], context: &Json) -> Json {
 /// in `defined` (guarding against cyclic references).
 pub(crate) fn create_term_definition(
     active: &mut ActiveContext,
-    local: &Json,
+    local: &LocalContext<'_>,
     term: &str,
     defined: &mut BTreeMap<String, bool>,
     protected: bool,
@@ -483,8 +548,9 @@ pub(crate) fn create_term_definition(
     }
     defined.insert(term.to_string(), false);
 
-    // step 3: the raw value for this term (a missing key defaults to null).
-    let raw = local.get(term).cloned().unwrap_or_else(Json::null);
+    // step 3: the raw value for this term (a missing key defaults to null). Not copied, since
+    // a scoped context in it can hold another, and so on.
+    let raw = local.get(term).map_or_else(|| Cow::Owned(Json::null()), Cow::Borrowed);
 
     // steps 4/5: keyword handling.
     if term == "@type" {
@@ -492,7 +558,7 @@ pub(crate) fn create_term_definition(
             return Err(JsonLdError::new(E::KeywordRedefinition));
         }
         // Redefining @type is allowed only with @container: @set and/or @protected.
-        let ok = match &raw {
+        let ok = match &*raw {
             Json::Obj(members) => {
                 !members.is_empty()
                     && members.iter().all(|(k, v)| {
@@ -517,13 +583,15 @@ pub(crate) fn create_term_definition(
     let previous_definition = active.term_definitions_mut().remove(term);
 
     // steps 7–9: normalise the value to a map and record whether it was a simple term.
-    let (value, simple_term) = match &raw {
+    let (value, simple_term) = match &*raw {
         Json::Str(s) => (
-            Json::Obj(vec![("@id".to_string(), Json::Str(s.clone()))]),
+            Cow::Owned(Json::Obj(vec![("@id".to_string(), Json::Str(s.clone()))])),
             true,
         ),
-        Json::Obj(_) => (raw.clone(), false),
-        j if j.is_null() => (Json::Obj(vec![("@id".to_string(), Json::null())]), false),
+        map @ Json::Obj(_) => (Cow::Borrowed(map), false),
+        j if j.is_null() => {
+            (Cow::Owned(Json::Obj(vec![("@id".to_string(), Json::null())])), false)
+        }
         _ => return Err(JsonLdError::new(E::InvalidTermDefinition)),
     };
 
@@ -659,7 +727,7 @@ pub(crate) fn create_term_definition(
 /// keyword, or a term expanded against `@vocab`.
 fn derive_iri(
     active: &mut ActiveContext,
-    local: &Json,
+    local: &LocalContext<'_>,
     term: &str,
     defined: &mut BTreeMap<String, bool>,
     env: &mut Env,
@@ -703,7 +771,7 @@ fn derive_iri(
 #[allow(clippy::too_many_arguments)]
 fn create_reverse_definition(
     active: &mut ActiveContext,
-    local: &Json,
+    local: &LocalContext<'_>,
     term: &str,
     defined: &mut BTreeMap<String, bool>,
     env: &mut Env,
@@ -753,6 +821,7 @@ fn create_reverse_definition(
         def.index = Some(is);
     }
     def.reverse = true;
+    super::budget::charge_long(def.text_len())?;
     active.term_definitions_mut().insert(term.to_string(), def);
     defined.insert(term.to_string(), true);
     Ok(())
@@ -764,7 +833,7 @@ fn create_reverse_definition(
 #[allow(clippy::too_many_arguments)]
 fn finish_definition(
     active: &mut ActiveContext,
-    local: &Json,
+    local: &LocalContext<'_>,
     term: &str,
     defined: &mut BTreeMap<String, bool>,
     override_protected: bool,
@@ -815,7 +884,8 @@ fn finish_definition(
         let validated = process_inner(active, ctx, true, true, env);
         env.validate_scoped = saved_validate;
         validated.map_err(|error| context_error(E::InvalidScopedContext, error))?;
-        def.context = Some(ctx.clone());
+        super::budget::charge_text(ctx.copy_size(), 1)?;
+        def.context = Some(std::sync::Arc::new(ScopedContext::new(ctx.clone())));
         def.base_url = env.base_url.clone();
     }
 
@@ -907,6 +977,7 @@ fn finish_definition(
         }
     }
 
+    super::budget::charge_long(def.text_len())?;
     active.term_definitions_mut().insert(term.to_string(), def);
     defined.insert(term.to_string(), true);
     Ok(())
@@ -992,6 +1063,24 @@ fn as_bool(j: &Json) -> Option<bool> {
 }
 
 #[cfg(test)]
+mod previous_tests {
+    use super::*;
+    use crate::NoopLoader;
+
+    #[test]
+    fn null_contexts_that_do_not_propagate_are_limited() {
+        let apply = |nulls: usize, propagate: bool| {
+            let context = Json::Arr(vec![Json::null(); nulls]);
+            let options = JsonLdOptions::default();
+            ActiveContext::new(None).process_scoped(&context, None, false, propagate, &NoopLoader, &options)
+        };
+        assert!(apply(1_000, false).is_ok());
+        assert!(apply(1_000_000, false).is_err_and(|e| e.is_limit));
+        assert!(apply(1_000_000, true).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod cache_tests {
     use super::*;
     use crate::NoopLoader;
@@ -1018,6 +1107,21 @@ mod cache_tests {
         process(&contexts[8]);
         assert!(Arc::ptr_eq(&a.term_definitions, &process(&contexts[0]).term_definitions));
         assert!(!Arc::ptr_eq(&b.term_definitions, &process(&contexts[1]).term_definitions));
+    }
+
+    /// A small context can build long IRIs, so what counts is the size of the result too.
+    #[test]
+    fn processed_cache_does_not_keep_a_large_result() {
+        PROCESSED_CACHE.with(|cache| *cache.borrow_mut() = Lru::new());
+        let terms: String = (0..400).map(|i| format!(r#","t{i}":"b""#)).collect();
+        for (vocab, hits) in [("v".to_string(), 1), ("v".repeat(4_000), 1)] {
+            let local = parse(&format!(r#"{{"@vocab":"urn:{vocab}"{terms}}}"#));
+            for _ in 0..2 {
+                let ctx = ActiveContext::new(None).process(&local, None, &NoopLoader, &JsonLdOptions::default());
+                assert_eq!(ctx.unwrap().term_count(), 400);
+            }
+            assert_eq!(PROCESSED_CACHE.with(|cache| cache.borrow().hits), hits);
+        }
     }
 
     #[test]

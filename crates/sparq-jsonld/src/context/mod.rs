@@ -16,13 +16,16 @@
 //! Spec: <https://www.w3.org/TR/json-ld11-api/#context-processing-algorithms>.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
+use crate::error::JsonLdError;
 use crate::json::Json;
 
 pub(crate) mod budget;
 pub mod inverse;
 pub mod iri;
+pub(crate) mod memo;
 pub mod process;
 
 /// A base direction (`@direction`): left-to-right or right-to-left.
@@ -50,6 +53,74 @@ impl Direction {
             "rtl" => Some(Direction::Rtl),
             _ => None,
         }
+    }
+}
+
+/// The local context of a term definition, validated but processed again on each use.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ScopedContext {
+    json: Json,
+    /// About how many bytes it takes.
+    held: usize,
+}
+
+impl ScopedContext {
+    pub(crate) fn new(json: Json) -> Self {
+        Self { held: json.held(), json }
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+}
+
+impl Deref for ScopedContext {
+    type Target = Json;
+
+    fn deref(&self) -> &Json {
+        &self.json
+    }
+}
+
+/// The term definitions of a context, by term.
+#[derive(Debug, Default)]
+pub(crate) struct TermTable {
+    terms: BTreeMap<String, TermDefinition>,
+    /// About how many bytes it takes, once asked for.
+    held: OnceLock<usize>,
+}
+
+impl TermTable {
+    /// About how many bytes the table takes, with the scoped contexts that other tables can
+    /// share with it.
+    pub(crate) fn held(&self) -> usize {
+        *self.held.get_or_init(|| {
+            let terms = self.terms.iter().map(|(term, def)| {
+                512 + term.len() + def.held() + def.context.as_ref().map_or(0, |c| c.held())
+            });
+            terms.sum()
+        })
+    }
+}
+
+impl Clone for TermTable {
+    fn clone(&self) -> Self {
+        Self { terms: self.terms.clone(), held: OnceLock::new() }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for TermTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.terms == other.terms
+    }
+}
+
+impl Deref for TermTable {
+    type Target = BTreeMap<String, TermDefinition>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.terms
     }
 }
 
@@ -105,8 +176,9 @@ pub struct TermDefinition {
     pub(crate) container: Vec<String>,
     // `@nest` — a nest mapping.
     pub(crate) nest: Option<String>,
-    // `@context` — the raw scoped local context (validated but re-processed on use).
-    pub(crate) context: Option<Json>,
+    // `@context` — the raw scoped local context (validated but re-processed on use). Shared by
+    // the copies of the term table.
+    pub(crate) context: Option<Arc<ScopedContext>>,
     // The base URL in effect when this definition was created (for scoped-context resolution).
     pub(crate) base_url: Option<String>,
     // `@prefix` — this term may be used as the prefix of a compact IRI.
@@ -116,6 +188,24 @@ pub struct TermDefinition {
 }
 
 impl TermDefinition {
+    /// The bytes of the IRIs that this definition expanded or holds.
+    pub(crate) fn text_len(&self) -> usize {
+        [&self.iri, &self.type_mapping, &self.index]
+            .into_iter()
+            .map(|iri| iri.as_ref().map_or(0, String::len))
+            .sum()
+    }
+
+    /// The bytes of text that this definition holds, without its scoped context.
+    fn held(&self) -> usize {
+        let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let language = match &self.language {
+            Override::Set(language) => language.len(),
+            _ => 0,
+        };
+        self.text_len() + len(&self.nest) + len(&self.base_url) + language
+    }
+
     /// The fully-expanded IRI mapping (`@id`), or `None` if the definition has no IRI
     /// mapping.
     pub fn iri(&self) -> Option<&str> {
@@ -159,7 +249,7 @@ impl TermDefinition {
 
     /// The raw scoped local context (`@context`), if any.
     pub fn context(&self) -> Option<&Json> {
-        self.context.as_ref()
+        self.context.as_deref().map(|context| &context.json)
     }
 
     /// True iff this term may be used as the prefix of a compact IRI (`@prefix`).
@@ -206,7 +296,7 @@ pub struct ActiveContext {
     // [`ActiveContext::term_definitions_mut`] (copy-on-write via `Arc::make_mut`), so a
     // shared map is deep-copied at most once per actual context-processing operation —
     // the same amortisation jsonld.js gets from its resolved-context cache.
-    pub(crate) term_definitions: Arc<BTreeMap<String, TermDefinition>>,
+    pub(crate) term_definitions: Arc<TermTable>,
     // `@base` — the current base IRI for resolving relative references.
     pub(crate) base_iri: Option<String>,
     // The document's original base URL, restored when a context is nullified.
@@ -222,21 +312,38 @@ pub struct ActiveContext {
     // (sq-hmd7l.42); the previous context is only ever replaced, never mutated
     // in place.
     pub(crate) previous_context: Option<Arc<ActiveContext>>,
+    // How many previous contexts there are, one behind another.
+    previous_count: usize,
 }
+
+/// The most previous contexts, one behind another. Each `null` in a context that does not
+/// propagate adds one, and they are dropped recursively.
+const MAX_PREVIOUS_CONTEXTS: usize = 1 << 10;
 
 impl ActiveContext {
     /// A newly-initialized active context whose base IRI and original base URL are `base`
     /// (JSON-LD 1.1 API §4.1.2 step 1) and which has no term definitions.
     pub fn new(base: Option<&str>) -> ActiveContext {
         ActiveContext {
-            term_definitions: Arc::new(BTreeMap::new()),
+            term_definitions: Arc::default(),
             base_iri: base.map(str::to_string),
             original_base_url: base.map(str::to_string),
             vocabulary_mapping: None,
             default_language: None,
             default_base_direction: None,
             previous_context: None,
+            previous_count: 0,
         }
+    }
+
+    /// Sets the context that this one reverts to in nested node objects.
+    pub(crate) fn set_previous(&mut self, previous: ActiveContext) -> Result<(), JsonLdError> {
+        self.previous_count = previous.previous_count + 1;
+        if self.previous_count > MAX_PREVIOUS_CONTEXTS {
+            return Err(JsonLdError::limit(crate::error::TOO_MANY_NULLS));
+        }
+        self.previous_context = Some(Arc::new(previous));
+        Ok(())
     }
 
     /// The current base IRI (`@base`), if any.
@@ -270,6 +377,71 @@ impl ActiveContext {
         self.term_definitions.contains_key(term)
     }
 
+    /// The bytes of text that a copy of this context holds, without the previous context.
+    pub(crate) fn size(&self) -> usize {
+        let terms = self.term_definitions.iter().map(|(term, def)| term.len() + def.held());
+        terms.sum::<usize>() + self.defaults_size()
+    }
+
+    /// The part of [`size`](Self::size) that contexts sharing one term table each hold.
+    pub(crate) fn defaults_size(&self) -> usize {
+        self.iris_size()
+            + self.original_base_url.as_ref().map_or(0, String::len)
+            + self.default_language.as_ref().map_or(0, String::len)
+    }
+
+    /// The bytes that expanding an identifier or a property can add to it.
+    pub(crate) fn iris_size(&self) -> usize {
+        self.base_iri.as_ref().map_or(0, String::len)
+            + self.vocabulary_mapping.as_ref().map_or(0, String::len)
+    }
+
+    /// Adds the term tables and previous contexts that this context keeps alive: the address of
+    /// each, and about how many bytes it takes. A previous context that is `known` ends the
+    /// search, as those behind it are known too.
+    fn shared(&self, known: &dyn Fn(usize) -> bool, out: &mut Vec<(usize, usize)>) {
+        let mut next = Some(self);
+        while let Some(context) = next {
+            let table = Arc::as_ptr(&context.term_definitions) as usize;
+            if !known(table) {
+                out.push((table, context.term_definitions.held()));
+            }
+            next = context.previous_context.as_ref().and_then(|previous| {
+                let address = Arc::as_ptr(previous) as usize;
+                (!known(address)).then(|| {
+                    out.push((address, 256 + previous.defaults_size()));
+                    &**previous
+                })
+            });
+        }
+    }
+
+    /// True iff both are the same context, sharing its allocations: copy-on-write gives a
+    /// changed term table a new identity, but changing a default alone can share the table.
+    pub(crate) fn is_same(&self, other: &ActiveContext) -> bool {
+        Arc::ptr_eq(&self.term_definitions, &other.term_definitions)
+            && self.base_iri == other.base_iri
+            && self.original_base_url == other.original_base_url
+            && self.vocabulary_mapping == other.vocabulary_mapping
+            && self.default_language == other.default_language
+            && self.default_base_direction == other.default_base_direction
+            && self.previous_context.as_ref().map(Arc::as_ptr)
+                == other.previous_context.as_ref().map(Arc::as_ptr)
+    }
+
+    /// Hashes what [`is_same`](Self::is_same) compares.
+    pub(crate) fn hash_identity(&self, state: &mut impl std::hash::Hasher) {
+        state.write_usize(Arc::as_ptr(&self.term_definitions) as usize);
+        state.write_usize(self.previous_context.as_ref().map_or(0, |c| Arc::as_ptr(c) as usize));
+        state.write_u8(self.default_base_direction.map_or(0, |direction| direction as u8 + 1));
+        let texts =
+            [&self.base_iri, &self.original_base_url, &self.vocabulary_mapping, &self.default_language];
+        for text in texts {
+            state.write_usize(text.as_ref().map_or(0, |text| text.len() + 1));
+            state.write(text.as_deref().unwrap_or_default().as_bytes());
+        }
+    }
+
     /// The number of defined terms.
     pub fn term_count(&self) -> usize {
         self.term_definitions.len()
@@ -287,7 +459,9 @@ impl ActiveContext {
     /// is currently shared with another active context (`Arc::make_mut`), so a burst of
     /// Create Term Definition inserts into one context pays at most one copy.
     pub(crate) fn term_definitions_mut(&mut self) -> &mut BTreeMap<String, TermDefinition> {
-        Arc::make_mut(&mut self.term_definitions)
+        let table = Arc::make_mut(&mut self.term_definitions);
+        table.held = OnceLock::new();
+        &mut table.terms
     }
 }
 
@@ -392,7 +566,7 @@ mod tests {
             index: Some("http://example.org/idx".to_string()),
             container: vec!["@set".to_string()],
             nest: Some("@nest".to_string()),
-            context: Some(Json::obj()),
+            context: Some(Arc::new(ScopedContext::new(Json::obj()))),
             base_url: Some("http://example.org/".to_string()),
             prefix: true,
             protected: true,

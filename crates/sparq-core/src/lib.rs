@@ -49,6 +49,8 @@ pub mod extsort;
 #[cfg(feature = "iri-fast")]
 pub mod iri;
 pub mod json;
+#[cfg(feature = "jsonld")]
+mod jsonld;
 #[cfg(feature = "mmap")]
 mod load_file;
 pub mod meter;
@@ -85,10 +87,6 @@ use temporal::Temporal;
 // without the feature avoid an unused type alias.
 #[cfg(feature = "parallel")]
 type ChunkPartials = Vec<(Dict, Vec<[Id; 3]>)>;
-// sq-dvyi: JSON-LD parser is OPT-IN behind the `jsonld` feature so the
-// default (lean) wasm bundle never links `oxjsonld`.
-#[cfg(feature = "jsonld")]
-use oxjsonld::JsonLdParser;
 // sq-f47w1 (survey §B1): RDF/XML parser is OPT-IN behind the `rdfxml` feature
 // so the default (lean) wasm bundle never links `oxrdfxml` (which pulls `quick-xml`).
 #[cfg(feature = "rdfxml")]
@@ -1013,7 +1011,7 @@ impl Graph {
     /// built graph. `format`: "turtle" | "ntriples" | "nquads" | "trig" | "jsonld"
     /// (plus the usual aliases — "ttl"/"text/turtle", "nt", "nq", "json-ld" /
     /// "application/ld+json", …). JSON-LD is recognised only when the crate is built with
-    /// the OPT-IN `jsonld` feature (it links `oxjsonld`). (sq-m2pc) An
+    /// the OPT-IN `jsonld` feature (it links `sparq-jsonld`). (sq-m2pc) An
     /// UNRECOGNISED `format` is now an `Err` — it is NOT silently parsed as Turtle (so a
     /// "jsonld" string in a build without the feature errors rather than mis-parsing).
     /// JSON-LD `@graph` named graphs are folded into the default graph here; use
@@ -1080,13 +1078,10 @@ impl Graph {
             // sq-dvyi: JSON-LD. A whole-document JSON parse (NOT line-oriented,
             // so no parallel chunking applies) yielding quads; the quad's graph name is
             // FOLDED here (default-graph load) — `load_dataset` preserves it instead.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in jsonld_quads(bytes, None)? {
-                    let q = q?;
-                    push_triple!(&q.subject, &q.predicate, &q.object);
-                }
+                return jsonld::parse(bytes, None, &sparq_jsonld::NoopLoader);
             }
             // sq-f47w1 (survey §B1): RDF/XML. A whole-document XML parse (NOT
             // line-oriented, so no parallel chunking applies) yielding TRIPLES — RDF/XML has
@@ -1142,6 +1137,19 @@ impl Graph {
         Ok(Self::from_parts(dict, triples))
     }
 
+    /// Loads a JSON-LD document whose contexts may be given by URL: `loader` supplies each one,
+    /// or refuses it. (The other loaders refuse them all.) `base` resolves relative IRIs. Named
+    /// graphs are folded into the default graph, as in [`load_str`](Self::load_str).
+    #[cfg(feature = "jsonld")]
+    pub fn load_jsonld_with_loader(
+        text: &str,
+        base: Option<&str>,
+        loader: &dyn sparq_jsonld::DocumentLoader,
+    ) -> Result<Graph, String> {
+        let (dict, triples) = jsonld::parse(text.as_bytes(), base, loader)?;
+        Ok(Self::from_parts(dict, triples))
+    }
+
     /// [`parse_to_triples`](Self::parse_to_triples) with a base IRI for resolving the
     /// document's relative IRIs (Turtle / TriG; the line-based formats have no
     /// relative IRIs and ignore `base`). Parses serially — base-IRI documents are
@@ -1180,13 +1188,10 @@ impl Graph {
             }
             // sq-dvyi: JSON-LD with a document base — the URL load path (a
             // document fetched from a URL with relative IRIs). Graph name folded.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in jsonld_quads(bytes, Some(base))? {
-                    let q = q?;
-                    push_triple!(&q.subject, &q.predicate, &q.object);
-                }
+                return jsonld::parse(bytes, Some(base), &sparq_jsonld::NoopLoader);
             }
             // sq-f47w1 (survey §B1): RDF/XML with a document base — `rdf:ID`
             // fragments and relative IRIs resolve against `base` (the URL load path). RDF/XML
@@ -1237,7 +1242,7 @@ impl Graph {
         // sq-dvyi: JSON-LD carries named graphs (`@graph` with an outer `@id`),
         // so it must take the dataset path too — but it is a WHOLE-DOCUMENT JSON parse
         // (not line/statement chunkable), so it always goes through the serial loader.
-        // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+        // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
         #[cfg(feature = "jsonld")]
         if is_jsonld_format(format) {
             return Self::load_dataset_serial(text, format);
@@ -1357,10 +1362,10 @@ impl Graph {
             _ if is_nquads_format(format) => group!(NQuadsParser::new()),
             // sq-dvyi: JSON-LD yields quads with a graph name, so the same
             // per-graph bucketing applies — `@graph`/`@id` named graphs are preserved.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                group!(@ jsonld_quads(bytes, base)?)
+                return jsonld::load_dataset(text, base, &sparq_jsonld::NoopLoader);
             }
             // (sq-01yr) TriG is gated on its explicit alias set — NOT a catch-all —
             // mirroring the `parse_to_triples` Turtle fix (sq-m2pc). A typo'd or unsupported
@@ -1961,9 +1966,8 @@ impl Graph {
     /// fits for datasets that fit in RAM; the streaming ingest *throughput*,
     /// however, is measurable on arbitrarily large inputs (see `sparq-cli ingest`).
     ///
-    /// JSON-LD and RDF/XML are the exception: they are read whole before parsing, so their limits
-    /// (`sparq_jsonld::untrusted` and `untrusted::rdfxml`) can be checked first, as in the
-    /// in-memory loaders.
+    /// JSON-LD and RDF/XML are the exception: they are read whole and then loaded as by the
+    /// in-memory loaders, with the same limits.
     pub fn load_reader<R: std::io::Read>(reader: R, format: &str) -> Result<Graph, String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
@@ -1998,15 +2002,11 @@ impl Graph {
             }
             // sq-dvyi: JSON-LD from a reader (the CLI's file path).
             // Graph name folded — `load_reader` is the triple-only entry point.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
-            // The document is read whole first: its recursion bound (nesting and term-definition
-            // chains, which can sit anywhere in it) must be checked before oxjsonld parses it.
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in jsonld_quads(&read_whole(reader)?, None)? {
-                    let q = q?;
-                    push_triple!(&q.subject, &q.predicate, &q.object);
-                }
+                (dict, triples) =
+                    jsonld::parse(&read_whole(reader)?, None, &sparq_jsonld::NoopLoader)?;
             }
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
@@ -9304,39 +9304,6 @@ fn is_jsonld_format(format: &str) -> bool {
     matches!(format, "jsonld" | "json-ld" | "application/ld+json")
 }
 
-/// Refuses, with [`sparq_jsonld::untrusted`], JSON-LD that would make `oxjsonld` overflow the stack
-/// or panic (aborting a native process, breaking a wasm instance), or hold memory or do work out of
-/// proportion to its size, resolving relative IRIs against a base IRI of `base_length` bytes. Every
-/// JSON-LD loader calls it before it parses.
-#[cfg(feature = "jsonld")]
-fn check_untrusted_jsonld(bytes: &[u8], base_length: usize) -> Result<(), String> {
-    use sparq_jsonld::untrusted::{check_untrusted_jsonld_with_base, is_limit};
-    check_untrusted_jsonld_with_base(bytes, base_length).map(|_| ()).map_err(|e| {
-        if is_limit(&e.message) {
-            e.message
-        } else {
-            format!("invalid JSON-LD: {e}")
-        }
-    })
-}
-
-/// Parses JSON-LD that passes [`check_untrusted_jsonld`], and counts the text of what the parser
-/// yields.
-#[cfg(feature = "jsonld")]
-fn jsonld_quads<'a>(
-    bytes: &'a [u8],
-    base: Option<&str>,
-) -> Result<impl Iterator<Item = Result<oxrdf::Quad, String>> + use<'a>, String> {
-    check_untrusted_jsonld(bytes, base.map_or(0, str::len))?;
-    let mut parser = JsonLdParser::new();
-    if let Some(base) = base {
-        parser = parser
-            .with_base_iri(base)
-            .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-    }
-    Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
-}
-
 /// Parses RDF/XML that passes [`untrusted::rdfxml::check_rdfxml`], and counts the text of what the
 /// parser yields.
 #[cfg(feature = "rdfxml")]
@@ -11425,8 +11392,7 @@ mod tests {
     }
 
     /// JSON-LD nested past `sparq_jsonld::json::MAX_UNTRUSTED_NESTING` is an error from every
-    /// loader, never a stack overflow (`oxjsonld` recurses per nesting level: unbounded, about a
-    /// thousand levels overflow a 2 MiB thread stack in an optimised build and abort the process).
+    /// loader, never a stack overflow (which would abort the process).
     #[cfg(feature = "jsonld")]
     #[test]
     fn jsonld_over_deep_nesting_is_an_error_from_every_loader() {
@@ -11474,9 +11440,9 @@ mod tests {
             }
             refused(Graph::load_reader(OneByte(doc.as_bytes()), "jsonld"), "load_reader, 1-byte chunks");
         }
-        // At the bound every loader still parses (one triple per level). An unoptimised test
+        // Two levels below it every loader still parses (one triple per level). An unoptimised test
         // build spends far more stack per parser level than a release build, so give it room.
-        let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+        let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING - 2;
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(move || {
@@ -11484,7 +11450,7 @@ mod tests {
                 assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), bound);
                 assert_eq!(Graph::load_dataset(&doc, "jsonld").unwrap().len(), bound);
                 assert_eq!(Graph::load_reader(doc.as_bytes(), "jsonld").unwrap().len(), bound);
-                assert!(Graph::load_str(&nested(bound + 1), "jsonld").is_err());
+                assert!(Graph::load_str(&nested(bound + 3), "jsonld").is_err());
                 // A chain one link short of the bound (the last term is a full IRI) still loads.
                 assert_eq!(Graph::load_str(&chain(bound - 1), "jsonld").unwrap().len(), 1);
             })

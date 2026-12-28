@@ -1769,7 +1769,7 @@ fn cmd_query_mmap(args: &[String]) {
 fn is_known_format(format: &str) -> bool {
     // (sq-oy1f.4) JSON-LD input is recognised in the DEFAULT build (the `jsonld`
     // feature is in the CLI default set — a maintainer-directed exception). Without the feature
-    // (`--no-default-features`) the `oxjsonld` parser is not linked, so the JSON-LD tokens are
+    // (`--no-default-features`) the JSON-LD parser is not linked, so the JSON-LD tokens are
     // NOT "known" and a `jsonld` input format errors (exit 2) rather than mis-parsing as Turtle.
     #[cfg(feature = "jsonld")]
     if matches!(format, "jsonld" | "json-ld" | "application/ld+json") {

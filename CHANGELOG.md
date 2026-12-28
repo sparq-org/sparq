@@ -137,6 +137,39 @@ and every registry and release artifact. crates.io publication still waits on th
   accommodates the existing rule/credential and certification boundaries, while
   the original pairing allowance remains independently enforced.
 
+- **JSON-LD loading (minor release):** every loader now uses sparq's own JSON-LD 1.1
+  processor: `Graph::load_str`, `load_file`, `load_dataset`, `load_reader`, `load_metered` and their variants with a base, and with them the CLI, the server, Python, MCP and wasm.
+  Valid documents that lost or misread statements, such as node objects in `@type`
+  maps, now load in full. Documents that are invalid JSON-LD and used to load can now
+  fail, for example those with an invalid term definition or conflicting indexes. So do
+  those nested more than 128 levels deep, those with a chain of more than 128 term
+  definitions that each need the next, and those with a number beyond the range of a
+  double. A document reaches a work limit if its contexts or base IRI expand it to far
+  more text than it has, or if a large context, or the scoped contexts of its terms, apply
+  in very many different ways. Error messages differ.
+  Also different: the last of two equal keys in a JSON object counts; an integer below
+  10^21 is an `xsd:integer` in any notation; an `xsd:double` keeps 15 fraction digits;
+  a term is a prefix only if its definition is simple and ends in a delimiter, or has
+  `@prefix`; and named graphs come in the order of the document.
+  Contexts with a keyword-like term or an `@import`, and a list directly in a graph
+  container, are valid again. `sparq-core` no longer depends on `oxjsonld`.
+
+### Added
+
+- **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
+  are given by URL, from a caller's `DocumentLoader`.
+
+- **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
+  passed.
+
+- **sparq-jsonld:** `to_rdf::to_rdf_sink` hands the quads of a document to a
+  caller's `RdfSink`, `to_rdf_sink_str` does so from its text, one item at a time of
+  a top-level array or of a `@graph` that has only a `@context` before it, and
+  `ToRdfLimits::for_input_len` gives limits that grow with the document. A sink that
+  keeps each term once sets `RdfSink::INTERNS`, so that `max_bytes` does not count
+  the terms of every quad, and `RdfSink::stopped` ends a conversion early. A
+  conversion applies a context that many nodes share only once.
+
 ### Fixed
 
 - **sparq-server:** code-built configurations that set only the existing trust
