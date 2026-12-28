@@ -1,0 +1,51 @@
+{
+  "id": "replica/removal-before-its-add",
+  "families": ["context normalisation", "observed removal"],
+  "requirements": ["CRDT-JOIN-1", "CRDT-CTX-1"],
+  "why": "The removal overtakes the add it observed. It leaves (a,1) in the context with no live quad, so the add is absorbed when it arrives.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "remove": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "remove", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"Yg": "1"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    }
+  ]
+}
