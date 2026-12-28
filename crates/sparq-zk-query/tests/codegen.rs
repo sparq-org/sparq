@@ -306,7 +306,7 @@ fn heterogeneous_credential_buckets_are_shape_and_their_limits_are_public_inputs
     assert_eq!(a.credential_quad_capacities(), vec![8, 16, 64, 8]);
     let p = generate(&a).unwrap();
     let source = &p.files[&format!("{}/src/main.nr", p.name)];
-    assert!(source.contains("QuadOpening<64, 65>; 8]"));
+    assert!(source.contains("QuadOpening; 8]"));
     assert!(source.contains("BoundedCredentialProof<16>"));
     assert!(source.contains("BoundedCredentialProof<64>"));
     for token in ["assert(", "for ", "if "] {
@@ -619,6 +619,6 @@ fn fixed_operand_package_is_identical_with_ordered_json() {
     let digest = Sha256::digest(serde_json::to_vec(&package.files).unwrap());
     assert_eq!(
         format!("{digest:x}"),
-        "012eed7cf104172e8ae6d8ca02ba6dedd8ebabddc77126bdb22bdea36afa7eeb"
+        "b052f47f2393032b45e5be404e90253dfed12d4ca9dc5963b95b30fc7cbc6ef1"
     );
 }

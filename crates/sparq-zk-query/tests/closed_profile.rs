@@ -227,7 +227,7 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
                 &format!("SELECT {projection} {{?s <urn:p> ?x {body}}}"),
                 Bounds {
                     credentials: 1,
-                    quads_per_credential: 4,
+                    quads_per_credential: 8,
                     rows_per_table: 4,
                 },
             )
@@ -235,7 +235,9 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
             &issuer_registry(),
         )
         .unwrap();
-        let credentials = vec![signed(triple("<urn:s>", "<urn:p>", value), "urn:issuer", 3)];
+        // The second triple supplies the OPTIONAL candidate.
+        let graph = triple("<urn:s>", "<urn:p>", value) + &triple("<urn:s>", "<urn:q>", value);
+        let credentials = vec![signed(graph, "urn:issuer", 3)];
         let trace = graphs::evaluate(&plan, &credentials).unwrap();
         let package = codegen::generate_suite_fixture(&plan).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
@@ -453,12 +455,11 @@ fn compact_profile_credential_executes() {
     }
     let raw_key = |n| {
         format!(
-            "key = [{}]",
+            "key = \"0x00{}\"",
             sparq_merkle_suite::comparison_key(&oxrdf::Literal::from(n))
                 .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         )
     };
     assert_eq!(witness.matches(&raw_key(1i64)).count(), 1);
