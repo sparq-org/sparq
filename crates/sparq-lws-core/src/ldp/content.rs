@@ -31,6 +31,7 @@ use oxttl::{
     NQuadsParser, NQuadsSerializer, NTriplesParser, NTriplesSerializer, TurtleParser,
     TurtleSerializer,
 };
+use sparq_jsonld::rdf_text::{check_turtle, TextBudget};
 
 use crate::error::ServerError;
 
@@ -108,6 +109,7 @@ pub fn stored_format(content_type: &str) -> Option<RdfFormat> {
 /// The named-graph statements of an N-Quads document, as N-Quads lines. A PATCH changes a
 /// document's default graph only, so these are kept as they are when it is rewritten.
 pub fn named_graph_nquads(body: &[u8]) -> Result<Vec<u8>, ServerError> {
+    check_turtle(body, 0).map_err(limit("N-Quads"))?;
     let mut ser = NQuadsSerializer::new().for_writer(Vec::new());
     for quad in NQuadsParser::new().for_slice(body) {
         let q = quad.map_err(|e| ServerError::BadRequest(format!("invalid N-Quads: {e}")))?;
@@ -117,6 +119,11 @@ pub fn named_graph_nquads(body: &[u8]) -> Result<Vec<u8>, ServerError> {
         }
     }
     Ok(ser.finish())
+}
+
+/// A `400` for a document that would take more memory or stack to read than its size allows.
+fn limit(format: &'static str) -> impl Fn(&'static str) -> ServerError {
+    move |e| ServerError::BadRequest(format!("invalid {format}: {e}"))
 }
 
 /// Validate that `body` parses as RDF in `format`, returning the number of triples/quads parsed.
@@ -179,22 +186,32 @@ pub fn parse_to_triples(
             let parser = TurtleParser::new()
                 .with_base_iri(base_iri)
                 .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
+            check_turtle(body, base_iri.len()).map_err(limit("Turtle"))?;
+            let mut budget = TextBudget::for_document(body.len());
             let mut triples = Vec::new();
             for triple in parser.for_slice(body) {
                 let t =
                     triple.map_err(|e| ServerError::BadRequest(format!("invalid Turtle: {e}")))?;
+                budget.count(&t).map_err(limit("Turtle"))?;
                 triples.push(t);
             }
             Ok(triples)
         }
         RdfFormat::JsonLd => {
+            // oxjsonld recurses once per nesting level and once per link of a chain of term
+            // definitions, so bound both first: an over-deep body is a 400 here instead of a
+            // stack overflow, which would abort a native process and leave a wasm instance
+            // (every pod it hosts) unusable. The check is iterative. It also bounds the memory and work
+            // that the document takes to expand, all of which oxjsonld holds before it yields a quad.
+            sparq_jsonld::untrusted::check_untrusted_jsonld_with_base(body, base_iri.len())
+                .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
             // oxjsonld is local-only by construction (no remote context loader) — the SSRF-safe
             // posture the production server enforces explicitly is the default here.
             let parser = JsonLdParser::new()
                 .with_base_iri(base_iri)
                 .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
             let mut triples = Vec::new();
-            for quad in parser.for_slice(body) {
+            for quad in sparq_jsonld::untrusted::limited(body.len(), parser.for_slice(body)) {
                 let q =
                     quad.map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
                 // A resource is a single (default) graph; ignore any named-graph quads.
@@ -206,6 +223,7 @@ pub fn parse_to_triples(
         }
         RdfFormat::NTriples => {
             // N-Triples has no relative IRIs, so there is no base to resolve against.
+            check_turtle(body, 0).map_err(limit("N-Triples"))?;
             let mut triples = Vec::new();
             for triple in NTriplesParser::new().for_slice(body) {
                 let t = triple
@@ -215,6 +233,7 @@ pub fn parse_to_triples(
             Ok(triples)
         }
         RdfFormat::NQuads => {
+            check_turtle(body, 0).map_err(limit("N-Quads"))?;
             let mut triples = Vec::new();
             for quad in NQuadsParser::new().for_slice(body) {
                 let q =
@@ -639,6 +658,46 @@ mod tests {
     const IRI: &str = "https://pod.example/alice/data";
     const TURTLE: &str =
         "<https://pod.example/alice/data#me> <http://xmlns.com/foaf/0.1/name> \"Alice\" .";
+
+    #[test]
+    fn deep_triple_terms_are_refused_in_every_line_or_turtle_format() {
+        let nested = |n: usize| {
+            format!(
+                "<a:s> <a:p> {}<a:o>{} .",
+                "<<( <a:s> <a:p> ".repeat(n),
+                " )>>".repeat(n)
+            )
+        };
+        for format in [RdfFormat::Turtle, RdfFormat::NTriples, RdfFormat::NQuads] {
+            assert_eq!(
+                parse_to_triples(format, nested(100).as_bytes(), IRI)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let refused = parse_to_triples(format, nested(20_000).as_bytes(), IRI);
+            assert!(
+                matches!(refused, Err(ServerError::BadRequest(e)) if e.contains("nests")),
+                "{format:?}"
+            );
+        }
+        assert!(named_graph_nquads(nested(20_000).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn declarations_that_expand_too_far_are_refused() {
+        let prefixes = "@prefix p: <x/:> .\n".repeat(30_000);
+        for body in [
+            format!("@base <http://h/{}/> .\n{prefixes}", "a".repeat(300_000)),
+            "@base <aaaaaaaa/:/> .\n".repeat(20_000),
+        ] {
+            let refused = parse_to_triples(RdfFormat::Turtle, body.as_bytes(), IRI);
+            assert!(matches!(refused, Err(ServerError::BadRequest(e)) if e.contains("too much text")));
+        }
+        let body = format!("{prefixes}<#a> p:b <c> .");
+        let triples = parse_to_triples(RdfFormat::Turtle, body.as_bytes(), IRI).unwrap();
+        assert_eq!(triples[0].predicate.as_str(), "https://pod.example/alice/x/:b");
+    }
 
     #[test]
     fn absent_or_wildcard_accept_keeps_stored_format() {

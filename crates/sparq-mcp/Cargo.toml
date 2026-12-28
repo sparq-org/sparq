@@ -135,7 +135,7 @@ shacl = ["dep:sparq-shacl", "dep:sparq-forms"]
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io.
-sparq-core = { path = "../sparq-core", version = "0.1.9" }
+sparq-core = { path = "../sparq-core", version = "0.1.9", features = ["untrusted-rdf"] }
 sparq-engine = { path = "../sparq-engine", version = "0.1.9" }
 sparq-introspect = { path = "../sparq-introspect", version = "0.1.9" }
 # sq-jxjgr: the NL→SPARQL loop powering the opt-in `ask` tool. OPTIONAL — pulled

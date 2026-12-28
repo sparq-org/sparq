@@ -69,11 +69,14 @@
 { ?m solidx:isMatcher true . ?m acp:client ?c . ?c log:notEqualTo acp:PublicClient . }
 => { ?m solidx:clientValP ?c . } .
 { ?m acp:client acp:PublicClient . }      => { ?m solidx:clientValP auth:AnyClient . } .
-# [OPUS-4.8] sq-3jtd.6: acp:issuer — a concrete OIDC issuer IRI is its own principal value
-# (there is no ACP "public issuer" special; an absent acp:issuer means issuer-unconstrained,
-# handled by the accept-set top rule below, exactly like an absent acp:client).
-{ ?m solidx:isMatcher true . ?m acp:issuer ?i . }
+# [OPUS-4.8] sq-3jtd.6: acp:issuer — a concrete OIDC issuer IRI is its own principal value,
+# and acp:PublicIssuer matches every context, as acp:PublicClient does (ACP §4.4). An absent
+# acp:issuer means issuer-unconstrained, handled by the accept-set top rule below, exactly
+# like an absent acp:client. No other acp: individual reaches these rules: the loader
+# withholds a document that names one they do not implement.
+{ ?m solidx:isMatcher true . ?m acp:issuer ?i . ?i log:notEqualTo acp:PublicIssuer . }
 => { ?m solidx:issuerValP ?i . } .
+{ ?m acp:issuer acp:PublicIssuer . }      => { ?m solidx:issuerValP auth:AnyIssuer . } .
 
 # ── accept-sets: downward-closed over the principal lattice ────────────────────────────
 # [SONNET-4.6] sq-ysv3u: the agent dimension is now computed in TWO steps.
