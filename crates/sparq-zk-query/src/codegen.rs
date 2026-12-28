@@ -135,7 +135,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     crate::lexical::check_widths(plan)?;
     let cap = plan.capacity;
     let reads = plan.read_capacities()?;
-    let method = plan.opening_profile().limits().method;
     let features = plan.envelope_features();
     let (holder, status, validity, freshness) = (
         u8::from(features.holder),
@@ -312,7 +311,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 } else {
                     "ops_core_envelope::open_slot_selected".into()
                 };
-                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::{opener}::<{n},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::{opener}::<{n},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
                 let previous = if c == 0 {
                     "holder_used_start".into()
                 } else {
@@ -320,7 +319,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 };
                 writeln!(source,"    let holder_used_{c}=core::ops_core_envelope::merge_coverage({previous},used_{c});").unwrap();
             } else {
-                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, {revealed});").unwrap();
+                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, {revealed});").unwrap();
             }
             let prior = if c == 0 {
                 "dataset_start".to_owned()

@@ -132,9 +132,16 @@ fn empty_status() -> Value {
 pub(super) fn raw_credential(
     c: Option<&Credential>,
     e: Option<&CredentialEvidence>,
+    created: Option<&Term>,
     capacity: usize,
     features: EnvelopeFeatures,
 ) -> Result<Value, Error> {
+    // The proof fields bind the creation time by digest. A time check reads it.
+    let created = match created {
+        Some(Term::Literal(l)) if features.validity || features.freshness => l.value(),
+        _ => "",
+    };
+    let (created, created_len) = bytes(created, crate::credential::CREATION_CAPACITY)?;
     let mut status = vec![empty_status(); capacity];
     let mut from = String::new();
     let mut until = String::new();
@@ -213,7 +220,7 @@ pub(super) fn raw_credential(
     let (from, from_len) = bytes(&from, 32)?;
     let (until, until_len) = bytes(&until, 32)?;
     Ok(
-        json!({"holder_slot":e.map_or(0,|e|e.holder_slot),"status":slots,
+        json!({"created":created,"created_len":created_len,"holder_slot":e.map_or(0,|e|e.holder_slot),"status":slots,
         "validity":{"from":from,"from_len":from_len,"until":until,"until_len":until_len}}),
     )
 }
@@ -360,6 +367,12 @@ pub(crate) fn render_authorized(
             json_toml(&raw_credential(
                 credentials.get(i),
                 evidence.credentials.get(i),
+                credentials
+                    .get(i)
+                    .map(Credential::metadata)
+                    .transpose()?
+                    .and_then(|m| m.created)
+                    .as_ref(),
                 n as usize,
                 plan.envelope_features(),
             )?)

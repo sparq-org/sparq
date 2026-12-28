@@ -110,16 +110,15 @@ fn digest_of<let L: u32>(cell: BoundedTermOpening<L, 64, 8>) -> crate::suite_ent
     crate::suite_entry::ResourceDigest { bound: cell.bound, kind: cell.kind, framed }
 }
 fn digest_row<let L: u32>(row: [BoundedTermOpening<L, 64, 8>; 4]) -> crate::suite_entry::DigestQuadOpening {
-    let o = crate::ops_core_profile::object_digest(row[2]);
     crate::suite_entry::DigestQuadOpening { subject: digest_of(row[0]), predicate: digest_of(row[1]), graph: digest_of(row[3]),
-        object: crate::suite_entry::ObjectDigest { bound: row[2].bound, kind: o.kind, framed: o.framed, key: o.key,
-            key_class: o.key_class, dt: o.datatype, lang: o.language } }
+        object: crate::ops_core_profile::optional_object(crate::ops_core_profile::object_digest(row[2])) }
 }
 #[test]
 fn digest_openings_match_the_byte_opening() {
     let l = ordered::<64>();
     let uniform_digest = crate::suite::open_digest_credential_revealed(
         [digest_row(l[0]), digest_row(l[1]), digest_row(pad::<64>()), digest_row(pad::<64>())], salts(), 7, 2,
-        [0x09090909090909090909090909090909; 2], created::<32>(), method::<32>(), pk(), 0);
+        [0x09090909090909090909090909090909; 2], crate::ops_core_profile::optional_object(crate::ops_core_profile::object_digest(created::<32>())),
+        digest_of(method::<32>()), Option::some(std::collections::bounded_vec::BoundedVec::from_parts_unchecked(created::<32>().lexical, created::<32>().lexical_len)), pk(), 0);
     same(uniform_digest, uniform());
 }

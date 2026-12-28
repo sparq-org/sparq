@@ -162,7 +162,7 @@ fn open_resource_cell<let P: u32>(raw: ResourceDigest, credential: u32) -> TermC
         padding()
     }
 }
-fn open_object_cell(raw: ObjectDigest, credential: u32) -> TermCell {
+pub(crate) fn open_object_cell(raw: ObjectDigest, credential: u32) -> TermCell {
     if raw.bound {
         crate::term::open_object_digest(raw, credential)
     } else {
@@ -170,6 +170,11 @@ fn open_object_cell(raw: ObjectDigest, credential: u32) -> TermCell {
             & (raw.dt == 0) & (raw.lang == 0), "non-zero padding");
         padding()
     }
+}
+/// The optional verification method of a proof configuration.
+pub(crate) fn open_method_cell(raw: ResourceDigest) -> TermCell {
+    assert(!raw.bound | (raw.kind == 1), "verification method must be an IRI");
+    open_resource_cell::<1>(raw, 0)
 }
 pub(crate) fn open_credential_digest_quads<let N: u32>(
     raw: [DigestQuadOpening; N], credential: u32,

@@ -665,14 +665,8 @@ fn prover_toml_authenticated_mode(
                 })
                 .collect::<Vec<_>>();
             let metadata = credential.metadata()?;
-            let created = metadata_opening(
-                metadata.created.as_ref(),
-                crate::credential::CREATION_CAPACITY,
-            )?;
-            let method = resource_opening(
-                metadata.verification_method.as_ref(),
-                crate::credential::METHOD_CAPACITY,
-            )?;
+            let created = object_digest(metadata.created.as_ref())?;
+            let method = resource_digest(metadata.verification_method.as_ref())?;
             let mut proof = serde_json::json!({"created":created,"method":method,"salt":field_to_hex(&credential.credential.salt),"salts":salts,
             "config":[u128::from_be_bytes(config[..16].try_into().unwrap()).to_string(),u128::from_be_bytes(config[16..].try_into().unwrap()).to_string()],
             "pk":{"x":field_to_hex(&w.pk_x),"y":field_to_hex(&w.pk_y)},"r":{"x":field_to_hex(&w.r_x),"y":field_to_hex(&w.r_y)},
@@ -688,8 +682,8 @@ fn prover_toml_authenticated_mode(
             }
             proofs.push(proof);
         } else {
-            proofs.push(serde_json::json!({"created":metadata_opening(None, crate::credential::CREATION_CAPACITY)?,
-                "method":resource_opening(None, crate::credential::METHOD_CAPACITY)?,"salt":"0","salts":vec!["0";capacity as usize],"config":["0","0"],
+            proofs.push(serde_json::json!({"created":object_digest(None)?,
+                "method":resource_digest(None)?,"salt":"0","salts":vec!["0";capacity as usize],"config":["0","0"],
                 "pk":{"x":"0","y":"0"},"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0","issuer_index":0,"issuer_siblings":vec!["0";4]}));
         }
     }
@@ -953,7 +947,7 @@ fn quad_openings(quads: Vec<oxrdf::Quad>, capacity: u32) -> Result<serde_json::V
     Ok(Value::Array(raw))
 }
 
-/// A credential object as the values its signed leaf binds (kind, framed term
+/// A credential object or creation time as the values its signed leaf binds (kind, framed term
 /// digest and comparison key) and the literal metadata its readers open.
 fn object_digest(term: Option<&oxrdf::Term>) -> Result<serde_json::Value, Error> {
     use sparq_merkle_suite::poseidon as suite;
@@ -981,7 +975,7 @@ fn object_digest(term: Option<&oxrdf::Term>) -> Result<serde_json::Value, Error>
     }))
 }
 
-/// A credential subject or predicate as `{kind, framed}`: the suite's framed term
+/// A credential subject, predicate or verification method as `{kind, framed}`: the suite's framed term
 /// digest, which the signed root binds; padding is all zero.
 fn resource_digest(term: Option<&oxrdf::Term>) -> Result<serde_json::Value, Error> {
     let Some(term) = term else {

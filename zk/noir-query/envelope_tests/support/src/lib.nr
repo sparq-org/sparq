@@ -67,8 +67,8 @@ fn proof_fields<let N: u32, let L: u32>(
         salt: proof.salt,
         salts: proof.salts,
         config: proof.configuration,
-        created: bounded(proof.created),
-        method: resource(proof.method),
+        created: object_digest(bounded(proof.created)),
+        method: digest(resource(proof.method)),
         pk: proof.pk,
         r: proof.signature.r,
         s: proof.signature.s,
@@ -82,9 +82,13 @@ pub fn open<let N: u32, let L: u32>(
     proof: CredentialOpening<N, L>,
     credential_index: u32,
 ) -> OpenedCredential<N> {
-    let c = authenticate_profile_bounded::<N, 128>(
+    let c = authenticate_profile_bounded(
         raw_quads(proof),
         proof_fields(proof),
+        Option::some(BoundedVec::from_parts_unchecked(
+            proof.created.lexical,
+            proof.created.lexical_len,
+        )),
         proof.count,
         N,
         credential_index,
@@ -98,9 +102,13 @@ pub fn open_and_convert<let N: u32, let L: u32>(
     credential_index: u32,
     request_digest: [u8; 32],
 ) -> (OpenedCredential<N>, envelope_core::ops_core_suite::OpenedCredential<N>) {
-    let c = authenticate_profile_bounded::<N, 128>(
+    let c = authenticate_profile_bounded(
         raw_quads(proof),
         proof_fields(proof),
+        Option::some(BoundedVec::from_parts_unchecked(
+            proof.created.lexical,
+            proof.created.lexical_len,
+        )),
         proof.count,
         N,
         credential_index,

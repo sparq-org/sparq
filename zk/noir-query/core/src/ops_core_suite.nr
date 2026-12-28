@@ -6,7 +6,7 @@ use crate::suite::open_credential_hidden;
 use crate::suite_constants::{DT_INTEGER, DT_DECIMAL, DT_DATE, DT_DATETIME, DT_BOOLEAN, DT_STRING};
 use crate::table::{TermCell, unbound};
 use crate::ops_core::Dataset;
-use crate::ops_core_profile::{ResourceOpening, QuadOpening};
+use crate::ops_core_profile::{ResourceOpening, QuadOpening, optional_digest, optional_object};
 
 pub global VERIFIED_ISSUER_ENCODING: Field = 0x123638c7d0d692091a7783e94d513e977d9c478fd3fe9a6a6f735080310f0bcf;
 fn check_input_predicate(enc:Field) { assert(enc != VERIFIED_ISSUER_ENCODING, "credential verifiedIssuer assertion"); }
@@ -263,11 +263,11 @@ fn check_proof_padding<let N:u32>(salt:Field,salts:[Field;N],config:[u128;2],pk:
             & (issuer_index == 0) & (issuer_siblings == [0; 4]), "credential signature padding");
 }
 
-/// Bounded production proof fields; resource metadata is constructed as zero.
+/// Production proof fields; the creation time and verification method enter by digest.
 pub struct BoundedCredentialProof<let N:u32> {
     pub salt:Field, pub salts:[Field;N], pub config:[u128;2],
-    pub created:BoundedTermOpening<32,41,1>,
-    pub method:crate::ops_core_profile::ResourceOpening<128>,
+    pub created:crate::ops_core_profile::ObjectDigestOpening,
+    pub method:crate::ops_core_profile::ResourceDigestOpening,
     pub pk:Point, pub r:Point, pub s:Field, pub e:Field, pub e_k:Field,
     pub issuer_index:Field, pub issuer_siblings:[Field;4],
 }
@@ -327,13 +327,13 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
     actual
 }
 /// The complete bounded suite opening is shared with the envelope consumer.
-pub fn authenticate_profile_bounded<let N:u32,let M:u32>(
-    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,
+pub fn authenticate_profile_bounded<let N:u32>(
+    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,created_text:Option<BoundedVec<u8,32>>,
     count:u32,quad_bound:u32,credential_index:u32) -> crate::suite_metadata::OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
     let raw=crate::ops_core_profile::normalize(credentials,count);
     crate::suite::open_digest_credential_hidden(raw,proof.salts,proof.salt,count,proof.config,
-        proof.created,crate::ops_core_profile::method::<M>(proof.method),proof.pk,credential_index,
+        optional_object(proof.created),optional_digest(proof.method),created_text,proof.pk,credential_index,
         proof.r,proof.s,proof.e,proof.e_k)
 }
 fn check_inactive_bounded<let N:u32>(
@@ -342,8 +342,7 @@ fn check_inactive_bounded<let N:u32>(
     assert(credential_index < 0xffffffff,"credential scope capacity");
     let quads=crate::suite_entry::open_credential_digest_quads(crate::ops_core_profile::normalize(credentials,0),credential_index+1);
     for n in 0..N {for p in 0..4 {quads[n][p].assert_padding();}}
-    crate::suite_entry::assert_absent(proof.created);
-    crate::suite_entry::assert_absent(crate::ops_core_profile::optional_resource(proof.method));
+    crate::ops_core_profile::assert_absent_metadata(proof.created,proof.method);
     check_proof_padding(proof.salt,proof.salts,proof.config,proof.pk,proof.r,proof.s,proof.e,proof.e_k,
         proof.issuer_index,proof.issuer_siblings);
 }
@@ -368,15 +367,15 @@ pub(crate) fn empty_view<let N:u32>() -> OpenedCredential<N> {
 /// Open once and check the public signature words of the selected mode. In
 /// hidden mode the caller must also pass the message to check_signature. The
 /// caller checks the issuer entry once the trust leaf fixes the issuer.
-pub(crate) fn open_profile_bounded_mode<let N:u32,let M:u32>(
-    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,
+pub(crate) fn open_profile_bounded_mode<let N:u32>(
+    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,created_text:Option<BoundedVec<u8,32>>,
     count:u32,quad_bound:u32,credential_index:u32,signature_mode:u8,
     revealed:RevealedWords) -> crate::suite_metadata::OpenedCredential<N> {
     assert(signature_mode<=1,"suite signature mode");
     check_limits::<N>(count,quad_bound);
     let raw=crate::ops_core_profile::normalize(credentials,count);
     let authenticated=crate::suite::open_digest_credential_revealed(raw,proof.salts,proof.salt,count,proof.config,
-        proof.created,crate::ops_core_profile::method::<M>(proof.method),proof.pk,credential_index);
+        optional_object(proof.created),optional_digest(proof.method),created_text,proof.pk,credential_index);
     if signature_mode==1 {
         assert_unrevealed(revealed);
     } else {
@@ -402,7 +401,7 @@ fn signed_issuer<let N:u32>(c:crate::suite_metadata::OpenedCredential<N>) -> Fie
 }
 
 /// Shared complete opening; the selected signature mode consumes it once.
-pub fn open_profile_mode_one<let N:u32,let M:u32>(
+pub fn open_profile_mode_one<let N:u32>(
     credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32],
     signature_mode:u8,revealed:RevealedWords) -> OpenedCredential<N> {
@@ -411,7 +410,7 @@ pub fn open_profile_mode_one<let N:u32,let M:u32>(
     let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
     let mut message=0;
     if active {
-        let authenticated=open_profile_bounded_mode::<N,M>(credentials,proof,count,quad_bound,credential_index,
+        let authenticated=open_profile_bounded_mode(credentials,proof,Option::none(),count,quad_bound,credential_index,
             signature_mode,revealed);
         key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
         check_revealed_issuer(signature_mode,active,signed_issuer(authenticated),revealed[3]);
@@ -580,8 +579,8 @@ fn bounded_raw<let L:u32>(raw:TermOpening<L>) -> BoundedTermOpening<L,41,1> {
         datatype,datatype_len:raw.datatype_len,language:[0;1],language_len:0,key:raw.key}
 }
 fn bounded_empty_proof<let N:u32>() -> BoundedCredentialProof<N> {
-    BoundedCredentialProof {salt:0,salts:[0;N],config:[0;2],created:crate::ops_core_profile::empty(),
-        method:crate::ops_core_profile::ResourceOpening {kind:0,lexical:[0;128],lexical_len:0},
+    BoundedCredentialProof {salt:0,salts:[0;N],config:[0;2],created:std::mem::zeroed(),
+        method:std::mem::zeroed(),
         pk:Point{x:0,y:0},r:Point{x:0,y:0},s:0,e:0,e_k:0,issuer_index:0,issuer_siblings:[0;4]}
 }
 fn bounded_empty_quad() -> QuadOpening {std::mem::zeroed()}
@@ -606,9 +605,15 @@ fn bounded_inactive_resource_digests_are_zero() {
     let _opened=inactive_bounded([raw],bounded_empty_proof(),0,0,0,false,[0;4]);
 }
 #[test(should_fail_with="non-zero padding")]
-fn bounded_inactive_method_rejects_hidden_bytes() {
+fn bounded_inactive_method_is_zero() {
     let mut proof=bounded_empty_proof();
-    proof.method.lexical[127]=1;
+    proof.method.framed=1;
+    let _opened=inactive_bounded([bounded_empty_quad()],proof,0,0,0,false,[0;4]);
+}
+#[test(should_fail_with="non-zero padding")]
+fn bounded_inactive_creation_time_is_zero() {
+    let mut proof=bounded_empty_proof();
+    proof.created.key=1;
     let _opened=inactive_bounded([bounded_empty_quad()],proof,0,0,0,false,[0;4]);
 }
 fn checked_bounded_test<let T:u32>(byte:u8,datatype:[u8;T],key_class:u8) {
@@ -671,7 +676,7 @@ fn bounded_converted_fixture<let T:u32>(predicate:[u8;T]) -> OpenedCredential<1>
         crate::ops_core_profile::digest(bounded_resource_fixture("urn:o".as_bytes())))];
     let authenticated=crate::suite::open_digest_credential_revealed(
         crate::ops_core_profile::normalize(raw,1),[crate::suite::leaf_salt(7,0)],7,1,[0;2],
-        crate::ops_core_profile::empty::<32>(),crate::ops_core_profile::empty::<128>(),
+        std::mem::zeroed(),std::mem::zeroed(),Option::none(),
         Point {x:0x1bb873421a895ca8c8d9fc0b44dd35be1d65592564942523f49590264f03d5a9,
             y:0x0d9fd8a464e1fc3e79175f0729533a1b865b70848c2f90d9c037d4d6949c9b55},0);
     convert_authenticated(authenticated,0,[7;32])
@@ -693,8 +698,8 @@ fn index_fixture() -> crate::suite_metadata::OpenedCredential<1> {
         crate::ops_core_profile::digest(ResourceOpening {kind:1,lexical:"urn:p".as_bytes(),lexical_len:5}),
         crate::ops_core_profile::digest(ResourceOpening {kind:1,lexical:"urn:o".as_bytes(),lexical_len:5}))];
     crate::suite::open_digest_credential_revealed(crate::ops_core_profile::normalize(raw,1),
-        [crate::suite::leaf_salt(7,0)],7,1,[0;2],crate::ops_core_profile::empty::<32>(),
-        crate::ops_core_profile::empty::<32>(),Point{x:compose::issuer::BJJ_GX,y:compose::issuer::BJJ_GY},0)
+        [crate::suite::leaf_salt(7,0)],7,1,[0;2],std::mem::zeroed(),
+        std::mem::zeroed(),Option::none(),Point{x:compose::issuer::BJJ_GX,y:compose::issuer::BJJ_GY},0)
 }
 #[test]
 fn dataset_conversion_reuses_the_opening_index_and_request_scope() {

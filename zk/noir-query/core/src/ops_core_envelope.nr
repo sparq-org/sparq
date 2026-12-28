@@ -19,7 +19,9 @@ pub struct RawStatus<let D:u32,let A:u32> {
 pub struct RawValidity {
     pub from:[u8;32], pub from_len:u32, pub until:[u8;32], pub until_len:u32,
 }
+/// `created` is the lexical form of the creation time that a time check reads.
 pub struct CredentialEvidence<let N:u32> {
+    pub created:[u8;32],pub created_len:u32,
     pub holder_slot:u32, pub status:[RawStatus<32,4>;STATUS_SLOTS], pub validity:RawValidity,
 }
 fn selected_status_property<let N:u32>(quads:[[crate::term::TermCell;4];N],count:u32,
@@ -85,18 +87,24 @@ pub fn check_selected_holders<let H:u32,let C:u32>(digest:[u8;32],used:[bool;C],
     }
 }
 
+/// The creation time's lexical form, where a compiled check can read the instant.
+pub(crate) fn created_text<let N:u32,let V:u32,let F:u32>(evidence:CredentialEvidence<N>) -> Option<BoundedVec<u8,32>> {
+    if (V==1)|(F==1) {Option::some(BoundedVec::from_parts_unchecked(evidence.created,evidence.created_len))}
+    else {Option::none()}
+}
+
 /// Each slot opens once. All policy decisions delegate to the envelope consumer.
-pub fn open_slot_selected<let N:u32,let M:u32,let C:u32,
+pub fn open_slot_selected<let N:u32,let C:u32,
     let H:u32,let S:u32,let V:u32,let F:u32>(
     raw:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
     digest:[u8;32],mode:u8,revealed:crate::ops_core_suite::RevealedWords,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
-    open_slot_inner::<N,M,C,H,S,V,F,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
+    open_slot_inner::<N,C,H,S,V,F,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
 }
 
-fn open_slot_inner<let N:u32,let M:u32,let C:u32,
+fn open_slot_inner<let N:u32,let C:u32,
     let H:u32,let S:u32,let V:u32,let F:u32,let SELECTED:u32>(
     raw:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
@@ -109,8 +117,8 @@ fn open_slot_inner<let N:u32,let M:u32,let C:u32,
     let mut issuer=crate::term::padding();let mut used=[false;C];
     let mut message=0;
     if active {
-        let c=crate::ops_core_suite::open_profile_bounded_mode::<N,M>(
-            raw,proof,count,quad_bound,credential_index,mode,revealed);
+        let c=crate::ops_core_suite::open_profile_bounded_mode(
+            raw,proof,created_text::<N,V,F>(evidence),count,quad_bound,credential_index,mode,revealed);
         message=c.message();
         issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
@@ -142,13 +150,13 @@ pub fn merge_coverage<let C:u32>(a:[bool;C],b:[bool;C]) -> [bool;C] {
 }
 
 // Dynamic fixture entry point; canonical generation uses open_slot_selected.
-pub fn open_slot<let N:u32,let M:u32,let C:u32>(
+pub fn open_slot<let N:u32,let C:u32>(
     raw:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
     digest:[u8;32],mode:u8,revealed:crate::ops_core_suite::RevealedWords,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
-    open_slot_inner::<N,M,C,1,1,1,1,0>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
+    open_slot_inner::<N,C,1,1,1,1,0>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
 }
 
 fn feature_test_policy() -> PublicPolicy {

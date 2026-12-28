@@ -1,10 +1,10 @@
 //! Witness rendering for the opt-in post-quantum issuer suite members.
 use super::{
-    envelope::raw_credential, json_toml, metadata_opening, quad_openings, render_slots,
-    resource_opening, Slots,
+    envelope::raw_credential, json_toml, object_digest, quad_openings, render_slots,
+    resource_digest, Slots,
 };
 use crate::{
-    credential::{self, SuiteEncoder, CREATION_CAPACITY, METHOD_CAPACITY},
+    credential::{self, SuiteEncoder},
     credential_pq::{self, PqCredential, PqIssuer, PqTrustMember},
     envelope_policy::PolicyInput,
     interp::{Cell, CredentialCells, EncodeTerm, Trace, Word},
@@ -51,8 +51,8 @@ fn proof(c: &PqCredential, capacity: u32) -> Result<Value, Error> {
         })
         .collect::<Vec<_>>();
     let mut proof = json!({
-        "created": metadata_opening(metadata.created.as_ref(), CREATION_CAPACITY)?,
-        "method": resource_opening(metadata.verification_method.as_ref(), METHOD_CAPACITY)?,
+        "created": object_digest(metadata.created.as_ref())?,
+        "method": resource_digest(metadata.verification_method.as_ref())?,
         "salt": field_to_hex(&c.salt), "salts": salts,
         "config": [u128::from_be_bytes(config[..16].try_into().unwrap()).to_string(),
                    u128::from_be_bytes(config[16..].try_into().unwrap()).to_string()],
@@ -75,8 +75,8 @@ fn proof(c: &PqCredential, capacity: u32) -> Result<Value, Error> {
 
 fn padding_proof(suite_member: IssuerSuite, capacity: u32) -> Result<Value, Error> {
     let mut proof = json!({
-        "created": metadata_opening(None, CREATION_CAPACITY)?,
-        "method": resource_opening(None, METHOD_CAPACITY)?,
+        "created": object_digest(None)?,
+        "method": resource_digest(None)?,
         "salt": "0", "salts": vec!["0"; capacity as usize], "config": ["0", "0"],
         "issuer_index": 0, "issuer_siblings": vec!["0"; 4],
     });
@@ -342,6 +342,13 @@ pub(crate) fn render(
             json_toml(&raw_credential(
                 None,
                 Some(&evidence),
+                opening
+                    .credentials
+                    .get(i)
+                    .map(PqCredential::metadata)
+                    .transpose()?
+                    .and_then(|m| m.created)
+                    .as_ref(),
                 n as usize,
                 plan.envelope_features()
             )?)

@@ -55,6 +55,18 @@ fn resource_digest(raw:ResourceDigestOpening,bound:bool) -> ResourceDigest {
     ResourceDigest {bound,kind:raw.kind,framed:raw.framed}
 }
 
+fn object_opening(raw:ObjectDigestOpening,bound:bool) -> ObjectDigest {
+    ObjectDigest {bound,kind:raw.kind,framed:raw.framed,key:raw.key,key_class:raw.key_class,dt:raw.datatype,lang:raw.language}
+}
+/// Optional proof metadata: the zero kind denotes absence.
+pub fn optional_object(raw:ObjectDigestOpening) -> ObjectDigest {object_opening(raw,raw.kind != 0)}
+pub fn optional_digest(raw:ResourceDigestOpening) -> ResourceDigest {resource_digest(raw,raw.kind != 0)}
+/// Proof metadata of a slot without a credential.
+pub(crate) fn assert_absent_metadata(created:ObjectDigestOpening,method:ResourceDigestOpening) {
+    let _created=crate::suite_entry::open_object_cell(object_opening(created,false),0);
+    let _method=crate::suite_entry::open_method_cell(resource_digest(method,false));
+}
+
 pub fn resource<let R:u32,let L:u32>(raw:ResourceOpening<R>,bound:bool) -> BoundedTermOpening<L,41,1> {
     std::static_assert(R <= L,"resource backing capacity");
     assert(raw.lexical_len <= R,"credential resource lexical capacity");
@@ -66,18 +78,6 @@ pub fn resource<let R:u32,let L:u32>(raw:ResourceOpening<R>,bound:bool) -> Bound
 pub fn optional_resource<let R:u32>(raw:ResourceOpening<R>) -> BoundedTermOpening<R,41,1> {
     resource(raw,raw.kind != 0)
 }
-/// Retain the proof field's backing while enforcing the selected method bound.
-pub fn method<let M:u32>(raw:ResourceOpening<128>) -> BoundedTermOpening<M,41,1> {
-    std::static_assert((M > 0) & (M <= 128),"method profile backing");
-    assert(raw.lexical_len <= M,"credential method lexical capacity");
-    let mut lexical=[0;M];let mut tail:Field=0;
-    for i in 0..128 {
-        if i < M {lexical[i]=raw.lexical[i];} else {tail=tail+raw.lexical[i] as Field;}
-    }
-    assert(tail==0,"credential method backing padding");
-    BoundedTermOpening {bound:raw.kind != 0,kind:raw.kind,lexical,lexical_len:raw.lexical_len,
-        datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]}
-}
 pub fn empty<let L:u32>() -> BoundedTermOpening<L,41,1> {
     BoundedTermOpening {bound:false,kind:0,lexical:[0;L],lexical_len:0,
         datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]}
@@ -88,11 +88,9 @@ pub fn normalize<let N:u32>(raw:[QuadOpening;N],count:u32) -> [DigestQuadOpening
     let mut quads:[DigestQuadOpening;N]=std::mem::zeroed();
     for i in 0..N {
         let bound=i < count;
-        let object=raw[i].object;
         quads[i]=DigestQuadOpening {subject:resource_digest(raw[i].subject,bound),
             predicate:resource_digest(raw[i].predicate,bound),
-            object:ObjectDigest {bound,kind:object.kind,framed:object.framed,key:object.key,
-                key_class:object.key_class,dt:object.datatype,lang:object.language},
+            object:object_opening(raw[i].object,bound),
             graph:ResourceDigest {bound,kind:0,framed:0}};
     }
     quads
@@ -147,20 +145,3 @@ fn resource_digest_length_matches_its_backing_array() {
 }
 #[test(should_fail_with="credential normalization count")]
 fn normalized_count_cannot_exceed_its_shape() {let _quads=normalize([fixture()],2);}
-#[test]
-fn selected_method_profile_keeps_all_admitted_bytes() {
-    let mut raw=ResourceOpening {kind:1,lexical:[0;128],lexical_len:32};
-    raw.lexical[31]=97;
-    let opened=method::<32>(raw);assert(opened.lexical[31]==97);assert(opened.lexical_len==32);
-    raw.lexical[100]=98;raw.lexical_len=101;
-    let wide=method::<128>(raw);assert(wide.lexical[100]==98);assert(wide.lexical_len==101);
-}
-#[test(should_fail_with="credential method lexical capacity")]
-fn selected_method_profile_refuses_longer_lexical_forms() {
-    let raw=ResourceOpening {kind:1,lexical:[0;128],lexical_len:33};let _opened=method::<32>(raw);
-}
-#[test(should_fail_with="credential method backing padding")]
-fn selected_method_profile_refuses_hidden_backing_bytes() {
-    let mut raw=ResourceOpening {kind:1,lexical:[0;128],lexical_len:1};raw.lexical[90]=1;
-    let _opened=method::<32>(raw);
-}

@@ -50,7 +50,7 @@ fn main(
     let credential_flags = core::ops_core_suite::credential_mode_flags::<1>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys, revealed_methods, revealed_issuers);
     let dataset_start = core::ops_core_suite::empty_dataset::<5>();
     let credential_index_0: u32 = 0;
-    let (opened_0, issuer_0, used_0)=core::ops_core_envelope::open_slot_selected::<4,32,1,0,0,0,0>(credential_0,credential_proof_0,counts[0],credential_flags[0],credential_quad_bounds[0],credential_index_0,request_digest,signature_mode,[revealed_messages[0], revealed_keys[0], revealed_methods[0], revealed_issuers[0]],policy,envelope_0,holder_evidence);
+    let (opened_0, issuer_0, used_0)=core::ops_core_envelope::open_slot_selected::<4,1,0,0,0,0>(credential_0,credential_proof_0,counts[0],credential_flags[0],credential_quad_bounds[0],credential_index_0,request_digest,signature_mode,[revealed_messages[0], revealed_keys[0], revealed_methods[0], revealed_issuers[0]],policy,envelope_0,holder_evidence);
     let holder_used_0=core::ops_core_envelope::merge_coverage(holder_used_start,used_0);
     let facts_0=core::ops_core_suite::append_credential(dataset_start,opened_0,0);
     let dataset_0=core::ops_core_suite::append_verified_issuer(facts_0,opened_0,issuer_0,credential_flags[0],4);

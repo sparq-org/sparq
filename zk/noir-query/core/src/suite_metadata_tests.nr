@@ -297,8 +297,7 @@ fn numeric_key_tail_is_zero() {
 fn digest(kind: u8, framed: Field) -> crate::suite_entry::ResourceDigest { crate::suite_entry::ResourceDigest { bound: true, kind, framed } }
 fn framed<let L: u32>(kind: u8, lex: [u8; L]) -> Field { crate::term_bytes::nonliteral_hash(kind, BoundedVec::<u8, L>::from_array(lex)) }
 fn honest_object() -> crate::suite_entry::ObjectDigest {
-    let o = crate::ops_core_profile::object_digest(compact_quads()[0][2]);
-    crate::suite_entry::ObjectDigest { bound: true, kind: o.kind, framed: o.framed, key: o.key, key_class: o.key_class, dt: o.datatype, lang: o.language }
+    crate::ops_core_profile::optional_object(crate::ops_core_profile::object_digest(compact_quads()[0][2]))
 }
 fn digest_row(subject: crate::suite_entry::ResourceDigest, predicate: crate::suite_entry::ResourceDigest,
     graph: crate::suite_entry::ResourceDigest) -> [crate::suite_entry::DigestQuadOpening;1] {
@@ -307,9 +306,23 @@ fn digest_row(subject: crate::suite_entry::ResourceDigest, predicate: crate::sui
 fn honest_digest_row() -> [crate::suite_entry::DigestQuadOpening;1] {
     digest_row(digest(2, framed(2, "c14n0".as_bytes())), digest(1, framed(1, "http://ex/balance".as_bytes())), digest(0, 0))
 }
+fn created_text() -> BoundedVec<u8, 32> {
+    let mut text = BoundedVec::new();
+    text.extend_from_array("2026-01-01T00:00:00Z".as_bytes());
+    text
+}
+fn created_digest() -> crate::suite_entry::ObjectDigest {
+    crate::ops_core_profile::optional_object(crate::ops_core_profile::object_digest(compact(created())))
+}
 fn digest_fixture(raw: [crate::suite_entry::DigestQuadOpening;1]) -> OpenedCredential<1> {
+    timed_fixture(raw, created_digest(), Option::some(created_text()))
+}
+fn timed_fixture(raw: [crate::suite_entry::DigestQuadOpening;1], created_at: crate::suite_entry::ObjectDigest,
+    text: Option<BoundedVec<u8, 32>>) -> OpenedCredential<1> {
+    let m = method();
+    let name = digest(1, crate::term_bytes::nonliteral_hash(1, BoundedVec::from_parts_unchecked(m.lexical, m.lexical_len)));
     crate::suite::open_digest_credential_hidden(raw,[crate::suite::leaf_salt(7,0)],7,1,
-        [0x09090909090909090909090909090909;2],compact(created()),compact(method()),pk(),0,
+        [0x09090909090909090909090909090909;2],created_at,name,text,pk(),0,
         Point {x:0x270d497e79fbe3b7574d1fc62b211e0009ba391e1c8e12c1175632f2fb5afdba,y:0x164b448b1476688eeddfc1359220d79e0c2ed96a694bdd84114fcc63d0a01d0b},
         0x03203196df02ebfe53e3fa449595f2c334699ac289cb3597b8a1dade2f18df0f,
         0x03b86d67c45349ac68136ab7c56ee819e85f3c2e4a60f2f1150c18ab98ade013,4)
@@ -319,6 +332,30 @@ fn digest_opening_authenticates_the_same_signed_tree() {
     let (a, b) = (digest_fixture(honest_digest_row()), bounded_fixture(compact(created()),pk()));
     same_opening(a, b);
     for j in 0..4 { assert(a.quads()[0][j].identity() == b.quads()[0][j].identity()); }
+}
+#[test]
+fn unread_creation_time_is_unknown() {
+    let c = timed_fixture(honest_digest_row(), created_digest(), Option::none());
+    assert(c.created_at().bound() & !c.created().known() & (c.created().millis() == 0));
+}
+#[test]
+fn a_false_creation_datatype_hides_the_instant() {
+    let mut claim = created_digest();
+    claim.dt = crate::suite_constants::DT_STRING;
+    let c = timed_fixture(honest_digest_row(), claim, Option::some(BoundedVec::new()));
+    assert(!c.created().known());
+}
+#[test(should_fail_with="lexical opening differs")]
+fn creation_text_must_match_the_signed_digest() {
+    let mut text = created_text();
+    text.set(3, 55);
+    let _c = timed_fixture(honest_digest_row(), created_digest(), Option::some(text));
+}
+#[test(should_fail_with="challenge reduction not bound to its preimage")]
+fn digest_opening_cannot_change_the_creation_time() {
+    let mut other = created_digest();
+    other.key = other.key + 1;
+    let _c = timed_fixture(honest_digest_row(), other, Option::none());
 }
 #[test(should_fail_with="challenge reduction not bound to its preimage")]
 fn digest_opening_cannot_change_a_term_kind() {
