@@ -234,7 +234,7 @@ jobs:
       # `pr_number` dispatch input or the squash-merge subject's trailing `(#N)`.
       - name: Derive the feature-OFF declaration (advisory — leg 2's result is unchanged)
         if: always() && steps.leg2.outcome == 'failure'
-        continue-on-error: true
+        continue-on-error: true # swallow-ok: runs only after leg 2 has failed the job
         env:
           BASE_SHA: ${{ steps.base.outputs.base_sha }}
           HEAD_SHA: ${{ github.sha }}

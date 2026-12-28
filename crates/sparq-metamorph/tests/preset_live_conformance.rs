@@ -8,8 +8,8 @@
 //! the config that just answered. The promotion is in-process and per-run — it says
 //! nothing about any other deployment, and nothing is written back into the presets.
 //!
-//! **CI never runs it.** The whole file compiles away without the `protocol-drivers`
-//! feature, every test is `#[ignore]`d, and each one skips itself unless its endpoint
+//! **CI never runs it.** A nightly leg compiles it with the `protocol-drivers` feature,
+//! but every test is `#[ignore]`d, and each one skips itself unless its endpoint
 //! environment variable is set — so `cargo test --all-features` on a network-free
 //! runner stays green and silent. A skipped test is *not* a probe: it reports "not
 //! checked", never "confirmed".

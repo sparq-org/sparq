@@ -115,7 +115,7 @@
 
 # sq-it1x: opt-in MVCC / ACID transaction isolation. The whole `txn`
 # module (`src/txn.rs`, gated `pub mod txn` in lib.rs) and its in-src unit tests
-# (`txn::tests::*`, 3) plus the whole-file `tests/mvcc_txn.rs` suite (13;
+# (`txn::tests::*`, 3) plus the whole-file `tests/federation_features/mvcc_txn.rs` suite (13;
 # `#![cfg(feature = "txn")]`) are all `#[cfg(feature = "txn")]`, so the default
 # build (and ci.yml's `--workspace --all-targets` archive, which passes NO
 # `--features`) compiled them EMPTY and ran ZERO of the 16 tests — the silent
@@ -139,7 +139,7 @@
 # sq-bif.12: vectorized (columnar / vector-at-a-time) primitives. The
 # `chunk` module (`pub mod chunk` + the `DataChunk`/`VecCmp`/`SelVec` re-exports),
 # its 9 in-src unit tests AND the new end-to-end differential suite
-# (`tests/vectorized_exec_differential.rs`, `#![cfg(feature = "vectorized")]`,
+# (`tests/differentials/vectorized_exec_differential.rs`, `#![cfg(feature = "vectorized")]`,
 # which proves the columnar gather/selection kernels are multiset-equal to the
 # scalar SPARQL FILTER path) are ALL `#[cfg(feature = "vectorized")]`, so the
 # default build (and ci.yml's `--workspace --all-targets` archive, which passes NO
@@ -156,7 +156,7 @@
 
 # sq-bif.12: the materialised-view / query-result cache. The `cache`
 # module + the `ResultCache`/`CacheStats`/`is_cacheable` re-exports and the whole
-# `tests/result_cache.rs` suite (`#![cfg(feature = "result-cache")]`, incl. the new
+# `tests/federation_features/result_cache.rs` suite (`#![cfg(feature = "result-cache")]`, incl. the new
 # INSERT/DELETE/UPDATE/CLEAR write-invalidation tests) are all
 # `#[cfg(feature = "result-cache")]`, so the default build compiled them EMPTY and
 # ran ZERO of them — `result-cache` had NO leg here (a pre-existing silent gap). No
@@ -234,7 +234,7 @@
 # `scan_to_bindings` prefilter parameter + its construction in `eval_bgp_binary` are ALL
 # `#[cfg(feature = "semijoin-bitmap")]`, so the default build (and ci.yml's `--workspace
 # --all-targets` archive, which passes NO `--features`) compiled them EMPTY. The
-# end-to-end equivalence suite `tests/semijoin_differential.rs` is INTENTIONALLY NOT
+# end-to-end equivalence suite `tests/differentials/semijoin_differential.rs` is INTENTIONALLY NOT
 # feature-gated (it runs in both states to prove on==off), but the in-src unit tests are
 # gated and run ZERO times by default — the silent gap this lane closes. No new dep
 # (`semijoin-bitmap = []`, only the already-direct sparq-core + rustc-hash) and no
@@ -256,7 +256,7 @@
 # `#[cfg(feature = "yannakakis")]`, so the default build (and ci.yml's `--workspace
 # --all-targets` archive, which passes NO `--features`) compiled them EMPTY and ran ZERO of
 # them — the silent gap this lane closes. The end-to-end equivalence suite
-# `tests/yannakakis_differential.rs` is INTENTIONALLY NOT feature-gated (it runs in BOTH
+# `tests/differentials/yannakakis_differential.rs` is INTENTIONALLY NOT feature-gated (it runs in BOTH
 # states to prove on==off), but the in-src unit tests are gated and run ZERO times by
 # default. The feature IMPLIES `semijoin-bitmap` (it reuses `KeyFilter`); the off path is
 # byte-identical (no `not(feature=…)` divergence). No new dep (`yannakakis =
@@ -400,4 +400,12 @@
 - name: "sparq-engine (spatial-exact-pushdown)"
   crate: "sparq-engine"
   features: "spatial-exact-pushdown"
+  test: true
+
+# Executor for the tests that need `vectorized` and `zk` together (columnar_filter_seam, tri-mask
+# and byte-identity differentials) and for src/exec/lazy_strkey_differential.rs. No
+# single-feature leg compiles the first group.
+- name: "sparq-engine (vectorized + zk + topk-lazy-strkey)"
+  crate: "sparq-engine"
+  features: "vectorized,zk,topk-lazy-strkey"
   test: true

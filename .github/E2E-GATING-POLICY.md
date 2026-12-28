@@ -35,9 +35,8 @@ registry edit (§4). Adding a raw required context is forbidden.
 
 | Lane (what it proves) | Workflow · job | Today |
 |---|---|---|
-| Site foundation smoke (determinism harness + hermetic network, real browser) | `site-e2e-foundation.yml` · `foundation smoke (advisory)` | **advisory** |
 | Home hero-runner journeys (5 P1 journeys + stress) | `site-e2e-hero.yml` · `home hero-runner journeys (advisory)` | **advisory** |
-| GUI mocked-IPC desktop journeys (headless Chromium, `retries=0`) | `gui.yml` · `gui-mock-ipc` | **gating** — see §6 |
+| GUI mocked-IPC desktop journeys (headless Chromium, `retries=0`) | `gui.yml` · `gui-app` | **gating** — see §6 |
 | Visual key-layouts (container-pinned snapshots) | `site-visual.yml` · `visual key layouts (container-pinned, advisory)` | **advisory** (promotes **last**, §5) |
 
 **Already gating — NOT in the promotion set** (#3773 restored these; they are hermetic or
@@ -45,9 +44,10 @@ ratcheted, and none of them is declared in the registry):
 
 | Check | Workflow · job | Why it gates |
 |---|---|---|
-| Site determinism grep-gate (zero `page.waitForTimeout` under `site/e2e/`) | `site-e2e-foundation.yml` · `determinism-gate` | pure grep, ~15 s, no npm install and no browser |
-| Axe WCAG 2.1 AA scan + `bench/a11y-baseline.json` ratchet | `site-e2e-foundation.yml` · `a11y-ratchet` | ratchet over axe's own rule output; non-vacuous by construction (the suite's last test injects an unlabelled icon-button and asserts axe catches it) |
-| #1740 `browserName` regression guard + gui/e2e `no-sleep-gate` | `gui.yml` · `gui-hermetic-guards` | find/grep over checked-in source; no webview, no driver, no toolchain |
+| Site determinism grep-gate (zero `page.waitForTimeout` under `site/e2e/`) | `site-e2e.yml` · `site-e2e` (first step) | pure grep, no npm install and no browser |
+| Site chromium suite, including the foundation smoke (determinism harness + hermetic network) | `site-e2e.yml` · `site-e2e` | wasm-free and deterministic; it already ran here, so the separate advisory copy was removed |
+| Axe WCAG 2.1 AA scan + `bench/a11y-baseline.json` ratchet | `site-e2e.yml` · `site-e2e` | ratchet over axe's own rule output; non-vacuous by construction (the suite's last test injects an unlabelled icon-button and asserts axe catches it) |
+| #1740 `browserName` regression guard + gui/e2e `no-sleep-gate` | `gui.yml` · `gui-app` (first steps) | find/grep over checked-in source; no webview, no driver, no toolchain |
 
 **Never promotable** (documented so nobody wires them by accident):
 
@@ -89,7 +89,7 @@ per lane:
 > **#3773 correction.** The previous wording of step 2 said "*the determinism grep-gates are
 > already hard; leave them*". That was **false**: those grep-gates lived inside
 > advisory-named jobs, so the aggregator excluded them and they gated nothing. They now run
-> in their own undeclared (gating) jobs — see the second table in §2 — and step 2 no longer
+> as the first steps of undeclared (gating) jobs — see the second table in §2 — and step 2 no longer
 > claims anything about them.
 
 Nothing else changes — no branch-protection edit, no new required context. Deleting the
@@ -108,14 +108,14 @@ reviewable diff in one file that carries its own justification.
   visual subset must earn its own §3 window *after* the functional lanes are stable, never
   bundled with them.
 
-## 6. `gui-mock-ipc` early promotion — RATIFIED 2026-07-06 (#1656)
+## 6. GUI mocked-IPC early promotion — RATIFIED 2026-07-06 (#1656)
 
-The `gui-mock-ipc` job carries **no registry declaration and no `continue-on-error`**, so it
-is **hard**. It was promoted at creation (`sq-ymr2e.5`, PR #1431) on the rationale
+The mocked-IPC suite (originally its own `gui-mock-ipc` job, now steps of `gui-app`) carries
+**no registry declaration and no `continue-on-error`**, so it is **hard**. It was promoted at creation (`sq-ymr2e.5`, PR #1431) on the rationale
 that it is a fully deterministic headless-Chromium lane (`retries=0`, mocked IPC). That
 promotion **pre-dated this governance** and did not sit on recorded §3 probation evidence,
 which the architect's plan of record (design §6.3 "everything lands advisory"; the
-`sq-ymr2e.12` note classifying `gui-mock-ipc` as *in the promotion set*) says it should.
+`sq-ymr2e.12` note classifying that lane as *in the promotion set*) says it should.
 
 **Decision (issue #1656, ratified 2026-07-06):** the early promotion is **ratified** — the
 lane stays gating. Demoting a green, deterministic (`retries=0`, mocked IPC) gate on an
@@ -126,9 +126,9 @@ backfilled to *gating — ratified 2026-07-06 (#1656)*. The decision is also rec
 repo decision ledger, [`docs/decisions/README.md`](../docs/decisions/README.md).
 
 **Rollback (if the lane later flakes):** apply §4 in reverse — add a
-`.github/advisory-registry.json` entry for `gui.yml` · `gui-mock-ipc` (with `owner_bead` +
-`promotion_criteria` + `job_id`) **and** `continue-on-error: true` on the `Run Playwright
-mocked-IPC tests` step in `gui.yml`; the lane then re-earns gating uniformly under §3. No
+`.github/advisory-registry.json` entry for a `gui.yml` job that holds only this suite (with
+`owner_bead` + `promotion_criteria` + `job_id`; `gui-app` also holds hard checks, so split the
+suite out again) **and** `continue-on-error: true` on its test step; the lane then re-earns gating uniformly under §3. No
 branch-protection edit is involved either way (§1). Since #3773 a name edit alone does
 nothing — the declaration is what demotes.
 
@@ -158,9 +158,8 @@ lane is promotable only when its row clears **both** §3 floors with zero §7 qu
 
 | Lane | Window opened | Consecutive green (on main) | Distinct PRs | Quarantine events | Promotable? | Evidence |
 |---|---|---|---|---|---|---|
-| site foundation smoke (`site-e2e-foundation` · `foundation-smoke`) | not yet opened | 0 — accumulating | 0 | 0 | **No** | — |
 | home hero-runner (`site-e2e-hero`) | not yet opened | 0 — accumulating | 0 | 0 | **No** | — |
-| GUI mocked-IPC (`gui-mock-ipc`) | n/a (gating from creation, §6) | not tracked pre-governance | — | 0 known | **Gating — ratified 2026-07-06** | #1656 (ratified, §6); rollback = §4 reverse flip |
+| GUI mocked-IPC (`gui-app`) | n/a (gating from creation, §6) | not tracked pre-governance | — | 0 known | **Gating — ratified 2026-07-06** | #1656 (ratified, §6); rollback = §4 reverse flip |
 | visual key-layouts (`site-visual`) | not yet opened | 0 — accumulating | 0 | 0 | **No** (promotes last, §5) | — |
 
 > The window is "opened" the first green run after the lane's spec set is considered stable;

@@ -20,11 +20,11 @@ as unjustified drift. So the npm graph needs its own record, and this file is it
 the markdown precedent set by [`supply-chain/gui-tauri-advisories.md`](./gui-tauri-advisories.md)
 for the excluded Tauri workspace.
 
-**Honest scope caveat.** There is no in-repo npm vulnerability *gate*. `cargo deny check
-advisories` (inside the `supply-chain gates (deny + vet + SBOM + VEX + OpenSSF + js-sbom)`
-job) covers the cargo graph only, and the `js-sbom` step *generates* CycloneDX SBOMs without
-failing on advisories. Dependabot alerts remain the sole npm surveillance surface. This file
-does not change that; it makes the *disposition* checkable, not the *advisory feed*.
+**Scope.** `supply-chain.yml` runs `npm audit --omit=dev --audit-level=high` over the locks
+of the shipped packages, so a high or critical advisory in a *runtime* package fails that
+workflow. Dev-only packages never fail it: Dependabot alerts report them, and this file
+records the ones with no reachable fix. The audit has no ignore list; a runtime advisory
+without an upstream fix needs a root `overrides` entry or another dependency.
 
 ## The findings
 

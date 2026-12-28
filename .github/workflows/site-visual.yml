@@ -107,7 +107,7 @@ jobs:
         run: npm run sync-wasm
 
       # #3773 — the determinism grep gate (whole e2e/ tree, visual specs included) is
-      # HARD-gated in site-e2e-foundation.yml's `determinism-gate` job, on the same `site/**`
+      # HARD-gated in site-e2e.yml's `site-e2e` job, on the same `site/**`
       # path filter. It used to run HERE too, inside this advisory job, where the "HARD — must
       # pass" comment it carried was simply false; a duplicate non-gating run adds nothing.
 

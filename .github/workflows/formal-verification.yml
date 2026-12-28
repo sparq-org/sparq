@@ -17,11 +17,11 @@
 #     step-summary machinery as the nightly kani.yml lane; a counterexample OR a
 #     per-harness timeout is red.
 #
-# WHICH SUITES RUN: `pr_gate = true` suites only. The two mmap-validator totality
-# suites are `pr_gate = false` (owner sq-og8u8): their harnesses exceed the 20m
-# per-harness CBMC budget on this runner class and have never completed in CI. They
-# stay on the nightly kani.yml lane (honest red there)
-# and flip to pr_gate = true when sq-og8u8 bounds them. This is recorded in the
+# WHICH SUITES RUN: `pr_gate = true` suites only. The dict mmap-validator totality
+# suite is `pr_gate = false` (owner sq-og8u8): its harnesses exceed the 20m
+# per-harness CBMC budget on this runner class and have never completed in CI. It
+# stays on the nightly kani.yml lane (a timeout is recorded there, not red)
+# and flips to pr_gate = true when sq-og8u8 bounds them. This is recorded in the
 # manifest itself (`pr_gate_blocked_by`), enforced by the D4 manifest rule.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the
