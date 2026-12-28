@@ -24,6 +24,13 @@ export function tabElementId(toolId: string): string {
   return `workbench-tab-${toolId}`;
 }
 
+/** Move the focus to the selected tab, for when the element that should have it is gone. */
+export function focusSelectedTab(): void {
+  document
+    .querySelector<HTMLElement>('[data-open-tools] [role="tab"][aria-selected="true"]')
+    ?.focus();
+}
+
 export function TabStrip({ tabs, activeId, onSelect, onClose }: TabStripProps) {
   // Closing the focused tab removes it, so the focus moves to the tab that takes its place.
   const stripRef = React.useRef<HTMLDivElement>(null);
@@ -47,6 +54,7 @@ export function TabStrip({ tabs, activeId, onSelect, onClose }: TabStripProps) {
       ref={stripRef}
       role="tablist"
       aria-label="Open tools"
+      data-open-tools
       onKeyDown={onTablistKeyDown}
       className="flex h-9 shrink-0 items-stretch overflow-x-auto border-b bg-gradient-to-b from-card to-[color-mix(in_oklch,var(--card)_70%,var(--background))]"
     >

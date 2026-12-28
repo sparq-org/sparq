@@ -115,6 +115,36 @@ test.describe("keyboard-spine", () => {
     await expect(strip.locator("[data-close-tab]")).toHaveCount(0);
   });
 
+  test("the palette returns the focus, or gives it to the selected tab when its owner is gone", async ({
+    page,
+  }) => {
+    const selected = page
+      .getByRole("tablist", { name: "Open tools" })
+      .getByRole("tab", { selected: true });
+    const run = async (command: string) => {
+      await page.keyboard.press("Control+k");
+      await page.getByRole("combobox").fill(command);
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+    };
+    const editor = page.locator("#repl-query");
+    await editor.click();
+    await page.keyboard.press("Control+k");
+    await expect(page.getByRole("combobox")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(editor).toBeFocused();
+
+    // Opening another tool hides the editor.
+    await run("SHACL");
+    await expect(selected).toContainText("SHACL");
+    await expect(selected).toBeFocused();
+
+    // Closing the focused tab removes it.
+    await run("Close the active tab");
+    await expect(selected).toContainText("Query");
+    await expect(selected).toBeFocused();
+  });
+
   test("the import drawer's method tabs follow the arrow keys", async ({ page }) => {
     await page.locator('[data-import-trigger="topbar"]').click();
     const strip = page.getByRole("tablist", { name: "Import method" });

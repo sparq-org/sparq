@@ -343,13 +343,36 @@ test("a code block in a specification takes the focus, shows it and scrolls by k
     const wide = [...prose.querySelectorAll("pre")].find((p) => p.scrollWidth > p.clientWidth + 40);
     wide?.setAttribute("data-wide", "");
   });
-  await expect(block).toHaveRole("region");
+  await expect(block).toHaveRole("group");
   await expect(block).toHaveAccessibleName(/^Code in /);
   await block.focus();
   await page.keyboard.press("ArrowRight");
   await expect(block).toBeFocused();
   await expect(block).toHaveCSS("outline-style", "solid");
   await expect.poll(() => block.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+});
+
+test("only the code blocks and tables that scroll are Tab stops", async ({ page }) => {
+  test.skip(!existsSync(SPEC_FRAGMENT), "the specifications are not built (npm run build-specs)");
+  await gotoAppReady(page, "specs/zksparql-answers/");
+  // The boxes whose Tab stop does not match their need to scroll, and the number that scroll.
+  const boxes = () =>
+    page.locator(".spec-prose :is(pre, .table-scroll)").evaluateAll((els) => {
+      const scrolls = (el: Element) => el.scrollWidth > el.clientWidth;
+      return {
+        wrong: els.filter((el) => scrolls(el) !== el.matches('[tabindex="0"]')).length,
+        scrolling: els.filter(scrolls).length,
+        fitting: els.filter((el) => !scrolls(el)).length,
+      };
+    });
+  await expect.poll(async () => (await boxes()).wrong).toBe(0);
+  const wide = await boxes();
+  expect(wide.fitting).toBeGreaterThan(0);
+
+  // A box that no longer fits becomes a Tab stop.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(async () => (await boxes()).scrolling).toBeGreaterThan(wide.scrolling);
+  await expect.poll(async () => (await boxes()).wrong).toBe(0);
 });
 
 // ── Non-vacuity: stripping the ARIA contract off live markup must FAIL the helper. ──────────────

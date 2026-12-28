@@ -22,6 +22,7 @@ import { Dialog as DialogPrimitive } from "radix-ui";
 import { Search, CornerDownLeft } from "lucide-react";
 import { selectedOptionStore } from "@sparq/client";
 
+import { focusSelectedTab } from "@/components/workbench/tab-strip";
 import { cn } from "@/lib/utils";
 import {
   groupPaletteCommands,
@@ -147,8 +148,27 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     };
   }, []);
 
-  const [open, setOpen] = React.useState(false);
-  const openCtx = React.useMemo(() => ({ open, setOpen }), [open]);
+  const [open, setOpenState] = React.useState(false);
+  // The palette opens from a shortcut and not from a Radix trigger, so it has to remember itself
+  // which element had the focus.
+  const invokerRef = React.useRef<Element | null>(null);
+  const setOpen = React.useCallback((next: boolean | ((open: boolean) => boolean)) => {
+    setOpenState((prev) => {
+      const value = typeof next === "function" ? next(prev) : next;
+      if (value && !prev) invokerRef.current = document.activeElement;
+      return value;
+    });
+  }, []);
+  const restoreFocus = React.useCallback(() => {
+    const invoker = invokerRef.current;
+    invokerRef.current = null;
+    // The command may have moved the focus itself, for example into the import drawer.
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (invoker instanceof HTMLElement) invoker.focus();
+    // The command closed or hid the tool that had the focus.
+    if (invoker !== document.body && document.activeElement !== invoker) focusSelectedTab();
+  }, []);
+  const openCtx = React.useMemo(() => ({ open, setOpen }), [open, setOpen]);
 
   // Global ⌘K (macOS) / Ctrl-K (Windows/Linux) toggles the palette.
   React.useEffect(() => {
@@ -160,13 +180,13 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [setOpen]);
 
   return (
     <RegistryContext.Provider value={registry}>
       <OpenContext.Provider value={openCtx}>
         {children}
-        <CommandPaletteDialog open={open} onOpenChange={setOpen} />
+        <CommandPaletteDialog open={open} onOpenChange={setOpen} onClosed={restoreFocus} />
       </OpenContext.Provider>
     </RegistryContext.Provider>
   );
@@ -198,9 +218,11 @@ function PaletteInput({
 function CommandPaletteDialog({
   open,
   onOpenChange,
+  onClosed,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onClosed: () => void;
 }) {
   const commands = usePaletteCommands();
   const [optionList, setOptionList] = React.useState<HTMLDivElement | null>(null);
@@ -225,6 +247,7 @@ function CommandPaletteDialog({
           )}
         />
         <DialogPrimitive.Content
+          onCloseAutoFocus={onClosed}
           className={cn(
             "bg-card text-card-foreground fixed left-1/2 top-[12vh] z-50 w-[min(38rem,calc(100vw-2rem))] -translate-x-1/2",
             "overflow-hidden rounded-xl p-0 shadow-2xl ring-1 ring-foreground/10",

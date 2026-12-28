@@ -202,10 +202,10 @@ test("code blocks and tables take the keyboard focus under unique names from the
   );
   assert.equal(
     out,
-    '<pre tabindex="0" role="region" aria-label="Code">before any heading</pre>' +
+    '<pre tabindex="0" role="group" aria-label="Code">before any heading</pre>' +
       '<h2 id="x">1. Requests &amp; "answers"</h2>' +
-      '<pre tabindex="0" role="region" aria-label="Code in 1. Requests &amp; &quot;answers&quot;"><code>a</code></pre>' +
-      '<ol><li><pre class="wide" tabindex="0" role="region" aria-label="Code in 1. Requests &amp; &quot;answers&quot; (2)">b</pre></li></ol>' +
+      '<pre tabindex="0" role="group" aria-label="Code in 1. Requests &amp; &quot;answers&quot;"><code>a</code></pre>' +
+      '<ol><li><pre class="wide" tabindex="0" role="group" aria-label="Code in 1. Requests &amp; &quot;answers&quot; (2)">b</pre></li></ol>' +
       '<div class="table-scroll" tabindex="0" role="group" aria-label="Table in 1. Requests &amp; &quot;answers&quot;">' +
       "<table><tr><td><table></table></td></tr></table></div>" +
       "<h4>1.1. <code>ASK</code>\n form</h4>" +

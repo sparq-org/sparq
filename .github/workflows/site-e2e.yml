@@ -7,8 +7,8 @@
 # the first proof does NOT re-pay the dynamic-import + Barretenberg.new cold start (the
 # prover's `window.__zkProverColdStarts` counter stays at 1).
 #
-# SCOPE: PRs that touch site/** (or this workflow, or the nightly sweep that a unit test
-# checks) — a Rust-/docs-only PR skips this lane. It is path-
+# SCOPE: PRs that touch site/** or packages/sparq-client/** (or this workflow, or the nightly
+# sweep that a unit test checks) — a Rust-/docs-only PR skips this lane. It is path-
 # scoped, not run on `merge_group`, so the heavy browser-download + real-proving cost is
 # paid only on the PRs that actually change the site (matching js.yml / pages.yml, which
 # are likewise not merge-queue lanes). It re-runs on push to main for post-merge cover.
@@ -38,6 +38,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "site/**"
+      - "packages/sparq-client/**"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/site-e2e.yml"
@@ -47,6 +48,7 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "packages/sparq-client/**"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/site-e2e.yml"
