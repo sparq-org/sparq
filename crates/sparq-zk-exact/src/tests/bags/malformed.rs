@@ -248,10 +248,16 @@ fn a_released_term_covers_its_value() {
 fn a_released_blank_node_has_no_value() {
     let fact = "<urn:s> <urn:payments:account> _:a .\n";
     let regular = Imported::import(&credential(1, fact)).unwrap();
+    let second = Imported::import(&credential(2, fact)).unwrap();
     let odd = forge(2, fact, |t| t.pages[ACCOUNT][0][5] = 5.into());
     let r = req("SELECT ?a { ?s :account ?a }", 2);
     let template = local(r.shape().unwrap());
-    assert!(valid(&template, evaluate(&r, &[&regular])));
+    let both = evaluate(&r, &[&regular, &second]);
+    assert_eq!(
+        both.statement.release.select.as_ref().unwrap().rows.len(),
+        2
+    );
+    assert!(valid(&template, both));
     assert!(!valid(&template, evaluate(&r, &[&regular, &odd])));
 }
 
