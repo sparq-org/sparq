@@ -976,13 +976,8 @@ impl Harness {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn writes_proceed_while_a_query_evaluates() {
-    let limits = SparqlLimits {
-        timeout: Some(Duration::from_secs(2)),
-        ..Default::default()
-    };
-    let (harness, holding) = Harness::holding(limits).await;
+/// `/many`: a thousand statements to combine.
+async fn write_many(harness: &Harness) {
     let mut many = String::new();
     for n in 0..1000 {
         many.push_str(&format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"));
@@ -991,10 +986,20 @@ async fn writes_proceed_while_a_query_evaluates() {
         .request("PUT", "/many", Some("text/turtle"), None, Body::from(many))
         .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    // Joining this many combinations outlasts the deadline in any build.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_proceed_while_a_query_evaluates() {
+    let limits = SparqlLimits {
+        timeout: Some(Duration::from_secs(2)),
+        ..Default::default()
+    };
+    let (harness, holding) = Harness::holding(limits).await;
+    write_many(&harness).await;
+    // Few rows at a time, and long past the deadline in a test build.
     let query = harness.spawn_query(
-        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d . ?e <urn:p> ?f \
-         FILTER(?b < ?d && ?d < ?f && STR(?a) = STR(?f)) } }",
+        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d \
+         FILTER(SHA512(SHA512(SHA512(SHA512(CONCAT(STR(?a), STR(?d)))))) = STR(?b)) } }",
     );
     // `/held` is the last resource but `/many` that the view reads.
     holding.read_started().await;
@@ -1003,6 +1008,28 @@ async fn writes_proceed_while_a_query_evaluates() {
     harness.write_generation("first", 1).await;
     assert!(!query.is_finished(), "the write overtook the evaluation");
     assert_eq!(query.await.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+}
+
+#[tokio::test]
+async fn an_evaluation_or_response_past_the_working_limit_is_refused() {
+    let limits = SparqlLimits {
+        max_working_bytes: 400_000,
+        ..Default::default()
+    };
+    let harness = Harness::with_limits(Harness::seeded().await, limits);
+    write_many(&harness).await;
+    // Every solution of a SELECT response names its variables.
+    let subjects =
+        |name: &str| format!("SELECT ?{name} WHERE {{ GRAPH ?g {{ ?{name} <urn:p> ?o }} }}");
+    let cross = "SELECT ?a WHERE { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d } }";
+    for past in [cross.to_owned(), subjects(&"s".repeat(500))] {
+        let response = harness.direct_query(&past).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{past}");
+        let detail = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(detail.as_ref(), b"query working set limit exceeded");
+    }
+    let rows = json(harness.direct_query(&subjects("s")).await).await;
+    assert_eq!(binding_values(&rows, "s").len(), 1001);
 }
 
 #[tokio::test]

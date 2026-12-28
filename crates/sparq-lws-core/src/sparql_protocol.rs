@@ -1,12 +1,14 @@
 //! SPARQL Protocol parsing, dataset selection and result serialization shared by both modes.
 
 use crate::error::ServerError;
+use crate::sparql_view::QueryRefusal;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use spargebra::algebra::QueryDataset;
 use spargebra::{Query, SparqlParser};
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 
 /// Solid SPARQL Query's reserved opt-in for the authorized union default graph.
 const UNION_DEFAULT_GRAPH_IRI: &str = "http://www.w3.org/ns/solid/sparql#union-default-graph";
@@ -278,13 +280,21 @@ pub(crate) fn dataset(
     Ok(AuthorizedDataset { graph, graph_names })
 }
 
+/// The refusal an engine failure stands for. The engine reports causes as text.
+fn failure(error: String) -> QueryRefusal {
+    if error.contains("query budget exceeded (max-bytes)") {
+        return QueryRefusal::TooMuchWork;
+    }
+    ServerError::BadRequest(format!("query failed: {error}")).into()
+}
+
 pub(crate) fn evaluate(
     mut parsed: ParsedQuery,
     authorized: &AuthorizedDataset,
     headers: &HeaderMap,
     budget: &sparq_engine::QueryBudget,
     describe: bool,
-) -> Result<Response, ServerError> {
+) -> Result<Response, QueryRefusal> {
     let ParsedQuery { query, versions } = &mut parsed;
     expand_union_default(query, &authorized.graph_names)?;
     let prepared = sparq_engine::PreparedQuery::from_query_with_versions(
@@ -295,29 +305,48 @@ pub(crate) fn evaluate(
     let (content_type, body) = match prepared.query() {
         Query::Select { .. } | Query::Ask { .. } => {
             require_acceptable(headers, RESULTS_JSON)?;
-            let json =
-                sparq_engine::query_json_prepared_with_budget(&authorized.graph, &prepared, budget)
-                    .map_err(|error| ServerError::BadRequest(format!("query failed: {error}")))?;
+            // The response counts against the same bound as the evaluation, and stops at it.
+            let room = budget.max_bytes.unwrap_or(usize::MAX);
+            let mut json = String::new();
+            let mut fits = true;
+            sparq_engine::query_json_stream_prepared_with_budget(
+                &authorized.graph,
+                &prepared,
+                budget,
+                |chunk| {
+                    fits = chunk.len() <= room - json.len();
+                    if !fits {
+                        return ControlFlow::Break(());
+                    }
+                    json.push_str(&chunk);
+                    ControlFlow::Continue(())
+                },
+            )
+            .map_err(failure)?;
+            if !fits {
+                return Err(QueryRefusal::TooMuchWork);
+            }
             (RESULTS_JSON, json)
         }
         Query::Construct { .. } => {
             require_acceptable(headers, N_TRIPLES)?;
             let triples =
                 sparq_engine::construct_prepared_with_budget(&authorized.graph, &prepared, budget)
-                    .map_err(|error| ServerError::BadRequest(format!("query failed: {error}")))?;
+                    .map_err(failure)?;
             (N_TRIPLES, sparq_engine::triples_to_ntriples(&triples))
         }
         Query::Describe { .. } if describe => {
             require_acceptable(headers, N_TRIPLES)?;
             let triples =
                 sparq_engine::describe_prepared_with_budget(&authorized.graph, &prepared, budget)
-                    .map_err(|error| ServerError::BadRequest(format!("query failed: {error}")))?;
+                    .map_err(failure)?;
             (N_TRIPLES, sparq_engine::triples_to_ntriples(&triples))
         }
         Query::Describe { .. } => {
             return Err(ServerError::BadRequest(
                 "the query-only v1 endpoint supports SELECT, ASK, and CONSTRUCT".to_owned(),
-            ));
+            )
+            .into());
         }
     };
 

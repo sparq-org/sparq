@@ -27,6 +27,10 @@ pub struct SparqlLimits {
     pub max_resources: usize,
     /// Maximum authorized RDF bytes parsed by one query (default 64 MiB; 413 past it).
     pub max_bytes: usize,
+    /// Maximum bytes the engine estimates a query's working set to hold, and maximum bytes of a
+    /// SELECT response (default 1 GiB, 256 MiB on `wasm32`; 413 past either). A query over the
+    /// whole view keeps its terms several times over, so this is a multiple of `max_bytes`.
+    pub max_working_bytes: usize,
     /// Query assembly and evaluation deadline (default: server request timeout).
     /// `None` disables it; embedders may supply a shorter duration.
     #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +47,11 @@ impl Default for SparqlLimits {
         Self {
             max_resources: 10_000,
             max_bytes: 64 * 1024 * 1024,
+            max_working_bytes: if cfg!(target_arch = "wasm32") {
+                256 << 20
+            } else {
+                1 << 30
+            },
             #[cfg(not(target_arch = "wasm32"))]
             timeout: Some(std::time::Duration::from_secs(
                 crate::overload::DEFAULT_REQUEST_TIMEOUT_SECS,
@@ -55,8 +64,8 @@ impl Default for SparqlLimits {
 
 impl SparqlLimits {
     /// Read the environment, over the defaults:
-    /// - `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` and `SOLID_SERVER_LWS_SPARQL_MAX_BYTES`: positive
-    ///   integers;
+    /// - `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES`, `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` and
+    ///   `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES`: positive integers;
     /// - `SOLID_SERVER_LWS_SPARQL_BARRIER_MS`: positive and less than 2000;
     /// - `SOLID_SERVER_REQUEST_TIMEOUT_SECS`: the deadline (`0` disables it).
     ///
@@ -87,6 +96,10 @@ impl SparqlLimits {
                 default.max_resources,
             )?,
             max_bytes: positive("SOLID_SERVER_LWS_SPARQL_MAX_BYTES", default.max_bytes)?,
+            max_working_bytes: positive(
+                "SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES",
+                default.max_working_bytes,
+            )?,
             timeout: crate::overload::parse_request_timeout(var(
                 crate::overload::ENV_REQUEST_TIMEOUT_SECS,
             )),
@@ -117,6 +130,7 @@ pub(crate) enum QueryRefusal {
     Busy,
     TooManyResources,
     TooManyBytes,
+    TooMuchWork,
     /// The evaluation task did not finish.
     Failed,
 }
@@ -140,7 +154,7 @@ impl QueryRefusal {
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::TooManyResources => StatusCode::INSUFFICIENT_STORAGE,
-            Self::TooManyBytes => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooManyBytes | Self::TooMuchWork => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Failed => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -155,6 +169,7 @@ impl QueryRefusal {
             Self::Busy => Some("the storage is too busy to assemble a consistent view now"),
             Self::TooManyResources => Some("query resource limit exceeded"),
             Self::TooManyBytes => Some("query RDF byte limit exceeded"),
+            Self::TooMuchWork => Some("query working set limit exceeded"),
             Self::Server(_) | Self::Timeout | Self::Failed => None,
         }
     }
@@ -334,6 +349,7 @@ pub(crate) async fn answer<V: ViewSource>(
         let cancelled = Arc::clone(&abandoned.0);
         let mut budget = deadline.budget();
         budget.cancel = Some(Arc::clone(&cancelled));
+        budget.max_bytes = Some(limits.max_working_bytes);
         let answer = platform::blocking(move || {
             #[cfg(test)]
             CpuGate::wait(gates.parsing);
@@ -527,10 +543,12 @@ mod tests {
     fn the_environment_sets_each_limit() {
         const RESOURCES: &str = "SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES";
         const BYTES: &str = "SOLID_SERVER_LWS_SPARQL_MAX_BYTES";
+        const WORKING: &str = "SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES";
         const BARRIER: &str = "SOLID_SERVER_LWS_SPARQL_BARRIER_MS";
         const TIMEOUT: &str = "SOLID_SERVER_REQUEST_TIMEOUT_SECS";
         assert_eq!(read(RESOURCES, " 7 ").unwrap().max_resources, 7);
         assert_eq!(read(BYTES, "8").unwrap().max_bytes, 8);
+        assert_eq!(read(WORKING, "9").unwrap().max_working_bytes, 9);
         assert_eq!(
             read(TIMEOUT, "9").unwrap().timeout,
             Some(Duration::from_secs(9))
@@ -540,7 +558,7 @@ mod tests {
             let limits = read(BARRIER, &ms.to_string()).unwrap();
             assert_eq!(limits.barrier_budget, Duration::from_millis(ms));
         }
-        for key in [RESOURCES, BYTES, BARRIER] {
+        for key in [RESOURCES, BYTES, WORKING, BARRIER] {
             assert_eq!(read(key, " ").unwrap().max_resources, 10_000);
             for invalid in ["0", "-1", "1.5", "x"] {
                 assert!(read(key, invalid).unwrap_err().contains(key));
