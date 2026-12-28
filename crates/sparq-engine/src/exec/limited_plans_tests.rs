@@ -293,3 +293,42 @@ fn explain_analyze_shows_the_plan_that_decided() {
         assert_eq!(plan.matches("Plan:").count(), 1, "{plan}");
     }
 }
+
+#[test]
+fn unmatched_optionals_never_hold_their_matches() {
+    // 200 documents with 3 tags and 5 references each. In all but 20 of
+    // them, the first reference is used 5 times.
+    let mut ttl = String::new();
+    for i in 0..200 {
+        writeln!(ttl, ":d{i} a :T ; :tag 1, 2, 3 .").unwrap();
+        for r in 0..5 {
+            writeln!(ttl, ":d{i} :ref :r{i}_{r} .").unwrap();
+            writeln!(ttl, ":r{i}_{r} :in :b{i} ; :from {r} ; :to {r} .").unwrap();
+        }
+        for u in 0..if i % 10 == 0 { 0 } else { 5 } {
+            writeln!(ttl, ":r{i}_0 :use :u{i}_{u} .").unwrap();
+            writeln!(ttl, ":u{i}_{u} :x {u} ; :y {u} ; :z {u} .").unwrap();
+        }
+    }
+    let g = load(ttl);
+    let refs = "?d :ref ?r . ?r :in ?b ; :from ?m ; :to ?n";
+    let uses = "?r :use ?u . ?u :x ?x ; :y ?y ; :z ?z";
+    for (q, ids) in [
+        // The 1,000 references are held, but not their join with the tags.
+        (
+            format!("?d a :T ; :tag ?t OPTIONAL {{ {refs} }} FILTER(!BOUND(?r))"),
+            5,
+        ),
+        // Nor the join of the references with the 900 uses.
+        (
+            format!(
+                "?d a :T OPTIONAL {{ {refs} OPTIONAL {{ {uses} }} FILTER(!BOUND(?u)) }}
+                 FILTER(!BOUND(?r))"
+            ),
+            5,
+        ),
+    ] {
+        let q = format!("SELECT ?d WHERE {{ {q} }}");
+        assert_eq!(assert_needs_rows(&g, &q, 1000), 1000 * ids * 4, "{q}");
+    }
+}

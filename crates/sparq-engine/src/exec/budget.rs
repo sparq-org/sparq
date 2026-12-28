@@ -785,7 +785,6 @@ pub(in crate::exec) fn working_set_limited() -> bool {
 /// rows that plan holds. [`with_query_budget`] repeats the query if they
 /// exceed a cap. Updates and nested evaluations under [`with_budget`] cannot
 /// start over. A path with the same rows at every check needs no permission.
-#[cfg(any(test, feature = "algebra-rewrite", feature = "value-join"))]
 #[inline]
 pub(in crate::exec) fn keep_ordinary_plan() -> bool {
     ACTIVE.with(|a| {
