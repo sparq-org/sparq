@@ -1156,7 +1156,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             // prefix and the key is the next column.
             if i == 0
                 && run.len() < result.rows.len()
-                && !store.has_overlay()
+                && !store.is_compressed()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
             {
                 // A bound subject picks SPO. Fixing the predicate lets us
@@ -1171,7 +1171,9 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     }
                     _ => None,
                 };
-                if let Some(pattern) = prefix.filter(|_| !store.is_compressed()) {
+                // The first key can be clean while later keys have changed.
+                // Check each candidate before opening a wider range.
+                if let Some(pattern) = prefix.filter(|pat| !store.has_pending(pat)) {
                     let source = store.scan_sorted(&pattern, pp);
                     let key = pattern.iter().flatten().count();
                     // A compact index may fall back to object order.
@@ -1180,7 +1182,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                         batch = Some(source);
                     }
                 }
-                if batch.is_none() {
+                if batch.is_none() && !store.has_pending(id_pat) {
                     batch = store.scan_perm(id_pat, probe.perm);
                 }
                 #[cfg(test)]
@@ -1866,7 +1868,6 @@ fn project_unique_chain(
         || !needs_pso(build)
         || !needs_pso(probe)
         || probe.prefer_bind(build.est)
-        || store.has_overlay()
         || store.is_compressed()
     {
         return None;
@@ -2044,7 +2045,7 @@ fn project_unique_chain(
     // order puts any unbound payload first. Keep the full check on small
     // builds, on reopened indexes and when filling the direct table.
     let mut verify = keys.rows.as_ref();
-    if sparse && verify.len() >= BATCH && store.has_exact_pred_stats() {
+    if sparse && verify.len() >= BATCH && store.has_exact_pred_stat(build.id_pat[1]?) {
         let by_value = if probe_subject { Perm::Pso } else { Perm::Pos };
         if store.scan_perm(&build.id_pat, by_value)?.rows.first()?[1] == NO_ID {
             return None;
@@ -2272,7 +2273,6 @@ fn project_object_matches(
         || n >= PAR_THRESHOLD
         || input.vars.len() >= Row::new().inline_size()
         || input.col(subject).is_some()
-        || store.has_overlay()
         || store.is_compressed()
     {
         return None;
@@ -3934,6 +3934,19 @@ fn needs_pso(p: &Prepared) -> bool {
     matches!(p.id_pat, [None, Some(_), None])
 }
 
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn exact_leaf_stats(graph: &Graph, leaf: &Prepared) -> bool {
+    let store = graph.store();
+    match leaf.id_pat[1] {
+        Some(p) => store.has_exact_pred_stat(p),
+        None => store.has_exact_pred_stats(),
+    }
+}
+
 /// Two constant-object arms are sets of subject IDs. Intersect them
 /// before emitting payloads, keeping the order of the chosen DP tree.
 /// Called only for plain, interruptible projections with single-key splits.
@@ -3974,7 +3987,8 @@ pub(super) fn try_keyed_star(
         || !needs_pso(x)
         || !can_project_scans()
         || !graph.has_raw_memory_indexes()
-        || !graph.store().has_exact_pred_stats()
+        || !exact_leaf_stats(graph, a)
+        || !exact_leaf_stats(graph, b)
     {
         return None;
     }
@@ -4333,7 +4347,6 @@ pub(super) fn try_project_scans(
                     || left.col(object).is_some()
                     || (projected && left.vars.len() == Row::new().inline_size())
                     || graph.store().is_compressed()
-                    || graph.store().has_overlay()
                     || left.rows.first().is_some_and(|row| row[0] == NO_ID)
                 {
                     return None;
@@ -4370,24 +4383,26 @@ pub(super) fn try_project_scans(
     // borrowed ranges when the payload is no larger than the key list.
     // Respect indexed probes and probes that save a full parallel scan.
     #[cfg(feature = "parallel")]
-    let planned_merge = prepared[*i].est >= PAR_THRESHOLD
+    let planned_merge = || prepared[*i].est >= PAR_THRESHOLD
         || indexed_merge.unwrap_or_else(|| {
             if prepared[*j].est < PAR_THRESHOLD {
                 return prepared[*j].est <= prepared[*i].est
                     && graph.has_raw_memory_indexes()
-                    && graph.store().has_exact_pred_stats();
+                    && exact_leaf_stats(graph, &prepared[*i])
+                    && exact_leaf_stats(graph, &prepared[*j]);
             }
             !prepared[*j].saves_parallel_scan(prepared[*i].est, BIND_PROBE_COST)
                 && !graph.store().is_compressed()
-                && !graph.store().has_overlay()
+                && !graph.store().has_pending(&prepared[*i].id_pat)
+                && !graph.store().has_pending(&prepared[*j].id_pat)
         });
     #[cfg(not(feature = "parallel"))]
-    let planned_merge = indexed_merge.unwrap_or(false);
+    let planned_merge = || indexed_merge.unwrap_or(false);
     // With two fixed positions the key list has at most one triple per
     // key, so checking PSO first preserves column and tie order.
-    let (i, j) = if planned_merge
-        && prepared[*i].pos_vars.iter().flatten().count() == 1
+    let (i, j) = if prepared[*i].pos_vars.iter().flatten().count() == 1
         && needs_pso(&prepared[*j])
+        && planned_merge()
     {
         (j, i)
     } else {
@@ -4496,4 +4511,67 @@ fn bind_runs_coalesce_only_contiguous_matches() {
     let keys = [1, 3, 4, 5, 7, 10].map(|id| Row::from_slice(&[id]));
     assert_eq!(bind_runs(&keys, &rows, 1), [(2, 2), (5, 6), (6, 9)]);
     assert!(bind_runs(&keys[5..], &rows, 1).is_empty());
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_projected_ranges_match_materialized_joins() {
+    use crate::dp::JoinTree::Leaf;
+    use sparq_core::store::Perm;
+    use wcoj_tests::{bgp, CHAIN_BUILD, OBJECT_POSTING_BYTES, SIBLING_ROWS};
+
+    let mut data = String::from("@prefix : <urn:> . :s0 :key :v . :s1 :key :w .");
+    for i in 0..512 {
+        data.push_str(&format!(" :s{i} :p :s{i} ; :link :v ."));
+    }
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    if !g.store().has_perm(Perm::Pso) {
+        return;
+    }
+    let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :p ?o . ?o :link ?v . ?s :key ?k }");
+    for (pending, fresh, _) in pending_cases(
+        &g,
+        "<urn:s0> <urn:p> <urn:s1> .",
+        "<urn:s0> <urn:p> <urn:s0> .",
+    ) {
+        let prepared = prepare_bgp(&pending, &patterns).unwrap();
+        let leaf = |i| eval_join_tree(&fresh, &prepared, &Leaf(i), &[], None);
+        let compare = |actual: Bindings, reference: Bindings| {
+            assert_eq!(wcoj_tests::rowset(&actual), wcoj_tests::rowset(&reference));
+        };
+        CHAIN_BUILD.take();
+        let chain = project_unique_chain(&pending, &prepared[1], &prepared[0], None).unwrap();
+        assert_eq!(CHAIN_BUILD.take().1, 512);
+        compare(chain, join_bindings(leaf(1), leaf(0)));
+
+        let keys = leaf(2);
+        SIBLING_ROWS.take();
+        let filtered = try_project_scans(
+            &pending,
+            &prepared,
+            &Leaf(0),
+            &[],
+            None,
+            Some((&keys, false)),
+        )
+        .unwrap();
+        assert_eq!(SIBLING_ROWS.take(), Some(filtered.rows.len()));
+        compare(
+            join_bindings(keys, filtered),
+            join_bindings(leaf(2), leaf(0)),
+        );
+
+        let mut objects = leaf(2);
+        objects.vars[0] = Variable::new("o").unwrap();
+        objects.sorted_by = None;
+        OBJECT_POSTING_BYTES.take();
+        let matches = project_object_matches(&pending, &prepared[0], &objects, None).unwrap();
+        assert!(OBJECT_POSTING_BYTES.take() > 0);
+        compare(matches, join_bindings(objects, leaf(0)));
+    }
 }

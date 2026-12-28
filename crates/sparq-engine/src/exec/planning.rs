@@ -417,7 +417,7 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 
 /// A single row with one free slot fixes its key in every solution.
 /// Test just the next smallest range before planning. Leave large
-/// scans to the parallel planner and never decode or sort a range here.
+/// scans to the parallel planner. The seed may include pending changes.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
@@ -442,10 +442,12 @@ fn singleton_misses(graph: &Graph, prepared: &[Prepared]) -> bool {
     else {
         return false;
     };
+    let [None, Some(predicate), None] = other.id_pat else {
+        return false;
+    };
     if other.est >= PAR_THRESHOLD
-        || !matches!(other.id_pat, [None, Some(_), None])
         || !graph.has_raw_memory_indexes()
-        || !graph.store().has_exact_pred_stats()
+        || !graph.store().has_exact_pred_stat(predicate)
     {
         return false;
     }

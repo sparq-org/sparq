@@ -101,6 +101,7 @@ thread_local! {
     #[cfg(feature = "id-filter-fastpath")]
     pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_BATCHES: Cell<usize> = const { Cell::new(0) };
     static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
@@ -243,22 +244,31 @@ pub(super) fn probe_chain(
     let Some((&(mut pattern, input), rest)) = steps.split_first() else {
         return accept(path);
     };
-    pattern[input] = path.last().copied();
-    let scan = graph.store().scan(&pattern);
-    for row in scan.rows.iter() {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining -= 1;
-        #[cfg(test)]
-        PROBE_EDGES.set(PROBE_EDGES.get() + 1);
-        path.push(scan.to_spo(row)[2 - input]);
-        if probe_chain(graph, rest, path, remaining, accept) {
-            return true;
-        }
-        path.pop();
+    if *remaining == 0 {
+        return false;
     }
-    false
+    pattern[input] = path.last().copied();
+    let mut hit = false;
+    let _ = graph.store().scan_batches(&pattern, None, |scan| {
+        #[cfg(test)]
+        PROBE_BATCHES.set(PROBE_BATCHES.get() + 1);
+        for row in scan.rows.iter() {
+            *remaining -= 1;
+            #[cfg(test)]
+            PROBE_EDGES.set(PROBE_EDGES.get() + 1);
+            path.push(scan.to_spo(row)[2 - input]);
+            if probe_chain(graph, rest, path, remaining, accept) {
+                hit = true;
+                return ControlFlow::Break(());
+            }
+            path.pop();
+            if *remaining == 0 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    hit
 }
 
 // Recheck candidates from both index probes and materialised endpoints.
@@ -298,7 +308,7 @@ pub(super) fn try_ask(
     if patterns.len() != 6
         || trace::enabled()
         || view::default_is_empty()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
         || patterns.iter().any(has_intra_triple_repeated_var)
     {
         return Ok(None);
@@ -334,7 +344,7 @@ pub(super) fn try_ask(
     }
     budget::check(0)?;
     // Look for a shared endpoint by walking the second path backwards.
-    // Only borrow raw ranges, and only speculate when all scans are large.
+    // Only speculate on raw indexes when all scans are large.
     if !graph.store().is_compressed() {
         let left = prepare_bgp(graph, &plan.components[0].patterns)?;
         let right = prepare_bgp(graph, &plan.components[1].patterns)?;
@@ -2070,6 +2080,38 @@ mod tests {
             let rows = bag(&g, &format!("{PFX} {query}"));
             assert_eq!(rows.len(), 1);
             assert_eq!(CLASSIFICATIONS.take(), 0, "{query}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_probe_chain_stops_on_a_hit_or_spent_allowance() {
+        let mut data = String::new();
+        for i in 0..500 {
+            data.push_str(&format!("<urn:s> <urn:p> <urn:o{i}> .\n"));
+        }
+        let g = Graph::load_str(&data, "ntriples").unwrap();
+        for (pending, fresh, _) in pending_cases(
+            &g,
+            "<urn:s> <urn:p> <urn:new> .",
+            "<urn:s> <urn:p> <urn:o50> .",
+        ) {
+            let [s, p, _] = g.iter_ids().next().unwrap();
+            let pat = [Some(s), Some(p), None];
+            let expected = fresh.store().scan(&pat);
+            for limit in [1, 100] {
+                let mut path = smallvec::smallvec![s];
+                let mut left = limit;
+                PROBE_BATCHES.take();
+                let target = expected.rows[99][2];
+                let hit = probe_chain(&pending, &[(pat, 0)], &mut path, &mut left, &|path| {
+                    path[1] == target
+                });
+                assert_eq!(hit, limit == 100);
+                assert_eq!(left, 0);
+                assert_eq!(path.len(), if hit { 2 } else { 1 });
+                assert!(PROBE_BATCHES.take() > 0);
+            }
         }
     }
 

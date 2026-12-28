@@ -8,9 +8,9 @@
 //! so a wrong estimate costs at most the cap and never a long scan. A
 //! declined query goes to the engine unchanged.
 //!
-//! Only raw in-memory indexes without pending updates qualify. There a range
-//! is a borrowed slice whose exact size is known before any row is read, and
-//! no lookup can block on a page or decode a compressed block.
+//! Only raw in-memory indexes with bounded pending changes qualify.
+//! Check exact predicate counts before opening any ranges. Each join
+//! reads borrowed slices whose sizes are known before reading any rows.
 
 use std::borrow::Cow;
 
@@ -134,7 +134,8 @@ pub(crate) fn can_probe_inline(graph: &Graph, query: &PreparedQuery) -> bool {
     query.versions().is_empty()
         // The worker would not inherit a caller's thread-local empty default.
         && !sparq_engine::view_empties_default_graph()
-        && !graph.store().has_overlay()
+        // Bound the first sort of pending changes on the request thread.
+        && graph.store().overlay_len() <= 4096
         && graph.has_raw_memory_indexes()
 }
 
@@ -294,6 +295,11 @@ impl<'g> Reader<'g> {
         if new.is_empty() {
             return Some(());
         }
+        // Every pending change intersects the complete SPO range. Decline
+        // before scan_perm could materialize it on the request thread.
+        if self.graph.store().has_overlay() {
+            return None;
+        }
         let all = self.graph.store().scan_perm(&[None; 3], Perm::Spo)?;
         let Cow::Borrowed(all) = all.rows else {
             return None;
@@ -435,10 +441,6 @@ impl Step<'_> {
 /// Every solution of the pattern, or `None` when finding them could cost more
 /// than the cap allows.
 fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
-    // Exact counts and distinct values bound the work before it starts.
-    if !graph.store().has_exact_pred_stats() {
-        return None;
-    }
     let mut table = Table {
         names: Vec::with_capacity(MAX_VARIABLES),
         cells: Vec::new(),
@@ -459,6 +461,15 @@ fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
                 key[position] = Some(id);
             }
             slots[position] = slot;
+        }
+        // Check before searching. Every later lookup only adds bindings
+        // to this pattern, so it too will borrow its entire range.
+        let exact = match key[1] {
+            Some(p) => graph.store().has_exact_pred_stat(p),
+            None => graph.store().has_exact_pred_stats(),
+        };
+        if !exact {
+            return None;
         }
         let range = if key[0].is_some() || key[2].is_some() {
             Some(reader.search(&key)?)
@@ -1011,6 +1022,60 @@ mod tests {
         let query = prepare(&format!("ASK {body}"));
         let answer = ask(&graph, &query, &QueryBudget::default());
         assert_eq!(answer, Some(true));
+    }
+
+    #[test]
+    fn pending_changes_allow_only_unchanged_predicates_inline() {
+        let base = Graph::load_str(
+            "<urn:s> <urn:p> _:b .\n<urn:t> <urn:q> _:b .\n<urn:s> <urn:r> <urn:t> .",
+            "nt",
+        )
+        .unwrap();
+        let text = "SELECT ?s ?t WHERE { ?s <urn:p> ?x . ?t <urn:q> ?x }";
+        let query = prepare("ASK { ?s <urn:p> ?x . ?t <urn:q> ?x }");
+        let budget = QueryBudget::default();
+        let insert = "<urn:t> <urn:p> _:b .";
+        let delete = "<urn:t> <urn:q> _:b .";
+        for (add, del, eligible) in [
+            ("<urn:s> <urn:r> _:b .", "", true),
+            ("", "<urn:s> <urn:r> <urn:t> .", true),
+            (insert, "", false),
+            ("", delete, false),
+            (insert, delete, false),
+        ] {
+            let mut graph = base.fork();
+            graph.apply_delta_nquads(add, del).unwrap();
+            assert!(graph.store().has_overlay());
+            let got = select(&graph, text);
+            assert_eq!(got.is_some(), eligible);
+            assert_eq!(ask(&graph, &query, &budget), eligible.then_some(true));
+            if let Some(json) = got {
+                assert_eq!(
+                    solutions(&json),
+                    solutions(&sparq_engine::query_json(&graph, text).unwrap())
+                );
+            }
+            assert!(select(&graph, "SELECT * WHERE { <urn:s> ?p ?x }").is_none());
+            // Locating a shared subject needs a borrowed whole index.
+            assert!(select(&graph, "SELECT * WHERE { ?s <urn:p> ?x ; <urn:q> ?y }").is_none());
+        }
+    }
+
+    #[test]
+    fn inline_probe_bounds_pending_sort_work() {
+        let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        let q = prepare("ASK { <urn:s> <urn:p> ?o }");
+        let data: String = (0..4096)
+            .map(|i| format!("<urn:x{i}> <urn:q> <urn:s> .\n"))
+            .collect();
+        graph.apply_delta_nquads(&data, "").unwrap();
+        assert_eq!(graph.store().overlay_len(), 4096);
+        assert_eq!(ask(&graph, &q, &QueryBudget::default()), Some(true));
+        graph
+            .apply_delta_nquads("<urn:last> <urn:q> <urn:s> .", "")
+            .unwrap();
+        assert_eq!(ask(&graph, &q, &QueryBudget::default()), None);
+        assert!(sparq_engine::ask_prepared(&graph, &q).unwrap());
     }
 
     #[test]

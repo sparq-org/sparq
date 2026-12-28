@@ -47,9 +47,6 @@ fn deleted_cache_is_lazy_reused_and_accounted() {
     let mut store = TripleStore::from_triples(triples());
     store.apply_delta(&[], &[[1, 1, 2], [2, 2, 4], [3, 3, 6]]);
     let ov = store.overlay.as_ref().unwrap();
-    // A full dump can start merging without building a deletion projection.
-    let flow = store.scan_batches(&[None; 3], None, |_| std::ops::ControlFlow::Break(()));
-    assert!(flow.is_break());
     assert!(ov.deleted_by_perm.iter().all(|s| s.get().is_none()));
     let cold_heap = ov.heap_bytes();
     let mut expected_heap = cold_heap;
@@ -111,7 +108,6 @@ fn deleted_cache_matches_rebuild_after_mixed_deltas() {
     assert!(!store.has_overlay());
 }
 
-#[cfg(feature = "overlay-deleted-projections")]
 #[test]
 fn deleted_cache_survives_insert_only_and_noop_deltas() {
     let mut reference = triples();
@@ -152,7 +148,6 @@ fn deleted_cache_survives_insert_only_and_noop_deltas() {
     }
 }
 
-#[cfg(feature = "overlay-deleted-projections")]
 #[test]
 fn deleted_cache_actual_tombstone_changes_invalidate_before_publication() {
     let mut reference = triples();
@@ -181,7 +176,6 @@ fn deleted_cache_actual_tombstone_changes_invalidate_before_publication() {
     }
 }
 
-#[cfg(feature = "overlay-deleted-projections")]
 #[test]
 fn deleted_cache_inclusive_bounds_and_empty_ranges() {
     let mut ov = Overlay::default();
@@ -211,7 +205,6 @@ fn deleted_cache_compressed_base_matches_rebuild() {
     sweep(&store, &reference);
 }
 
-#[cfg(feature = "overlay-deleted-projections")]
 #[test]
 fn deleted_cache_fork_and_clone_are_independent() {
     let mut original = TripleStore::from_triples(triples());
@@ -512,40 +505,243 @@ fn bound_lookups_after_deletions_match_a_rebuild() {
     }
 }
 
-// Default reads must not allocate a hidden deletion projection.
-#[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
-fn deleted_projection_feature_off_preserves_main_layout_and_heap() {
-    let mut store = TripleStore::from_triples(triples());
-    store.apply_delta(&[], &[[1, 1, 2], [2, 2, 4], [3, 3, 6]]);
-    let before = store.heap_bytes();
-    for &perm in BUILT {
-        for _ in 0..3 {
-            let scan = store
-                .scan_perm(&[Some(12), Some(4), Some(16)], perm)
-                .unwrap();
-            assert_eq!(scan.rows.len(), 1);
-            assert!(matches!(scan.rows, Cow::Borrowed(_)));
-            assert_eq!(store.estimate(&[Some(1), Some(1), Some(2)]), 0);
-            assert_eq!(
-                store.heap_bytes(),
-                before,
-                "default reads retain no deletion projection"
-            );
+fn deletion_projection_follows_passes_per_order() {
+    for d in [1usize, 2, 7, 8, 17] {
+        let base = triples();
+        let mut store = TripleStore::from_triples(base.clone());
+        store.apply_delta(&[], &base[..d]);
+        let cold = store.heap_bytes();
+        let passes = if cfg!(feature = "overlay-deleted-projections") {
+            0
+        } else {
+            d.ilog2()
+        };
+        for &perm in BUILT {
+            let ov = store.overlay.as_ref().unwrap();
+            let slot = &ov.deleted_by_perm[perm as usize];
+            for i in 0..passes {
+                if i % 2 == 0 {
+                    assert_eq!(ov.deleted_count(perm, [0; 3], [Id::MAX; 3]), d);
+                } else {
+                    let rows = ov.deleted_rows(perm, [0; 3], [Id::MAX; 3]);
+                    assert!(matches!(rows, Cow::Owned(_)));
+                    assert_eq!(rows.len(), d);
+                }
+                assert!(slot.get().is_none());
+            }
+            assert!(matches!(
+                ov.deleted_rows(perm, [0; 3], [Id::MAX; 3]),
+                Cow::Borrowed(_)
+            ));
+            assert_eq!(slot.get().unwrap().len(), d);
+        }
+        assert!(store.heap_bytes() >= cold + BUILT.len() * size_of_val(&base[..d]));
+        let fork = store.fork();
+        store.apply_delta(&[[100; 3]], &[]);
+        assert!(store.overlay.as_ref().unwrap().deleted_by_perm[0]
+            .get()
+            .is_some());
+        store.apply_delta(&[], &base[d..d + 1]);
+        assert_eq!(
+            store.scan(&[None; 3]).rows[..base.len() - d - 1],
+            base[d + 1..]
+        );
+        assert_eq!(
+            store.overlay.as_ref().unwrap().deleted_by_perm[0]
+                .get()
+                .is_some(),
+            cfg!(feature = "overlay-deleted-projections")
+        );
+        assert_eq!(fork.scan(&[None; 3]).rows, &base[d..]);
+    }
+}
+
+#[test]
+fn ordered_batches_lend_whole_runs_and_stop_at_each_boundary() {
+    use std::ops::ControlFlow;
+    let base: Vec<_> = (0..600).map(|s| [2 * s, 1, 1]).collect();
+    let mut store = TripleStore::from_triples(base.clone());
+    let original = store.fork();
+    let raw = original.scan(&[None; 3]);
+    let ptr = raw.rows.as_ptr_range();
+    // The first long run crosses a block boundary. Include short runs,
+    // buffered additions, a long deleted stretch and a borrowed tail.
+    store.apply_delta(&[[191, 1, 1], [319, 1, 1], [329, 1, 1]], &base[166..400]);
+    let mut batches = Vec::new();
+    let flow = store.scan_perm_batches(&[None; 3], Perm::Spo, |batch| {
+        assert!(!batch.rows.is_empty());
+        batches.push((ptr.contains(&batch.rows.as_ptr()), batch.rows.to_vec()));
+        ControlFlow::Continue(())
+    });
+    assert_eq!(flow, Some(ControlFlow::Continue(())));
+    assert!(batches
+        .iter()
+        .any(|(lent, rows)| *lent && rows == &base[96..160]));
+    assert!(batches
+        .iter()
+        .any(|(lent, rows)| *lent && rows == &base[400..]));
+    for stop in 1..=batches.len() {
+        let mut calls = 0;
+        let flow = store.scan_perm_batches(&[None; 3], Perm::Spo, |batch| {
+            assert_eq!(batch.rows, batches[calls].1);
+            calls += 1;
+            if calls == stop {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(calls, stop);
+        assert_eq!(flow, Some(ControlFlow::Break(())));
+    }
+    for p in Perm::ALL {
+        let mut pat = [None; 3];
+        if store.has_perm(p) {
+            pat[p.order()[1]] = Some(1);
+        }
+        assert!(store.scan_perm(&pat, p).is_none());
+        assert_eq!(
+            store.scan_perm_batches(&pat, p, |_| panic!("declined")),
+            None
+        );
+    }
+}
+
+#[test]
+fn partial_batches_do_not_wait_through_deleted_blocks() {
+    use crate::compress::{BLOCK, DECODED_BLOCKS};
+    use std::ops::ControlFlow;
+    let base: Vec<_> = (0..4 * BLOCK as Id).map(|s| [s, 1, 1]).collect();
+    for mut store in [
+        TripleStore::from_triples(base.clone()),
+        TripleStore::from_triples_compressed(base.clone()),
+    ] {
+        // The next survivor starts the second block. Even a one-row
+        // delay would put it in the first batch on a raw index.
+        let deleted: Vec<_> = base[1..BLOCK]
+            .iter()
+            .chain(&base[BLOCK + 1..])
+            .copied()
+            .collect();
+        store.apply_delta(&[], &deleted);
+        DECODED_BLOCKS.take();
+        let flow = store.scan_perm_batches(&[None; 3], Perm::Spo, |batch| {
+            assert_eq!(*batch.rows, base[..1]);
+            ControlFlow::Break(())
+        });
+        assert_eq!(flow, Some(ControlFlow::Break(())));
+        assert_eq!(DECODED_BLOCKS.take(), usize::from(store.is_compressed()));
+    }
+}
+
+#[test]
+fn random_pending_ranges_match_fresh_indexes() {
+    use std::ops::ControlFlow;
+    let mut seed = 12345u32;
+    let mut rand = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 8
+    };
+    let mut base: Vec<_> = (0..700)
+        .map(|_| [2 * (rand() % 300 + 1), rand() % 7, rand() % 37])
+        .collect();
+    base.sort_unstable();
+    base.dedup();
+    for (d, a, clustered) in [
+        (1usize, 0, false),
+        (0, 1, false),
+        (7, 13, true),
+        (91, 48, false),
+        (421, 373, true),
+        (451, 379, false),
+    ] {
+        let mut del = base.clone();
+        if clustered {
+            del = base[..d / 2]
+                .iter()
+                .chain(&base[base.len() - d.div_ceil(2)..])
+                .copied()
+                .collect();
+        } else {
+            for i in 0..d {
+                let j = i + rand() as usize % (base.len() - i);
+                del.swap(i, j);
+            }
+            del.truncate(d);
+        }
+        let mut add: Vec<_> = (0..a)
+            .map(|i| {
+                let key = if clustered {
+                    (i % 2) as Id * 280 + rand() % 20
+                } else {
+                    rand() % 300
+                };
+                [2 * key + 1, rand() % 7, rand() % 37]
+            })
+            .collect();
+        if a > 1 {
+            add.extend([[0; 3], [999; 3]]);
+        }
+        let fresh = TripleStore::from_triples(
+            base.iter()
+                .filter(|t| !del.contains(t))
+                .chain(&add)
+                .copied()
+                .collect(),
+        );
+        for mut store in [
+            TripleStore::from_triples(base.clone()),
+            TripleStore::from_triples_compressed(base.clone()),
+        ] {
+            store.apply_delta(&add, &del);
+            for &t in base.iter().chain(&add) {
+                assert_eq!(store.contains(t), fresh.contains(t));
+            }
+            for &perm in BUILT {
+                for t in base
+                    .iter()
+                    .step_by(80)
+                    .chain(del.iter().take(2))
+                    .chain(add.iter().take(2))
+                    .chain(&[[0; 3], [999; 3]])
+                {
+                    for lead in 0..=3 {
+                        let mut pat = [None; 3];
+                        for &i in &perm.order()[..lead] {
+                            pat[i] = Some(t[i]);
+                        }
+                        let pending = add
+                            .iter()
+                            .chain(&del)
+                            .any(|r| (0..3).all(|i| pat[i].is_none_or(|x| x == r[i])));
+                        assert_eq!(store.has_pending(&pat), pending);
+                        let expected = fresh.scan_perm(&pat, perm).unwrap();
+                        assert_eq!(store.estimate(&pat), expected.rows.len());
+                        assert_eq!(store.scan_perm(&pat, perm).unwrap().rows, expected.rows);
+                        let mut rows = Vec::new();
+                        let flow = store.scan_perm_batches(&pat, perm, |batch| {
+                            assert_eq!(batch.perm, perm);
+                            assert!(!batch.rows.is_empty());
+                            rows.extend_from_slice(&batch.rows);
+                            ControlFlow::Continue(())
+                        });
+                        assert_eq!(flow, Some(ControlFlow::Continue(())));
+                        assert_eq!(rows, *expected.rows);
+                        let plain = fresh.scan(&pat);
+                        super::tests::assert_scan_batches(
+                            &store,
+                            &pat,
+                            None,
+                            plain.perm,
+                            &plain.rows,
+                        );
+                        if !pending && !store.is_compressed() {
+                            assert!(matches!(store.scan(&pat).rows, Cow::Borrowed(_)));
+                        }
+                    }
+                }
+            }
         }
     }
-    let frozen = store.fork();
-    assert_eq!(frozen.heap_bytes(), before);
-    // These are the three fields of main's Overlay. This is an empirical default-off
-    // footprint budget for the supported configurations, not a repr(Rust) layout
-    // guarantee. It also detects retained cache metadata whose slots own no heap
-    // memory. Compiler or target layout changes require reassessing this budget.
-    let main_fields = std::mem::size_of::<Vec<[Id; 3]>>()
-        + std::mem::size_of::<rustc_hash::FxHashSet<[Id; 3]>>()
-        + std::mem::size_of::<[std::sync::OnceLock<Vec<[Id; 3]>>; 6]>();
-    assert_eq!(std::mem::size_of::<Overlay>(), main_fields);
-    assert_eq!(
-        std::mem::align_of::<Overlay>(),
-        std::mem::align_of::<usize>()
-    );
 }

@@ -937,7 +937,10 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
             let actual = join(Some((1, ScanCmp::Predicate(predicate))));
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.rows, expected.rows);
-            let scans = if !raw {
+            let changed = predicate == id(&g, "http://ex/age");
+            let scans = if !raw
+                && (changed || g.store().is_compressed() || !g.store().has_perm(Perm::Pso))
+            {
                 vec![Perm::Spo; 5]
             } else if g.store().has_perm(Perm::Pso) {
                 vec![Perm::Spo, Perm::Pso]
@@ -1544,16 +1547,21 @@ fn dp_sparse_tags_keep_the_compressed_offer_plan() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
-fn dp_interruptible_select_keeps_pending_inserts_in_spo_order() {
+fn dp_interruptible_select_limits_pending_ordered_reads() {
     let mut g = Graph::load_str(
         "@prefix : <urn:> . :alice :follows :eve, :doug ; :knows :jake .
          :bob :knows :eve, :pat . :carol :knows :eve, :eliza .",
         "turtle",
     )
     .unwrap();
-    g.apply_delta_nquads("<urn:other> <urn:knows> <urn:jake> .", "")
+    let inserts: String = (0..65_536)
+        .map(|i| format!("<urn:other{i}> <urn:knows> <urn:jake> .\n"))
+        .collect();
+    g.apply_delta_nquads(&inserts, "").unwrap();
+    let mut over = g.fork();
+    over.apply_delta_nquads("<urn:last> <urn:knows> <urn:jake> .", "")
         .unwrap();
-    assert!(g.store().has_overlay());
+    assert_eq!(over.store().overlay_len(), 65_537);
     // All three ranges are available in SPO. Ordering Alice's range by
     // ?friend would build an SOP projection of every pending insert.
     let q = "PREFIX : <urn:> SELECT ?rel ?friend WHERE {
@@ -1568,13 +1576,20 @@ fn dp_interruptible_select_keeps_pending_inserts_in_spo_order() {
             ..Default::default()
         },
     ] {
-        let cold = g.fork();
+        RANGE_CHECKED.take();
+        let at_limit = crate::query_with_budget(&g, q, &budget).unwrap();
+        assert!(RANGE_CHECKED.take());
+        let cold = over.fork();
         let before = cold.store().heap_bytes();
         DP_JOINS.take();
         let got = crate::query_with_budget(&cold, q, &budget).unwrap();
         assert_eq!(got.rows, [vec![iri("urn:follows"), iri("urn:eve")]]);
+        assert_eq!(got.rows, at_limit.rows);
+        assert!(!RANGE_CHECKED.take());
         assert_eq!(cold.store().heap_bytes(), before);
         assert_eq!(DP_JOINS.take(), (0, 2));
+        assert_eq!(crate::query(&cold, q).unwrap().rows, got.rows);
+        assert_eq!(DP_JOINS.take(), (2, 0));
     }
 }
 
@@ -1602,17 +1617,29 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
         ] {
             g.apply_delta_nquads(add, del).unwrap();
             let updated = !add.is_empty() || !del.is_empty();
-            for body in [
-                "?s :name 'Big' . ?s :stocks ?item . ?item :sku 'sku0'",
-                "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
+            let mut fresh = g.fork();
+            fresh.compact().unwrap();
+            for (body, expect_probes) in [
+                (
+                    "?s :name 'Big' . ?s :stocks ?item . ?item :sku 'sku0'",
+                    true,
+                ),
+                (
+                    "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
+                    false,
+                ),
             ] {
                 let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
                 let (bag, [unlimited, interruptible]) =
-                    check_cout_plan_and_probes(&g, &q, !updated);
+                    check_cout_plan_and_probes(&g, &q, true);
                 assert_eq!(bag.len(), rows);
+                assert_eq!(bag, query_bag(crate::query(&fresh, &q).unwrap()));
                 if updated {
                     assert!(unlimited > 0, "selective lookups survive updates");
-                    assert_eq!(interruptible, 0, "pending updates require a scan");
+                    // The reversed order can merge instead of probing.
+                    if expect_probes {
+                        assert!(interruptible > 0);
+                    }
                 }
             }
         }
@@ -2747,7 +2774,11 @@ fn dp_singleton_miss_matches_materialized_joins() {
         max_rows: Some(1024),
         ..Default::default()
     };
-    for g in [g.fork(), g.into_compressed()] {
+    let mut pending = g.fork();
+    pending
+        .apply_delta_nquads("<urn:new> <urn:other> <urn:x> .", "")
+        .unwrap();
+    for g in [g.fork(), pending, g.into_compressed()] {
         for (body, rows, miss) in [
             ("?s :more ?y ; :value ?x . :pick :miss ?s", 0, true),
             ("?x :link ?s . ?s :tag :no ; :more ?y", 0, true),
@@ -3042,4 +3073,77 @@ fn bind_projection_matches_general_rows_and_declines_incompatible_runs() {
             assert_eq!(actual.rows, reference.rows);
         }
     });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pending_bind_ranges_check_later_keys_before_widening() {
+    let base = Graph::load_str(TTL, "turtle").unwrap();
+    let age = id(&base, "http://ex/age");
+    let key = Variable::new("k").unwrap();
+    let vars = [Some(Variable::new("s").unwrap()), None, Some(key.clone())];
+    let drivers = [NO_ID, 10, 20, 21, 30].map(|v| {
+        let id = if v == NO_ID {
+            NO_ID
+        } else {
+            base.id_of(&Literal::from(v).into()).unwrap()
+        };
+        Row::from_slice(&[id])
+    });
+    let eval = |g: &Graph| {
+        let driver = Bindings::unsorted(vec![key.clone()], drivers.to_vec());
+        bind_join(g, driver, &[None, Some(age), None], &vars, 0, 2, None)
+            .unwrap()
+            .rows
+    };
+    for (pending, fresh, changed) in pending_cases(
+        &base,
+        r#"<http://ex/n3> <http://ex/age> "20"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        r#"<http://ex/n1> <http://ex/age> "10"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+    ) {
+        let expected = eval(&fresh);
+        take_observed();
+        assert_eq!(eval(&pending), expected);
+        assert_eq!(take_observed().1, if changed { drivers.len() } else { 2 });
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_singleton_uses_the_live_seed_and_exact_other_range() {
+    let base = Graph::load_str(
+        "@prefix : <urn:> . :pick :seed :s . :t :p :x, :y ; :q :x, :y, :z .",
+        "turtle",
+    )
+    .unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { :pick :seed ?s . ?s :p ?x ; :q ?y }";
+    for (pending, fresh, related) in pending_cases(
+        &base,
+        "<urn:s> <urn:p> <urn:x> .",
+        "<urn:t> <urn:p> <urn:y> .",
+    ) {
+        let expected = query_bag(crate::query(&fresh, q).unwrap());
+        DP_PLAN.take();
+        assert_eq!(
+            query_bag(crate::query_with_budget(&pending, q, &live).unwrap()),
+            expected
+        );
+        assert_eq!(
+            DP_PLAN.take().is_none(),
+            !related && base.store().has_perm(Perm::Pso)
+        );
+    }
+    let mut moved = base.fork();
+    moved
+        .apply_delta_nquads(
+            "<urn:pick> <urn:seed> <urn:t> .",
+            "<urn:pick> <urn:seed> <urn:s> .",
+        )
+        .unwrap();
+    assert_eq!(crate::query_with_budget(&moved, q, &live).unwrap().len(), 6);
 }

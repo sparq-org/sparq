@@ -615,7 +615,6 @@ pub(super) fn try_string_scan(
         || view::default_is_empty()
         || budget::working_set_limited()
         || budget::evaluation_capacity_active()
-        || store.has_overlay()
         || store.is_compressed()
         || !store.has_perm(Perm::Pso)
     {
@@ -626,6 +625,9 @@ pub(super) fn try_string_scan(
     let Some(p) = pat[1] else {
         return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], vec![])));
     };
+    if store.has_pending(&pat) {
+        return Ok(None);
+    }
     let scan = store.scan(&pat);
     let n = scan.rows.len();
     let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
@@ -1077,6 +1079,25 @@ mod string_block_mutations {
         let pso = g.store().has_perm(Perm::Pso);
         assert_eq!(first(g, best), if pso { g.len() } else { 0 });
         check_warm(g, best);
+    }
+
+    #[test]
+    fn pending_string_scan_only_uses_unchanged_ranges() {
+        let g = graph(BEST);
+        for (pending, fresh, related) in pending_cases(
+            &g,
+            r#"<urn:s1> <urn:p> "" ."#,
+            &format!(r#"<urn:s{BEST}> <urn:p> "a" ."#),
+        ) {
+            let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+            let expected = crate::query(&fresh, q).unwrap();
+            STRING_SCAN_VISITS.take();
+            assert_eq!(crate::query(&pending, q).unwrap().rows, expected.rows);
+            assert_eq!(
+                STRING_SCAN_VISITS.take() > 0,
+                !related && g.store().has_perm(Perm::Pso)
+            );
+        }
     }
 
     #[test]

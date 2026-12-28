@@ -64,6 +64,17 @@ mod filter_probe;
 #[cfg(feature = "value-join")]
 pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
+/// The first ordered read can sort all pending changes without polling.
+#[cfg(any(
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join"
+))]
+fn ordered_reads_allowed(graph: &Graph) -> bool {
+    const MAX_PENDING: usize = 65_536;
+    !budget::active() || graph.store().overlay_len() <= MAX_PENDING
+}
+
 /// Filter pushdown can change intermediate sizes and which operands are
 /// evaluated. Retain the original plan when either is observable.
 #[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
@@ -968,3 +979,32 @@ mod scalar_program;
 use self::scalar_program::eval_scalar;
 #[cfg(not(feature = "scalar-program"))]
 use self::compiled::eval_compiled as eval_scalar;
+
+/// Rebuild the indexes with the same dictionary so tests can compare ID
+/// bags directly, including blank nodes and duplicate join bindings.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn pending_cases<'a>(
+    base: &'a Graph,
+    insert: &'a str,
+    delete: &'a str,
+) -> impl Iterator<Item = (Graph, Graph, bool)> + 'a {
+    [
+        ("<urn:unused> <urn:unrelated> <urn:unused> .", "", false),
+        (insert, "", true),
+        ("", delete, true),
+        (insert, delete, true),
+    ]
+    .into_iter()
+    .map(|(add, del, related)| {
+        let mut pending = base.fork();
+        pending.apply_delta_nquads(add, del).unwrap();
+        assert_eq!(
+            pending.store().overlay_len(),
+            add.lines().count() + del.lines().count()
+        );
+        let mut fresh = pending.fork();
+        fresh.compact().unwrap();
+        assert!(!fresh.store().has_overlay());
+        (pending, fresh, related)
+    })
+}

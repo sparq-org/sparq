@@ -354,7 +354,7 @@ pub(super) fn try_root(
         })
         || !sip::enabled()
         || trace::enabled()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
         || view::default_is_empty()
         || cfg!(feature = "yannakakis")
         || crate::dp::active().is_none()

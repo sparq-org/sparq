@@ -21,7 +21,7 @@ pub(super) fn bgp(sparql: &str) -> Vec<TriplePattern> {
 }
 
 /// Sorted set of result rows from a Bindings, for order-independent equality.
-fn rowset(b: &Bindings) -> Vec<Vec<(String, Id)>> {
+pub(super) fn rowset(b: &Bindings) -> Vec<Vec<(String, Id)>> {
     let mut rows: Vec<Vec<(String, Id)>> = b
         .rows
         .iter()
@@ -593,7 +593,7 @@ fn key_list_merge_preserves_payload_order_and_selective_probes() {
         (&graph, "?s :key 1", "?s :other ?o", None, pso),
         (&graph, "?s :key 1", "?s :small ?o", None, false),
         (&graph, "?s :key 3", "?s :small ?o", gt, false),
-        (&updated, "?s :key 3", "?s :small ?o", None, false),
+        (&updated, "?s :key 3", "?s :small ?o", None, pso),
         (&compressed, "?s :key 3", "?s :small ?o", None, false),
         (&graph, "?s :key 1", "?s :p ?o", None, pso),
         (&graph, "?s :key 2", "?s :p ?o", None, pso),
@@ -1057,6 +1057,30 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert_eq!(grouped, 24);
                 assert_eq!(probes, 17 + 9);
                 assert_eq!(actual.rows.len(), 1 + 15 * 8);
+
+                // An unrelated update keeps the uniqueness proof. Replacing
+                // one key with a duplicate preserves the stale distinct count.
+                let mut pending = graph.fork();
+                pending
+                    .apply_delta_nquads("<urn:x> <urn:extra> <urn:y> .", "")
+                    .unwrap();
+                let got = eval_join_tree(&pending, &prepared, &tree, &[], projection);
+                assert_eq!(CHAIN_BUILD.take(), (0, 0));
+                assert_eq!(CHAIN_PROBES.take(), probes);
+                assert_eq!(got.rows, expected.rows);
+                pending
+                    .apply_delta_nquads(
+                        "<urn:k2> <urn:all> <urn:second> .",
+                        "<urn:k3> <urn:all> <urn:value> .",
+                    )
+                    .unwrap();
+                let prepared = prepare_bgp(&pending, &patterns).unwrap();
+                let got = eval_join_tree(&pending, &prepared, &tree, &[], projection);
+                let mut rebuilt = pending.fork();
+                rebuilt.compact().unwrap();
+                let leaf = |i| eval_join_tree(&rebuilt, &prepared, &Leaf(i), &[], None);
+                let reference = join_bindings(leaf(0), join_bindings(leaf(1), leaf(2)));
+                assert_eq!(rowset(&got), rowset(&reference));
 
                 // Even matching saved counts must leave verification on.
                 let root = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
@@ -1615,6 +1639,21 @@ fn keyed_star_incoming_probe_matches_both_hash_orders() {
             ttl.push_str(&format!(" :u{i} :edge :s{target} ."));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (pending, fresh, related) in pending_cases(
+            &g,
+            "<urn:s701> <urn:a> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+            "<urn:s0> <urn:a> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        ) {
+            let prepared = prepare_bgp(&pending, &patterns).unwrap();
+            budget::with_budget(&live, || {
+                let expected = eval_join_tree(&fresh, &prepared, &tree, &[], None);
+                KEYED_STAR_STEPS.take();
+                let actual = try_keyed_star(&pending, &prepared, &tree)
+                    .unwrap_or_else(|| eval_join_tree(&pending, &prepared, &tree, &[], None));
+                assert_eq!(KEYED_STAR_STEPS.take().is_some(), direct && pso && !related);
+                assert_eq!(actual.rows, expected.rows);
+            });
+        }
         let prepared = prepare_bgp(&g, &patterns).unwrap();
         budget::with_budget(&live, || {
             let general = || eval_join_tree(&g, &prepared, &tree, &[], None);
@@ -1756,5 +1795,46 @@ fn keyed_star_random_ranges_preserve_products_and_probe_order() {
         }
         assert_eq!(merge_keyed_star(&a, &b, &x, None), single);
         assert_eq!(merge_keyed_star(&a, &b, &x, Some(&y)), paired);
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_planned_merge_checks_both_inputs() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
+    let mut data =
+        String::from("@prefix : <urn:> . :a :key :yes ; :small :v ; :large :v . :b :key :yes .");
+    for i in 0..PAR_THRESHOLD {
+        data.push_str(&format!(" :s{i} :large :v ."));
+    }
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    for p in ["small", "large"] {
+        let patterns = bgp(&format!(
+            "PREFIX : <urn:> SELECT * WHERE {{ ?s :key :yes . ?s :{p} ?v }}"
+        ));
+        for (pred, obj) in [("key", "yes"), (p, "v")] {
+            for (pending, fresh, related) in pending_cases(
+                &g,
+                &format!("<urn:fresh> <urn:{pred}> <urn:{obj}> ."),
+                &format!("<urn:a> <urn:{pred}> <urn:{obj}> ."),
+            ) {
+                let prepared = prepare_bgp(&pending, &patterns).unwrap();
+                let leaf = |i| eval_join_tree(&fresh, &prepared, &Leaf(i), &[], None);
+                let expected = join_bindings(leaf(0), leaf(1));
+                MERGED_SCANS.take();
+                let got = eval_join_tree(&pending, &prepared, &tree, &[], None);
+                assert_eq!(rowset(&got), rowset(&expected));
+                assert_eq!(
+                    MERGED_SCANS.take(),
+                    usize::from(!related && g.store().has_perm(Perm::Pso))
+                );
+            }
+        }
     }
 }

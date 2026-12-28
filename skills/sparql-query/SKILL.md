@@ -101,7 +101,7 @@ indexes and an in-memory dictionary, including after reopening a store with
 all these sections loaded into memory. Check `g.store().has_overlay()` separately
 when scheduling point lookups against the base alone.
 For a uniqueness check, use the counts from `g.store().pred_stat(predicate_id)`
-only when `g.store().has_exact_pred_stats()` is true. Otherwise verify the keys
+only when `g.store().has_exact_pred_stat(predicate_id)` is true. Otherwise verify the keys
 in the scan. Exact counts alone do not rule out an unbound ID.
 
 ## Key APIs
@@ -1306,8 +1306,9 @@ SPARQL Update `USING` identity behavior.
   eligible binary groups with at least three patterns. It minimizes the sum
   of estimated intermediate cardinalities (`Cout`) by default. For a star with a
   deadline or cancellation flag, the planner can also price leaf scans
-  and index lookups. This requires a common key, a pattern whose only
-  variable is that key, and no pending updates. At most one arm may lack
+  and index lookups. This requires a common key and a pattern whose only
+  variable is that key. With a budget, a large pending update set can defer
+  ordered reads to the ordinary plan. At most one arm may lack
   evidence of uniqueness on the key. The planner treats distinct subject
   counts as evidence only if the store has the PSO index. In parallel
   builds, an interruptible star with a leaf large enough for a parallel
@@ -1502,24 +1503,19 @@ SPARQL Update `USING` identity behavior.
   let r3 = cache.get_or_eval_prepared(&graph, &q, version, &QueryBudget::unlimited())?; // miss (fresh)
   # Ok::<(), String>(())
   ```
-- **Experimental deletion projection caching** — opt in only on the
-  direct core dependency:
+- **First-use deletion projections** — enable on the direct core dependency with
 
   ```toml
   sparq-core = { version = "0.1", features = ["overlay-deleted-projections"] }
   ```
 
   Cargo unifies this feature for engine queries using that same core package.
-  No engine, CLI or runtime flag is required or added. It is off in default builds,
-  which keep linear deletion counting and no deletion-cache state. The experiment
-  sorts all tombstones on first use of each permutation; actual tombstone changes
-  invalidate projections, and concurrent first readers share a blocking initializer.
-  Each requested vector retains twelve bytes per tombstone plus capacity slack,
-  in addition to the hash set. Every live fork/snapshot copies initialized vectors;
-  retained generations multiply this cost. No cap or eviction is provided. Cold
-  reads and update/read cycles can regress; measure the intended workload using
-  `bench/overlay-count` before choosing this opt-in. No universal crossover or
-  canonical speedup is claimed.
+  By default each order makes `ilog2(deletion_count)` linear passes before
+  caching sorted deletions on the next read. The feature sets this threshold
+  to zero. Concurrent readers share one initializer. Changing the deletion set
+  resets the projections and pass counts. Forks and snapshots copy each built
+  vector alongside the hash set. Measure the intended workload with
+  `bench/overlay-count` to compare the two policies.
 - **Sharing one `Graph` across server threads** — a `sparq_core::Graph` (and its read-only
   `GraphSnapshot`) is **`Send + Sync`** (guaranteed by a compile-time assertion in `sparq-core`), so
   it can be shared across the async handlers of an axum/actix/tower server directly with

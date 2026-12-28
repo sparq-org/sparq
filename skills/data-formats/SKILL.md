@@ -93,7 +93,8 @@ the original zero-based PSO range offset and the borrowed plain string.
 
 Use the state only on `Ok(true)`. A non-string can return `Ok(false)` after a
 partial scan. Short ranges, missing PSO, compressed indexes and pending
-updates also return `Ok(false)`. Forks and rebuilt indexes start without bounds.
+updates to this predicate also return `Ok(false)`. Unrelated changes allow both building
+and using bounds. Forks and rebuilt indexes start without bounds.
 
 ## Named graph access
 
@@ -246,10 +247,15 @@ Use `graph.store().has_perm(sparq_core::store::Perm::Pso)` to check whether the 
 can scan in predicate, subject, object order without issuing a scan. A full build can
 open a compact store that lacks this order. The pattern supplied to `scan_perm` must
 also bind a leading prefix of the requested order.
+`scan_perm_batches(&pattern, perm, visit)` streams that exact order and returns
+`Some(ControlFlow)`. It returns `None` without invoking the callback whenever
+`scan_perm` would decline. `has_pending(&pattern)` checks for a matching insertion
+or deletion in the order chosen by `scan`. A false result means a raw scan borrows.
 
 Check `graph.store().has_exact_pred_stats()` before relying on the counts from
 `pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
-orders and no pending updates has exact counts. Forks inherit the base's guarantee.
+orders and no pending updates has exact counts. For one predicate, `has_exact_pred_stat(predicate_id)` allows pending changes elsewhere.
+Forks inherit the base's guarantee.
 Reopened indexes, including those decompressed into memory, and compact indexes
 only offer planner estimates. Check for unbound IDs separately.
 
@@ -261,7 +267,9 @@ on each element of `batch.rows.iter()` to recover canonical IDs. Return
 `std::ops::ControlFlow::Continue(())` to keep reading or `Break(())` to stop before the next
 block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer.
 Overlay merges deliver surviving rows before reading the next block and keep pending
-inserts in the store's cached permutation order.
+inserts in the store's cached permutation order. By default a permutation caches
+sorted deletions on the first read after `ilog2(deletion_count)` linear passes.
+Enable `overlay-deleted-projections` on `sparq-core` to cache on first use.
 
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):
 

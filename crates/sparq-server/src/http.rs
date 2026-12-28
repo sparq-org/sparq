@@ -12458,7 +12458,7 @@ mod inline_probe_tests {
     }
 
     #[test]
-    fn inline_ask_declines_non_point_queries_and_pending_updates() {
+    fn inline_ask_declines_non_point_queries_and_sees_pending_deletions() {
         let mut graph = Graph::load_str(DATA, "nt").unwrap();
         for ask in [
             "ASK { ?s <urn:p> <urn:o> }",
@@ -12492,7 +12492,7 @@ mod inline_probe_tests {
             .unwrap()
             .map(|id| graph.dict().term(id));
         graph.remove_triple(s, p, o).unwrap();
-        assert!(!can_inline_ask(&graph, &query));
+        assert!(can_inline_ask(&graph, &query));
         assert!(!sparq_engine::ask_prepared(&graph, &query).unwrap());
     }
 

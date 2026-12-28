@@ -100,9 +100,7 @@ fn select_bindings(
                 // original intermediates for working-set and capacity checks.
                 && !budget::working_set_limited()
                 && !budget::evaluation_capacity_active()
-                // An ordered scan can sort the entire overlay even for a
-                // narrow range. Keep interruptible reads on the ordinary plan.
-                && (!budget::active() || !graph.store().has_overlay())
+                && ordered_reads_allowed(graph)
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
             {
@@ -283,7 +281,7 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         || trace::enabled()
         || view::default_is_empty()
         || !filter_reordering_allowed()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
     {
         return Ok(None);
     }
@@ -1639,7 +1637,7 @@ fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
     let g = Graph::load_str(
         r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
            <urn:b> a <urn:T> ; <urn:q> 1 .
-           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10 ."#,
+           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10,11 ."#,
         "turtle",
     )
     .unwrap();
@@ -1687,13 +1685,17 @@ fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
             };
             let expected = bag(expected);
             assert_eq!(bag(actual), expected, "{q}");
-            // An unrelated deletion leaves the answers unchanged, but the
-            // same prepared query must keep the original join on this graph.
+            // An unrelated deletion preserves the same plan and bag.
             let pending = crate::query_prepared(&updated, &prepared).unwrap();
-            assert!(!IRI_FILTER_USED.take(), "{q}");
-            let lookups = bind_join_run_grouping::take_observed();
-            crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap();
-            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
+            assert_eq!(
+                IRI_FILTER_USED.take(),
+                fires && !cfg!(feature = "yannakakis"),
+                "{q}"
+            );
+            assert_eq!(
+                bag(crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap()),
+                expected
+            );
             assert_eq!(bag(pending), expected, "{q}");
         }
     }
@@ -1874,4 +1876,103 @@ mod parallel_json_tests {
             });
         }
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_filter_and_ask_plans_respect_interruptible_sort_limit() {
+    let mut g = Graph::load_str(
+        "@prefix : <urn:> . :s :type :T ; :id :one ; :p :k . :a :name :k .
+         :d :by :s, :a ; :ed :s, :a . :b :type :U ; :link :t . :t :name :k .
+         :s :link :a . :pad :q 1,2,3,4,5,6,7,8,9,10 .",
+        "turtle",
+    )
+    .unwrap();
+    let prepare = |body: &str| {
+        prepare_without_rewrite(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"))
+    };
+    let predicate = prepare("?s :type :T . ?s ?p ?o FILTER(?p = :p)");
+    let union = prepare(
+        "?s :type :T ; :id :one .
+        { ?d :by ?s, ?a . ?a :name ?n FILTER(?s != ?a) }
+        UNION { ?d :ed ?s, ?a . ?a :name ?n FILTER(?s != ?a) }",
+    );
+    let paths = prepare(
+        "?s :type :T ; :link ?x . ?b :type :U ; :link ?y .
+        ?x :name ?i . ?y :name ?j FILTER(?i = ?j)",
+    );
+    let pattern = |q: &crate::PreparedQuery| {
+        let spargebra::Query::Select { pattern, .. } = q.query() else {
+            panic!()
+        };
+        pattern.clone()
+    };
+    let (arms, ask) = (pattern(&union), pattern(&paths));
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let check = |g: &Graph, budget: &crate::QueryBudget, accept| {
+        IRI_FILTER_USED.take();
+        let got = crate::query_prepared_with_budget(g, &predicate, budget).unwrap();
+        assert_eq!(IRI_FILTER_USED.take(), accept);
+        budget::with_budget(budget, || {
+            let mut local = LocalVocab::for_dataset(g);
+            filter_probe::ARM_PLANS.take();
+            let bindings = filter_probe::try_root(g, &mut local, &arms, false).unwrap();
+            assert_eq!(bindings.is_some(), accept);
+            assert_eq!(filter_probe::ARM_PLANS.take(), if accept { 2 } else { 0 });
+            assert_eq!(
+                eqjoin::try_ask(g, &mut local, &ask).unwrap().is_some(),
+                accept
+            );
+        });
+        got
+    };
+    for (pending, fresh, _) in pending_cases(
+        &g,
+        "<urn:a> <urn:name> <urn:other> .",
+        "<urn:a> <urn:name> <urn:k> .",
+    ) {
+        check(&pending, &live, true);
+        let mut expected = crate::query_prepared(&fresh, &union).unwrap().rows;
+        let mut got = crate::query_prepared_with_budget(&pending, &union, &live)
+            .unwrap()
+            .rows;
+        let key = |row: &Vec<Option<Term>>| format!("{row:?}");
+        got.sort_by_key(key);
+        expected.sort_by_key(key);
+        assert_eq!(got, expected);
+        assert_eq!(
+            eval_ask(&pending, &ask).unwrap(),
+            !crate::query_prepared(&fresh, &paths).unwrap().is_empty()
+        );
+    }
+    for (pending, fresh, _) in pending_cases(
+        &g,
+        "<urn:s> <urn:p> <urn:new> .",
+        "<urn:s> <urn:p> <urn:k> .",
+    ) {
+        assert_eq!(
+            check(&pending, &live, true).rows,
+            crate::query_prepared(&fresh, &predicate).unwrap().rows
+        );
+    }
+    let data: String = (0..65_536)
+        .map(|i| format!("<urn:x{i}> <urn:other> <urn:y> .\n"))
+        .collect();
+    g.apply_delta_nquads(&data, "").unwrap();
+    let expected = check(&g, &live, true);
+    g.apply_delta_nquads("<urn:last> <urn:other> <urn:y> .", "")
+        .unwrap();
+    assert_eq!(g.store().overlay_len(), 65_537);
+    assert_eq!(check(&g, &live, false).rows, expected.rows);
+    assert_eq!(
+        check(&g, &crate::QueryBudget::unlimited(), true).rows,
+        expected.rows
+    );
 }
