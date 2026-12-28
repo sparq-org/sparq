@@ -573,6 +573,20 @@ fn a_derived_fact_keeps_the_variables_that_later_atoms_read() {
     assert_eq!(hit, [&[iri("hit"), iri("c"), iri("e")]]);
 }
 
+/// A derived ground fact seeds the rule and is an instance only, whether or not another atom
+/// follows.
+#[test]
+fn a_derived_ground_fact_does_not_prove_a_premise_universal() {
+    for premise in [":x :p :b", ":x :p :b. :c :m :d"] {
+        let src = format!(
+            ":c :m :d. {{ :c :m ?y }} => {{ :c :p :b }}. \
+             {{ @forAll :x. {premise} }} => {{ :hit :by :rule }}."
+        );
+        assert!(!hits(&src), "{src}");
+        assert!(hits(&format!("@forAll :z. :z :p :b. {src}")), "{src}");
+    }
+}
+
 /// A blank node is fine where the premise claims nothing for all values.
 #[test]
 fn a_blank_node_may_be_held_by_an_atom_without_universals() {

@@ -28,6 +28,10 @@
 //! Patch deliberately does not.) The where's templates therefore apply exactly once, with the unique
 //! binding. An *empty* `where { }` constrains nothing and the patch must be fully concrete.
 //!
+//! Matching a graph pattern takes exponential time in the worst case, so the search has a budget in
+//! proportion to the document and the patch. A patch that needs more is a `422`: whether it has
+//! exactly one solution is then not known.
+//!
 //! ## Static (parse-time) constraints, per spec
 //!
 //! - The `inserts`/`deletes` formulae **MUST NOT contain variables that do not occur in the
@@ -43,10 +47,14 @@
 //! Per the house rule, the patch document is parsed with the vetted `oxttl` N3 parser (formulas →
 //! blank-node-named graphs), never hand-parsed.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
 
-use oxrdf::{GraphName, NamedOrBlankNode, Term, Triple, Variable};
+use oxrdf::{GraphName, NamedOrBlankNode, Term, TermRef, Triple, Variable};
 use oxttl::n3::{N3Parser, N3Quad, N3Term};
+use oxttl::TurtleParser;
+use sparq_jsonld::rdf_text::{check_n3, check_turtle, TextBudget};
 
 use crate::error::ServerError;
 
@@ -116,9 +124,13 @@ pub fn parse_n3_patch(body: &[u8], base_iri: &str) -> Result<N3Patch, ServerErro
         .with_base_iri(base_iri)
         .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
 
+    let limit = |e| ServerError::UnprocessablePatch(format!("invalid N3: {e}"));
+    check_n3(body, base_iri.len()).map_err(limit)?;
+    let mut budget = TextBudget::for_document(body.len());
     let mut quads: Vec<N3Quad> = Vec::new();
     for q in parser.for_slice(body) {
         let q = q.map_err(|e| ServerError::UnprocessablePatch(format!("invalid N3: {e}")))?;
+        budget.count(&q).map_err(limit)?;
         quads.push(q);
     }
 
@@ -220,7 +232,8 @@ pub fn appended_ntriples(patch: &N3Patch) -> Option<Result<String, ServerError>>
         return None;
     }
     Some(
-        instantiate_all(&patch.inserts, &Binding::default()).map(|inserts| {
+        // Without conditions there are no variables to copy for.
+        instantiate_all(&patch.inserts, &Binding::default(), &mut 0).map(|inserts| {
             let mut fresh = HashMap::new();
             let mut text = String::new();
             for t in inserts {
@@ -263,8 +276,8 @@ fn relabeled(t: &Triple, fresh: &mut HashMap<oxrdf::BlankNode, oxrdf::BlankNode>
 /// The result preserves the surviving triples' relative order and appends new inserts, de-duplicated;
 /// the set semantics make a repeated apply idempotent.
 ///
-/// `oxrdf::Triple` is `Eq + Hash` but NOT `Ord`, so set membership is a linear scan over the (small)
-/// graph rather than a `BTreeSet`; for a single resource's triples this is correct and adequate.
+/// Every step takes time and memory in proportion to the document and the patch: a `where` whose
+/// search would take more, or a binding that would copy more, is refused (`422`).
 pub fn apply_patch(existing: &[Triple], patch: &N3Patch) -> Result<Vec<Triple>, ServerError> {
     // 1+2: resolve the (single) binding and instantiate the templates into concrete triples.
     let binding = if patch.conditions.is_empty() {
@@ -272,135 +285,367 @@ pub fn apply_patch(existing: &[Triple], patch: &N3Patch) -> Result<Vec<Triple>, 
         // binding; instantiation is then a 1:1 conversion of every PatTerm::Term.
         Binding::default()
     } else {
-        let solutions = solve_bgp(&patch.conditions, existing);
-        match solutions.len() {
-            1 => solutions.into_iter().next().unwrap(),
+        match solve_where(&patch.conditions, existing) {
+            Solutions::One(binding) => binding,
             // Spec: zero OR multiple mappings ⇒ 409 (NOT a no-op, NOT a per-solution fan-out).
-            0 => {
+            Solutions::None => {
                 return Err(ServerError::Conflict(
                     "the solid:where clause has no solution against the target graph".into(),
                 ))
             }
-            _ => {
+            Solutions::Many => {
                 return Err(ServerError::Conflict(
                     "the solid:where clause has multiple solutions; exactly one is required".into(),
+                ))
+            }
+            Solutions::Unknown => {
+                return Err(ServerError::UnprocessablePatch(
+                    "the solid:where clause takes too much work to match against the target graph"
+                        .into(),
                 ))
             }
         }
     };
 
-    let deletes = instantiate_all(&patch.deletes, &binding)?;
-    let inserts = instantiate_all(&patch.inserts, &binding)?;
+    let mut copies = copy_limit(existing);
+    let deletes = instantiate_all(&patch.deletes, &binding, &mut copies)?;
+    let inserts = instantiate_all(&patch.inserts, &binding, &mut copies)?;
 
     // 3: every delete must be present (a missing one is a 409, not a silent no-op).
-    for d in &deletes {
-        if !existing.contains(d) {
+    let deleted: HashSet<&Triple> = deletes.iter().collect();
+    if !deleted.is_empty() {
+        let present: HashSet<&Triple> = existing.iter().collect();
+        if !deleted.is_subset(&present) {
             return Err(ServerError::Conflict(
                 "a solid:deletes triple is not present in the resource".into(),
             ));
         }
     }
 
-    // Keep the survivors (everything not in `deletes`), preserving order + de-duplicating.
-    let mut result: Vec<Triple> = Vec::with_capacity(existing.len() + inserts.len());
-    for t in existing {
-        if deletes.contains(t) {
-            continue;
-        }
-        if !result.contains(t) {
-            result.push(t.clone());
-        }
-    }
-    // Append inserts that are not already present (set union).
-    for i in &inserts {
-        if !result.contains(i) {
-            result.push(i.clone());
-        }
-    }
-    Ok(result)
+    // Keep the survivors (everything not in `deletes`) in order, then the inserts, each once.
+    let mut seen = HashSet::with_capacity(existing.len() + inserts.len());
+    Ok(existing
+        .iter()
+        .filter(|t| !deleted.contains(t))
+        .chain(&inserts)
+        .filter(|t| seen.insert(*t))
+        .cloned()
+        .collect())
 }
 
 // --- the BGP solver ----------------------------------------------------------------------------
 
-/// A variable binding: variable-name → concrete RDF term.
-type Binding = HashMap<String, Term>;
+/// A variable binding: variable-name → concrete RDF term, borrowed from the target's graph.
+type Binding<'a> = HashMap<String, TermRef<'a>>;
 
-/// Solve a basic graph pattern (conjunction of triple patterns) against the graph, returning every
-/// distinct, complete variable mapping under which all pattern triples occur in `graph`.
+/// The steps a search may take whatever the size of the document and the patch.
+const SEARCH_FLOOR: usize = 4_000_000;
+/// The steps a search may take more for each triple of the document and each pattern of the patch.
+const SEARCH_PER_ITEM: usize = 8;
+
+/// How many variable mappings a `solid:where` has, as far as a patch needs to know.
+enum Solutions<'a> {
+    None,
+    One(Binding<'a>),
+    Many,
+    /// The search ran out of steps first.
+    Unknown,
+}
+
+/// Find the mappings of the variables of `patterns` under which every pattern is in `graph`.
 ///
-/// This is a straight backtracking join: for each pattern in turn, scan the graph for triples that
-/// unify with the pattern under the partial binding so far, extend the binding, and recurse. The
-/// graph for one resource is small, so the naive nested scan is correct and adequate (no index).
-fn solve_bgp(patterns: &[PatTriple], graph: &[Triple]) -> Vec<Binding> {
-    let mut solutions: Vec<Binding> = Vec::new();
-    solve_from(patterns, 0, Binding::default(), graph, &mut solutions);
-    solutions
-}
+/// Matching a graph pattern takes exponential time in the worst case, so the search is bounded. What
+/// keeps it short in practice: equal patterns count once, patterns that share no variable are
+/// solved apart (their numbers of mappings multiply), each part starts from its rarest pattern and
+/// goes on to the most bound one, triples are looked up in sorted indexes, and a part's second
+/// mapping ends its search. Nothing here recurses.
+fn solve_where<'a>(patterns: &[PatTriple], graph: &'a [Triple]) -> Solutions<'a> {
+    let mut budget = graph
+        .len()
+        .saturating_add(patterns.len())
+        .saturating_mul(SEARCH_PER_ITEM)
+        .saturating_add(SEARCH_FLOOR);
+    let (index, terms, ids) = Index::new(graph);
 
-/// Recursive backtracking step over the pattern list from index `idx`.
-fn solve_from(
-    patterns: &[PatTriple],
-    idx: usize,
-    binding: Binding,
-    graph: &[Triple],
-    out: &mut Vec<Binding>,
-) {
-    if idx == patterns.len() {
-        // A complete mapping. De-duplicate (two patterns can bind identically) so the spec's
-        // "multiple mappings" count is over DISTINCT solutions, not repeated identical ones.
-        if !out.contains(&binding) {
-            out.push(binding);
+    // The patterns in numbers. A term the graph does not hold matches nothing.
+    let mut variables: HashMap<String, usize> = HashMap::new();
+    let mut slot = |term: &PatTerm| match term {
+        PatTerm::Term(t) => ids.get(&t.as_ref()).copied().map(Slot::Term),
+        PatTerm::Var(_) | PatTerm::WhereBlank(_) => {
+            let next = variables.len();
+            Some(Slot::Var(
+                *variables.entry(binding_key(term)).or_insert(next),
+            ))
         }
-        return;
-    }
-    let pat = &patterns[idx];
-    for t in graph {
-        if let Some(extended) = unify_triple(pat, t, &binding) {
-            solve_from(patterns, idx + 1, extended, graph, out);
+    };
+    let mut distinct = HashSet::new();
+    let mut slots: Vec<[Slot; 3]> = Vec::new();
+    for p in patterns {
+        let [Some(s), Some(p), Some(o)] = [&p.subject, &p.predicate, &p.object].map(&mut slot)
+        else {
+            return Solutions::None;
+        };
+        if distinct.insert([s, p, o]) {
+            slots.push([s, p, o]);
         }
     }
+
+    let mut values = vec![0; variables.len()];
+    let plan = Plan::new(slots, variables.len(), &index);
+    if plan.counts.contains(&0) {
+        return Solutions::None;
+    }
+    let mut mapping = vec![0; variables.len()];
+    let mut many = false;
+    for steps in plan.parts() {
+        match search(&steps, &index, &mut values, &mut mapping, &mut budget) {
+            Some(0) => return Solutions::None,
+            Some(1) => {}
+            Some(_) => many = true,
+            // None or several, whatever this part would have given: the patch is refused as both are.
+            None if many => return Solutions::Many,
+            None => return Solutions::Unknown,
+        }
+    }
+    if many {
+        return Solutions::Many;
+    }
+    Solutions::One(
+        variables
+            .into_iter()
+            .map(|(name, v)| (name, terms[mapping[v]]))
+            .collect(),
+    )
 }
 
-/// Try to unify a single triple pattern against a concrete triple under the current binding.
-/// Returns the extended binding on success, `None` on a clash.
-fn unify_triple(pat: &PatTriple, t: &Triple, binding: &Binding) -> Option<Binding> {
-    let mut b = binding.clone();
-    unify_term(&pat.subject, &subject_as_term(&t.subject), &mut b)?;
-    unify_term(
-        &pat.predicate,
-        &Term::NamedNode(t.predicate.clone()),
-        &mut b,
-    )?;
-    unify_term(&pat.object, &t.object, &mut b)?;
-    Some(b)
+/// A term of a pattern: a term of the graph by its number, or a variable by its number.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Term(usize),
+    Var(usize),
 }
 
-/// Unify one pattern term against a concrete term, mutating the binding. Returns `None` on a clash
-/// (a concrete-term mismatch, or a variable already bound to a different term).
-fn unify_term(pat: &PatTerm, concrete: &Term, binding: &mut Binding) -> Option<()> {
-    match pat {
-        PatTerm::Term(expected) => {
-            if expected == concrete {
-                Some(())
-            } else {
-                None
+/// The triples of a graph as numbers, sorted in three orders. Whichever positions of a pattern are
+/// bound, they lead one of the orders, so its matches are one range of that order.
+struct Index {
+    rows: [Vec<[usize; 3]>; 3],
+}
+
+/// The position of a triple (subject, predicate, object) that each column of an order holds.
+const ORDERS: [[usize; 3]; 3] = [[0, 1, 2], [1, 2, 0], [2, 0, 1]];
+
+/// An index with the term of each number and the number of each term.
+type Indexed<'a> = (Index, Vec<TermRef<'a>>, HashMap<TermRef<'a>, usize>);
+
+impl Index {
+    fn new(graph: &[Triple]) -> Indexed<'_> {
+        let mut terms = Vec::new();
+        let mut ids = HashMap::new();
+        let mut number = |term| {
+            *ids.entry(term).or_insert_with(|| {
+                terms.push(term);
+                terms.len() - 1
+            })
+        };
+        let triples: Vec<[usize; 3]> = graph
+            .iter()
+            .map(|t| {
+                [
+                    number(t.subject.as_ref().into()),
+                    number(t.predicate.as_ref().into()),
+                    number(t.object.as_ref()),
+                ]
+            })
+            .collect();
+        let rows = ORDERS.map(|order| {
+            let mut rows: Vec<[usize; 3]> = triples.iter().map(|t| order.map(|at| t[at])).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        });
+        (Self { rows }, terms, ids)
+    }
+
+    /// The rows of `order` that start with `bound`.
+    fn starting(&self, order: usize, bound: &[usize]) -> Range<usize> {
+        let rows = &self.rows[order];
+        let start = rows.partition_point(|row| row[..bound.len()] < *bound);
+        let len = rows[start..].partition_point(|row| row[..bound.len()] == *bound);
+        start..start + len
+    }
+}
+
+/// The matching of one pattern, once the patterns before it have bound their variables.
+struct Step {
+    /// The order of the index to read, and how many of its columns are bound by then.
+    order: usize,
+    bound: usize,
+    /// The pattern, in that order.
+    slots: [Slot; 3],
+}
+
+impl Step {
+    fn new(pattern: [Slot; 3], is_bound: impl Fn(Slot) -> bool) -> Self {
+        let leading = |order: &[usize; 3]| {
+            order
+                .iter()
+                .take_while(|&&at| is_bound(pattern[at]))
+                .count()
+        };
+        let mut best = (0, 0);
+        for (order, columns) in ORDERS.iter().enumerate() {
+            if leading(columns) > best.1 {
+                best = (order, leading(columns));
             }
         }
-        // A SPARQL variable and a `where`-scoped blank-node existential unify identically — bind on
-        // first sight, clash on a re-bind to a different term. They live in DISJOINT binding-key
-        // namespaces (see `binding_key`) so `?x` and `_:x` never alias each other.
-        PatTerm::Var(_) | PatTerm::WhereBlank(_) => {
-            let key = binding_key(pat);
-            match binding.get(&key) {
-                Some(already) if already == concrete => Some(()),
-                Some(_) => None, // bound to a different term ⇒ clash
-                None => {
-                    binding.insert(key, concrete.clone());
-                    Some(())
+        Self {
+            order: best.0,
+            bound: best.1,
+            slots: ORDERS[best.0].map(|at| pattern[at]),
+        }
+    }
+
+    fn matches(&self, index: &Index, values: &[usize]) -> Range<usize> {
+        let mut bound = [0; 3];
+        for (bound, slot) in bound.iter_mut().zip(self.slots).take(self.bound) {
+            *bound = match slot {
+                Slot::Term(id) => id,
+                Slot::Var(v) => values[v],
+            };
+        }
+        index.starting(self.order, &bound[..self.bound])
+    }
+
+    /// Bind the variables this step meets first to the terms of `row`. False if one of them is
+    /// there twice and the terms differ.
+    fn bind(&self, row: [usize; 3], values: &mut [usize]) -> bool {
+        for (at, id) in row.into_iter().enumerate().skip(self.bound) {
+            let Slot::Var(v) = self.slots[at] else {
+                continue;
+            };
+            if !self.slots[self.bound..at].contains(&self.slots[at]) {
+                values[v] = id;
+            } else if values[v] != id {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The patterns of a `solid:where`, to be put into an order of matching.
+struct Plan {
+    patterns: Vec<[Slot; 3]>,
+    /// How many triples match each pattern on its own.
+    counts: Vec<usize>,
+    /// The patterns each variable is in.
+    uses: Vec<Vec<usize>>,
+}
+
+impl Plan {
+    fn new(patterns: Vec<[Slot; 3]>, variables: usize, index: &Index) -> Self {
+        let mut uses = vec![Vec::new(); variables];
+        let mut counts = Vec::with_capacity(patterns.len());
+        for (i, &pattern) in patterns.iter().enumerate() {
+            let alone = Step::new(pattern, |slot| matches!(slot, Slot::Term(_)));
+            counts.push(alone.matches(index, &[]).len());
+            for (at, slot) in pattern.iter().enumerate() {
+                if let Slot::Var(v) = *slot {
+                    if !pattern[..at].contains(slot) {
+                        uses[v].push(i);
+                    }
                 }
             }
         }
+        Self {
+            patterns,
+            counts,
+            uses,
+        }
     }
+
+    /// The steps of each part, the parts with the fewest first. Patterns that share a variable,
+    /// directly or through others, are in one part.
+    fn parts(&self) -> Vec<Vec<Step>> {
+        let mut rarest: Vec<usize> = (0..self.patterns.len()).collect();
+        rarest.sort_by_key(|&i| self.counts[i]);
+        let mut placed = vec![false; self.patterns.len()];
+        let mut bound = vec![false; self.uses.len()];
+        let mut parts = Vec::new();
+        for start in rarest {
+            // The next pattern is the one with the fewest free slots, and of those the rarest. One
+            // is queued again whenever a variable of it is bound, so its first entry is its latest.
+            let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
+            let mut steps = Vec::new();
+            while let Some(Reverse((_, _, next))) = queue.pop() {
+                if std::mem::replace(&mut placed[next], true) {
+                    continue;
+                }
+                let pattern = self.patterns[next];
+                let is_bound = |bound: &[bool], slot| match slot {
+                    Slot::Term(_) => true,
+                    Slot::Var(v) => bound[v],
+                };
+                steps.push(Step::new(pattern, |slot| is_bound(&bound, slot)));
+                for slot in pattern {
+                    let Slot::Var(v) = slot else { continue };
+                    if std::mem::replace(&mut bound[v], true) {
+                        continue;
+                    }
+                    for &i in self.uses[v].iter().filter(|&&i| !placed[i]) {
+                        let slots = self.patterns[i].iter();
+                        let free = slots.filter(|&&slot| !is_bound(&bound, slot)).count();
+                        queue.push(Reverse((free, self.counts[i], i)));
+                    }
+                }
+            }
+            if !steps.is_empty() {
+                parts.push(steps);
+            }
+        }
+        parts.sort_by_key(Vec::len);
+        parts
+    }
+}
+
+/// Count the mappings of one part, up to two, and put the first in `mapping`. `None` once `budget`
+/// is spent, at one a step.
+fn search(
+    steps: &[Step],
+    index: &Index,
+    values: &mut [usize],
+    mapping: &mut [usize],
+    budget: &mut usize,
+) -> Option<usize> {
+    let mut found = 0;
+    // The rows left to try for each of the steps taken.
+    let mut open = vec![steps[0].matches(index, values)];
+    while let Some(rows) = open.last_mut() {
+        *budget = budget.checked_sub(1)?;
+        let Some(row) = rows.next() else {
+            open.pop();
+            continue;
+        };
+        let step = &steps[open.len() - 1];
+        if !step.bind(index.rows[step.order][row], values) {
+            continue;
+        }
+        if let Some(next) = steps.get(open.len()) {
+            open.push(next.matches(index, values));
+            continue;
+        }
+        // The rows are distinct and so are the patterns, so each time here is another mapping.
+        found += 1;
+        if found == 2 {
+            break;
+        }
+        for slot in steps.iter().flat_map(|step| step.slots) {
+            if let Slot::Var(v) = slot {
+                mapping[v] = values[v];
+            }
+        }
+    }
+    Some(found)
 }
 
 /// The binding-map key for a unifiable pattern term (a variable or a `where`-blank existential).
@@ -417,27 +662,55 @@ fn binding_key(pat: &PatTerm) -> String {
     }
 }
 
-/// Lift an `oxrdf` subject (named/blank node) into a `Term` so it unifies uniformly with an object.
-fn subject_as_term(s: &NamedOrBlankNode) -> Term {
-    match s {
-        NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
-        NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
+// --- template instantiation --------------------------------------------------------------------
+
+/// The text that the variables of a patch may put into its templates, all uses together. One
+/// variable can stand for a long literal and be used any number of times.
+fn copy_limit(existing: &[Triple]) -> usize {
+    let text = |t: &Triple| triple_text(t);
+    let document = existing.iter().map(text).fold(0, usize::saturating_add);
+    document.saturating_mul(2).saturating_add(16 << 20)
+}
+
+/// The length of the text in `t`.
+fn triple_text(t: &Triple) -> usize {
+    term_text(t.subject.as_ref().into()) + t.predicate.as_str().len() + term_text(t.object.as_ref())
+}
+
+fn term_text(t: TermRef<'_>) -> usize {
+    match t {
+        TermRef::NamedNode(n) => n.as_str().len(),
+        TermRef::BlankNode(b) => b.as_str().len(),
+        TermRef::Literal(l) => {
+            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+        }
+        TermRef::Triple(t) => triple_text(t),
     }
 }
 
-// --- template instantiation --------------------------------------------------------------------
-
-/// Instantiate every template triple pattern under the binding into a concrete triple.
-fn instantiate_all(template: &[PatTriple], binding: &Binding) -> Result<Vec<Triple>, ServerError> {
-    template.iter().map(|t| instantiate(t, binding)).collect()
+/// Instantiate every template triple pattern under the binding into a concrete triple. `copies` is
+/// what is left of [`copy_limit`].
+fn instantiate_all(
+    template: &[PatTriple],
+    binding: &Binding<'_>,
+    copies: &mut usize,
+) -> Result<Vec<Triple>, ServerError> {
+    template
+        .iter()
+        .map(|t| instantiate(t, binding, copies))
+        .collect()
 }
 
 /// Instantiate a single template triple under the binding. Every variable in a template is
 /// guaranteed (by parse-time validation) to occur in `where`; if the where matched it is therefore
 /// bound. A missing binding here would be an internal invariant break, surfaced as a 422 rather than
 /// a panic.
-fn instantiate(pat: &PatTriple, binding: &Binding) -> Result<Triple, ServerError> {
-    let subject = match resolve(&pat.subject, binding)? {
+fn instantiate(
+    pat: &PatTriple,
+    binding: &Binding<'_>,
+    copies: &mut usize,
+) -> Result<Triple, ServerError> {
+    let subject = match resolve(&pat.subject, binding, copies)? {
         Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
         Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
         Term::Literal(_) => {
@@ -455,7 +728,7 @@ fn instantiate(pat: &PatTriple, binding: &Binding) -> Result<Triple, ServerError
             ))
         }
     };
-    let predicate = match resolve(&pat.predicate, binding)? {
+    let predicate = match resolve(&pat.predicate, binding, copies)? {
         Term::NamedNode(n) => n,
         _ => {
             return Err(ServerError::UnprocessablePatch(
@@ -463,21 +736,29 @@ fn instantiate(pat: &PatTriple, binding: &Binding) -> Result<Triple, ServerError
             ))
         }
     };
-    let object = resolve(&pat.object, binding)?;
+    let object = resolve(&pat.object, binding, copies)?;
     Ok(Triple::new(subject, predicate, object))
 }
 
 /// Resolve a pattern term to a concrete term under the binding.
-fn resolve(pat: &PatTerm, binding: &Binding) -> Result<Term, ServerError> {
+fn resolve(pat: &PatTerm, binding: &Binding<'_>, copies: &mut usize) -> Result<Term, ServerError> {
     match pat {
         PatTerm::Term(t) => Ok(t.clone()),
-        PatTerm::Var(v) => binding.get(v.as_str()).cloned().ok_or_else(|| {
+        PatTerm::Var(v) => {
             // Should be unreachable given parse-time validation, but never silently drop a variable.
-            ServerError::UnprocessablePatch(format!(
-                "variable ?{} in a template was not bound by solid:where",
-                v.as_str()
-            ))
-        }),
+            let term = *binding.get(v.as_str()).ok_or_else(|| {
+                ServerError::UnprocessablePatch(format!(
+                    "variable ?{} in a template was not bound by solid:where",
+                    v.as_str()
+                ))
+            })?;
+            *copies = copies.checked_sub(term_text(term)).ok_or_else(|| {
+                ServerError::UnprocessablePatch(
+                    "the patch copies too much text from the target graph".into(),
+                )
+            })?;
+            Ok(term.into_owned())
+        }
         // A `where`-scoped existential can only originate from a `where` formula — blank nodes are
         // rejected in inserts/deletes templates at parse time — so it can never reach template
         // instantiation. Surface the invariant break as a 422 rather than panicking.
@@ -665,11 +946,19 @@ pub fn parse_sparql_update(body: &[u8], base_iri: &str) -> Result<N3Patch, Serve
     let mut inserts: Vec<PatTriple> = Vec::new();
     let mut deletes: Vec<PatTriple> = Vec::new();
     let mut fresh = HashMap::new();
+    let mut budget = TextBudget::for_document(body.len());
     let mut saw_any = false;
     // Collected SPARQL prologue declarations, translated to Turtle so the `oxttl` parser of each DATA
     // group sees the prefixes. A SPARQL `PREFIX p: <iri>` becomes Turtle `@prefix p: <iri> .`; a
     // SPARQL `BASE <iri>` becomes `@base <iri> .`.
+    // The prologue so far, the part of it `parser` has not read, and the parser for the groups,
+    // which holds the prefixes and base of the part it has.
     let mut prologue = String::new();
+    let mut unread = 0;
+    let mut held = 0;
+    let mut parser = TurtleParser::new()
+        .with_base_iri(base_iri)
+        .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
     // Scan the body case-insensitively for `INSERT DATA` / `DELETE DATA`, parsing each `{ … }` block.
     // Anything that is not one of these two concrete-data verbs (e.g. a bare `DELETE`/`INSERT` with a
     // WHERE, `WITH`, `LOAD`, `CLEAR`, …) is unsupported and fails closed. `to_ascii_lowercase` only
@@ -756,11 +1045,22 @@ pub fn parse_sparql_update(body: &[u8], base_iri: &str) -> Result<N3Patch, Serve
             ServerError::UnprocessablePatch("SPARQL-Update DATA block missing '}'".into())
         })?;
         let group = &text[group_start..group_start + close_rel];
-        // Parse the group as Turtle WITH the collected prologue prepended (so prefixed names resolve).
-        let with_prologue = format!("{prologue}{group}");
+        // Parse the group as Turtle WITH the collected prologue (so prefixed names resolve).
+        if unread < prologue.len() {
+            check_turtle(prologue.as_bytes(), base_iri.len()).map_err(|e| invalid_data(&e))?;
+            (parser, held) = declare(parser, &prologue[unread..])?;
+            unread = prologue.len();
+        }
+        // Every operation counts the prologue again, and what it stands for, which it copies.
+        budget
+            .charge(prologue.len() + held + group.len())
+            .map_err(|e| invalid_data(&e))?;
         let triples = parse_to_concrete_triples(
-            &with_prologue,
+            &prologue,
+            group,
             base_iri,
+            &parser,
+            &mut budget,
             (!is_delete).then_some(&mut fresh),
         )?;
         if is_delete {
@@ -785,24 +1085,58 @@ pub fn parse_sparql_update(body: &[u8], base_iri: &str) -> Result<N3Patch, Serve
     })
 }
 
+fn invalid_data(e: &dyn std::fmt::Display) -> ServerError {
+    ServerError::UnprocessablePatch(format!("invalid SPARQL-Update DATA triple: {e}"))
+}
+
+/// `parser` with the prefixes and base that `declarations`, Turtle directives, add to its own, and
+/// the length of all that it then holds.
+fn declare(parser: TurtleParser, declarations: &str) -> Result<(TurtleParser, usize), ServerError> {
+    let mut read = parser.clone().for_slice(declarations);
+    if let Some(statement) = read.next() {
+        statement.map_err(|e| invalid_data(&e))?;
+        return Err(ServerError::UnprocessablePatch(
+            "a SPARQL-Update PREFIX or BASE line may hold nothing else".into(),
+        ));
+    }
+    let mut parser = parser;
+    let mut held = read.base_iri().map_or(0, str::len);
+    for (name, iri) in read.prefixes() {
+        held += name.len() + iri.len();
+        parser = parser
+            .with_prefix(name, iri)
+            .map_err(|e| invalid_data(&e))?;
+    }
+    if let Some(base) = read.base_iri() {
+        parser = parser.with_base_iri(base).map_err(|e| invalid_data(&e))?;
+    }
+    Ok((parser, held))
+}
+
 /// Parse a Turtle triple block into concrete (variable-free) [`PatTriple`]s, resolving relative IRIs
-/// against `base_iri`. Used by the SPARQL-Update `INSERT/DELETE DATA` path. With `fresh`, each
+/// against `base_iri`. Used by the SPARQL-Update `INSERT/DELETE DATA` path. `parser` has read
+/// `prologue`, so that a request of many blocks does not parse it for each. With `fresh`, each
 /// blank node (triple terms included) becomes a new one, one per label across the request, so an
-/// inserted blank node never merges with one the target document holds.
+/// inserted blank node never merges with one the target document holds. `budget` is the request's,
+/// for the triples.
 fn parse_to_concrete_triples(
+    prologue: &str,
     group: &str,
     base_iri: &str,
+    parser: &TurtleParser,
+    budget: &mut TextBudget,
     mut fresh: Option<&mut HashMap<oxrdf::BlankNode, oxrdf::BlankNode>>,
 ) -> Result<Vec<PatTriple>, ServerError> {
-    use oxttl::TurtleParser;
-    let parser = TurtleParser::new()
-        .with_base_iri(base_iri)
-        .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
+    if group.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    // How much the parser holds for a block depends on the prefixes too.
+    let text = format!("{prologue}{group}");
+    check_turtle(text.as_bytes(), base_iri.len()).map_err(|e| invalid_data(&e))?;
     let mut out = Vec::new();
-    for t in parser.for_slice(group.as_bytes()) {
-        let t = t.map_err(|e| {
-            ServerError::UnprocessablePatch(format!("invalid SPARQL-Update DATA triple: {e}"))
-        })?;
+    for t in parser.clone().for_slice(group.as_bytes()) {
+        let t = t.map_err(|e| invalid_data(&e))?;
+        budget.count(&t).map_err(|e| invalid_data(&e))?;
         let t = match fresh.as_deref_mut() {
             Some(fresh) => relabeled(&t, fresh),
             None => t,
@@ -1500,16 +1834,9 @@ mod tests {
             )),
             object: PatTerm::Term(Term::Literal(oxrdf::Literal::new_simple_literal("o"))),
         };
-        let mut binding = Binding::new();
-        binding.insert(
-            "s".to_string(),
-            Term::Triple(Box::new(triple(
-                "https://s.example/s",
-                "https://p.example/p",
-                "o",
-            ))),
-        );
-        match instantiate(&pat, &binding) {
+        let quoted = triple("https://s.example/s", "https://p.example/p", "o");
+        let binding = Binding::from([("s".to_string(), TermRef::Triple(&quoted))]);
+        match instantiate(&pat, &binding, &mut 1_000) {
             Err(ServerError::UnprocessablePatch(msg)) => {
                 assert!(msg.contains("quoted triple"), "unexpected message: {msg}");
             }
@@ -1608,5 +1935,439 @@ _:p solid:inserts { <#b> <https://e.example/q> \"v\\n\" , 3 . }.",
             ..patch
         };
         assert!(appended_ntriples(&deleting).is_none());
+    }
+    // --- limits on hostile patches ------------------------------------------------------------
+
+    /// Run `f` on a stack of 2 MiB, tokio's default for a worker thread.
+    fn on_a_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    fn numbered(n: usize) -> Vec<Triple> {
+        (0..n)
+            .map(|i| triple(&format!("http://e.ex/s{i}"), "http://e.ex/p", "o"))
+            .collect()
+    }
+
+    fn where_patch(patterns: &str) -> N3Patch {
+        let doc = format!(
+            "{PREFIXES}_:r solid:where {{ {patterns} }} ; solid:inserts {{ <#a> <#b> <#c> . }} ."
+        );
+        parse_n3_patch(doc.as_bytes(), BASE).unwrap()
+    }
+
+    #[test]
+    fn a_pattern_repeated_many_times_counts_once() {
+        on_a_small_stack(|| {
+            let patch = where_patch(&"?s ?p ?o . ".repeat(20_000));
+            assert_eq!(apply_patch(&numbered(1), &patch).unwrap().len(), 2);
+            assert_eq!(
+                apply_patch(&numbered(2), &patch).unwrap_err().status(),
+                axum::http::StatusCode::CONFLICT
+            );
+        });
+    }
+
+    #[test]
+    fn a_long_chain_of_patterns_is_solved_without_recursion() {
+        on_a_small_stack(|| {
+            let n = 20_000;
+            // It starts at a term: which start fits is otherwise a search of every one.
+            let chain = |node: &dyn Fn(usize) -> String| {
+                (0..n)
+                    .map(|i| format!("{} <#next> {} .\n", node(i), node(i + 1)))
+                    .collect::<String>()
+            };
+            let document = chain(&|i| format!("<#n{i}>"));
+            let existing: Vec<Triple> = oxttl::TurtleParser::new()
+                .with_base_iri(BASE)
+                .unwrap()
+                .for_slice(document.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let from_start = |node: &'static str| {
+                move |i| match i {
+                    0 => "<#n0>".to_owned(),
+                    _ => format!("{node}{i}"),
+                }
+            };
+            for node in ["?v", "_:v"] {
+                let patch = where_patch(&chain(&from_start(node)));
+                assert_eq!(apply_patch(&existing, &patch).unwrap().len(), n + 1);
+            }
+            let broken = where_patch(&(chain(&from_start("?v")) + "?v7 <#next> <#n9> ."));
+            assert_eq!(
+                apply_patch(&existing, &broken)
+                    .unwrap_err()
+                    .status()
+                    .as_u16(),
+                409
+            );
+        });
+    }
+
+    /// Patterns that share no variable are not multiplied out, wherever the failing one stands.
+    #[test]
+    fn unconnected_patterns_that_never_match_together_are_a_quick_409() {
+        let existing = numbered(5_000);
+        for patterns in [
+            "?a ?b ?c . ?d ?e ?f . ?g <#never> ?h .",
+            "?a ?b ?c . ?d ?e ?f . ?d ?e ?g . ?h ?h ?h .",
+            "?a ?b ?c . ?d ?e ?f . ?g ?i ?j .",
+        ] {
+            let err = apply_patch(&existing, &where_patch(patterns)).unwrap_err();
+            assert_eq!(err.status().as_u16(), 409, "{patterns}");
+        }
+    }
+
+    /// A cycle of odd length does not occur in a graph with two sides, and finding that out takes
+    /// a search of every path: past the budget the patch is refused, not answered.
+    #[test]
+    fn a_search_past_its_budget_is_refused() {
+        let mut document = Vec::new();
+        for a in 0..40 {
+            for b in 0..40 {
+                let (a, b) = (format!("http://e.ex/a{a}"), format!("http://e.ex/b{b}"));
+                document.push(triple_obj_iri(&a, "http://e.ex/p", &b));
+                document.push(triple_obj_iri(&b, "http://e.ex/p", &a));
+            }
+        }
+        let cycle: String = (0..9)
+            .map(|i| format!("?v{i} <http://e.ex/p> ?v{} . ", (i + 1) % 9))
+            .collect();
+        match apply_patch(&document, &where_patch(&cycle)).unwrap_err() {
+            ServerError::UnprocessablePatch(why) => assert!(why.contains("too much work"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // With a part that settles the outcome whatever the cycle's is, there is an answer.
+        for settled in ["?a <http://e.ex/p> ?b .", "?a <#never> ?b ."] {
+            let patch = where_patch(&format!("{cycle} {settled}"));
+            let err = apply_patch(&document, &patch).unwrap_err();
+            assert_eq!(err.status().as_u16(), 409, "{settled}");
+        }
+    }
+
+    #[test]
+    fn many_deletes_and_inserts_do_not_scan_the_document_for_each() {
+        let existing = numbered(100_000);
+        let part = |from: usize, to: usize| -> Vec<PatTriple> {
+            (from..to)
+                .map(|i| concrete_pat_triple(&format!("http://e.ex/s{i}"), "http://e.ex/p", "o"))
+                .collect()
+        };
+        let patch = N3Patch {
+            conditions: vec![],
+            deletes: part(50_000, 100_000),
+            inserts: part(0, 200_000),
+        };
+        let result = apply_patch(&existing, &patch).unwrap();
+        assert!(result == numbered(200_000));
+    }
+
+    /// One variable bound to a long literal cannot be written out any number of times.
+    #[test]
+    fn a_long_value_used_many_times_is_refused() {
+        let long = "x".repeat(1 << 20);
+        let existing = [triple("http://e.ex/s", "http://e.ex/p", &long)];
+        let patch = |uses: usize| {
+            let inserts: String = (0..uses).map(|i| format!("<#s{i}> <#p> ?o . ")).collect();
+            let doc = format!(
+                "{PREFIXES}_:r solid:where {{ ?s <http://e.ex/p> ?o . }} ;\n\
+                 solid:inserts {{ {inserts} }} ."
+            );
+            parse_n3_patch(doc.as_bytes(), BASE).unwrap()
+        };
+        assert_eq!(apply_patch(&existing, &patch(10)).unwrap().len(), 11);
+        assert!(matches!(
+            apply_patch(&existing, &patch(20_000)),
+            Err(ServerError::UnprocessablePatch(_))
+        ));
+        // Many variables bound to it take no copy each.
+        let many: String = (0..20_000)
+            .map(|i| format!("?s{i} ?p{i} ?o{i} . "))
+            .collect();
+        assert_eq!(
+            apply_patch(&existing, &where_patch(&many)).unwrap().len(),
+            2
+        );
+    }
+
+    /// The prologue applies to every block after it, a later declaration over an earlier one, and a
+    /// request of many blocks does not parse it for each.
+    #[test]
+    fn a_sparql_update_prologue_holds_for_the_blocks_after_it() {
+        let objects = |doc: &str| -> Result<Vec<String>, u16> {
+            let patch = parse_sparql_update(doc.as_bytes(), BASE);
+            let inserts = patch.map_err(|e| e.status().as_u16())?.inserts;
+            let object = |t: PatTriple| match t.object {
+                PatTerm::Term(t) => t.to_string(),
+                other => panic!("{other:?}"),
+            };
+            Ok(inserts.into_iter().map(object).collect())
+        };
+        let two = "PREFIX p: <http://a.ex/>\nBASE <http://b.ex/x/>\n\
+            INSERT DATA { <s> p:p p:o , <o> . } ;\n\
+            PREFIX p: <../y/>\n@base <z/> .\nINSERT DATA { <s> p:p p:o , <o> . }";
+        let want = [
+            "http://a.ex/o",
+            "http://b.ex/x/o",
+            "http://b.ex/y/o",
+            "http://b.ex/x/z/o",
+        ];
+        assert_eq!(objects(two).unwrap(), want.map(|iri| format!("<{iri}>")));
+        // A prefix a block declares is its own.
+        let own = "INSERT DATA { @prefix q: <http://a.ex/> . q:s q:p q:o . }";
+        assert_eq!(objects(own).unwrap(), ["<http://a.ex/o>"]);
+        assert_eq!(
+            objects(&format!("{own} ; INSERT DATA {{ q:s q:p q:o . }}")),
+            Err(422)
+        );
+        for line in [
+            "PREFIX p <a:b>",
+            "PREFIX p: <a:b> . p:s p:p p:o",
+            "BASE <a b>",
+        ] {
+            let doc = format!("{line}\nINSERT DATA {{ <a:s> <a:p> <a:o> . }}");
+            assert_eq!(objects(&doc), Err(422), "{line}");
+        }
+        let prologue: String = (0..300)
+            .map(|i| format!("PREFIX p{i}: <a:b>\n"))
+            .collect();
+        let blocks = "INSERT DATA { <a:s> <a:p> 1 . } ;".repeat(2_000);
+        assert_eq!(objects(&(prologue + &blocks)).unwrap().len(), 2_000);
+    }
+
+    /// Prefixes and bases that take their text from the base before them are refused, in one block
+    /// of declarations or in several, and so are long names that a parser holds.
+    #[test]
+    fn declarations_that_expand_too_far_are_refused() {
+        let refused = |patch: Result<N3Patch, ServerError>| match patch {
+            Err(ServerError::UnprocessablePatch(why)) => why.contains("too much text"),
+            _ => false,
+        };
+        let long = format!("http://h/{}/", "a".repeat(300_000));
+        let solid = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .";
+        let insert = "_:p solid:inserts { <a:s> <a:p> 1 } .";
+        for declared in [
+            format!("@base <{long}> .\n{}", "@prefix p: <x/:> .\n".repeat(30_000)),
+            "@base <aaaaaaaa/:/> .\n".repeat(20_000),
+            format!("@prefix p: <{long}> . {}", "p:.\n".repeat(100_000)),
+        ] {
+            let doc = format!("{solid}\n{declared}{insert}");
+            assert!(refused(parse_n3_patch(doc.as_bytes(), BASE)), "{declared:.40}");
+        }
+        let block = "INSERT DATA { <a:s> <a:p> 1 . } ;\n";
+        for (declared, empty) in [
+            (format!("BASE <{long}>\n"), "INSERT DATA { } ;\n"),
+            (format!("BASE <{long}>\n"), block),
+            (format!("BASE <{long}>\n"), ""),
+        ] {
+            let prefixes = "PREFIX p: <x/:>\n".repeat(30_000);
+            let doc = format!("{declared}{empty}{prefixes}{block}");
+            assert!(refused(parse_sparql_update(doc.as_bytes(), BASE)), "{empty}");
+        }
+        let chained = format!("BASE <aaaaaaaa/:/>\n{}", "INSERT DATA { } ;\n").repeat(20_000);
+        assert!(refused(parse_sparql_update((chained + block).as_bytes(), BASE)));
+        // Each block copies the prefixes, so their text counts for each.
+        let prefixes: String = (0..20).map(|i| format!("PREFIX p{i}: <x{i}/:>\n")).collect();
+        let doc = format!("BASE <{}>\n{prefixes}{}", &long[..30_000], block.repeat(1_000));
+        assert!(refused(parse_sparql_update(doc.as_bytes(), BASE)));
+        let doc = format!("BASE <http://h/a/>\n{prefixes}{}", block.repeat(1_000));
+        assert_eq!(parse_sparql_update(doc.as_bytes(), BASE).unwrap().inserts.len(), 1_000);
+    }
+
+    /// Triple terms at the deepest a parser takes are inserted, deleted, compared, printed and
+    /// dropped within a small stack.
+    #[test]
+    fn the_deepest_triple_terms_fit_a_small_stack() {
+        on_a_small_stack(|| {
+            let deep = format!(
+                "_:s <a:p> {}_:o{} .",
+                "<<( _:b <a:p> ".repeat(128),
+                " )>>".repeat(128)
+            );
+            let insert = parse_sparql_update(format!("INSERT DATA {{ {deep} }}").as_bytes(), BASE);
+            let insert = insert.unwrap();
+            assert!(appended_ntriples(&insert).unwrap().unwrap().contains(")>>"));
+            let existing = apply_patch(&[], &insert).unwrap();
+            assert_eq!(apply_patch(&existing, &insert).unwrap(), existing);
+            let delete = N3Patch {
+                conditions: where_patch("?s ?p ?o .").conditions,
+                deletes: insert.inserts,
+                inserts: vec![],
+            };
+            assert!(apply_patch(&existing, &delete).unwrap().is_empty());
+            let doc = format!("DELETE DATA {{ {} }}", deep.replace("_:b", "<a:b>"));
+            let absent = parse_sparql_update(doc.as_bytes(), BASE).unwrap();
+            let err = apply_patch(&existing, &absent).unwrap_err();
+            assert_eq!(err.status().as_u16(), 409);
+        });
+    }
+
+    /// The patch engine in its plainest form: every pattern against every triple, in the order
+    /// written, and every membership test a scan.
+    mod naive {
+        use super::*;
+
+        type Mapping = HashMap<String, Term>;
+
+        fn unify(pattern: &PatTerm, term: Term, mapping: &mut Mapping) -> bool {
+            match pattern {
+                PatTerm::Term(t) => *t == term,
+                _ => *mapping.entry(binding_key(pattern)).or_insert(term.clone()) == term,
+            }
+        }
+
+        fn solve(
+            patterns: &[PatTriple],
+            graph: &[Triple],
+            so_far: Mapping,
+            out: &mut Vec<Mapping>,
+        ) {
+            let Some((first, rest)) = patterns.split_first() else {
+                if !out.contains(&so_far) {
+                    out.push(so_far);
+                }
+                return;
+            };
+            for t in graph {
+                let mut mapping = so_far.clone();
+                if unify(&first.subject, t.subject.clone().into(), &mut mapping)
+                    && unify(&first.predicate, t.predicate.clone().into(), &mut mapping)
+                    && unify(&first.object, t.object.clone(), &mut mapping)
+                {
+                    solve(rest, graph, mapping, out);
+                }
+            }
+        }
+
+        fn fill(template: &[PatTriple], mapping: &Mapping) -> Result<Vec<Triple>, u16> {
+            let value = |t: &PatTerm| match t {
+                PatTerm::Term(t) => t.clone(),
+                _ => mapping[&binding_key(t)].clone(),
+            };
+            template
+                .iter()
+                .map(|t| {
+                    let subject: NamedOrBlankNode = match value(&t.subject) {
+                        Term::NamedNode(n) => n.into(),
+                        Term::BlankNode(b) => b.into(),
+                        _ => return Err(422),
+                    };
+                    let Term::NamedNode(predicate) = value(&t.predicate) else {
+                        return Err(422);
+                    };
+                    Ok(Triple::new(subject, predicate, value(&t.object)))
+                })
+                .collect()
+        }
+
+        /// The patched triples, or the number of mappings and the status of the refusal.
+        pub fn apply(existing: &[Triple], patch: &N3Patch) -> (usize, Result<Vec<Triple>, u16>) {
+            let mut found = Vec::new();
+            solve(&patch.conditions, existing, Mapping::new(), &mut found);
+            let [mapping] = found.as_slice() else {
+                return (found.len(), Err(409));
+            };
+            let result = fill(&patch.deletes, mapping).and_then(|deletes| {
+                let inserts = fill(&patch.inserts, mapping)?;
+                if deletes.iter().any(|d| !existing.contains(d)) {
+                    return Err(409);
+                }
+                let mut result = Vec::new();
+                let kept = existing.iter().filter(|t| !deletes.contains(t));
+                for t in kept.chain(&inserts) {
+                    if !result.contains(t) {
+                        result.push(t.clone());
+                    }
+                }
+                Ok(result)
+            });
+            (1, result)
+        }
+    }
+
+    #[test]
+    fn random_patches_do_what_the_plain_engine_does() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize % n
+        };
+        let iri = |i: usize| oxrdf::NamedNode::new(format!("http://e.ex/{i}")).unwrap();
+        let blank = |i: usize| oxrdf::BlankNode::new(format!("b{i}")).unwrap();
+        let object = |i: usize| -> Term {
+            match i {
+                0..=2 => iri(i).into(),
+                3..=4 => blank(i).into(),
+                5 => oxrdf::Literal::new_simple_literal("l").into(),
+                6 => oxrdf::Literal::from(1).into(),
+                _ => Term::Triple(Box::new(Triple::new(iri(0), iri(1), iri(2)))),
+            }
+        };
+        let var = |i: usize| match i {
+            0..=3 => PatTerm::Var(Variable::new(format!("v{i}")).unwrap()),
+            _ => PatTerm::WhereBlank(format!("v{}", i - 4)),
+        };
+        let mut outcomes = std::collections::BTreeMap::new();
+        for round in 0..40_000 {
+            let size = 1 + below(9);
+            let existing: Vec<Triple> = (0..size)
+                .map(|_| {
+                    let subject: NamedOrBlankNode = match below(5) {
+                        i @ 0..=2 => iri(i).into(),
+                        i => blank(i).into(),
+                    };
+                    Triple::new(subject, iri(below(3)), object(below(8)))
+                })
+                .collect();
+            // Start from the document's own triples, so that patterns match often.
+            let mut pattern = |vars: usize| {
+                let t = &existing[below(size)];
+                let mut slot = |term: Term| match below(10) {
+                    0..=5 => var(below(vars)),
+                    6 => PatTerm::Term(object(below(5))),
+                    _ => PatTerm::Term(term),
+                };
+                PatTriple {
+                    subject: slot(t.subject.clone().into()),
+                    predicate: slot(t.predicate.clone().into()),
+                    object: slot(t.object.clone()),
+                }
+            };
+            let conditions: Vec<PatTriple> = (0..1 + round % 5).map(|_| pattern(7)).collect();
+            let used = collect_vars(&conditions);
+            let mut template = |most: usize| -> Vec<PatTriple> {
+                let mut filled: Vec<PatTriple> = (0..round % most).map(|_| pattern(4)).collect();
+                filled.retain(|t| pat_triple_vars(t).all(|v| used.contains(v.as_str())));
+                filled
+            };
+            let patch = N3Patch {
+                deletes: template(3),
+                inserts: template(4),
+                conditions,
+            };
+            let (mappings, want) = naive::apply(&existing, &patch);
+            let got = apply_patch(&existing, &patch);
+            match (&got, mappings) {
+                (Err(ServerError::Conflict(why)), 0) => assert!(why.contains("no solution")),
+                (Err(ServerError::Conflict(why)), 2..) => assert!(why.contains("multiple")),
+                _ => assert_eq!(mappings, 1, "{existing:?} {patch:?} {got:?}"),
+            }
+            *outcomes.entry((mappings.min(2), want.is_ok())).or_insert(0) += 1;
+            let got = got.map_err(|e| e.status().as_u16());
+            assert_eq!(got, want, "{existing:?} {patch:?}");
+        }
+        for outcome in [(0, false), (1, false), (1, true), (2, false)] {
+            let seen = outcomes.get(&outcome).copied().unwrap_or(0);
+            assert!(seen > 1_000, "{outcome:?}: {outcomes:?}");
+        }
     }
 }

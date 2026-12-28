@@ -24,6 +24,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
 
+- **SPARQL:** a query or update is a syntax error if its operators nest more than 512
+  levels (256 in WebAssembly), its groups or function calls more than 128, or if its
+  prefixes and repeated terms expand far beyond its size. Long chains of `||`, `&&`,
+  `UNION` and joined groups stay valid. An ill-typed `xsd:boolean` now sorts after all
+  well-typed literals, in `ORDER BY`, `MIN` and `MAX`. An update template instance that
+  is not an RDF triple is left out.
+
+- **RDF input:** request bodies, and the JSON-LD and RDF/XML loaders of `sparq-core`,
+  refuse documents whose terms or entities expand far beyond their size or that nest
+  too deeply. In JSON-LD, remote contexts through `@import`, empty term IRIs and a list
+  directly in a graph container are refused too. Applications that load other syntaxes
+  from untrusted sources can call `sparq_core::untrusted::check_untrusted`.
+
+- **sparq-engine:** query limits, cancellation and the `SERVICE` policy apply on every
+  worker thread.
+
+- **sparq-solid:** an ACP document closes its resource if it uses matcher attributes,
+  named individuals or modes that sparq does not evaluate, and a write that would leave
+  such a document is refused. Check stored `.acr` documents before upgrading. Each
+  recorded ODRL rule has its own ledger entry.
+
+- **sparq-mcp:** in pod mode, deleting a resource needs write access to its container
+  and removes the resource's own access rules, and an ACP server with an `agent` needs a
+  `client` and an `issuer`.
+
+- **sparq-shacl:** paths, node expressions and brackets of the compact syntax nest at
+  most 64 levels.
+
+- **sparq-geo:** non-finite coordinates, very long arcs, and overlays or buffers whose
+  segments meet too often are ordinary expression errors.
+
+- **sparq-reason:** finite `ClosureLimits::max_join_rows` and `max_total_join_rows`
+  also count the N3 text engine's search work: every backward-rule attempt, facts
+  tried inside a proof, formula matching, data-list walks, regex compilation and
+  search, premise atoms by the size of their operands, and nested closures.
+  `ClosureLimits::deadline` is read during that work as well as between rounds. The
+  default limits count none of it.
+
 - **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
   or explicit combined-budget selection. The default infers it from the existing
   limit and transport settings; embedders can also choose it explicitly.

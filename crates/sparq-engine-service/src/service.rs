@@ -325,6 +325,11 @@ mod knob {
         f()
     }
 
+    /// Sets `knob` to `value` and returns what it held.
+    pub(super) fn replace(knob: &'static Knob, value: Option<usize>) -> Option<usize> {
+        knob.with(|c| c.replace(value))
+    }
+
     /// The scope override in `knob`, else `env` parsed as a `usize`, else `None`.
     pub(super) fn get(knob: &'static Knob, env: &str) -> Option<usize> {
         knob.with(Cell::get).or_else(|| {
@@ -1498,6 +1503,7 @@ pub use sparq_core::net::is_forbidden_ip;
 pub(crate) mod egress_policy {
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     /// How the allowlist is interpreted for hosts NOT on it. (sq-4w18)
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1512,19 +1518,29 @@ pub(crate) mod egress_policy {
         AllowlistOnly,
     }
 
-    struct Policy {
+    pub(super) struct Policy {
         allow: HashSet<String>,
         mode: Mode,
     }
 
     thread_local! {
-        static POLICY: RefCell<Policy> =
-            RefCell::new(Policy { allow: HashSet::new(), mode: Mode::DenyPrivate });
+        /// `None` is [`Mode::DenyPrivate`] with an empty allowlist.
+        static POLICY: RefCell<Option<Arc<Policy>>> = const { RefCell::new(None) };
+    }
+
+    /// The active policy, to [`replace`] on a thread that works for this one.
+    pub(super) fn snapshot() -> Option<Arc<Policy>> {
+        POLICY.with(|p| p.borrow().clone())
+    }
+
+    /// Makes `next` the active policy until the returned guard drops.
+    pub(super) fn replace(next: Option<Arc<Policy>>) -> Guard {
+        POLICY.with(|p| Guard(Some(p.replace(next))))
     }
 
     /// Restores the previous policy when the installing scope returns (also on
     /// unwind, so a panicking SERVICE call never leaks a relaxed policy).
-    pub(crate) struct Guard(Option<Policy>);
+    pub(crate) struct Guard(Option<Option<Arc<Policy>>>);
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Some(prev) = self.0.take() {
@@ -1538,9 +1554,7 @@ pub(crate) mod egress_policy {
     /// drop.
     pub(crate) fn install(hosts: impl IntoIterator<Item = String>, mode: Mode) -> Guard {
         let allow: HashSet<String> = hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect();
-        let next = Policy { allow, mode };
-        // Swap in the new policy and hand the previous one to the Guard for restore.
-        POLICY.with(|p| Guard(Some(std::mem::replace(&mut *p.borrow_mut(), next))))
+        replace(Some(Arc::new(Policy { allow, mode })))
     }
 
     /// Split one allowlist entry into its `(host_pattern, port_constraint)`. (sq-a7jw4)
@@ -1616,8 +1630,8 @@ pub(crate) mod egress_policy {
         let h = host.to_ascii_lowercase();
         POLICY.with(|p| {
             p.borrow()
-                .allow
                 .iter()
+                .flat_map(|policy| &policy.allow)
                 .any(|e| entry_permits(e, &h, port))
         })
     }
@@ -1649,7 +1663,7 @@ pub(crate) mod egress_policy {
 
     /// The active policy mode.
     pub(crate) fn mode() -> Mode {
-        POLICY.with(|p| p.borrow().mode)
+        POLICY.with(|p| p.borrow().as_ref().map_or(Mode::DenyPrivate, |policy| policy.mode))
     }
 }
 
@@ -1755,6 +1769,58 @@ pub fn with_service_egress_policy<R>(
     };
     let _guard = egress_policy::install(hosts, mode);
     f()
+}
+
+/// The SERVICE settings of the current scope: the egress policy, the bind-join block size and the
+/// remote-request cap. They are thread-local, so an engine that evaluates part of a query on
+/// another thread must [`install`](Self::install) them there. A thread without them would apply
+/// the default policy, which reaches every public host.
+#[cfg(feature = "service")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ServiceScope {
+    policy: Option<std::sync::Arc<egress_policy::Policy>>,
+    knobs: [Option<usize>; 2],
+}
+
+#[cfg(feature = "service")]
+impl ServiceScope {
+    /// The settings in force on this thread.
+    #[must_use]
+    pub fn capture() -> Self {
+        Self {
+            policy: egress_policy::snapshot(),
+            knobs: [&knob::BIND_BLOCK, &knob::REMOTE_CAP].map(|k| k.with(std::cell::Cell::get)),
+        }
+    }
+
+    /// Applies the settings on this thread until the returned guard drops.
+    #[must_use = "the settings end when the guard drops"]
+    pub fn install(&self) -> ServiceScopeGuard {
+        ServiceScopeGuard {
+            _policy: egress_policy::replace(self.policy.clone()),
+            knobs: [
+                knob::replace(&knob::BIND_BLOCK, self.knobs[0]),
+                knob::replace(&knob::REMOTE_CAP, self.knobs[1]),
+            ],
+        }
+    }
+}
+
+/// Restores the previous settings when dropped; see [`ServiceScope::install`].
+#[cfg(feature = "service")]
+#[doc(hidden)]
+pub struct ServiceScopeGuard {
+    _policy: egress_policy::Guard,
+    knobs: [Option<usize>; 2],
+}
+
+#[cfg(feature = "service")]
+impl Drop for ServiceScopeGuard {
+    fn drop(&mut self) {
+        knob::replace(&knob::BIND_BLOCK, self.knobs[0]);
+        knob::replace(&knob::REMOTE_CAP, self.knobs[1]);
+    }
 }
 
 // ---------------------------------------------------------------------------

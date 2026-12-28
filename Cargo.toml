@@ -49,7 +49,7 @@ default-members = [
 # (libFuzzer codegen), so it is excluded from the workspace to keep the STABLE
 # `cargo build`/`cargo test`/`clippy --workspace` gate from ever trying to compile it.
 # Build/run it only via `cargo +nightly fuzz run <target>` from `fuzz/`.
-exclude = ["vendor/spargebra", "vendor/spargebra-shim", "vendor/smallstr-shim", "fuzz", "gui/src-tauri"]
+exclude = ["vendor/spargebra", "vendor/spargebra-shim", "vendor/smallstr-shim", "vendor/i_overlay", "fuzz", "gui/src-tauri"]
 # `gui/src-tauri` (bead sq-2e93) is the Tauri 2 desktop GUI scaffold. It has its OWN
 # `[workspace]` table (a standalone crate root) AND is excluded here so Tauri's heavy,
 # webview-system-lib-dependent dependency tree (webkit2gtk / WebView2 / WKWebView) never
@@ -75,6 +75,8 @@ exclude = ["vendor/spargebra", "vendor/spargebra-shim", "vendor/smallstr-shim", 
 spargebra = { path = "vendor/spargebra-shim" }
 # The native collaboration dependency uses this narrow, standard-library-backed interface.
 smallstr = { path = "vendor/smallstr-shim" }
+# `geo` overlays polygons with i_overlay 4.5; see vendor/i_overlay/SPARQ-PATCHES.md.
+i_overlay = { path = "vendor/i_overlay" }
 
 [workspace.package]
 version = "0.1.9"

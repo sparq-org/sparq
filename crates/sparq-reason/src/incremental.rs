@@ -2073,7 +2073,7 @@ fn eval_n3_builtin(
             }
             // A pattern the regex engine refuses is no match, as on the checked engine; the
             // cut is recorded on the graph's record and does not change the path.
-            let re = bounded::settle(run, bounded::regex(pat))?;
+            let re = bounded::settle(run, bounded::regex(pat, text, run))?;
             let cap = re.captures(text)?.get(1)?.as_str().to_string();
             let lit = N3Term::Lit(cap, N3_XSD_STRING.into(), None);
             let mut nb = b.clone();
