@@ -1,0 +1,72 @@
+{
+  "id": "replica/redundant-insertion-replaces",
+  "families": ["redundant add"],
+  "requirements": ["CRDT-MUT-1", "CRDT-MUT-3"],
+  "why": "A inserts a quad it already shows. The fresh dot (a,2) replaces (a,1), so one dot is live. B saw only the second envelope, so its removal names only (a,2). (a,1) arrives later and must not bring the quad back: the second envelope put it in the context.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "first": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "second": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "remove": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "2"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "2"]]}]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "second", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "remove", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "2"}, "cloud": []},
+        "frontier": {"clock": {"Yg": "1"}, "cloud": [["YQ", "2"]]}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "first", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "2"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "2", "Yg": "1"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "Y", "envelope": "first", "outcome": "applied"}},
+    {"receive": {"at": "Y", "envelope": "second", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["Y"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "2"]]},
+        "context": {"clock": {"YQ": "2"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "2"}, "cloud": []}
+      }
+    }
+  ]
+}

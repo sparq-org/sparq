@@ -331,11 +331,13 @@ impl Group {
             })
             .collect();
         let expected: Vec<usize> = expected.into_values().collect();
-        let bytes: Vec<_> = expected
+        // The order is only a hint, so compare what is served as a set.
+        let bytes: BTreeSet<_> = expected
             .iter()
             .map(|&i| self.published[i].0.clone())
             .collect();
-        assert_eq!(served, bytes);
+        assert_eq!(served.len(), bytes.len());
+        assert_eq!(served.into_iter().collect::<BTreeSet<_>>(), bytes);
         self.deliver(to, &expected);
     }
 

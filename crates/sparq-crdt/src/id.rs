@@ -122,6 +122,14 @@ impl Dot {
     }
 }
 
+/// The counter after `counter`, or an error once there is none left.
+pub(crate) fn next_after(counter: u64) -> Result<u64, CrdtError> {
+    counter.checked_add(1).ok_or_else(|| CrdtError::Invalid {
+        what: "replica id",
+        reason: "its counter space is exhausted; allocate a new replica identifier".into(),
+    })
+}
+
 /// An envelope identity `(origin replica, origin journal sequence)`.
 ///
 /// Envelope identities form their own causal-summary namespace, separate from
@@ -216,5 +224,11 @@ mod tests {
         let b1 = Dot::new(rid(b"b"), 1).unwrap();
         assert!(a1 < a2);
         assert!(a2 < b1);
+    }
+
+    #[test]
+    fn an_exhausted_counter_lineage_fails_closed() {
+        assert!(next_after(u64::MAX).is_err());
+        assert_eq!(next_after(u64::MAX - 1).unwrap(), u64::MAX);
     }
 }

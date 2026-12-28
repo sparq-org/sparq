@@ -1,0 +1,51 @@
+{
+  "id": "replica/concurrent-add-and-remove",
+  "families": ["concurrent add versus remove", "permutations"],
+  "requirements": ["CRDT-JOIN-1", "CRDT-INTENT-1", "CRDT-SEC-2"],
+  "why": "B removes (a,1) while C inserts the same quad again, replacing (a,1) by (c,1). Neither saw the other. B's context lacks (c,1), so (c,1) stays live in every order. (a,1) is in two contexts and in no store but the first add's, so it goes.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "remove": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "again": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["Yw", "1"]}],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "envelopes": ["add", "remove", "again"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yw": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1", "Yw": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

@@ -86,6 +86,7 @@ pub const DELTA_LIMITS: Limits = Limits {
     max_quad_bytes: 16 * 1024,
     max_clock_entries: 4096,
     max_cloud_dots: 65_536,
+    max_hello_bytes: 1 << 20,
     max_snapshot_bytes: usize::MAX,
     max_store_entries: usize::MAX,
     max_dots_per_quad: usize::MAX,

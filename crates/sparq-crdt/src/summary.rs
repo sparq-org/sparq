@@ -120,8 +120,25 @@ impl CausalSummary {
             && other.cloud.iter().all(|dot| self.contains(dot))
     }
 
+    /// True iff any dot of `replica` is denoted.
+    pub(crate) fn knows(&self, replica: &ReplicaId) -> bool {
+        self.clock.contains_key(replica) || self.replica_cloud(replica).next().is_some()
+    }
+
+    /// How far the highest counter observed for `replica` lies above its
+    /// contiguous run (0 when there is no gap). The union of two summaries has
+    /// no wider span than the wider of theirs: its run is at least as long as
+    /// either's.
+    pub(crate) fn span(&self, replica: &ReplicaId) -> u64 {
+        let run = self.clock.get(replica).copied().unwrap_or(0);
+        self.max_counter(replica) - run
+    }
+
     /// The cloud dots of one replica, in counter order.
-    fn replica_cloud(&self, replica: &ReplicaId) -> impl DoubleEndedIterator<Item = &Dot> + '_ {
+    pub(crate) fn replica_cloud(
+        &self,
+        replica: &ReplicaId,
+    ) -> impl DoubleEndedIterator<Item = &Dot> + '_ {
         let bound = |counter| Dot::new(replica.clone(), counter).expect("non-zero counter");
         self.cloud.range(bound(1)..=bound(u64::MAX))
     }
@@ -252,6 +269,26 @@ mod tests {
         s.insert(dot(b"a", 4));
         assert_eq!(s.max_counter(&rid(b"a")), 4);
         assert_eq!(s.max_counter(&rid(b"b")), 9);
+    }
+
+    #[test]
+    fn a_union_spans_no_more_than_its_wider_part() {
+        let build = |counters: &[u64]| {
+            let mut s = CausalSummary::new();
+            counters.iter().for_each(|&n| s.insert(dot(b"a", n)));
+            s
+        };
+        let sets: [&[u64]; 5] = [&[], &[1, 2, 5], &[2, 4, 6], &[1, 3], &[9]];
+        for (left, right) in sets.iter().flat_map(|l| sets.iter().map(move |r| (l, r))) {
+            let (left, right) = (build(left), build(right));
+            let mut union = left.clone();
+            union.union(&right);
+            let span = |s: &CausalSummary| s.span(&rid(b"a"));
+            assert!(span(&union) <= span(&left).max(span(&right)));
+        }
+        assert_eq!(build(&[1, 2, 5]).span(&rid(b"a")), 3);
+        assert!(build(&[9]).knows(&rid(b"a")) && build(&[1]).knows(&rid(b"a")));
+        assert!(!build(&[1]).knows(&rid(b"b")));
     }
 
     #[test]
