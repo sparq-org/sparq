@@ -128,8 +128,8 @@ pub struct Suite {
 ///
 /// sq-z1xv8 — every floor whose ENFORCING runner lives in another crate
 /// (SHACL core/SPARQL, both OGC GeoSPARQL lanes, Solid WAC/ACP parity + the two
-/// differential oracles, the SolidLab ODRL suite, the sparq-text BM25 oracle and the
-/// sparq-rsp expressivity oracle) now lives in the zero-dependency
+/// differential oracles + the Solid SPARQL query suite, the SolidLab ODRL suite, the
+/// sparq-text BM25 oracle and the sparq-rsp expressivity oracle) now lives in the zero-dependency
 /// `sparq-conformance-floors` crate and is IMPORTED into both the runner's
 /// `assert!(count >= FLOOR)` and the `Suite` row here
 /// (`ratchet_floor: sparq_conformance_floors::<module>::<FLOOR>`) — the same
@@ -190,6 +190,8 @@ pub struct Suite {
 ///   `DIVERGENCE_FLOOR = 0` (sq-t58w.8; a divergence-count floor, hard 0 — the WAC
 ///   and ACP differential rows share this one const).
 /// * Solid ACP differential 0 — same `DIVERGENCE_FLOOR = 0` (sq-t58w.8).
+/// * Solid SPARQL query 15 — `sparq-solid`
+///   `tests/conformance_solid_sparql_query.rs`, every vendored case.
 /// * SolidLab ODRL 67 — `sparq-policy` `tests/odrl_test_suite.rs`
 ///   `ODRL_SUITE_FLOOR = 67` (sq-tmsd6 wired it at 59; the constraint-matching batch
 ///   sq-euhr3/sq-k7itg/sq-a0zef raised it to 67 of 68 cases pass, 1 in a documented
@@ -586,6 +588,20 @@ pub const SUITES: &[Suite] = &[
         floor_basis: "0 divergences",
         note: "engine vs an independent reference evaluator vs the hand Expect table, \
                over the ACP parity corpus (zero divergence)",
+    },
+    Suite {
+        label: "Solid SPARQL query semantics",
+        family: "Solid SPARQL query",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_sparql_query",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::SPARQL_QUERY_FLOOR,
+        floor_basis: "pass",
+        note: "the vendored query-semantics cases of the Access-Controlled SPARQL Query over a \
+               Solid Pod Editor's Draft (jeswr/solid-sparql-query, not a W3C suite), run on \
+               the PodStore read path: empty default graph, union opt-in, non-disclosure",
     },
     // sq-oy1f.2 / sq-3uos5 / sq-oy1f.19 / sq-oy1f — the W3C JSON-LD 1.1
     // conformance ratchets. The runner is crate-local here (`tests/jsonld_suite.rs`)

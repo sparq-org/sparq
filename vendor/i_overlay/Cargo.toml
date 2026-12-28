@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "i_overlay"
+version = "4.5.2"
+authors = ["Nail Sharipov <nailxsharipov@gmail.com>"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "i_overlay 4.5.2 with the changes listed in SPARQ-PATCHES.md"
+repository = "https://github.com/iShape-Rust/iOverlay"
+publish = false
+
+[features]
+default = []
+allow_multithreading = ["dep:rayon", "i_key_sort/allow_multithreading"]
+glam = ["i_float/glam"]
+serde = ["i_float/serde", "i_shape/serde"]
+
+[dependencies]
+i_float = "~1.16.0"
+i_shape = "~1.18.0"
+i_tree = "^0.18.0"
+i_key_sort = "^0.10.1"
+rayon = { version = "^1.10", optional = true }
+
+[dev-dependencies]
+rand = { version = "~0.10", features = ["alloc"] }
