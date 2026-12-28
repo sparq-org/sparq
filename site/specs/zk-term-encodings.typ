@@ -67,7 +67,7 @@ This section is non-normative. Its subsections are normative.
   table.header([Specification],[Use]),
   [Merkle],[The suites construct leaves and signed messages from term encodings and hashes (@sec-enc-encodings, @sec-enc-poseidon).],
   [#cite("ZK-SIGNATURE-ALGORITHMS") (SIG)],[The algorithms apply the field hash `P` to field elements (#rref("ENC-9")).],
-  [#msec("sec-in-proof-hash"), #cite("ZKSPARQL-ZKRDF")],[Both use the byte hash `B` on byte strings (#rref("ENC-9")).],
+  [#msec("sec-in-proof-hash")],[Uses the byte hash `B` on byte strings (#rref("ENC-9")).],
   [#cite("ZKSPARQL-CIRCUIT")],[Labelled field constructions use `P`. Cells under CIRC-30 carry term identities, key classes, comparison keys and datatype identifiers (@sec-enc-terminology, #rref("ENC-10")).],
   [#cite("ZKSPARQL-ZKVM")],[The method reconstructs Merkle leaves from encoded terms and keys, validates Ed25519 and P-256 keys and verifies signatures (#rref("ENC-12")–#rref("ENC-14")).],
   [#cite("ZKSPARQL-DISCLOSURE")],[Full disclosure under DISC-21 uses strict Ed25519 verification (#rref("ENC-13")).],
@@ -458,7 +458,7 @@ Field constructions of methods outside the specification set have no row.
   [`MS26META`],[`0x4d5332364d455441`],[`P`],[#mrk("MRK-22")],[Proof configuration digest],
   [`MS26MESG`],[`0x4d5332364d455347`],[`P`],[#mrk("MRK-22"), #mrk("MRK-53")],[Signed message],
   [`ZKSIG_C1`],[`0x5a4b5349475f4331`],[`P`],[#sig("SIG-1")],[Baby Jubjub Schnorr challenge],
-  [`VCQDIGST`],[`0x5643514449475354`],[`B`],[#msec("sec-in-proof-hash"), #mreq("VCQ-HASH-1"), Circuit Table 2, zkRDF `sec-zkrdf-config`],[Poseidon2-BN254 in-proof byte hash],
+  [`VCQDIGST`],[`0x5643514449475354`],[`B`],[#msec("sec-in-proof-hash"), #mreq("VCQ-HASH-1"), Circuit Table 2],[Poseidon2-BN254 in-proof byte hash],
   [`NQP2DSET`],[`0x4e51503244534554`],[`P`],[Circuit Table 2],[Poseidon2-BN254 dataset commitment],
   [`RDFCMSG1`],[`0x524446434d534731`],[`B`],[Circuit Table 2],[Message word for `ecdsa-rdfc-2019`],
   [`RDFCP256`],[`0x5244464350323536`],[`B`],[Circuit Table 2],[P-256 issuer key as a field element],
@@ -468,8 +468,15 @@ Field constructions of methods outside the specification set have no row.
   [`VCQ_EHOL`],[`0x5643515f45484f4c`],[`P`],[CIRC-18],[Holder message],
   [`VCQ_ESNP`],[`0x5643515f45534e50`],[`P`],[CIRC-19],[Digest of a status snapshot],
   [`VCQ_ESLF`],[`0x5643515f45534c46`],[`P`],[CIRC-19],[Status list leaf],
-  [`EXACTMS4`],[`0x45584143544d5334`],[`P`],[COL-16, EXACT-24],[Signed message of a columnar credential],
+  [`EXACTMS5`],[`0x45584143544d5335`],[`P`],[COL-16, EXACT-24],[Signed message of a columnar credential],
   [`EXACTTB2`],[`0x4558414354544232`],[`P`],[COL-11, EXACT-24],[Page root],
+  [`EXACTLP1`],[`0x45584143544c5031`],[`P`],[COL-50, COL-53],[Leaf of a row directory],
+  [`EXACTND1`],[`0x45584143544e4431`],[`P`],[COL-50, COL-53],[Inner node of a row directory],
+  [`TXTNAME1`],[`0x5458544e414d4531`],[`P`],[COL-51, COL-53],[Root of a name view],
+  [`TXTTERM1`],[`0x5458545445524d31`],[`SHA-256`],[COL-51, EXACT-48],[Entry of a computed term in a name view],
+  [`TXTRES01`],[`0x5458545245533031`],[`P`],[EXACT-48],[Released computed string],
+  [`IRIREF02`],[`0x4952495245463032`],[`P`],[COL-52, COL-53],[Root of a reference column],
+  [`IRIPART1`],[`0x4952495041525431`],[`SHA-256`],[COL-52, EXACT-48],[Suffix of a resolved IRI],
   [`EXACTBD1`],[`0x4558414354424431`],[`P`],[COL-12, EXACT-24],[Date column digest],
   [`EXACTSE1`],[`0x4558414354534531`],[`P`],[COL-14, EXACT-27],[Status entry digest],
   [`EXACTSC1`],[`0x4558414354534331`],[`P`],[COL-17, EXACT-24],[Issuer Schnorr challenge],
@@ -494,14 +501,24 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Public input for the hidden statement],
   [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43],[Native header digest],
   [`LINKKEY1`],[`0x4c494e4b4b455931`],[`SHA-256`],[COL-43],[Native issuer key digest],
-  [`LINKMSG1`],[`0x4c494e4b4d534731`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
+  [`LINKMSG2`],[`0x4c494e4b4d534732`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
   [`LINKCTX1`],[`0x4c494e4b43545831`],[`SHA-256`],[COL-47],[Context with ordered digest and signature pairs],
   [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Public input for the revealed statement],
+  [Every other label that starts with `EXACT`, `LINK`, `TXT` or `IRI`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
 ),caption: [Sole domain registry. The five `LINK` labels are provisional.
-Circuit denotes #cite("ZKSPARQL-CIRCUIT") and zkRDF denotes #cite("ZKSPARQL-ZKRDF").]) <tab-domains>
+Circuit denotes #cite("ZKSPARQL-CIRCUIT").]) <tab-domains>
 
-#note[The schema identifier `LICENCE2` (COL-2) and the 25-byte SHA-256 prefix
-`sparq/exact-g16/commit/v1` (EXACT-28) fall outside this registry.]
+#note[Column schema words are message arguments, never labels. COL-2 registers
+`LICENCE3`, `LICWIDE3`, `NUMERIC4`, `INDEXED3`, `TEXTMAP1` and `IRIPATH2` and reserves
+all others. The following longer ASCII prefixes also fall
+outside this registry.]
+
+#table(columns: (auto,auto,1fr), inset: 3pt,
+  table.header([Prefix],[Hash],[Construction]),
+  [`sparq/exact-g16/commit/v1`],[`SHA-256`],[Commitment bases (EXACT-28)],
+  [`sparq/exact-g16/matrices/v1`],[`SHA-256`],[Matrix digest (EXACT-18)],
+  [`sparq/exact-g16/blinding/v3`],[`SHAKE256`],[Prover-local randomness (EXACT-43)],
+)
 
 = Signature Primitive Profiles <sec-enc-primitives>
 
@@ -686,21 +703,11 @@ The first version (16 December 2026) transferred the aliased requirements,
 key privacy and Appendix A vectors from Merkle. It added @tab-domains,
 digest halves and a P-256 profile combining circuit and zkVM rules.
 
-#table(columns: (1fr,auto,2.5fr),
-  table.header([Location],[Same-day action],[Subject]),
-  [@sec-enc-conformance],[Clarification],[Class scope and checks on supplied inputs],
-  [#rref("ENC-11")],[Definition],[Allocation by construction and scope of external domains],
-  [#rref("ENC-13")],[Clarification],[Strict callers, delegation, key precondition, lengths and signature split],
-  [#rref("ENC-1")],[Assignment],[External labeling by U],
-  [@tab-domains],[Registration],[Eleven columnar labels including SHA-256 prefixes],
-  [@sec-enc-sec-domains],[Restriction],[SA3 limited to pairs involving signature operations],
-  [#rref("ENC-14")],[Specification],[Scalar names (#cite("RFC4754")), encoding (#cite("SEC1")) and verification (#cite("FIPS186-5"))],
-  [#rref("ENC-1")],[Citation],[#mrk("MRK-45") as the source of canonical labels],
-  [@sec-enc-key-leaf],[Finalization],[Indexed member identifier and retention of the key in the term hash],
-  [@sec-enc-key-leaf, @sec-enc-security, @sec-enc-privacy],[Qualifications],[Binding, attribution and zero-knowledge scope],
-  [@sec-enc-security, @sec-enc-privacy],[Additions],[Signature premises and term-hash privacy],
-  [@tab-domains],[Registration],[The exact method and provisional link suites added eighteen labels. All 29 columnar and exact labels follow engine revision `e0f7e5a8c`.],
-)
+The later changes of that day limited SA3 to signature operations, defined the member
+identifier of the key leaf and took the scalar names, encoding and verification of
+#rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
+suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
+remaining labels with the same prefixes.
 
 = References <sec-enc-refs>
 
@@ -747,7 +754,7 @@ digest halves and a P-256 profile combining circuit and zkVM rules.
     Datatypes]. W3C Recommendation, 5 April 2012.
     https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-merkle-cryptosuite`, #link("../zk-merkle-cryptosuite/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
     Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
@@ -761,10 +768,10 @@ digest halves and a P-256 profile combining circuit and zkVM rules.
     Specifications]. Informative. Published on this site as `zksparql-security`,
     #link("../zksparql-security/").]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #emph[Columnar Credentials for
-    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 16 December 2026. Published
+    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 24 December 2026. Published
     on this site as `zk-columnar-credentials`, #link("../zk-columnar-credentials/").]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project. #emph[Poseidon2 Signature Algorithms for
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-signature-algorithms`, #link("../zk-signature-algorithms/").]),
   ("ZKSPARQL-CIRCUIT", [The sparq project. #emph[Circuit Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as
@@ -775,9 +782,6 @@ digest halves and a P-256 profile combining circuit and zkVM rules.
   ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as
     `zksparql-exact-method`, #link("../zksparql-exact-method/").]),
-  ("ZKSPARQL-ZKRDF", [The sparq project. #emph[zkRDF Proof Method for SPARQL Query Answers].
-    Proof method specification of this set. Published on this site as
-    `zksparql-zkrdf-method`, #link("../zksparql-zkrdf-method/").]),
   ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
     Proof method specification of this set. Published on this site as
     `zksparql-zkvm-method`, #link("../zksparql-zkvm-method/").]),
