@@ -153,7 +153,10 @@ pub(crate) fn evaluate_prepared(
     policy: &Policy,
 ) -> Result<CanonicalResult, Rejected> {
     let max_rows = policy.dataset.max_rows;
-    let budget = query_budget(max_rows);
+    let budget = sparq_engine::QueryBudget {
+        ebv_semantics: Some(crate::authenticated_rdf::EBV_SEMANTICS),
+        ..query_budget(max_rows)
+    };
     let canonical = &policy.canonicalization;
     let table = || {
         query_prepared_with_budget_detailed(graph, prepared, &budget)

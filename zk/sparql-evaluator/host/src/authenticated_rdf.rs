@@ -55,8 +55,8 @@ use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_with_limit, verify
 use serde::{Deserialize, Serialize};
 use spargebra::Query;
 use sparq_proved_evaluator_model::authenticated_rdf::{
-    Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
-    contains_graph, dataset_commitment, validate_request,
+    Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_query,
+    check_revealed_signatures, contains_graph, dataset_commitment, validate_request,
 };
 use std::{
     convert::Infallible,
@@ -112,7 +112,8 @@ pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
 /// `GRAPH` is admitted.
 ///
 /// # Errors
-/// Rejects an unparsable query, `DESCRIBE` and dataset clauses.
+/// Rejects an unparsable query, `DESCRIBE`, dataset clauses and what the
+/// relation's [`check_query`] rejects.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
     let sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs =
         request.policy.mapping;
@@ -125,9 +126,9 @@ pub(crate) fn check_query_text_profile(query: &str, graphs: bool) -> Result<(), 
     check_mapping(query, graphs)
 }
 
-fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
+fn check_mapping(text: &str, named: bool) -> Result<(), Error> {
     let query = spargebra::SparqlParser::new()
-        .parse_query(query)
+        .parse_query(text)
         .map_err(|_| Error("V5 query parse rejected"))?;
     let pattern = match &query {
         Query::Select { pattern, .. }
@@ -146,7 +147,7 @@ fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
             "FROM and FROM NAMED are outside the V5 query profile",
         ));
     }
-    Ok(())
+    check_query(text).map_err(|error| Error(error.0))
 }
 
 fn checked_journal(

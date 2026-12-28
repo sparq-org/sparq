@@ -719,6 +719,117 @@ _:x <urn:record> <urn:item{i}> .
 }
 
 #[test]
+fn an_ill_typed_literal_has_no_effective_boolean_value() {
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    let key = sparq_vc::SigningKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:key".into(),
+        key: Key::Ed25519(key.verifying_key().to_bytes()),
+    }];
+    let document = format!(
+        "{DOCUMENT}<urn:a> <urn:flag> \"abc\"^^<{XSD}boolean> .\n\
+         <urn:b> <urn:flag> \"x\"^^<{XSD}integer> .\n"
+    );
+    let wallet = Wallet {
+        ed25519: vec![credential(&document, &key, "urn:key")],
+        ..Default::default()
+    };
+    let vm = ZkVm::development();
+    let methods: [&dyn ProofMethod; 3] = [&FullDisclosure, &vm, &DisclosedReevaluation];
+    for method in methods {
+        for (filter, expected) in [("!?x", 0), ("?x", 0), ("?x || true", 2)] {
+            let query = format!("SELECT ?s WHERE {{ ?s <urn:flag> ?x FILTER({filter}) }}");
+            let req = request(&query, &keys, &[method]);
+            let p = prove(method, &req, &wallet, &options()).unwrap();
+            let p = verify(method, &req, &p.encode(), &verifier(&Store::default())).unwrap();
+            let Answer::Select { rows, .. } = p.result else {
+                panic!("SELECT expected")
+            };
+            assert_eq!(
+                rows.len(),
+                expected,
+                "{} {filter}",
+                method.declaration().iri
+            );
+        }
+    }
+    // Selective methods answer only a true ASK.
+    let (wallet, keys) = bank();
+    let methods: [&dyn ProofMethod; 2] = [&SelectiveDisclosure, &SelectiveDisclosureBbs];
+    for method in methods {
+        let run = |filter: &str| {
+            let query = format!("ASK {{ ?s ?p ?o FILTER({filter}) }}");
+            prove(
+                method,
+                &request(&query, &keys, &[method]),
+                &wallet,
+                &options(),
+            )
+            .map(|p| p.result)
+        };
+        let ill_typed = format!("\"abc\"^^<{XSD}boolean>");
+        assert_eq!(
+            run(&format!("!{ill_typed}")),
+            Err(Rejection::RequiresCompleteDataset)
+        );
+        assert_eq!(run(&format!("{ill_typed} || true")), Ok(Answer::Ask(true)));
+    }
+}
+
+#[test]
+fn every_method_refuses_another_sparql_version_and_minus_inside_exists() {
+    let (wallet, keys) = bank();
+    let vm = ZkVm::development();
+    let mut methods = DISCLOSURE_METHODS.to_vec();
+    methods.extend([&vm as &dyn ProofMethod, &DisclosedReevaluation]);
+    for method in methods {
+        let run = |query: &str| {
+            prove(
+                method,
+                &request(query, &keys, &[method]),
+                &wallet,
+                &options(),
+            )
+            .map(|p| p.result)
+        };
+        let positive = POSITIVE.replace("ASK", "VERSION \"1.2\" ASK");
+        assert_eq!(
+            run(&positive),
+            Ok(Answer::Ask(true)),
+            "{}",
+            method.declaration().iri
+        );
+        assert_eq!(
+            run(&positive.replace("1.2", "1.1")),
+            Err(Rejection::UnsupportedQuery),
+            "{}",
+            method.declaration().iri
+        );
+        for exists in ["EXISTS", "NOT EXISTS"] {
+            let query = format!(
+                "ASK {{ ?s ?p ?o FILTER {exists} {{ ?s ?p ?x MINUS {{ ?s <urn:q> ?z }} }} }}"
+            );
+            assert_eq!(
+                run(&query),
+                Err(Rejection::UnsupportedQuery),
+                "{} {exists}",
+                method.declaration().iri
+            );
+        }
+    }
+    // MINUS outside EXISTS and EXISTS without MINUS stay available.
+    for query in [
+        "ASK { ?s ?p ?o MINUS { ?s <urn:absent> ?z } }",
+        "ASK { ?s ?p ?o FILTER NOT EXISTS { ?s <urn:absent> ?z } }",
+    ] {
+        let req = request(query, &keys, &[&FullDisclosure]);
+        let p = prove(&FullDisclosure, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true), "{query}");
+    }
+}
+
+#[test]
 fn reserved_assertions_and_issuer_substitution_are_refused_even_when_signed() {
     let key = sparq_vc::SigningKey::generate();
     let method = "urn:key";

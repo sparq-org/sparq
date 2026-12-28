@@ -231,3 +231,5 @@ pub fn bind_journal(journal: &Journal, expected: &Request) -> Result<(), Rejecte
 // Appended so that the source positions above, which the exact guest embeds, do not move.
 #[cfg(feature = "authenticated-rdf")]
 pub(crate) use evaluate::evaluate_prepared;
+#[cfg(all(feature = "authenticated-rdf", not(target_os = "zkvm")))]
+pub(crate) use request_shape::classify;

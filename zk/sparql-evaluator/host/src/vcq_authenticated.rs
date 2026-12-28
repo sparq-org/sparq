@@ -175,13 +175,14 @@ pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v5
 /// Declared separately from the V3 adapter's pin. Both guests use the same SDK
 /// and receipt kind; the method id, version and artifact pin tell them apart.
 pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
-/// Query dialect; the V5 relation evaluates the unchanged V3 query language.
-pub const QUERY_DIALECT: &str = crate::vcq::QUERY_DIALECT;
-/// Query fragment; queries the V3 static admission accepts.
+/// Query dialect: SPARQL 1.2 under the pinned V5 engine snapshot.
+pub const QUERY_DIALECT: &str = "urn:sparq:vcq:dialect:sparq-sparql12-graph-results:v5";
+/// Query fragment; queries that the V3 static admission and
+/// [`auth::check_query`] accept.
 ///
 /// Admission is necessary, not sufficient: evaluation over mapped credentials
 /// with blank nodes applies the V3 evaluator's stricter blank-node profile.
-pub const QUERY_FRAGMENT: &str = crate::vcq::QUERY_FRAGMENT;
+pub const QUERY_FRAGMENT: &str = "urn:sparq:vcq:fragment:v5-static-admission";
 /// Authenticity suite: the bounded canonical RDF profile of `eddsa-rdfc-2022`.
 pub const SUITE: &str = "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf";
 /// ML-DSA-44 authenticity suite for the same bounded RDF profile.
@@ -535,7 +536,7 @@ fn checked_v5_admission(
     phase: Phase,
 ) -> Result<Admission, ProtocolError> {
     reject_graph_request(request, phase)?;
-    checked_admission(capabilities, request, admission, phase)
+    checked_admission(capabilities, request, admission, phase, auth::query_shape)
 }
 
 /// Typed output of a verified V5 claim; produced only by verification.
@@ -999,6 +1000,51 @@ mod tests {
             assert!(matches!(check_query_text_profile(query, false), Err(crate::Error(GRAPH_REFUSAL))));
         }
         check_query_text_profile("ASK { VALUES ?x { \"GRAPH\" <urn:GRAPH> } # GRAPH\n }", false).unwrap();
+    }
+
+    #[test]
+    fn admission_follows_the_sparql_1_2_rules_of_the_relation() {
+        const VERSION: &str = "vcq-query-version";
+        const REFUSED: &str = "vcq-query-not-admitted";
+        for (query, code) in [
+            (
+                "VERSION \"1.2\" ASK { ?s ?p ?o MINUS { ?s <urn:q> ?z } }",
+                None,
+            ),
+            ("VERSION \"1.1\" ASK { ?s ?p ?o }", Some(VERSION)),
+            (
+                "ASK { ?s ?p ?o FILTER EXISTS { ?s ?p ?x MINUS { ?s <urn:q> ?z } } }",
+                Some(REFUSED),
+            ),
+            (
+                "ASK { ?s ?p ?o FILTER NOT EXISTS { ?s ?p ?x MINUS { ?s <urn:q> ?z } } }",
+                Some(REFUSED),
+            ),
+        ] {
+            let (request, admission) = setup(
+                ResultContract::AskBoolean,
+                QueryForm::Ask,
+                query,
+                ScopeAuthority::HolderDeclared,
+                4,
+            );
+            let capabilities = capabilities(admission.descriptor().clone(), SUITE).unwrap();
+            for phase in [Phase::Prepare, Phase::Verify] {
+                let admitted = checked_v5_admission(&capabilities, &request, &admission, phase);
+                match code {
+                    None => assert_eq!(admitted.unwrap(), admission, "{query}"),
+                    Some(code) => {
+                        let expected = fail(BackendFailure::Unsupported, phase, code);
+                        assert_eq!(admitted.unwrap_err(), expected, "{query}");
+                    }
+                }
+            }
+            assert_eq!(
+                check_query_text_profile(query, true).is_ok(),
+                code.is_none(),
+                "{query}"
+            );
+        }
     }
 
     fn bag(rows: usize) -> v3::CanonicalResult {

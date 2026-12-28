@@ -252,7 +252,9 @@ the guest executed the case or aborted with an admission error, with credential
 data that contains a blank node and, where it differs, without one. Blank nodes
 in credential data are supported. `FILTER EXISTS` and `FILTER NOT EXISTS` are
 admitted only when no presented credential contains a blank node. The
-records predate the credential graphs: their datasets had no named graphs.
+records predate the credential graphs and the
+[SPARQL 1.2 rules](authenticated-rdf-model.md#relation): their datasets had no
+named graphs.
 `SERVICE`, `BNODE()`,
 `NOW()`, `RAND()`, nested `EXISTS`, triple terms and custom functions are
 rejected. The manifest records executions, not proofs.
@@ -264,7 +266,7 @@ rejects `DESCRIBE`, `FROM`, and `FROM NAMED` through
 paths.
 
 A receipt shows that the pinned evaluator produced the journal's result. Where
-SPARQL 1.1 leaves a choice open, the result is the evaluator's choice, and no
+SPARQL 1.2 leaves a choice open, the result is the evaluator's choice, and no
 rule for it is published:
 
 - an unordered `SELECT` result is a bag, encoded with its rows sorted, so it is

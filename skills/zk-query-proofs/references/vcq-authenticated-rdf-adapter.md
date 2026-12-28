@@ -115,8 +115,8 @@ field: an entry's `issuer` is the only issuer-to-key authorization.
   `VerifierAgreedAnchor` and `HolderDeclared`, each with assembly `UnionDefaultGraph` or
   `CredentialNamedGraphs`. Both assemblies evaluate over the same relation dataset. All are
   `ExactBounded`, with profile
-  `urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3` / `urn:sparq:vcq:fragment:v3-static-admission`
-  (the V3 language, unchanged). Source evidence is
+  `urn:sparq:vcq:dialect:sparq-sparql12-graph-results:v5` / `urn:sparq:vcq:fragment:v5-static-admission`
+  (the V3 language under the [SPARQL 1.2 rules](authenticated-rdf-model.md#relation)). Source evidence is
   `IssuerAuthenticated`, with suite `urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf`
   or `urn:sparq:vcq:suite:di-mldsa44-rdfc-2024:v5-bounded-canonical-rdf`.
   Every tuple of an instance names the single suite selected by its policy.

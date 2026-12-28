@@ -8,8 +8,62 @@ use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term};
 use spargebra::Query;
 use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
 use sparq_core::{Graph, dict::Dict};
-use sparq_engine::PreparedQuery;
+use sparq_engine::{EbvSemantics, PreparedQuery};
 use std::fmt::Write;
+
+/// Effective boolean value rules of the V5 relation: those of SPARQL 1.2, where
+/// an ill-typed boolean or number is an error. Methods that evaluate the query
+/// themselves use the same rules.
+pub const EBV_SEMANTICS: EbvSemantics = EbvSemantics::Draft20260912;
+
+/// Checks a query against the SPARQL 1.2 rules of this relation.
+///
+/// Every method that answers under the relation's semantics calls this before
+/// it evaluates, so holder, verifier and guest refuse the same queries. It is
+/// necessary, not sufficient: [`super::evaluate`] also applies its own profile.
+///
+/// # Errors
+/// Rejects an unparsable query, a `VERSION` other than SPARQL 1.2 and `MINUS`
+/// inside `EXISTS` or `NOT EXISTS`. SPARQL 1.2 keeps the outer solution in the
+/// solution domains that such a `MINUS` compares; the engine substitutes it.
+pub fn check_query(query: &str) -> Result<(), Rejected> {
+    prepare(query).map(drop)
+}
+
+fn prepare(query: &str) -> Result<PreparedQuery, Rejected> {
+    let prepared = PreparedQuery::parse(query).map_err(|_| Rejected("SPARQL parse rejected"))?;
+    check_version(&prepared)?;
+    check_exists(&prepared)?;
+    Ok(prepared)
+}
+
+fn check_version(prepared: &PreparedQuery) -> Result<(), Rejected> {
+    prepared
+        .resolve_ebv_semantics(Some(EBV_SEMANTICS))
+        .map(drop)
+        .map_err(|_| Rejected("query VERSION contradicts the SPARQL 1.2 profile"))
+}
+
+fn check_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {
+    if find(where_clause(prepared.query()), false, &|p, in_exists| {
+        in_exists && matches!(p, GraphPattern::Minus { .. })
+    }) {
+        return Err(Rejected("MINUS inside EXISTS is not admitted"));
+    }
+    Ok(())
+}
+
+/// [`v3::query_shape`] under the rules of this relation; see [`check_query`].
+///
+/// # Errors
+/// As [`v3::query_shape`].
+#[cfg(not(target_os = "zkvm"))]
+pub fn query_shape(query: &str) -> Result<v3::QueryShape, v3::ShapeError> {
+    v3::classify(query, |prepared| {
+        check_version(prepared).map_err(|_| v3::ShapeError::Version)?;
+        check_exists(prepared).map_err(v3::ShapeError::NotAdmitted)
+    })
+}
 
 /// Parses and admits `request`, builds the dataset of `credentials` (in
 /// commitment order) and evaluates the query over it. `built` runs between the
@@ -19,14 +73,8 @@ pub(super) fn evaluate(
     credentials: &[CredentialGraph],
     built: impl FnOnce(),
 ) -> Result<v3::CanonicalResult, Rejected> {
-    let prepared =
-        PreparedQuery::parse(&request.query).map_err(|_| Rejected("SPARQL parse rejected"))?;
-    let pattern = match prepared.query() {
-        Query::Select { pattern, .. }
-        | Query::Ask { pattern, .. }
-        | Query::Construct { pattern, .. }
-        | Query::Describe { pattern, .. } => pattern,
-    };
+    let prepared = prepare(&request.query)?;
+    let pattern = where_clause(prepared.query());
     // The V3 profile admits EXISTS only when no blank node can be substituted
     // into its body. Graph names are blank nodes, and only GRAPH can bind them.
     let blanks = contains_graph(pattern)
@@ -44,6 +92,15 @@ pub(super) fn evaluate(
     let graph = build(credentials, &request.policy.dataset)?;
     built();
     v3::evaluate_prepared(&prepared, &graph, &request.policy)
+}
+
+fn where_clause(query: &Query) -> &GraphPattern {
+    match query {
+        Query::Select { pattern, .. }
+        | Query::Ask { pattern, .. }
+        | Query::Construct { pattern, .. }
+        | Query::Describe { pattern, .. } => pattern,
+    }
 }
 
 fn has_blank(quad: &Quad) -> bool {
@@ -148,61 +205,71 @@ fn build(credentials: &[CredentialGraph], policy: &crate::v2::Policy) -> Result<
 /// Whether `pattern` contains a `GRAPH` pattern, including inside expressions.
 #[must_use]
 pub fn contains_graph(pattern: &GraphPattern) -> bool {
+    find(pattern, false, &|p, _| {
+        matches!(p, GraphPattern::Graph { .. })
+    })
+}
+
+type Test<'a> = &'a dyn Fn(&GraphPattern, bool) -> bool;
+
+/// Whether `test` holds for `pattern` or a pattern inside it, including inside
+/// expressions. `in_exists` states whether `EXISTS` encloses the pattern.
+fn find(pattern: &GraphPattern, in_exists: bool, test: Test<'_>) -> bool {
     use GraphPattern as G;
+    let sub = |p: &GraphPattern| find(p, in_exists, test);
+    let expr = |e: &Expression| find_in(e, test);
+    if test(pattern, in_exists) {
+        return true;
+    }
     match pattern {
-        G::Graph { .. } => true,
         G::Bgp { .. } | G::Path { .. } | G::Values { .. } => false,
         G::Join { left, right }
         | G::Union { left, right }
         | G::Minus { left, right }
-        | G::Lateral { left, right } => contains_graph(left) || contains_graph(right),
+        | G::Lateral { left, right } => sub(left) || sub(right),
         G::LeftJoin {
             left,
             right,
             expression,
-        } => {
-            contains_graph(left)
-                || contains_graph(right)
-                || expression.as_ref().is_some_and(expression_contains_graph)
-        }
-        G::Filter { inner, expr }
+        } => sub(left) || sub(right) || expression.as_ref().is_some_and(expr),
+        G::Filter { inner, expr: e }
         | G::Extend {
             inner,
-            expression: expr,
+            expression: e,
             ..
-        } => contains_graph(inner) || expression_contains_graph(expr),
+        } => sub(inner) || expr(e),
         G::OrderBy { inner, expression } => {
-            contains_graph(inner)
+            sub(inner)
                 || expression.iter().any(|order| {
-                    let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
-                    expression_contains_graph(expr)
+                    let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = order;
+                    expr(e)
                 })
         }
         G::Group {
             inner, aggregates, ..
         } => {
-            contains_graph(inner)
+            sub(inner)
                 || aggregates.iter().any(|(_, aggregate)| match aggregate {
                     AggregateExpression::CountSolutions { .. } => false,
-                    AggregateExpression::FunctionCall { expr, .. } => {
-                        expression_contains_graph(expr)
-                    }
+                    AggregateExpression::FunctionCall { expr: e, .. } => expr(e),
                 })
         }
         G::Project { inner, .. }
         | G::Distinct { inner }
         | G::Reduced { inner }
         | G::Slice { inner, .. }
-        | G::Service { inner, .. } => contains_graph(inner),
+        | G::Graph { inner, .. }
+        | G::Service { inner, .. } => sub(inner),
     }
 }
 
-fn expression_contains_graph(expression: &Expression) -> bool {
+fn find_in(expression: &Expression, test: Test<'_>) -> bool {
     use Expression as E;
+    let expr = |e: &Expression| find_in(e, test);
     match expression {
         E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Exists(pattern) => contains_graph(pattern),
-        E::UnaryPlus(expr) | E::UnaryMinus(expr) | E::Not(expr) => expression_contains_graph(expr),
+        E::Exists(pattern) => find(pattern, true, test),
+        E::UnaryPlus(e) | E::UnaryMinus(e) | E::Not(e) => expr(e),
         E::Or(a, b)
         | E::And(a, b)
         | E::Equal(a, b)
@@ -214,15 +281,9 @@ fn expression_contains_graph(expression: &Expression) -> bool {
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_contains_graph(a) || expression_contains_graph(b),
-        E::In(expr, choices) => {
-            expression_contains_graph(expr) || choices.iter().any(expression_contains_graph)
-        }
-        E::If(a, b, c) => {
-            expression_contains_graph(a)
-                || expression_contains_graph(b)
-                || expression_contains_graph(c)
-        }
-        E::Coalesce(args) | E::FunctionCall(_, args) => args.iter().any(expression_contains_graph),
+        | E::Divide(a, b) => expr(a) || expr(b),
+        E::In(e, choices) => expr(e) || choices.iter().any(expr),
+        E::If(a, b, c) => expr(a) || expr(b) || expr(c),
+        E::Coalesce(args) | E::FunctionCall(_, args) => args.iter().any(expr),
     }
 }

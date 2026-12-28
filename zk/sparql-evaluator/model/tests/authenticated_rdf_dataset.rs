@@ -485,6 +485,106 @@ fn issuer_graph_does_not_use_the_credential_capacity() {
     );
 }
 
+const ILL_TYPED: &str = "<urn:a> <http://ex/flag> \"abc\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n\
+     <urn:b> <http://ex/flag> \"x\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+
+#[test]
+fn an_ill_typed_literal_has_no_effective_boolean_value() {
+    let term = |iri: &str| Some(format!("<{iri}>"));
+    let claims = || vec![university(ILL_TYPED)];
+    for filter in ["!?x", "?x", "?x && true", "!(?x && true)", "?x || false"] {
+        let query = format!("SELECT ?s {{ ?s ex:flag ?x FILTER({filter}) }}");
+        assert!(rows(&query, claims()).is_empty(), "{filter}");
+    }
+    // The other operand decides these despite the error.
+    for filter in ["?x || true", "!(?x && false)"] {
+        let query = format!("SELECT ?s {{ ?s ex:flag ?x FILTER({filter}) }}");
+        assert_eq!(
+            rows(&query, claims()),
+            [[term("urn:a")], [term("urn:b")]],
+            "{filter}"
+        );
+    }
+    assert_eq!(
+        rows("SELECT ?s ?b { ?s ex:flag ?x BIND(!?x AS ?b) }", claims()),
+        [[term("urn:a"), None], [term("urn:b"), None]]
+    );
+    // Well-typed values keep theirs.
+    assert_eq!(
+        rows(
+            "SELECT ?s { ?s ex:flag ?x FILTER(!?x) }",
+            vec![university(
+                "<urn:a> <http://ex/flag> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+                 <urn:b> <http://ex/flag> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n"
+            )]
+        ),
+        [[term("urn:a")]]
+    );
+}
+
+#[test]
+fn a_version_announcement_must_name_sparql_1_2() {
+    for (version, admitted) in [
+        ("1.2", true),
+        ("1.2-basic", true),
+        ("1.1", false),
+        ("2", false),
+    ] {
+        // run() prepends the prefixes; VERSION may follow them in a prologue.
+        let query = format!("VERSION \"{version}\" ASK {{ ?s ex:flag ?x }}");
+        assert_eq!(
+            auth::check_query(&query.replace("ex:flag", "?p")).is_ok(),
+            admitted,
+            "{version}"
+        );
+        assert_eq!(
+            run(&query, vec![university(ILL_TYPED)]).is_ok(),
+            admitted,
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn minus_is_admitted_outside_exists_only() {
+    let claims = "<urn:a> <http://ex/p> <urn:o> .\n<urn:b> <http://ex/p> <urn:o> .\n\
+                  <urn:b> <http://ex/q> <urn:o> .\n";
+    let prefix = "PREFIX ex: <http://ex/> ";
+    let refused = Rejected("MINUS inside EXISTS is not admitted");
+    for query in [
+        "SELECT ?s { ?s ex:p ?o FILTER EXISTS { ?s ex:p ?m MINUS { ?s ex:q ?z } } }",
+        "SELECT ?s { ?s ex:p ?o FILTER NOT EXISTS { ?s ex:p ?m MINUS { ?s ex:q ?z } } }",
+        "ASK { ?s ex:p ?o FILTER(true && !EXISTS { { ?s ex:p ?m MINUS { ?s ex:q ?z } } UNION { ?s ex:q ?z } }) }",
+        "ASK { ?s ex:p ?o FILTER EXISTS { { SELECT ?s { ?s ex:p ?m MINUS { ?s ex:q ?z } } } } }",
+        "ASK { ?s ex:p ?o FILTER EXISTS { ?s ex:p ?m FILTER EXISTS { ?s ex:p ?n MINUS { ?s ex:q ?z } } } }",
+        "SELECT (EXISTS { ?s ex:p ?m MINUS { ?s ex:q ?z } } AS ?e) { ?s ex:p ?o }",
+        "SELECT ?s { ?s ex:p ?o } ORDER BY (EXISTS { ?s ex:p ?m MINUS { ?s ex:q ?z } })",
+        "SELECT (COUNT(?o) AS ?n) { ?s ex:p ?o } HAVING (EXISTS { ?s ex:p ?m MINUS { ?s ex:q ?z } })",
+        "ASK { ?s ex:p ?o OPTIONAL { ?s ex:q ?z FILTER EXISTS { ?s ex:p ?m MINUS { ?s ex:q ?o } } } }",
+    ] {
+        assert_eq!(
+            run(query, vec![university(claims)]).unwrap_err(),
+            refused,
+            "{query}"
+        );
+        assert_eq!(
+            auth::check_query(&format!("{prefix}{query}")).unwrap_err(),
+            refused,
+            "{query}"
+        );
+    }
+    let a = [[Some("<urn:a>".to_owned())]];
+    for query in [
+        "SELECT ?s { ?s ex:p ?o MINUS { ?s ex:q ?z } }",
+        "SELECT ?s { ?s ex:p ?o FILTER NOT EXISTS { ?s ex:q ?z } }",
+        // EXISTS in the right operand of MINUS is not MINUS inside EXISTS.
+        "SELECT ?s { ?s ex:p ?o MINUS { ?s ex:p ?m FILTER EXISTS { ?s ex:q ?z } } }",
+    ] {
+        assert_eq!(rows(query, vec![university(claims)]), a, "{query}");
+        auth::check_query(&format!("{prefix}{query}")).unwrap();
+    }
+}
+
 #[test]
 fn exists_is_admitted_only_when_no_blank_node_can_reach_it() {
     let degree = || university("<did:example:holder> <http://ex/degree> \"PhD\" .\n");

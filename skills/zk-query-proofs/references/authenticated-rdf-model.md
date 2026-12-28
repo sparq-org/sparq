@@ -121,6 +121,15 @@ issuer graph. The capacity checks count the credentials' own quads, not the
 issuer graph or the merged copy. `FILTER EXISTS` and `FILTER NOT EXISTS` are
 admitted only when no blank node can reach them: no credential has one and the
 query has no `GRAPH`. `authenticated_rdf::contains_graph` reports the latter.
+
+Queries follow SPARQL 1.2. An ill-typed boolean or number has no effective
+boolean value, so `FILTER(!?x)` drops a row where `?x` is `"abc"^^xsd:boolean`.
+A `VERSION` declaration must be `"1.2"` or `"1.2-basic"`. `MINUS` anywhere inside
+`EXISTS` or `NOT EXISTS` is refused, because the engine evaluates that combination
+under the 2013 substitution reading. `authenticated_rdf::check_query` applies these
+rules on the host and in the guest, and `authenticated_rdf::query_shape` applies
+them to a protocol request.
+
 Each credential's blank nodes get
 their own scope, so they never join across credentials. Signed literal lexical
 forms are kept, for example `"018"^^xsd:integer`. V3 evaluates under an internal

@@ -60,6 +60,9 @@
 //! the merge add nothing.
 //!
 //! A released graph name is labelled like any other blank node of the result.
+//! Queries follow SPARQL 1.2: an ill-typed boolean or number has no effective
+//! boolean value, and a `VERSION` must name SPARQL 1.2. `MINUS` inside `EXISTS`
+//! is refused ([`check_query`]).
 //! `EXISTS` is refused when a credential contains a blank node or the query
 //! uses `GRAPH`, because either could substitute a blank node into its body.
 //!
@@ -128,7 +131,9 @@ mod jwt;
 #[path = "../../../../crates/sparq-vc/src/mldsa.rs"]
 mod mldsa;
 pub mod sd;
-pub use dataset::contains_graph;
+#[cfg(not(target_os = "zkvm"))]
+pub use dataset::query_shape;
+pub use dataset::{EBV_SEMANTICS, check_query, contains_graph};
 pub use jwt::verify_vc_jwt;
 
 use crate::merkle_suite as merkle;

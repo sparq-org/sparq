@@ -61,3 +61,31 @@ fn agrees_with_v3_admission_on_accepted_queries() {
         assert!(query_shape(query).is_ok(), "{query}");
     }
 }
+
+#[cfg(feature = "authenticated-rdf")]
+#[test]
+fn authenticated_shapes_follow_the_authenticated_relation() {
+    use sparq_proved_evaluator_model::authenticated_rdf::query_shape as authenticated;
+    let minus = "ASK { ?s ?p ?o FILTER NOT EXISTS { ?s ?p ?x MINUS { ?s ?q ?z } } }";
+    for query in ["VERSION \"1.2\" ASK {}", "ASK {}"] {
+        assert_eq!(authenticated(query), Ok(QueryShape::Ask), "{query}");
+    }
+    assert_eq!(
+        authenticated("VERSION \"1.1\" ASK {}"),
+        Err(ShapeError::Version)
+    );
+    assert_eq!(
+        authenticated(minus),
+        Err(ShapeError::NotAdmitted(Rejected(
+            "MINUS inside EXISTS is not admitted"
+        )))
+    );
+    assert_eq!(authenticated("SELECT WHERE"), Err(ShapeError::Parse));
+    // The exact relation keeps its own profile.
+    assert_eq!(
+        query_shape("VERSION \"1.2\" ASK {}"),
+        Err(ShapeError::Version)
+    );
+    assert_eq!(query_shape("VERSION \"1.1\" ASK {}"), Ok(QueryShape::Ask));
+    assert_eq!(query_shape(minus), Ok(QueryShape::Ask));
+}
