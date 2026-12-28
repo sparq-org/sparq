@@ -8,17 +8,20 @@ are errors, never reasons to skip the check.
 """
 
 import argparse
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 import inspect
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = ROOT / "zk/sparql-evaluator/Cargo.toml"
 SAMPLES = (0, 1, 127, 254, 255)
+CAMPAIGNS = ("main", "sweep", "determinism")
 KEY = ("set", "id", "suite", "mode", "n", "statements_per_credential")
 
 
@@ -117,14 +120,8 @@ def canonical_inputs():
 def canonical_differential(output, binary, runtime):
     inputs = output / "canonical-inputs.json"
     inputs.write_text(json.dumps(canonical_inputs()) + "\n")
-    counters = output / "canonical-randomness.jsonl"
-    with tempfile.TemporaryDirectory(prefix="sparq-canon-differential-") as tmp:
-        driver = wrapper(Path(tmp), runtime, 0, counters)
-        env = dict(os.environ, RISC0_SERVER_PATH=str(driver))
-        with (output / "canonical-differential.jsonl").open("w") as stdout:
-            subprocess.run([str(binary), str(inputs)], env=env, stdout=stdout, check=True)
-    observations = [json.loads(line) for line in counters.read_text().splitlines()]
-    validate_observations(observations, len(canonical_inputs()), (0,))
+    observed(output, runtime, 0, "canonical", [str(binary), str(inputs)],
+             output / "canonical-differential.jsonl")
 
 
 def startup_request(calls, words, guest_pc, init_range):
@@ -493,61 +490,92 @@ def wrapper(directory, runtime, seed, counters):
     return driver
 
 
-def exact_differential(output, binary, runtime):
-    counters = output / "exact-randomness.jsonl"
-    previous = None
-    with tempfile.TemporaryDirectory(prefix="sparq-exact-determinism-") as tmp:
-        for seed in SAMPLES:
-            driver = wrapper(Path(tmp), runtime, seed, counters)
-            raw = output / f"exact-{seed}.jsonl"
-            with raw.open("w") as stdout:
-                subprocess.run([str(binary)], stdout=stdout, check=True,
-                               env=dict(os.environ, RISC0_SERVER_PATH=str(driver)))
-            with raw.open() as source:
-                records = [json.loads(line) for line in source]
-            if sorted(row["version"] for row in records) != [1, 2, 5]:
-                raise ValueError("incomplete production guest entry coverage")
-            if previous is not None:
-                compare(previous, records)
-            previous = records
-    with counters.open() as source:
-        validate_observations([json.loads(line) for line in source], 3, SAMPLES)
+def observed(output, runtime, seed, part, command, raw, stderr=None):
+    """Run one corpus command; its observer and evidence are its own until `merge`."""
+    evidence = output / "parts" / part
+    evidence.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix="sparq-guest-determinism-") as tmp, raw.open("w") as stdout:
+        driver = wrapper(Path(tmp), runtime, seed, evidence / "randomness.jsonl")
+        subprocess.run(command, stdout=stdout, stderr=stderr, check=True,
+                       env=dict(os.environ, RISC0_SERVER_PATH=str(driver)))
 
 
-def run(output, binary, runtime):
+def merge(output, parts, name):
+    """Append each part's evidence to the shared files in corpus order."""
+    for source, target in (("randomness.jsonl", name), ("debugger.log", "debugger.log")):
+        with (output / target).open("ab") as merged:
+            for part in parts:
+                path = output / "parts" / part / source
+                if path.exists():
+                    merged.write(path.read_bytes())
+
+
+def read_records(path):
+    with path.open() as source:
+        return [json.loads(line) for line in source]
+
+
+def exact_repeat(output, binary, runtime, seed):
+    raw = output / f"exact-{seed}.jsonl"
+    observed(output, runtime, seed, f"exact-{seed}", [str(binary)], raw)
+    records = read_records(raw)
+    if sorted(row["version"] for row in records) != [1, 2, 5]:
+        raise ValueError("incomplete production guest entry coverage")
+    return records
+
+
+def paper_repeat(output, binary, runtime, campaign, seed):
+    command = [str(binary), "--set", campaign, "--execute", "--phases"]
+    if campaign != "main":
+        command += ["--suite", "eddsa", "--mode", "revealed", "--n", "1", "--size", "32"]
+    raw = output / f"{campaign}-{seed}.jsonl"
+    with raw.with_suffix(".log").open("w") as stderr:
+        observed(output, runtime, seed, f"{campaign}-{seed}", command, raw, stderr)
+    records = read_records(raw)
+    census(records, campaign)
+    return sorted((snapshot(record) for record in records), key=lambda r: tuple(r[k] for k in KEY))
+
+
+def run(output, binary, runtime, workers):
+    """Run every corpus under every startup reply, `workers` independent commands at a time."""
     output.mkdir(parents=True, exist_ok=False)
-    exact_differential(output, binary.with_name("exact_determinism"), runtime)
-    previous = {}
-    counters = output / "randomness.jsonl"
-    with tempfile.TemporaryDirectory(prefix="sparq-guest-determinism-") as tmp:
-        directory = Path(tmp)
-        for seed in SAMPLES:
-            driver = wrapper(directory, runtime, seed, counters)
-            env = dict(os.environ, RISC0_SERVER_PATH=str(driver))
-            for campaign in ("main", "sweep", "determinism"):
-                command = [str(binary), "--set", campaign, "--execute", "--phases"]
-                if campaign != "main":
-                    command += ["--suite", "eddsa", "--mode", "revealed", "--n", "1", "--size", "32"]
-                raw = output / f"{campaign}-{seed}.jsonl"
-                with raw.open("w") as stdout, raw.with_suffix(".log").open("w") as stderr:
-                    subprocess.run(command, env=env, stdout=stdout, stderr=stderr, check=True)
-                records = [json.loads(line) for line in raw.read_text().splitlines()]
-                census(records, campaign)
-                current = sorted((snapshot(record) for record in records), key=lambda r: tuple(r[k] for k in KEY))
-                if campaign in previous:
-                    compare(previous[campaign], current)
-                else:
-                    previous[campaign] = current
-    observations = [json.loads(line) for line in counters.read_text().splitlines()]
-    per_sample = sum(2 if row["admitted"] else 1 for rows in previous.values() for row in rows)
-    validate_observations(observations, per_sample, SAMPLES)
+    exact, canonical = (binary.with_name(name) for name in ("exact_determinism", "canon_differential"))
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            # Longest commands first, so that none is left to run alone at the end.
+            tasks = {(campaign, seed): pool.submit(paper_repeat, output, binary, runtime, campaign, seed)
+                     for campaign in ("main", "sweep") for seed in SAMPLES}
+            tasks["canonical"] = pool.submit(canonical_differential, output, canonical, runtime)
+            for seed in SAMPLES:
+                tasks["determinism", seed] = pool.submit(paper_repeat, output, binary, runtime,
+                                                         "determinism", seed)
+                tasks["exact", seed] = pool.submit(exact_repeat, output, exact, runtime, seed)
+            finished, _ = wait(tasks.values(), return_when=FIRST_EXCEPTION)
+            pool.shutdown(wait=False, cancel_futures=True)
+            for task in finished:
+                task.result()
+    finally:
+        merge(output, [f"exact-{seed}" for seed in SAMPLES], "exact-randomness.jsonl")
+        merge(output, [f"{campaign}-{seed}" for seed in SAMPLES for campaign in CAMPAIGNS],
+              "randomness.jsonl")
+        merge(output, ["canonical"], "canonical-randomness.jsonl")
+        shutil.rmtree(output / "parts", ignore_errors=True)
+    first = {name: tasks[name, SAMPLES[0]].result() for name in ("exact", *CAMPAIGNS)}
+    for name, expected in first.items():
+        for seed in SAMPLES[1:]:
+            compare(expected, tasks[name, seed].result())
+    validate_observations(read_records(output / "exact-randomness.jsonl"), 3, SAMPLES)
+    per_sample = sum(2 if row["admitted"] else 1 for name in CAMPAIGNS for row in first[name])
+    validate_observations(read_records(output / "randomness.jsonl"), per_sample, SAMPLES)
+    validate_observations(read_records(output / "canonical-randomness.jsonl"), len(canonical_inputs()), (0,))
     (output / "summary.json").write_text(json.dumps({
-        "samples": len(SAMPLES), "records": {key: len(rows) for key, rows in previous.items()},
+        "samples": len(SAMPLES), "records": {name: len(first[name]) for name in CAMPAIGNS},
         "randomness_calls_per_execution": 1, "application_randomness_calls": 0,
-        "startup_entropy_varied": True, "result": "execution_repeats_passed",
+        "startup_entropy_varied": True, "result": "passed",
         "production_exact_versions": [1, 2],
         "production_authrdf_vector": "ecdsa-rdfc-2019",
         "rejected_cases": "identical aborts; the SDK returns no session counts or journal",
+        "canonical_differential": "passed",
     }, indent=2) + "\n")
 
 
@@ -561,8 +589,9 @@ def main():
     if version != "risc0-r0vm 3.0.6":
         raise ValueError("the syscall observer requires the pinned runtime")
     binary = args.binary
+    workers = os.cpu_count() or 1
     if binary is None:
-        subprocess.run(["cargo", "build", "--locked", "--manifest-path", str(MANIFEST),
+        subprocess.run(["cargo", "build", "--locked", "--jobs", str(workers), "--manifest-path", str(MANIFEST),
                         "-p", "sparq-proved-evaluator", "--features", "phase-cycles",
                         "--example", "paper_sweep", "--example", "canon_differential",
                         "--example", "exact_determinism"], check=True)
@@ -571,12 +600,7 @@ def main():
     # Preserve the caller's writable mount path rather than resolving it to a
     # potentially read-only backing-store alias.
     output = args.output.absolute()
-    run(output, binary.resolve(), runtime)
-    canonical_differential(output, binary.resolve().with_name("canon_differential"), runtime)
-    summary_path = output / "summary.json"
-    summary = json.loads(summary_path.read_text())
-    summary.update(result="passed", canonical_differential="passed")
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    run(output, binary.resolve(), runtime, workers)
     print("guest execution repeatability passed")
 
 
