@@ -319,7 +319,8 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
 
     #[cfg(feature = "value-join")]
     if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
-        let _ = writeln!(out, "{}BGP [component value join]", indent(d));
+        let limit = if capped { " (small LIMIT: joins leading blocks first)" } else { "" };
+        let _ = writeln!(out, "{}BGP [component value join]{limit}", indent(d));
         for component in plan.components {
             render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
         }

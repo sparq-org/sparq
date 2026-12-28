@@ -59,9 +59,12 @@ fn eval_modifiers(
             // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
-            // ANALYZE runs a value join in full to report complete row counts.
+            // ANALYZE runs a value join in full to report complete row counts, except
+            // under a row or byte limit that only the capped join may fit.
             #[cfg(feature = "value-join")]
-            let value_join = trace::enabled() && eq_component_join_shape(local, inner);
+            let value_join = trace::enabled()
+                && !budget::working_set_limited()
+                && eq_component_join_shape(local, inner);
             #[cfg(not(feature = "value-join"))]
             let value_join = false;
             if let (Some(len), false) = (length, value_join) {

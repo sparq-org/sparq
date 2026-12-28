@@ -82,9 +82,10 @@
 //! A row or byte budget limits each materialised relation, so the join charges
 //! every relation it builds at its own width: each component, and each join output
 //! including the candidates that the residual filters go on to discard. A pair
-//! compared by the exact evaluator is charged like the product row it replaces,
-//! so a join of `Hard` keys cannot do quadratic work that a row or byte limit
-//! would have stopped in the product. The loops poll all limits, including the
+//! compared by the exact evaluator is charged like the product row it replaces.
+//! The count of pairs never goes down during a join, also when a cap filters it
+//! in batches, so no join can do quadratic work that a row or byte limit would
+//! have stopped in the product. The loops poll all limits, including the
 //! deadline and the cancellation flag, at a fixed interval of rows and pairs.
 //! None of these relations is larger than the product unless another component is
 //! empty, so the smallest component runs first and an empty one ends the join.
@@ -1031,9 +1032,10 @@ struct JoinOutput<'a> {
     batch: usize,
     pending: Bindings,
     kept: Vec<Row>,
-    /// Pairs compared by the evaluator. Each stands for a row of the product
-    /// that it replaces, so the budget also bounds this work.
-    compared: usize,
+    /// Pairs taken from the table or the product, or compared by the evaluator.
+    /// Each stands for a row of the product, and every output row is one of them,
+    /// so charging them all bounds the work as well as the output.
+    pairs: usize,
     polls: usize,
 }
 
@@ -1057,14 +1059,13 @@ impl<'a> JoinOutput<'a> {
             },
             pending: Bindings::unsorted(vars, vec![]),
             kept: vec![],
-            compared: 0,
+            pairs: 0,
             polls: 0,
         }
     }
 
     fn charge(&self) -> Result<(), String> {
-        let rows = self.kept.len() + self.pending.rows.len();
-        budget::check_with_width(rows.max(self.compared), self.pending.vars.len())
+        budget::check_with_width(self.pairs, self.pending.vars.len())
     }
 
     /// Called for each input row, comparison and candidate.
@@ -1076,7 +1077,7 @@ impl<'a> JoinOutput<'a> {
         Ok(())
     }
 
-    /// `true` once the cap is reached.
+    /// Adds a pair that is already counted. `true` once the cap is reached.
     fn push(&mut self, left: &Row, right: &Row) -> Result<bool, String> {
         let mut row = left.clone();
         row.extend_from_slice(right);
@@ -1101,12 +1102,9 @@ impl<'a> JoinOutput<'a> {
         } else {
             self.kept.append(&mut self.pending.rows);
         }
-        // A larger batch must not exceed a budget that the kept rows fit.
+        // A larger batch must not exceed a budget before it can reach the cap.
         let next = self.batch.saturating_mul(2).min(CAPPED_SEED_BLOCK_2);
-        if budget::fits(
-            self.kept.len().saturating_add(next),
-            self.pending.vars.len(),
-        ) {
+        if budget::fits(self.pairs.saturating_add(next), self.pending.vars.len()) {
             self.batch = next;
         }
         Ok(self.kept.len() >= self.cap)
@@ -1158,6 +1156,7 @@ fn value_join(
         out.poll()?;
         let key = key_of(graph, lrow[lc]);
         for &ri in table.get(&key).into_iter().flatten() {
+            out.pairs += 1;
             if out.push(lrow, &right.rows[ri as usize])? {
                 return Ok(());
             }
@@ -1166,7 +1165,7 @@ fn value_join(
         let n = if all { right.rows.len() } else { hard.len() };
         for ri in (0..n).map(|i| if all { i } else { hard[i] }) {
             let rrow = &right.rows[ri];
-            out.compared += 1;
+            out.pairs += 1;
             out.poll()?;
             if pair_true(lrow[lc], rrow[rc])? && out.push(lrow, rrow)? {
                 return Ok(());
@@ -1184,6 +1183,7 @@ fn product(left: &Bindings, right: &Bindings, out: &mut JoinOutput) -> Result<()
     }
     for lrow in &left.rows {
         for rrow in &right.rows {
+            out.pairs += 1;
             if out.push(lrow, rrow)? {
                 return Ok(());
             }
@@ -2248,6 +2248,67 @@ mod tests {
         }
     }
 
+    /// A cap filters in batches. The pairs that the filters discard must still count.
+    #[test]
+    fn budgets_stop_a_capped_join_that_discards_its_pairs() {
+        let same = |_| "1".to_owned();
+        let date = |_| "\"2001-01-01T00:00:00Z\"^^xsd:dateTime".to_owned();
+        let no_pair = "?a ex:p ?x . ?b ex:q ?y FILTER(?x = ?y && ?a = ?b)";
+        // 200 joined rows times the 200 rows of a third component.
+        let no_triple = "?a ex:p ?x . ?b ex:q ?y . ?c ex:q ?z \
+             FILTER(?x = ?y) FILTER(?a = ?c || ?a = ?b)";
+        for (g, body) in [
+            (two_sides(200, same, same), no_pair),
+            (two_sides(200, date, date), no_pair),
+            (two_sides(200, |i| i.to_string(), |i| i.to_string()), no_triple),
+        ] {
+            for q in [
+                format!("ASK {{ {body} }}"),
+                format!("SELECT * WHERE {{ {body} }} LIMIT 1"),
+                format!("SELECT * WHERE {{ {{ {body} }} UNION {{ ?a ex:none ?z }} }} LIMIT 1"),
+                format!("SELECT * WHERE {{ {body} }}"),
+            ] {
+                let q = format!("{PFX} {q}");
+                let before = fired();
+                let err = query_with_budget(&g, &q, &rows_budget(39_999)).unwrap_err();
+                assert!(err.contains("max-rows"), "{err}: {q}");
+                // Each pair counts once, also when the evaluator accepts it.
+                let r = query_with_budget(&g, &q, &rows_budget(40_000)).unwrap();
+                assert!(r.rows.is_empty(), "{q}");
+                assert!(fired() > before, "{q}");
+            }
+        }
+    }
+
+    /// The product compares ids under `id-filter-fastpath`, see
+    /// `filtered_triple_terms_use_dictionary_identity`.
+    #[cfg(not(feature = "id-filter-fastpath"))]
+    #[test]
+    fn triple_terms_join_by_the_value_inside_them() {
+        let g = Graph::load_str(
+            &format!(
+                "{PFX} ex:a ex:p <<( ex:x ex:r 1 )>> . ex:b ex:q <<( ex:x ex:r 1.0 )>> , <<( ex:x ex:r 2 )>> ."
+            ),
+            "turtle",
+        )
+        .unwrap();
+        let rows = assert_on_off_equal(&g, &format!("{PFX} SELECT ?a ?b WHERE {{ {TWO_SIDES} }}"));
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn language_tags_join_in_any_case() {
+        // The parsers fold tags, but a graph can be built from a dictionary.
+        let mut dict = dict::Dict::new();
+        let [a, b, p, q] = ["a", "b", "p", "q"].map(|n| dict.intern_iri(&format!("http://ex/{n}")));
+        let tag = oxrdf::vocab::rdf::LANG_STRING.as_str();
+        let [upper, lower] = ["EN", "en"].map(|l| dict.intern_lit("x", tag, Some(l)));
+        assert_ne!(upper, lower);
+        let g = Graph::from_parts(dict, vec![[a, p, upper], [b, q, lower]]);
+        let rows = assert_on_off_equal(&g, &format!("{PFX} SELECT ?a ?b WHERE {{ {TWO_SIDES} }}"));
+        assert_eq!(rows.len(), 1);
+    }
+
     #[test]
     fn a_wide_component_is_charged_before_it_joins() {
         // One pair matches, so only the inputs reach the limit.
@@ -2330,6 +2391,20 @@ mod tests {
     }
 
     #[test]
+    fn a_growing_batch_leaves_room_for_the_pairs_already_seen() {
+        // The filter rejects the first 1000 pairs and accepts the next 1000. A
+        // second batch of twice the size would exceed the limit.
+        let g = two_sides(100, |_| "1".to_owned(), |_| "1".to_owned());
+        let first: Vec<_> = (0..10).map(|i| format!("ex:l{i}")).collect();
+        let first = first.join(", ");
+        let q = format!(
+            "{PFX} SELECT * WHERE {{ {TWO_SIDES} FILTER(?a NOT IN ({first}) || ?a = ?b) }} LIMIT 1000"
+        );
+        let r = query_with_budget(&g, &q, &rows_budget(2500));
+        assert_eq!(r.unwrap().rows.len(), 1000);
+    }
+
+    #[test]
     fn a_cap_reads_only_the_leading_block_when_it_matches() {
         let g = two_sides(5000, |i| i.to_string(), |i| i.to_string());
         let q = format!("{PFX} SELECT ?a WHERE {{ {TWO_SIDES} }} LIMIT 3");
@@ -2354,7 +2429,10 @@ mod tests {
             crate::explain_analyze(&g, &q).unwrap(),
         ] {
             assert!(plan.contains("component value join"), "{plan}");
+            assert!(plan.contains("leading blocks first"), "{plan}");
         }
+        let full = crate::explain(&g, q.trim_end_matches(" LIMIT 2")).unwrap();
+        assert!(!full.contains("leading blocks first"), "{full}");
         #[cfg(feature = "explain-json")]
         {
             fn find(node: &crate::PlanNode) -> bool {
@@ -2362,6 +2440,19 @@ mod tests {
             }
             assert!(find(&crate::explain_plan(&g, &q).unwrap()));
         }
+    }
+
+    #[test]
+    fn analyze_of_a_limit_fits_the_budget_of_its_query() {
+        let g = two_sides(3000, |i| (i % 10).to_string(), |i| (i % 10).to_string());
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }} LIMIT 7");
+        let budget = rows_budget(20_000);
+        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 7);
+        let plan = crate::explain_analyze_with_budget(&g, &q, &budget).unwrap();
+        assert!(plan.contains("Total: 7 result row(s)"), "{plan}");
+        // Without such a limit the trace has the counts of the full join.
+        let plan = crate::explain_analyze(&g, &q).unwrap();
+        assert!(plan.contains("rows=900000 "), "{plan}");
     }
 
     /// A LIMIT returns a sub-multiset of the full result, and all of it if it can.
@@ -2455,6 +2546,16 @@ mod tests {
             "\"2020-13-01T00:00:00Z\"^^xsd:dateTime",
             "\"2020-01-01\"^^xsd:date",
             "\"2020-01-01Z\"^^xsd:date",
+            "\"2020-01-01T14:00:01\"^^xsd:dateTime",
+            "\"P1Y\"^^xsd:duration",
+            "\"P12M\"^^xsd:duration",
+            "\"00:00:00Z\"^^xsd:time",
+            "\"2020Z\"^^xsd:gYear",
+            "9223372036854775808",
+            "9223372036854775808.0",
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211456.0",
+            "0.1000000000000000000000000000000000000000001",
             "ex:a",
             "ex:b",
             "_:c",
@@ -2497,6 +2598,11 @@ mod tests {
                 format!("{{ {TWO_SIDES} }} UNION {{ ?a ex:r ?x }}"),
                 format!("{{ {TWO_SIDES} }} OPTIONAL {{ ?a ex:t ?t }}"),
                 format!("{{ {TWO_SIDES} }} BIND(?x AS ?z)"),
+                format!("{{ {TWO_SIDES} }} {{ ?a ex:t ?t }}"),
+                format!("{{ {TWO_SIDES} }} MINUS {{ ?a ex:t ex:o1 }}"),
+                format!("{{ SELECT DISTINCT ?x ?y {{ {TWO_SIDES} }} }}"),
+                format!("{{ SELECT ?x (COUNT(*) AS ?n) {{ {TWO_SIDES} }} GROUP BY ?x }}"),
+                format!("{{ SELECT ?a ?b {{ {TWO_SIDES} }} ORDER BY ?a }}"),
                 "?a ex:p ?v FILTER EXISTS { ?c ex:p ?x . ?b ex:q ?y FILTER(?x = ?y && ?x = ?v) }".to_owned(),
                 "?a ex:p ?x FILTER EXISTS { { ?c ex:p ?x . ?b ex:q ?y FILTER(?x = ?y) } UNION { ?a ex:none ?b } }".to_owned(),
             ] {
