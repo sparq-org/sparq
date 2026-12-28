@@ -133,6 +133,10 @@ pub mod seed;
 mod sparql_endpoint;
 #[cfg(feature = "sparql-endpoint")]
 mod sparql_protocol;
+#[cfg(feature = "sparql-endpoint")]
+mod sparql_view;
+#[cfg(feature = "sparql-endpoint")]
+pub use sparql_view::SparqlLimits;
 pub mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;

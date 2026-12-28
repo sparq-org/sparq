@@ -32,8 +32,10 @@ Solid uses the same per-resource WAC Read decision as LDP GET, with Control
 required for ACL resources. Failed enumeration, authorization, byte reads,
 media classification or parsing exclude that resource. A reclaimed version is
 re-planned and re-authorized; an exhausted race returns `503` and `Retry-After`.
-Its snapshot read guard spans enumeration through evaluation. Existing Solid
-responses, including its rejection of DESCRIBE and Update, are retained.
+Its view comes from one server generation, as [below](#one-generation-within-bounds):
+every LDP mutation, history restore, purge and sweep moves the generation. A malformed
+document is no graph. Existing Solid responses, including its rejection of DESCRIBE and
+Update, are retained.
 
 LWS evaluates `access::allowed(Read, ...)` live per resource, using the token's
 subject and client id, the current dateTime and the resource's format and types.
@@ -49,7 +51,16 @@ reads or authorization checks omit the resource; a failed container enumeration
 omits that branch. No placeholder triples are added. Blank node identifiers
 are scoped separately for each document, including nested triple terms.
 
-LWS uses a storage-wide generation guard through enumeration, authorization
+## One generation, within bounds
+
+Both modes collect the view, then parse and evaluate it, through one implementation with
+one set of limits (`SparqlLimits`: `LwsConfig::sparql` in LWS mode,
+`LdpState::set_sparql_limits` in Solid mode). They differ in what admits a change. LWS lets
+independent mutations run together; Solid runs one LDP mutation at a time in every feature
+profile, so a conditional write's check and its commit are one step. The rest of this section
+applies to both, with the LWS mutation leases described where they matter.
+
+The server uses a storage-wide generation guard through enumeration, authorization
 and reads. Changes to resource data or metadata mark activity and advance
 the generation; grant publication, settlement and
 restored resource visibility do the same. Queries start only between
@@ -58,7 +69,8 @@ overlapping change discards the whole attempt, including any error, and the
 query rebuilds after activity settles. After two unsuccessful optimistic attempts, a query
 queues a fair barrier: existing changes finish, new top-level changes wait,
 and the query collects its authorized resource view while holding the barrier.
-Nested work uses its task's existing mutation lease. Independent mutations keep
+A Solid attempt begins when the mutation in progress ends.
+In LWS, nested work uses its task's existing mutation lease, and independent mutations keep
 their existing concurrency; queries acquire no per-resource locks. The snapshot,
 including its barrier, is released after validating the collected graph names
 and owned RDF bodies. Parse outside the assembly barrier: RDF parsing, dataset
@@ -68,14 +80,13 @@ order. Concurrent changes do not invalidate that collected view.
 Memory retained for document bodies stays within the existing byte cap because
 these are exactly the RDF bytes counted during authorized reads.
 
-`LwsConfig::sparql_barrier_budget` bounds waiting for in-flight changes to drain
+`SparqlLimits::barrier_budget` bounds waiting for in-flight changes to drain
 and enumeration, authorization and reads under the barrier together. It defaults
-to 500 ms; `LwsConfig::from_env` reads `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` as positive integer
+to 500 ms; `SparqlLimits::from_env` reads `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` as positive integer
 milliseconds; an empty value means unset. The value must be shorter than the
 existing mutation admission wait of two seconds, for both environment and
 embedded configurations; invalid values prevent startup. When this budget is spent, the query releases its queued
-or held barrier and returns `503` with `Retry-After: 5` and
-`application/problem+json` detail
+or held barrier and returns `503` with `Retry-After: 5` and the detail
 `the storage is too busy to assemble a consistent view now`.
 No partial result is returned. New top-level changes retain their existing
 mutation admission wait. A query's barrier releases within its shorter budget,
@@ -91,19 +102,25 @@ an owner's whole-listing conditional-create window; that guard precedes the fres
 lease, so waiting for it retains no query admission. A service-record fence
 resolves its private record before publication and contributes no data graph.
 
-With `sparql-endpoint`, `LwsConfig::sparql_max_resources` defaults to 10000 and
-`LwsConfig::sparql_max_bytes` to 67108864 bytes. `LwsConfig::from_env` reads
+With `sparql-endpoint`, `SparqlLimits::max_resources` defaults to 10000 and
+`SparqlLimits::max_bytes` to 67108864 bytes. `SparqlLimits::from_env` reads
 `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` and `SOLID_SERVER_LWS_SPARQL_MAX_BYTES`,
 respectively; both require a positive integer. Only admitted resources and
 admitted RDF bytes count, including malformed RDF bytes. Crossing the resource
-cap returns `507`; crossing the byte cap returns `413`. Both are
-`application/problem+json` responses and do not return a partial query result.
+cap returns `507`; crossing the byte cap returns `413`. Neither returns a partial query
+result. LWS refusals are `application/problem+json`; Solid ones are plain text. A Solid
+view holds readable RDF documents only, a container's stored RDF body among them, so other
+resources count in LWS mode alone.
 
-`LwsConfig::sparql_timeout` defaults to the server request timeout. `from_env`
+`SparqlLimits::timeout` defaults to the server request timeout. `from_env`
 uses `SOLID_SERVER_REQUEST_TIMEOUT_SECS` (default 30 seconds; `0` disables it).
 Embedders may set an optional duration directly. The deadline covers snapshot
 waiting, assembly, and evaluation and is also passed to the engine's cooperative
 query budget. RDF parsing, dataset construction and query evaluation run in one
 blocking task after snapshot release, so the asynchronous deadline can end the
-response while CPU work finishes against owned data. Expiry returns `504`
-problem details.
+response while CPU work finishes against owned data. When the request ends early, its
+evaluation is cancelled at the engine's next budget check. Expiry returns `504`.
+
+The server binary applies the environment in both modes; the `SOLID_SERVER_LWS_` names are
+shared. The WebAssembly build has neither a clock nor an environment: its `/sparql` keeps the
+default resource and byte limits and runs without a deadline or a barrier budget.

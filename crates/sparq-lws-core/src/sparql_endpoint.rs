@@ -18,13 +18,11 @@ use oxrdf::NamedNode;
 use crate::auth::VerifiedToken;
 use crate::authz::{is_acl_resource, AccessMode, ReadDecision, WacAuthorizer};
 use crate::error::ServerError;
-use crate::ldp::content::{classify, parse_to_triples};
+use crate::ldp::content::classify;
 use crate::ldp::handler::LdpState;
+use crate::sparql_protocol::{self as protocol, ProtocolRequest};
+use crate::sparql_view::{self, Deadline, QueryRefusal, Surface, View, ViewSource};
 use crate::store::{Store, READ_RACE_RETRIES};
-
-use crate::sparql_protocol::{
-    self as protocol, scope_blank_nodes, write_quad, AuthorizedDataset, ProtocolRequest,
-};
 
 /// `GET /sparql?query=...` (SPARQL 1.1 Protocol query operation).
 pub(crate) async fn get_handler<S: Store>(
@@ -32,7 +30,7 @@ pub(crate) async fn get_handler<S: Store>(
     Extension(token): Extension<VerifiedToken>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-) -> Result<Response, ServerError> {
+) -> Result<Response, QueryRefusal> {
     let request = protocol::parse_parameters(raw.as_deref().unwrap_or_default().as_bytes())?;
     execute(state, token, &headers, request).await
 }
@@ -45,7 +43,7 @@ pub(crate) async fn post_handler<S: Store>(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, ServerError> {
+) -> Result<Response, QueryRefusal> {
     let request = protocol::parse_post(raw.as_deref(), &headers, &body)?;
     execute(state, token, &headers, request).await
 }
@@ -55,40 +53,70 @@ async fn execute<S: Store>(
     token: VerifiedToken,
     headers: &HeaderMap,
     request: ProtocolRequest,
-) -> Result<Response, ServerError> {
-    let parsed = protocol::prepare(request)?;
-    // The request Origin is part of WAC rule matching. Preserve the exact LDP
-    // trim/empty semantics without exposing the handler's private helper.
-    let origin = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    // Keep the authoritative index stable from enumeration through evaluation.
-    // Every LDP mutation takes the matching write guard, so target bytes, ACLs,
-    // and containment cannot be assembled from interleaved server generations.
-    let _snapshot = state.sparql_snapshot_read().await;
-    let authorized = assemble_authorized_dataset(state.as_ref(), &token, origin).await?;
-    protocol::evaluate(
-        parsed,
-        &authorized,
+) -> Result<Response, QueryRefusal> {
+    let deadline = Deadline::new(&state.sparql_limits);
+    let query = protocol::prepare(request)?;
+    let source = WacView {
+        state: &state,
+        token: &token,
+        // The request Origin is part of WAC rule matching. Preserve the exact LDP
+        // trim/empty semantics without exposing the handler's private helper.
+        origin: headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+    };
+    sparql_view::answer(
+        &source,
+        query,
         headers,
-        &sparq_engine::QueryBudget::unlimited(),
-        false,
+        &state.sparql_limits,
+        deadline,
+        #[cfg(test)]
+        Default::default(),
     )
+    .await
 }
 
-/// Assemble the engine input from physically admitted resources only.
-async fn assemble_authorized_dataset<S: Store>(
+struct WacView<'a, S: Store> {
+    state: &'a LdpState<S>,
+    token: &'a VerifiedToken,
+    origin: Option<&'a str>,
+}
+
+#[async_trait::async_trait]
+impl<S: Store> ViewSource for WacView<'_, S> {
+    const SURFACE: Surface = Surface::Solid;
+
+    async fn collect(
+        &self,
+        barrier: bool,
+        deadline: Deadline,
+    ) -> Option<Result<View, QueryRefusal>> {
+        // Every LDP mutation holds the same gate, so target bytes, ACLs and containment come
+        // from one server generation or the attempt is discarded.
+        let snapshot = self.state.writes.snapshot(barrier).await;
+        let view = assemble(self.state, self.token, self.origin, deadline).await;
+        snapshot.unchanged().then_some(view)
+    }
+}
+
+/// Collect physically admitted resources only.
+async fn assemble<S: Store>(
     state: &LdpState<S>,
     token: &VerifiedToken,
     origin: Option<&str>,
-) -> Result<AuthorizedDataset, ServerError> {
+    deadline: Deadline,
+) -> Result<View, QueryRefusal> {
     let root = format!("{}/", state.base_url().trim_end_matches('/'));
     let mut queue = vec![root.clone()];
     let mut contained = BTreeSet::new();
 
     while let Some(resource) = queue.pop() {
+        if deadline.passed() {
+            return Err(QueryRefusal::Timeout);
+        }
         if !resource.starts_with(&root) || !contained.insert(resource.clone()) {
             continue;
         }
@@ -121,9 +149,11 @@ async fn assemble_authorized_dataset<S: Store>(
     }
 
     let wac = WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
-    let mut nquads = String::new();
-    let mut graph_names = Vec::new();
-    'candidates: for (scope, resource) in candidates.into_iter().enumerate() {
+    let mut view = View::new(&state.sparql_limits);
+    'candidates: for resource in candidates {
+        if deadline.passed() {
+            return Err(QueryRefusal::Timeout);
+        }
         let required = if is_acl_resource(&resource) {
             AccessMode::Control
         } else {
@@ -157,7 +187,9 @@ async fn assemble_authorized_dataset<S: Store>(
                     restarts += 1;
                     continue 'attempt;
                 }
-                Err(ServerError::ResourceChanged) => return Err(ServerError::ResourceChanged),
+                Err(ServerError::ResourceChanged) => {
+                    return Err(ServerError::ResourceChanged.into())
+                }
                 other => other,
             };
             let admitted = matches!(decision, Ok(ReadDecision::Allow(_)));
@@ -199,21 +231,16 @@ async fn assemble_authorized_dataset<S: Store>(
                 }
                 // Still racing after the bounded restarts: fail the query (503 + Retry-After)
                 // rather than silently answer over a dataset missing an authorized graph.
-                Err(ServerError::ResourceChanged) => return Err(ServerError::ResourceChanged),
+                Err(ServerError::ResourceChanged) => {
+                    return Err(ServerError::ResourceChanged.into())
+                }
                 Err(_) => continue 'candidates,
             }
-        };
-        let Ok(triples) = parse_to_triples(format, &body, &resource) else {
-            continue;
         };
         let Ok(graph_name) = NamedNode::new(resource) else {
             continue;
         };
-        graph_names.push(graph_name.as_str().to_owned());
-        for triple in scope_blank_nodes(triples, scope) {
-            write_quad(&mut nquads, &triple, &graph_name);
-        }
+        view.admit(graph_name, Some((format, body)))?;
     }
-
-    protocol::dataset(&nquads, graph_names)
+    Ok(view)
 }

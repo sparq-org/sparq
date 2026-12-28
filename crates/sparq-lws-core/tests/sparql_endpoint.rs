@@ -3,6 +3,10 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{Request, Response, StatusCode};
 use common::{jwks_provider, mint_access_token, mint_dpop_proof, KeyKit, BASE_URL, ISSUER, WEBID};
@@ -17,6 +21,9 @@ use sparq_lws_core::store::{
     BlobEntry, BlobError, BlobStore, BodyCache, CompositeStore, DeleteOutcome, InMemoryBlobStore,
     InMemorySparqClient, ResourceMeta, SparqClient, SparqError, Store,
 };
+use sparq_lws_core::SparqlLimits;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 const ROOT: &str = "https://pod.example/";
@@ -35,12 +42,17 @@ impl Harness {
     /// The root, its owner ACL and one readable resource.
     async fn seeded() -> MemoryStore {
         let store = MemoryStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        Self::seed(&store).await;
+        store
+    }
+
+    async fn seed(store: &impl Store) {
         store
             .write(ROOT, Bytes::new(), "text/turtle")
             .await
             .expect("seed root container");
         seed_acl(
-            &store,
+            store,
             "https://pod.example/.acl",
             &format!(
                 r#"@prefix acl: <http://www.w3.org/ns/auth/acl#>.
@@ -59,7 +71,6 @@ impl Harness {
             )
             .await
             .expect("seed readable resource");
-        store
     }
 
     async fn new(with_secret: bool, with_broken_acl: bool) -> Self {
@@ -110,7 +121,11 @@ impl Harness {
         Self::over(store)
     }
 
-    fn over(store: MemoryStore) -> Self {
+    fn over(store: impl Store + 'static) -> Self {
+        Self::with_limits(store, SparqlLimits::default())
+    }
+
+    fn with_limits(store: impl Store + 'static, limits: SparqlLimits) -> Self {
         let issuer_key = KeyKit::generate();
         let client_key = KeyKit::generate();
         let config = VerifierConfig::new(vec![ISSUER.to_owned()], BASE_URL);
@@ -118,7 +133,8 @@ impl Harness {
         let verifier = Verifier::new(config, jwks_provider(&issuer_key), replay)
             .expect("valid verifier fixture");
         let auth = AuthContext::new(verifier, BASE_URL);
-        let ldp = LdpState::new(store, BASE_URL);
+        let mut ldp = LdpState::new(store, BASE_URL);
+        ldp.set_sparql_limits(limits).expect("valid query limits");
         Self {
             app: build_router(AppState::new(auth, ldp)),
             issuer_key,
@@ -174,7 +190,7 @@ impl Harness {
     }
 }
 
-async fn seed_acl(store: &MemoryStore, iri: &str, body: &str) {
+async fn seed_acl(store: &impl Store, iri: &str, body: &str) {
     store
         .write(iri, Bytes::from(body.to_owned()), "text/turtle")
         .await
@@ -853,4 +869,236 @@ async fn a_governing_acl_that_keeps_changing_fails_the_query_instead_of_dropping
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Holds each read of a body that names `<urn:held>` until it is released.
+struct Holding {
+    armed: AtomicBool,
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl Holding {
+    async fn read_started(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.acquire())
+            .await
+            .expect("the query reads the held document")
+            .unwrap()
+            .forget();
+    }
+}
+
+impl Default for Holding {
+    fn default() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        }
+    }
+}
+
+struct HoldingBlob {
+    inner: InMemoryBlobStore,
+    holding: Arc<Holding>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for HoldingBlob {
+    async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+        let body = self.inner.get(key).await?;
+        if self.holding.armed.load(Ordering::SeqCst) && body.starts_with(b"<urn:held>") {
+            self.holding.entered.add_permits(1);
+            self.holding.release.acquire().await.unwrap().forget();
+        }
+        Ok(body)
+    }
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        self.inner.put(key, body).await
+    }
+    async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+        self.inner.exists(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+        self.inner.list().await
+    }
+    async fn delete_if_unchanged(&self, key: &str, generation: u64) -> Result<bool, BlobError> {
+        self.inner.delete_if_unchanged(key, generation).await
+    }
+}
+
+const GENERATIONS: &str = "SELECT ?n WHERE { GRAPH ?g { ?s <urn:generation> ?n } } ORDER BY ?g";
+
+impl Harness {
+    /// `/first` and `/held` at generation 0, the second behind the returned hold.
+    async fn holding(limits: SparqlLimits) -> (Arc<Self>, Arc<Holding>) {
+        let holding = Arc::<Holding>::default();
+        let store = CompositeStore::with_body_cache(
+            InMemorySparqClient::new(),
+            HoldingBlob {
+                inner: InMemoryBlobStore::new(),
+                holding: Arc::clone(&holding),
+            },
+            BodyCache::disabled(),
+        );
+        Self::seed(&store).await;
+        let harness = Arc::new(Self::with_limits(store, limits));
+        for name in ["first", "held"] {
+            harness.write_generation(name, 0).await;
+        }
+        holding.armed.store(true, Ordering::SeqCst);
+        (harness, holding)
+    }
+
+    /// Replace `/{name}`. A write that a query keeps waiting fails the test.
+    async fn write_generation(&self, name: &str, generation: u8) {
+        let body = format!("<urn:{name}> <urn:generation> {generation} .");
+        let path = format!("/{name}");
+        let write = self.request("PUT", &path, Some("text/turtle"), None, Body::from(body));
+        let response = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .expect("a query must not keep a write waiting");
+        assert!(response.status().is_success(), "{}", response.status());
+    }
+
+    fn spawn_query(self: &Arc<Self>, query: &'static str) -> JoinHandle<Response<Body>> {
+        let harness = Arc::clone(self);
+        tokio::spawn(async move { harness.direct_query(query).await })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_proceed_while_a_query_evaluates() {
+    let limits = SparqlLimits {
+        timeout: Some(Duration::from_secs(2)),
+        ..Default::default()
+    };
+    let (harness, holding) = Harness::holding(limits).await;
+    let mut many = String::new();
+    for n in 0..1000 {
+        many.push_str(&format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"));
+    }
+    let created = harness
+        .request("PUT", "/many", Some("text/turtle"), None, Body::from(many))
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    // Joining this many combinations outlasts the deadline in any build.
+    let query = harness.spawn_query(
+        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d . ?e <urn:p> ?f \
+         FILTER(?b < ?d && ?d < ?f && STR(?a) = STR(?f)) } }",
+    );
+    // `/held` is the last resource but `/many` that the view reads.
+    holding.read_started().await;
+    holding.release.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    harness.write_generation("first", 1).await;
+    assert!(!query.is_finished(), "the write overtook the evaluation");
+    assert_eq!(query.await.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+}
+
+#[tokio::test]
+async fn a_query_overlapped_by_writes_answers_from_one_generation() {
+    let (harness, holding) = Harness::holding(SparqlLimits::default()).await;
+    let query = harness.spawn_query(GENERATIONS);
+    // The view holds generation 0 of `/first` and has not finished reading `/held`.
+    holding.read_started().await;
+    harness.write_generation("first", 1).await;
+    harness.write_generation("held", 1).await;
+    holding.release.add_permits(2);
+    let rows = json(query.await.unwrap()).await;
+    assert_eq!(binding_values(&rows, "n"), ["1", "1"]);
+}
+
+#[tokio::test]
+async fn a_repeatedly_overlapped_query_holds_writes_for_its_barrier_budget_only() {
+    let limits = SparqlLimits {
+        barrier_budget: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let (harness, holding) = Harness::holding(limits).await;
+    let query = harness.spawn_query(GENERATIONS);
+    for generation in 1..=2 {
+        holding.read_started().await;
+        harness.write_generation("first", generation).await;
+        holding.release.add_permits(1);
+    }
+    // The third attempt keeps writes waiting, and its read of `/held` never returns.
+    holding.read_started().await;
+    harness.write_generation("first", 3).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("a stalled view ends with its barrier budget")
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()["retry-after"], "5");
+
+    holding.armed.store(false, Ordering::SeqCst);
+    let rows = json(harness.direct_query(GENERATIONS).await).await;
+    assert_eq!(binding_values(&rows, "n"), ["3", "0"]);
+}
+
+#[tokio::test]
+async fn a_view_past_its_resource_or_byte_limit_is_refused() {
+    for (limits, status) in [
+        (
+            // The root ACL, the root and `/a` are readable documents.
+            SparqlLimits {
+                max_resources: 2,
+                ..Default::default()
+            },
+            StatusCode::INSUFFICIENT_STORAGE,
+        ),
+        (
+            SparqlLimits {
+                max_bytes: 16,
+                ..Default::default()
+            },
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let harness = Harness::with_limits(Harness::seeded().await, limits);
+        let response = harness.direct_query("ASK { GRAPH ?g { ?s ?p ?o } }").await;
+        assert_eq!(response.status(), status);
+    }
+    let exact = SparqlLimits {
+        max_resources: 3,
+        ..Default::default()
+    };
+    let harness = Harness::with_limits(Harness::seeded().await, exact);
+    let answered = harness.direct_query("ASK { GRAPH ?g { ?s ?p ?o } }").await;
+    assert_eq!(json(answered).await["boolean"], true);
+}
+
+#[tokio::test]
+async fn a_malformed_document_is_no_graph() {
+    let store = Harness::seeded().await;
+    store
+        .create_in_container(
+            ROOT,
+            "https://pod.example/malformed",
+            Bytes::from_static(b"this is not Turtle"),
+            "text/turtle",
+        )
+        .await
+        .unwrap();
+    let harness = Harness::over(store);
+    let graph = "ASK { GRAPH <https://pod.example/malformed> {} }";
+    let answered = json(harness.direct_query(graph).await).await;
+    assert_eq!(answered["boolean"], false);
+}
+
+#[test]
+fn an_out_of_range_barrier_budget_is_refused() {
+    let store = MemoryStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+    let mut ldp = LdpState::new(store, BASE_URL);
+    for barrier_budget in [Duration::ZERO, Duration::from_secs(2)] {
+        let limits = SparqlLimits {
+            barrier_budget,
+            ..Default::default()
+        };
+        assert!(ldp.set_sparql_limits(limits).is_err());
+    }
 }

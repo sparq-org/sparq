@@ -608,7 +608,7 @@ async fn grants_are_live_and_apply_client_date_format_type_and_purpose_constrain
 
 #[tokio::test]
 async fn caps_are_problem_responses_and_count_only_the_visible_view() {
-    let h = Harness::new(|c| c.sparql_max_resources = 1).await;
+    let h = Harness::new(|c| c.sparql.max_resources = 1).await;
     h.create("r1", "text/turtle", "<urn:r1> <urn:p> \"one\" .")
         .await;
     h.grant(A, &["/r1"], json!([])).await;
@@ -626,7 +626,7 @@ async fn caps_are_problem_responses_and_count_only_the_visible_view() {
         "application/problem+json"
     );
     assert_eq!(body_json(response).await["status"], 507);
-    let h = Harness::new(|c| c.sparql_max_bytes = 1).await;
+    let h = Harness::new(|c| c.sparql.max_bytes = 1).await;
     h.create("r1", "text/turtle", "<urn:r1> <urn:p> \"one\" .")
         .await;
     assert!(h.graphs(A).await.is_empty());
@@ -751,7 +751,7 @@ async fn concurrent_writes_never_mix_resource_generations_or_drop_the_graph() {
 
 #[tokio::test]
 async fn query_deadline_applies_to_assembly_and_returns_a_problem() {
-    let h = Harness::new(|c| c.sparql_timeout = Some(std::time::Duration::ZERO)).await;
+    let h = Harness::new(|c| c.sparql.timeout = Some(std::time::Duration::ZERO)).await;
     let response = h.query_as(OWNER, CLIENT, "ASK {}").await;
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(body_json(response).await["status"], 504);
@@ -827,7 +827,7 @@ async fn snapshot_waiting_obeys_the_query_deadline_and_recovers_after_the_writer
     let blobs = ControlledBlobs::default();
     let h = std::sync::Arc::new(
         Harness::with_blobs(
-            |c| c.sparql_timeout = Some(std::time::Duration::from_millis(50)),
+            |c| c.sparql.timeout = Some(std::time::Duration::from_millis(50)),
             blobs.clone(),
         )
         .await,

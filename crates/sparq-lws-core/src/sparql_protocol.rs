@@ -340,7 +340,6 @@ impl ProtocolRequest {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ParsedQuery {
     // The engine can declare a requested FROM NAMED graph even when no stored graph exists.
     // LWS's graph catalog consists exactly of admitted resources, including empty ones.
