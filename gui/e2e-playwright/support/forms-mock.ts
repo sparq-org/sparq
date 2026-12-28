@@ -43,7 +43,11 @@ export const formsMockPrelude = `
     var short = edited.filter(function (name) { return name.length < 2; });
     var description = JSON.parse(JSON.stringify(before));
     var field = description.groups[0].fields[0];
-    field.values = edited.map(function (name) { return { term: term(name) }; });
+    var sent = (request.edit.edited || before).groups[0].fields[0].values;
+    field.values = edited.map(function (name) {
+      return sent.filter(function (value) { return value.term.value === name; })[0] ||
+        { term: term(name) };
+    });
     field.validation = short.map(function (name) {
       return {
         source_component: "http://www.w3.org/ns/shacl#MinLengthConstraintComponent",
@@ -93,8 +97,26 @@ export const formsMockPrelude = `
     var shape = selectedShape || EX + "PersonShape";
     var local = String(focus || "").split(/[\\/#]/).filter(Boolean).pop() || "resource";
     var label = local.charAt(0).toUpperCase() + local.slice(1);
+    var source = {
+      focus: { kind: "iri", value: EX + "claim" },
+      mode: mode,
+      shapes: [],
+      groups: [{
+        kind: "default",
+        fields: [{
+          path: "<" + EX + "source>",
+          label: "Source",
+          multi: false,
+          editable: mode === "edit",
+          widget: { editor: DASH + "TextFieldEditor", viewer: DASH + "LiteralViewer" },
+          values: [{ term: { kind: "literal", value: "HR" } }],
+          constraints: {}
+        }]
+      }]
+    };
     return JSON.stringify({
       focus: { kind: "iri", value: focus },
+      label: label + " (label)",
       mode: mode,
       shapes: [
         { shape: { kind: "iri", value: EX + "PersonShape" }, label: "Person", via: "target-class" },
@@ -113,7 +135,12 @@ export const formsMockPrelude = `
             editor: mode === "edit" ? DASH + "TextFieldEditor" : undefined,
             viewer: DASH + "LiteralViewer"
           },
-          values: [{ term: { kind: "literal", value: formsMockName(dataset, focus) || label } }],
+          values: [{
+            term: { kind: "literal", value: formsMockName(dataset, focus) || label },
+            annotations: [source]
+          }],
+          annotation_shape: { kind: "iri", value: EX + "SourceShape" },
+          computed: { values: [{ term: { kind: "literal", value: label.charAt(0) } }] },
           constraints: {}
         }]
       }]

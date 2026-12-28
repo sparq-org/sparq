@@ -8,6 +8,7 @@ import {
   isDirty,
   latestOnly,
   needsRederive,
+  newAnnotation,
   NO_CHANGES,
   sameValues,
   submittable,
@@ -18,8 +19,8 @@ import {
 import type {
   FormDescription, FormField, FormValue, TermRef, TripleRef, ValidationHint,
 } from "./form-description.js";
-import { parseFormDescription } from "./form-description.js";
-import { dateTimeLexical, isWritable, withLanguage } from "./form-render-model.js";
+import { languageTag, parseFormDescription, termKey } from "./form-description.js";
+import { dateTimeLexical, isWritable, withDirection, withLanguage } from "./form-render-model.js";
 
 const iri = (value: string): TermRef => ({ kind: "iri", value });
 const text = (value: string): TermRef => ({ kind: "literal", value });
@@ -195,4 +196,75 @@ test("the parser takes every way a shape can apply, and checks suggestions", () 
   const suggestion = { kind: "remove-value", message: "Remove", changes: { added: [] } };
   const bad = { ...base, validation: [{ ...hint(), suggestions: [suggestion] }] };
   assert.throws(() => parseFormDescription(JSON.stringify(bad)), /suggestions\[0\]\.changes\.removed/);
+});
+
+test("annotations stay with a value that is edited, are sent, and make a draft dirty", () => {
+  const source = (value: FormValue) => form("urn:r", field("<urn:source>", [value]));
+  const value: FormValue = {
+    term: text("100"), label: "old", annotations: [source({ term: text("HR") })],
+  };
+  const typed = withTerm(value, text("120"));
+  assert.equal(typed.annotations?.length, 1);
+  assert.equal("label" in typed, false);
+
+  const draft = (sourceValue: FormValue) =>
+    form("urn:a", field("<urn:p>", [{ ...value, annotations: [source(sourceValue)] }]));
+  const stored = draft({ term: text("HR") });
+  assert.equal(isDirty(stored, draft({ term: text("HR") }), NO_CHANGES), false);
+  assert.equal(isDirty(stored, draft({ term: text("me") }), NO_CHANGES), true);
+  const without = form("urn:a", field("<urn:p>", [{ term: text("100") }]));
+  assert.equal(isDirty(stored, without, NO_CHANGES), true);
+  const sent = submittable(draft({ term: text(""), placeholder: true }));
+  assert.deepEqual(sent.groups[0].fields[0].values[0].annotations?.[0].groups[0].fields[0].values, []);
+});
+
+test("a new annotation asks for the fields of its shape, once", () => {
+  const annotated = (annotation: FormDescription) =>
+    form("urn:a", field("<urn:p>", [{ term: text("1"), annotations: [annotation] }]));
+  const annotation = newAnnotation();
+  assert.equal(needsRederive(annotated(annotation)), true);
+  assert.equal(needsRederive(annotated({ ...annotation, shape: iri("urn:S") })), false);
+  assert.notEqual(newAnnotation().focus.value, annotation.focus.value);
+});
+
+test("a review updates labels, computed values and the hints in annotations", () => {
+  const annotation = (extra: Partial<FormField>) => form("urn:r", field("<urn:source>", [], extra));
+  const draft = form("urn:a", field("<urn:p>", [
+    { term: iri("urn:b"), annotations: [annotation({})] },
+  ], { computed: { values: [{ term: text("old") }] } }));
+  const reviewed: FormDescription = {
+    ...form("urn:a", field("<urn:p>", [
+      { term: iri("urn:b"), label: "Bob", annotations: [annotation({ validation: [hint()] })] },
+    ], { computed: { values: [{ term: text("new") }] } })),
+    label: "Alice",
+  };
+  const shown = withValidation(draft, reviewed);
+  assert.equal(shown.label, "Alice");
+  assert.equal(shown.groups[0].fields[0].values[0].label, "Bob");
+  assert.equal(shown.groups[0].fields[0].computed?.values[0].term.value, "new");
+  assert.deepEqual(hintsOf(shown).map(({ label }) => label), ["<urn:source>"]);
+});
+
+test("a base direction needs a language, and is part of the term", () => {
+  const plain = field("<urn:p>", []);
+  const hebrew = withDirection(withLanguage(text("shalom"), "he", plain), "rtl");
+  assert.equal(hebrew.datatype, "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString");
+  assert.equal(languageTag(hebrew), "@he--rtl");
+  assert.equal(withLanguage(hebrew, "ar", plain).direction, "rtl");
+  const none = withDirection(hebrew, undefined);
+  assert.equal("direction" in none, false);
+  assert.notEqual(termKey(none), termKey(hebrew));
+  assert.equal("direction" in withLanguage(hebrew, "", plain), false);
+});
+
+test("the parser checks what surrounds a value", () => {
+  const parse = (value: object, extra: object = {}) => parseFormDescription(JSON.stringify(
+    form("urn:a", field("<urn:p>", [{ term: text("1"), ...value }], extra))));
+  assert.throws(() => parse({ annotations: [{}] }), /values\[0\]\.annotations\[0\]\.focus/);
+  assert.throws(() => parse({ term: { ...text("1"), direction: "up" } }), /values\[0\]\.term/);
+  assert.throws(() => parse({}, { computed: {} }), /computed\.values/);
+  assert.throws(() => parse({}, { instantiable: { classes: [{}] } }), /classes\[0\]\.class/);
+  parse({ annotations: [form("urn:r")], label: "One", instance_of: iri("urn:C") },
+    { computed: { values: [], error: "no" }, annotation_shape: iri("urn:S"),
+      instantiable: { classes: [{ class: iri("urn:C"), label: "C" }] } });
 });

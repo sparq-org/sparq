@@ -6,6 +6,7 @@ use crate::view::GraphView;
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
+use sparq_engine::QueryBudget;
 const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 #[path = "func.rs"]
 mod func;
@@ -351,25 +352,61 @@ pub fn eval_node_expression_result(
     focus: &Term,
     scope: &Scope,
 ) -> Result<Vec<Term>, String> {
-    let mut model = ShapesModel::parse(shapes);
-    model.register_node_expr_shapes(shapes, expr);
-    let parsed = parse_node_expr(&GraphView::new(shapes), &model, expr)
-        .ok_or("Unsupported or ill-formed node expression")?;
-    let severity = SeverityPolicy::Shacl12;
-    crate::functions::with_validation(data, shapes, severity, || {
-        parsed.try_eval(
-            data,
-            &GraphView::new(data),
-            &model,
-            focus,
-            &EvalScope {
-                variables: scope.clone(),
-                ..Default::default()
-            },
-            severity,
-        )
-    })
-    .0
+    NodeExpressions::new(shapes).eval(data, expr, focus, scope)
+}
+
+/// Evaluates many node expressions of one shapes graph, which is parsed once.
+/// [`eval_node_expression_result`] is the form for a single evaluation.
+pub struct NodeExpressions<'a> {
+    shapes: &'a Graph,
+    model: ShapesModel,
+    budget: QueryBudget,
+}
+
+impl<'a> NodeExpressions<'a> {
+    pub fn new(shapes: &'a Graph) -> Self {
+        NodeExpressions {
+            shapes,
+            model: ShapesModel::parse(shapes),
+            budget: QueryBudget::default(),
+        }
+    }
+
+    /// Bounds each SPARQL query of an expression, for a shapes graph that is not
+    /// trusted. One that exceeds the budget is an error of its evaluation.
+    pub fn with_budget(mut self, budget: QueryBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// As [`eval_node_expression_result`].
+    ///
+    /// # Errors
+    /// Returns the reason when the expression is not supported, is ill-formed, or
+    /// its evaluation fails.
+    pub fn eval(
+        &mut self,
+        data: &Graph,
+        expr: &Term,
+        focus: &Term,
+        scope: &Scope,
+    ) -> Result<Vec<Term>, String> {
+        self.model.register_node_expr_shapes(self.shapes, expr);
+        let parsed = parse_node_expr(&GraphView::new(self.shapes), &self.model, expr)
+            .ok_or("Unsupported or ill-formed node expression")?;
+        let severity = SeverityPolicy::Shacl12;
+        let scope = EvalScope {
+            variables: scope.clone(),
+            ..Default::default()
+        };
+        crate::functions::with_budget(self.budget.clone(), || {
+            crate::functions::with_validation(data, self.shapes, severity, || {
+                let view = GraphView::new(data);
+                parsed.try_eval(data, &view, &self.model, focus, &scope, severity)
+            })
+        })
+        .0
+    }
 }
 
 /// (sq-mk9n) Evaluates a parsed node expression `expr` against a value

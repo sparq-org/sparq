@@ -5,7 +5,7 @@ use crate::changes::{write_update, ChangeSet, Changes};
 use crate::derive::{pick_literal, render_path};
 use crate::description::{FormDescription, Refusal, RefusalReason, TermRef, ValidationHint};
 use crate::diff::{check_paths, resolve, unwritable_edits, FieldValueDiff, FormDiff};
-use crate::{validate, working_copy, BlankNodeLabels, FormOptions, WidgetRegistry};
+use crate::{decorate, validate, working_copy, BlankNodeLabels, FormOptions, WidgetRegistry};
 use oxrdf::{NamedNode, Term};
 use serde::{Deserialize, Serialize};
 use sparq_core::Graph;
@@ -250,7 +250,9 @@ pub fn review(
         Ok(patch) => changes = changes.then(patch),
         Err(refusal) => refusals.push(refusal),
     }
-    let direct = changes.effective(&view);
+    let mut direct = changes.effective(&view);
+    let mut patch = edit.patch.clone();
+    drop_unused_nodes(&view, &mut direct, &mut patch);
     let mut composite = Composite::new();
     composite_fields(&baseline, &mut composite);
     let (parts, part_notes) = cascade(&direct, &composite, &view, &shapes_view, &model);
@@ -283,8 +285,9 @@ pub fn review(
         };
         (fresh, rest.to_set())
     } else {
-        (edited.clone(), edit.patch.clone())
+        (edited.clone(), patch)
     };
+    decorate::attach(&mut description, &after, shapes, &model);
     validate::attach(&mut description, &after, shapes, &model);
     for refusal in &refusals {
         mark(&mut description, refusal);
@@ -337,6 +340,35 @@ pub fn review(
     })
 }
 
+/// Drops the class of a new unnamed node that no longer has a place: once a created
+/// part is taken out of the form again, its `rdf:type` in the patch is all that is
+/// left of it.
+fn drop_unused_nodes(data: &GraphView, changes: &mut Changes, patch: &mut ChangeSet) {
+    const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let is_unused = |node: &Term| {
+        matches!(node, Term::BlankNode(_))
+            && data.graph().id_of(node).is_none()
+            && changes.added.iter().all(|triple| {
+                triple.object != *node
+                    && (Term::from(triple.subject.clone()) != *node
+                        || triple.predicate.as_str() == RDF_TYPE)
+            })
+    };
+    let mut unused: Vec<Term> = Vec::new();
+    for triple in &changes.added {
+        let node = Term::from(triple.subject.clone());
+        if is_unused(&node) {
+            unused.push(node);
+        }
+    }
+    changes
+        .added
+        .retain(|triple| !unused.contains(&triple.subject.clone().into()));
+    patch
+        .added
+        .retain(|triple| !triple.subject.to_term().is_ok_and(|node| unused.contains(&node)));
+}
+
 /// Whether two derivations show the same values, whatever their order.
 fn same_values(a: &FormDescription, b: &FormDescription) -> bool {
     fn rows(form: &FormDescription, prefix: &str, out: &mut Vec<String>) {
@@ -349,6 +381,11 @@ fn same_values(a: &FormDescription, b: &FormDescription) -> bool {
                 let row = format!("{head} {:?}", value.term);
                 if let Some(nested) = &value.nested {
                     rows(nested, &format!("{row}/"), out);
+                }
+                for annotation in &value.annotations {
+                    let row = format!("{row}~{:?}", annotation.focus);
+                    rows(annotation, &format!("{row}/"), out);
+                    out.push(row);
                 }
                 out.push(row);
             }
@@ -395,7 +432,7 @@ fn mark(form: &mut FormDescription, refusal: &Refusal) {
         .iter_mut()
         .flat_map(|group| &mut group.fields)
         .flat_map(|field| &mut field.values)
-        .filter_map(|value| value.nested.as_deref_mut())
+        .flat_map(|value| value.sub_forms_mut())
     {
         mark(nested, refusal);
     }

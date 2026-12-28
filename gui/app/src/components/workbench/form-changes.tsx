@@ -1,9 +1,9 @@
 "use client";
 // The triples an edit adds and removes, as the host resolved them.
-import { termLabel, type ChangeSet, type TermRef, type TripleRef } from "@/lib/form-description";
+import { languageTag, termLabel, type ChangeSet, type TermRef, type TripleRef } from "@/lib/form-description";
 
 function shown(term: TermRef): string {
-  if (term.kind === "literal") return `“${term.value}”${term.language ? `@${term.language}` : ""}`;
+  if (term.kind === "literal") return `“${term.value}”${languageTag(term)}`;
   return term.kind === "bnode" ? `_:${term.value}` : termLabel(term);
 }
 

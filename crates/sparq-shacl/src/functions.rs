@@ -4,7 +4,7 @@ use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
-use sparq_engine::{FunctionRegistry, PreparedQuery, QueryResult};
+use sparq_engine::{FunctionRegistry, PreparedQuery, QueryBudget, QueryResult};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ struct Context {
     model: std::sync::OnceLock<Arc<crate::ShapesModel>>,
 }
 thread_local! {
+    static BUDGET: RefCell<QueryBudget> = RefCell::new(QueryBudget::default());
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
     static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CONTEXT: RefCell<Vec<Arc<Context>>> = const { RefCell::new(Vec::new()) };
@@ -203,18 +204,36 @@ fn with_dataset<T>(data: &Graph, shapes_graph: bool, f: impl FnOnce(&Graph) -> T
     }
 }
 
+/// Runs `f` with every SHACL-SPARQL query on this thread bounded by `budget`.
+pub(crate) fn with_budget<T>(budget: QueryBudget, f: impl FnOnce() -> T) -> T {
+    struct Restore(QueryBudget);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.with(|b| b.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(BUDGET.with(|b| b.replace(budget)));
+    f()
+}
+
+fn budget() -> QueryBudget {
+    BUDGET.with(|b| b.borrow().clone())
+}
+
 pub(crate) fn query(
     data: &Graph,
     query: &PreparedQuery,
     shapes_graph: bool,
 ) -> Result<QueryResult, String> {
     with_dataset(data, shapes_graph, |data| {
-        sparq_engine::query_prepared(data, query)
+        sparq_engine::query_prepared_with_budget(data, query, &budget())
     })
 }
 
 pub(crate) fn ask(data: &Graph, query: &PreparedQuery) -> Result<bool, String> {
-    with_dataset(data, false, |data| sparq_engine::ask_prepared(data, query))
+    with_dataset(data, false, |data| {
+        sparq_engine::ask_prepared_with_budget(data, query, &budget())
+    })
 }
 
 #[cfg(feature = "sparql-rl")]

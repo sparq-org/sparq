@@ -2,22 +2,17 @@
 //! and working copies. Every update a review returns is run, so these tests hold
 //! the promise that what was shown is what gets written.
 
-use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
 use sparq_forms::{
-    derive_form, review, BlankNodeLabels, ChangeSet, FormDescription, FormEdit, FormField,
-    FormOptions, FormValue, RefusalReason, Review, ReviewOptions, SuggestionKind, TermRef,
-    TripleRef, INVALID_VALUE,
+    review, ChangeSet, FormDescription, FormEdit, RefusalReason, ReviewOptions, SuggestionKind, TermRef, TripleRef,
+    INVALID_VALUE,
 };
 use std::collections::BTreeSet;
 
-const PREFIXES: &str = r#"
-  @prefix sh: <http://www.w3.org/ns/shacl#> .
-  @prefix dash: <http://datashapes.org/dash#> .
-  @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-  @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-  @prefix ex: <http://example.org/> .
-"#;
+mod common;
+use common::{
+    apply, edit, field, form, graph, guarded, iri, node, options, rows, set, text, triples,
+};
 
 const SHAPES: &str = r#"
   ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
@@ -31,103 +26,6 @@ const SHAPES: &str = r#"
     sh:property [ sh:path ex:city ; sh:name "City" ; sh:maxCount 1 ] ;
     sh:property [ sh:path ex:geo ; sh:name "Geo" ; dash:composite true ] .
 "#;
-
-fn graph(ttl: &str) -> Graph {
-    Graph::load_dataset(&format!("{PREFIXES}{ttl}"), "trig").unwrap()
-}
-
-fn iri(local: &str) -> TermRef {
-    TermRef::from_term(&node(local))
-}
-
-fn node(local: &str) -> Term {
-    NamedNode::new_unchecked(format!("http://example.org/{local}")).into()
-}
-
-fn text(value: &str) -> TermRef {
-    TermRef {
-        kind: "literal".into(),
-        value: value.into(),
-        datatype: None,
-        language: None,
-    }
-}
-
-fn options() -> FormOptions {
-    FormOptions {
-        blank_nodes: BlankNodeLabels::Source,
-        ..FormOptions::default()
-    }
-}
-
-fn form(data: &Graph, shapes: &Graph) -> FormDescription {
-    derive_form(data, shapes, &node("alice"), &options())
-}
-
-fn field<'a>(form: &'a mut FormDescription, label: &str) -> &'a mut FormField {
-    form.groups
-        .iter_mut()
-        .flat_map(|group| &mut group.fields)
-        .find(|field| field.label == label)
-        .unwrap_or_else(|| panic!("no field {label}"))
-}
-
-fn set(form: &mut FormDescription, label: &str, values: &[TermRef]) {
-    field(form, label).values = values
-        .iter()
-        .map(|term| FormValue {
-            term: term.clone(),
-            nested: None,
-        })
-        .collect();
-}
-
-fn guarded() -> ReviewOptions {
-    ReviewOptions {
-        guard: true,
-        ..ReviewOptions::default()
-    }
-}
-
-/// Reviews `change` applied to the form of ex:alice.
-fn edit(data: &Graph, shapes: &Graph, change: impl FnOnce(&mut FormDescription)) -> Review {
-    let before = form(data, shapes);
-    let mut edited = before.clone();
-    change(&mut edited);
-    let edit = FormEdit {
-        before: Some(before),
-        edited: Some(edited),
-        patch: ChangeSet::default(),
-    };
-    review(data, shapes, &node("alice"), &options(), &edit, &guarded()).unwrap()
-}
-
-fn apply(data: &Graph, update: &str) -> Graph {
-    sparq_engine::update(data, update).unwrap_or_else(|error| panic!("{error}\n{update}"))
-}
-
-/// Every triple of the default graph, blank nodes as `_`.
-fn triples(data: &Graph) -> BTreeSet<String> {
-    rows(data, "SELECT ?s ?p ?o { ?s ?p ?o }")
-}
-
-fn rows(data: &Graph, query: &str) -> BTreeSet<String> {
-    let result = sparq_engine::query(data, query).unwrap();
-    result
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|term| match term {
-                    Some(Term::BlankNode(_)) => "_".to_string(),
-                    Some(term) => term.to_string(),
-                    None => "-".to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect()
-}
 
 const ALICE: &str = r#"
   ex:alice a ex:Person ; ex:name "Alice" ; ex:email "a@example.org" .
@@ -186,15 +84,6 @@ fn no_change_and_refusal_are_told_apart() {
     );
     // The rest of the form is still checked.
     assert_eq!(field(&mut shown, "Name").validation.len(), 1);
-}
-
-#[test]
-fn a_value_the_form_cannot_represent_is_refused_not_dropped() {
-    let shapes = graph(SHAPES);
-    let data = graph(r#"ex:alice a ex:Person ; ex:name "Alice"@en--ltr ."#);
-    let review = edit(&data, &shapes, |form| set(form, "Name", &[text("Alicia")]));
-    assert_eq!(review.refusals[0].reason, RefusalReason::NotAddressable);
-    assert!(review.update.is_none());
 }
 
 #[test]

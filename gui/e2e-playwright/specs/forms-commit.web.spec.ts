@@ -1,12 +1,9 @@
 // Editing journeys over the real in-tab engine: validate, repair, commit, conflicts and working
 // copies. The workspace is seeded with shapes and data by SPARQL UPDATE from the Query tab, and
 // every write is checked by asking the store.
-import type { Locator, Page } from "@playwright/test";
+import type { Locator } from "@playwright/test";
+import { ask, EX, openForm, PREFIXES, runInEditor } from "../support/forms-journey.ts";
 import { webTest as test, webExpect as expect, waitForEngineReady } from "../support/index.ts";
-
-const EX = "http://example.org/";
-const PREFIXES = `PREFIX ex: <${EX}> PREFIX sh: <http://www.w3.org/ns/shacl#>
-PREFIX dash: <http://datashapes.org/dash#> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
 
 // ex:zoe violates the shape from the start; ex:nora is the resource under edit.
 const SEED = `${PREFIXES}
@@ -32,30 +29,6 @@ INSERT DATA {
   _:home ex:city "Oslo" .
   ex:zoe a ex:Staff ; ex:name "Z" .
 }`;
-
-async function runInEditor(page: Page, text: string, kind: "ask" | "update"): Promise<Locator> {
-  await page.locator('[data-tool="query"]').click();
-  await page.locator("#repl-query").fill(text);
-  await page.getByRole("button", { name: "Run query" }).click();
-  const result = page.locator(`[data-result-kind="${kind}"]`);
-  await expect(result).toBeVisible();
-  return result;
-}
-
-async function ask(page: Page, pattern: string, expected: boolean): Promise<void> {
-  const result = await runInEditor(page, `${PREFIXES} ASK { ${pattern} }`, "ask");
-  await expect(result).toContainText(String(expected));
-}
-
-async function openForm(page: Page, focus: string): Promise<Locator> {
-  await page.locator('[data-tool="forms"]').click();
-  const panel = page.locator('[data-tool-panel="forms"]');
-  await panel
-    .locator("[data-form-focus-picker]")
-    .selectOption(JSON.stringify(["iri", `${EX}${focus}`, null, null]));
-  await expect(panel.locator("[data-form-focus]").first()).toHaveText(`${EX}${focus}`);
-  return panel;
-}
 
 const nameOf = (panel: Locator) => panel.getByRole("textbox", { name: "Name", exact: true });
 

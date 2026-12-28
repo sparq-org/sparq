@@ -555,7 +555,10 @@ let g = sparq_shacl::load_turtle_with_base(&text, &format!("file://{path}")).unw
 The node-expression evaluation APIs are available in both feature states.
 `eval_node_expression_result(data, shapes, expr, focus, &scope)` returns
 `Result<Vec<Term>, String>`: an empty vector is a successful empty output, while
-`Err` signals an evaluation failure. The existing `eval_node_expression` and
+`Err` signals an evaluation failure. For many expressions of one shapes graph,
+`NodeExpressions::new(shapes)` parses it once; its `eval(data, expr, focus, &scope)`
+behaves the same, and `with_budget(QueryBudget)` bounds the SPARQL queries of
+expressions you do not trust. The existing `eval_node_expression` and
 `eval_node_expression_with_scope` wrappers return `None` on failure. Output lists
 preserve order and duplicates where the operator does; they are not universally
 deduplicated. Custom expression bodies and SPARQL function calls use the same

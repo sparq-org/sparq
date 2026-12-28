@@ -7,10 +7,11 @@ use crate::TermRef;
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 
 impl TermRef {
     /// The RDF term this reference names, or a message saying why it names none:
-    /// an invalid IRI (term or datatype), blank-node label or language tag,
+    /// an invalid IRI (term or datatype), blank-node label, language tag or direction,
     /// triple-term text that is not exactly one RDF 1.2 triple term, or an
     /// unknown `kind`.
     pub fn to_term(&self) -> Result<Term, String> {
@@ -31,12 +32,28 @@ impl TermRef {
 
     fn to_literal(&self) -> Result<Literal, String> {
         if let Some(language) = &self.language {
-            return Literal::new_language_tagged_literal(&self.value, language)
-                .map_err(|_| format!("{language:?} is not a language tag"));
+            let direction = match self.direction.as_deref() {
+                None => {
+                    return Literal::new_language_tagged_literal(&self.value, language)
+                        .map_err(|_| format!("{language:?} is not a language tag"))
+                }
+                Some("ltr") => BaseDirection::Ltr,
+                Some("rtl") => BaseDirection::Rtl,
+                Some(other) => return Err(format!("{other:?} is not a text direction")),
+            };
+            return Literal::new_directional_language_tagged_literal(
+                &self.value,
+                language,
+                direction,
+            )
+            .map_err(|_| format!("{language:?} is not a language tag"));
+        }
+        if self.direction.is_some() {
+            return Err("A text direction needs a language tag".to_string());
         }
         match self.datatype.as_deref() {
             None => Ok(Literal::new_simple_literal(&self.value)),
-            Some(RDF_LANG_STRING) => Err("This text needs a language tag".to_string()),
+            Some(RDF_LANG_STRING | RDF_DIR_LANG_STRING) => Err("This text needs a language tag".to_string()),
             Some(datatype) => NamedNode::new(datatype)
                 .map(|datatype| Literal::new_typed_literal(&self.value, datatype))
                 .map_err(|_| format!("<{datatype}> is not an absolute datatype IRI")),

@@ -21,7 +21,8 @@ mod report;
 #[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
 mod rule_schedule;
 pub use node_expr::{
-    eval_node_expression, eval_node_expression_result, eval_node_expression_with_scope, Scope,
+    eval_node_expression, eval_node_expression_result, eval_node_expression_with_scope,
+    NodeExpressions, Scope,
 };
 // (sq-d1dw) SHACL-AF rules (`sh:rule`) — OPT-IN behind the `shacl-af`
 // cargo feature so the base validation path carries zero rule code when off.

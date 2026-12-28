@@ -49,7 +49,7 @@ fn collect(
         for nested in field
             .values
             .iter_mut()
-            .filter_map(|value| value.nested.as_deref_mut())
+            .flat_map(|value| value.sub_forms_mut())
         {
             collect(nested, model, nodes, chosen);
         }
@@ -97,7 +97,7 @@ fn place(
         .iter_mut()
         .flat_map(|group| &mut group.fields)
         .flat_map(|field| &mut field.values)
-        .filter_map(|value| value.nested.as_deref_mut())
+        .flat_map(|value| value.sub_forms_mut())
     {
         place(nested, results, suggester);
     }

@@ -4,6 +4,7 @@
 import {
   assertChangeSet,
   assertDescription,
+  subForms,
   termKey,
   type ChangeSet,
   type FormDescription,
@@ -23,6 +24,11 @@ export function isFormDraftGraph(graph: string): boolean {
 
 export function newFormDraftGraph(): string {
   return `${FORM_DRAFT_GRAPH_PREFIX}${crypto.randomUUID()}`;
+}
+
+/** An annotation this draft creates. The host gives it the fields of its shape. */
+export function newAnnotation(): FormDescription {
+  return { focus: newBlankNode(), mode: "edit", shapes: [], groups: [] };
 }
 
 /** A label for a blank node this draft creates. */
@@ -92,6 +98,17 @@ function mapFields(
   };
 }
 
+function mapSubForms(
+  value: FormValue,
+  map: (form: FormDescription) => FormDescription,
+): FormValue {
+  return {
+    ...value,
+    ...(value.nested ? { nested: map(value.nested) } : {}),
+    ...(value.annotations ? { annotations: value.annotations.map(map) } : {}),
+  };
+}
+
 /**
  * A value whose control holds nothing. Clearing a control means "no value", as in other DASH
  * editors, rather than an empty string or an invalid empty IRI.
@@ -99,8 +116,13 @@ function mapFields(
 export function withTerm(value: FormValue | undefined, term: TermRef): FormValue {
   const next: FormValue = { ...value, term };
   delete next.placeholder;
-  // A nested form describes the node it was derived for, not whatever replaces it.
-  if (value && termKey(value.term) !== termKey(term)) delete next.nested;
+  // What describes the old node goes with it. Annotations stay: they are shown at this
+  // value, and the host makes them annotate whatever it is when the form is committed.
+  if (value && termKey(value.term) !== termKey(term)) {
+    delete next.nested;
+    delete next.label;
+    delete next.instance_of;
+  }
   return term.value === "" ? { ...next, placeholder: true } : next;
 }
 
@@ -110,7 +132,7 @@ export function submittable(form: FormDescription): FormDescription {
     ...field,
     values: field.values
       .filter((value) => !value.placeholder)
-      .map((value) => (value.nested ? { ...value, nested: submittable(value.nested) } : value)),
+      .map((value) => mapSubForms(value, submittable)),
   }));
 }
 
@@ -130,12 +152,13 @@ function valueRows(form: FormDescription): string[] {
     .flatMap((group) => group.fields)
     .flatMap((field) => field.values.map((value) => JSON.stringify([
       field.path, termKey(value.term), value.nested ? valueRows(value.nested) : [],
+      (value.annotations ?? []).map((form) => [termKey(form.focus), valueRows(form)]),
     ])))
     .sort();
 }
 
 /**
- * The draft with the validation of a review of it. The review's own values are not taken over:
+ * The draft with the validation, labels and computed values of a review of it. The review's own values are not taken over:
  * a control must not change under the cursor, and rows without a value are only in the draft.
  */
 export function withValidation(draft: FormDescription, reviewed: FormDescription): FormDescription {
@@ -145,27 +168,32 @@ export function withValidation(draft: FormDescription, reviewed: FormDescription
     return {
       ...field,
       validation: other.validation,
+      computed: other.computed,
       values: field.values.map((value) => {
-        const nested = value.nested && other.values
-          .find((candidate) => candidate.nested && termKey(candidate.term) === termKey(value.term))
-          ?.nested;
-        return value.nested && nested
-          ? { ...value, nested: withValidation(value.nested, nested) }
-          : value;
+        const match = other.values.find((candidate) => termKey(candidate.term) === termKey(value.term));
+        if (!match) return value;
+        const forms = subForms(match);
+        return mapSubForms({ ...value, label: match.label }, (form) => {
+          const same = forms.find((candidate) => termKey(candidate.focus) === termKey(form.focus));
+          return same ? withValidation(form, same) : form;
+        });
       }),
     };
   });
-  return { ...merged, validation: reviewed.validation };
+  return { ...merged, label: reviewed.label, validation: reviewed.validation };
 }
 
-/** A created node whose sub-form only the host can derive. */
+/** A created node or annotation whose fields only the host can derive. */
 export function needsRederive(form: FormDescription): boolean {
   return form.groups.flatMap((group) => group.fields).some((field) =>
     field.values.some((value) =>
-      value.nested
-        ? needsRederive(value.nested)
-        : !!field.constraints.node_shape && value.term.kind === "bnode" &&
-          value.term.value.startsWith("new-")));
+      (value.annotations ?? []).some((annotation) => !annotation.shape && isNew(annotation.focus)) ||
+      (!value.nested && !!field.constraints.node_shape && isNew(value.term)) ||
+      subForms(value).some(needsRederive)));
+}
+
+function isNew(term: TermRef): boolean {
+  return term.kind === "bnode" && term.value.startsWith("new-");
 }
 
 export interface PlacedHint {
@@ -174,13 +202,13 @@ export interface PlacedHint {
   label: string | null;
 }
 
-/** Every validation result in the form, including its nested forms. */
+/** Every validation result in the form, including its nested forms and annotations. */
 export function hintsOf(form: FormDescription): PlacedHint[] {
   return [
     ...(form.validation ?? []).map((hint) => ({ hint, label: null })),
     ...form.groups.flatMap((group) => group.fields).flatMap((field) => [
       ...(field.validation ?? []).map((hint) => ({ hint, label: field.label })),
-      ...field.values.flatMap((value) => (value.nested ? hintsOf(value.nested) : [])),
+      ...field.values.flatMap((value) => subForms(value).flatMap(hintsOf)),
     ]),
   ];
 }

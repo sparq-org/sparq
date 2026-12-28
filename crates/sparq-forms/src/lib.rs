@@ -9,6 +9,7 @@
 
 mod cascade;
 mod changes;
+mod decorate;
 mod derive;
 pub mod description;
 pub mod diff;
@@ -24,7 +25,7 @@ pub mod working_copy;
 
 pub use changes::{ChangeSet, TripleRef};
 pub use description::{
-    Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind, Mode, Refusal,
+    ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind, Instantiable, Mode, Refusal,
     RefusalReason, ShapeChoice, ShapeVia, Suggestion, SuggestionKind, TermRef, ValidationHint,
     WidgetChoice,
 };
@@ -45,8 +46,7 @@ use sparq_shacl::ShapesModel;
 pub struct FormOptions {
     /// View (read-only) or edit (the default) — see [`Mode`].
     pub mode: Mode,
-    /// Opaque role echoed into the description (`dash:propertyRole` filtering
-    /// lands with F5, sq-lsp7k.1.5).
+    /// Opaque role echoed into the description.
     pub role: Option<String>,
     /// Explicit node-shape choice: derive against THIS shape (it need not
     /// target the focus node) instead of the first applicable one.
@@ -112,6 +112,7 @@ pub fn derive_form_with_model(
     registry: &WidgetRegistry,
 ) -> FormDescription {
     let mut form = derive_raw(data, shapes, model, focus, opts, registry);
+    decorate::attach(&mut form, data, shapes, model);
     if opts.blank_nodes == BlankNodeLabels::Renamed {
         derive::rename_blank_nodes(&mut form);
     }
@@ -155,6 +156,7 @@ pub fn derive_form_validated(
     registry: &WidgetRegistry,
 ) -> FormDescription {
     let mut form = derive_raw(data, shapes, model, focus, opts, registry);
+    decorate::attach(&mut form, data, shapes, model);
     validate::attach(&mut form, data, shapes, model);
     if opts.blank_nodes == BlankNodeLabels::Renamed {
         derive::rename_blank_nodes(&mut form);

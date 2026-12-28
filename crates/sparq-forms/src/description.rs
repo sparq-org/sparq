@@ -7,7 +7,7 @@
 //! derived so the F6 agent surface can echo edits back).
 
 use crate::changes::ChangeSet;
-use oxrdf::Term;
+use oxrdf::{BaseDirection, Term};
 use serde::{Deserialize, Serialize};
 
 /// Whether the form is being derived for display or for editing.
@@ -27,10 +27,11 @@ pub enum Mode {
 }
 
 /// A reference to an RDF term, structured for JSON consumers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TermRef {
     /// `"iri"`, `"bnode"`, `"literal"` or `"triple"` (RDF 1.2 triple term,
-    /// carried as its N-Triples text until F5 models annotations structurally).
+    /// carried as its N-Triples text; annotations of a value are structured, see
+    /// [`FormValue::annotations`]).
     pub kind: String,
     /// IRI string, blank-node label, literal lexical form, or triple-term text.
     pub value: String,
@@ -40,6 +41,10 @@ pub struct TermRef {
     /// Literal language tag (`rdf:langString`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub language: Option<String>,
+    /// Base direction of a language-tagged literal: `"ltr"` or `"rtl"`
+    /// (`rdf:dirLangString`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub direction: Option<String>,
 }
 
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
@@ -51,14 +56,12 @@ impl TermRef {
             Term::NamedNode(n) => TermRef {
                 kind: "iri".into(),
                 value: n.as_str().to_string(),
-                datatype: None,
-                language: None,
+                ..TermRef::default()
             },
             Term::BlankNode(b) => TermRef {
                 kind: "bnode".into(),
                 value: b.as_str().to_string(),
-                datatype: None,
-                language: None,
+                ..TermRef::default()
             },
             Term::Literal(l) => TermRef {
                 kind: "literal".into(),
@@ -68,13 +71,16 @@ impl TermRef {
                     dt => Some(dt.to_string()),
                 },
                 language: l.language().map(str::to_string),
+                direction: l.direction().map(|direction| match direction {
+                    BaseDirection::Ltr => "ltr".into(),
+                    BaseDirection::Rtl => "rtl".into(),
+                }),
             },
             // RDF 1.2 triple terms (and anything else oxrdf grows): N-Triples text.
             other => TermRef {
                 kind: "triple".into(),
                 value: other.to_string(),
-                datatype: None,
-                language: None,
+                ..TermRef::default()
             },
         }
     }
@@ -226,14 +232,73 @@ pub struct Constraints {
 }
 
 /// One value of a field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FormValue {
     pub term: TermRef,
+    /// What to call a value that is not a literal: see [`FormDescription::label`].
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub label: Option<String>,
     /// Nested sub-form (`sh:node` + `dash:DetailsEditor` recursion), derived
     /// with this value as the focus node, depth-limited by
     /// [`crate::FormOptions::max_depth`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub nested: Option<Box<FormDescription>>,
+    /// RDF 1.2 annotations of the triple that gives the field this value: one form
+    /// per reifier `r rdf:reifies <<( focus predicate value )>>`, with `r` as focus.
+    /// An edit adds one to annotate the value and drops one to remove it; a value
+    /// whose term is replaced takes its annotations with it.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub annotations: Vec<FormDescription>,
+    /// For an edit that creates this value: the class the new node is an instance
+    /// of ([`FormField::instantiable`]). Never set by a derivation, which shows the
+    /// `rdf:type` like any other triple.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub instance_of: Option<TermRef>,
+}
+
+impl FormValue {
+    /// The forms below this value: of the part it is, and of its annotations.
+    pub fn sub_forms(&self) -> impl Iterator<Item = &FormDescription> {
+        self.nested.as_deref().into_iter().chain(&self.annotations)
+    }
+
+    pub fn sub_forms_mut(&mut self) -> impl Iterator<Item = &mut FormDescription> {
+        self.nested
+            .as_deref_mut()
+            .into_iter()
+            .chain(&mut self.annotations)
+    }
+}
+
+/// What `sh:values` computes for a field. Never part of an edit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComputedValues {
+    pub values: Vec<FormValue>,
+    /// Why there are none, when the expression cannot be evaluated.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
+    /// There are more values than `values` lists.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub cut: bool,
+}
+
+/// The classes a new value of a field can be an instance of.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Instantiable {
+    /// The `sh:class` classes and their subclasses in the data graph, without those that are
+    /// `dash:abstract`. Empty when all of them are.
+    pub classes: Vec<ClassChoice>,
+    /// There are more classes than `classes` lists.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub cut: bool,
+}
+
+/// One entry of [`Instantiable`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassChoice {
+    pub class: TermRef,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub label: Option<String>,
 }
 
 /// One SHACL validation result attached to its declared form field.
@@ -308,6 +373,9 @@ pub enum RefusalReason {
     Stale,
     /// The edit changes too many triples.
     TooLarge,
+    /// The edit drops an annotation and no data graph is at hand to tell what else
+    /// its reifier says.
+    Annotation,
 }
 
 /// An edit that was not turned into an update, and why.
@@ -375,7 +443,8 @@ pub struct FormField {
     pub multi: bool,
     /// `false` for view mode, for off-shape (read-only) fields, and for
     /// property shapes declaring `dash:readOnly true` (read-only even in
-    /// edit mode).
+    /// edit mode). A shape with `sh:values` is read-only too, unless it declares
+    /// `dash:readOnly false`: its values are computed, not entered.
     pub editable: bool,
     /// `dash:hidden true` on the property shape: the field still participates
     /// in the data model (values, constraints, diffing) but a renderer should
@@ -391,8 +460,25 @@ pub struct FormField {
     /// sq-lsp7k.1.5
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub default_value: Option<TermRef>,
+    /// `dash:propertyRole` IRI, such as `dash:LabelRole`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub role: Option<String>,
     pub widget: WidgetChoice,
+    /// The asserted values.
     pub values: Vec<FormValue>,
+    /// The values `sh:values` computes, next to the asserted ones.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub computed: Option<ComputedValues>,
+    /// `sh:reifierShape`: the shape an annotation of a value is derived against. A
+    /// renderer offers to annotate values only where there is one.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub annotation_shape: Option<TermRef>,
+    /// `sh:reificationRequired true`: every value needs an annotation.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub annotation_required: bool,
+    /// For a field with `sh:class` in edit mode.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub instantiable: Option<Instantiable>,
     pub constraints: Constraints,
     /// Live SHACL results for this declared, editable field.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -404,9 +490,12 @@ pub struct FormField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormDescription {
     pub focus: TermRef,
+    /// What to call the focus node: its value of a property with `dash:propertyRole
+    /// dash:LabelRole` in a shape that applies to it, or else its `rdfs:label`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub label: Option<String>,
     pub mode: Mode,
-    /// Opaque role passed through from [`crate::FormOptions`] (dash:propertyRole
-    /// filtering is F5, sq-lsp7k.1.5).
+    /// Opaque role passed through from [`crate::FormOptions`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub role: Option<String>,
     /// All applicable node shapes — the renderer's shape switcher.
@@ -439,8 +528,7 @@ mod tests {
             TermRef {
                 kind: "iri".into(),
                 value: "http://example.org/a".into(),
-                datatype: None,
-                language: None
+                ..TermRef::default()
             }
         );
         let b = Term::from(BlankNode::new_unchecked("b7"));

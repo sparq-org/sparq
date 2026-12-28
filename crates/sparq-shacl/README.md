@@ -71,7 +71,7 @@ and call `validate_with_model`; `validate_focus_nodes` re-checks only the nodes 
   by the W3C `sparql/*` sub-suites.
 - **SHACL 1.2 node expressions** — in both feature states,
   `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
-  from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
+  from failures; `NodeExpressions` does the same for many expressions, optionally under a `QueryBudget`. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
   `sparql:encode-for-uri` and its earlier name `sparql:encode` both use `ENCODE_FOR_URI`.
 - **SHACL Advanced Features (opt-in `shacl-af`)** — `sh:TripleRule`, `sh:SPARQLRule`, value rules,
   `sh:expression` and `sh:nodeByExpression`. `apply_rules` and standalone `conforms` use SHACL 1.0

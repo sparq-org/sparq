@@ -11,7 +11,10 @@ const SHAPE_VIA = [
 ] as const;
 export type ShapeVia = (typeof SHAPE_VIA)[number];
 
-export interface TermRef { kind: TermKind; value: string; datatype?: string; language?: string }
+export type TextDirection = "ltr" | "rtl";
+export interface TermRef {
+  kind: TermKind; value: string; datatype?: string; language?: string; direction?: TextDirection;
+}
 export interface ShapeChoice { shape: TermRef; label?: string; via: ShapeVia }
 export interface WidgetChoice {
   editor?: string; viewer?: string; explicit?: boolean; score?: number;
@@ -26,7 +29,11 @@ export interface Constraints {
   node_shape?: TermRef; or?: Constraints[];
 }
 export interface FormValue {
-  term: TermRef; nested?: FormDescription;
+  term: TermRef; label?: string; nested?: FormDescription;
+  /** One form per reifier of the triple that gives the field this value. */
+  annotations?: FormDescription[];
+  /** The class of a node this edit creates. */
+  instance_of?: TermRef;
   /** Client-only: a row with no value yet. Never sent to the host (see form-draft.ts). */
   placeholder?: boolean;
 }
@@ -37,17 +44,21 @@ export interface ValidationHint {
   source_component: string; message: string; value?: TermRef; severity: string;
   suggestions?: Suggestion[];
 }
+export interface ComputedValues { values: FormValue[]; error?: string; cut?: boolean }
+export interface Instantiable { classes: { class: TermRef; label?: string }[]; cut?: boolean }
 export interface FormField {
   property_shape?: TermRef; path: string; inverse?: boolean; label: string; description?: string;
   order?: number; required?: boolean; multi: boolean; editable: boolean; widget: WidgetChoice;
   values: FormValue[]; constraints: Constraints; hidden?: boolean; composite?: boolean;
-  default_value?: TermRef; validation?: ValidationHint[];
+  default_value?: TermRef; validation?: ValidationHint[]; role?: string;
+  computed?: ComputedValues; annotation_shape?: TermRef; annotation_required?: boolean;
+  instantiable?: Instantiable;
 }
 export interface FormGroup {
   kind: GroupKind; group?: TermRef; label?: string; order?: number; fields: FormField[];
 }
 export interface FormDescription {
-  focus: TermRef; mode: FormMode; role?: string; shapes: ShapeChoice[];
+  focus: TermRef; label?: string; mode: FormMode; role?: string; shapes: ShapeChoice[];
   shape?: TermRef; groups: FormGroup[]; validation?: ValidationHint[];
   /** Some values that have a sub-form come without it: there are too many. */
   sub_forms_cut?: boolean;
@@ -61,7 +72,8 @@ function isTermRef(value: unknown): value is TermRef {
     (value.kind === "iri" || value.kind === "bnode" || value.kind === "literal" || value.kind === "triple") &&
     typeof value.value === "string" &&
     (value.datatype === undefined || typeof value.datatype === "string") &&
-    (value.language === undefined || typeof value.language === "string");
+    (value.language === undefined || typeof value.language === "string") &&
+    (value.direction === undefined || value.direction === "ltr" || value.direction === "rtl");
 }
 function invalid(path: string, expectation: string): never {
   throw new Error(`${path} ${expectation}`);
@@ -166,6 +178,21 @@ export function assertChangeSet(value: unknown, path: string): asserts value is 
     });
   }
 }
+function assertValues(values: unknown, path: string): asserts values is FormValue[] {
+  if (!Array.isArray(values)) invalid(path, "must be an array");
+  values.forEach((value, index) => {
+    const valuePath = `${path}[${index}]`;
+    if (!isRecord(value)) invalid(valuePath, "must be an object");
+    assertTerm(value.term, `${valuePath}.term`);
+    assertOptionalString(value.label, `${valuePath}.label`);
+    if (value.nested !== undefined) assertDescription(value.nested, `${valuePath}.nested`);
+    if (value.instance_of !== undefined) assertTerm(value.instance_of, `${valuePath}.instance_of`);
+    if (value.annotations === undefined) return;
+    if (!Array.isArray(value.annotations)) invalid(`${valuePath}.annotations`, "must be an array");
+    value.annotations.forEach((annotation, at) =>
+      assertDescription(annotation, `${valuePath}.annotations[${at}]`));
+  });
+}
 export function assertDescription(value: unknown, path: string): asserts value is FormDescription {
   if (!isRecord(value)) invalid(path, "must be a JSON object");
   assertTerm(value.focus, `${path}.focus`);
@@ -173,6 +200,7 @@ export function assertDescription(value: unknown, path: string): asserts value i
     invalid(`${path}.mode`, 'must be "view" or "edit"');
   }
   assertOptionalString(value.role, `${path}.role`);
+  assertOptionalString(value.label, `${path}.label`);
   if (!Array.isArray(value.shapes)) invalid(`${path}.shapes`, "must be an array");
   value.shapes.forEach((shape, index) => {
     const shapePath = `${path}.shapes[${index}]`;
@@ -214,15 +242,32 @@ export function assertDescription(value: unknown, path: string): asserts value i
       if (typeof field.editable !== "boolean") invalid(`${fieldPath}.editable`, "must be a boolean");
       assertWidget(field.widget, `${fieldPath}.widget`);
       assertConstraints(field.constraints, `${fieldPath}.constraints`);
-      if (!Array.isArray(field.values)) invalid(`${fieldPath}.values`, "must be an array");
-      field.values.forEach((formValue, valueIndex) => {
-        const valuePath = `${fieldPath}.values[${valueIndex}]`;
-        if (!isRecord(formValue)) invalid(valuePath, "must be an object");
-        assertTerm(formValue.term, `${valuePath}.term`);
-        if (formValue.nested !== undefined) {
-          assertDescription(formValue.nested, `${valuePath}.nested`);
-        }
-      });
+      assertValues(field.values, `${fieldPath}.values`);
+      assertOptionalString(field.role, `${fieldPath}.role`);
+      assertOptionalBoolean(field.annotation_required, `${fieldPath}.annotation_required`);
+      if (field.annotation_shape !== undefined) {
+        assertTerm(field.annotation_shape, `${fieldPath}.annotation_shape`);
+      }
+      if (field.computed !== undefined) {
+        const computedPath = `${fieldPath}.computed`;
+        if (!isRecord(field.computed)) invalid(computedPath, "must be an object");
+        assertValues(field.computed.values, `${computedPath}.values`);
+        assertOptionalString(field.computed.error, `${computedPath}.error`);
+        assertOptionalBoolean(field.computed.cut, `${computedPath}.cut`);
+      }
+      if (field.instantiable !== undefined) {
+        const choicesPath = `${fieldPath}.instantiable`;
+        if (!isRecord(field.instantiable)) invalid(choicesPath, "must be an object");
+        assertOptionalBoolean(field.instantiable.cut, `${choicesPath}.cut`);
+        const { classes } = field.instantiable;
+        if (!Array.isArray(classes)) invalid(`${choicesPath}.classes`, "must be an array");
+        classes.forEach((choice, index) => {
+          const choicePath = `${choicesPath}.classes[${index}]`;
+          if (!isRecord(choice)) invalid(choicePath, "must be an object");
+          assertTerm(choice.class, `${choicePath}.class`);
+          assertOptionalString(choice.label, `${choicePath}.label`);
+        });
+      }
     });
   });
 }
@@ -235,7 +280,18 @@ export function parseFormDescription(json: string): FormDescription {
 }
 
 export function termKey(term: TermRef): string {
-  return JSON.stringify([term.kind, term.value, term.datatype ?? null, term.language ?? null]);
+  return JSON.stringify([
+    term.kind, term.value, term.datatype ?? null, term.language ?? null,
+    ...(term.direction ? [term.direction] : []),
+  ]);
+}
+/** `@en`, `@ar--rtl`, or nothing. */
+export function languageTag({ language, direction }: TermRef): string {
+  return language ? `@${language}${direction ? `--${direction}` : ""}` : "";
+}
+/** The forms below a value: of the part it is, and of its annotations. */
+export function subForms(value: FormValue): FormDescription[] {
+  return [...(value.nested ? [value.nested] : []), ...(value.annotations ?? [])];
 }
 export function termLabel(term: TermRef): string {
   if (term.kind !== "iri") return term.value;

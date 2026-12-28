@@ -35,7 +35,7 @@ fn focus() -> Term {
 fn value(term: Term) -> FormValue {
     FormValue {
         term: TermRef::from_term(&term),
-        nested: None,
+        ..Default::default()
     }
 }
 
@@ -129,7 +129,7 @@ fn update_with_greeting(term: TermRef) -> String {
         .flat_map(|group| &mut group.fields)
         .find(|field| field.path == "<http://example.org/greeting>")
         .unwrap();
-    greeting.values = vec![FormValue { term, nested: None }];
+    greeting.values = vec![FormValue { term, ..Default::default() }];
     to_sparql_update(&before, &after)
 }
 
@@ -137,8 +137,8 @@ fn term(kind: &str, value: &str, language: Option<&str>) -> TermRef {
     TermRef {
         kind: kind.into(),
         value: value.into(),
-        datatype: None,
         language: language.map(str::to_string),
+        ..TermRef::default()
     }
 }
 
@@ -326,7 +326,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
             if field.path == "<http://example.org/name>" {
                 field.values = vec![FormValue {
                     term: term("literal", "edited", None),
-                    nested: None,
+                    ..Default::default()
                 }];
             } else if field.path == "<http://example.org/greeting>" {
                 if let Some(bad_path) = bad_path {
@@ -466,7 +466,7 @@ fn invalid_iris_cannot_inject_update_syntax() {
     field.path = bad_path.into();
     field.values = vec![FormValue {
         term: term("literal", "hi", None),
-        nested: None,
+        ..Default::default()
     }];
     let update_text = to_sparql_update(&before, &after);
     assert_eq!(

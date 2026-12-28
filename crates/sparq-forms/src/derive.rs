@@ -2,8 +2,8 @@
 //! [`FormDescription`]. sq-lsp7k.1.1
 
 use crate::description::{
-    Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind, Mode, ShapeChoice,
-    ShapeVia, TermRef, WidgetChoice,
+    ClassChoice, Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind,
+    Instantiable, Mode, ShapeChoice, ShapeVia, TermRef, WidgetChoice,
 };
 use crate::widgets::{WidgetContext, WidgetRegistry};
 use crate::FormOptions;
@@ -16,7 +16,9 @@ use std::collections::HashSet;
 const SH: &str = "http://www.w3.org/ns/shacl#";
 const DASH: &str = "http://datashapes.org/dash#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
+pub(crate) const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
+const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+pub(crate) const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 const RDFS_COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
 
 pub(crate) fn sh(local: &str) -> String {
@@ -28,13 +30,22 @@ pub(crate) fn dash(local: &str) -> String {
 }
 
 /// Nested-recursion guard: (property-shape index, focus term) pairs currently
-/// being derived — re-entry means a shapes-graph cycle over the same value.
+/// being derived — re-entry means a shapes-graph cycle over the same value. An
+/// annotation has no property shape.
 #[derive(Default)]
 struct Visiting {
-    open: HashSet<(usize, Term)>,
+    open: HashSet<(Option<usize>, Term)>,
     /// Sub-forms derived so far, against [`MAX_SUB_FORMS`].
     sub_forms: usize,
     cut: bool,
+}
+
+impl Visiting {
+    /// Whether there is room for one more sub-form; says so in the form if not.
+    fn room(&mut self) -> bool {
+        self.cut |= self.sub_forms == MAX_SUB_FORMS;
+        self.sub_forms < MAX_SUB_FORMS
+    }
 }
 
 /// Parts that link to each other multiply at every level, so depth alone does
@@ -53,43 +64,7 @@ pub(crate) fn applicable(
         if shape.path.is_some() || shape.deactivated {
             continue;
         }
-        let mut via: Option<ShapeVia> = None;
-        for t in &shape.targets {
-            let matched = match t {
-                Target::Node(n) if n == focus => Some(ShapeVia::TargetNode),
-                Target::Class(c) | Target::ImplicitClass(c) if data.is_instance_of(focus, c) => {
-                    Some(ShapeVia::TargetClass)
-                }
-                // sq-vfcxv: predicate targets DO drive applicability —
-                // the focus node is a subject (resp. object) of the predicate in
-                // the data graph — but rank below the class-based rationales.
-                Target::SubjectsOf(p) if !data.objects(focus, p).is_empty() => {
-                    Some(ShapeVia::TargetSubjectsOf)
-                }
-                Target::ObjectsOf(p) if !data.subjects(p, focus).is_empty() => {
-                    Some(ShapeVia::TargetObjectsOf)
-                }
-                // sh:targetWhere / SPARQL-valued targets need a conformance
-                // check (resp. a node-expression evaluation) that sparq-shacl
-                // does not expose publicly — still skipped, see the crate docs.
-                _ => None,
-            };
-            via = stronger(via, matched);
-            if via == Some(ShapeVia::TargetNode) {
-                break; // strongest rationale
-            }
-        }
-        // dash:applicableToClass outranks the predicate targets, so it is still
-        // consulted when only one of those matched. sq-vfcxv
-        if via.is_none_or(|v| via_rank(v) > via_rank(ShapeVia::ApplicableToClass))
-            && shapes
-                .objects(&shape.node, &dash("applicableToClass"))
-                .iter()
-                .any(|c| data.is_instance_of(focus, c))
-        {
-            via = Some(ShapeVia::ApplicableToClass);
-        }
-        if let Some(via) = via {
+        if let Some(via) = target_of(data, shapes, shape, focus) {
             // Strongest rationale first; the FIRST choice becomes the default
             // selected shape.
             let rank = via_rank(via);
@@ -104,6 +79,52 @@ pub(crate) fn applicable(
     // Deterministic switcher order: rationale rank, then the node's text.
     out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// Why `shape` applies to `focus`, if it does.
+pub(crate) fn target_of(
+    data: &GraphView,
+    shapes: &GraphView,
+    shape: &Shape,
+    focus: &Term,
+) -> Option<ShapeVia> {
+    let mut via: Option<ShapeVia> = None;
+    for t in &shape.targets {
+        let matched = match t {
+            Target::Node(n) if n == focus => Some(ShapeVia::TargetNode),
+            Target::Class(c) | Target::ImplicitClass(c) if data.is_instance_of(focus, c) => {
+                Some(ShapeVia::TargetClass)
+            }
+            // sq-vfcxv: predicate targets DO drive applicability —
+            // the focus node is a subject (resp. object) of the predicate in
+            // the data graph — but rank below the class-based rationales.
+            Target::SubjectsOf(p) if !data.objects(focus, p).is_empty() => {
+                Some(ShapeVia::TargetSubjectsOf)
+            }
+            Target::ObjectsOf(p) if !data.subjects(p, focus).is_empty() => {
+                Some(ShapeVia::TargetObjectsOf)
+            }
+            // sh:targetWhere / SPARQL-valued targets need a conformance
+            // check (resp. a node-expression evaluation) that sparq-shacl
+            // does not expose publicly — still skipped, see the crate docs.
+            _ => None,
+        };
+        via = stronger(via, matched);
+        if via == Some(ShapeVia::TargetNode) {
+            break; // strongest rationale
+        }
+    }
+    // dash:applicableToClass outranks the predicate targets, so it is still
+    // consulted when only one of those matched. sq-vfcxv
+    if via.is_none_or(|v| via_rank(v) > via_rank(ShapeVia::ApplicableToClass))
+        && shapes
+            .objects(&shape.node, &dash("applicableToClass"))
+            .iter()
+            .any(|c| data.is_instance_of(focus, c))
+    {
+        via = Some(ShapeVia::ApplicableToClass);
+    }
+    via
 }
 
 /// Switcher strength of a rationale — LOWER sorts first. An explicit node
@@ -192,7 +213,7 @@ fn normalize_validation(
         .iter_mut()
         .flat_map(|group| &mut group.fields)
         .flat_map(|field| &mut field.values)
-        .filter_map(|value| value.nested.as_deref_mut())
+        .flat_map(|value| value.sub_forms_mut())
     {
         normalize_validation(nested, names);
     }
@@ -225,9 +246,18 @@ fn normalize_form(
             }
             for v in &mut f.values {
                 normalize_ref(&mut v.term, names);
-                if let Some(nested) = &mut v.nested {
-                    normalize_form(nested, names);
+                for sub in v.sub_forms_mut() {
+                    normalize_form(sub, names);
                 }
+            }
+            for v in f.computed.iter_mut().flat_map(|computed| &mut computed.values) {
+                normalize_ref(&mut v.term, names);
+            }
+            if let Some(shape) = &mut f.annotation_shape {
+                normalize_ref(shape, names);
+            }
+            for choice in f.instantiable.iter_mut().flat_map(|choices| &mut choices.classes) {
+                normalize_ref(&mut choice.class, names);
             }
         }
     }
@@ -369,7 +399,14 @@ fn derive_inner(
     groups.extend(declared_groups.into_iter().map(|(_, g)| g));
 
     // ---- the implicit read-only "Other properties" group (off-shape triples) ----
-    let other_fields = other_fields(data, shapes, focus, registry, &covered_predicates);
+    let mut other_fields = other_fields(data, shapes, focus, registry, &covered_predicates);
+    for field in &mut other_fields {
+        // Always one predicate, in angle brackets.
+        let path = Path::Predicate(field.path[1..field.path.len() - 1].to_string());
+        annotate(
+            data, shapes, model, focus, opts, registry, &path, depth, visiting, field,
+        );
+    }
     if !other_fields.is_empty() {
         groups.push(FormGroup {
             kind: GroupKind::Other,
@@ -382,6 +419,7 @@ fn derive_inner(
 
     FormDescription {
         focus: TermRef::from_term(focus),
+        label: None,
         mode: opts.mode,
         role: opts.role.clone(),
         shape: selected_idx.map(|i| TermRef::from_term(&model.shapes[i].node)),
@@ -448,10 +486,8 @@ fn build_field(
         .map(|v| {
             let part = node_shape_idx
                 .filter(|_| !matches!(v, Term::Literal(_)) && depth < opts.max_depth);
-            let full = part.is_some() && visiting.sub_forms == MAX_SUB_FORMS;
-            visiting.cut |= full;
-            let nested = match part.filter(|_| !full) {
-                Some(nidx) if visiting.open.insert((prop_idx, v.clone())) => {
+            let nested = match part.filter(|_| visiting.room()) {
+                Some(nidx) if visiting.open.insert((Some(prop_idx), v.clone())) => {
                     visiting.sub_forms += 1;
                     let nested_opts = FormOptions {
                         shape: Some(model.shapes[nidx].node.clone()),
@@ -467,7 +503,7 @@ fn build_field(
                         depth + 1,
                         visiting,
                     );
-                    visiting.open.remove(&(prop_idx, v.clone()));
+                    visiting.open.remove(&(Some(prop_idx), v.clone()));
                     Some(Box::new(sub))
                 }
                 _ => None,
@@ -475,6 +511,7 @@ fn build_field(
             FormValue {
                 term: TermRef::from_term(v),
                 nested,
+                ..Default::default()
             }
         })
         .collect();
@@ -482,13 +519,21 @@ fn build_field(
     // ---- dash presentation flags (additive; absent statements leave the ----
     // ---- description exactly as before). sq-lsp7k.1.5           ----
     let hidden = bool_object(shapes, &prop.node, &dash("hidden"));
-    let read_only = bool_object(shapes, &prop.node, &dash("readOnly"));
+    let read_only = match literal_object(shapes, &prop.node, &dash("readOnly")) {
+        Some(declared) => declared == "true",
+        None => shapes.object(&prop.node, &sh("values")).is_some(),
+    };
+    let editable = opts.mode == Mode::Edit && !read_only;
     let default_value = shapes
         .object(&prop.node, &sh("defaultValue"))
         .map(|t| TermRef::from_term(&t));
 
     let label = field_label(shapes, prop, path);
-    FormField {
+    let reifiers = prop.components.iter().find_map(|c| match c {
+        Component::ReifierShape { shape, required } => Some((*shape, *required)),
+        _ => None,
+    });
+    let mut field = FormField {
         property_shape: Some(TermRef::from_term(&prop.node)),
         path: render_path(path),
         inverse: matches!(path, Path::Inverse(_)),
@@ -500,15 +545,212 @@ fn build_field(
         required: constraints.min_count.is_some_and(|c| c >= 1),
         multi: constraints.max_count != Some(1),
         // dash:readOnly true forces read-only even in edit mode.
-        editable: opts.mode == Mode::Edit && !read_only,
+        editable,
         hidden,
         composite: bool_object(shapes, &prop.node, &dash("composite")),
         default_value,
+        role: iri_object(shapes, &prop.node, &dash("propertyRole")),
         widget,
         values,
+        computed: None,
+        annotation_shape: reifiers.map(|(shape, _)| TermRef::from_term(&model.shapes[shape].node)),
+        annotation_required: reifiers.is_some_and(|(_, required)| required),
+        instantiable: editable.then(|| instantiable(data, shapes, prop)).flatten(),
         constraints,
         validation: Vec::new(),
+    };
+    annotate(
+        data,
+        shapes,
+        model,
+        focus,
+        opts,
+        registry,
+        path,
+        depth,
+        visiting,
+        &mut field,
+    );
+    field
+}
+
+/// Attaches a form for each reifier of the triples that give `field` its values.
+#[allow(clippy::too_many_arguments)] // internal recursion seam, not public API
+fn annotate(
+    data: &GraphView,
+    shapes: &GraphView,
+    model: &ShapesModel,
+    focus: &Term,
+    opts: &FormOptions,
+    registry: &WidgetRegistry,
+    path: &Path,
+    depth: usize,
+    visiting: &mut Visiting,
+    field: &mut FormField,
+) {
+    if depth >= opts.max_depth {
+        return;
     }
+    // An annotation can only be written where its value can.
+    let mode = match crate::diff::writable_predicate(field) {
+        Some(_) => opts.mode,
+        None => Mode::View,
+    };
+    let options = FormOptions {
+        mode,
+        shape: field.annotation_shape.as_ref().map(term_of_ref),
+        ..opts.clone()
+    };
+    for value in &mut field.values {
+        let Ok(term) = value.term.to_term() else {
+            continue;
+        };
+        let triple = match path {
+            Path::Predicate(p) => [focus.clone(), iri(p), term],
+            Path::Inverse(inner) => match &**inner {
+                Path::Predicate(p) => [term, iri(p), focus.clone()],
+                _ => return,
+            },
+            _ => return,
+        };
+        let Some(triple) = crate::changes::triple_from_terms(triple).map(Term::from) else {
+            continue;
+        };
+        let mut reifiers = data.subjects(RDF_REIFIES, &triple);
+        // Blank-node labels differ from parse to parse, so what a reifier says
+        // orders it.
+        reifiers.sort_by_cached_key(|reifier| {
+            let mut said: Vec<String> = data
+                .predicate_objects(reifier)
+                .into_iter()
+                .filter(|(_, object)| !matches!(object, Term::BlankNode(_)))
+                .map(|(predicate, object)| format!("{predicate} {object}"))
+                .collect();
+            said.sort_unstable();
+            let name = match reifier {
+                Term::BlankNode(_) => None,
+                named => Some(named.to_string()),
+            };
+            (name.is_none(), name, said)
+        });
+        for reifier in reifiers {
+            let key = (None, reifier);
+            if visiting.open.contains(&key) || !visiting.room() {
+                continue;
+            }
+            visiting.sub_forms += 1;
+            visiting.open.insert(key.clone());
+            let mut form = derive_inner(
+                data,
+                shapes,
+                model,
+                &key.1,
+                &options,
+                registry,
+                depth + 1,
+                visiting,
+            );
+            visiting.open.remove(&key);
+            hide_reified(&mut form, &TermRef::from_term(&triple));
+            value.annotations.push(form);
+        }
+    }
+}
+
+/// Drops the `rdf:reifies` value that an annotation's place in the form shows.
+/// Any other one stays: that reifier annotates several triples.
+fn hide_reified(form: &mut FormDescription, triple: &TermRef) {
+    let reifies = format!("<{RDF_REIFIES}>");
+    for group in &mut form.groups {
+        for field in &mut group.fields {
+            if field.property_shape.is_none() && field.path == reifies {
+                field.values.retain(|value| value.term != *triple);
+            }
+        }
+        group
+            .fields
+            .retain(|field| field.path != reifies || !field.values.is_empty());
+    }
+    form.groups.retain(|group| !group.fields.is_empty());
+}
+
+const MAX_CLASSES: usize = 200;
+
+/// The concrete classes that satisfy every `sh:class` of a property.
+fn instantiable(data: &GraphView, shapes: &GraphView, prop: &Shape) -> Option<Instantiable> {
+    let mut allowed: Option<Vec<Term>> = None;
+    for component in &prop.components {
+        let roots = match component {
+            Component::Class(class) => std::slice::from_ref(class),
+            Component::ClassIn(classes) => classes,
+            _ => continue,
+        };
+        // Breadth first from the named classes, so a cut list has the general ones.
+        let mut found: Vec<Term> = Vec::new();
+        let mut seen: HashSet<Term> = HashSet::new();
+        let mut queue: std::collections::VecDeque<Term> = roots.iter().cloned().collect();
+        while let Some(class) = queue.pop_front() {
+            if !seen.insert(class.clone()) {
+                continue;
+            }
+            // `sh:class` is checked against the class hierarchy of the data graph.
+            let mut below = data.subjects(RDFS_SUBCLASS_OF, &class);
+            below.sort_by_cached_key(Term::to_string);
+            queue.extend(below);
+            found.push(class);
+        }
+        allowed = Some(match allowed {
+            None => found,
+            Some(so_far) => so_far.into_iter().filter(|c| seen.contains(c)).collect(),
+        });
+    }
+    let mut classes = allowed?;
+    classes.retain(|class| {
+        matches!(class, Term::NamedNode(_))
+            && ![data, shapes]
+                .into_iter()
+                .any(|graph| bool_object(graph, class, &dash("abstract")))
+    });
+    Some(Instantiable {
+        cut: classes.len() > MAX_CLASSES,
+        classes: classes
+            .iter()
+            .take(MAX_CLASSES)
+            .map(|class| ClassChoice {
+                class: TermRef::from_term(class),
+                label: shape_label(shapes, class)
+                    .or_else(|| literal_object(data, class, RDFS_LABEL)),
+            })
+            .collect(),
+    })
+}
+
+/// The paths of the `dash:LabelRole` properties of a node shape, by `sh:order`.
+pub(crate) fn label_paths<'m>(
+    shapes: &GraphView,
+    model: &'m ShapesModel,
+    shape: &Shape,
+) -> Vec<&'m Path> {
+    let mut properties: Vec<(f64, &Path)> = shape
+        .property_children
+        .iter()
+        .map(|&child| &model.shapes[child])
+        .filter(|property| !property.deactivated)
+        .filter(|property| {
+            iri_object(shapes, &property.node, &dash("propertyRole"))
+                .is_some_and(|role| role == dash("LabelRole"))
+        })
+        .filter_map(|property| {
+            let order = order_key(order_of(shapes, &property.node));
+            property.path.as_ref().map(|path| (order, path))
+        })
+        .collect();
+    properties.sort_by(|a, b| a.0.total_cmp(&b.0));
+    properties.into_iter().map(|(_, path)| path).collect()
+}
+
+fn iri(text: &str) -> Term {
+    oxrdf::NamedNode::new_unchecked(text).into()
 }
 
 /// Read-only fields for focus-node predicates no declared field covers.
@@ -565,6 +807,11 @@ fn other_fields(
                 hidden: false,      // presentation flags live on property shapes
                 composite: false,
                 default_value: None, // sq-lsp7k.1.5
+                role: None,
+                computed: None,
+                annotation_shape: None,
+                annotation_required: false,
+                instantiable: None,
                 widget: WidgetChoice {
                     editor: None,
                     viewer: viewer_res.selected.clone(),
@@ -577,7 +824,7 @@ fn other_fields(
                     .iter()
                     .map(|v| FormValue {
                         term: TermRef::from_term(v),
-                        nested: None,
+                        ..Default::default()
                     })
                     .collect(),
                 constraints,

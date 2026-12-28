@@ -60,7 +60,7 @@ fn focus() -> Term {
 fn form_value(term: Term) -> FormValue {
     FormValue {
         term: TermRef::from_term(&term),
-        nested: None,
+        ..Default::default()
     }
 }
 

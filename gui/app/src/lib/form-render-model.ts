@@ -1,5 +1,5 @@
 // [GPT-5.6] sq-lsp7k.1.2 — renderer dispatch over F1's chosen DASH widget IRIs.
-import type { FormField, FormMode, TermRef, WidgetChoice } from "./form-description.js";
+import type { FormField, FormMode, TermRef, TextDirection, WidgetChoice } from "./form-description.js";
 
 export type EditorKind = "text" | "lang-text" | "textarea" | "lang-textarea" | "boolean" |
   "date" | "datetime" | "enum" | "iri-ref" | "nested" | "blank-node";
@@ -55,6 +55,7 @@ export function normalizeBooleanLexical(value: string): "true" | "false" | "" {
 }
 const XSD = "http://www.w3.org/2001/XMLSchema#";
 const RDF_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 export function emptyTermFor(field: FormField, widgetIri = field.widget.editor): TermRef {
   switch (editorKind(widgetIri)) {
     case "iri-ref": return { kind: "iri", value: "" };
@@ -96,5 +97,13 @@ export function withLanguage(term: TermRef, language: string, field: FormField):
   const plain = language === "" && field.constraints.datatype?.includes(`${XSD}string`);
   return plain
     ? { kind: "literal", value: term.value }
-    : { kind: "literal", value: term.value, datatype: RDF_LANG, language };
+    : withDirection({ kind: "literal", value: term.value, language }, language ? term.direction : undefined);
+}
+
+/** `term`, which has a language tag, with a base direction or without one. */
+export function withDirection(term: TermRef, direction: TextDirection | undefined): TermRef {
+  const { value, language } = term;
+  return direction
+    ? { kind: "literal", value, datatype: RDF_DIR_LANG, language, direction }
+    : { kind: "literal", value, datatype: RDF_LANG, language };
 }

@@ -1,10 +1,11 @@
-//! `dash:composite`: deleting the triples of a part that left its whole.
+//! Deleting what belongs to a removed triple: the parts of a `dash:composite`
+//! value, and RDF 1.2 annotations.
 
-use crate::changes::{Changes, MAX_CHANGES};
-use crate::derive::{bool_object, dash, sh};
-use crate::description::FormDescription;
+use crate::changes::{triple_from_terms, Changes, MAX_CHANGES};
+use crate::derive::{bool_object, dash, sh, RDF_REIFIES};
+use crate::description::{FormDescription, FormValue};
 use crate::diff::fields;
-use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
+use oxrdf::{NamedNode, Term, Triple};
 use sparq_shacl::view::GraphView;
 use sparq_shacl::{Path, ShapesModel, Target};
 use std::collections::HashSet;
@@ -12,11 +13,13 @@ use std::collections::HashSet;
 /// `(node, predicate)` of the composite fields a form shows.
 pub(crate) type Composite = HashSet<(Term, NamedNode)>;
 
-/// The removals that follow from `changes`, and notes on parts that were kept.
+/// The removals that follow from `changes`, and notes on nodes that were kept.
 ///
 /// Removing a value of a composite field deletes that value's own triples, and
-/// in turn those of its composite parts. A part that anything else still refers
-/// to is kept: deleting it would break that other reference.
+/// in turn those of its composite parts. Removing any triple removes its RDF 1.2
+/// annotations: the `rdf:reifies` triple of each reifier and, once a reifier
+/// reifies nothing, its own triples. A node that anything else still refers to is
+/// kept: deleting it would break that other reference.
 pub(crate) fn cascade(
     changes: &Changes,
     composite: &Composite,
@@ -24,60 +27,131 @@ pub(crate) fn cascade(
     shapes: &GraphView,
     model: &ShapesModel,
 ) -> (Vec<Triple>, Vec<String>) {
-    let mut queue: Vec<Term> = changes
-        .removed
-        .iter()
-        .filter(|triple| {
-            composite.contains(&(triple.subject.clone().into(), triple.predicate.clone()))
-        })
-        .map(|triple| triple.object.clone())
-        .collect();
-    let mut gone: HashSet<Triple> = changes.removed.iter().cloned().collect();
-    let (mut out, mut notes, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
-    while let Some(part) = queue.pop() {
-        if out.len() > MAX_CHANGES {
+    let mut cascade = Cascade {
+        changes,
+        data,
+        shapes,
+        model,
+        gone: changes.removed.iter().cloned().collect(),
+        pending: changes
+            .removed
+            .iter()
+            .map(|triple| {
+                let field = (triple.subject.clone().into(), triple.predicate.clone());
+                (triple.clone(), composite.contains(&field))
+            })
+            .collect(),
+        out: Vec::new(),
+        kept: Vec::new(),
+    };
+    while let Some((triple, is_part)) = cascade.pending.pop() {
+        if cascade.out.len() > MAX_CHANGES {
             break; // the caller refuses an edit this large
         }
-        let subject: NamedOrBlankNode = match &part {
-            Term::NamedNode(iri) => iri.clone().into(),
-            Term::BlankNode(node) => node.clone().into(),
-            Term::Literal(_) | Term::Triple(_) => continue,
-        };
-        if !seen.insert(part.clone()) {
-            continue;
-        }
-        let referenced = changes.added.iter().any(|triple| triple.object == part)
-            || data
-                .triples(None, None, Some(&part))
-                .into_iter()
-                .filter_map(crate::changes::triple_from_terms)
-                .any(|triple| triple.subject != subject && !gone.contains(&triple));
-        let own: Vec<Triple> = data
-            .triples(Some(&part), None, None)
-            .into_iter()
-            .filter_map(crate::changes::triple_from_terms)
-            .collect();
-        if own.is_empty() {
-            continue;
-        }
-        if referenced {
-            notes.push(format!(
-                "{part} is a part of this resource, but something else still refers to it, \
+        cascade.follow(&triple, is_part);
+    }
+    let notes = cascade
+        .kept
+        .iter()
+        .map(|node| {
+            format!(
+                "{node} loses its place in this resource, but something else still refers to it, \
                  so its own triples are kept"
-            ));
-            continue;
+            )
+        })
+        .collect();
+    (cascade.out, notes)
+}
+
+struct Cascade<'a> {
+    changes: &'a Changes,
+    data: &'a GraphView<'a>,
+    shapes: &'a GraphView<'a>,
+    model: &'a ShapesModel,
+    /// Every triple removed so far.
+    gone: HashSet<Triple>,
+    /// Removed triples whose consequences are still to be followed, and whether
+    /// each led to a composite part.
+    pending: Vec<(Triple, bool)>,
+    out: Vec<Triple>,
+    kept: Vec<Term>,
+}
+
+impl Cascade<'_> {
+    fn remove(&mut self, triple: Triple, is_part: bool) {
+        if self.gone.insert(triple.clone()) {
+            self.out.push(triple.clone());
         }
-        let parts = composite_predicates(&part, data, shapes, model);
-        for triple in own {
-            if parts.contains(&triple.predicate) {
-                queue.push(triple.object.clone());
+        self.pending.push((triple, is_part));
+    }
+
+    fn follow(&mut self, triple: &Triple, is_part: bool) {
+        for reifier in self.data.subjects(RDF_REIFIES, &triple.clone().into()) {
+            let reifies = Term::from(NamedNode::new_unchecked(RDF_REIFIES));
+            if let Some(annotation) =
+                triple_from_terms([reifier, reifies, triple.clone().into()])
+            {
+                if !self.gone.contains(&annotation) {
+                    self.remove(annotation, false);
+                }
             }
-            if gone.insert(triple.clone()) {
-                out.push(triple);
+        }
+        if triple.predicate.as_str() == RDF_REIFIES {
+            let reifier = Term::from(triple.subject.clone());
+            let used = self.changes.added.iter().any(|added| {
+                added.subject == triple.subject && added.predicate == triple.predicate
+            }) || self
+                .own(&reifier)
+                .iter()
+                .any(|own| own.predicate == triple.predicate);
+            if !used {
+                self.delete(&reifier);
             }
+        }
+        // The removed triple may have been the last reference to a node kept so far.
+        if is_part || self.kept.contains(&triple.object) {
+            self.delete(&triple.object);
         }
     }
-    (out, notes)
+
+    /// The triples `node` still has.
+    fn own(&self, node: &Term) -> Vec<Triple> {
+        self.data
+            .triples(Some(node), None, None)
+            .into_iter()
+            .filter_map(triple_from_terms)
+            .filter(|triple| !self.gone.contains(triple))
+            .collect()
+    }
+
+    fn delete(&mut self, node: &Term) {
+        if matches!(node, Term::Literal(_) | Term::Triple(_)) {
+            return;
+        }
+        let own = self.own(node);
+        if own.is_empty() {
+            return;
+        }
+        self.kept.retain(|kept| kept != node);
+        let referenced = self.changes.added.iter().any(|triple| triple.object == *node)
+            || self
+                .data
+                .triples(None, None, Some(node))
+                .into_iter()
+                .filter_map(triple_from_terms)
+                .any(|triple| {
+                    Term::from(triple.subject.clone()) != *node && !self.gone.contains(&triple)
+                });
+        if referenced {
+            self.kept.push(node.clone());
+            return;
+        }
+        let parts = composite_predicates(node, self.data, self.shapes, self.model);
+        for triple in own {
+            let is_part = parts.contains(&triple.predicate);
+            self.remove(triple, is_part);
+        }
+    }
 }
 
 /// Every composite forward field in the form, including its nested forms.
@@ -91,10 +165,11 @@ pub(crate) fn composite_fields(form: &FormDescription, out: &mut Composite) {
             }
         }
     }
-    for value in fields(form).flat_map(|field| &field.values) {
-        if let Some(nested) = &value.nested {
-            composite_fields(nested, out);
-        }
+    for sub in fields(form)
+        .flat_map(|field| &field.values)
+        .flat_map(FormValue::sub_forms)
+    {
+        composite_fields(sub, out);
     }
 }
 

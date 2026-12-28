@@ -59,6 +59,17 @@ assert_eq!(field.widget.editor.as_deref(),
   explicit `dash:editor` / `dash:viewer` overrides and runner-up alternatives.
 - **Nested sub-forms** — `sh:node` values recurse into a nested
   `FormDescription` (`dash:DetailsEditor`), depth-limited and cycle-safe.
+- **Annotations** — each RDF 1.2 reifier of a value (`r rdf:reifies <<( s p v )>>`) is
+  a sub-form of that value, with the fields of `sh:reifierShape`. It can be edited,
+  added and removed; removing a value removes what annotates it.
+- **Computed fields** — `sh:values` node expressions are evaluated under a budget and
+  listed apart from the asserted values, read-only.
+- **Labels** — the property with `dash:propertyRole dash:LabelRole`, or else
+  `rdfs:label`, names the focus node, its parts and the resources it refers to.
+- **Text direction** — `TermRef.direction` carries the base direction of
+  `rdf:dirLangString`, and the language widgets cover both datatypes.
+- **Instantiable classes** — a field with `sh:class` lists the classes a new value can
+  have, without those that are `dash:abstract`.
 - **Constraints carried per field** — counts, datatypes, classes, node kinds,
   `sh:in` enumerations, pattern/length/range bounds, `sh:or` unions — the
   widget-scoring inputs.
@@ -88,8 +99,8 @@ assert_eq!(field.widget.editor.as_deref(),
 - **Pure edit diff** — `FormDiff::between(&before, &after)` reports added and
   removed RDF terms, while `try_sparql_update` renders them as one SPARQL 1.1
   `DELETE`/`INSERT` request (`Ok(None)` when nothing changed). It refuses an
-  edit to a read-only, inverse or non-bare-property-path field or to an existing
-  blank node, which needs `review`, and any term or field path it cannot render safely, such as an
+  edit to a read-only, inverse or non-bare-property-path field, and one to an existing
+  blank node or that drops an annotation, which need `review`, and any term or field path it cannot render safely, such as an
   invalid IRI, blank-node label or language tag. IRIs are validated, never
   escaped; triple terms accept the full RDF 1.2 grammar (e.g. `_:a..b`),
   nested up to 128 levels like sparq-core's N-Triples parser.
@@ -106,7 +117,6 @@ assert_eq!(field.widget.editor.as_deref(),
   deviations are marked *(sparq)* in the `widgets` module docs).
 - `sparq-shacl` — the shapes model + validation engine this crate consumes.
 - Roadmap: F2 GUI renderer (sq-lsp7k.1.2),
-  F5 RDF 1.2 / computed fields (sq-lsp7k.1.5),
   F6 sparq-mcp agent tools (sq-lsp7k.1.6).
 
 ## License

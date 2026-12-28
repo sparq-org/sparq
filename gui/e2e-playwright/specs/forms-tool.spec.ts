@@ -131,4 +131,27 @@ test.describe("forms-tool (desktop persona)", () => {
     await expect(input).toHaveValue("Alicia");
     await expect(panel.locator("[data-form-draft-state]")).toHaveText("No unsaved edits");
   });
+
+  test("an annotation of a value is edited and sent to the native host with it", async ({ page }) => {
+    const panel = page.locator('[data-tool-panel="forms"]');
+    await expect(panel.locator("[data-form-label]")).toHaveText("Alice (label)");
+    await expect(panel.locator("[data-form-computed]")).toContainText("A");
+    const annotation = panel.locator("[data-form-annotation]");
+    await annotation.getByRole("textbox", { name: "Source" }).fill("payslip");
+    await expect(panel.locator("[data-form-draft-state]")).not.toHaveText("Checking…");
+
+    const reviews = (await readIpcLog(page)).filter((entry) => entry.cmd === "review_form");
+    const request = JSON.parse((reviews.at(-1)?.args as { request: string }).request);
+    const [value] = request.edit.edited.groups[0].fields[0].values;
+    expect(value.annotations[0].groups[0].fields[0].values[0].term.value).toBe("payslip");
+    await expect(annotation.getByRole("textbox", { name: "Source" })).toHaveValue("payslip");
+
+    await panel.getByRole("button", { name: "Annotate Workspace name value 1" }).click();
+    await expect(annotation).toHaveCount(2);
+    await panel.locator('[data-form-mode-choice="view"]').click();
+    await panel.locator("[data-form-leave-discard]").click();
+    await expect(annotation).toHaveCount(1);
+    await expect(annotation).toContainText("HR");
+    await expect(panel.locator("[data-remove-annotation], [data-add-annotation]")).toHaveCount(0);
+  });
 });

@@ -2,13 +2,17 @@
 //! sq-wn788
 
 use crate::changes::{render_update, Changes};
+use crate::derive::RDF_REIFIES;
 use crate::field_path::parse_field_path;
-use crate::{FormDescription, FormField, Refusal, RefusalReason, TermRef};
+use crate::{FormDescription, FormField, FormValue, Refusal, RefusalReason, TermRef};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// One value added to or removed from a bare forward-predicate field.
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+/// One value added to or removed from a bare forward-predicate field. An
+/// annotation is a value of `rdf:reifies`, with its reifier as the subject.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldValueDiff {
     /// The field path, always a bare forward predicate such as `<http://example.org/name>`.
@@ -36,7 +40,8 @@ impl FormDiff {
     ///
     /// A mismatched focus node produces an empty diff. Only fields editable in
     /// both descriptions are compared; a newly introduced editable field may
-    /// contribute additions. Inverse, read-only, and complex-path fields are ignored
+    /// contribute additions. The annotations of a removed value are not listed:
+    /// [`crate::review`] removes them. Inverse, read-only, and complex-path fields are ignored
     /// ([`try_sparql_update`] refuses an edit to one instead).
     pub fn between(before: &FormDescription, after: &FormDescription) -> Self {
         let mut diff = Self::default();
@@ -58,7 +63,9 @@ impl FormDiff {
                 value: value.clone(),
                 subject: subject.cloned(),
             };
-            if let Some(predicate) = writable_predicate(after_field) {
+            let before_values = || values_at(before, &after_field.path);
+            let predicate = writable_predicate(after_field);
+            if let Some(predicate) = predicate {
                 let before_values = before
                     .into_iter()
                     .flat_map(fields)
@@ -67,6 +74,12 @@ impl FormDiff {
                 for value in &after_field.values {
                     if !before_values.iter().any(|old| old.term == value.term) {
                         self.added.push(change(&value.term));
+                        self.added
+                            .extend(value.instance_of.as_ref().map(|class| FieldValueDiff {
+                                path: format!("<{RDF_TYPE}>"),
+                                value: class.clone(),
+                                subject: Some(value.term.clone()),
+                            }));
                     }
                 }
                 for value in before_values {
@@ -76,15 +89,34 @@ impl FormDiff {
                 }
             }
             for value in &after_field.values {
+                let prior = before_values().find(|old| old.term == value.term);
                 if let Some(nested) = &value.nested {
-                    let prior = before
-                        .into_iter()
-                        .flat_map(fields)
-                        .filter(|field| field.path == after_field.path)
-                        .flat_map(|field| &field.values)
-                        .find(|old| old.term == value.term)
-                        .and_then(|old| old.nested.as_deref());
+                    let prior = prior.and_then(|old| old.nested.as_deref());
                     self.compare(prior, nested, Some(&value.term));
+                }
+                let annotated = prior.map_or(&[][..], |old| &old.annotations);
+                let reifies = |reifier: &FormDescription| FieldValueDiff {
+                    path: format!("<{RDF_REIFIES}>"),
+                    value: triple_ref(&after.focus, predicate.unwrap_or_default(), &value.term),
+                    subject: Some(reifier.focus.clone()),
+                };
+                for annotation in &value.annotations {
+                    // Found by its reifier alone: it moves along with a replaced value.
+                    let prior = before_values()
+                        .flat_map(|old| &old.annotations)
+                        .find(|old| old.focus == annotation.focus);
+                    self.compare(prior, annotation, Some(&annotation.focus));
+                    if predicate.is_some() && !has_reifier(annotated, annotation) {
+                        self.added.push(reifies(annotation));
+                    }
+                }
+                if predicate.is_some() {
+                    self.removed.extend(
+                        annotated
+                            .iter()
+                            .filter(|old| !has_reifier(&value.annotations, old))
+                            .map(reifies),
+                    );
                 }
             }
         }
@@ -92,6 +124,42 @@ impl FormDiff {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// The values `form` has at `path`.
+fn values_at<'a>(
+    form: Option<&'a FormDescription>,
+    path: &'a str,
+) -> impl Iterator<Item = &'a FormValue> {
+    form.into_iter()
+        .flat_map(fields)
+        .filter(move |field| field.path == path)
+        .flat_map(|field| &field.values)
+}
+
+fn has_reifier(annotations: &[FormDescription], annotation: &FormDescription) -> bool {
+    annotations.iter().any(|other| other.focus == annotation.focus)
+}
+
+/// The triple a value stands for, as a triple term. When the value is no RDF term
+/// the reference is none either, and [`resolve`] refuses it.
+fn triple_ref(subject: &TermRef, predicate: &str, object: &TermRef) -> TermRef {
+    let triple = || {
+        crate::changes::triple_from_terms([
+            subject.to_term()?,
+            NamedNode::new(predicate).map_err(|e| e.to_string())?.into(),
+            object.to_term()?,
+        ])
+        .ok_or_else(|| "A literal cannot be a subject".to_string())
+    };
+    match triple() {
+        Ok(triple) => TermRef::from_term(&triple.into()),
+        Err(message) => TermRef {
+            kind: "triple".into(),
+            value: message,
+            ..TermRef::default()
+        },
     }
 }
 
@@ -153,7 +221,9 @@ pub fn to_sparql_update(before: &FormDescription, after: &FormDescription) -> St
 /// path as derive renders it.
 ///
 /// An edit to a field that no triple of the focus node carries directly (an
-/// inverse, complex-path or read-only field) is refused, not dropped.
+/// inverse, complex-path or read-only field) is refused, not dropped. So is one that
+/// drops an annotation, with its value or alone: what else the reifier says has to go
+/// too, unless it annotates something else, and only the data graph tells.
 ///
 /// SPARQL cannot name an existing blank node, so an edit that touches one that
 /// `before` shows is refused here. [`crate::review`] has the data graph and can
@@ -171,6 +241,9 @@ pub fn try_sparql_update(
     check_paths(before)?;
     check_paths(after)?;
     if let Some(refusal) = unwritable_edits(before, after, false).into_iter().next() {
+        return Err(refusal);
+    }
+    if let Some(refusal) = dropped_annotation(before, after) {
         return Err(refusal);
     }
     let diff = FormDiff::between(before, after);
@@ -200,6 +273,32 @@ pub fn try_sparql_update(
     Ok(Some(render_update(&changes, &HashMap::new(), &[], None)))
 }
 
+/// A refusal when a value of `before` lost an annotation in `after`.
+fn dropped_annotation(before: &FormDescription, after: &FormDescription) -> Option<Refusal> {
+    fields(before).find_map(|field| {
+        field.values.iter().find_map(|old| {
+            let new = values_at(Some(after), &field.path).find(|new| new.term == old.term);
+            let kept = new.map_or(&[][..], |new| &new.annotations);
+            if old.annotations.iter().any(|a| !has_reifier(kept, a)) {
+                return Some(Refusal {
+                    path: Some(field.path.clone()),
+                    subject: Some(before.focus.clone()),
+                    value: Some(old.term.clone()),
+                    ..Refusal::new(
+                        RefusalReason::Annotation,
+                        "Removing an annotation needs the data graph",
+                    )
+                });
+            }
+            let new = new?;
+            old.sub_forms().find_map(|sub| {
+                let same = new.sub_forms().find(|other| other.focus == sub.focus)?;
+                dropped_annotation(sub, same)
+            })
+        })
+    })
+}
+
 /// Every editable forward path must be the exact rendering of a valid SHACL
 /// path: a single IRI (writable) or a complex path (excluded). Any other text is
 /// malformed and fails the whole update, never just its field.
@@ -214,7 +313,7 @@ pub(crate) fn check_paths(form: &FormDescription) -> Result<(), Refusal> {
         for nested in field
             .values
             .iter()
-            .filter_map(|value| value.nested.as_deref())
+            .flat_map(FormValue::sub_forms)
         {
             check_paths(nested)?;
         }
@@ -246,7 +345,14 @@ pub(crate) fn unwritable_edits(
                 .values
                 .iter()
                 .any(|value| !before_values().any(|old| *old == value.term))
-                || before_values().any(|old| !field.values.iter().any(|new| new.term == *old));
+                || before_values().any(|old| !field.values.iter().any(|new| new.term == *old))
+                || values_at(Some(before), &field.path).any(|old| {
+                    let new = field.values.iter().find(|new| new.term == old.term);
+                    new.is_some_and(|new| {
+                        old.annotations.len() != new.annotations.len()
+                            || !old.annotations.iter().all(|a| has_reifier(&new.annotations, a))
+                    })
+                });
             if changed {
                 out.push(Refusal {
                     path: Some(field.path.clone()),
@@ -259,13 +365,18 @@ pub(crate) fn unwritable_edits(
             }
         }
         for value in &field.values {
-            let prior = fields(before)
-                .filter(same_path)
-                .flat_map(|old| &old.values)
-                .find(|old| old.term == value.term)
-                .and_then(|old| old.nested.as_deref());
-            if let (Some(prior), Some(nested)) = (prior, value.nested.as_deref()) {
+            let prior = values_at(Some(before), &field.path).find(|old| old.term == value.term);
+            let nested = prior.and_then(|old| old.nested.as_deref());
+            if let (Some(prior), Some(nested)) = (nested, value.nested.as_deref()) {
                 out.extend(unwritable_edits(prior, nested, strict));
+            }
+            for annotation in &value.annotations {
+                let prior = values_at(Some(before), &field.path)
+                    .flat_map(|old| &old.annotations)
+                    .find(|old| old.focus == annotation.focus);
+                if let Some(prior) = prior {
+                    out.extend(unwritable_edits(prior, annotation, strict));
+                }
             }
         }
     }
@@ -286,7 +397,7 @@ fn blank_labels(form: &FormDescription, out: &mut HashSet<String>) {
     }
     for nested in fields(form)
         .flat_map(|field| &field.values)
-        .filter_map(|value| value.nested.as_deref())
+        .flat_map(FormValue::sub_forms)
     {
         blank_labels(nested, out);
     }
