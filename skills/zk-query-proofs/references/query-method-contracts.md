@@ -901,9 +901,9 @@ For split SELECT plans use `Trace::witness_result` for the proved columns.
 Both `Compiler::verify` and `Compiler::verify_with_issuer_decision` replay the released
 checks on the full answer. [Open issuers](#issuer-policy) require the latter.
 Direct holder binding requires one common key across all issuers. For optional
-`dcterms:created`, use whole-second UTC `xsd:dateTime` with a final `Z`. With no time
-policy, other signed literal datatypes within the opening limits return
-`Unsupported("ACIR creation requires xsd:dateTime")`. Freshness needs a known instant.
+`dcterms:created`, use whole-second UTC `xsd:dateTime` with a final `Z`. Opening a
+Merkle credential refuses other creation datatypes, a missing time zone and any other
+departure from its [proof configuration](../../merkle-credentials/SKILL.md). Freshness needs a known instant.
 Status requires a signed revocation entry, the exact string index `"0"` and
 canonical field words for the root and both paths. A padded zero such as `"00"`
 with matching revocation evidence returns `Unsupported("ACIR padded status index")`.
