@@ -1576,6 +1576,14 @@ fn parse_bidirectional(raw: Option<&str>) -> BidirectionalMode {
     }
 }
 
+/// How long in-flight requests may take to finish once shutdown begins, on the TLS and plain TCP
+/// paths. Long enough for a normal LDP request (incl. a backend SPARQ round-trip), and short enough
+/// to leave time for compaction inside a usual orchestrator grace period. Without a limit, one client
+/// that stops reading a response or sending a body would keep the server from compacting and exiting.
+/// Compaction stays safe after the limit: it queues behind every job already sent to the embedded
+/// actor, and a dropped request leaves at most what a crash would.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Resolve when EITHER Ctrl-C (SIGINT) OR SIGTERM is received, so the server drains gracefully on a
 /// container/orchestrator stop, not just an interactive Ctrl-C. SIGTERM is what a load balancer /
 /// k8s / systemd / Docker sends to ask an instance to stop: handling it means an instance behind an LB
