@@ -1048,8 +1048,7 @@ fn oxterm_to_fragterm(term: &oxrdf::Term) -> FragTerm {
         // A literal's canonical N-Triples form (`"v"`, `"v"@lang`, `"v"^^<dt>`) is its lexical
         // identity in the `FragTerm::Literal` model — keep it verbatim via `Display`.
         oxrdf::Term::Literal(l) => FragTerm::Literal(l.to_string()),
-        // SPARQL-1.2 triple terms cannot appear as a TPF fragment data object; carry the
-        // canonical serialisation so a (degenerate) match still compares exactly.
+        // A triple term is carried in its N-Triples form too, so matches compare exactly.
         other => FragTerm::Literal(other.to_string()),
     }
 }
@@ -2253,7 +2252,8 @@ mod tests {
         // bindings that match nothing cost none.
         rec.inner.requests.lock().unwrap().clear();
         let unrelated = vec![vec![("other".to_string(), p("alice"))]; 5];
-        assert_eq!(brtpf.solutions(&knows_pattern(), &unrelated).unwrap().len(), 4);
+        let rows = brtpf.solutions(&knows_pattern(), &unrelated).unwrap();
+        assert_eq!(rows.len(), 4);
         assert_eq!(*rec.inner.requests.lock().unwrap(), [(0, None)]);
         let any = FragPattern::new(
             PatternTerm::Var("s".into()),

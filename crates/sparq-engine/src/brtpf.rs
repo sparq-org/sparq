@@ -4,8 +4,9 @@
 //!
 //! One solution mapping per line. A mapping is a list of `position=term` pairs separated by
 //! ASCII whitespace, where `position` is `s`, `p` or `o` (or `subject`, `predicate`,
-//! `object`) and `term` is an N-Triples term. Whitespace inside a quoted literal or a
-//! triple term belongs to the term. Line breaks never occur inside a term, because N-Triples escapes them.
+//! `object`) and `term` is an N-Triples term. Whitespace inside a quoted literal or a triple
+//! term belongs to the term. Line breaks never occur inside a term, because N-Triples
+//! escapes them.
 
 use std::fmt::{Display, Write};
 

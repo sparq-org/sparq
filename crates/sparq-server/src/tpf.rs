@@ -444,9 +444,11 @@ pub fn parse_bindings_capped(
                 Some(Position::Subject) => b.subject = parse_term(Some(term), "subject")?,
                 Some(Position::Predicate) => b.predicate = parse_predicate(Some(term))?,
                 Some(Position::Object) => b.object = parse_term(Some(term), "object")?,
-                None => return Err(BindingError::Malformed(ParseError(format!(
+                None => {
+                    return Err(BindingError::Malformed(ParseError(format!(
                     "brTPF binding position must be subject/predicate/object (s/p/o), got '{pos}'"
-                )))),
+                ))))
+                }
             }
         }
         // A mapping that constrains nothing (an all-blank μ₀) does not restrict the fragment;
