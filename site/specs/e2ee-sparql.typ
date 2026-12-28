@@ -559,8 +559,8 @@ SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks ins
 #req("ED-2", ng)[
   Field 8 of a commit that is not a transition commit #must be `sparq-crdt-delta/1`. The commit #must name
   one operation object, or none if it only merges its parents, publishes a snapshot or is the first commit
-  of the branch. A client can check this number before it fetches an operation object. The `dataset` of
-  every envelope and snapshot #must be the IRI formed from
+  of the branch. A client can check this number before it fetches an operation object, and the size of the
+  object while it fetches it (`ED-5`). The `dataset` of every envelope and snapshot #must be the IRI formed from
   `urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:`, the unpadded base64url form of the repository
   identifier, a colon, and the unpadded base64url form of the branch identifier. This IRI #mustnot appear
   in clear in a message to a relay.
@@ -609,9 +609,12 @@ This table shows what protects each part of Alice's delta:
   The client #must skip an operation object that fails a check of @sec-objects. It #must make the checks
   of a block, and of the links in it, as soon as it holds the block with the right digest, and #must skip the object at the
   first failure, without waiting for other blocks. Only the exact number of blocks and the sums in field 4
-  of the nodes are checked when it holds all blocks. Two limits are checked at once: the links seen so far
-  #mustnot name more blocks than the root declares, and no node may declare more octets than the limit for
-  the object. The right read secret for these checks is the one whose digest is in the transition record
+  of the nodes are checked when it holds all blocks. Three limits are checked at once: the links seen so far
+  #mustnot name more blocks than the root declares, no node may declare more octets than the limit for
+  the object, and the padding classes of the root and of the blocks that were found by these links #mustnot
+  add up to more than the limit for the object.
+
+  The right read secret for these checks is the one whose digest is in the transition record
   of the commit's epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that
   opens under another secret is invalid, for that commit identifier only (`BR-6`).
 
@@ -928,7 +931,9 @@ An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more th
 `adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
 a replica identifier that is empty or longer than 64 octets, or a `basis` with more than 4096 entries in
 `clock` or 65536 dots in `cloud`. A commit object or operation
-object has at most 512 blocks; one with more has the same consequence as one that is too long.
+object has at most 512 blocks, whose padding classes add up to at most 8388608 octets. One that exceeds
+either limit has the same consequence as one that is too long, and a sender #mustnot make one. Snapshot
+objects have local limits only (`CORE-4`).
 
 == Suite and key schedule
 
@@ -1032,7 +1037,7 @@ the nodes list them, hold consecutive parts of the plaintext. A receiver #must c
 - the level of the root is at least 1, and that of any other node is one below its parent's;
 - field 4 of every node is the number of plaintext octets below it; and
 - the root of a commit object or operation object has a level of at most 64, and the object is within the
-  fixed limits for its length and number of blocks.
+  fixed limits for its length, its number of blocks and the sum of their padding classes.
 
 A receiver #must accept every other object, apart from local limits (`CORE-4`). The sender #must choose the
 smallest class that is large enough, fill with zero octets, and give positions from 1 to the leaves and then

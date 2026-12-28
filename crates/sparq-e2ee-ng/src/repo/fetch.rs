@@ -109,8 +109,10 @@ fn collect<'a>(
                 missing.push((link.block, digest));
                 continue;
             };
-            links.check(link, block)?;
+            // Before the checks: a block that fails one is what shows the flaw.
             blocks.push(block);
+            links.check(link, block)?;
+            links.count(block, &limits)?;
             if node.level > 1 {
                 nodes.push((digest, block, Some(node.level - 1)));
             } else {
@@ -194,9 +196,9 @@ enum Held {
 /// Everything read from blocks is kept up to one size limit: the blocks, what is
 /// known of commits that are not complete, and the commits that were not taken yet.
 /// The oldest are dropped first and then reported missing again. A complete commit
-/// is kept beside its blocks, so the limit should be at least twice the size of the
-/// largest commit; one whose blocks do not fit is never handed out. The ids and the
-/// secrets are the caller's to bound.
+/// is kept beside its blocks until it is taken, and one whose blocks do not fit is
+/// never handed out: see [`Self::new`] for a limit that is large enough. The ids and
+/// the secrets are the caller's to bound.
 pub struct Inbox {
     repo: RepoId,
     branch: BranchId,
@@ -217,6 +219,11 @@ pub struct Inbox {
 
 impl Inbox {
     /// An inbox for one branch that keeps about `max_bytes`.
+    ///
+    /// That should be at least twice the largest commit. 40 MiB is enough for every
+    /// valid commit: its two objects have at most
+    /// [`MAX_OBJECT_SIZE`](super::MAX_OBJECT_SIZE) each, and the rest is for what is
+    /// kept beside them. A snapshot has no fixed limit and needs room of its own.
     pub fn new(repo: RepoId, branch: BranchId, max_bytes: usize) -> Self {
         Inbox {
             repo,

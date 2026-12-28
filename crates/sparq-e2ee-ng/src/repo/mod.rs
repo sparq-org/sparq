@@ -121,8 +121,8 @@ mod trust;
 
 pub use commit::{
     CommitDraft, CommitHeader, CommitScope, OpenedCommit, Rejection, SealedCommit, DELTA_KIND,
-    EPOCH_TRANSITION_KIND, MAX_OBJECT_BLOCKS, MAX_OPERATIONS, MAX_OPERATION_LEN, MAX_PARENTS,
-    MAX_PUBLISHERS, MAX_RECORD_LEN,
+    EPOCH_TRANSITION_KIND, MAX_OBJECT_BLOCKS, MAX_OBJECT_SIZE, MAX_OPERATIONS, MAX_OPERATION_LEN,
+    MAX_PARENTS, MAX_PUBLISHERS, MAX_RECORD_LEN,
 };
 pub use dag::{ReplayCommit, Repo, RepoLimits, Report, Status};
 pub use fetch::{Inbox, Missing};

@@ -319,6 +319,8 @@ let sealed = draft.seal(&k_read, &publisher)?;
   transition is admitted again.
 - **`Inbox` has one size limit** for blocks, half-read commits and commits that you did
   not take yet. Call `take_ready` after each block. What was dropped is `missing()` again.
+  40 MiB is enough for every valid commit, without its snapshot: its commit object and its
+  operation object have at most `MAX_OBJECT_SIZE` each, counting padding.
 
 ## Gotchas
 

@@ -671,8 +671,21 @@ fn object_limits_are_enforced() {
         Err(Error::LimitExceeded(_))
     ));
 
+    // The padding classes of all blocks, in total.
+    let size = sealed.padded_len();
+    let sized = |max_padded_len| {
+        let limits = ObjectLimits { max_padded_len, ..ObjectLimits::default() };
+        open_object(&k, &c, root, &sealed.blocks, limits)
+    };
+    assert_eq!(size, sealed.blocks.iter().map(|b| b.pad_class).sum::<u64>());
+    assert!(sized(size).is_ok());
+    for max in [size - 1, root.pad_class, root.pad_class - 1] {
+        assert!(matches!(sized(max), Err(Error::LimitExceeded(_))));
+    }
+
     // The same limits hold against a store, before anything is fetched.
-    for limits in [few_blocks, short, shallow] {
+    let small = ObjectLimits { max_padded_len: root.pad_class - 1, ..ObjectLimits::default() };
+    for limits in [few_blocks, short, shallow, small] {
         let mut store = |_: &BlockId| -> Result<Option<BlockEnvelope>, Error> {
             panic!("fetched despite an over-limit root")
         };

@@ -484,23 +484,36 @@ fn an_unreadable_transition_record_invalidates_its_commit() {
 
 const ODD: ObjectId = ObjectId([0xDD; 32]);
 
-/// Seal octets as they are, as a block of [`ODD`] that declares `class`. This
-/// follows the design record, not the crate's own sealing code.
+/// Seal octets as they are, as a block of the operation object [`ODD`] that declares
+/// `class`.
 fn seal_padded(index: u64, count: u64, class: u64, padded: &[u8]) -> BlockEnvelope {
+    seal_padded_in(ObjectKind::Operation, Epoch(0), index, count, class, padded)
+}
+
+/// The same for any kind and epoch. This follows the design record, not the crate's
+/// own sealing code.
+fn seal_padded_in(
+    kind: ObjectKind,
+    epoch: Epoch,
+    index: u64,
+    count: u64,
+    class: u64,
+    padded: &[u8],
+) -> BlockEnvelope {
     let (id, nonce) = (BlockId([index as u8; 32]), [index as u8; 24]);
-    let ok = object_key(&k_read(Epoch(0)), &REPO, &BRANCH, Epoch(0), &ODD);
+    let ok = object_key(&k_read(epoch), &REPO, &BRANCH, epoch, &ODD);
     let key_commitment = block_key_commitment(&ok, &id, index);
     let associated_data = enc_map(vec![
         (1, enc_uint(0)),
         (2, enc_text(SUITE_V0)),
         (3, enc_bytes(&REPO.0)),
         (4, enc_bytes(&BRANCH.0)),
-        (5, enc_uint(0)),
+        (5, enc_uint(epoch.0)),
         (6, enc_bytes(&ODD.0)),
         (7, enc_bytes(&id.0)),
         (8, enc_uint(index)),
         (9, enc_uint(count)),
-        (10, enc_uint(2)),
+        (10, enc_uint(kind as u64)),
         (11, enc_uint(class)),
         (12, enc_bytes(&key_commitment)),
     ]);
@@ -625,6 +638,9 @@ fn taken(what: &str, blocks: Vec<BlockEnvelope>) -> Option<Vec<u8>> {
         let ready = inbox.take_ready();
         assert_eq!(ready.len(), 1, "{what}");
         assert_eq!(ready[0].1.unreadable(), c.open().unreadable(), "{what}");
+        // What was kept says the same.
+        let again = ready[0].0.open(&k_read(Epoch(0)), &c.scope).unwrap();
+        assert_eq!(again.unreadable(), c.open().unreadable(), "{what}");
         arrive.reverse();
     }
     assert_eq!(repo.admit(c.open()).status, Status::Accepted, "{what}");
@@ -788,6 +804,182 @@ fn malformed_operation_objects_are_skipped() {
         }
         assert_eq!(taken(what, blocks), None, "{what}");
     }
+}
+
+/// An object of one leaf with `plaintext`, empty leaves, and a root, whose padding
+/// classes add up to `size`.
+fn of_size(kind: ObjectKind, epoch: Epoch, plaintext: &[u8], size: u64) -> SealedObject {
+    const ROOT: u64 = 4096;
+    let mut classes = Vec::new();
+    let mut rest = size - ROOT;
+    for class in PAD_CLASSES.map(|c| c as u64).into_iter().rev() {
+        classes.extend((0..rest / class).map(|_| class));
+        rest %= class;
+    }
+    assert_eq!(rest, 0);
+    let count = classes.len() as u64 + 1;
+    let seal = |index: u64, class: u64, plaintext: &[u8]| {
+        let padded = pad(plaintext, class as usize, 0);
+        seal_padded_in(kind, epoch, index, count, class, &padded)
+    };
+    let leaf = |(i, class): (usize, &u64)| {
+        let plaintext = if i == 0 { plaintext } else { &[] };
+        seal(i as u64 + 1, *class, plaintext)
+    };
+    let mut blocks: Vec<BlockEnvelope> = classes.iter().enumerate().map(leaf).collect();
+    let links: Vec<Link> = blocks.iter().map(link).collect();
+    let root = node(1, &links, plaintext.len() as u64, &[]);
+    blocks.insert(0, seal(0, ROOT, &root));
+    let object = SealedObject {
+        object_id: ODD,
+        blocks,
+    };
+    assert_eq!(object.padded_len(), size);
+    object
+}
+
+/// Give the commit object or the operation object another size.
+fn resized(c: &Sealed, kind: ObjectKind, size: u64, author: &SecretSigningKey) -> Sealed {
+    let epoch = c.scope.epoch;
+    let (k, ctx) = (k_read(epoch), c.context(kind));
+    let limits = ObjectLimits::default();
+    if kind == ObjectKind::Commit {
+        let mut out = c.clone();
+        let plaintext = c.sealed.commit.open(&k, &ctx, limits).unwrap();
+        out.sealed.commit = of_size(kind, epoch, &plaintext, size);
+        out.opened = OnceCell::new();
+        return out;
+    }
+    let payload = c.sealed.operations[0].open(&k, &ctx, limits).unwrap();
+    let object = of_size(kind, epoch, &payload, size);
+    let mut out = c.edit(|commit| {
+        commit.operations = vec![ObjectRoot(object.merkle_root().unwrap())];
+        commit.sign(author);
+    });
+    out.sealed.operations = vec![object];
+    out
+}
+
+/// What an [`Inbox`] makes of a commit whose blocks arrive like this, and how many of
+/// them it took.
+fn from_inbox(c: &Sealed, blocks: &[Vec<u8>]) -> (OpenedCommit, usize) {
+    let mut inbox = inbox(40 << 20);
+    inbox.want(c.id());
+    for (i, block) in blocks.iter().enumerate() {
+        inbox.add_block(block).unwrap();
+        if let Some((sealed, opened)) = inbox.take_ready().pop() {
+            // What was kept says the same.
+            let again = sealed.open(&k_read(c.scope.epoch), &c.scope).unwrap();
+            assert_eq!(again.rejection(), opened.rejection());
+            assert_eq!(again.unreadable(), opened.unreadable());
+            return (opened, i + 1);
+        }
+    }
+    panic!("nothing was handed out");
+}
+
+/// The limit counts padding, whatever the plaintext. It has the same consequence as
+/// every other limit on the object: the commit or transition is invalid, or the
+/// operation is skipped.
+#[test]
+fn the_size_of_an_object_is_limited() {
+    let too_large = Error::LimitExceeded("object blocks exceed the size limit");
+    let repo = new_repo();
+    let write = Sealed::new(&repo.draft(vec![b"a".to_vec()]).unwrap(), &publisher(0));
+    let start = Sealed::new(&rotation(&repo, &[0]), &admin());
+    let cases = [
+        (&write, ObjectKind::Commit, publisher(0)),
+        (&write, ObjectKind::Operation, publisher(0)),
+        (&start, ObjectKind::Operation, admin()),
+    ];
+    for (c, kind, author) in cases {
+        for (size, fits) in [(MAX_OBJECT_SIZE, true), (MAX_OBJECT_SIZE + 256, false)] {
+            let c = resized(c, kind, size, &author);
+            let mut arrive = blocks(&c);
+            shuffle(&mut arrive, size);
+            let mut results = vec![c.open()];
+            // Once is enough for a valid one: unoptimized cryptography is slow.
+            if !fits || (kind, c.scope.epoch) == (ObjectKind::Operation, Epoch(0)) {
+                results.push(from_inbox(&c, &arrive).0);
+            }
+            for opened in results {
+                let is_transition = opened.transition().is_some();
+                if fits {
+                    assert_eq!((opened.rejection(), opened.unreadable()), (None, None));
+                    assert_eq!(is_transition, author.public() == admin().public());
+                } else if kind == ObjectKind::Operation && author.public() != admin().public() {
+                    assert_eq!(opened.unreadable(), Some(&too_large));
+                } else {
+                    let why = Rejection::Malformed(too_large.clone());
+                    assert_eq!(opened.rejection(), Some(&why));
+                }
+                let status = new_repo().admit(opened.clone()).status;
+                let counts = opened.rejection().is_none();
+                assert_eq!(status == Status::Accepted, counts, "{status:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_object_may_be_larger() {
+    let size = MAX_OBJECT_SIZE + 256;
+    let object = of_size(ObjectKind::Snapshot, Epoch(0), b"s", size);
+    let ctx = Sealed::new(&new_repo().draft(vec![]).unwrap(), &publisher(0));
+    let ctx = ctx.context(ObjectKind::Snapshot);
+    let opened = object.open(&k_read(Epoch(0)), &ctx, ObjectLimits::default());
+    assert_eq!(opened.unwrap(), b"s");
+}
+
+/// The verdict is there as soon as the blocks at hand are too large together, and is
+/// the same for every order.
+#[test]
+fn an_object_that_is_too_large_is_refused_before_all_of_it_is_here() {
+    let draft = new_repo().draft(vec![b"a".to_vec()]).unwrap();
+    let c = Sealed::new(&draft, &publisher(0));
+    // A root and three leaves of 4 MiB: any two of them are too much.
+    let size = (12 << 20) + 4096;
+    let c = resized(&c, ObjectKind::Operation, size, &publisher(0));
+    let first: Vec<Vec<u8>> = c.sealed.commit.blocks.iter().map(|b| b.encode()).collect();
+    let object = &c.sealed.operations[0].blocks;
+    for order in [
+        [0, 1, 2, 3],
+        [0, 3, 2, 1],
+        [0, 2, 1, 3],
+        [1, 2, 0, 3],
+        [3, 0, 1, 2],
+    ] {
+        let mut arrive = first.clone();
+        arrive.extend(order.map(|i| object[i].encode()));
+        let (opened, used) = from_inbox(&c, &arrive);
+        assert_eq!(used, first.len() + 3, "{order:?}");
+        assert!(opened.unreadable().is_some());
+        assert_eq!(opened.unreadable(), c.open().unreadable());
+    }
+}
+
+/// 40 MiB hold every valid commit twice, as the documentation of [`Inbox::new`] says.
+#[test]
+fn an_inbox_has_room_for_the_largest_commit() {
+    let repo = new_repo();
+    let payload = vec![b'x'; MAX_OPERATION_LEN];
+    let c = Sealed::new(&repo.draft(vec![payload]).unwrap(), &publisher(0));
+    let c = c.edit(|commit| {
+        commit.parents = (0..MAX_PARENTS).map(wide).collect();
+        commit.sign(&publisher(0));
+    });
+    let c = resized(&c, ObjectKind::Operation, MAX_OBJECT_SIZE, &publisher(0));
+    let c = resized(&c, ObjectKind::Commit, MAX_OBJECT_SIZE, &publisher(0));
+
+    let waits = &sharing_an_operation(1, 0, b"y")[0];
+    let mut inbox = inbox(40 << 20);
+    for commit in [waits, &c] {
+        inbox.want(commit.id());
+        add(&mut inbox, &commit.sealed.commit);
+    }
+    add(&mut inbox, &c.sealed.operations[0]);
+    assert_eq!(dropped(&inbox), 0, "the older one is still there");
+    assert_eq!(inbox.take_ready().len(), 1);
 }
 
 /// A delta commit names at most one operation object and a transition exactly one.
@@ -3576,6 +3768,7 @@ fn the_spec_has_the_same_fixed_limits() {
         format!("{MAX_OPERATIONS} operation object or {MAX_PUBLISHERS} publishers"),
         format!("skipped (`ED-5`) if it is longer than {MAX_OPERATION_LEN} octets"),
         format!("has at most {MAX_OBJECT_BLOCKS} blocks"),
+        format!("add up to at most {MAX_OBJECT_SIZE} octets"),
         format!("The content token is `{DELTA_KIND}`, or `{EPOCH_TRANSITION_KIND}`"),
         "`urn:jeswr:w3id:e2ee-ng:draft:2026-07 epoch-topic v0` followed by the topic".into(),
     ] {

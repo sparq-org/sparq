@@ -52,6 +52,13 @@ pub const MAX_OPERATION_LEN: usize = 1024 * 1024;
 /// consequences as too many bytes.
 pub const MAX_OBJECT_BLOCKS: u64 = 512;
 
+/// The most bytes that the blocks of a commit object or an operation object may have
+/// together, counting the padding class of each. Exceeding it has the same
+/// consequences as too many blocks. The number of blocks alone would allow a few
+/// bytes of plaintext to take up two gibibytes. Snapshot objects have local limits
+/// only.
+pub const MAX_OBJECT_SIZE: u64 = 8 * 1024 * 1024;
+
 /// How the two records and the blocks are decoded. Spelled out, so that a change to
 /// `Limits::default` cannot change which commits are valid. The bounds on map
 /// entries and nesting concern extension fields, which decoders ignore.
@@ -63,6 +70,7 @@ pub(super) const RECORD_LIMITS: Limits = Limits {
 };
 const RECORD_OBJECT: ObjectLimits = ObjectLimits {
     max_blocks: MAX_OBJECT_BLOCKS,
+    max_padded_len: MAX_OBJECT_SIZE,
     max_plaintext_len: MAX_RECORD_LEN,
     max_level: 64,
     cbor: RECORD_LIMITS,
@@ -214,10 +222,11 @@ impl CommitDraft {
                 plaintext,
             )
         };
+        let bounded = |kind, plaintext: &[u8]| seal(kind, plaintext).and_then(check_sealed);
         let operations = self
             .payloads
             .iter()
-            .map(|p| seal(ObjectKind::Operation, p))
+            .map(|p| bounded(ObjectKind::Operation, p))
             .collect::<Result<Vec<_>>>()?;
         let snapshot = self
             .snapshot
@@ -241,13 +250,22 @@ impl CommitDraft {
         if encoded.len() > MAX_RECORD_LEN {
             return Err(Error::LimitExceeded("commit record too large"));
         }
-        let commit = seal(ObjectKind::Commit, &encoded)?;
+        let commit = bounded(ObjectKind::Commit, &encoded)?;
         Ok(SealedCommit {
             commit,
             operations,
             snapshot,
         })
     }
+}
+
+/// Refuse a commit or operation object with more blocks or bytes than readers accept,
+/// whatever the layout it was sealed with.
+fn check_sealed(object: SealedObject) -> Result<SealedObject> {
+    if object.blocks.len() as u64 > MAX_OBJECT_BLOCKS || object.padded_len() > MAX_OBJECT_SIZE {
+        return Err(Error::LimitExceeded("sealed object too large"));
+    }
+    Ok(object)
 }
 
 fn root_of(object: &SealedObject) -> Result<ObjectRoot> {
@@ -622,5 +640,39 @@ impl OpenedCommit {
             }
         }
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{seal_object_with, ObjectLayout};
+
+    /// The layout used today cannot get there, so this seals with others.
+    #[test]
+    fn an_object_that_readers_refuse_is_not_sealed() {
+        let scope = CommitScope {
+            repo: RepoId([1; 32]),
+            branch: BranchId([2; 32]),
+            epoch: Epoch(0),
+        };
+        let sealed = |len: usize, chunk_size| {
+            let ctx = scope.context(ObjectKind::Operation);
+            let (k, id) = (Secret32([3; 32]), ObjectId([4; 32]));
+            let layout = ObjectLayout {
+                chunk_size,
+                arity: 1024,
+            };
+            seal_object_with(&k, &ctx, &id, &vec![0; len], layout).unwrap()
+        };
+        // With the root, 512 blocks and one more.
+        assert!(check_sealed(sealed(511, 1)).is_ok());
+        assert!(check_sealed(sealed(512, 1)).is_err());
+        // Leaves that just do not fit the class below 1 MiB.
+        let chunk = (1 << 18) - 3;
+        let seven = sealed(7 * chunk, chunk);
+        assert_eq!(seven.padded_len(), (7 << 20) + 1024);
+        assert!(check_sealed(seven).is_ok());
+        assert!(check_sealed(sealed(8 * chunk, chunk)).is_err());
     }
 }
