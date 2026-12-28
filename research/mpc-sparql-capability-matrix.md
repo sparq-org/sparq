@@ -167,8 +167,9 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   `dealer()` is a stand-in. **Design + code seam landed** (bead **sq-yyro**:
   `research/mpc-distributed-randomness-design.md` + the `randomness` module —
   `DistributedRandomness` / `RandomnessModel`, current dealer reports
-  `TrustedDealerSim`, `deployable() == false`); the PRSS/coin-toss/VSS **impl** is
-  follow-on beads behind the seam (still OPEN).
+  `TrustedDealerSim`, `deployable() == false`). The PRSS generator has landed behind the seam
+  (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`); mask generation
+  by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are still OPEN.
 
 ### 1.3 The two-regime split (load-bearing; from architecture convention #4)
 
@@ -303,7 +304,7 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 |---|---|---|---|
 | SH, HM, any N | **BUILT** | equality-to-zero: `d=a−b`, mask `m=d·r`, open `m`; `m==0 ⇔ equal`. 1 mult + 1 open. Leaks only the match bit. | `secure_equal` (`join.rs:411`) |
 | Mal, HM, over-provisioned N | KNOWN→partial | same with checked open; full malicious needs IT-MAC | `reconstruct_degree` checks the 2t open where redundancy exists |
-| Mal, HM, **minimal N=2t+1** | **OPEN (the one real hole)** | **IT-MAC** on the degree-2t product (NOT RS redundancy — there is none at degree 2t when n=2t+1) | documented gap; seam **sq-6d6g**. Per coZK eprint 2025/1026 this is also a *confidentiality* hole, not just correctness |
+| Mal, HM, **minimal N=2t+1** | partial → KNOWN | **IT-MAC** on the degree-2t product (NOT RS redundancy — there is none at degree 2t when n=2t+1) | the default join has the gap (seam **sq-6d6g**); the IT-MAC twin `auth_join` closes it in the trusted-dealer model, and no backend advertises it. Per coZK eprint 2025/1026 this is also a *confidentiality* hole, not just correctness |
 | any, DM | KNOWN | SPDZ equality (MAC-checked) | no backend |
 
 #### Inner JOIN (hidden key) / cross-credential hidden join
@@ -350,7 +351,7 @@ shaped WAN slowdown awaits the netem/EC2 run (`netprofiles.rs::wan()` + sq-hoaj)
 | disclosed operands | **BUILT (crypto-free)** | verifier recomputes the comparison | `operator_descriptor(Comparison)` honestly reports "no in-crypto guarantee" (`shamir.rs:250`) |
 | SH, HM, hidden | **[RECONCILED 2026-06-16] BUILT** | **edaBits** (Crypto'20) for mixed arith/Boolean; **Rabbit** (eprint 2021/119) ~constant-round less-than; **DGK / bit-decomposition** for the classic O(log p)-bit route; constant-round (DGK-style) wins on **WAN**, bit-decomposition is fine on **LAN** | **BUILT** — `compare.rs::secure_greater_than`/`secure_threshold` (bit-decomposition over secret shares, consuming the landed `degree_reduce`), opening **only the verdict bit** (`open_verdict`); bead **sq-rrz4 CLOSED** |
 | SH, HM, **threshold over a secret-shared SUM** | **[2026-06-16] BUILT; [2026-06-18] WIDENED** | Rabbit-style full-field bit-decomposition (eprint 2021/119) of the *existing* sum sharing + in-protocol range proof + a random-bit sub-protocol so no party knows the mask | **BUILT** — `compare.rs::disclose_threshold_verdict` bit-decomposes the sum **in-MPC** (no `reconstruct(sum)`; `sq-g7t5`). **[sq-bgsn]** the production path is the Rabbit-style `secure_bit_decompose_rabbit`: full-field mask, open only `c = (sum + r) mod p`, recover the sum through the modular wrap — **no slack, full `< 2^60` magnitude** (up from `< 2^20`). In-protocol range proof fail-closed (`sq-nx0s`); square-protocol mask so no party knows `r` (`sq-mnv5`). Semi-honest only |
-| Mal, HM, hidden | partial → KNOWN | same comparator with IT-MAC-checked opens | the comparator is BUILT semi-honest; malicious hardening rides the IT-MAC line (`sq-km34.*`, in flight) |
+| Mal, HM, hidden | partial → KNOWN | same comparator with IT-MAC-checked opens | the comparator is BUILT semi-honest, with an IT-MAC twin (`auth_compare`) in the trusted-dealer model; no backend advertises it |
 
 **[RECONCILED 2026-06-16] This was named "the single most-requested missing primitive"; it is
 now BUILT** — the £100k verdict's `>` can keep the sum secret (open only the boolean), and the
@@ -373,9 +374,11 @@ full-field** decomposition (`secure_bit_decompose_rabbit`, eprint 2021/119) — 
 added, only the (near-)uniform `c = (sum + r) mod p` is opened, and the sum is recovered EXACTLY
 through the modular wrap (`sum = c − r + w·p`, `w = 1{c < r}` from a public-vs-shared `LTBits`), so
 there is no value/mask slack and the bound is the full `< 2^RABBIT_VALUE_BITS = 2^60` (up from the
-masked-open `< 2^20`). The **malicious twin** `auth_disclose` still uses the lower-magnitude
-masked-open path; its Rabbit upgrade is the remaining follow-up. (b) **malicious security** — thread
-IT-MACs (`sq-km34.*`) through the decomposition/comparison chain and MAC-check the verdict before open.
+masked-open `< 2^20`). The IT-MAC twin `auth_disclose` uses the same Rabbit construction since
+`sq-km34.6`. (b) **malicious security** — partly closed: the IT-MAC twins `auth_compare` and
+`auth_disclose` verify both operands of every multiplication and every opened value before opening it,
+in the trusted-dealer model and without external review
+([`mpc-malicious-security-design.md`](./mpc-malicious-security-design.md) §2.5).
 
 #### MIN / MAX
 
@@ -457,11 +460,16 @@ The directive asks the cost of hardening each operator. Per primitive:
 | P4 mult / P5 comparison | Goyal–Song "malicious comes free in honest majority" (eprint 2020/134) — **~no online overhead at HM** | Beaver triples + MAC-check — preprocessing dominates |
 | P6 sort | inherits comparator + checked opens | inherits |
 
-**Headline:** at **honest majority**, malicious security is **close to free** (Goyal–Song /
-Goyal–Song–Liu) for the arithmetic operators *once the primitives exist* — and
+**Headline:** at **honest majority**, malicious security is **close to free** in the literature
+(Goyal–Song / Goyal–Song–Liu) for the arithmetic operators *once the primitives exist* — and
 **[RECONCILED 2026-06-16] those primitives (P4 `degree_reduce`/P5 comparator) now exist**, so
-this lift is now realisable rather than hypothetical; the IT-MAC machinery that delivers it is
-in flight (`authenticated.rs`, `sq-km34.1` CLOSED + `sq-km34.2–.9` OPEN). The cost is in the
+this lift is now realisable rather than hypothetical. **[RECONCILED 2026-12-24]** The IT-MAC
+machinery is built for the comparison and the threshold disclosure, in the trusted-dealer model
+(`shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`), and for the equality join
+(`auth_join.rs`); the registry wiring remains (`sq-km34.*`). The IT-MAC route built here adds
+five rounds per check (one check for each fixed number of join pairs) and is not close to free in
+bytes: see `mpc-malicious-security-design.md` §5 and the
+`experimental-tamper-evident` cells of `bench::run_matrix`. The cost is in the
 checked-open machinery (BUILT for degree-`t`/`2t`-with-redundancy) plus an IT-MAC for the one
 no-redundancy cell. At **dishonest majority** there is NO free lunch: every malicious cell
 pays the SPDZ preprocessing tax (Beaver triples + MACs), and — critically — **no published
@@ -663,16 +671,19 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
 5. **IT-MAC for the degree-2t equality open at minimal N=2t+1.** Promotes `secure_equal` from
    semi-honest-only to detect/abort at minimal N; also closes the coZK-2025/1026 confidentiality
    interaction. **[RECONCILED 2026-06-16] Now beaded and IN FLIGHT:** the authenticated-sharing
-   foundation (`authenticated.rs`, **`sq-km34.1` CLOSED**) has landed; the remaining IT-MAC work
-   (MAC-carrying mult, batched MAC-check, malicious equality/comparison, registry wiring,
-   adversarial catch-tests, the bench AXIS-1 lift) is decomposed into **`sq-km34.2–.9` (OPEN)**.
+   foundation (`authenticated.rs`, **`sq-km34.1` CLOSED**) has landed, and the work is decomposed
+   into **`sq-km34.2–.9`**. **[RECONCILED 2026-12-24]** The MAC-carrying multiplication, the
+   batched MAC check that verifies every gate, the checked comparison, threshold disclosure and
+   equality join, and their tamper tests are built, in the trusted-dealer model. The registry
+   wiring remains.
 6. **Distributed randomness (PRSS / dealer-less VSS).** Replace the single-dealer simulation so
    masks/correlated randomness are jointly generated — prerequisite for any real federation and
    for P4/P5 correlated randomness. **Design + seam DONE** (bead **sq-yyro**:
    `research/mpc-distributed-randomness-design.md` + the `randomness` module seam —
    PRSS-vs-coin-toss decision, dealer-less VSS, the `r = 0` threat; current dealer labelled
-   `RandomnessModel::TrustedDealerSim`). The PRSS/coin-toss/VSS **implementation** is follow-on
-   beads behind the `DistributedRandomness` trait (OPEN).
+   `RandomnessModel::TrustedDealerSim`). The PRSS generator is built behind the
+   `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup). Mask generation
+   by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are OPEN.
 7. **Network transport + round/byte instrumentation (tier-1 modelled, tier-2/3 real).** Make
    the round-count/comm cost — the dominant real-world cost — observable; prerequisite for ANY
    per-config performance verdict. **DONE (CLOSED):** tier-1 modelled counters
