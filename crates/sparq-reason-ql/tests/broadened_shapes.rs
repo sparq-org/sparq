@@ -450,12 +450,51 @@ mod gated {
         ]);
         for shared in ["_:n", "?n"] {
             let query = q(&format!("{PRE} SELECT ?x WHERE {{ ?x :p {shared} . {shared} :r ?y }}"));
-            let rewritten = rewrite(&query, &t).unwrap();
-            assert!(answers(&rewritten.query, &data).is_empty(), "{shared}");
+            for rewritten in [rewrite(&query, &t), rewrite_production(&query, &t)] {
+                assert!(answers(&rewritten.unwrap().query, &data).is_empty(), "{shared}");
+            }
         }
         let unshared = q(&format!("{PRE} SELECT ?x WHERE {{ ?x :p _:n }}"));
-        let rewritten = rewrite(&unshared, &t).unwrap();
-        assert_eq!(answers(&rewritten.query, &data), BTreeSet::from([vec![iri("a")]]));
+        for rewritten in [rewrite(&unshared, &t), rewrite_production(&unshared, &t)] {
+            let found = answers(&rewritten.unwrap().query, &data);
+            assert_eq!(found, BTreeSet::from([vec![iri("a")]]));
+        }
+    }
+
+    /// The names that the rewriting gives to unnamed terms avoid those of the query.
+    #[test]
+    fn a_query_variable_can_look_like_a_generated_one() {
+        let data = abox(&[
+            &format!("{} {} {} .", iri("a"), iri("p"), iri("b")),
+            &format!("{} {} {} .", iri("a"), iri("r"), iri("c")),
+        ]);
+        let query = q(&format!("{PRE} SELECT ?__ql0 WHERE {{ ?x :p _:n ; :r ?__ql0 }}"));
+        for rewritten in [rewrite(&query, &tbox(&[])), rewrite_production(&query, &tbox(&[]))] {
+            let found = answers(&rewritten.unwrap().query, &data);
+            assert_eq!(found, BTreeSet::from([vec![iri("c")]]));
+        }
+    }
+
+    /// A step of the rewriting can also make an unnamed term shared.
+    #[test]
+    fn an_unnamed_term_that_becomes_shared_is_a_join() {
+        let t = tbox(&[
+            "_:e0 <http://www.w3.org/2002/07/owl#onProperty> <http://example.org/test#p0> .",
+            "_:e0 <http://www.w3.org/2002/07/owl#someValuesFrom> \
+             <http://www.w3.org/2002/07/owl#Thing> .",
+            "_:e1 <http://www.w3.org/2002/07/owl#onProperty> <http://example.org/test#p1> .",
+            "_:e1 <http://www.w3.org/2002/07/owl#someValuesFrom> \
+             <http://www.w3.org/2002/07/owl#Thing> .",
+            "_:e0 <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:e1 .",
+            "_:e1 <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://example.org/test#A> .",
+            "<http://example.org/test#p1> <http://www.w3.org/2000/01/rdf-schema#range> \
+             <http://example.org/test#A> .",
+        ]);
+        let data = abox(&[&format!("{} {} {} .", iri("i1"), iri("p0"), iri("i2"))]);
+        let query = q(&format!("{PRE} SELECT ?v WHERE {{ ?v :p0 ?u . ?w a :A . ?w :p1 ?u }}"));
+        for rewritten in [rewrite(&query, &t), rewrite_production(&query, &t)] {
+            assert!(answers(&rewritten.unwrap().query, &data).is_empty());
+        }
     }
 
     #[test]

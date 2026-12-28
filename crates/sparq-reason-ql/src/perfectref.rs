@@ -163,7 +163,7 @@ fn is_bound_var(cq: &Cq, name: &str) -> bool {
 /// A term position is "_-eligible" (may be consumed by an existential-introducing inclusion) iff
 /// it is an `Unbound`, OR a `Var` that is neither distinguished nor shared (so it is morally a
 /// `_`). Constants and literals are never eligible. sq-pbz04.3.1: `Literal` added.
-fn underscore_eligible(cq: &Cq, t: &Term) -> bool {
+pub(crate) fn underscore_eligible(cq: &Cq, t: &Term) -> bool {
     match t {
         // A blank node of the query is an `_` too, and may be shared.
         Term::Unbound(_) => {

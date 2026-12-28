@@ -252,6 +252,7 @@ fn built_in_entities_keep_their_meaning() {
         ":r rdfs:subPropertyOf owl:topObjectProperty .",
         ":s rdfs:subPropertyOf owl:bottomObjectProperty .",
         ":A owl:disjointWith owl:Nothing .",
+        ":s owl:propertyDisjointWith :t . :a :s 1, \"x\" ; :t \"01\" . :b :t 1 .",
     ] {
         let verdict = check_consistency(&ttl(&format!("{satisfied} {data}")));
         assert_eq!(verdict, QlConsistency::Consistent, "{satisfied}");
@@ -269,6 +270,12 @@ fn built_in_entities_keep_their_meaning() {
         "owl:topObjectProperty rdfs:domain :C .",
         ":s owl:inverseOf owl:topObjectProperty .",
         "owl:topObjectProperty owl:propertyDisjointWith owl:topObjectProperty .",
+        // These say something about an individual or a value that no query looks at.
+        ":a a [ owl:onProperty :r ; owl:someValuesFrom owl:Nothing ] .",
+        "_:e owl:onProperty :s ; owl:someValuesFrom owl:Thing ; rdfs:subClassOf owl:Nothing . :c a _:e .",
+        ":s rdfs:range <http://www.w3.org/2001/XMLSchema#integer> . :a :s \"x\" .",
+        ":s rdfs:range rdfs:Literal . :a :s :b .",
+        ":s owl:propertyDisjointWith :t . :a :s 1 ; :t 01 .",
     ] {
         let verdict = check_consistency(&ttl(&format!("{universal} {data}")));
         assert!(

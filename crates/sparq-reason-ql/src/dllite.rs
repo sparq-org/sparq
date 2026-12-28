@@ -82,6 +82,18 @@ const OWL_CHARACTERISTIC_TYPES: &[&str] = &[
 const TOP_ROLES: [&str; 2] = ["topObjectProperty", "topDataProperty"];
 const BOTTOM_ROLES: [&str; 2] = ["bottomObjectProperty", "bottomDataProperty"];
 
+/// Whether an IRI names a datatype of the OWL 2 datatype map or `rdfs:Literal`.
+fn is_datatype(iri: &str) -> bool {
+    iri.starts_with("http://www.w3.org/2001/XMLSchema#")
+        || iri.strip_prefix(RDFS) == Some("Literal")
+        || iri
+            .strip_prefix(OWL)
+            .is_some_and(|n| matches!(n, "real" | "rational"))
+        || iri
+            .strip_prefix("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+            .is_some_and(|n| matches!(n, "langString" | "PlainLiteral" | "XMLLiteral"))
+}
+
 /// OWL 2 QL-legal `rdf:type` objects — entity-kind declarations that are metadata, not axioms.
 /// These are silently ignored (not counted in any tally). A purely QL-legal TBox that carries
 /// only these declarations (plus the recognised schema predicates) still yields
@@ -211,7 +223,7 @@ pub struct TBox {
     /// rewriting): qualified existentials, unionOf/intersection on the wrong side, cardinality,
     /// nominals, datatype constructs, `owl:equivalentClass` / `owl:equivalentProperty` with a
     /// complex-expression object (not a named class/property), an axiom about every individual
-    /// (`owl:Thing` or a top property on the left), … Surfaced so a caller can report
+    /// (`owl:Thing` or a top property on the left), an individual with an anonymous type, … Surfaced so a caller can report
     /// "n axioms outside the QL fragment were ignored". Never counts annotation triples or
     /// restriction sub-predicate triples (those are silently ignored as expected). See also
     /// `consistency_relevant` and `unrecognised_schema`.
@@ -223,7 +235,7 @@ pub struct TBox {
     /// `owl:complementOf` triple counts zero), and one per `owl:complementOf` triple that does
     /// NOT define a consumed complement node (a named-subject `A owl:complementOf B`, an orphan,
     /// or a malformed complement blank node). `owl:Nothing` and the bottom properties count one
-    /// each if the graph mentions them, because each is disjoint with itself. These do NOT contribute to the certain-answer
+    /// each if the graph mentions them, because each is disjoint with itself. A datatype as a range counts one, uncaptured. These do NOT contribute to the certain-answer
     /// rewriting but ARE consistency-relevant. The REWRITER never applies them;
     /// a non-zero count signals that the UCQ answers may under-approximate the certain answers
     /// when the KB is inconsistent (an inconsistent KB certain-answers everything) — unless the
@@ -480,7 +492,10 @@ impl TBox {
                         }
                         // else: non-owl/rdfs object (custom class or rdf: vocab) — ignore.
                     }
-                    // Literal or blank-node rdf:type objects are not TBox targets — ignore.
+                    // OWL 2 QL asserts named classes only, so an anonymous type is not applied.
+                    if matches!(&t.object, Term::BlankNode(_)) {
+                        tbox.skipped += 1;
+                    }
                 }
                 _ => {
                     // Not a TBox-shaping predicate recognised above. If the predicate is in the
@@ -540,6 +555,15 @@ impl TBox {
                 None => self.consistency_uncaptured += 1,
             }
         }
+        // Whether literals are in the range of their property is not checked.
+        let datatype_ranges = self
+            .concept_incl
+            .iter()
+            .filter(|i| is_datatype(&i.sup))
+            .count();
+        self.consistency_relevant += datatype_ranges;
+        self.consistency_uncaptured += datatype_ranges;
+
         let trivial = |sup: &str| sup.strip_prefix(OWL) == Some("Thing");
         self.skipped += self
             .concept_incl

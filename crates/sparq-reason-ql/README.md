@@ -19,7 +19,9 @@ feature** — the core engine and the wasm build carry zero QL code, deps, or co
 > is **FAIL-CLOSED**: `OPTIONAL` / `MINUS` / aggregation / a variable predicate / a **recursive,
 > zero-length, or negated** property path (`+` `*` `?` `!p`) is **rejected as out-of-scope**,
 > never rewritten. Non-recursive paths (`/` `^` `|`) ARE handled — desugared to a CQ/UCQ before
-> rewriting (B5). The rewriter is validated against a **hand-checked DL-Lite_R oracle**: on the
+> rewriting (B5). One kind of answer is missing: one that needs two answer variables, or an
+> answer variable and a constant, to be the same term (`?x :p ?z . ?y :p ?z` with `?x` = `?y` when
+> only an inclusion implies the `:p`). The rewriter is validated against a **hand-checked DL-Lite_R oracle**: on the
 > **formal DL-Lite_R suite** (`sq-g19x0`) it is **sound AND complete case by case** — now a
 > **pinned floor** (`sparq-conformance`'s `ql_dllite_suite`, a *sparq-extension* ratchet, **not**
 > a full-OWL-2-QL-conformance claim). The broader `pr:QL` `sparql11/entailment` set stays

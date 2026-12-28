@@ -83,7 +83,8 @@
 
 use crate::dllite::{Basic, NegativeInclusion, Role, TBox};
 use crate::perfectref::{perfect_ref, Atom, Cq, Term};
-use oxrdf::{NamedOrBlankNode, Term as RdfTerm, Triple};
+use oxrdf::vocab::xsd;
+use oxrdf::{Literal, NamedOrBlankNode, Term as RdfTerm, Triple};
 use rustc_hash::FxHashMap;
 
 /// The verdict of [`check_consistency`]: definitive where the captured fragment supports it,
@@ -124,8 +125,9 @@ pub enum QlConsistencyGap {
         unrecognised_schema: usize,
     },
     /// Some consistency-relevant axiom was not structurally captured into `TBox::neg_incl`
-    /// (a NAMED-subject `owl:complementOf`, or a disjointness / subClassOf-complement with a
-    /// non-basic operand) — its violations are not covered by the composed queries.
+    /// (a NAMED-subject `owl:complementOf`, a disjointness / subClassOf-complement with a
+    /// non-basic operand, a datatype as a range), or disjoint properties may share a literal
+    /// value under two spellings — its violations are not covered by the composed queries.
     UncapturedNegativeAxioms {
         /// `TBox::consistency_uncaptured`.
         uncaptured: usize,
@@ -163,7 +165,27 @@ pub fn check_consistency_with(tbox: &TBox, kb: &[Triple]) -> QlConsistency {
             uncaptured: tbox.consistency_uncaptured,
         });
     }
+    // Disjoint data properties also clash on two spellings of one value, which the queries
+    // compare as terms.
+    let disjoint_roles =
+        |ni: &NegativeInclusion| matches!(ni, NegativeInclusion::Role(a, b) if a != b);
+    let uncaptured = tbox.neg_incl.iter().filter(|ni| disjoint_roles(ni)).count();
+    if uncaptured > 0 && a_subject_has_two_typed_literals(kb) {
+        return QlConsistency::Unknown(QlConsistencyGap::UncapturedNegativeAxioms { uncaptured });
+    }
     QlConsistency::Consistent
+}
+
+/// Whether some subject has two different literals whose datatypes give one value several
+/// spellings.
+fn a_subject_has_two_typed_literals(kb: &[Triple]) -> bool {
+    let mut first: FxHashMap<&NamedOrBlankNode, &Literal> = FxHashMap::default();
+    kb.iter().any(|t| match &t.object {
+        RdfTerm::Literal(l) if l.language().is_none() && l.datatype() != xsd::STRING => {
+            *first.entry(&t.subject).or_insert(l) != l
+        }
+        _ => false,
+    })
 }
 
 /// The violation CQ body of one negative inclusion (boolean query — empty answer tuple).
