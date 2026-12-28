@@ -1105,8 +1105,8 @@ impl Context<'_> {
                 continue;
             }
             self.reads.check(c, t, rows[i].live, self.plan)?;
-            if matches!(a.kind, Kind::Sum | Kind::Avg) {
-                // A total fails on an unbound operand. Extrema skip it.
+            if a.kind != Kind::Max {
+                // A total and MIN fail on an unbound operand. MAX skips it.
                 error = c.or(error, c.and_not(take, t[0]));
             }
             take = c.mul(take, t[0]);
@@ -1133,13 +1133,10 @@ impl Context<'_> {
                     scalar::magnitude(c, total)?;
                 }
                 Kind::Min | Kind::Max => {
-                    let lt = if a.kind == Kind::Min {
-                        c.lt(t[4], value[4], Circuit::KEY_BITS)
-                    } else {
-                        c.lt(value[4], t[4], Circuit::KEY_BITS)
-                    };
-                    let tie = c.mul(c.eq(t[4], value[4]), c.field_lt(t[2], value[2]));
-                    let best = c.or(c.not(value[0]), c.or(lt, tie));
+                    // MIN keeps the first of equal values and MAX the last.
+                    let lt = c.lt(t[4], value[4], Circuit::KEY_BITS);
+                    let better = if a.kind == Kind::Min { lt } else { c.not(lt) };
+                    let best = c.or(c.not(value[0]), better);
                     value = choose(c, c.mul(take, best), t, value);
                 }
                 _ => return Err(Error::Unsupported("ACIR aggregate".into())),
