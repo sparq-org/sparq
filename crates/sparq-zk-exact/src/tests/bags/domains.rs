@@ -1649,7 +1649,8 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     let n = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 4, 64, columns::NUMERIC_SCHEMA);
     let r = n("SELECT ?v { ?s :amount ?v } ORDER BY ?s");
     assert_eq!(r.first_failure, None);
-    assert_eq!(r.comparison_bits, 28 * columns::table::IRI_WORDS * 247);
+    // Several credentials order a subject by its term, in one word.
+    assert_eq!(r.comparison_bits, 28 * 247);
     let r = n("CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1");
     assert_eq!(
         r.first_failure.as_deref(),
@@ -1658,7 +1659,7 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     // After the cut, graph DISTINCT compares all three RDF positions.
     assert_eq!(
         r.comparison_bits,
-        8 * (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250 + 28 * 3 * 2
+        8 * (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS + 2) * 250 + 28 * 3 * 2
     );
     let r = n("SELECT ?v { GRAPH ?g { SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1 } }");
     assert_eq!(
@@ -1734,7 +1735,9 @@ fn construct_cuts_charge_the_final_template_once() {
         );
         let report = Plan::explain(&query, 4, 64, columns::NUMERIC_SCHEMA);
         assert_eq!(report.first_failure, None);
-        let ranks = 28 * (247 + (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250);
+        // The signed words of both terms, each followed by the identity.
+        let words = columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS + 2;
+        let ranks = 28 * (247 + words * 250);
         let rows = 8 * triples;
         assert_eq!(
             report.comparison_bits,
