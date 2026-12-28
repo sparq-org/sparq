@@ -11,10 +11,7 @@ use oxiri::{Iri, IriRef};
 pub fn resolve_iri_reference(base: &Iri<String>, raw: &str) -> Option<Iri<String>> {
     // A colon in the first segment requires a scheme (RFC 3986 section 4.2).
     // Validate the entire operand before consulting or reserving for BASE.
-    if raw
-        .split_once(':')
-        .is_some_and(|(head, _)| !head.contains(['/', '?', '#']))
-    {
+    if has_scheme(raw) {
         return Iri::parse(raw.to_owned()).ok();
     }
     // With no dot segments to remove, oxiri validates and merges directly
@@ -23,6 +20,12 @@ pub fn resolve_iri_reference(base: &Iri<String>, raw: &str) -> Option<Iri<String
         return base.resolve(raw).ok();
     }
     resolve_full(base, raw)
+}
+
+/// Whether `raw` can only be an absolute IRI, so that BASE is not read.
+pub(crate) fn has_scheme(raw: &str) -> bool {
+    raw.split_once(':')
+        .is_some_and(|(head, _)| !head.contains(['/', '?', '#']))
 }
 
 fn resolve_full(base: &Iri<String>, raw: &str) -> Option<Iri<String>> {

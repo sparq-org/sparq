@@ -227,9 +227,9 @@ fn a_released_term_covers_its_value() {
             let p = evaluate(&r, &wallet(&regular));
             let select = p.statement.release.select.as_ref();
             assert!(select.is_none_or(|s| s.rows.len() == rows), "{q}");
-            for word in 0..3 * rows {
+            let columns = select.map_or(0, |s| s.variables.len());
+            for word in 0..3 * columns * rows {
                 let mut p = p.clone();
-                let columns = p.statement.release.select.as_ref().unwrap().variables.len();
                 let limit = p.statement.shape.program.as_ref().unwrap().limit;
                 let words = &mut p.statement.release.words;
                 let first = words.len() - limit * (1 + 3 * columns) + 1;
@@ -242,6 +242,17 @@ fn a_released_term_covers_its_value() {
             assert!(!valid(&template, odd), "{q}");
         }
     }
+}
+
+#[test]
+fn a_released_blank_node_has_no_value() {
+    let fact = "<urn:s> <urn:payments:account> _:a .\n";
+    let regular = Imported::import(&credential(1, fact)).unwrap();
+    let odd = forge(2, fact, |t| t.pages[ACCOUNT][0][5] = 5.into());
+    let r = req("SELECT ?a { ?s :account ?a }", 2);
+    let template = local(r.shape().unwrap());
+    assert!(valid(&template, evaluate(&r, &[&regular])));
+    assert!(!valid(&template, evaluate(&r, &[&regular, &odd])));
 }
 
 #[test]
