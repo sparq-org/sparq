@@ -47,16 +47,17 @@ def canon_ref:
         "pkg:cargo/\($version)\($suffix)"
       else "pkg:cargo/\($name)@\($version)\($suffix)" end
   elif type == "string" and startswith("git+") and test("#") then
-    # sq-gg0qq.2 (GS-6): a GIT dependency (today only jeswr/solid-oidc-verifier).
+    # sq-gg0qq.2 (GS-6): a GIT dependency (deny.toml pins the allow-list).
     # cargo-cyclonedx 0.5.9 emits
-    #   git+https://<host>/<owner>/<repo>?rev=<sha>#<version>
-    # (the fragment is the bare version; the crate name is the repo basename — true for
-    # every git dep this workspace allows, deny.toml pins the allow-list). Canonicalise to
+    #   git+https://<host>/<owner>/<repo>?rev=<sha>#<version>         (crate named as the repo)
+    #   git+https://<host>/<owner>/<repo>?rev=<sha>#<name>@<version>  (any other crate name)
+    # Canonicalise to
     # the same host-independent form as every other component; the pin (rev) stays
     # discoverable in Cargo.lock + supply-chain/config.toml, not in the published ref.
     (sub("#.*$"; "") | sub("\\?.*$"; "") | sub("^.*/"; "")) as $name
-    | (sub("^[^#]*#"; "")) as $version
-    | "pkg:cargo/\($name)@\($version)"
+    | (sub("^[^#]*#"; "")) as $rest
+    | if ($rest | test("^[A-Za-z0-9_-]+@[^@]+$")) then "pkg:cargo/\($rest)"
+      else "pkg:cargo/\($name)@\($rest)" end
   else
     .
   end;

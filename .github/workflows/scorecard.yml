@@ -10,10 +10,9 @@
 # — they are not actionable code-scanning alerts and merely polluted the dashboard
 # (the standing requirement is ZERO open code-scanning alerts). The `Vulnerabilities`
 # check likewise only re-surfaces the `unmaintained`/availability RustSec advisories
-# already triaged-with-a-bead in `deny.toml` (RUSTSEC-2024-0436 `paste`, RUSTSEC-2025-0141
-# `bincode`, RUSTSEC-2026-0194/0195 `quick-xml`) — no fixable advisory. (
-# RUSTSEC-2025-0134 `rustls-pemfile` / sq-5ah3p is gone from this list: the mTLS PEM parse
-# migrated to `rustls-pki-types`' `PemObject`, so the archived crate left the tree.)
+# already triaged in `deny.toml` `[advisories].ignore`, plus any that the cargo-deny gate in
+# supply-chain.yml already fails on. The ignore list is not repeated here: read `deny.toml`,
+# or run `python3 scripts/check-vex-deny-drift.py`.
 # So Scorecard stays as
 # the badge/score; it no longer feeds code-scanning. See compliance/openssf/
 # gap-register.md (GX-OSSF-3) and compliance/cis/gap-register.md.
