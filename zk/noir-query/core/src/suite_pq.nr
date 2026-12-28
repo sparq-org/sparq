@@ -22,7 +22,7 @@ use std::collections::bounded_vec::BoundedVec;
 use compose::hashes::h3;
 use compose::hbs::{HbsPublicKey, SuiteSignature, suite_verify};
 use compose::holder::holder_preimage_pok;
-use crate::envelope::{Membership, PublicPolicy, check_credential, confidence_predicate, contains, required_property, set_merkle_root, trust_leaf};
+use crate::envelope::{Membership, PublicPolicy, check_credential, confidence_predicate, contains, required_property};
 use crate::ops_core_envelope::{CredentialEvidence, created_text, select_policy, status_evidence};
 use crate::ops_core_profile::{ObjectDigestOpening, QuadOpening, ResourceDigestOpening, optional_digest, optional_object};
 use crate::suite_metadata::{OpenedCredential, multibase_cell};
@@ -112,19 +112,6 @@ pub fn authenticate_released<let N: u32>(
     opened
 }
 
-/// Signed issuer, method and key must be a member of the public trust set.
-pub fn check_issuer<let N: u32, let K: u32>(c: OpenedCredential<N>, issuer_root: Field,
-    issuer_depth: u32, key_cell: TermCell, key_word: Field, membership: Membership<K>) -> TermCell {
-    check_credential(c);
-    let issuer = required_property(c, c.credential_subject(), crate::term::iri_issuer());
-    let method = c.verification_method();
-    assert((issuer.kind() == 1) & method.bound() & (method.kind() == 1), "issuer identity kind");
-    assert(same_key(c.verification_key(), key_cell), "verification key opening differs");
-    assert(set_merkle_root(trust_leaf(issuer, method, key_word), membership, issuer_depth) == issuer_root,
-        "issuer authorization set");
-    issuer
-}
-
 /// The credential subject's confirmation key must be the attested hash key.
 pub fn check_holder_key<let N: u32>(c: OpenedCredential<N>, key: Field) {
     check_credential(c);
@@ -164,13 +151,14 @@ fn check_inactive_quads<let N: u32>(credentials: [QuadOpening; N],
 }
 
 /// Envelope consumers after a member-specific opening; as in `ops_core_envelope`.
+/// `key_word` stands for the key under which the member opened the credential.
 fn consume<let N: u32, let C: u32, let H: u32, let S: u32, let V: u32, let F: u32>(
     c: OpenedCredential<N>, credential_index: u32, digest: [u8; 32],
-    policy: PublicPolicy, key_cell: TermCell, key_word: Field, membership: Membership<4>,
+    policy: PublicPolicy, key_word: Field, membership: Membership<4>,
     evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
 ) -> (crate::ops_core_suite::OpenedCredential<N>, TermCell, [bool; C]) {
     let mut used = [false; C];
-    let issuer = check_issuer(c, policy.issuer_root, policy.issuer_depth, key_cell, key_word, membership);
+    let issuer = crate::envelope::authorize_issuer(c, policy.issuer_root, policy.issuer_depth, key_word, membership);
     if (H == 1) & crate::envelope::holder_applies(issuer, policy) {
         assert(evidence.holder_slot < C, "holder evidence slot");
         check_holder_key(c, holders[evidence.holder_slot].key);
@@ -204,7 +192,7 @@ pub fn open_slot_selected<let N: u32, let C: u32,
         let c = authenticate(raw, proof, created_text::<N, V, F>(evidence), count, quad_bound, credential_index, mode,
             revealed);
         result = consume::<N, C, H, S, V, F>(c, credential_index, digest, policy,
-            issuer_key_cell(proof.pk), key_word(proof.pk),
+            key_word(proof.pk),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
     } else {
         assert(mode == 1, "hash-based suite signature mode");
@@ -233,7 +221,7 @@ pub fn open_released_slot_selected<let N: u32, let C: u32,
         let c = authenticate_released(raw, proof, created_text::<N, V, F>(evidence), count, quad_bound, credential_index, mode,
             revealed);
         result = consume::<N, C, H, S, V, F>(c, credential_index, digest, policy,
-            mldsa_key_cell(proof.key), mldsa_key_word(proof.key),
+            mldsa_key_word(proof.key),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
         crate::ops_core_suite::check_revealed_issuer(mode, active, result.1.enc(), revealed[3]);
     } else {

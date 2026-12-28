@@ -159,7 +159,10 @@ pub fn merkle_root<let D: u32>(leaf: Field, member: Membership<D>) -> Field {
 /// Same fields and hash arities as envelope_policy::trust_member_digest.
 /// The method and Multikey come from the signed suite metadata.
 pub fn trusted_key_leaf(issuer: TermCell, method: TermCell, pk: Point) -> Field {
-    trust_leaf(issuer, method, h3(crate::suite_constants::SUITE_ID, pk.x, pk.y))
+    trust_leaf(issuer, method, suite_key(pk))
+}
+pub(crate) fn suite_key(pk: Point) -> Field {
+    h3(crate::suite_constants::SUITE_ID, pk.x, pk.y)
 }
 
 pub(crate) fn trust_leaf(issuer: TermCell, method: TermCell, suite_key: Field) -> Field {
@@ -172,18 +175,26 @@ pub fn check_issuer<let N: u32, let K: u32>(
     pk: Point,
     membership: Membership<K>,
 ) -> TermCell {
+    checked_multikey(c.verification_key(), pk);
+    authorize_issuer(c, issuer_root, issuer_depth, suite_key(pk), membership)
+}
+
+/// The signed issuer, its method and `suite_key` form a leaf of the public
+/// trust set. The caller has tied `suite_key` to the credential's signed
+/// verification key, by opening the credential under it or by comparing keys.
+pub(crate) fn authorize_issuer<let N: u32, let K: u32>(
+    c: OpenedCredential<N>,
+    issuer_root: Field,
+    issuer_depth: u32,
+    suite_key: Field,
+    membership: Membership<K>,
+) -> TermCell {
     check_credential(c);
     let issuer = required_property(c, c.credential_subject(), crate::term::iri_issuer());
     let method = c.verification_method();
     assert((issuer.kind() == 1) & method.bound() & (method.kind() == 1), "issuer identity kind");
-    checked_multikey(c.verification_key(), pk);
     assert(
-        set_merkle_root(
-            trusted_key_leaf(issuer, method, pk),
-            membership,
-            issuer_depth,
-        )
-            == issuer_root,
+        set_merkle_root(trust_leaf(issuer, method, suite_key), membership, issuer_depth) == issuer_root,
         "issuer authorization set",
     );
     issuer

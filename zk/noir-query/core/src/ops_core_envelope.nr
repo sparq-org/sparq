@@ -120,7 +120,8 @@ fn open_slot_inner<let N:u32,let C:u32,
         let c=crate::ops_core_suite::open_profile_bounded_mode(
             raw,proof,created_text::<N,V,F>(evidence),count,quad_bound,credential_index,mode,revealed);
         message=c.message();
-        issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
+        // The slot is opened under proof.pk, which fixes its verification key.
+        issuer=crate::envelope::authorize_issuer(c,policy.issuer_root,policy.issuer_depth,crate::envelope::suite_key(proof.pk),
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
         crate::ops_core_suite::check_revealed_issuer(mode,active,issuer.enc(),revealed[3]);
         if (H==1)&crate::envelope::holder_applies(issuer,policy) {
