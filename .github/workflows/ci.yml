@@ -2785,7 +2785,7 @@ jobs:
         with:
           tool: cargo-llvm-cov,nextest
       - name: Fetch W3C fixtures (engine tests need them)
-        # Mirror coverage.sh's fixture fetch: some engine tests reference the pinned SPARQL
+        # Some engine tests reference the pinned SPARQL
         # fixtures; fetch idempotently so no engine test SKIPS for absence (which would drop
         # its lines from the merged number). A failed fetch therefore fails the lane.
         run: ./scripts/fetch-conformance.sh
@@ -3275,11 +3275,9 @@ jobs:
           # UNMUTATED baseline first and aborts the whole sweep if it fails — a feature set
           # nobody has ever executed could cost the crate its run.
           # DELIBERATELY OUT, each with a reason. The ceiling therefore still carries
-          # trivially-surviving mutants from these, and must be re-tightened as they gain legs:
-          #   • shacl / backup / n3-patch — NO CI executor runs their suites (shacl + backup
-          #     are explicit entries in scripts/check-feature-test-execution.allowlist.json).
-          #     They COMPILE (the gating workspace `--all-features` clippy proves that much),
-          #     but "compiles" is not "passes", and this lane cannot risk the baseline run.
+          # trivially-surviving mutants from these, and must be re-tightened as they are added:
+          #   • shacl / backup / n3-patch — their legs are newer than this set. Add them once
+          #     the legs have a record of passing: this lane cannot risk the baseline run.
           #   • http2 / http3 — transport plumbing (TLS / a second UDP listener) with few
           #     mutable lines, whose socket + TLS test cost every mutant would then pay.
           #   • zlib-ng — a flate2 backend swap; no leg, and no sparq-server code of its own.

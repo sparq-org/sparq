@@ -809,9 +809,7 @@ jobs:
 
       # The OFF-by-default `extended-fragment` lane's regression cases live INLINE
       # in `src/verifier.rs` (`verifier::fragment_dispatch_tests`), so
-      # `scripts/check-feature-test-execution.py` cannot see them (it scans
-      # `tests/` files and `required-features`, not inline `#[cfg(feature = ...)]`
-      # tests in `src/`), the workspace lane compiles them to nothing, and the
+      # the workspace lane compiles them to nothing, and the
       # step above passes no `--features`. The feature-matrix leg
       # `opt-in sparq-zk-compose (extended-fragment + dual-leaf ...)` builds and
       # runs the module; THIS step additionally asserts, by name, that the lane's

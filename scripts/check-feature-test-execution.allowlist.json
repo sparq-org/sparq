@@ -1,31 +1,12 @@
 {
   "schema": "sparq-check-fte-allowlist/v1",
-  "note": "Each entry documents a known gap: a feature-gated test with no CI executor. Every entry MUST have a written reason. Once a CI executor covers the test (a feature-matrix leg, a coverage.sh case arm or a workflow cargo test line), the check fails until the entry is deleted. Do NOT use this file to silence a new test's coverage requirement — add the executor instead.",
+  "note": "Each entry documents a known gap: the feature-gated tests of one file that no CI executor runs. Every entry MUST have a written reason. Once a CI executor covers the test (a feature-matrix leg, a coverage.sh case arm or a workflow cargo test line), the check fails until the entry is deleted. Do NOT use this file to silence a new test's coverage requirement — add the executor instead.",
   "allowlist": [
     {
-      "crate": "sparq-kb",
-      "features": ["literature", "literature-live"],
-      "reason": "src/literature/extract_live.rs: the live-network client of the literature-live entry above, off in CI by the same contract."
-    },
-    {
-      "crate": "sparq-kb",
-      "features": ["literature-live"],
-      "reason": "literature-live opens a real network connection to the Anthropic API. Live-network tests are never run in CI by contract (the eval harness uses recorded fixtures). Excluded by the same policy as nlq/live and embeddings (see feature-matrix.yml SCOPE comment)."
-    },
-    {
-      "crate": "sparq-metamorph",
-      "features": ["protocol-drivers"],
-      "reason": "tests/preset_live_conformance.rs is an opt-in probe that drives the driver presets against EXTERNAL SPARQL engines (Blazegraph, GraphDB, QLever, MillenniumDB, Fuseki, Oxigraph, Virtuoso) named by SPARQ_METAMORPH_* environment variables. Every test is #[ignore]d and additionally self-skips when its endpoint variable is unset, so no CI executor can ever make one run — the same live-network-off-in-CI contract as sparq-kb/literature-live, nlq/live and vectors/embeddings (see feature-matrix.yml SCOPE comment). This is NOT a coverage gap to be closed with a leg: bit-rot protection already exists, because ci.yml's workspace-wide `cargo clippy --workspace --all-targets --all-features -- -D warnings` compiles and lints the file. The pure request-building layer the presets configure is unit-tested without sockets in src/driver.rs."
-    },
-    {
       "crate": "sparq-nlq",
+      "test": "tests/exec_accuracy.rs",
       "features": ["live"],
-      "reason": "tests/exec_accuracy.rs: the live run calls a paid external API. Off in CI by contract (the eval harness uses recorded fixtures); see the feature-matrix.yml SCOPE comment."
-    },
-    {
-      "crate": "sparq-vectors",
-      "features": ["embeddings", "provider"],
-      "reason": "src/embed.rs: the embeddings feature builds a real network client. Off in CI by contract; see the feature-matrix.yml SCOPE comment. The provider half runs in the vec-predicate,provider leg."
+      "reason": "Its one test is #[ignore]d and calls a paid external API. Off in CI by contract (the eval harness uses recorded fixtures); see the feature-matrix.yml SCOPE comment."
     }
   ]
 }

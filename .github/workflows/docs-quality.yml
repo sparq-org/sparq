@@ -1048,9 +1048,14 @@ jobs:
       - name: E2E guards run in hard jobs; the checker sees every job (#3778)
         run: python3 scripts/tests/test_e2e_guard_wiring.py
       # The guard that every test has a CI executor: feature-gated Rust tests, scripts/
-      # suites and npm test scripts. The suite also runs the check over the live tree.
+      # suites and npm test scripts.
       - name: Every test has a CI executor (check-feature-test-execution.py) — GATING
+        run: python3 scripts/check-feature-test-execution.py --check
+      - name: Self-test the executor check
         run: python3 scripts/tests/test_check_feature_test_execution.py
+      # The nightly matrix job runs this first, and spawns no leg at all if it fails.
+      - name: Feature-matrix fragments assemble and match the recorded leg names
+        run: python3 scripts/tests/test_feature_matrix_assemble.py
       - name: Suites for the pre-submit gates and shared script helpers
         run: |
           python3 scripts/tests/test_gates.py

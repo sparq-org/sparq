@@ -354,9 +354,9 @@ CONFORMANCE_MERGE="${CONFORMANCE_MERGE:-auto}"
 # ---- fixtures (idempotent; no-ops when already pinned) ----------------------
 if [ "$FETCH_FIXTURES" = "1" ]; then
   echo "==> Fetching pinned W3C fixtures (idempotent)…"
-  ./scripts/fetch-conformance.sh        || { echo "WARN: SPARQL fixture fetch failed"; }
-  ./scripts/fetch-inference-suites.sh   || { echo "WARN: inference fixture fetch failed"; }
-  ./crates/sparq-shacl/fetch-shacl-tests.sh || { echo "WARN: SHACL fixture fetch failed"; }
+  ./scripts/fetch-conformance.sh
+  ./scripts/fetch-inference-suites.sh
+  ./crates/sparq-shacl/fetch-shacl-tests.sh
 fi
 
 # ---- pick the crate list for this run --------------------------------------

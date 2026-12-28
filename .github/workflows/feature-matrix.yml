@@ -121,10 +121,10 @@
 #     STALE — the floor is 1.88, at/above sparq-hdt's 1.87 — so the legs now exist in
 #     .github/feature-matrix.d/{sparq-cli,sparq-hdt}.yml and the former silent gaps
 #     (tests/hdt_cli.rs, tests/hdt_write_cli.rs, tests/write_roundtrip.rs) gate normally.
-#   • `live` (sparq-nlq) / `embeddings` (sparq-vectors): enable a REAL network client
-#     (reqwest against the Anthropic / OpenAI-compatible endpoints). They are off in CI
-#     by contract (the eval harness runs on recorded fixtures) and must not open a
-#     socket on a runner, so they are not built/tested here.
+#   • `live` (sparq-nlq): enables a REAL network client. Its one test calls a paid API, and
+#     no leg may open a socket to an external host (the eval harness runs on recorded
+#     fixtures). `embeddings` and `literature-live` do have legs: their live tests are
+#     #[ignore]d and the rest are hermetic.
 #   • `mimalloc` (sparq-cli, default-ON) is not opt-in; it is exercised by the default
 #     build already.
 #   • sq-evb1: `sparq-reason-el` (the opt-in OWL 2 EL classifier) is a
@@ -572,7 +572,8 @@ jobs:
       - name: Test core tier — route absence plus LDP CRUD and WAC
         run: cargo test -p sparq-lws-core --no-default-features
       - name: Test storage selection with the embedded store but no blob backend
-        # The tests under cfg(all(embedded-sparq, not(blob-fs))): both are default-on.
+        # The tests under cfg(all(embedded-sparq, not(blob-fs))) are in these two targets. Both
+        # features are default-on.
         run: >-
           cargo test -p sparq-lws-core --no-default-features --features embedded-sparq
           --bins --test storage_boot

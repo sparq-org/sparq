@@ -126,3 +126,10 @@
   crate: "sparq-vectors"
   features: "delta,filtered-ann,vec-predicate,spqv-provenance"
   test: true
+
+# Executor for the `from_env_*` tests in src/embed.rs, which only read environment variables.
+# The one test that calls an endpoint is #[ignore]d, so this leg opens no socket.
+- name: "sparq-vectors (embeddings)"
+  crate: "sparq-vectors"
+  features: "embeddings"
+  test: true

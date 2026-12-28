@@ -41,10 +41,13 @@
 #  C5: a job that is NOT in the registry gates, so nothing in it may discard a failure
 #      without a `swallow-ok: <reason>` comment on the same line or directly above:
 #      `continue-on-error:` with any value but `false`; in a `run:` body, a command
-#      followed by `|| true`, `|| :`, `|| echo …` or `|| exit 0`, unless every command
-#      it covers only prints or cleans up (QUIET_COMMANDS); and `set +e` with no later
-#      read of `$?` or `PIPESTATUS`. Command substitutions are not covered: their
-#      output, not their status, is what the script goes on to use.
+#      followed by `|| true`, `|| :`, `|| echo …`, `|| printf …`, `|| exit 0`, or a
+#      `|| { … }` / `|| ( … )` group that neither exits non-zero nor sets a variable,
+#      unless every command it covers only prints, tests or cleans up (QUIET_COMMANDS);
+#      and `set +e` with no later read of `$?` or `PIPESTATUS`. Command substitutions
+#      are not covered: their output, not their status, is what the script goes on to use.
+#      NOT detected: `if ! cmd; then echo …; fi`; a command after `set +e` whose status
+#      is not the one read; `cmd | tee log` in a step without `pipefail`.
 #
 #  C6: an unquoted `name:` must not contain ` #`. YAML ends the scalar there, so GitHub
 #      shows, and every by-name check sees, a truncated name.
@@ -240,7 +243,7 @@ def extract_run_commands(block_text: str, keep_comments: bool = False) -> list[s
             continue
         indent, inline = match.group(1), match.group(2).strip()
         i += 1
-        if inline and inline not in ("|", ">", "|-", ">-", "|+", ">+"):
+        if inline and not re.fullmatch(r"[|>][-+\d]*(\s+#.*)?", inline):
             commands.append(strip(inline))
             continue
         body: list[str] = []
@@ -323,12 +326,15 @@ def find_gate_scripts_in_block(block_text: str,
 
 SWALLOW_OK_RE = re.compile(r"#.*\bswallow-ok: *\S")
 CONTINUE_ON_ERROR_RE = re.compile(r"^\s*(?:- )?continue-on-error:\s*(?!false\b)\S")
-SWALLOW_RE = re.compile(r"\|\|\s*(?:true\b|:(?=\s|$)|echo\b|exit 0\b|\{[^}]*\bexit 0\b)")
-# Commands whose failure loses nothing but output or cleanup.
+SWALLOW_RE = re.compile(r"\|\|\s*(true\b|:(?=\s|$)|echo\b|printf\b|exit 0\b|[{(].*)")
+# In a `|| { … }` group: fails the step, leaves the loop's item to the next, or records it.
+GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\bfalse\b|[{(;]\s*\w+=")
+SET_PLUS_E_RE = re.compile(r"set \+(?:\w*e\w*\b|o errexit)")
+# Commands whose failure loses nothing but output or cleanup, or is itself the answer.
 QUIET_COMMANDS = frozenset(
-    "[ cat done echo find grep head kill ls pkill printf read sed tail tr".split()
+    "[ [[ cat command df done echo find grep head kill ls pkill printf read rm sed tail test tr".split()
 )
-QUIET_GIT = ("git show", "git rebase --abort")
+QUIET_PREFIXES = ("git show", "git rebase --abort", "docker rm")
 TRUNCATED_NAME_RE = re.compile(r"^\s*(?:- )?name:\s+(?![\"'|>])\S.*?\s#")
 
 
@@ -336,8 +342,47 @@ def _is_quiet(command: str) -> bool:
     """Is every command in this `a | b && c || d` list a print or a cleanup?"""
     parts = [p.strip(" {(\"") for p in re.split(r"\|\|?|&&|;", command)]
     return all(
-        p.split()[0] in QUIET_COMMANDS or p.startswith(QUIET_GIT) for p in parts if p
+        p.split()[0] in QUIET_COMMANDS or p.startswith(QUIET_PREFIXES) for p in parts if p
     )
+
+
+def discards_failure(command: str) -> bool:
+    """Does an `|| …` in the command turn a failure into success?"""
+    if re.match(r"(?:export |local |readonly )?\w+=\"?\$\(", command):
+        return False
+    return any(
+        not GROUP_HANDLES_RE.search(swallow.group(1)) and not _is_quiet(command[: swallow.start()])
+        for swallow in SWALLOW_RE.finditer(command)
+    )
+
+
+def _logical_lines(body: str) -> list[tuple[str, bool]]:
+    """Return ``(command, waived)`` for each command of a `run:` body, joined to one line.
+
+    A command goes on past a trailing `\\`, `|`, `||` or `&&`, before a leading `||`, and to
+    the end of an open `|| {` or `|| (` group.
+    """
+    raw_lines = body.splitlines()
+    logical: list[tuple[str, bool]] = []
+    waived, command = False, ""
+    for i, raw in enumerate(raw_lines):
+        code = _strip_shell_comments(raw).strip()
+        waived = waived or bool(SWALLOW_OK_RE.search(raw))
+        if not code and not command:
+            waived = waived and raw.lstrip().startswith("#")
+            continue
+        command = f"{command} {code}".strip()
+        group = re.search(r"\|\|\s*([{(])", command)
+        if group and command.count(group[1]) > command.count("})"["{(".index(group[1])]):
+            command += "" if re.search(r"[{(;]$", command) else ";"
+            continue
+        following = raw_lines[i + 1].lstrip() if i + 1 < len(raw_lines) else ""
+        if following and (re.search(r"[|\\]$|&&$", command) or following.startswith("||")):
+            command = command.removesuffix("\\").rstrip()
+            continue
+        logical.append((command, waived))
+        waived, command = False, ""
+    return logical + ([(command, waived)] if command else [])
 
 
 def find_swallows(block_text: str) -> list[str]:
@@ -349,27 +394,13 @@ def find_swallows(block_text: str) -> list[str]:
             hits.append(line.strip())
         waived = line.lstrip().startswith("#") and (waived or bool(SWALLOW_OK_RE.search(line)))
     for body in extract_run_commands(block_text, keep_comments=True):
-        # One logical line per command: join `\\` continuations and a leading `||`.
-        lines = re.sub(r"\\\n\s*|\n\s*(?=\|\|)", " ", body).splitlines()
-        waived = False
-        for i, raw in enumerate(lines):
-            line = _strip_shell_comments(raw).strip()
-            waived = waived or bool(SWALLOW_OK_RE.search(raw))
-            if not line:
-                waived = waived and raw.lstrip().startswith("#")
-                continue
-            swallow = SWALLOW_RE.search(line)
-            discards = (
-                swallow
-                and not re.match(r"\w+=\"?\$\(", line)
-                and not _is_quiet(line[: swallow.start()])
+        lines = _logical_lines(body)
+        for i, (line, waived) in enumerate(lines):
+            blind = SET_PLUS_E_RE.match(line) and not re.search(
+                r"\$\?|PIPESTATUS", "\n".join(later for later, _ in lines[i + 1 :])
             )
-            blind = re.match(r"set \+e\b", line) and not re.search(
-                r"\$\?|PIPESTATUS", "\n".join(lines[i + 1 :])
-            )
-            if (discards or blind) and not waived:
+            if (blind or discards_failure(line)) and not waived:
                 hits.append(line)
-            waived = False
     return hits
 
 
@@ -877,13 +908,34 @@ def _swallow_cases() -> int:
         ("|| true on the next line", step("cargo test \\", "  --lib \\", "  || true"), 1),
         ("inline run", "      - run: npm test || :\n", 1),
         ("a quiet command hides a loud one", step("cargo test | tail -3 || true"), 1),
+        ("a loud command after a quiet one", step("rm x || true; cargo test || true"), 1),
+        ("trailing ||", step("cargo test ||", "  true"), 1),
+        ("folded run", "      - run: >-\n          cargo test\n          || true\n", 1),
+        ("unclosed group", step("cargo test || {", "  echo no"), 1),
+        ("group over several lines", step("cargo test || {", "  echo no", "  exit 0", "}"), 1),
+        ("group that only prints", step('./fetch.sh || { echo "WARN"; }'), 1),
+        ("subshell group", step("cargo test || (echo no; exit 0)"), 1),
+        ("|| printf", step("cargo test || printf no"), 1),
+        ("group that fails", step("cargo test || {", '  echo "::error::x"', "  exit 1", "}"), 0),
+        ("group that passes the status on", step('cargo test || { rc=$?; echo "$rc"; }'), 0),
+        ("the command after a group", step("a || {", "  exit 1", "}", "b || true"), 1),
+        ("waiver above a group",
+         step("# swallow-ok: why", "cargo test || {", "  exit 0", "}"), 0),
+        ("block scalar with a comment", "      - run: | # why\n          cargo test || true\n", 1),
+        ("block scalar with an indent", "      - run: |2\n          cargo test || true\n", 1),
         ("|| rc=$? keeps the status", step("cargo test || rc=$?"), 0),
         ("quiet commands", step("grep x log | tail -3 || true", "pkill -9 cbmc || true"), 0),
+        ("cleanup and probes",
+         step("rm -f x || true", "docker rm -f x || true", "command -v x || echo no"), 0),
+        ("exported substitution", step('export N="$(cargo tree || true)"'), 0),
         ("substitution", step('n="$(cargo tree | grep -c x || true)"'), 0),
         ("commented out", step("# cargo test || true"), 0),
         ("run waived above", step("# swallow-ok: why", "cargo test || true"), 0),
         ("waiver covers one command", step("# swallow-ok: why", "a || true", "b || true"), 1),
         ("set +e, status never read", step("set +e", "cargo test", "echo done"), 1),
+        ("set +eu", step("set +eu", "cargo test"), 1),
+        ("set +o errexit", step("set +o errexit", "cargo test"), 1),
+        ("set +u", step("set +u", "cargo test"), 0),
         ("set +e, status read", step("set +e", "cargo test", "rc=$?"), 0),
     ]
     results = [(f"C5 {n}", len(find_swallows(text)), want) for n, text, want in cases]
@@ -1079,8 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
         "stale entry, add the missing workflow/job_id, or frame the expression."
     )
     print(
-        "  C5: let the command fail the step, or state why its failure must not with a "
-        "`# swallow-ok: <reason>` comment on the line or directly above it."
+        "  C5: let the command fail the step. If its failure must not, put a comment line "
+        "`# swallow-ok: <reason>` directly above it."
     )
     print("  C6: put the whole name in double quotes.")
     return 1
