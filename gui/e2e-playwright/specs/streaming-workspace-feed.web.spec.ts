@@ -143,7 +143,7 @@ test.describe("streaming-tool workspace feed", () => {
 
   async function closeStreamingTab(page: import("@playwright/test").Page) {
     await page.getByRole("tab", { name: /Streaming/ }).hover();
-    await page.getByRole("button", { name: "Close Streaming" }).click();
+    await page.locator('[data-close-tab="streaming"]').click();
     await expect(page.locator('[data-tab="streaming"]')).toHaveCount(0);
   }
 
