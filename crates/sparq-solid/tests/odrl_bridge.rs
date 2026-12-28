@@ -1943,7 +1943,7 @@ fn conditional_deny_retracts_when_prohibition_withdrawn() {
 
     // WITHDRAW the prohibition entirely → refresh → the deny is retracted → access back.
     let empty = parse_policy_str(
-        r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> . <urn:pol/x> a odrl:Set ."#,
+        r#"@prefix odrl: <http://www.w3.org/ns/odrl/2/> . <urn:pol/pneq> a odrl:Set ."#,
         "turtle",
     )
     .unwrap();

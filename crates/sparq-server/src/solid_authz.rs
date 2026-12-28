@@ -710,6 +710,9 @@ fn parse_request(body: &Bytes) -> Result<AuthzRequest, Response> {
             String::new()
         }
     };
+    // Dropping a deeply nested triple term overflows the stack, whichever loader reads the dataset.
+    sparq_core::untrusted::check_untrusted(dataset.as_bytes(), "nquads", None)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "'dataset' nests triple terms too deeply"))?;
     // The session sub-object; absent -> an anonymous session (fail-closed, sees only public).
     let session = obj.get("session").and_then(|s| s.as_object());
     let field = |name: &str| -> Option<String> {
@@ -1821,6 +1824,8 @@ fn parse_wire_credential(obj: &serde_json::Map<String, serde_json::Value>) -> Re
     let graph_nquads = obj.get("graphNquads").and_then(|v| v.as_str())
         .ok_or("credential missing 'graphNquads'")?
         .to_owned();
+    sparq_core::untrusted::check_untrusted(graph_nquads.as_bytes(), "nquads", None)
+        .map_err(|_| "credential 'graphNquads' nests triple terms too deeply")?;
     let issuer_signature_hex = obj.get("issuerSignatureHex").and_then(|v| v.as_str())
         .ok_or("credential missing 'issuerSignatureHex'")?
         .to_owned();
