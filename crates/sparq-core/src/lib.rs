@@ -729,8 +729,19 @@ struct TempCell {
     flag: u8,
 }
 
+/// The cells of a value cache, one per term. With the `parallel` feature, those of a larger
+/// dictionary are computed in parallel. For a small one that takes longer than the cells do, and
+/// a dataset can have a dictionary for each of very many small graphs.
+fn cache_cells<T: Send>(n: usize, cell: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    if n >= 512 {
+        use rayon::prelude::*;
+        return (0..n).into_par_iter().map(cell).collect();
+    }
+    (0..n).map(cell).collect()
+}
+
 /// The temporal-value cache cells for a dictionary (see [`TempData::Owned`]).
-/// Parallel when the `parallel` feature is on.
 fn temporals_of(dict: &Dict) -> Vec<TempCell> {
     let n = dict.len();
     let cell = |i: usize| -> TempCell {
@@ -739,15 +750,7 @@ fn temporals_of(dict: &Dict) -> Vec<TempCell> {
             None => TempCell { instant: f64::NAN, flag: 0 },
         }
     };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        (0..n).into_par_iter().map(cell).collect()
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(cell).collect()
-    }
+    cache_cells(n, cell)
 }
 
 /// Writes the temporal-value cache to disk (`n` little-endian f64 instants, then `n`
@@ -9128,7 +9131,7 @@ fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
 }
 
 /// The numeric-value cache for a dictionary. Each cell holds the cached image
-/// or NaN for a miss. Parallel when the `parallel` feature is on.
+/// or NaN for a miss.
 ///
 /// (sq-7d3dj.6) Rebuilt from borrowed `TermParts` — no per-id owned `Term`
 /// allocation. Uses the `is_numeric_datatype_str` borrowed-component path already proven
@@ -9146,15 +9149,7 @@ fn numerics_of(dict: &Dict) -> Vec<f64> {
             _ => f64::NAN,
         }
     };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        (0..n).into_par_iter().map(numeric_of_parts).collect()
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(numeric_of_parts).collect()
-    }
+    cache_cells(n, numeric_of_parts)
 }
 
 /// The 8-byte header of `numerics-v3.bin`, naming the cache's VALUE semantics. Bump it whenever
